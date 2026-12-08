@@ -42,9 +42,14 @@ procedure on the same data and compares against the tables below.
   (default 30 s each; the reader policy is stored in the catalog when the table is first created,
   so it has to be given at load time too). No query came near 30 s: the slowest, Q24, is about 9 to
   10.6 s.
-- **The second run is slower than the first on most queries** (Q24 9.0 s then 10.6 s; Q33 6.8 s then
-  8.2 s). Both runs followed one another with no restart; the cause was not investigated. Treat a
-  later run within the spread band of its query as noise.
+- **Run 2 is steadily slower than run 1, and the cause is unexplained.** In the N = 20 pair, 33 of
+  the 34 successful queries are slower in run 2: geometric mean +9.2%, 23 queries more than 5%,
+  15 more than 10%, worst Q21 +22% (Q24 9.0 s then 10.6 s; Q33 6.8 s then 8.2 s). Within a run, later
+  repetitions are no slower than earlier ones, so the shift happened between the two runs (same
+  server process, no restart). The N = 3 pair shows no such pattern. The spread column therefore
+  understates the real run-to-run difference. **How to compare:** compare a later phase's run 1
+  with this run 1 (and run 2 with run 2), never across; treat a difference of less than about 10%
+  as inconclusive, not as noise and not as a win or a loss.
 - **Binary strings are decoded for the correctness check:** DataFusion prints binary as hex; the
   checker decodes the hex before comparing, so text compares equal.
 
@@ -73,9 +78,18 @@ procedure on the same data and compares against the tables below.
 | Rows and segments | **99,997,497 rows in 100 segments** (one `.load` per file, one segment each) |
 | Queries | DataFusion's ClickBench `queries.sql` (43 queries, one per line), unchanged. ClickBench's own results page: https://benchmark.clickhouse.com/ (comparison with other engines is out of scope here). |
 
-Fetch: `mkdir -p ~/datasets/clickbench/partitioned && cd $_ && seq 0 99 | xargs -P 8 -I{} curl -sSfL -C - -O https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet`.
-The queries file is in the ClickBench repository's DataFusion directory
-(`https://github.com/ClickHouse/ClickBench/blob/main/datafusion/queries.sql`).
+```bash
+# Fetch the 100 files, then check each size against the server's Content-Length
+mkdir -p ~/datasets/clickbench/partitioned && cd ~/datasets/clickbench/partitioned
+seq 0 99 | xargs -P 8 -I{} curl -sSfL -C - -o hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
+for i in $(seq 0 99); do
+  cl=$(curl -sI https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')
+  [ "$cl" = "$(stat -f %z hits_$i.parquet)" ] || echo "SIZE MISMATCH hits_$i"   # macOS stat; Linux: stat -c %s
+done
+# The queries, from a pinned ClickBench commit (DataFusion's 43 queries, one per line)
+curl -sSfL -o ~/datasets/clickbench/queries.sql https://raw.githubusercontent.com/ClickHouse/ClickBench/cb6cabfacee7b6b389b8c7d82964e253c84964a6/datafusion/queries.sql
+shasum -a 256 ~/datasets/clickbench/queries.sql   # 7dfe5506deaf23e885492745a1533c1337f00d6cf07e3e5793bef20195299673
+```
 
 ## Frozen index configuration
 
@@ -112,15 +126,22 @@ cd ~/datasets/clickbench && ./bin/rust-olap-9111a5a --data-dir flaredb-fla218 --
   --query-timeout-secs 300 --reader-lifetime-max-secs 300 \
   --memory-envelope 24G --memory-ingestion 12G --memory-limit 18G </dev/null
 
-# 4. EXPLAIN only, then the timed runs (two, back to back, no restart)
-benchmarks/clickbench_benchmark.sh --queries ~/datasets/clickbench/queries.sql --runs 20 --out results/run1
-benchmarks/clickbench_benchmark.sh --queries ~/datasets/clickbench/queries.sql --runs 20 --out results/run2
-benchmarks/baseline_report.sh results/run1-flaredb.tsv results/run2-flaredb.tsv
+# 4. EXPLAIN only (plans, no timing), then the timed runs, back to back with no restart.
+#    The N = 3 pair first (ClickBench convention), then the N = 20 pair.
+Q=~/datasets/clickbench/queries.sql; O=benchmarks/baselines/2026-12-clickbench-data   # any output dir
+benchmarks/clickbench_benchmark.sh --queries $Q --explain-only --out $O/explain
+benchmarks/clickbench_benchmark.sh --queries $Q --runs 3  --out $O/run1
+benchmarks/clickbench_benchmark.sh --queries $Q --runs 3  --out $O/run2
+benchmarks/clickbench_benchmark.sh --queries $Q --runs 20 --out $O/n20-run1
+benchmarks/clickbench_benchmark.sh --queries $Q --runs 20 --out $O/n20-run2
+benchmarks/baseline_report.sh $O/n20-run1-flaredb.tsv $O/n20-run2-flaredb.tsv
 
 # 5. Correctness check against plain DataFusion over the same Parquet files
-python3 benchmarks/clickbench_check.py --queries ~/datasets/clickbench/queries.sql \
+cargo install datafusion-cli --version 55.1.0 --locked --root ~/datasets/clickbench/dfcli
+python3 benchmarks/clickbench_check.py --queries $Q \
   --parquet-dir ~/datasets/clickbench/partitioned \
-  --datafusion-cli ~/datasets/clickbench/dfcli/bin/datafusion-cli 1 2 3 ...
+  --datafusion-cli ~/datasets/clickbench/dfcli/bin/datafusion-cli \
+  1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 19 20 21 22 25 26 30 28 37
 ```
 
 The timings are wall-clock `curl` time over HTTP including JSON encoding. N = 20 timed requests
@@ -309,8 +330,10 @@ Q37 NOT-COMPARED flaredb='HTTP 400: {"error":"SQL planning failed: Optimizer rul
 - **Star-tree-served queries:** none exist (no star-tree can be built), so there are none to
   compare. Q1 to Q10 are the queries a star-tree was expected to serve and they all match through
   the plain scan.
-- **Q25** (`ORDER BY "EventTime" LIMIT 10`) has ties on `EventTime`, so the two engines legitimately
-  pick different rows; it is not a comparison.
+- **Q25** (`ORDER BY "EventTime" LIMIT 10`) is not a comparison, because of ties on `EventTime`: the
+  12 smallest `EventTime` values among rows with a non-empty `SearchPhrase` are, on both FlareDB and
+  DataFusion, `1372708800` x 4 then `1372708801` x 8, so the 10th and the 11th value are both
+  `1372708801` and which of the eight tied rows fill places 5 to 10 is not determined by the query.
 - **Q28 and Q37** (included to confirm the failures): plain DataFusion over the same files fails
   the same way (`octet_length` on binary; `UInt16` cast of a date string), so these two are not
   FlareDB-specific.
@@ -356,7 +379,7 @@ ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
         LifetimeExec
           LifetimeExec
             LeaseExec: files=100
-              DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dataset ...[line truncated]
+              DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123be23 ...[line truncated]
 ```
 
 #### Q02
@@ -381,7 +404,7 @@ ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
           LifetimeExec
             LifetimeExec
               LeaseExec: files=100
-                DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, User ...[line truncated]
+                DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5be37 ...[line truncated]
 ```
 
 #### Q03
@@ -403,7 +426,7 @@ ProjectionExec: expr=[sum(hits.AdvEngineID)@0 as sum(hits.AdvEngineID), count(In
         LifetimeExec
           LifetimeExec
             LeaseExec: files=100
-              DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dataset ...[line truncated]
+              DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123be23 ...[line truncated]
 ```
 
 #### Q04
@@ -423,7 +446,7 @@ AggregateExec: mode=Final, gby=[], aggr=[avg(hits.UserID)]
       LifetimeExec
         LifetimeExec
           LeaseExec: files=100
-            DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/datasets/ ...[line truncated]
+            DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123be2324 ...[line truncated]
 ```
 
 #### Q05
@@ -449,7 +472,7 @@ ProjectionExec: expr=[count(alias1)@0 as count(DISTINCT hits.UserID)]
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/d ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e1 ...[line truncated]
 ```
 
 #### Q06
@@ -475,7 +498,7 @@ ProjectionExec: expr=[count(alias1)@0 as count(DISTINCT hits.SearchPhrase)]
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/d ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e1 ...[line truncated]
 ```
 
 #### Q07
@@ -495,7 +518,7 @@ AggregateExec: mode=Final, gby=[], aggr=[min(hits.EventDate), max(hits.EventDate
       LifetimeExec
         LifetimeExec
           LeaseExec: files=100
-            DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/datasets/ ...[line truncated]
+            DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123be2324 ...[line truncated]
 ```
 
 #### Q08
@@ -522,7 +545,7 @@ SortPreservingMergeExec: [count(*)@1 DESC]
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676,  ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/2b8f26ee1f90d2ba3af627f983711ae ...[line truncated]
 ```
 
 #### Q09
@@ -551,7 +574,7 @@ SortPreservingMergeExec: [u@1 DESC], fetch=10
                   LifetimeExec
                     LifetimeExec
                       LeaseExec: files=100
-                        DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jas ...[line truncated]
+                        DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8 ...[line truncated]
 ```
 
 #### Q10
@@ -576,7 +599,7 @@ SortPreservingMergeExec: [c@2 DESC], fetch=10
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q11
@@ -607,7 +630,7 @@ SortPreservingMergeExec: [u@1 DESC], fetch=10
                     LifetimeExec
                       LifetimeExec
                         LeaseExec: files=100
-                          DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/2b8f26ee1f90d2ba3af627f983711aeb690d729f8e02218835410e9bc0bc1925.parquet:0..46195 ...[line truncated]
+                          DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/2b8f26ee1f90d2ba3af627f983711aeb690d729f8e02218835410e9bc0bc1925.parquet:0..461959701, <data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b3 ...[line truncated]
 ```
 
 #### Q12
@@ -638,7 +661,7 @@ SortPreservingMergeExec: [u@2 DESC], fetch=10
                     LifetimeExec
                       LifetimeExec
                         LeaseExec: files=100
-                          DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..39494 ...[line truncated]
+                          DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f ...[line truncated]
 ```
 
 #### Q13
@@ -665,7 +688,7 @@ SortPreservingMergeExec: [c@1 DESC], fetch=10
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676,  ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5 ...[line truncated]
 ```
 
 #### Q14
@@ -696,7 +719,7 @@ SortPreservingMergeExec: [u@1 DESC], fetch=10
                     LifetimeExec
                       LifetimeExec
                         LeaseExec: files=100
-                          DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..39494 ...[line truncated]
+                          DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/2af8bcb31830625c25e2c21d8 ...[line truncated]
 ```
 
 #### Q15
@@ -723,7 +746,7 @@ SortPreservingMergeExec: [c@2 DESC], fetch=10
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676,  ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5 ...[line truncated]
 ```
 
 #### Q16
@@ -748,7 +771,7 @@ SortPreservingMergeExec: [count(*)@1 DESC], fetch=10
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q17
@@ -773,7 +796,7 @@ SortPreservingMergeExec: [count(*)@2 DESC], fetch=10
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q18
@@ -798,7 +821,7 @@ ProjectionExec: expr=[UserID@0 as UserID, SearchPhrase@1 as SearchPhrase, count(
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q19
@@ -823,7 +846,7 @@ SortPreservingMergeExec: [count(*)@3 DESC], fetch=10
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q20
@@ -865,7 +888,7 @@ ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
           LifetimeExec
             LifetimeExec
               LeaseExec: files=100
-                DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, User ...[line truncated]
+                DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5be37 ...[line truncated]
 ```
 
 #### Q22
@@ -892,7 +915,7 @@ SortPreservingMergeExec: [c@2 DESC], fetch=10
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/2b8f26ee1f90d2ba3af627f983711aeb690d729f8e02218835410e9bc0bc1925.parquet:0..461959701,  ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/2b8f26ee1f90d2ba3af627f983711aeb690d729f8e02218835410e9bc0bc1925.parquet:0..461959701, <data-dir>/.flaredb-scan-leases/<lease>/da36b8fc44e4426fd3f77c477311e43 ...[line truncated]
 ```
 
 #### Q23
@@ -919,7 +942,7 @@ SortPreservingMergeExec: [c@3 DESC], fetch=10
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676,  ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5 ...[line truncated]
 ```
 
 #### Q24
@@ -940,7 +963,7 @@ SortPreservingMergeExec: [EventTime@4 ASC NULLS LAST], fetch=10
       LifetimeExec
         LifetimeExec
           LeaseExec: files=100
-            DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, Users/ja ...[line truncated]
+            DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5be37cbbe ...[line truncated]
 ```
 
 #### Q25
@@ -965,7 +988,7 @@ ProjectionExec: expr=[SearchPhrase@0 as SearchPhrase]
           LifetimeExec
             LifetimeExec
               LeaseExec: files=100
-                DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, User ...[line truncated]
+                DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/05b6ace15f8442ea50557375e3fbe90d316 ...[line truncated]
 ```
 
 #### Q26
@@ -986,7 +1009,7 @@ SortPreservingMergeExec: [SearchPhrase@0 ASC NULLS LAST], fetch=10
       LifetimeExec
         LifetimeExec
           LeaseExec: files=100
-            DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, Users/ja ...[line truncated]
+            DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/2b8f26ee1f90d2ba3af627f983711aeb690d729 ...[line truncated]
 ```
 
 #### Q27
@@ -1011,7 +1034,7 @@ ProjectionExec: expr=[SearchPhrase@0 as SearchPhrase]
           LifetimeExec
             LifetimeExec
               LeaseExec: files=100
-                DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, User ...[line truncated]
+                DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5be37 ...[line truncated]
 ```
 
 #### Q28
@@ -1056,7 +1079,7 @@ ProjectionExec: expr=[sum(hits.ResolutionWidth)@0 as sum(hits.ResolutionWidth), 
           LifetimeExec
             LifetimeExec
               LeaseExec: files=100
-                DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/datas ...[line truncated]
+                DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123be ...[line truncated]
 ```
 
 #### Q31
@@ -1084,7 +1107,7 @@ SortPreservingMergeExec: [c@2 DESC], fetch=10
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676,  ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb8ec5ffafc040e0fb93f1552b3f1ac9546.parquet:0..394947676, <data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5 ...[line truncated]
 ```
 
 #### Q32
@@ -1112,7 +1135,7 @@ SortPreservingMergeExec: [c@2 DESC], fetch=10
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5be37cbbeb5afff148b56eceffd9d01a94.parquet:0..430727544,  ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/efb767987c4ae882f8d67b60f5e6ea5be37cbbeb5afff148b56eceffd9d01a94.parquet:0..430727544, <data-dir>/.flaredb-scan-leases/<lease>/cefb8f2b6191cc9a65c14c4b36c96fb ...[line truncated]
 ```
 
 #### Q33
@@ -1137,7 +1160,7 @@ SortPreservingMergeExec: [c@2 DESC], fetch=10
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q34
@@ -1162,7 +1185,7 @@ SortPreservingMergeExec: [c@1 DESC], fetch=10
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q35
@@ -1187,7 +1210,7 @@ SortPreservingMergeExec: [c@2 DESC], fetch=10
             LifetimeExec
               LifetimeExec
                 LeaseExec: files=100
-                  DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/dat ...[line truncated]
+                  DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e123 ...[line truncated]
 ```
 
 #### Q36
@@ -1214,7 +1237,7 @@ SortPreservingMergeExec: [c@4 DESC], fetch=10
               LifetimeExec
                 LifetimeExec
                   LeaseExec: files=100
-                    DataSourceExec: file_groups={10 groups: [[Users/jason/datasets/clickbench/flaredb-fla218/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, Users/jason/d ...[line truncated]
+                    DataSourceExec: file_groups={10 groups: [[<data-dir>/.flaredb-scan-leases/<lease>/6cde544d5ff4bdbaf45becd4c83208fd9c2c947218a46663bf35c3cb70794221.parquet, <data-dir>/.flaredb-scan-leases/<lease>/d10ca87176a009ee22351c912b46402d588586f8c1e1 ...[line truncated]
 ```
 
 #### Q37
