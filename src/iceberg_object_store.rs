@@ -30,15 +30,15 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use futures::stream::FuturesUnordered;
 use iceberg::io::{
     FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
     StorageFactory,
 };
 use iceberg::{Error, ErrorKind, Result};
 use object_store::path::Path as ObjPath;
-use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, UploadPart};
+use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 use crate::object_storage::{ObjectStorageConfig, build_object_store};
 use crate::table_provider::object_path_for_url;
@@ -292,6 +292,18 @@ impl FileRead for ObjectStoreFileRead {
     }
 }
 
+/// The outcome of one background part upload.
+fn part_result(
+    joined: std::result::Result<object_store::Result<()>, tokio::task::JoinError>,
+) -> object_store::Result<()> {
+    joined.unwrap_or_else(|e| {
+        Err(object_store::Error::Generic {
+            store: "object store part upload",
+            source: Box::new(e),
+        })
+    })
+}
+
 /// Where a writer's upload stands.
 enum UploadState {
     /// Nothing sent yet; the object is at most one part, sent by `close` as a
@@ -300,7 +312,8 @@ enum UploadState {
     /// More than one part: a multipart upload with some parts in flight.
     Multipart {
         upload: Box<dyn MultipartUpload>,
-        in_flight: FuturesUnordered<UploadPart>,
+        /// Parts uploading in the background; dropping the set cancels them.
+        in_flight: JoinSet<object_store::Result<()>>,
     },
     /// Closed, or failed and aborted. Nothing more can be written.
     Closed,
@@ -332,7 +345,7 @@ impl ObjectStoreFileWrite {
             let upload = self.store.put_multipart(&self.key).await?;
             self.state = UploadState::Multipart {
                 upload,
-                in_flight: FuturesUnordered::new(),
+                in_flight: JoinSet::new(),
             };
         }
         let UploadState::Multipart { upload, in_flight } = &mut self.state else {
@@ -340,10 +353,10 @@ impl ObjectStoreFileWrite {
         };
         while self.buffer.len() >= WRITER_MULTIPART_THRESHOLD {
             let part = self.buffer.split_to(WRITER_MULTIPART_THRESHOLD).freeze();
-            in_flight.push(upload.put_part(part.into()));
+            in_flight.spawn(upload.put_part(part.into()));
             while in_flight.len() >= MAX_PARTS_IN_FLIGHT {
-                if let Some(result) = in_flight.next().await {
-                    result?;
+                if let Some(result) = in_flight.join_next().await {
+                    part_result(result)?;
                 }
             }
         }
@@ -361,10 +374,10 @@ impl ObjectStoreFileWrite {
             UploadState::Multipart { upload, in_flight } => {
                 if !self.buffer.is_empty() {
                     let part = std::mem::take(&mut self.buffer).freeze();
-                    in_flight.push(upload.put_part(part.into()));
+                    in_flight.spawn(upload.put_part(part.into()));
                 }
-                while let Some(result) = in_flight.next().await {
-                    result?;
+                while let Some(result) = in_flight.join_next().await {
+                    part_result(result)?;
                 }
                 upload.complete().await?;
             }
@@ -373,7 +386,7 @@ impl ObjectStoreFileWrite {
         Ok(())
     }
 
-    /// Give up on the upload after `source` failed: wait for the parts still in
+    /// Give up on the upload after `source` failed: cancel the parts still in
     /// flight, abort the multipart upload, and report both failures.
     async fn fail(&mut self, what: &str, source: object_store::Error) -> Error {
         self.buffer.clear();
@@ -382,7 +395,7 @@ impl ObjectStoreFileWrite {
                 mut upload,
                 mut in_flight,
             } => {
-                while in_flight.next().await.is_some() {}
+                in_flight.shutdown().await;
                 upload.abort().await.err()
             }
             UploadState::Buffering | UploadState::Closed => None,
@@ -824,6 +837,8 @@ mod tests {
         fail_complete: std::sync::atomic::AtomicBool,
         fail_abort: std::sync::atomic::AtomicBool,
         started: std::sync::atomic::AtomicUsize,
+        /// Part futures that have been polled at least once.
+        parts_polled: Arc<std::sync::atomic::AtomicUsize>,
         finished: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -836,6 +851,7 @@ mod tests {
                 fail_complete: false.into(),
                 fail_abort: false.into(),
                 started: 0.into(),
+                parts_polled: Arc::new(0.into()),
                 finished: Arc::new(0.into()),
             })
         }
@@ -873,12 +889,18 @@ mod tests {
 
     #[async_trait]
     impl MultipartUpload for FaultyUpload {
-        fn put_part(&mut self, data: object_store::PutPayload) -> UploadPart {
+        fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
             use std::sync::atomic::Ordering::SeqCst;
             if self.store.fail_part.load(SeqCst) {
                 return Box::pin(async { Err(injected("part")) });
             }
-            self.inner.put_part(data)
+            // Lazy, like S3's: nothing happens until the future is first polled.
+            let polled = Arc::clone(&self.store.parts_polled);
+            let part = self.inner.put_part(data);
+            Box::pin(async move {
+                polled.fetch_add(1, SeqCst);
+                part.await
+            })
         }
 
         async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
@@ -1088,5 +1110,33 @@ mod tests {
             "{text}"
         );
         assert_eq!(faulty.open_uploads(), 1, "the upload really is left open");
+    }
+
+    #[tokio::test]
+    async fn queued_parts_upload_in_the_background_without_waiting_for_more_writes() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (storage, faulty) = faulty_storage();
+        let path = url("ios-faulty", "f/background.bin");
+        let mut writer = storage.writer(&path).await.unwrap();
+        // Three full parts and a byte: three parts are queued, fewer than the
+        // in-flight window, so nothing forces them to be awaited.
+        writer
+            .write(Bytes::from(vec![3u8; WRITER_MULTIPART_THRESHOLD * 3 + 1]))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            faulty.parts_polled.load(SeqCst),
+            3,
+            "every queued part has started before close"
+        );
+        writer.close().await.unwrap();
+        assert_eq!(faulty.parts_polled.load(SeqCst), 4);
+        assert_eq!(
+            storage.metadata(&path).await.unwrap().size,
+            (WRITER_MULTIPART_THRESHOLD * 3 + 1) as u64
+        );
     }
 }

@@ -83,8 +83,9 @@ cargo test --test iceberg_attach_e2e -- --ignored --nocapture
 
 A file catalog can use an `s3://bucket/prefix` warehouse; table data and Iceberg
 metadata then go through FlareDB's own object store. A large file is uploaded as a
-multipart upload, and an upload that is never finished (the process crashed
-mid-seal) stays on S3 as an invisible but billed incomplete multipart upload. Set
+multipart upload, and an upload that is never finished (a seal that fails or is
+cancelled mid-file and drops its writer, or a crash) stays on S3 as an invisible
+but billed incomplete multipart upload. Set
 the bucket's standard lifecycle rule that aborts incomplete multipart uploads after
 a few days (`AbortIncompleteMultipartUpload`).
 
