@@ -296,3 +296,31 @@ fn a_value_that_does_not_fit_its_column_skips_only_that_row() {
     assert_eq!(errors, 5);
     assert_eq!(batch.num_rows(), 2);
 }
+
+/// A table loaded from Parquet has `Utf8View` strings; a star-tree on such a
+/// dimension serves equality and IN like it does for `Utf8`.
+#[tokio::test]
+async fn utf8_view_star_tree_dimension_serves_equality_and_in() {
+    let scratch = TempDir::new().unwrap();
+    let sealed = seal(0..ROWS, scratch.path()).await;
+    let mut config = star_tree_config();
+    config.dimensions_split_order = vec!["label".to_owned(), "region".to_owned()];
+    let harness = OptimizationTestHarness::builder()
+        .table("t", "")
+        .source_file(sealed)
+        .star_tree_config(config)
+        .build()
+        .await;
+    let oracle = oracle(scratch.path()).await;
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE label = 'b'",
+        "SELECT COUNT(*) FROM t WHERE label IN ('a', 'c')",
+        "SELECT COUNT(*) FROM t WHERE label != 'a'",
+        "SELECT label, COUNT(*) FROM t GROUP BY label",
+    ] {
+        harness.assert_uses_index(sql).await;
+        let expected = oracle_rows(&oracle, sql).await;
+        assert!(!expected.1.is_empty(), "vacuous query: {sql}");
+        assert_eq!(oracle_rows(&harness.ctx, sql).await, expected, "{sql}");
+    }
+}
