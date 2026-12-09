@@ -803,32 +803,43 @@ impl SegmentQueryExec {
         // columns in the same order but with different field names
         // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
         // string types (Utf8 vs Utf8View). Align all batches to the first
-        // non-empty names/types, merging original field nullability, so
+        // non-empty names/types (group columns to the plan's declared types;
+        // a cast that fails is an error), merging original field nullability, so
         // concat_batches in reaggregate succeeds without rejecting NULL partials.
         let batch_count = per_segment_batches.len();
         let cpu_request = self.request.clone();
+        let plan_schema = Arc::clone(&self.schema);
+        let group_columns = self.request.group_by.len();
         let (final_batch, normalize_us, reagg_us, hll_us) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let t_normalize = std::time::Instant::now();
-                if let Some(canonical_schema) = Self::partial_state_schema(&per_segment_batches) {
+                if let Some(canonical_schema) =
+                    Self::partial_state_schema(&per_segment_batches, &plan_schema, group_columns)
+                {
                     for batch in &mut per_segment_batches {
                         if batch.schema() != canonical_schema
                             && batch.num_columns() == canonical_schema.fields().len()
                         {
-                            let columns: Vec<_> = batch
+                            let columns = batch
                                 .columns()
                                 .iter()
                                 .enumerate()
                                 .map(|(i, col)| {
                                     let target_type = canonical_schema.field(i).data_type();
                                     if col.data_type() == target_type {
-                                        Arc::clone(col)
+                                        Ok(Arc::clone(col))
                                     } else {
                                         datafusion::arrow::compute::cast(col.as_ref(), target_type)
-                                            .unwrap_or_else(|_| Arc::clone(col))
+                                            .map_err(|e| {
+                                                DataFusionError::Execution(format!(
+                                                    "cannot align column {} ({} to {target_type}): {e}",
+                                                    canonical_schema.field(i).name(),
+                                                    col.data_type()
+                                                ))
+                                            })
                                     }
                                 })
-                                .collect();
+                                .collect::<Result<Vec<_>>>()?;
                             *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns)
                                 .map_err(|e| {
                                 DataFusionError::Execution(format!(
@@ -903,38 +914,8 @@ impl SegmentQueryExec {
             })?;
         }
 
-        // Re-aggregation keys group columns as `Utf8`; the plan's schema keeps
-        // the table's own string type (`Utf8View` for a table loaded from
-        // Parquet), so give each column the type the plan declared.
-        let final_batch = Self::conform_to_schema(final_batch, &self.schema)?;
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
         Ok(Box::pin(stream))
-    }
-
-    /// `batch` with each column cast to the type `schema` declares for it.
-    fn conform_to_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-        if batch.num_columns() != schema.fields().len()
-            || batch
-                .columns()
-                .iter()
-                .zip(schema.fields())
-                .all(|(column, field)| column.data_type() == field.data_type())
-        {
-            return Ok(batch);
-        }
-        let columns = batch
-            .columns()
-            .iter()
-            .zip(schema.fields())
-            .map(|(column, field)| {
-                if column.data_type() == field.data_type() {
-                    Ok(Arc::clone(column))
-                } else {
-                    datafusion::arrow::compute::cast(column.as_ref(), field.data_type())
-                }
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
     }
 
     async fn prune_segments(
@@ -1082,18 +1063,32 @@ impl SegmentQueryExec {
 
     /// Indexed states can be nonnullable while another worker's legal SUM,
     /// MIN or MAX partial is NULL. Preserve that original input nullability.
-    fn partial_state_schema(batches: &[RecordBatch]) -> Option<SchemaRef> {
+    fn partial_state_schema(
+        batches: &[RecordBatch],
+        plan_schema: &SchemaRef,
+        group_columns: usize,
+    ) -> Option<SchemaRef> {
         let first = batches.iter().find(|batch| batch.num_rows() > 0)?.schema();
         let fields: Vec<_> = first
             .fields()
             .iter()
             .enumerate()
             .map(|(index, field)| {
+                // A group column has the type the plan declares for it (the
+                // table's own string type); the rest align to the first batch.
+                let field = if index < group_columns && index < plan_schema.fields().len() {
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(plan_schema.field(index).data_type().clone())
+                } else {
+                    field.as_ref().clone()
+                };
                 let nullable = batches.iter().any(|batch| {
                     batch.num_columns() == first.fields().len()
                         && batch.schema().field(index).is_nullable()
                 });
-                Arc::new(field.as_ref().clone().with_nullable(nullable))
+                Arc::new(field.with_nullable(nullable))
             })
             .collect();
         Some(Arc::new(

@@ -620,8 +620,8 @@ fn build_list_column(
                 _ => builder.append_null(),
             },
         ),
-        // Validation skipped every row that references this column, so no valid
-        // row remains: a zero-length array of the right type (as `build_column`
+        // Validation skipped every row (the schema has this column, so every
+        // row references it), so no valid row remains: a zero-length array of the right type (as `build_column`
         // does for an unsupported scalar type).
         _ => new_empty_array(&DataType::List(Arc::clone(inner_field))),
     }
