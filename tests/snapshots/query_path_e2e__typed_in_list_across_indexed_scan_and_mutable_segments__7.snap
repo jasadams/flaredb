@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(*) FROM t WHERE label = 'a' AND region IN (10, 9)"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=3, group_by=[], aggregates=1

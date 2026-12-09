@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT region, COUNT(*) FROM t WHERE region NOT IN (7) GROUP BY region"
+expression: text
+---
+ProjectionExec: expr=[region@0 as region, count(Int64(1))@1 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=2, group_by=[region], aggregates=1

@@ -3329,7 +3329,10 @@ impl Segment for MutableSegment {
         if request.predicates.is_empty() {
             return None;
         }
-        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
+        if !request.range_predicates.is_empty()
+            || !request.in_predicates.is_empty()
+            || !request.exclusion_predicates.is_empty()
+        {
             return None;
         }
 
@@ -3416,6 +3419,7 @@ impl Segment for MutableSegment {
         //    predicates; ranges and exclusions fall through (can't prune).
         if request.predicates.is_empty()
             || !request.range_predicates.is_empty()
+            || !request.in_predicates.is_empty()
             || !request.exclusion_predicates.is_empty()
         {
             return false;
@@ -3492,6 +3496,9 @@ impl<'a> EmitClassifier<'a> {
     fn from_request(request: &'a AggregationRequest) -> Self {
         let mut keep_utf8 = HashSet::new();
         for p in &request.range_predicates {
+            keep_utf8.insert(p.column.as_str());
+        }
+        for p in &request.in_predicates {
             keep_utf8.insert(p.column.as_str());
         }
         for p in &request.exclusion_predicates {
@@ -3851,24 +3858,6 @@ impl MutableSegment {
         let table_us = 0u128;
 
         let t0 = Instant::now();
-        for predicate in &request.predicates {
-            // If the column was emitted as Int32 dict IDs, translate the literal
-            // to its dict ID and filter on the integer; a value absent from this
-            // segment's dictionary maps to -1, which matches no row.
-            let filter_expr = if let Some(values) = values_map.get(&predicate.column) {
-                let id = dict_id_of(values, &predicate.value)?;
-                col(&predicate.column).eq(lit(id))
-            } else {
-                col(&predicate.column).eq(lit(&predicate.value))
-            };
-            df = df.filter(filter_expr).with_context(|| {
-                format!(
-                    "failed to apply filter: {} = '{}'",
-                    predicate.column, predicate.value
-                )
-            })?;
-        }
-
         // Apply range predicates as filters, typed to the snapshot column's
         // type (raw timestamp bounds arrive as epoch-millisecond strings).
         // Range predicate columns are always emitted in their table-schema
@@ -3887,20 +3876,27 @@ impl MutableSegment {
             }
         }
 
-        // Apply exclusion predicates as filters. Exclusion columns are
-        // emitted as Utf8 (never Int32 dict IDs), so string comparison is
-        // valid here.
-        for ep in &request.exclusion_predicates {
-            for value in &ep.values {
-                df = df
-                    .filter(col(&ep.column).not_eq(lit(value.as_str())))
-                    .with_context(|| {
-                        format!(
-                            "failed to apply exclusion filter: {} != '{}'",
-                            ep.column, value
-                        )
-                    })?;
-            }
+        // Equality, IN and exclusion predicates. IN and exclusion columns are
+        // emitted in their table-schema type (never Int32 dict IDs); a column
+        // emitted as dictionary IDs filters an equality on the ID instead, and
+        // a value absent from this segment's dictionary maps to -1 (no row).
+        for filter in crate::segment_query::typed_set_filters(
+            &batch_schema,
+            request,
+            &|name| col(name),
+            &|predicate| {
+                values_map
+                    .get(&predicate.column)
+                    .map(|values| {
+                        dict_id_of(values, &predicate.value)
+                            .map(|id| col(&predicate.column).eq(lit(id)))
+                    })
+                    .transpose()
+            },
+        )? {
+            df = df
+                .filter(filter)
+                .context("failed to apply a predicate filter")?;
         }
         let filter_us = t0.elapsed().as_micros();
 
@@ -4291,6 +4287,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -4359,6 +4356,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("COUNT(*) query should succeed");
@@ -4399,6 +4397,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -4441,6 +4440,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         let result = seg.query(&request).expect("query should succeed");
         assert_eq!(
@@ -4477,6 +4477,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -4553,6 +4554,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         let result = seg.query(&request).expect("hll query");
 
@@ -4625,6 +4627,7 @@ mod tests {
                 column: "country".to_owned(),
                 values: vec!["US".to_owned()],
             }],
+            in_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -4686,6 +4689,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         let result = seg.query(&request).expect("hll query");
 
@@ -4721,6 +4725,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -4735,6 +4740,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -5306,6 +5312,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // Warm up
@@ -5578,6 +5585,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let filter = seg
@@ -5623,6 +5631,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let filter = seg
@@ -5665,6 +5674,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -5705,6 +5715,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let filter = seg
@@ -5784,6 +5795,7 @@ mod tests {
                 upper_inclusive,
             }],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -5927,6 +5939,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let filter = seg
@@ -5959,6 +5972,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -5982,6 +5996,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -6342,6 +6357,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -6928,6 +6944,7 @@ mod managed_tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
     #[test]

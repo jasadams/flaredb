@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT label, SUM(amount) FROM t WHERE is_mobile IN (true) GROUP BY label"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[label@0 as label], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([label@0], 4), input_partitions=4
+    AggregateExec: mode=Partial, gby=[label@0 as label], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[label, amount], file_type=parquet, predicate=is_mobile@1 AND is_mobile@1, pruning_predicate=(is_mobile_min@0 OR is_mobile_max@1) AND (is_mobile_min@0 OR is_mobile_max@1), required_guarantees=[]

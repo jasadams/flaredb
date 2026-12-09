@@ -1,0 +1,15 @@
+---
+source: tests/common/mod.rs
+description: "SELECT region, COUNT(*) FROM t WHERE region NOT IN (7) GROUP BY region"
+expression: text
+---
+ProjectionExec: expr=[region@0 as region, count(Int64(1))@1 as count(*)]
+  AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([region@0], 4), input_partitions=4
+      AggregateExec: mode=Partial, gby=[region@0 as region], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+          UnionExec
+            LeaseExec: files=1
+              DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[region], file_type=parquet, predicate=region@0 != 7 AND region@0 != 7, pruning_predicate=region_null_count@2 != row_count@3 AND (region_min@0 != 7 OR 7 != region_max@1) AND region_null_count@2 != row_count@3 AND (region_min@0 != 7 OR 7 != region_max@1), required_guarantees=[region not in (7)]
+            FilterExec: region@0 != 7
+              DataSourceExec: partitions=1, partition_sizes=[1]

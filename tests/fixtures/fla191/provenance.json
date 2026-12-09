@@ -1,4 +1,5 @@
 {
+  "format_conversion": "FLA-220 bumped the star-tree file format to version 6 (a type tag byte and a NULL flag byte after each dimension name, and the two header offsets shifted by twice the dimension count). The idx artifact in this directory was converted mechanically from version 5; its aggregate states are the original pre-FLA-191 bytes and were not regenerated.",
   "purpose": "Genuine legacy artifacts emitted by the pre-FLA-191 builders, before any COUNT semantics or format changes. Do not regenerate with corrected builders.",
   "base_commit": "902278c1aed387a4a2c01ddb4103e5d56afe0f86",
   "generation_command": "scripts/dev-build cargo +1.98.0 test --locked --test query_path_e2e fla191_generate_genuine_pre_fix_artifacts -- --nocapture",
@@ -33,7 +34,7 @@
   "artifact_sha256": {
     "config.json": "09a7d5529ec5026dd8efcffa6456df8fdb5f404d2f4350c074f13f2f74235616",
     "hot.csv": "f488fe85173ca4e355f3e3be861457a60da6ee2b804f191c0970cea13b97f601",
-    "legacy-star-tree.idx": "ce6de8b5e6d37c456d6db9e6794e51d41af7b655413cc14e7c19c1b17ae7e971",
+    "legacy-star-tree.idx": "e240836b9cb7b6a4065e2ec721233187c92f7fcac4454a59938e72362dd31d3d",
     "raw.parquet": "9755805b122f3a019666805e5344ec1902c66e525999545e9619d9b3f7fc26a3",
     "sealed.csv": "4854ad9c96e577faae1e3b4d953712ad3e2f465484c7223c4ffd0dd66391392e"
   }

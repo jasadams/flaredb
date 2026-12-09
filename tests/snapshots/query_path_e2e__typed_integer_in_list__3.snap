@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(amount) FROM t WHERE region IN (10, -5, 424242)"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=(region@0 = 10 OR region@0 = -5 OR region@0 = 424242) AND (region@0 = 10 OR region@0 = -5 OR region@0 = 424242), pruning_predicate=(region_null_count@2 != row_count@3 AND region_min@0 <= 10 AND 10 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= -5 AND -5 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 424242 AND 424242 <= region_max@1) AND (region_null_count@2 != row_count@3 AND region_min@0 <= 10 AND 10 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= -5 AND -5 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 424242 AND 424242 <= region_max@1), required_guarantees=[region in (-5, 10, 424242)]

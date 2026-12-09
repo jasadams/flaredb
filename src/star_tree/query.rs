@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{ArrayRef, BinaryArray, Float64Array, Int64Array, StringArray};
+use datafusion::arrow::array::{ArrayRef, BinaryArray, Float64Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
@@ -52,6 +52,17 @@ pub struct DimensionExclusionPredicate {
     pub values: Vec<String>,
 }
 
+/// An inclusion predicate on a dimension: `dimension IN (v1, v2, ...)`.
+///
+/// Values are the text form of literals of the dimension's type; the
+/// querier parses each once against the dimension's dictionary. A value that
+/// is not in the dictionary matches nothing.
+#[derive(Debug, Clone)]
+pub struct DimensionInPredicate {
+    pub dimension: String,
+    pub values: Vec<String>,
+}
+
 /// Queries a deserialized [`StarTreeIndex`] using tree traversal to return
 /// pre-computed aggregation results.
 ///
@@ -91,6 +102,7 @@ impl<'a> StarTreeQuerier<'a> {
     ///
     /// - `predicates`: Equality filters on dimension columns (WHERE clauses).
     /// - `range_predicates`: Range filters on dimension columns.
+    /// - `in_predicates`: Inclusion filters (IN) on dimension columns.
     /// - `exclusion_predicates`: Exclusion filters (NOT IN / !=) on dimension columns.
     /// - `group_by`: Dimension columns to group results by.
     /// - `agg_funcs`: `(column_name, function)` pairs specifying which
@@ -100,7 +112,8 @@ impl<'a> StarTreeQuerier<'a> {
     /// # Returns
     ///
     /// A `RecordBatch` with:
-    /// - One `Utf8` column per `group_by` dimension (decoded from dictionary)
+    /// - One column per `group_by` dimension, in the dimension's own Arrow type
+    ///   (decoded from its dictionary)
     /// - One metric column per `agg_funcs` entry (Int64 or Float64)
     /// - If no `group_by`: a single row with just the metric columns
     ///
@@ -116,6 +129,7 @@ impl<'a> StarTreeQuerier<'a> {
         &self,
         predicates: &[DimensionPredicate],
         range_predicates: &[DimensionRangePredicate],
+        in_predicates: &[DimensionInPredicate],
         exclusion_predicates: &[DimensionExclusionPredicate],
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
@@ -133,26 +147,23 @@ impl<'a> StarTreeQuerier<'a> {
         let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
 
-        let Some(resolved_predicates) = self.resolve_predicates(predicates, num_dimensions)? else {
+        // Every predicate on a dimension is combined into ONE constraint
+        // (equality, else IN/exclusion set, else range) before traversal,
+        // because traversal applies a single constraint per dimension.
+        let Some(Constraints {
+            equalities: resolved_predicates,
+            ranges: resolved_ranges,
+            sets: resolved_sets,
+        }) = self.resolve_constraints(
+            predicates,
+            range_predicates,
+            in_predicates,
+            exclusion_predicates,
+            num_dimensions,
+        )?
+        else {
             return self.empty_result(group_by, agg_funcs);
         };
-
-        let resolved_ranges = self.resolve_range_predicates(range_predicates, num_dimensions)?;
-        // If resolve returned empty vec for a non-empty input, range is unsatisfiable.
-        if !range_predicates.is_empty() && resolved_ranges.is_empty() {
-            return self.empty_result(group_by, agg_funcs);
-        }
-
-        let resolved_exclusions =
-            self.resolve_exclusion_predicates(exclusion_predicates, num_dimensions)?;
-        // If any exclusion predicate has zero matching dict IDs, the
-        // exclusion eliminates ALL values — query is unsatisfiable.
-        if resolved_exclusions
-            .iter()
-            .any(|ep| ep.matching_dict_ids.is_empty())
-        {
-            return self.empty_result(group_by, agg_funcs);
-        }
 
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
@@ -164,7 +175,7 @@ impl<'a> StarTreeQuerier<'a> {
         let ctx = TraversalContext {
             predicates: &resolved_predicates,
             range_predicates: &resolved_ranges,
-            exclusion_predicates: &resolved_exclusions,
+            set_predicates: &resolved_sets,
             group_by_dims: &resolved_group_by,
         };
         let mut collected = Vec::new();
@@ -217,7 +228,7 @@ impl<'a> StarTreeQuerier<'a> {
 
         for pred in predicates {
             let dim_idx = self.find_dimension_index(&pred.dimension, num_dimensions)?;
-            let Some(encoded_value) = self.index.dictionaries[dim_idx].encode(&pred.value) else {
+            let Some(encoded_value) = self.index.dictionaries[dim_idx].lookup(&pred.value)? else {
                 return Ok(None);
             };
 
@@ -233,95 +244,95 @@ impl<'a> StarTreeQuerier<'a> {
     /// Resolve range predicates to contiguous dictionary ID ranges using
     /// binary search on the sorted dimension dictionaries.
     ///
-    /// Returns an empty `Vec` if any range predicate resolves to an empty
-    /// range (no values match), signalling the query is unsatisfiable.
-    #[allow(clippy::option_if_let_else)]
+    /// Returns `None` if any range predicate resolves to an empty range (no
+    /// values match), signalling the query is unsatisfiable.
     fn resolve_range_predicates(
         &self,
         range_predicates: &[DimensionRangePredicate],
         num_dimensions: usize,
-    ) -> Result<Vec<ResolvedRangePredicate>> {
+    ) -> Result<Option<Vec<ResolvedRangePredicate>>> {
         let mut resolved = Vec::with_capacity(range_predicates.len());
 
         for rp in range_predicates {
             let dim_idx = self.find_dimension_index(&rp.dimension, num_dimensions)?;
             let dict = &self.index.dictionaries[dim_idx];
-            let values = dict.values();
 
-            // Binary search for lower bound.
-            let start = match &rp.lower {
-                Some(lower) => {
-                    let pos = values.partition_point(|v| v.as_str() < lower.as_str());
-                    if rp.lower_inclusive {
-                        pos
-                    } else {
-                        // Exclusive: skip the exact match if present.
-                        if pos < values.len() && values[pos] == *lower {
-                            pos + 1
-                        } else {
-                            pos
-                        }
-                    }
-                }
-                None => 0,
-            };
-
-            // Binary search for upper bound.
-            let end = match &rp.upper {
-                Some(upper) => {
-                    if rp.upper_inclusive {
-                        // partition_point gives first > upper, which is our exclusive end.
-                        values.partition_point(|v| v.as_str() <= upper.as_str())
-                    } else {
-                        // Exclusive: stop before the exact match.
-                        values.partition_point(|v| v.as_str() < upper.as_str())
-                    }
-                }
-                None => values.len(),
-            };
-
-            if start >= end {
-                // Empty range — no values match. Return empty vec which
-                // will produce an empty result (same as equality predicate
-                // not found in dictionary).
-                return Ok(vec![]);
+            let range = dict.resolve_range(
+                rp.lower.as_deref().map(|v| (v, rp.lower_inclusive)),
+                rp.upper.as_deref().map(|v| (v, rp.upper_inclusive)),
+            )?;
+            if range.is_empty() {
+                return Ok(None);
             }
 
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             resolved.push(ResolvedRangePredicate {
                 dimension_idx: dim_idx,
-                start_dict_id: start as i32,
-                end_dict_id: end as i32,
+                start_dict_id: i32::try_from(range.start)?,
+                end_dict_id: i32::try_from(range.end)?,
             });
         }
 
-        Ok(resolved)
+        Ok(Some(resolved))
     }
 
-    /// Resolve exclusion predicates to sets of matching dict IDs.
+    /// Resolve every predicate and combine those on the same dimension.
+    /// `None` means no row can match.
+    fn resolve_constraints(
+        &self,
+        predicates: &[DimensionPredicate],
+        range_predicates: &[DimensionRangePredicate],
+        in_predicates: &[DimensionInPredicate],
+        exclusion_predicates: &[DimensionExclusionPredicate],
+        num_dimensions: usize,
+    ) -> Result<Option<Constraints>> {
+        let Some(equalities) = self.resolve_predicates(predicates, num_dimensions)? else {
+            return Ok(None);
+        };
+        let Some(ranges) = self.resolve_range_predicates(range_predicates, num_dimensions)? else {
+            return Ok(None);
+        };
+        let sets =
+            self.resolve_set_predicates(in_predicates, exclusion_predicates, num_dimensions)?;
+        Ok(Constraints::combine(equalities, ranges, sets))
+    }
+
+    /// Resolve IN and exclusion predicates to sets of matching dict IDs.
+    ///
+    /// An IN predicate's set is the dict IDs of its values that exist in the
+    /// dictionary. Predicates on the same dimension are merged by
+    /// intersection (AND semantics), so IN and NOT IN on one dimension work.
     ///
     /// For each exclusion predicate, builds the set of excluded dict IDs
     /// from the dimension's dictionary, then computes the complement
     /// (all dict IDs minus excluded ones) as the "matching" set.
     /// Multiple predicates on the same dimension are merged by
     /// intersecting their matching sets (AND semantics).
-    fn resolve_exclusion_predicates(
+    fn resolve_set_predicates(
         &self,
+        in_predicates: &[DimensionInPredicate],
         exclusions: &[DimensionExclusionPredicate],
         num_dimensions: usize,
-    ) -> Result<Vec<ResolvedExclusionPredicate>> {
+    ) -> Result<Vec<ResolvedSetPredicate>> {
         let mut by_dim: HashMap<usize, HashSet<i32>> = HashMap::new();
+
+        for ip in in_predicates {
+            let dim_idx = self.find_dimension_index(&ip.dimension, num_dimensions)?;
+            let dict = &self.index.dictionaries[dim_idx];
+            let matching = dict_ids(dict, &ip.values)?;
+            by_dim
+                .entry(dim_idx)
+                .and_modify(|existing| {
+                    *existing = existing.intersection(&matching).copied().collect();
+                })
+                .or_insert(matching);
+        }
 
         for ep in exclusions {
             let dim_idx = self.find_dimension_index(&ep.dimension, num_dimensions)?;
             let dict = &self.index.dictionaries[dim_idx];
 
-            let excluded_ids: HashSet<i32> =
-                ep.values.iter().filter_map(|v| dict.encode(v)).collect();
-
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let matching: HashSet<i32> = (0..dict.len())
-                .map(|i| i as i32)
+            let excluded_ids = dict_ids(dict, &ep.values)?;
+            let matching: HashSet<i32> = (0..i32::try_from(dict.len())?)
                 .filter(|id| !excluded_ids.contains(id))
                 .collect();
 
@@ -335,12 +346,10 @@ impl<'a> StarTreeQuerier<'a> {
 
         Ok(by_dim
             .into_iter()
-            .map(
-                |(dimension_idx, matching_dict_ids)| ResolvedExclusionPredicate {
-                    dimension_idx,
-                    matching_dict_ids,
-                },
-            )
+            .map(|(dimension_idx, matching_dict_ids)| ResolvedSetPredicate {
+                dimension_idx,
+                matching_dict_ids,
+            })
             .collect())
     }
 
@@ -512,7 +521,7 @@ impl<'a> StarTreeQuerier<'a> {
                     .iter()
                     .any(|rp| rp.dimension_idx >= next_dim)
                 || ctx
-                    .exclusion_predicates
+                    .set_predicates
                     .iter()
                     .any(|ep| ep.dimension_idx >= next_dim);
 
@@ -554,7 +563,7 @@ impl<'a> StarTreeQuerier<'a> {
                 .iter()
                 .all(|rp| rp.dimension_idx < child_dim_level)
             && ctx
-                .exclusion_predicates
+                .set_predicates
                 .iter()
                 .all(|ep| ep.dimension_idx < child_dim_level);
         if all_resolved {
@@ -574,7 +583,7 @@ impl<'a> StarTreeQuerier<'a> {
             .iter()
             .find(|rp| rp.dimension_idx == child_dim_level);
         let exclusion_for_dim = ctx
-            .exclusion_predicates
+            .set_predicates
             .iter()
             .find(|ep| ep.dimension_idx == child_dim_level);
         let is_group_by = ctx.group_by_dims.contains(&child_dim_level);
@@ -659,7 +668,7 @@ impl<'a> StarTreeQuerier<'a> {
                     .iter()
                     .any(|rp| rp.dimension_idx == child_dim_level)
                 || ctx
-                    .exclusion_predicates
+                    .set_predicates
                     .iter()
                     .any(|ep| ep.dimension_idx == child_dim_level)
                 || ctx.group_by_dims.contains(&child_dim_level);
@@ -854,8 +863,8 @@ impl<'a> StarTreeQuerier<'a> {
             .filter(|rp| rp.dimension_idx >= next_dim)
             .collect();
 
-        let remaining_exclusions: Vec<&ResolvedExclusionPredicate> = ctx
-            .exclusion_predicates
+        let remaining_exclusions: Vec<&ResolvedSetPredicate> = ctx
+            .set_predicates
             .iter()
             .filter(|ep| ep.dimension_idx >= next_dim)
             .collect();
@@ -972,29 +981,19 @@ impl<'a> StarTreeQuerier<'a> {
         let mut sorted_groups: Vec<&GroupAccumulator> = groups.values().collect();
         sorted_groups.sort_by(|a, b| a.dim_key.cmp(&b.dim_key));
 
-        let num_output = sorted_groups.len();
         let mut fields: Vec<Field> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
         for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
-            let dim_name = self.index.dictionaries[dim_idx].column_name();
-            fields.push(Field::new(dim_name, DataType::Utf8, false));
-
-            let mut values: Vec<String> = Vec::with_capacity(num_output);
-            for acc in &sorted_groups {
-                let decoded = self.index.dictionaries[dim_idx]
-                    .decode(acc.dim_key[key_pos])
-                    .with_context(|| {
-                        format!(
-                            "failed to decode value {} for dimension '{dim_name}'",
-                            acc.dim_key[key_pos]
-                        )
-                    })?;
-                values.push(decoded.to_owned());
-            }
-            columns.push(Arc::new(StringArray::from(values)));
+            let dict = &self.index.dictionaries[dim_idx];
+            fields.push(Field::new(
+                dict.column_name(),
+                dict.data_type(),
+                dict.has_null(),
+            ));
+            columns.push(dict.decode_array(sorted_groups.iter().map(|acc| acc.dim_key[key_pos]))?);
         }
 
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
@@ -1048,27 +1047,19 @@ impl<'a> StarTreeQuerier<'a> {
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
     ) -> Result<RecordBatch> {
-        let num_rows = rows.len();
         let mut fields: Vec<Field> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
         for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
-            let dim_name = self.index.dictionaries[dim_idx].column_name();
-            fields.push(Field::new(dim_name, DataType::Utf8, false));
-
-            let mut values: Vec<String> = Vec::with_capacity(num_rows);
-            for &(_, key) in rows {
-                let encoded = key[key_pos];
-                let decoded = self.index.dictionaries[dim_idx]
-                    .decode(encoded)
-                    .with_context(|| {
-                        format!("failed to decode value {encoded} for dimension '{dim_name}'")
-                    })?;
-                values.push(decoded.to_owned());
-            }
-            columns.push(Arc::new(StringArray::from(values)));
+            let dict = &self.index.dictionaries[dim_idx];
+            fields.push(Field::new(
+                dict.column_name(),
+                dict.data_type(),
+                dict.has_null(),
+            ));
+            columns.push(dict.decode_array(rows.iter().map(|&(_, key)| key[key_pos]))?);
         }
 
         for rm in resolved_metrics {
@@ -1293,8 +1284,126 @@ impl GroupAccumulator {
 struct TraversalContext<'a> {
     predicates: &'a [ResolvedPredicate],
     range_predicates: &'a [ResolvedRangePredicate],
-    exclusion_predicates: &'a [ResolvedExclusionPredicate],
+    set_predicates: &'a [ResolvedSetPredicate],
     group_by_dims: &'a [usize],
+}
+
+/// The IDs of the literals that are in the dictionary. A literal that is
+/// well-formed but absent matches nothing; a malformed one is an error.
+fn dict_ids(
+    dict: &super::dictionary::DimensionDictionary,
+    values: &[String],
+) -> Result<HashSet<i32>> {
+    let mut ids = HashSet::with_capacity(values.len());
+    for value in values {
+        if let Some(id) = dict.lookup(value)? {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// A query's constraints after combining all predicates on each dimension:
+/// every dimension has at most one equality, range or set.
+struct Constraints {
+    equalities: Vec<ResolvedPredicate>,
+    ranges: Vec<ResolvedRangePredicate>,
+    sets: Vec<ResolvedSetPredicate>,
+}
+
+impl Constraints {
+    /// Intersect everything said about each dimension: an equality must lie
+    /// in the dimension's range and set; a set is narrowed to the range; with
+    /// neither, the (intersected) range stands alone. `None` if some dimension
+    /// ends up with no matching ID.
+    fn combine(
+        equalities: Vec<ResolvedPredicate>,
+        ranges: Vec<ResolvedRangePredicate>,
+        sets: Vec<ResolvedSetPredicate>,
+    ) -> Option<Self> {
+        #[derive(Default)]
+        struct PerDimension {
+            equality: Option<i32>,
+            range: Option<(i32, i32)>,
+            set: Option<HashSet<i32>>,
+        }
+        let mut by_dim: std::collections::BTreeMap<usize, PerDimension> =
+            std::collections::BTreeMap::new();
+
+        for eq in equalities {
+            let slot = by_dim.entry(eq.dimension_idx).or_default();
+            if slot
+                .equality
+                .is_some_and(|existing| existing != eq.encoded_value)
+            {
+                return None;
+            }
+            slot.equality = Some(eq.encoded_value);
+        }
+        for range in ranges {
+            let slot = by_dim.entry(range.dimension_idx).or_default();
+            let (start, end) = slot
+                .range
+                .map_or((range.start_dict_id, range.end_dict_id), |(start, end)| {
+                    (start.max(range.start_dict_id), end.min(range.end_dict_id))
+                });
+            if start >= end {
+                return None;
+            }
+            slot.range = Some((start, end));
+        }
+        for set in sets {
+            let slot = by_dim.entry(set.dimension_idx).or_default();
+            slot.set = Some(match slot.set.take() {
+                None => set.matching_dict_ids,
+                Some(existing) => existing
+                    .intersection(&set.matching_dict_ids)
+                    .copied()
+                    .collect(),
+            });
+        }
+
+        let mut combined = Self {
+            equalities: Vec::new(),
+            ranges: Vec::new(),
+            sets: Vec::new(),
+        };
+        for (dimension_idx, slot) in by_dim {
+            let in_range = |id: i32| {
+                slot.range
+                    .is_none_or(|(start, end)| id >= start && id < end)
+            };
+            match (slot.equality, slot.set, slot.range) {
+                (Some(id), set, _) => {
+                    if !in_range(id) || set.is_some_and(|set| !set.contains(&id)) {
+                        return None;
+                    }
+                    combined.equalities.push(ResolvedPredicate {
+                        dimension_idx,
+                        encoded_value: id,
+                    });
+                }
+                (None, Some(set), _) => {
+                    let matching: HashSet<i32> =
+                        set.into_iter().filter(|id| in_range(*id)).collect();
+                    if matching.is_empty() {
+                        return None;
+                    }
+                    combined.sets.push(ResolvedSetPredicate {
+                        dimension_idx,
+                        matching_dict_ids: matching,
+                    });
+                }
+                (None, None, Some((start, end))) => combined.ranges.push(ResolvedRangePredicate {
+                    dimension_idx,
+                    start_dict_id: start,
+                    end_dict_id: end,
+                }),
+                (None, None, None) => {}
+            }
+        }
+        Some(combined)
+    }
 }
 
 /// A predicate resolved to dimension index and dictionary-encoded value.
@@ -1314,12 +1423,12 @@ struct ResolvedRangePredicate {
     end_dict_id: i32,
 }
 
-/// An exclusion predicate resolved to a set of matching dict IDs.
+/// An IN or exclusion predicate resolved to a set of matching dict IDs.
 ///
 /// The "matching" set contains all dict IDs EXCEPT those corresponding
 /// to the excluded values. During traversal, only children whose dict
 /// ID is in this set are visited.
-struct ResolvedExclusionPredicate {
+struct ResolvedSetPredicate {
     dimension_idx: usize,
     /// Dict IDs that MATCH (i.e., all IDs minus excluded ones).
     matching_dict_ids: HashSet<i32>,
@@ -1501,6 +1610,7 @@ mod tests {
                     &[],
                     &[],
                     &[],
+                    &[],
                     &[("session".to_owned(), AggregationFunction::DistinctCountHll)],
                 )
                 .expect("query should succeed");
@@ -1646,6 +1756,7 @@ mod tests {
                     &[],
                     &[],
                     &[],
+                    &[],
                     &[("user".to_owned(), AggregationFunction::DistinctCountHll)],
                 )
                 .expect("query should succeed");
@@ -1676,6 +1787,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -1714,6 +1826,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -1769,6 +1882,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1817,6 +1931,7 @@ mod tests {
                     dimension: "country".to_owned(),
                     value: "JP".to_owned(),
                 }],
+                &[],
                 &[],
                 &[],
                 &["city".to_owned()],
@@ -1869,6 +1984,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("missing predicate value should return empty, not error");
@@ -1896,6 +2012,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect_err("should fail for nonexistent dimension");
@@ -1915,6 +2032,7 @@ mod tests {
 
         let err = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -1953,6 +2071,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2034,6 +2153,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[
                     ("revenue".to_owned(), AggregationFunction::Sum),
                     ("revenue".to_owned(), AggregationFunction::Min),
@@ -2089,6 +2209,7 @@ mod tests {
                     dimension: "country".to_owned(),
                     value: "US".to_owned(),
                 }],
+                &[],
                 &[],
                 &[],
                 &["country".to_owned()],
@@ -2154,6 +2275,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[("value".to_owned(), AggregationFunction::Sum)],
             )
             .expect("total query should succeed");
@@ -2164,6 +2286,7 @@ mod tests {
         // Group by country.
         let grouped = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2201,6 +2324,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[("value".to_owned(), AggregationFunction::Sum)],
             )
             .expect("filtered query should succeed");
@@ -2233,6 +2357,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2327,6 +2452,7 @@ mod tests {
                 }],
                 &[],
                 &[],
+                &[],
                 &["device".to_owned()],
                 &[("duration_ms".to_owned(), AggregationFunction::Sum)],
             )
@@ -2387,6 +2513,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2457,6 +2584,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[("value".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -2489,6 +2617,7 @@ mod tests {
                 }],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -2503,6 +2632,7 @@ mod tests {
         let querier = StarTreeQuerier::new(&index);
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[DimensionExclusionPredicate {
@@ -2592,6 +2722,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[
                     ("*".to_owned(), AggregationFunction::Count),
                     (
@@ -2635,6 +2766,7 @@ mod tests {
         // GROUP BY country: each country has 40 distinct sessions.
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2752,6 +2884,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &["hour".to_owned()],
                 &[
                     ("*".to_owned(), AggregationFunction::Count),
@@ -2799,6 +2932,7 @@ mod tests {
                     dimension: "tenant".to_owned(),
                     value: "acme".to_owned(),
                 }],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2901,6 +3035,7 @@ mod tests {
         // GROUP BY hour: each hour should have ~300 distinct sessions.
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -3022,6 +3157,7 @@ mod tests {
                     }],
                     &[],
                     &[],
+                    &[],
                     &["hour".to_owned()],
                     &[("*".to_owned(), AggregationFunction::Count)],
                 )
@@ -3034,6 +3170,7 @@ mod tests {
                         dimension: "tenant".to_owned(),
                         value: "acme".to_owned(),
                     }],
+                    &[],
                     &[],
                     &[],
                     &["hour".to_owned()],
@@ -3084,6 +3221,7 @@ mod tests {
         let querier = StarTreeQuerier::new(&index);
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[DimensionExclusionPredicate {
@@ -3176,6 +3314,7 @@ mod tests {
 
             let result = querier
                 .query(
+                    &[],
                     &[],
                     &[],
                     &[],
@@ -3279,6 +3418,7 @@ mod tests {
                     upper_inclusive: false,
                 }],
                 &[],
+                &[],
                 &[], // no GROUP BY
                 &[("*".to_owned(), AggregationFunction::Count)],
             )
@@ -3292,5 +3432,496 @@ mod tests {
             "COUNT(*) WHERE hour >= 'h06' should be 5 (h06..h10), \
              got {count}. If 10, range predicate was ignored in ungrouped path."
         );
+    }
+
+    // ─── Typed (integer, date, boolean) dimensions ───────────────────────
+
+    use datafusion::arrow::array::{
+        ArrayRef, BooleanArray, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array,
+        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    };
+    use datafusion::arrow::util::display::array_value_to_string;
+
+    /// One row per entry of `dim`, metric `v` = 1, 2, 4, 8, ...
+    fn typed_index(dim: ArrayRef) -> StarTreeIndex {
+        let n = dim.len();
+        let metric: Vec<i64> = (0..n).map(|i| 1_i64 << i).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", dim.data_type().clone(), true),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![dim, Arc::new(Int64Array::from(metric))])
+            .expect("batch");
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["d".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "v".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
+        StarTreeBuilder::build(&[batch], &config).expect("build")
+    }
+
+    fn sum_where(
+        index: &StarTreeIndex,
+        eq: &[&str],
+        in_values: &[&str],
+        range: (Option<(&str, bool)>, Option<(&str, bool)>),
+        not_in: &[&str],
+    ) -> Vec<(String, i64)> {
+        let q = StarTreeQuerier::new(index);
+        let predicates: Vec<DimensionPredicate> = eq
+            .iter()
+            .map(|v| DimensionPredicate {
+                dimension: "d".to_owned(),
+                value: (*v).to_owned(),
+            })
+            .collect();
+        let ranges: Vec<DimensionRangePredicate> = if range.0.is_some() || range.1.is_some() {
+            vec![DimensionRangePredicate {
+                dimension: "d".to_owned(),
+                lower: range.0.map(|(v, _)| v.to_owned()),
+                lower_inclusive: range.0.is_some_and(|(_, i)| i),
+                upper: range.1.map(|(v, _)| v.to_owned()),
+                upper_inclusive: range.1.is_some_and(|(_, i)| i),
+            }]
+        } else {
+            vec![]
+        };
+        let ins: Vec<DimensionInPredicate> = if in_values.is_empty() {
+            vec![]
+        } else {
+            vec![DimensionInPredicate {
+                dimension: "d".to_owned(),
+                values: in_values.iter().map(|v| (*v).to_owned()).collect(),
+            }]
+        };
+        let excl: Vec<DimensionExclusionPredicate> = if not_in.is_empty() {
+            vec![]
+        } else {
+            vec![DimensionExclusionPredicate {
+                dimension: "d".to_owned(),
+                values: not_in.iter().map(|v| (*v).to_owned()).collect(),
+            }]
+        };
+        let result = q
+            .query(
+                &predicates,
+                &ranges,
+                &ins,
+                &excl,
+                &["d".to_owned()],
+                &[("v".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query");
+        let sums = result.column(1).as_primitive::<Int64Type>();
+        (0..result.num_rows())
+            .map(|i| {
+                (
+                    array_value_to_string(result.column(0), i).unwrap(),
+                    sums.value(i),
+                )
+            })
+            .collect()
+    }
+
+    /// Check a typed dimension end to end. `values` are the rows' dimension
+    /// values as text, in ascending order, one per row of `dim` (rows are
+    /// given already sorted so the metric of row `i` is `1 << i`).
+    fn check_typed_dimension(dim: ArrayRef, values: &[&str]) {
+        let index = typed_index(Arc::clone(&dim));
+        let dict_type = index.dictionaries[0].data_type();
+        assert_eq!(dict_type, *dim.data_type());
+        let row = |i: usize| (values[i].to_owned(), 1_i64 << i);
+
+        // GROUP BY keeps the real type and orders by value.
+        let all = sum_where(&index, &[], &[], (None, None), &[]);
+        assert_eq!(all, (0..values.len()).map(row).collect::<Vec<_>>());
+        let q = StarTreeQuerier::new(&index);
+        let batch = q
+            .query(
+                &[],
+                &[],
+                &[],
+                &[],
+                &["d".to_owned()],
+                &[("v".to_owned(), AggregationFunction::Sum)],
+            )
+            .unwrap();
+        assert_eq!(batch.column(0).data_type(), dim.data_type());
+        assert_eq!(batch.schema().field(0).data_type(), dim.data_type());
+
+        let last = values.len() - 1;
+        // Equality, first and last (type extremes), and an absent value.
+        assert_eq!(
+            sum_where(&index, &[values[0]], &[], (None, None), &[]),
+            vec![row(0)]
+        );
+        assert_eq!(
+            sum_where(&index, &[values[last]], &[], (None, None), &[]),
+            vec![row(last)]
+        );
+        assert!(sum_where(&index, &["777777777777777777777"], &[], (None, None), &[]).is_empty());
+        // IN with present and absent values.
+        assert_eq!(
+            sum_where(
+                &index,
+                &[],
+                &[values[last], "777777777777777777777", values[0]],
+                (None, None),
+                &[]
+            ),
+            vec![row(0), row(last)]
+        );
+        // Range: strictly between first and last.
+        assert_eq!(
+            sum_where(
+                &index,
+                &[],
+                &[],
+                (Some((values[0], false)), Some((values[last], false))),
+                &[]
+            ),
+            (1..last).map(row).collect::<Vec<_>>()
+        );
+        // Range inclusive on both ends is everything.
+        assert_eq!(
+            sum_where(
+                &index,
+                &[],
+                &[],
+                (Some((values[0], true)), Some((values[last], true))),
+                &[]
+            )
+            .len(),
+            values.len()
+        );
+        // NOT IN.
+        assert_eq!(
+            sum_where(&index, &[], &[], (None, None), &[values[0], values[last]]),
+            (1..last).map(row).collect::<Vec<_>>()
+        );
+
+        // Round trip through the on-disk format answers the same.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("typed.idx");
+        index.write_to(&path).unwrap();
+        let loaded = StarTreeIndex::read_from(&path).unwrap();
+        assert_eq!(loaded.dictionaries[0].data_type(), *dim.data_type());
+        assert_eq!(
+            sum_where(&loaded, &[], &[values[last]], (None, None), &[]),
+            vec![row(last)]
+        );
+        assert_eq!(sum_where(&loaded, &[], &[], (None, None), &[]), all);
+    }
+
+    #[test]
+    fn typed_dimension_int8() {
+        check_typed_dimension(
+            Arc::new(Int8Array::from(vec![i8::MIN, -1, 0, 7, i8::MAX])),
+            &["-128", "-1", "0", "7", "127"],
+        );
+    }
+
+    #[test]
+    fn typed_dimension_int16() {
+        check_typed_dimension(
+            Arc::new(Int16Array::from(vec![i16::MIN, -2, 3, i16::MAX])),
+            &["-32768", "-2", "3", "32767"],
+        );
+    }
+
+    #[test]
+    fn typed_dimension_int32() {
+        check_typed_dimension(
+            Arc::new(Int32Array::from(vec![i32::MIN, -9, 9, 10, i32::MAX])),
+            &["-2147483648", "-9", "9", "10", "2147483647"],
+        );
+    }
+
+    #[test]
+    fn typed_dimension_int64() {
+        check_typed_dimension(
+            Arc::new(Int64Array::from(vec![i64::MIN, -1, 0, 9, 10, i64::MAX])),
+            &[
+                "-9223372036854775808",
+                "-1",
+                "0",
+                "9",
+                "10",
+                "9223372036854775807",
+            ],
+        );
+    }
+
+    #[test]
+    fn typed_dimension_unsigned() {
+        check_typed_dimension(
+            Arc::new(UInt8Array::from(vec![0u8, 9, 10, u8::MAX])),
+            &["0", "9", "10", "255"],
+        );
+        check_typed_dimension(
+            Arc::new(UInt16Array::from(vec![0u16, 9, 10, u16::MAX])),
+            &["0", "9", "10", "65535"],
+        );
+        check_typed_dimension(
+            Arc::new(UInt32Array::from(vec![0u32, 9, 10, u32::MAX])),
+            &["0", "9", "10", "4294967295"],
+        );
+        check_typed_dimension(
+            Arc::new(UInt64Array::from(vec![0u64, 9, 1 << 63, u64::MAX])),
+            &["0", "9", "9223372036854775808", "18446744073709551615"],
+        );
+    }
+
+    #[test]
+    fn typed_dimension_date_and_boolean() {
+        // Date32 and Date64 render as dates; equality literals are the raw
+        // day / millisecond counts the optimizer emits.
+        let d32 = typed_index(Arc::new(Date32Array::from(vec![-1, 0, 19_000])));
+        let rows = sum_where(&d32, &["19000"], &[], (None, None), &[]);
+        assert_eq!(rows, vec![("2022-01-08".to_owned(), 4)]);
+        let d64 = typed_index(Arc::new(Date64Array::from(vec![0, 86_400_000, i64::MAX])));
+        assert_eq!(
+            sum_where(&d64, &[], &["86400000"], (None, None), &[])
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        let flags = typed_index(Arc::new(BooleanArray::from(vec![false, true])));
+        assert_eq!(
+            sum_where(&flags, &["true"], &[], (None, None), &[]),
+            vec![("true".to_owned(), 2)]
+        );
+        assert_eq!(
+            sum_where(&flags, &[], &[], (None, None), &["true"]),
+            vec![("false".to_owned(), 1)]
+        );
+        assert_eq!(
+            sum_where(&flags, &[], &[], (Some(("false", false)), None), &[]),
+            vec![("true".to_owned(), 2)]
+        );
+        // "1" is not a boolean literal: an error, not "no match".
+        let error = StarTreeQuerier::new(&flags)
+            .query(
+                &[DimensionPredicate {
+                    dimension: "d".to_owned(),
+                    value: "1".to_owned(),
+                }],
+                &[],
+                &[],
+                &[],
+                &["d".to_owned()],
+                &[("v".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect_err("malformed boolean literal");
+        assert!(error.to_string().contains("not a valid Boolean"), "{error}");
+    }
+
+    #[test]
+    fn typed_dimension_malformed_range_bound_is_an_error() {
+        let index = typed_index(Arc::new(Int32Array::from(vec![1, 2, 3])));
+        let q = StarTreeQuerier::new(&index);
+        let error = q
+            .query(
+                &[],
+                &[DimensionRangePredicate {
+                    dimension: "d".to_owned(),
+                    lower: Some("1.5".to_owned()),
+                    lower_inclusive: true,
+                    upper: None,
+                    upper_inclusive: false,
+                }],
+                &[],
+                &[],
+                &["d".to_owned()],
+                &[("v".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect_err("a non-integer bound must not be ignored");
+        assert!(error.to_string().contains("not a valid"), "{error}");
+    }
+
+    /// NULL is a group of its own and matches no comparison. Rows: 1 (v=1),
+    /// NULL (v=2), 3 (v=4), NULL (v=8).
+    fn check_null_group(dim: ArrayRef, first: &str, third: &str) {
+        let index = typed_index(dim);
+        let q = StarTreeQuerier::new(&index);
+        let run = |ranges: &[DimensionRangePredicate],
+                   ins: &[DimensionInPredicate],
+                   excl: &[DimensionExclusionPredicate]| {
+            let batch = q
+                .query(
+                    &[],
+                    ranges,
+                    ins,
+                    excl,
+                    &["d".to_owned()],
+                    &[("v".to_owned(), AggregationFunction::Sum)],
+                )
+                .unwrap();
+            let sums = batch.column(1).as_primitive::<Int64Type>();
+            (0..batch.num_rows())
+                .map(|i| {
+                    (
+                        (!batch.column(0).is_null(i))
+                            .then(|| array_value_to_string(batch.column(0), i).unwrap()),
+                        sums.value(i),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let named = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            run(&[], &[], &[]),
+            vec![(named(first), 1), (named(third), 4), (None, 10)],
+            "NULL is its own group, not merged into the smallest value"
+        );
+        // IN and equality never match NULL.
+        let in_both = DimensionInPredicate {
+            dimension: "d".to_owned(),
+            values: vec![first.to_owned(), third.to_owned()],
+        };
+        assert_eq!(
+            run(&[], &[in_both], &[]),
+            vec![(named(first), 1), (named(third), 4)]
+        );
+        // NOT IN excludes NULL too (NULL != x is not true).
+        let not_first = DimensionExclusionPredicate {
+            dimension: "d".to_owned(),
+            values: vec![first.to_owned()],
+        };
+        assert_eq!(run(&[], &[], &[not_first]), vec![(named(third), 4)]);
+        // An unbounded range does not match NULL.
+        let at_least_first = DimensionRangePredicate {
+            dimension: "d".to_owned(),
+            lower: Some(first.to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        };
+        assert_eq!(
+            run(&[at_least_first], &[], &[]),
+            vec![(named(first), 1), (named(third), 4)]
+        );
+        // The field is nullable and survives the file format.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("nulls.idx");
+        index.write_to(&path).unwrap();
+        let loaded = StarTreeIndex::read_from(&path).unwrap();
+        assert!(loaded.dictionaries[0].has_null());
+        let batch = StarTreeQuerier::new(&loaded)
+            .query(
+                &[],
+                &[],
+                &[],
+                &[],
+                &["d".to_owned()],
+                &[("v".to_owned(), AggregationFunction::Sum)],
+            )
+            .unwrap();
+        assert!(batch.schema().field(0).is_nullable());
+        assert_eq!(batch.column(0).null_count(), 1);
+    }
+
+    #[test]
+    fn null_dimension_values_are_their_own_group() {
+        check_null_group(
+            Arc::new(Int32Array::from(vec![Some(1), None, Some(3), None])),
+            "1",
+            "3",
+        );
+        check_null_group(
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("c"), None])),
+            "a",
+            "c",
+        );
+        check_null_group(
+            Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None])),
+            "1",
+            "3",
+        );
+    }
+
+    /// Every predicate on a dimension applies, not just one per kind: an IN or
+    /// NOT IN beside a range or an equality used to be ignored.
+    #[test]
+    fn predicates_on_one_dimension_combine() {
+        // Rows d = 1..=5 with metric 1, 2, 4, 8, 16.
+        let index = typed_index(Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])));
+        let sums = |eq: &[&str],
+                    ranges: &[(Option<(&str, bool)>, Option<(&str, bool)>)],
+                    in_values: &[&str],
+                    not_in: &[&str]| {
+            let q = StarTreeQuerier::new(&index);
+            let predicates: Vec<DimensionPredicate> = eq
+                .iter()
+                .map(|v| DimensionPredicate {
+                    dimension: "d".to_owned(),
+                    value: (*v).to_owned(),
+                })
+                .collect();
+            let ranges: Vec<DimensionRangePredicate> = ranges
+                .iter()
+                .map(|(lower, upper)| DimensionRangePredicate {
+                    dimension: "d".to_owned(),
+                    lower: lower.map(|(v, _)| v.to_owned()),
+                    lower_inclusive: lower.is_some_and(|(_, i)| i),
+                    upper: upper.map(|(v, _)| v.to_owned()),
+                    upper_inclusive: upper.is_some_and(|(_, i)| i),
+                })
+                .collect();
+            let ins: Vec<DimensionInPredicate> = (!in_values.is_empty())
+                .then(|| DimensionInPredicate {
+                    dimension: "d".to_owned(),
+                    values: in_values.iter().map(|v| (*v).to_owned()).collect(),
+                })
+                .into_iter()
+                .collect();
+            let excl: Vec<DimensionExclusionPredicate> = (!not_in.is_empty())
+                .then(|| DimensionExclusionPredicate {
+                    dimension: "d".to_owned(),
+                    values: not_in.iter().map(|v| (*v).to_owned()).collect(),
+                })
+                .into_iter()
+                .collect();
+            let batch = q
+                .query(
+                    &predicates,
+                    &ranges,
+                    &ins,
+                    &excl,
+                    &[],
+                    &[("v".to_owned(), AggregationFunction::Sum)],
+                )
+                .unwrap();
+            if batch.num_rows() == 0 {
+                None
+            } else {
+                Some(batch.column(0).as_primitive::<Int64Type>().value(0))
+            }
+        };
+        let gt = |v| (Some((v, false)), None);
+        // IN (2,3,4) AND d > 2 => 3, 4
+        assert_eq!(sums(&[], &[gt("2")], &["2", "3", "4"], &[]), Some(4 + 8));
+        // d != 3 AND d > 2 => 4, 5
+        assert_eq!(sums(&[], &[gt("2")], &[], &["3"]), Some(8 + 16));
+        // d = 3 AND d > 2 => 3; d = 3 AND d > 3 => nothing
+        assert_eq!(sums(&["3"], &[gt("2")], &[], &[]), Some(4));
+        assert_eq!(sums(&["3"], &[gt("3")], &[], &[]), None);
+        // d = 3 AND IN (2) => nothing; d = 3 AND IN (3, 4) => 3
+        assert_eq!(sums(&["3"], &[], &["2"], &[]), None);
+        assert_eq!(sums(&["3"], &[], &["3", "4"], &[]), Some(4));
+        // two ranges on one dimension intersect: d > 1 AND d < 5 => 2,3,4
+        let lt5 = (None, Some(("5", false)));
+        assert_eq!(sums(&[], &[gt("1"), lt5], &[], &[]), Some(2 + 4 + 8));
+        // IN + NOT IN + range
+        assert_eq!(
+            sums(&[], &[gt("1")], &["2", "3", "4", "5"], &["3"]),
+            Some(2 + 8 + 16)
+        );
+        // an equality that the range excludes
+        assert_eq!(sums(&["1"], &[gt("1")], &[], &[]), None);
     }
 }

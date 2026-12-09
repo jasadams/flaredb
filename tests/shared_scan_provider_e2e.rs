@@ -160,6 +160,7 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
         predicates: vec![],
         range_predicates: vec![],
         exclusion_predicates: vec![],
+        in_predicates: vec![],
     };
     let raw = execute_scan_query_public(&ctx, "events", &request)
         .await
@@ -576,6 +577,7 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         predicates: vec![],
         range_predicates: vec![],
         exclusion_predicates: vec![],
+        in_predicates: vec![],
     };
     let guard = ParquetSegment::with_index_cache(
         directory.clone(),

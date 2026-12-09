@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: SELECT SUM(amount) FROM t WHERE region = 1.5
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=CAST(region@0 AS Float64) = 1.5 AND CAST(region@0 AS Float64) = 1.5, pruning_predicate=region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64) <= 1.5 AND 1.5 <= CAST(region_max@1 AS Float64) AND region_null_count@2 != row_count@3 AND CAST(region_min@0 AS Float64) <= 1.5 AND 1.5 <= CAST(region_max@1 AS Float64), required_guarantees=[]

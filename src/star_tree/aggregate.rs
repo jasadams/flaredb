@@ -1135,9 +1135,15 @@ mod tests {
         assert_eq!(result.dictionaries[1].column_name(), "city");
 
         // Country dict sorted: DE=0, JP=1, US=2
-        assert_eq!(result.dictionaries[0].values(), &["DE", "JP", "US"]);
+        assert_eq!(
+            result.dictionaries[0].utf8_values().unwrap(),
+            &["DE", "JP", "US"]
+        );
         // City dict sorted: Berlin=0, NYC=1, Tokyo=2
-        assert_eq!(result.dictionaries[1].values(), &["Berlin", "NYC", "Tokyo"]);
+        assert_eq!(
+            result.dictionaries[1].utf8_values().unwrap(),
+            &["Berlin", "NYC", "Tokyo"]
+        );
     }
 
     // ─── Sort order ──────────────────────────────────────────────────────

@@ -217,6 +217,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -291,6 +292,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         assert!(!seg.can_use_index(&bad));
         assert!(

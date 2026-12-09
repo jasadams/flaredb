@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(amount) FROM t WHERE label = 'nowhere'"
+expression: text
+---
+AggregateExec: mode=Single, gby=[], aggr=[sum(t.amount)]
+  FilterExec: label@0 = nowhere, projection=[amount@1]
+    EmptyExec

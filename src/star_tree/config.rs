@@ -105,7 +105,8 @@ impl StarTreeConfig {
     /// 1. `dimensions_split_order` is not empty.
     /// 2. `metric_aggregations` is not empty.
     /// 3. Each metric aggregation has at least one function.
-    /// 4. Every dimension column exists in the schema.
+    /// 4. Every dimension column exists in the schema and has a supported
+    ///    type (string, integer, date or boolean).
     /// 5. Every metric column (except `"*"`) exists in the schema and has a
     ///    numeric data type.
     /// 6. The wildcard column `"*"` is only used with `Count`.
@@ -145,6 +146,13 @@ impl StarTreeConfig {
                         errors.push(format!(
                             "dimension column '{dim}' cannot be a List type \
                              — List columns are not supported as star-tree dimensions"
+                        ));
+                    } else if !super::dictionary::is_supported_dimension_type(field.data_type()) {
+                        errors.push(format!(
+                            "dimension column '{dim}' has type {}, which is not supported as a \
+                             star-tree dimension (supported: Utf8, Utf8View, Int8 to Int64, \
+                             UInt8 to UInt64, Date32, Date64, Boolean)",
+                            field.data_type()
                         ));
                     }
                 }
@@ -514,6 +522,45 @@ mod tests {
                 .contains("dimension 'country' appears more than once"),
             "error should mention duplicate dimension, got: {err}"
         );
+    }
+
+    #[test]
+    fn validate_accepts_typed_dimensions_and_rejects_unsupported_ones() {
+        let mut fields = vec![Field::new("v", DataType::Int64, true)];
+        for (name, dt) in [
+            ("i8", DataType::Int8),
+            ("u64", DataType::UInt64),
+            ("d32", DataType::Date32),
+            ("d64", DataType::Date64),
+            ("b", DataType::Boolean),
+            ("s", DataType::Utf8),
+        ] {
+            fields.push(Field::new(name, dt, true));
+        }
+        fields.push(Field::new("f", DataType::Float64, true));
+        fields.push(Field::new("bin", DataType::BinaryView, true));
+        let schema = Arc::new(Schema::new(fields));
+        let config = |dims: &[&str]| StarTreeConfig {
+            dimensions_split_order: dims.iter().map(|d| (*d).to_owned()).collect(),
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10,
+        };
+        config(&["i8", "u64", "d32", "d64", "b", "s"])
+            .validate(&schema)
+            .expect("typed dimensions are valid");
+        for bad in ["f", "bin"] {
+            let err = config(&[bad])
+                .validate(&schema)
+                .expect_err("unsupported type");
+            assert!(
+                err.to_string()
+                    .contains("not supported as a star-tree dimension"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

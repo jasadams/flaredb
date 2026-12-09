@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT label, SUM(amount) FROM t WHERE region IN (10, 9, -5) AND is_mobile AND day >= DATE '2024-01-01' GROUP BY label"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[label@0 as label], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([label@0], 4), input_partitions=4
+    AggregateExec: mode=Partial, gby=[label@0 as label], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[label, amount], file_type=parquet, predicate=(region@0 = 10 OR region@0 = 9 OR region@0 = -5) AND is_mobile@1 AND day@2 >= 2024-01-01 AND (region@0 = 10 OR region@0 = 9 OR region@0 = -5) AND is_mobile@1 AND day@2 >= 2024-01-01, pruning_predicate=(region_null_count@2 != row_count@3 AND region_min@0 <= 10 AND 10 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= -5 AND -5 <= region_max@1) AND (is_mobile_min@4 OR is_mobile_max@5) AND day_null_count@7 != row_count@3 AND day_max@6 >= 2024-01-01 AND (region_null_count@2 != row_count@3 AND region_min@0 <= 10 AND 10 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= -5 AND -5 <= region_max@1) AND (is_mobile_min@4 OR is_mobile_max@5) AND day_null_count@7 != row_count@3 AND day_max@6 >= 2024-01-01, required_guarantees=[region in (-5, 10, 9)]

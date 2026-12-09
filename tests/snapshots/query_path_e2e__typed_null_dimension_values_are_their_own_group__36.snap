@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: SELECT SUM(amount) FROM t WHERE label IS NOT NULL
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=label@3 IS NOT NULL AND label@3 IS NOT NULL, pruning_predicate=label_null_count@1 != row_count@0 AND label_null_count@1 != row_count@0, required_guarantees=[]

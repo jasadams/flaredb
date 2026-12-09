@@ -1,0 +1,12 @@
+---
+source: tests/common/mod.rs
+description: "SELECT device, COUNT(*) FROM t WHERE country = 'US' OR country = 'DE' OR country = 'nowhere' GROUP BY device"
+expression: text
+---
+ProjectionExec: expr=[device@0 as device, count(Int64(1))@1 as count(*)]
+  AggregateExec: mode=FinalPartitioned, gby=[device@0 as device], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([device@0], 4), input_partitions=4
+      AggregateExec: mode=Partial, gby=[device@0 as device], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          LeaseExec: files=1
+            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[device], file_type=parquet, predicate=(country@0 = US OR country@0 = DE OR country@0 = nowhere) AND (country@0 = US OR country@0 = DE OR country@0 = nowhere), pruning_predicate=(country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= nowhere AND nowhere <= country_max@1) AND (country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= nowhere AND nowhere <= country_max@1), required_guarantees=[country in (DE, US, nowhere)]

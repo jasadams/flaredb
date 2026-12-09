@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT label, COUNT(*) FROM t WHERE label IN ('a', 'zzz', 'q', 'r', 's') GROUP BY label"
+expression: text
+---
+ProjectionExec: expr=[label@0 as label, count(Int64(1))@1 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=2, group_by=[label], aggregates=1

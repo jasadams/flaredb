@@ -10,6 +10,8 @@ use super::builder::{
     StarTreeIndex, StarTreeNode,
 };
 use super::config::AggregationFunction;
+use datafusion::arrow::datatypes::DataType;
+
 use super::dictionary::DimensionDictionary;
 
 // ─── Constants ──────────────────────────────────────────────────────────
@@ -17,14 +19,23 @@ use super::dictionary::DimensionDictionary;
 /// Magic number: ASCII `STARTREE` = `0x5354_4152_5452_4545`.
 const MAGIC: u64 = 0x5354_4152_5452_4545;
 
-/// Format version 4: chunked LZ4-compressed metric columns with lazy reads.
+/// Format version 6.
 ///
+/// - Header: magic, version, dimension/node/doc/metric counts, tree and
+///   column offsets (44 bytes).
+/// - Dimension dictionaries (one per dimension): column name, a value-type tag
+///   (string, Int8..Int64, UInt8..UInt64, Date32, Date64, Boolean), a NULL
+///   flag (NULL has its own dictionary ID, one past the last value), the value
+///   count, then the values: length-prefixed strings, or 8-byte little-endian
+///   order-preserving `i64` keys for integer-like types.
+/// - Metric specs, with a tag marking COUNT(column) states that exclude NULLs.
 /// - Tree section: 28-byte fixed-size node array (structure only, no data).
 /// - Dimension columns: bit-packed dictionary IDs at minimum width.
 /// - Metric columns: per-column chunked LZ4-compressed forward indexes.
 ///
-/// Replaces v3's single-blob ZSTD-compressed metric columns.
-pub const VERSION: u32 = 5;
+/// v5 had string-only dictionaries and no NULL ID; a v5 file is rejected with
+/// an error naming both versions.
+pub const VERSION: u32 = 6;
 
 /// Header: 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8 = 44 bytes.
 const HEADER_SIZE: u64 = 44;
@@ -75,6 +86,43 @@ fn write_u64<W: Write>(w: &mut W, val: u64) -> Result<()> {
 fn write_i32<W: Write>(w: &mut W, val: i32) -> Result<()> {
     w.write_all(&val.to_le_bytes())
         .context("failed to write i32")
+}
+
+/// On-disk tag of a dimension dictionary's value type.
+fn dimension_type_tag(data_type: &DataType) -> Result<u8> {
+    Ok(match data_type {
+        DataType::Utf8 => 0,
+        DataType::Int8 => 1,
+        DataType::Int16 => 2,
+        DataType::Int32 => 3,
+        DataType::Int64 => 4,
+        DataType::UInt8 => 5,
+        DataType::UInt16 => 6,
+        DataType::UInt32 => 7,
+        DataType::UInt64 => 8,
+        DataType::Date32 => 9,
+        DataType::Date64 => 10,
+        DataType::Boolean => 11,
+        other => bail!("dimension type {other} has no on-disk tag"),
+    })
+}
+
+fn dimension_type_from_tag(tag: u8) -> Result<DataType> {
+    Ok(match tag {
+        0 => DataType::Utf8,
+        1 => DataType::Int8,
+        2 => DataType::Int16,
+        3 => DataType::Int32,
+        4 => DataType::Int64,
+        5 => DataType::UInt8,
+        6 => DataType::UInt16,
+        7 => DataType::UInt32,
+        8 => DataType::UInt64,
+        9 => DataType::Date32,
+        10 => DataType::Date64,
+        11 => DataType::Boolean,
+        other => bail!("unknown dimension type tag {other} in star-tree file"),
+    })
 }
 
 fn write_string<W: Write>(w: &mut W, s: &str) -> Result<()> {
@@ -266,12 +314,19 @@ impl StarTreeIndex {
         // ── Dimension dictionaries ──────────────────────────────────
         for dict in &self.dictionaries {
             write_string(&mut w, dict.column_name())?;
-            let values = dict.values();
+            write_u8(&mut w, dimension_type_tag(&dict.data_type())?)?;
+            write_u8(&mut w, u8::from(dict.has_null()))?;
             #[allow(clippy::cast_possible_truncation)]
-            let num_values = values.len() as u32;
+            let num_values = dict.len() as u32;
             write_u32(&mut w, num_values)?;
-            for val in values {
-                write_string(&mut w, val)?;
+            if let Some(values) = dict.utf8_values() {
+                for val in values {
+                    write_string(&mut w, val)?;
+                }
+            } else if let Some(keys) = dict.int_keys() {
+                for &key in keys {
+                    write_u64(&mut w, u64::from_le_bytes(key.to_le_bytes()))?;
+                }
             }
         }
 
@@ -434,12 +489,29 @@ impl StarTreeIndex {
         let mut dictionaries = Vec::with_capacity(num_dimensions);
         for _ in 0..num_dimensions {
             let name = read_string(&mut r)?;
+            let data_type = dimension_type_from_tag(read_u8(&mut r)?)?;
+            let has_null = match read_u8(&mut r)? {
+                0 => false,
+                1 => true,
+                other => bail!("invalid NULL flag {other} for dimension '{name}'"),
+            };
             let num_values = read_u32(&mut r)?;
-            let mut values = Vec::with_capacity(num_values as usize);
-            for _ in 0..num_values {
-                values.push(read_string(&mut r)?);
+            if data_type == DataType::Utf8 {
+                let mut values = Vec::with_capacity(num_values as usize);
+                for _ in 0..num_values {
+                    values.push(read_string(&mut r)?);
+                }
+                dictionaries
+                    .push(DimensionDictionary::from_values(&name, values)?.with_null(has_null));
+            } else {
+                let mut keys = Vec::with_capacity(num_values as usize);
+                for _ in 0..num_values {
+                    keys.push(i64::from_le_bytes(read_u64(&mut r)?.to_le_bytes()));
+                }
+                dictionaries.push(
+                    DimensionDictionary::from_keys(&name, data_type, keys)?.with_null(has_null),
+                );
             }
-            dictionaries.push(DimensionDictionary::from_values(&name, values));
         }
 
         // ── Metric specs ────────────────────────────────────────────
@@ -493,7 +565,7 @@ impl StarTreeIndex {
             r.read_exact(&mut packed)
                 .context("failed to read bit-packed dimension column")?;
 
-            let cardinality = dict.len();
+            let cardinality = dict.cardinality();
             dim_columns.push(BitPackedColumn {
                 data: packed,
                 bit_width,
@@ -661,7 +733,9 @@ mod tests {
             .enumerate()
         {
             assert_eq!(orig.column_name(), rest.column_name(), "dict {i} name");
-            assert_eq!(orig.values(), rest.values(), "dict {i} values");
+            assert_eq!(orig.utf8_values(), rest.utf8_values(), "dict {i} values");
+            assert_eq!(orig.int_keys(), rest.int_keys(), "dict {i} int keys");
+            assert_eq!(orig.data_type(), rest.data_type(), "dict {i} type");
         }
 
         assert_eq!(original.metric_specs, restored.metric_specs);
@@ -813,7 +887,7 @@ mod tests {
 
         let mut file = std::fs::File::create(&path).expect("failed to create file");
         file.write_all(&MAGIC.to_le_bytes()).expect("write magic");
-        file.write_all(&99u32.to_le_bytes())
+        file.write_all(&(VERSION - 1).to_le_bytes())
             .expect("write bad version");
         file.write_all(&[0u8; 36]).expect("write padding");
         file.flush().expect("flush");
@@ -821,8 +895,11 @@ mod tests {
         let err = StarTreeIndex::read_from(&path).expect_err("should reject bad version");
         let msg = err.to_string();
         assert!(
-            msg.contains("unsupported star-tree format version"),
-            "error should mention version mismatch, got: {msg}"
+            msg.contains(&format!(
+                "unsupported star-tree format version: expected {VERSION}, got {}",
+                VERSION - 1
+            )),
+            "error should name the expected and found versions, got: {msg}"
         );
     }
 
@@ -879,9 +956,15 @@ mod tests {
             .zip(&restored.dictionaries)
             .enumerate()
         {
-            for val in orig_dict.values() {
-                let orig_id = orig_dict.encode(val).expect("original encode should work");
-                let rest_id = rest_dict.encode(val).expect("restored encode should work");
+            for val in orig_dict.utf8_values().unwrap() {
+                let orig_id = orig_dict
+                    .lookup(val)
+                    .unwrap()
+                    .expect("original encode should work");
+                let rest_id = rest_dict
+                    .lookup(val)
+                    .unwrap()
+                    .expect("restored encode should work");
                 assert_eq!(
                     orig_id, rest_id,
                     "dictionary {i}: encoding of '{val}' should match"

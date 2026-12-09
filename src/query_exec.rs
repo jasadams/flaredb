@@ -581,7 +581,14 @@ impl SegmentQueryExec {
                     rows_scanned: 0,
                 })?;
             }
-            let empty = RecordBatch::new_empty(Arc::clone(&self.schema));
+            // A grouped query over no rows has no rows; an ungrouped aggregate
+            // over no rows is one row (COUNT 0, the rest NULL), as in SQL.
+            let empty = if self.request.group_by.is_empty() && !self.request.aggregates.is_empty() {
+                crate::segment_query::empty_ungrouped_row(&self.schema, &self.request)
+                    .map_err(|e| DataFusionError::Execution(format!("{e:#}")))?
+            } else {
+                RecordBatch::new_empty(Arc::clone(&self.schema))
+            };
             let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
             return Ok(Box::pin(stream));
         }
@@ -1365,22 +1372,7 @@ pub(crate) fn filter_scan_dataframe(
     mut df: datafusion::dataframe::DataFrame,
     request: &AggregationRequest,
 ) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    use datafusion::prelude::lit;
     let schema = Arc::new(df.schema().as_arrow().clone());
-    // Apply equality predicates as filters.
-    for predicate in &request.predicates {
-        df = df
-            .filter(
-                crate::segment_query::storage_column(&predicate.column).eq(lit(&predicate.value)),
-            )
-            .with_context(|| {
-                format!(
-                    "failed to apply filter: {} = '{}'",
-                    predicate.column, predicate.value
-                )
-            })?;
-    }
-
     // Apply range predicates as filters, typed to the column's schema
     // type (raw timestamp bounds arrive as epoch-millisecond strings).
     for rp in &request.range_predicates {
@@ -1397,20 +1389,16 @@ pub(crate) fn filter_scan_dataframe(
         }
     }
 
-    // Apply exclusion predicates as filters.
-    for ep in &request.exclusion_predicates {
-        for value in &ep.values {
-            df = df
-                .filter(
-                    crate::segment_query::storage_column(&ep.column).not_eq(lit(value.as_str())),
-                )
-                .with_context(|| {
-                    format!(
-                        "failed to apply exclusion filter: {} != '{}'",
-                        ep.column, value
-                    )
-                })?;
-        }
+    // Apply equality, IN and exclusion predicates, typed to the column types.
+    for filter in crate::segment_query::typed_set_filters(
+        &schema,
+        request,
+        &|name| crate::segment_query::storage_column(name),
+        &|_| Ok(None),
+    )? {
+        df = df
+            .filter(filter)
+            .context("failed to apply a predicate filter")?;
     }
 
     Ok(df)
@@ -3174,6 +3162,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -3965,6 +3954,7 @@ mod tests {
                 predicates: vec![],
                 range_predicates: vec![],
                 exclusion_predicates: vec![],
+                in_predicates: vec![],
             })
             .await
             .unwrap();
@@ -4127,6 +4117,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -4421,6 +4412,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         let output = Arc::new(Schema::new(vec![Field::new(
             "count",

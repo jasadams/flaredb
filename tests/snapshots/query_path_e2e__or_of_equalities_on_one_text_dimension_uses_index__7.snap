@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT device, COUNT(*) FROM t WHERE country = 'US' OR country = 'DE' OR country = 'nowhere' GROUP BY device"
+expression: text
+---
+ProjectionExec: expr=[device@0 as device, count(Int64(1))@1 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[device], aggregates=1

@@ -89,7 +89,7 @@ impl RangePredicate {
     pub fn filter_exprs(&self, data_type: &DataType) -> Result<Vec<Expr>> {
         let mut exprs = Vec::with_capacity(2);
         if let Some(ref lower) = self.lower {
-            let bound = typed_bound_lit(lower, data_type)
+            let bound = typed_literal(lower, data_type)
                 .with_context(|| format!("lower bound on column '{}'", self.column))?;
             exprs.push(if self.lower_inclusive {
                 storage_column(&self.column).gt_eq(bound)
@@ -98,7 +98,7 @@ impl RangePredicate {
             });
         }
         if let Some(ref upper) = self.upper {
-            let bound = typed_bound_lit(upper, data_type)
+            let bound = typed_literal(upper, data_type)
                 .with_context(|| format!("upper bound on column '{}'", self.column))?;
             exprs.push(if self.upper_inclusive {
                 storage_column(&self.column).lt_eq(bound)
@@ -110,56 +110,191 @@ impl RangePredicate {
     }
 }
 
-/// Build a literal expression for a range bound, typed to the column's
-/// Arrow type. Timestamp bound values are epoch-millisecond strings
-/// (the optimizer's normalized form) and are converted to the column's
-/// timestamp unit.
-fn typed_bound_lit(value: &str, data_type: &DataType) -> Result<Expr> {
+/// Literal for an equality, IN or exclusion value on a column of
+/// `data_type`: typed for integer, date and boolean columns (whose values
+/// arrive as canonical text), the plain string otherwise.
+pub(crate) fn dimension_literal(value: &str, data_type: &DataType) -> Result<Expr> {
+    use crate::star_tree::dictionary::is_typed_dimension_type;
+    if is_typed_dimension_type(data_type) {
+        typed_literal(value, data_type)
+    } else {
+        Ok(lit(value))
+    }
+}
+
+/// Filter expressions for the equality, IN and exclusion predicates of
+/// `request`, with literals typed to each column's type in `schema`.
+///
+/// `column` builds the column reference. `equality_override` lets a caller
+/// supply its own expression for an equality predicate (the mutable segment
+/// filters dictionary-ID columns on the ID); `Ok(None)` uses the typed form.
+///
+/// # Errors
+///
+/// Returns an error if a predicate column is not in `schema` or a literal is
+/// not a valid value of the column's type.
+pub(crate) fn typed_set_filters(
+    schema: &Schema,
+    request: &AggregationRequest,
+    column: &dyn Fn(&str) -> Expr,
+    equality_override: &dyn Fn(&EqualityPredicate) -> Result<Option<Expr>>,
+) -> Result<Vec<Expr>> {
+    let column_type = |name: &str| -> Result<DataType> {
+        Ok(schema
+            .field_with_name(name)
+            .with_context(|| format!("predicate column '{name}' not in segment schema"))?
+            .data_type()
+            .clone())
+    };
+    let mut filters = Vec::new();
+    for predicate in &request.predicates {
+        let expr = match equality_override(predicate)? {
+            Some(expr) => expr,
+            None => column(&predicate.column).eq(dimension_literal(
+                &predicate.value,
+                &column_type(&predicate.column)?,
+            )?),
+        };
+        filters.push(expr);
+    }
+    for ip in &request.in_predicates {
+        let data_type = column_type(&ip.column)?;
+        let list = ip
+            .values
+            .iter()
+            .map(|v| dimension_literal(v, &data_type))
+            .collect::<Result<Vec<_>>>()?;
+        filters.push(column(&ip.column).in_list(list, false));
+    }
+    for ep in &request.exclusion_predicates {
+        let data_type = column_type(&ep.column)?;
+        for value in &ep.values {
+            filters.push(column(&ep.column).not_eq(dimension_literal(value, &data_type)?));
+        }
+    }
+    Ok(filters)
+}
+
+/// Build a literal expression for a predicate value, typed to the column's
+/// Arrow type. Timestamp values are epoch-millisecond strings (the
+/// optimizer's normalized form) and are converted to the column's timestamp
+/// unit. Integer, date and boolean values are parsed from their canonical
+/// text. An integer outside the column type's range becomes an `Int64` (or
+/// `UInt64`) literal so `DataFusion` compares in the wider type and the
+/// comparison keeps its exact meaning.
+pub(crate) fn typed_literal(value: &str, data_type: &DataType) -> Result<Expr> {
     use datafusion::arrow::datatypes::TimeUnit;
     use datafusion::common::ScalarValue;
 
-    let expr = match data_type {
-        DataType::Int64 => lit(value
-            .parse::<i64>()
-            .with_context(|| format!("range bound '{value}' is not a valid Int64"))?),
-        DataType::Int32 => lit(value
-            .parse::<i32>()
-            .with_context(|| format!("range bound '{value}' is not a valid Int32"))?),
-        DataType::Float64 => lit(value
-            .parse::<f64>()
-            .with_context(|| format!("range bound '{value}' is not a valid Float64"))?),
-        DataType::Timestamp(unit, tz) => {
-            let millis = value.parse::<i64>().with_context(|| {
-                format!("range bound '{value}' is not an epoch-millisecond value")
-            })?;
-            let scalar =
-                match unit {
-                    TimeUnit::Second => {
-                        ScalarValue::TimestampSecond(Some(millis.div_euclid(1000)), tz.clone())
-                    }
-                    TimeUnit::Millisecond => {
-                        ScalarValue::TimestampMillisecond(Some(millis), tz.clone())
-                    }
-                    TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(
-                        Some(millis.checked_mul(1000).with_context(|| {
-                            format!("range bound '{value}' overflows microseconds")
-                        })?),
-                        tz.clone(),
-                    ),
-                    TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(
-                        Some(millis.checked_mul(1_000_000).with_context(|| {
-                            format!("range bound '{value}' overflows nanoseconds")
-                        })?),
-                        tz.clone(),
-                    ),
-                };
-            Expr::Literal(scalar, None)
+    fn int_literal(value: &str, data_type: &DataType) -> Result<Expr> {
+        let wide: i128 = value
+            .parse()
+            .with_context(|| format!("value '{value}' is not a valid {data_type}"))?;
+        let scalar = match data_type {
+            DataType::Int8 => i8::try_from(wide).ok().map(|v| ScalarValue::Int8(Some(v))),
+            DataType::Int16 => i16::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::Int16(Some(v))),
+            DataType::Int32 => i32::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::Int32(Some(v))),
+            DataType::Int64 => i64::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::Int64(Some(v))),
+            DataType::UInt8 => u8::try_from(wide).ok().map(|v| ScalarValue::UInt8(Some(v))),
+            DataType::UInt16 => u16::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::UInt16(Some(v))),
+            DataType::UInt32 => u32::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::UInt32(Some(v))),
+            DataType::UInt64 => u64::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::UInt64(Some(v))),
+            DataType::Date32 => i32::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::Date32(Some(v))),
+            DataType::Date64 => i64::try_from(wide)
+                .ok()
+                .map(|v| ScalarValue::Date64(Some(v))),
+            _ => None,
+        };
+        if let Some(scalar) = scalar {
+            return Ok(Expr::Literal(scalar, None));
         }
-        // Utf8 family and everything else: string comparison (matches the
-        // dictionary/dimension column behavior).
-        _ => lit(value),
-    };
+        // Out of range for the column type: compare in a wider type.
+        if let Ok(v) = i64::try_from(wide) {
+            Ok(lit(v))
+        } else {
+            let v = u64::try_from(wide)
+                .with_context(|| format!("value '{value}' does not fit in 64 bits"))?;
+            Ok(Expr::Literal(ScalarValue::UInt64(Some(v)), None))
+        }
+    }
+
+    let expr =
+        match data_type {
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64 => int_literal(value, data_type)?,
+            DataType::Boolean => lit(match value {
+                "true" => true,
+                "false" => false,
+                other => bail!("value '{other}' is not a valid Boolean"),
+            }),
+            DataType::Float64 => lit(value
+                .parse::<f64>()
+                .with_context(|| format!("value '{value}' is not a valid Float64"))?),
+            DataType::Timestamp(unit, tz) => {
+                let millis = value.parse::<i64>().with_context(|| {
+                    format!("value '{value}' is not an epoch-millisecond value")
+                })?;
+                let scalar =
+                    match unit {
+                        TimeUnit::Second => {
+                            ScalarValue::TimestampSecond(Some(millis.div_euclid(1000)), tz.clone())
+                        }
+                        TimeUnit::Millisecond => {
+                            ScalarValue::TimestampMillisecond(Some(millis), tz.clone())
+                        }
+                        TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(
+                            Some(millis.checked_mul(1000).with_context(|| {
+                                format!("value '{value}' overflows microseconds")
+                            })?),
+                            tz.clone(),
+                        ),
+                        TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(
+                            Some(millis.checked_mul(1_000_000).with_context(|| {
+                                format!("value '{value}' overflows nanoseconds")
+                            })?),
+                            tz.clone(),
+                        ),
+                    };
+                Expr::Literal(scalar, None)
+            }
+            // Utf8 family and everything else: string comparison (matches the
+            // dictionary/dimension column behavior).
+            _ => lit(value),
+        };
     Ok(expr)
+}
+
+/// An inclusion predicate: `column IN (v1, v2, ...)`.
+///
+/// Values are the text form of literals of the column's type (see
+/// [`typed_literal`]). A value that cannot equal any value of the column
+/// matches nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InPredicate {
+    pub column: String,
+    pub values: Vec<String>,
 }
 
 /// An exclusion predicate: `column != value` or `column NOT IN (v1, v2, ...)`.
@@ -176,6 +311,7 @@ pub struct AggregationRequest {
     pub aggregates: Vec<AggregateExpr>,
     pub predicates: Vec<EqualityPredicate>,
     pub range_predicates: Vec<RangePredicate>,
+    pub in_predicates: Vec<InPredicate>,
     pub exclusion_predicates: Vec<ExclusionPredicate>,
 }
 
@@ -197,6 +333,7 @@ pub fn is_metadata_count_star(request: &AggregationRequest) -> bool {
     request.group_by.is_empty()
         && request.predicates.is_empty()
         && request.range_predicates.is_empty()
+        && request.in_predicates.is_empty()
         && request.exclusion_predicates.is_empty()
         && request.aggregates.len() == 1
         && request.aggregates[0].function == AggFunction::Count
@@ -206,11 +343,12 @@ pub fn is_metadata_count_star(request: &AggregationRequest) -> bool {
 /// Detect a filtered, ungrouped `COUNT(*)` request backed by equality predicates.
 ///
 /// Returns `true` when the request is `SELECT COUNT(*) WHERE col = val [AND ...]`
-/// with no GROUP BY, no range predicates, and no exclusion predicates. This
+/// with no GROUP BY, no range, IN or exclusion predicates. This
 /// shape can be answered from an inverted index without scanning Parquet data.
 pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
     request.group_by.is_empty()
         && (!request.predicates.is_empty() || !request.range_predicates.is_empty())
+        && request.in_predicates.is_empty()
         && request.exclusion_predicates.is_empty()
         && request.aggregates.len() == 1
         && request.aggregates[0].function == AggFunction::Count
@@ -498,6 +636,9 @@ pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Res
         let schema = batches
             .first()
             .map_or_else(|| build_reaggregate_schema(request), RecordBatch::schema);
+        if request.group_by.is_empty() && !request.aggregates.is_empty() {
+            return empty_ungrouped_row(&schema, request);
+        }
         return Ok(RecordBatch::new_empty(schema));
     }
 
@@ -525,6 +666,47 @@ pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Res
     } else {
         reaggregate_grouped(&concatenated, request)
     }
+}
+
+/// The single row an ungrouped aggregate produces over zero rows, as in SQL:
+/// `COUNT` is 0, `SUM`/`MIN`/`MAX` are NULL, and a distinct-count sketch is
+/// empty. Segments that found no match return no row at all, so when every
+/// segment is empty (or every segment was pruned) the merged result must supply it.
+pub(crate) fn empty_ungrouped_row(
+    schema: &SchemaRef,
+    request: &AggregationRequest,
+) -> Result<RecordBatch> {
+    anyhow::ensure!(
+        schema.fields().len() == request.aggregates.len(),
+        "ungrouped aggregate schema has {} columns for {} aggregates",
+        schema.fields().len(),
+        request.aggregates.len()
+    );
+    let columns: Vec<ArrayRef> = request
+        .aggregates
+        .iter()
+        .zip(schema.fields())
+        .map(|(agg, field)| -> ArrayRef {
+            match agg.function {
+                AggFunction::DistinctCountHll if field.data_type() == &DataType::Binary => {
+                    let sketch = HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize();
+                    Arc::new(BinaryArray::from(vec![sketch.as_slice()]))
+                }
+                // COUNT, and a finalized distinct count, over no rows is 0.
+                AggFunction::Count | AggFunction::DistinctCountHll => {
+                    Arc::new(Int64Array::from(vec![0_i64]))
+                }
+                _ => datafusion::arrow::array::new_null_array(field.data_type(), 1),
+            }
+        })
+        .collect();
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone().with_nullable(true))
+        .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .context("failed to build the empty ungrouped aggregate row")
 }
 
 /// Convert intermediate HLL sketch columns (Binary) to final cardinality
@@ -1260,57 +1442,77 @@ impl GroupedMetricAccumulators {
 }
 
 /// Re-aggregate a concatenated batch, merging rows with matching GROUP BY keys.
+///
+/// Group keys are compared in Arrow's row format, so every column keeps its
+/// real type (integers, dates, booleans and NULLs included; `Utf8View`
+/// is normalized to `Utf8`). Output groups are sorted by key.
 fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Result<RecordBatch> {
+    use datafusion::arrow::compute::take;
+    use datafusion::arrow::row::{RowConverter, SortField};
+
     let num_gb = request.group_by.len();
     let num_rows = batch.num_rows();
 
-    // Build group key → list of row indices.
-    let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
-    let gb_columns: Vec<&dyn Array> = (0..num_gb).map(|i| batch.column(i).as_ref()).collect();
+    let gb_arrays: Vec<ArrayRef> = (0..num_gb)
+        .map(|i| {
+            let column = batch.column(i);
+            if column.data_type() == &DataType::Utf8View {
+                datafusion::arrow::compute::cast(column.as_ref(), &DataType::Utf8)
+                    .context("failed to normalize Utf8View group-by column")
+            } else {
+                Ok(Arc::clone(column))
+            }
+        })
+        .collect::<Result<_>>()?;
 
-    for row in 0..num_rows {
-        let key: Vec<String> = gb_columns
+    let converter = RowConverter::new(
+        gb_arrays
             .iter()
-            .map(|col| extract_string_value(*col, row))
-            .collect::<Result<Vec<_>>>()?;
-        groups.entry(key).or_default().push(row);
+            .map(|array| SortField::new(array.data_type().clone()))
+            .collect(),
+    )
+    .context("unsupported GROUP BY column type in re-aggregation")?;
+    let rows = converter
+        .convert_columns(&gb_arrays)
+        .context("failed to convert group keys")?;
+
+    // Group key → list of row indices, ordered by key.
+    let mut groups: std::collections::BTreeMap<datafusion::arrow::row::Row<'_>, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for row in 0..num_rows {
+        groups.entry(rows.row(row)).or_default().push(row);
     }
 
-    // Sort group keys for deterministic output.
-    let mut sorted_keys: Vec<Vec<String>> = groups.keys().cloned().collect();
-    sorted_keys.sort();
-
-    let out_rows = sorted_keys.len();
+    let out_rows = groups.len();
     let num_metrics = request.aggregates.len();
-    let mut gb_builders: Vec<Vec<String>> = vec![Vec::with_capacity(out_rows); num_gb];
+    let mut first_rows: Vec<u32> = Vec::with_capacity(out_rows);
     let mut accumulators = GroupedMetricAccumulators::new(num_metrics);
 
-    for key in &sorted_keys {
-        let row_indices = &groups[key];
-        for (g, val) in key.iter().enumerate() {
-            gb_builders[g].push(val.clone());
-        }
+    for row_indices in groups.values() {
+        first_rows
+            .push(u32::try_from(row_indices[0]).context("re-aggregation input exceeds u32 rows")?);
         accumulators.accumulate_group(batch, num_gb, &request.aggregates, row_indices)?;
     }
 
-    // Build output columns.
+    // Output group-by columns: the first row of each group, in the input type.
+    let first_rows = datafusion::arrow::array::UInt32Array::from(first_rows);
     let mut all_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + num_metrics);
-    for gb_col in &gb_builders {
-        all_columns.push(Arc::new(StringArray::from(gb_col.clone())));
+    for array in &gb_arrays {
+        all_columns
+            .push(take(array.as_ref(), &first_rows, None).context("failed to take group keys")?);
     }
 
     let (metric_columns, metric_fields) =
         accumulators.into_columns_and_fields(batch, num_gb, num_metrics)?;
     all_columns.extend(metric_columns);
 
-    // Build output schema: Utf8 for group-by, then metric fields.
     let batch_schema = batch.schema();
     let mut out_fields: Vec<Field> = Vec::with_capacity(num_gb + num_metrics);
-    for i in 0..num_gb {
+    for (i, array) in gb_arrays.iter().enumerate() {
         let source = batch_schema.field(i);
         out_fields.push(Field::new(
             source.name(),
-            DataType::Utf8,
+            array.data_type().clone(),
             source.is_nullable(),
         ));
     }
@@ -1319,21 +1521,6 @@ fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Res
     let out_schema = Arc::new(Schema::new(out_fields));
     RecordBatch::try_new(out_schema, all_columns)
         .context("failed to build reaggregate_grouped result")
-}
-
-/// Extract a string value from a column that may be `Utf8` or `Utf8View`.
-fn extract_string_value(col: &dyn Array, row: usize) -> Result<String> {
-    match col.data_type() {
-        DataType::Utf8 => {
-            let arr = col.as_string::<i32>();
-            Ok(arr.value(row).to_owned())
-        }
-        DataType::Utf8View => {
-            let arr = col.as_string_view();
-            Ok(arr.value(row).to_owned())
-        }
-        other => bail!("expected Utf8 or Utf8View for group-by column, got {other}"),
-    }
 }
 
 /// Merge an entire metric column into a single scalar by applying the
@@ -1572,6 +1759,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert_eq!(
@@ -1738,6 +1926,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -1757,6 +1946,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -1869,14 +2059,76 @@ mod tests {
     }
 
     #[test]
-    fn reaggregate_empty_batches_returns_empty() {
-        let result = reaggregate(&[], &total_request()).unwrap();
-        assert_eq!(result.num_rows(), 0, "empty input should produce zero rows");
+    fn reaggregate_empty_batches_returns_empty_for_grouped_request() {
+        let result = reaggregate(&[], &grouped_request()).unwrap();
+        assert_eq!(result.num_rows(), 0, "no groups means zero rows");
         assert_eq!(
             result.num_columns(),
-            2,
+            3,
             "empty result should still have the correct number of columns"
         );
+    }
+
+    #[test]
+    fn reaggregate_of_nothing_is_one_row_for_ungrouped_request() {
+        // SQL: an ungrouped aggregate over zero rows is one row, COUNT 0 and
+        // SUM NULL.
+        for batches in [vec![], vec![make_metric_batch(&[], &[])]] {
+            let result = reaggregate(&batches, &total_request()).unwrap();
+            assert_eq!(result.num_rows(), 1);
+            assert_eq!(result.num_columns(), 2);
+            assert!(result.column(0).is_null(0), "SUM over no rows is NULL");
+            let count = result
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("COUNT is Int64");
+            assert_eq!(count.value(0), 0);
+        }
+    }
+
+    #[test]
+    fn reaggregate_grouped_keeps_group_types_and_separates_null_from_empty_string() {
+        // Before the row-format keys, a NULL string key read as "" and merged
+        // with the real empty string, and an integer key was rejected.
+        let request = grouped_request();
+        let batch = |keys: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("country", keys.data_type().clone(), true),
+                Field::new("sum(revenue)", DataType::Int64, true),
+                Field::new("count(Int64(1))", DataType::Int64, true),
+            ]));
+            let n = keys.len();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    keys,
+                    Arc::new(Int64Array::from(vec![1_i64; n])),
+                    Arc::new(Int64Array::from(vec![1_i64; n])),
+                ],
+            )
+            .unwrap()
+        };
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some(""), None, Some(""), None]));
+        let merged = reaggregate(&[batch(strings)], &request).unwrap();
+        assert_eq!(merged.num_rows(), 2, "'' and NULL are different groups");
+        assert_eq!(merged.column(0).null_count(), 1);
+
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![Some(7), Some(-3), Some(7), None]));
+        let merged = reaggregate(&[batch(Arc::clone(&ints)), batch(ints)], &request).unwrap();
+        assert_eq!(merged.column(0).data_type(), &DataType::Int64);
+        assert_eq!(merged.num_rows(), 3, "-3, 7 and NULL");
+        let keys = merged
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        let sums = merged
+            .column(1)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        let by_key: Vec<(Option<i64>, i64)> = (0..3)
+            .map(|i| ((!keys.is_null(i)).then(|| keys.value(i)), sums.value(i)))
+            .collect();
+        assert!(by_key.contains(&(Some(7), 4)) && by_key.contains(&(Some(-3), 2)));
+        assert!(by_key.contains(&(None, 2)));
     }
 
     // ─── hll_column_names tests ───────────────────────────────────────
@@ -1894,6 +2146,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let names = hll_column_names(&request);
@@ -1916,6 +2169,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -1961,6 +2215,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         assert!(!is_metadata_count_star(&req), "SUM(x) should NOT match");
     }
@@ -1976,6 +2231,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         assert!(
             !is_metadata_count_star(&req),
@@ -2000,6 +2256,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         assert!(
             !is_metadata_count_star(&req),

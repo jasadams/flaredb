@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT region, SUM(amount) FROM t WHERE region >= -5 AND region < 10 GROUP BY region"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([region@0], 4), input_partitions=4
+    AggregateExec: mode=Partial, gby=[region@0 as region], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[region, amount], file_type=parquet, predicate=region@0 >= -5 AND region@0 < 10 AND region@0 >= -5 AND region@0 < 10, pruning_predicate=region_null_count@1 != row_count@2 AND region_max@0 >= -5 AND region_null_count@1 != row_count@2 AND region_min@3 < 10 AND region_null_count@1 != row_count@2 AND region_max@0 >= -5 AND region_null_count@1 != row_count@2 AND region_min@3 < 10, required_guarantees=[]

@@ -1,0 +1,12 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(*) FROM t WHERE page_url = '/a' OR page_url = '/b'"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          LeaseExec: files=1
+            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=(page_url@3 = /a OR page_url@3 = /b) AND (page_url@3 = /a OR page_url@3 = /b), pruning_predicate=(page_url_null_count@2 != row_count@3 AND page_url_min@0 <= /a AND /a <= page_url_max@1 OR page_url_null_count@2 != row_count@3 AND page_url_min@0 <= /b AND /b <= page_url_max@1) AND (page_url_null_count@2 != row_count@3 AND page_url_min@0 <= /a AND /a <= page_url_max@1 OR page_url_null_count@2 != row_count@3 AND page_url_min@0 <= /b AND /b <= page_url_max@1), required_guarantees=[page_url in (/a, /b)]

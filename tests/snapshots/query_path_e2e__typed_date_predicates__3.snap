@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(amount) FROM t WHERE day = DATE '2024-01-02'"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=day@2 = 2024-01-02 AND day@2 = 2024-01-02, pruning_predicate=day_null_count@2 != row_count@3 AND day_min@0 <= 2024-01-02 AND 2024-01-02 <= day_max@1 AND day_null_count@2 != row_count@3 AND day_min@0 <= 2024-01-02 AND 2024-01-02 <= day_max@1, required_guarantees=[day in (2024-01-02)]

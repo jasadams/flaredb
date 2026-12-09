@@ -699,17 +699,7 @@ impl StarTreeIndex {
         let dict_bytes: usize = self
             .dictionaries
             .iter()
-            .map(|d| {
-                // Column name string.
-                d.column_name().len()
-                    // Sorted values vector.
-                    + d.values()
-                        .iter()
-                        .map(|v| v.len() + std::mem::size_of::<String>())
-                        .sum::<usize>()
-                    // HashMap overhead: each entry is roughly (String, i32) + bucket.
-                    + d.values().len() * (std::mem::size_of::<String>() + std::mem::size_of::<i32>() + 8)
-            })
+            .map(DimensionDictionary::estimated_byte_size)
             .sum();
 
         let capability_bytes: usize = self
@@ -839,7 +829,7 @@ impl StarTreeBuilder {
         // Build bit-packed dimension columns.
         let dim_columns: Vec<BitPackedColumn> = (0..num_dimensions)
             .map(|d| {
-                let cardinality = builder.dictionaries[d].len();
+                let cardinality = builder.dictionaries[d].cardinality();
                 let bit_width = bits_for_cardinality(cardinality);
                 let values = &builder.dim_columns[d];
 
@@ -1646,13 +1636,16 @@ mod tests {
 
         // Verify country children exist.
         let de_dict_id = index.dictionaries[0]
-            .encode("DE")
+            .lookup("DE")
+            .unwrap()
             .expect("DE should be in dictionary");
         let jp_dict_id = index.dictionaries[0]
-            .encode("JP")
+            .lookup("JP")
+            .unwrap()
             .expect("JP should be in dictionary");
         let us_dict_id = index.dictionaries[0]
-            .encode("US")
+            .lookup("US")
+            .unwrap()
             .expect("US should be in dictionary");
 
         let (_, de_node) = find_child(&index.nodes, 0, de_dict_id).expect("DE child should exist");
@@ -1786,7 +1779,8 @@ mod tests {
 
         // The US and DE nodes should be leaves (no further children).
         let us_dict_id = index_large.dictionaries[0]
-            .encode("US")
+            .lookup("US")
+            .unwrap()
             .expect("US in dict");
         let (_, us_node_large) =
             find_child(&index_large.nodes, 0, us_dict_id).expect("US child exists");
@@ -1809,7 +1803,8 @@ mod tests {
 
         // The US node should have children (split into city level).
         let us_dict_id_s = index_small.dictionaries[0]
-            .encode("US")
+            .lookup("US")
+            .unwrap()
             .expect("US in dict");
         let (_us_idx, us_node_small) =
             find_child(&index_small.nodes, 0, us_dict_id_s).expect("US child exists");
@@ -2216,8 +2211,14 @@ mod tests {
         assert_eq!(index.dictionaries.len(), 2);
         assert_eq!(index.dictionaries[0].column_name(), "country");
         assert_eq!(index.dictionaries[1].column_name(), "city");
-        assert_eq!(index.dictionaries[0].values(), &["DE", "JP", "US"]);
-        assert_eq!(index.dictionaries[1].values(), &["Berlin", "NYC", "Tokyo"]);
+        assert_eq!(
+            index.dictionaries[0].utf8_values().unwrap(),
+            &["DE", "JP", "US"]
+        );
+        assert_eq!(
+            index.dictionaries[1].utf8_values().unwrap(),
+            &["Berlin", "NYC", "Tokyo"]
+        );
     }
 
     // ─── Records batch schema is correct ─────────────────────────────

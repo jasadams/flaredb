@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT day, COUNT(*) FROM t WHERE day > DATE '2024-01-02' GROUP BY day"
+expression: text
+---
+ProjectionExec: expr=[day@0 as day, count(Int64(1))@1 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=2, group_by=[day], aggregates=1

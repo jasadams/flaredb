@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(amount) FROM t WHERE label != 'a' AND label >= 'b'"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=label@3 != a AND label@3 >= b AND label@3 != a AND label@3 >= b, pruning_predicate=label_null_count@2 != row_count@3 AND (label_min@0 != a OR a != label_max@1) AND label_null_count@2 != row_count@3 AND label_max@1 >= b AND label_null_count@2 != row_count@3 AND (label_min@0 != a OR a != label_max@1) AND label_null_count@2 != row_count@3 AND label_max@1 >= b, required_guarantees=[label not in (a)]

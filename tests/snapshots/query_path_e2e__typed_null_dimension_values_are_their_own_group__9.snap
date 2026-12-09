@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT region, label, COUNT(*) FROM t GROUP BY region, label"
+expression: text
+---
+ProjectionExec: expr=[region@0 as region, label@1 as label, count(Int64(1))@2 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=2, group_by=[region, label], aggregates=1
