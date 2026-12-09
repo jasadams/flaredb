@@ -27,10 +27,7 @@ mod tests {
     use rust_olap::catalog::BloomFilterColumnConfig;
 
     use super::*;
-    use crate::recovery::{
-        TableIndexInfo, collect_bloom_filter_jobs, collect_inverted_index_jobs,
-        collect_star_tree_jobs,
-    };
+    use crate::recovery::{TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs};
 
     const CSV: &str = "id,name\n1,alice\n2,bob\n3,alice\n";
 
@@ -85,13 +82,10 @@ mod tests {
             name: "events".to_owned(),
             star_tree_config: table.star_tree_config().cloned(),
             inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
-            bloom_configs: table.bloom_filter_columns().map(<[_]>::to_vec),
             segments: table.segments().to_vec(),
         };
         let dir = data_dir.join("tables/events");
-        collect_star_tree_jobs(&info, &dir).len()
-            + collect_inverted_index_jobs(&info, &dir).len()
-            + collect_bloom_filter_jobs(&info, &dir).len()
+        collect_star_tree_jobs(&info, &dir).len() + collect_inverted_index_jobs(&info, &dir).len()
     }
 
     #[tokio::test]
