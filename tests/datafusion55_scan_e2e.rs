@@ -29,7 +29,7 @@ fn schema() -> SchemaRef {
     ]))
 }
 
-fn write_segment(directory: &Path, parity: i64) -> Arc<ParquetSegment> {
+fn write_crafted_parquet(directory: &Path, parity: i64) -> Arc<ParquetSegment> {
     std::fs::create_dir_all(directory).unwrap();
     let path = directory.join("data.parquet");
     let properties = WriterProperties::builder()
@@ -173,8 +173,8 @@ fn has_cached_scan(plan: &dyn ExecutionPlan) -> bool {
 async fn warm_cache_preserves_topk_dynamic_filter_and_runtime_row_group_pruning() {
     let tmp = tempfile::tempdir().unwrap();
     let segments = vec![
-        write_segment(&tmp.path().join("even"), 0),
-        write_segment(&tmp.path().join("odd"), 1),
+        write_crafted_parquet(&tmp.path().join("even"), 0),
+        write_crafted_parquet(&tmp.path().join("odd"), 1),
     ];
     // A zero-budget control cannot serve decoded columns: both this scan and
     // the predicate-bearing scans below read Parquet, making bytes comparable.
@@ -287,7 +287,7 @@ fn assert_parquet_filter_options(plan: &dyn ExecutionPlan, reorder: bool) -> usi
 #[tokio::test]
 async fn segment_scan_reorders_multiple_filters_from_session() {
     let tmp = tempfile::tempdir().unwrap();
-    let segments = vec![write_segment(&tmp.path().join("even"), 0)];
+    let segments = vec![write_crafted_parquet(&tmp.path().join("even"), 0)];
     for reorder in [true, false] {
         let ctx = SessionContext::new_with_config(
             rust_olap::default_session_config()

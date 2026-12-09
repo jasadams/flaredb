@@ -237,6 +237,15 @@ async fn add_csv_segment(
 
 /// The sealed data file of segment `id`, as the catalog records it.
 fn sealed_data_file(catalog: &Arc<RwLock<Catalog>>, id: &str) -> String {
+    sealed_metadata(catalog, id)
+        .parquet_location
+        .expect("sealed segment with a data file")
+}
+
+fn sealed_metadata(
+    catalog: &Arc<RwLock<Catalog>>,
+    id: &str,
+) -> rust_olap::catalog::SegmentMetadata {
     catalog
         .read()
         .unwrap()
@@ -245,8 +254,8 @@ fn sealed_data_file(catalog: &Arc<RwLock<Catalog>>, id: &str) -> String {
         .segments()
         .iter()
         .find(|segment| segment.id == id)
-        .and_then(|segment| segment.parquet_location.clone())
-        .expect("sealed segment with a data file")
+        .cloned()
+        .expect("sealed segment in the catalog")
 }
 
 /// A segment over the sealed data file of `id`, its indexes loading from the
@@ -260,14 +269,15 @@ fn sealed_segment(
     bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
     star_tree_cache: Arc<StarTreeIndexCache>,
 ) -> ParquetSegment {
-    let location = sealed_data_file(catalog, id);
+    let metadata = sealed_metadata(catalog, id);
+    let location = metadata.parquet_location.expect("sealed data file");
     let size = std::fs::metadata(&location).unwrap().len();
     ParquetSegment::with_index_cache_and_location(
         root.join("tables/events").join(id),
         schema,
         star_tree,
         bitmap,
-        2,
+        metadata.row_count,
         star_tree_cache,
         None,
         None,

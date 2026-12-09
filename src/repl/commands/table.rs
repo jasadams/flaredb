@@ -223,6 +223,7 @@ mod lifetime_drop_tests {
         let root = tempfile::tempdir()?;
         let catalog = fixture(root.path())?;
         let memory = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
             .load(
                 "owned",
                 std::collections::HashMap::from([(
@@ -269,6 +270,35 @@ mod lifetime_drop_tests {
                 .unwrap()
                 .table_uuid(),
             old
+        );
+        Ok(())
+    }
+
+    /// `.load t`, `.drop t`, `.load t` in one session: the sink fences the dropped
+    /// generation, and the table the second load creates has a generation of its
+    /// own.
+    #[tokio::test]
+    async fn a_table_loads_after_a_drop_of_the_same_name_in_one_session() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let catalog = fixture(root.path())?;
+        let (sink, _fault, _) = owned_fixture(root.path(), &catalog).await?;
+        let csv = root.path().join("hot.csv");
+        std::fs::write(&csv, "id\n7\n")?;
+        let load = || rust_olap::file_load::load_file(&catalog, root.path(), &csv, "hot", &sink);
+
+        handle_drop(&catalog, root.path(), "hot", None, Some(&sink)).await?;
+        assert_eq!(load().await?, 1);
+        handle_drop(&catalog, root.path(), "hot", None, Some(&sink)).await?;
+        assert_eq!(load().await?, 1, "the same name loads again after a drop");
+        assert_eq!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("hot")
+                .unwrap()
+                .segments()
+                .len(),
+            1
         );
         Ok(())
     }
@@ -439,6 +469,7 @@ mod lifetime_drop_tests {
         use iceberg::CatalogBuilder;
         use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
         let memory = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
             .load(
                 "owned",
                 std::collections::HashMap::from([(
@@ -522,29 +553,26 @@ mod lifetime_drop_tests {
         let csv = root.path().join("cold.csv");
         std::fs::write(&csv, "id\n7\n")?;
         let (schema, batches) = rust_olap::segment::read_source_batches(&csv, None).await?;
-        // The segment is native to the table, not to the owned table whose drop
-        // this test races: its data file lives in a warehouse of its own.
-        let native_sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
-            &root.path().join("native"),
-            None,
-            "flaredb",
-            None,
-        )
-        .await?;
         let segment = rust_olap::file_load::seal_loaded(
-            &native_sink,
+            &sink,
             rust_olap::file_load::LoadedSegment {
                 batches,
                 table_name: "hot",
                 data_dir: root.path(),
                 schema,
                 indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
-                native_uuid: None,
+                native_uuid: Some(&uuid),
                 write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
             },
         )
         .await?
         .expect("the file has a row");
+        let data_file = std::path::PathBuf::from(
+            segment
+                .parquet_location
+                .clone()
+                .expect("the sealed data file"),
+        );
         native.write().unwrap().add_segment("hot", segment)?;
         let schema = rust_olap::schema_provider::OlapSchema::new(
             native.clone(),
@@ -644,6 +672,10 @@ mod lifetime_drop_tests {
                     "hot".into()
                 ))
                 .await?
+        );
+        assert!(
+            data_file.exists(),
+            "the owned drop must not retire a file an admitted read still holds"
         );
         Ok(())
     }

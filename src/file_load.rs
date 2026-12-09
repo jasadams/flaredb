@@ -34,8 +34,6 @@ struct TableIndexConfig {
     bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
     sorted_column: Option<String>,
     no_dictionary_columns: Option<Vec<String>>,
-    /// The table's native generation, when the table already exists.
-    native_uuid: Option<String>,
 }
 
 /// Load `source_path` (CSV or Parquet) into `table_name` as one sealed segment,
@@ -74,7 +72,6 @@ pub async fn load_file(
             bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
             sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
             no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
-            native_uuid: table.map(|t| t.table_uuid().to_owned()),
         };
         drop(cat);
         config
@@ -88,7 +85,26 @@ pub async fn load_file(
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
         .validate_schema(table_name, &schema)?;
 
-    let segment = seal_loaded(
+    // A new table is registered in memory first: the seal needs its native
+    // generation, which the sink fences after a drop of an earlier table of the
+    // same name. Nothing is saved until the seal succeeded.
+    let (previous, native_uuid) = {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.ensure_publication_ready()?;
+        let previous = cat.get_table(table_name).cloned();
+        if previous.is_none() {
+            cat.create_table(table_name, Arc::clone(&schema))?;
+        }
+        let uuid = cat
+            .get_table(table_name)
+            .map(|table| table.table_uuid().to_owned())
+            .with_context(|| format!("table '{table_name}' vanished during load"))?;
+        (previous, uuid)
+    };
+
+    let sealed = seal_loaded(
         sink,
         LoadedSegment {
             batches,
@@ -100,7 +116,7 @@ pub async fn load_file(
                 inverted_index_columns: config.inverted_index_columns.as_deref(),
                 range_index_columns: config.range_index_columns.as_deref(),
             },
-            native_uuid: config.native_uuid.as_deref(),
+            native_uuid: Some(&native_uuid),
             write_config: SegmentWriteConfig {
                 bloom_filter_columns: config.bloom_filter_columns.as_deref(),
                 sorted_column: config.sorted_column.as_deref(),
@@ -108,15 +124,29 @@ pub async fn load_file(
             },
         },
     )
-    .await?
-    .with_context(|| format!("{} has no rows to load", source_path.display()))?;
+    .await;
+    let segment = match sealed {
+        Ok(Some(segment)) => segment,
+        failed => {
+            if previous.is_none() {
+                catalog
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+                    .drop_table(table_name)?;
+            }
+            return Err(match failed {
+                Err(error) => error,
+                _ => anyhow::anyhow!("{} has no rows to load", source_path.display()),
+            });
+        }
+    };
     let row_count = segment.row_count;
 
     {
         let mut cat = catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        save_loaded_membership(&mut cat, table_name, schema, segment)?;
+        save_loaded_membership(&mut cat, table_name, previous, segment)?;
     }
 
     Ok(row_count)
@@ -181,14 +211,9 @@ pub async fn seal_loaded(
 fn save_loaded_membership(
     catalog: &mut Catalog,
     table_name: &str,
-    schema: datafusion::arrow::datatypes::SchemaRef,
+    previous: Option<crate::catalog::TableMetadata>,
     metadata: SegmentMetadata,
 ) -> Result<()> {
-    catalog.ensure_publication_ready()?;
-    let previous = catalog.get_table(table_name).cloned();
-    if previous.is_none() {
-        catalog.create_table(table_name, schema)?;
-    }
     catalog.add_segment(table_name, metadata)?;
     let result = catalog.save().context("failed to save catalog after load");
     if result

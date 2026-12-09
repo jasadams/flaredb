@@ -200,4 +200,22 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[tokio::test]
+    async fn a_failed_seal_leaves_no_table_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let csv = dir.path().join("empty.csv");
+        std::fs::write(&csv, "id,name\n").unwrap();
+        let sink = local_sink(&data_dir).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+
+        assert!(
+            handle_load(&catalog, &data_dir, csv.to_str().unwrap(), "events", &sink)
+                .await
+                .is_err()
+        );
+        assert!(catalog.read().unwrap().get_table("events").is_none());
+    }
 }
