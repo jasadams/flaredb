@@ -81,7 +81,7 @@ and DataFusion's normal planning, joins, sort and aggregation.
 
 `StarTreeOptimizer` (`src/star_tree/optimizer.rs`) is a bottom-up logical rule. For an
 `Aggregate` over a table scan (with optional filter and projection) it extracts the
-aggregates, `GROUP BY` columns and equality, range and exclusion predicates, and looks up the
+aggregates, `GROUP BY` columns and equality, range, `IN` and exclusion predicates (a short `IN` reaches the rule as an `OR` of equalities on one column and is read back as an `IN`; every predicate on one dimension is combined into one constraint before the tree is walked), and looks up the
 table's config. If the star-tree covers every aggregate, group column and predicate, it
 replaces the `Aggregate` with a `SegmentQueryNode` carrying a string-typed
 `AggregationRequest` (`src/segment_query.rs`). Without a star-tree config, tables get four
@@ -118,7 +118,7 @@ and described in the catalog by a config hash so a config change triggers a rebu
 
 | Index | Code | File | Used for |
 |---|---|---|---|
-| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8` columns, dictionary-encoded; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version in `format.rs` (`VERSION`). |
+| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version 6 in `format.rs` (`VERSION`); an older file fails to load with an error naming both versions. |
 | Inverted | `src/inverted_index.rs` | `inverted.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
 | Range | `src/range_bitmap.rs` | `range_{column}.idx` (one per column) | Bit-sliced index for range predicates. |
 | Bloom | `src/bloom_filter.rs` | inside `data.parquet` | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
