@@ -292,6 +292,51 @@ use crate::segment_query::{
 
 const INITIAL_BUILDER_CAPACITY: usize = 4096;
 
+/// String columns, held as a dictionary. `Utf8View` is what `DataFusion`
+/// gives a table created from a Parquet file; it is stored exactly like
+/// `Utf8` and cast back to the table's type on the way out.
+const fn is_string_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Utf8 | DataType::Utf8View)
+}
+
+/// The batch with every `Utf8View` column as `Utf8`, the form the dictionary
+/// columns ingest. A batch without such a column is returned as is.
+fn normalize_string_views(batch: &RecordBatch) -> Result<RecordBatch> {
+    if !batch
+        .columns()
+        .iter()
+        .any(|column| column.data_type() == &DataType::Utf8View)
+    {
+        return Ok(batch.clone());
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            if column.data_type() == &DataType::Utf8View {
+                datafusion::arrow::compute::cast(column.as_ref(), &DataType::Utf8)
+                    .context("failed to read a Utf8View column as Utf8")
+            } else {
+                Ok(Arc::clone(column))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let fields = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.data_type() == &DataType::Utf8View {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .context("failed to rebuild a batch with Utf8 string columns")
+}
+
 fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
     match dt {
         DataType::Utf8 => Ok(Box::new(StringDictionaryBuilder::<Int32Type>::new())),
@@ -789,7 +834,7 @@ impl SegmentBuffer {
         let mut dict_count = 0usize;
 
         for field in table_schema.fields() {
-            if field.data_type() == &DataType::Utf8 {
+            if is_string_type(field.data_type()) {
                 output_fields.push(Field::new(
                     field.name(),
                     DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
@@ -835,7 +880,7 @@ impl SegmentBuffer {
         let strings = table_schema
             .fields()
             .iter()
-            .filter(|field| field.data_type() == &DataType::Utf8)
+            .filter(|field| is_string_type(field.data_type()))
             .count();
         let primitives = table_schema.fields().len() - strings;
         let descriptor_credit = budget.try_reserve(Self::descriptor_bytes(table_schema)?)?;
@@ -869,7 +914,7 @@ impl SegmentBuffer {
         let strings = schema
             .fields()
             .iter()
-            .filter(|field| field.data_type() == &DataType::Utf8)
+            .filter(|field| is_string_type(field.data_type()))
             .count();
         let primitives = schema.fields().len() - strings;
         let lists = schema
@@ -2254,6 +2299,7 @@ impl MutableSegment {
             .map_err(|_| anyhow::anyhow!("mutable destructive publication epoch exhausted"))
     }
     pub(crate) fn required_append_peak(&self, batch: &RecordBatch) -> Result<usize> {
+        let batch = &normalize_string_views(batch)?;
         let buffer = self
             .buffer
             .read()
@@ -2354,6 +2400,9 @@ impl MutableSegment {
             .iter()
             .map(|field| match field.data_type() {
                 DataType::Utf8 => Ok(Arc::new(StringArray::from(vec![Some("")])) as ArrayRef),
+                DataType::Utf8View => Ok(Arc::new(datafusion::arrow::array::StringViewArray::from(
+                    vec![Some("")],
+                )) as ArrayRef),
                 // A zero of the column's own type (Boolean: false).
                 scalar if is_scalar_column_type(scalar) => {
                     datafusion::arrow::compute::cast(&Int64Array::from(vec![Some(0)]), scalar)
@@ -2658,6 +2707,7 @@ impl MutableSegment {
             batch.schema().fields() == self.schema.fields(),
             "append schema mismatch"
         );
+        let batch = normalize_string_views(&batch)?;
         let buffer = self
             .buffer
             .read()
@@ -7746,6 +7796,37 @@ mod scalar_type_tests {
             assert_eq!(snapshot[0].columns()[0].as_ref(), batch.column(0).as_ref());
             assert_eq!(snapshot[0].columns()[1].as_ref(), batch.column(1).as_ref());
             assert!(segment.buffer.read().unwrap().stats.get("i16").is_none());
+        }
+    }
+
+    #[test]
+    fn utf8_view_columns_are_stored_like_utf8_and_keep_their_type() {
+        use datafusion::arrow::array::StringViewArray;
+        for managed in [false, true] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("s", DataType::Utf8View, true),
+                Field::new("n", DataType::Int16, true),
+            ]));
+            let strings = StringViewArray::from(vec![
+                Some("a"),
+                None,
+                Some("a longer string than twelve bytes"),
+                Some("a"),
+            ]);
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(strings),
+                    Arc::new(Int16Array::from(vec![1, 2, 3, 4])),
+                ],
+            )
+            .unwrap();
+            let (segment, _budgets) = segment(&schema, managed);
+            segment.append(batch.clone(), 0).unwrap();
+            let snapshot = segment.snapshot().unwrap();
+            assert_eq!(snapshot[0].schema().fields(), schema.fields());
+            assert_eq!(snapshot[0].column(0).as_ref(), batch.column(0).as_ref());
+            assert_eq!(snapshot[0].column(1).as_ref(), batch.column(1).as_ref());
         }
     }
 

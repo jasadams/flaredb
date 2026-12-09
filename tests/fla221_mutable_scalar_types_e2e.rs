@@ -40,6 +40,7 @@ fn schema() -> SchemaRef {
         Field::new("ratio", DataType::Float32, true),
         Field::new("price", DataType::Float64, true),
         Field::new("ok", DataType::Boolean, true),
+        Field::new("label", DataType::Utf8View, true),
         Field::new("amount", DataType::Int32, true),
     ]))
 }
@@ -53,6 +54,7 @@ fn message(i: i64) -> Vec<u8> {
     let k = usize::try_from(i % 6).unwrap();
     let pick = |values: [Value; 6]| values[k].clone();
     let days = [-25_567_i64, 0, 19_000, 19_000, -1, 20_000][k];
+    let label = ["a", "b", "c"][usize::try_from(i % 3).unwrap()];
     let row = json!({
         "id": i,
         "region": pick([json!(10), json!(-5), json!(32767), json!(-32768), json!(10), Value::Null]),
@@ -74,6 +76,7 @@ fn message(i: i64) -> Vec<u8> {
         "ratio": pick([json!(-1.5), json!(0.25), json!(0.1), Value::Null, json!(0.1), json!(2.5)]),
         "price": 0.1 * f64::from(i32::try_from(i).unwrap()),
         "ok": i % 2 == 0,
+        "label": label,
         "amount": i * 3 + 1,
     });
     serde_json::to_vec(&row).unwrap()
@@ -175,13 +178,16 @@ async fn oracle_rows(
 /// GROUP BY on an integer column, predicates on every other new type, and a
 /// full-row read that exposes each column's Arrow type.
 const QUERIES: &[&str] = &[
-    "SELECT id, region, small, ucount, uid, ubig, huge, mid, day, day64, ratio, price, ok, amount FROM t",
+    "SELECT id, region, small, ucount, uid, ubig, huge, mid, day, day64, ratio, price, ok, label, amount FROM t",
     "SELECT COUNT(*), SUM(amount) FROM t WHERE region = 10",
     "SELECT COUNT(*), SUM(amount) FROM t WHERE region >= -5 AND region < 100",
     "SELECT COUNT(*), SUM(amount) FROM t WHERE region IN (10, 32767)",
     "SELECT COUNT(*), SUM(amount) FROM t WHERE region != 10",
     "SELECT region, COUNT(*), SUM(amount) FROM t GROUP BY region",
     "SELECT small, COUNT(*) FROM t GROUP BY small",
+    "SELECT label, COUNT(*), SUM(amount) FROM t GROUP BY label",
+    "SELECT COUNT(*) FROM t WHERE label = 'b'",
+    "SELECT COUNT(*) FROM t WHERE label IN ('a', 'c') AND region = 10",
     "SELECT COUNT(*) FROM t WHERE small = -128",
     "SELECT COUNT(*) FROM t WHERE ucount >= 128",
     "SELECT COUNT(*) FROM t WHERE huge > 9223372036854775807",

@@ -134,6 +134,7 @@ fn is_supported_type(dt: &DataType) -> bool {
                 | DataType::Date32
                 | DataType::Date64
                 | DataType::Utf8
+                | DataType::Utf8View
                 | DataType::LargeUtf8
                 | DataType::Timestamp(TimeUnit::Millisecond, _)
         ),
@@ -155,7 +156,7 @@ fn can_coerce(val: &Value, dt: &DataType) -> bool {
         DataType::UInt64 => coerce_int::<u64>(val),
         DataType::Float32 | DataType::Float64 => val.is_number(),
         DataType::Timestamp(TimeUnit::Millisecond, _) => val.is_number() || val.is_string(),
-        DataType::Utf8 | DataType::LargeUtf8 => val.is_string(),
+        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => val.is_string(),
         DataType::List(field) => {
             // A JSON array where every non-null element matches the inner type.
             val.as_array().is_some_and(|arr| {
@@ -207,6 +208,11 @@ fn build_column(
             row_valid,
             capacity,
         )),
+        DataType::Utf8View => datafusion::arrow::compute::cast(
+            &build_utf8_column(field_name, parsed_rows, row_valid, capacity),
+            &DataType::Utf8View,
+        )
+        .context("failed to build a Utf8View column"),
         DataType::LargeUtf8 => Ok(build_large_utf8_column(
             field_name,
             parsed_rows,
@@ -1317,6 +1323,21 @@ mod tests {
             .column(0)
             .as_primitive::<datafusion::arrow::datatypes::Int8Type>();
         assert_eq!(values.values().to_vec(), vec![3, -3, 127]);
+    }
+
+    #[test]
+    fn utf8_view_column_is_built_as_a_view_array() {
+        use datafusion::arrow::array::StringViewArray;
+        let schema = make_schema(&[("s", DataType::Utf8View, true)]);
+        let messages: Vec<&[u8]> = vec![br#"{"s": "x"}"#, br#"{"s": null}"#, br#"{"s": 5}"#];
+        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
+        assert_eq!(errors, 1, "a number is not a string");
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .expect("StringViewArray");
+        assert_eq!((column.value(0), column.is_null(1)), ("x", true));
     }
 
     #[test]
