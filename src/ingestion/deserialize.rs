@@ -117,7 +117,11 @@ pub fn deserialize_json_batch(
 /// `List(scalar)` for multi-value columns.
 fn is_supported_type(dt: &DataType) -> bool {
     match dt {
-        DataType::List(field) => is_supported_type(field.data_type()),
+        // Exactly the element types `build_list_column` builds.
+        DataType::List(field) => matches!(
+            field.data_type(),
+            DataType::Boolean | DataType::Int64 | DataType::Float64 | DataType::Utf8
+        ),
         _ => matches!(
             dt,
             DataType::Boolean
@@ -154,7 +158,8 @@ fn can_coerce(val: &Value, dt: &DataType) -> bool {
         DataType::UInt16 => coerce_int::<u16>(val),
         DataType::UInt32 => coerce_int::<u32>(val),
         DataType::UInt64 => coerce_int::<u64>(val),
-        DataType::Float32 | DataType::Float64 => val.is_number(),
+        DataType::Float32 => json_f32(val).is_some(),
+        DataType::Float64 => val.is_number(),
         DataType::Timestamp(TimeUnit::Millisecond, _) => val.is_number() || val.is_string(),
         DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => val.is_string(),
         DataType::List(field) => {
@@ -282,6 +287,17 @@ fn json_int<T: TryFrom<i128>>(val: &Value) -> Option<T> {
 fn json_date64(val: &Value) -> Option<i64> {
     const DAY_MS: i64 = 86_400_000;
     json_int::<i64>(val).filter(|ms| ms % DAY_MS == 0)
+}
+
+/// A `Float32` value: a JSON number whose `f32` is finite. A magnitude past
+/// `f32::MAX` would otherwise be stored as infinity.
+fn json_f32(val: &Value) -> Option<f32> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "f64 → f32 rounding is expected for Float32 columns"
+    )]
+    let narrowed = val.as_f64()? as f32;
+    narrowed.is_finite().then_some(narrowed)
 }
 
 fn coerce_int<T: TryFrom<i128>>(val: &Value) -> bool {
@@ -423,15 +439,10 @@ fn build_float32_column(
             continue;
         }
         match extract_json_value(row.as_ref(), field_name) {
-            Some(Value::Number(n)) => {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "f64 → f32 truncation is expected for Float32 columns"
-                )]
-                let val = n.as_f64().context("JSON number is not a valid f64")? as f32;
-                builder.append_value(val);
+            Some(value) => {
+                builder.append_value(json_f32(value).context("JSON value is not a finite Float32")?)
             }
-            _ => builder.append_null(),
+            None => builder.append_null(),
         }
     }
     Ok(Arc::new(builder.finish()))
@@ -549,21 +560,9 @@ fn build_list_column(
             row_valid,
             capacity,
             Int64Builder::with_capacity(capacity * 4),
-            |builder, val| match val {
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        builder.append_value(i);
-                    } else if let Some(u) = n.as_u64() {
-                        #[expect(
-                            clippy::cast_possible_wrap,
-                            reason = "u64 values exceeding i64::MAX are truncated by design"
-                        )]
-                        builder.append_value(u as i64);
-                    } else {
-                        builder.append_null();
-                    }
-                }
-                _ => builder.append_null(),
+            |builder, val| match json_int::<i64>(val) {
+                Some(i) => builder.append_value(i),
+                None => builder.append_null(),
             },
         )),
         DataType::Float64 => Ok(build_list_typed::<Float64Builder>(
@@ -596,7 +595,10 @@ fn build_list_column(
                 _ => builder.append_null(),
             },
         )),
-        other => anyhow::bail!("unsupported inner type for List column '{field_name}': {other}"),
+        // Validation skipped every row that references this column, so no valid
+        // row remains: a zero-length array of the right type (as `build_column`
+        // does for an unsupported scalar type).
+        _ => Ok(new_empty_array(&DataType::List(Arc::clone(inner_field)))),
     }
 }
 
@@ -1330,6 +1332,50 @@ mod tests {
             .downcast_ref::<StringViewArray>()
             .expect("StringViewArray");
         assert_eq!((column.value(0), column.is_null(1)), ("x", true));
+    }
+
+    #[test]
+    fn float32_overflow_is_a_per_row_error_not_infinity() {
+        let schema = make_schema(&[("ratio", DataType::Float32, true)]);
+        let messages: Vec<&[u8]> = vec![
+            br#"{"ratio": 0.1}"#,
+            br#"{"ratio": 1e39}"#,
+            br#"{"ratio": -1e39}"#,
+            br#"{"ratio": 3.4e38}"#,
+        ];
+        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
+        assert_eq!(errors, 2);
+        let values = batch
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Float32Type>();
+        assert_eq!(values.values().to_vec(), vec![0.1_f32, 3.4e38_f32]);
+    }
+
+    #[test]
+    fn list_int64_elements_must_be_integers_that_fit() {
+        let list = |inner| DataType::List(Arc::new(Field::new("item", inner, true)));
+        let schema = make_schema(&[("xs", list(DataType::Int64), true)]);
+        let messages: Vec<&[u8]> = vec![
+            br#"{"xs": [1, null, -2]}"#,
+            br#"{"xs": [1, 3.5]}"#,
+            br#"{"xs": [18446744073709551615]}"#,
+            br#"{"xs": [2.0]}"#,
+        ];
+        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
+        assert_eq!(errors, 2, "a fractional element and one above i64::MAX");
+        assert_eq!(batch.num_rows(), 2);
+    }
+
+    #[test]
+    fn list_of_a_type_the_builder_lacks_skips_rows_instead_of_failing_the_batch() {
+        let list = |inner| DataType::List(Arc::new(Field::new("item", inner, true)));
+        for inner in [DataType::Date32, DataType::Date64, DataType::Utf8View] {
+            let schema = make_schema(&[("xs", list(inner), true)]);
+            let messages: Vec<&[u8]> = vec![br#"{"xs": [1]}"#];
+            let (batch, errors) =
+                deserialize_json_batch(&messages, &schema).expect("batch must not fail");
+            assert_eq!((errors, batch.num_rows()), (1, 0));
+        }
     }
 
     #[test]
