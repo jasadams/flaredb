@@ -2329,33 +2329,28 @@ impl MutableSegment {
                 ColSource::Dict(index) => {
                     // Sized from the input as it arrives; `Utf8View` is read
                     // in place, never cast just to be measured.
-                    let (expanded_bytes, required) = match batch.column(column).data_type() {
-                        DataType::Utf8View => {
-                            let array = batch
-                                .column(column)
-                                .as_any()
-                                .downcast_ref::<StringViewArray>()
-                                .context("expected Utf8View input")?;
-                            (
-                                expanded_string_bytes(array.iter())?,
-                                super::managed_dictionary::ManagedDictionary::empty_required(
-                                    array,
-                                )?,
-                            )
-                        }
-                        _ => {
-                            let array = batch
-                                .column(column)
-                                .as_any()
-                                .downcast_ref::<StringArray>()
-                                .context("expected Utf8 input")?;
-                            (
-                                expanded_string_bytes(array.iter())?,
-                                super::managed_dictionary::ManagedDictionary::empty_required(
-                                    array,
-                                )?,
-                            )
-                        }
+                    let (expanded_bytes, required) = if batch.column(column).data_type()
+                        == &DataType::Utf8View
+                    {
+                        let array = batch
+                            .column(column)
+                            .as_any()
+                            .downcast_ref::<StringViewArray>()
+                            .context("expected Utf8View input")?;
+                        (
+                            expanded_string_bytes(array.iter())?,
+                            super::managed_dictionary::ManagedDictionary::empty_required(&array)?,
+                        )
+                    } else {
+                        let array = batch
+                            .column(column)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .context("expected Utf8 input")?;
+                        (
+                            expanded_string_bytes(array.iter())?,
+                            super::managed_dictionary::ManagedDictionary::empty_required(&array)?,
+                        )
                     };
                     expanded[index] = expanded_bytes;
                     required

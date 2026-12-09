@@ -225,9 +225,13 @@ fn build_column(
             row_valid,
             capacity,
         )),
-        DataType::List(inner_field) => {
-            build_list_column(field_name, inner_field, parsed_rows, row_valid, capacity)
-        }
+        DataType::List(inner_field) => Ok(build_list_column(
+            field_name,
+            inner_field,
+            parsed_rows,
+            row_valid,
+            capacity,
+        )),
         // Unsupported types: the validation pass already skipped all rows that
         // reference unsupported columns, so we only reach here with zero valid rows.
         // Return a zero-length array of the correct type.
@@ -441,7 +445,8 @@ fn build_float32_column(
         }
         match extract_json_value(row.as_ref(), field_name) {
             Some(value) => {
-                builder.append_value(json_f32(value).context("JSON value is not a finite Float32")?)
+                builder
+                    .append_value(json_f32(value).context("JSON value is not a finite Float32")?);
             }
             None => builder.append_null(),
         }
@@ -559,9 +564,9 @@ fn build_list_column(
     parsed_rows: &[Option<serde_json::Map<String, Value>>],
     row_valid: &[bool],
     capacity: usize,
-) -> Result<ArrayRef> {
+) -> ArrayRef {
     match inner_field.data_type() {
-        DataType::Boolean => Ok(build_list_typed::<BooleanBuilder>(
+        DataType::Boolean => build_list_typed::<BooleanBuilder>(
             field_name,
             inner_field,
             parsed_rows,
@@ -572,8 +577,8 @@ fn build_list_column(
                 Value::Bool(b) => builder.append_value(*b),
                 _ => builder.append_null(),
             },
-        )),
-        DataType::Int64 => Ok(build_list_typed::<Int64Builder>(
+        ),
+        DataType::Int64 => build_list_typed::<Int64Builder>(
             field_name,
             inner_field,
             parsed_rows,
@@ -584,8 +589,8 @@ fn build_list_column(
                 Some(i) => builder.append_value(i),
                 None => builder.append_null(),
             },
-        )),
-        DataType::Float64 => Ok(build_list_typed::<Float64Builder>(
+        ),
+        DataType::Float64 => build_list_typed::<Float64Builder>(
             field_name,
             inner_field,
             parsed_rows,
@@ -602,8 +607,8 @@ fn build_list_column(
                 }
                 _ => builder.append_null(),
             },
-        )),
-        DataType::Utf8 => Ok(build_list_typed::<StringBuilder>(
+        ),
+        DataType::Utf8 => build_list_typed::<StringBuilder>(
             field_name,
             inner_field,
             parsed_rows,
@@ -614,11 +619,11 @@ fn build_list_column(
                 Value::String(s) => builder.append_value(s),
                 _ => builder.append_null(),
             },
-        )),
+        ),
         // Validation skipped every row that references this column, so no valid
         // row remains: a zero-length array of the right type (as `build_column`
         // does for an unsupported scalar type).
-        _ => Ok(new_empty_array(&DataType::List(Arc::clone(inner_field)))),
+        _ => new_empty_array(&DataType::List(Arc::clone(inner_field))),
     }
 }
 

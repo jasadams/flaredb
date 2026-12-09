@@ -68,7 +68,7 @@ pub struct PreparedDictionary {
 }
 impl ManagedDictionary {
     pub(crate) fn empty_required<'a>(
-        source: impl datafusion::arrow::array::StringArrayType<'a>,
+        source: &impl datafusion::arrow::array::StringArrayType<'a>,
     ) -> Result<usize> {
         let unique: std::collections::HashSet<&str> = source.iter().flatten().collect();
         let count = unique.len();
