@@ -18,8 +18,12 @@
 //! <catalog dir>/tables/<ns>.<table>.json       one pointer per table: names its current metadata JSON
 //! ```
 //!
-//! `<ns>` and `<table>` are the hex encoding of the UTF-8 name (namespace parts are
-//! joined with U+001F before encoding) so any Iceberg name is a safe file name.
+//! `<table>` is the hex encoding of the table name's UTF-8 bytes. `<ns>` is the hex
+//! encoding of each namespace part, joined with `-` (hex never produces `-` or
+//! `.`), so distinct names never share a file and any Iceberg name is a safe
+//! file name. The identifier is also stored inside each record and checked on
+//! read. Hex doubles the length, so a name whose record file name would pass
+//! 212 bytes is rejected before anything is written.
 //! The metadata JSON, manifests and data files live under the warehouse location
 //! and are read and written through the [`FileIO`] given at construction, as
 //! Iceberg lays them out. Only the pointers and the lock are local, so a
@@ -59,8 +63,6 @@ use serde::{Deserialize, Serialize};
 
 /// Namespace `location` property: where its tables live when set.
 const LOCATION: &str = "location";
-/// Separator between namespace parts before hex encoding.
-const NAMESPACE_PART_SEPARATOR: char = '\u{1f}';
 const LOCK_FILE: &str = "LOCK";
 const NAMESPACES_DIR: &str = "namespaces";
 const TABLES_DIR: &str = "tables";
@@ -128,13 +130,30 @@ fn encode_name(name: &str) -> String {
     })
 }
 
+/// Hex of each namespace part, joined by `-` (which hex never produces).
 fn namespace_file_stem(namespace: &NamespaceIdent) -> String {
-    let joined = namespace
+    namespace
         .iter()
-        .map(String::as_str)
+        .map(|part| encode_name(part))
         .collect::<Vec<_>>()
-        .join(&NAMESPACE_PART_SEPARATOR.to_string());
-    encode_name(&joined)
+        .join("-")
+}
+
+/// Longest record file name: 255 bytes minus the temp-file decoration
+/// (`.` + name + `.` + 36-byte uuid + `.tmp`).
+const MAX_RECORD_FILE_NAME: usize = 255 - 43;
+
+fn checked_record_name(file_name: String, what: &str) -> Result<String> {
+    if file_name.len() > MAX_RECORD_FILE_NAME {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "{what} is too long for the file catalog: its record file name would be {} bytes (limit {MAX_RECORD_FILE_NAME}); each name byte takes two",
+                file_name.len()
+            ),
+        ));
+    }
+    Ok(file_name)
 }
 
 fn is_record_file(path: &Path) -> bool {
@@ -179,13 +198,47 @@ fn sync_directory(dir: &Path) -> std::io::Result<()> {
 }
 
 async fn blocking<T: Send + 'static>(
-    what: &'static str,
+    what: String,
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| unexpected(format!("{what}: blocking task failed"), e))?
         .map_err(|e| unexpected(format!("{what}: I/O error"), e))
+}
+
+/// The local file behind a metadata location, if it is on the local filesystem
+/// (the read side treats anything that is not a URL as a local path).
+fn local_path_of(location: &str) -> Option<PathBuf> {
+    (!location.contains("://") && Path::new(location).is_absolute())
+        .then(|| PathBuf::from(location))
+}
+
+/// Make a written local file and its directory entry durable.
+fn fsync_file_and_parent(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()?;
+    path.parent().map_or(Ok(()), sync_directory)
+}
+
+/// Write the metadata JSON through `file_io` (keeping iceberg's compression-codec
+/// handling), then make it durable before any pointer can name it. On local
+/// storage `TableMetadata::write_to` is a plain file write with no fsync of the
+/// file or of its directory, so for a local location both are fsynced here; on
+/// object storage the write is complete when `write_to` returns.
+async fn write_metadata(
+    metadata: &TableMetadata,
+    file_io: &FileIO,
+    location: &MetadataLocation,
+) -> Result<()> {
+    metadata.write_to(file_io, location).await?;
+    let location = location.to_string();
+    if let Some(path) = local_path_of(&location) {
+        blocking(format!("fsync metadata file '{location}'"), move || {
+            fsync_file_and_parent(&path)
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 impl FileCatalog {
@@ -220,6 +273,18 @@ impl FileCatalog {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("open catalog lock '{}'", lock_path.display()))?;
+        // Make the new directory entries (LOCK, namespaces/, tables/ and the
+        // catalog directory itself) durable before anything is committed.
+        for dir in [Some(catalog_dir), catalog_dir.parent()]
+            .into_iter()
+            .flatten()
+        {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            sync_directory(dir)
+                .with_context(|| format!("fsync catalog directory '{}'", dir.display()))?;
+        }
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => anyhow::bail!(
@@ -236,25 +301,31 @@ impl FileCatalog {
             dir: catalog_dir.to_path_buf(),
             warehouse: warehouse.into(),
             file_io,
-            runtime: Runtime::current(),
+            runtime: Runtime::try_current()
+                .context("opening a file catalog needs a running tokio runtime")?,
             write_lock: tokio::sync::Mutex::new(()),
             _lock: lock,
         })
     }
 
-    fn namespace_path(&self, namespace: &NamespaceIdent) -> PathBuf {
-        self.dir.join(NAMESPACES_DIR).join(format!(
-            "{}.{RECORD_EXTENSION}",
-            namespace_file_stem(namespace)
-        ))
+    fn namespace_path(&self, namespace: &NamespaceIdent) -> Result<PathBuf> {
+        let name = checked_record_name(
+            format!("{}.{RECORD_EXTENSION}", namespace_file_stem(namespace)),
+            &format!("namespace {namespace:?}"),
+        )?;
+        Ok(self.dir.join(NAMESPACES_DIR).join(name))
     }
 
-    fn table_path(&self, table: &TableIdent) -> PathBuf {
-        self.dir.join(TABLES_DIR).join(format!(
-            "{}.{}.{RECORD_EXTENSION}",
-            namespace_file_stem(table.namespace()),
-            encode_name(table.name())
-        ))
+    fn table_path(&self, table: &TableIdent) -> Result<PathBuf> {
+        let name = checked_record_name(
+            format!(
+                "{}.{}.{RECORD_EXTENSION}",
+                namespace_file_stem(table.namespace()),
+                encode_name(table.name())
+            ),
+            &format!("table {table:?}"),
+        )?;
+        Ok(self.dir.join(TABLES_DIR).join(name))
     }
 
     async fn read_record<T: for<'de> Deserialize<'de> + Send + 'static>(
@@ -279,17 +350,21 @@ impl FileCatalog {
     async fn write_record<T: Serialize + Sync>(path: PathBuf, record: &T) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|e| unexpected("serialize catalog record".to_owned(), e))?;
-        blocking("write catalog record", move || {
-            write_file_atomically(&path, &bytes)
-        })
+        blocking(
+            format!("write catalog record '{}'", path.display()),
+            move || write_file_atomically(&path, &bytes),
+        )
         .await
     }
 
     async fn remove_record(path: PathBuf) -> Result<()> {
-        blocking("remove catalog record", move || {
-            std::fs::remove_file(&path)?;
-            path.parent().map_or(Ok(()), sync_directory)
-        })
+        blocking(
+            format!("remove catalog record '{}'", path.display()),
+            move || {
+                std::fs::remove_file(&path)?;
+                path.parent().map_or(Ok(()), sync_directory)
+            },
+        )
         .await
     }
 
@@ -298,17 +373,20 @@ impl FileCatalog {
         subdir: &'static str,
     ) -> Result<Vec<T>> {
         let dir = self.dir.join(subdir);
-        let paths = blocking("list catalog records", move || {
-            let mut paths = Vec::new();
-            for entry in std::fs::read_dir(&dir)? {
-                let path = entry?.path();
-                if is_record_file(&path) {
-                    paths.push(path);
+        let paths = blocking(
+            format!("list catalog records in '{}'", dir.display()),
+            move || {
+                let mut paths = Vec::new();
+                for entry in std::fs::read_dir(&dir)? {
+                    let path = entry?.path();
+                    if is_record_file(&path) {
+                        paths.push(path);
+                    }
                 }
-            }
-            paths.sort();
-            Ok(paths)
-        })
+                paths.sort();
+                Ok(paths)
+            },
+        )
         .await?;
         let mut records = Vec::with_capacity(paths.len());
         for path in paths {
@@ -319,14 +397,54 @@ impl FileCatalog {
         Ok(records)
     }
 
+    /// The stored record for `namespace`, if any. The stored identifier is
+    /// checked against the requested one, so a file-name collision is an error
+    /// rather than the wrong namespace.
+    async fn find_namespace(&self, namespace: &NamespaceIdent) -> Result<Option<NamespaceRecord>> {
+        let path = self.namespace_path(namespace)?;
+        let Some(record) = Self::read_record::<NamespaceRecord>(path.clone()).await? else {
+            return Ok(None);
+        };
+        if !record.namespace.iter().eq(namespace.iter()) {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "catalog record '{}' holds namespace {:?}, not {namespace:?}",
+                    path.display(),
+                    record.namespace
+                ),
+            ));
+        }
+        Ok(Some(record))
+    }
+
     async fn read_namespace(&self, namespace: &NamespaceIdent) -> Result<NamespaceRecord> {
-        Self::read_record(self.namespace_path(namespace))
+        self.find_namespace(namespace)
             .await?
             .ok_or_else(|| namespace_not_found(namespace))
     }
 
+    async fn find_pointer(&self, table: &TableIdent) -> Result<Option<TablePointer>> {
+        let path = self.table_path(table)?;
+        let Some(pointer) = Self::read_record::<TablePointer>(path.clone()).await? else {
+            return Ok(None);
+        };
+        if !pointer.namespace.iter().eq(table.namespace().iter()) || pointer.name != table.name {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "catalog record '{}' holds table {:?}.{}, not {table:?}",
+                    path.display(),
+                    pointer.namespace,
+                    pointer.name
+                ),
+            ));
+        }
+        Ok(Some(pointer))
+    }
+
     async fn read_pointer(&self, table: &TableIdent) -> Result<TablePointer> {
-        Self::read_record(self.table_path(table))
+        self.find_pointer(table)
             .await?
             .ok_or_else(|| table_not_found(table))
     }
@@ -362,10 +480,7 @@ impl FileCatalog {
         let current = self.load_table_from_pointer(commit.identifier()).await?;
         let staged = commit.apply(current)?;
         let location = MetadataLocation::from_str(staged.metadata_location_result()?)?;
-        staged
-            .metadata()
-            .write_to(staged.file_io(), &location)
-            .await?;
+        write_metadata(staged.metadata(), staged.file_io(), &location).await?;
         Ok(staged)
     }
 
@@ -374,7 +489,7 @@ impl FileCatalog {
         let identifier = staged.identifier();
         let mut pointer = self.read_pointer(identifier).await?;
         pointer.metadata_location = staged.metadata_location_result()?.to_owned();
-        Self::write_record(self.table_path(identifier), &pointer).await
+        Self::write_record(self.table_path(identifier)?, &pointer).await
     }
 
     async fn table_pointers(&self) -> Result<Vec<TablePointer>> {
@@ -424,7 +539,7 @@ impl Catalog for FileCatalog {
         if let Some(parent) = namespace.parent() {
             self.read_namespace(&parent).await?;
         }
-        if self.namespace_path(namespace).exists() {
+        if self.find_namespace(namespace).await?.is_some() {
             return Err(Error::new(
                 ErrorKind::NamespaceAlreadyExists,
                 format!("Cannot create namespace {namespace:?}. Namespace already exists."),
@@ -434,7 +549,7 @@ impl Catalog for FileCatalog {
             namespace: namespace.iter().cloned().collect(),
             properties: properties.clone(),
         };
-        Self::write_record(self.namespace_path(namespace), &record).await?;
+        Self::write_record(self.namespace_path(namespace)?, &record).await?;
         Ok(Namespace::with_properties(namespace.clone(), properties))
     }
 
@@ -447,11 +562,7 @@ impl Catalog for FileCatalog {
     }
 
     async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool> {
-        Ok(
-            Self::read_record::<NamespaceRecord>(self.namespace_path(namespace))
-                .await?
-                .is_some(),
-        )
+        Ok(self.find_namespace(namespace).await?.is_some())
     }
 
     /// The properties must be the full set of namespace properties.
@@ -463,7 +574,7 @@ impl Catalog for FileCatalog {
         let _guard = self.write_lock.lock().await;
         let mut record = self.read_namespace(namespace).await?;
         record.properties = properties;
-        Self::write_record(self.namespace_path(namespace), &record).await
+        Self::write_record(self.namespace_path(namespace)?, &record).await
     }
 
     async fn drop_namespace(&self, namespace: &NamespaceIdent) -> Result<()> {
@@ -485,7 +596,7 @@ impl Catalog for FileCatalog {
                 format!("Cannot drop namespace {namespace:?}: it still has tables or namespaces"),
             ));
         }
-        Self::remove_record(self.namespace_path(namespace)).await
+        Self::remove_record(self.namespace_path(namespace)?).await
     }
 
     async fn list_tables(&self, namespace: &NamespaceIdent) -> Result<Vec<TableIdent>> {
@@ -507,7 +618,7 @@ impl Catalog for FileCatalog {
         let _guard = self.write_lock.lock().await;
         let namespace_record = self.read_namespace(namespace).await?;
         let identifier = TableIdent::new(namespace.clone(), creation.name.clone());
-        if self.table_path(&identifier).exists() {
+        if self.find_pointer(&identifier).await?.is_some() {
             return Err(Error::new(
                 ErrorKind::TableAlreadyExists,
                 format!("Cannot create table {identifier:?}. Table already exists."),
@@ -530,13 +641,13 @@ impl Catalog for FileCatalog {
             .build()?
             .metadata;
         let location = MetadataLocation::try_new_with_metadata(&metadata)?;
-        metadata.write_to(&self.file_io, &location).await?;
+        write_metadata(&metadata, &self.file_io, &location).await?;
         let pointer = TablePointer {
             namespace: namespace.iter().cloned().collect(),
             name: identifier.name().to_owned(),
             metadata_location: location.to_string(),
         };
-        Self::write_record(self.table_path(&identifier), &pointer).await?;
+        Self::write_record(self.table_path(&identifier)?, &pointer).await?;
         self.table_from_location(&identifier, &pointer.metadata_location, Some(metadata))
             .await
     }
@@ -548,7 +659,7 @@ impl Catalog for FileCatalog {
     async fn drop_table(&self, table: &TableIdent) -> Result<()> {
         let _guard = self.write_lock.lock().await;
         self.read_pointer(table).await?;
-        Self::remove_record(self.table_path(table)).await
+        Self::remove_record(self.table_path(table)?).await
     }
 
     async fn purge_table(&self, _table: &TableIdent) -> Result<()> {
@@ -557,9 +668,7 @@ impl Catalog for FileCatalog {
 
     async fn table_exists(&self, table: &TableIdent) -> Result<bool> {
         self.read_namespace(table.namespace()).await?;
-        Ok(Self::read_record::<TablePointer>(self.table_path(table))
-            .await?
-            .is_some())
+        Ok(self.find_pointer(table).await?.is_some())
     }
 
     async fn rename_table(&self, _src: &TableIdent, _dest: &TableIdent) -> Result<()> {
@@ -986,6 +1095,104 @@ mod tests {
                 datafusion::execution::object_store::ObjectStoreUrl::local_filesystem().as_str()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn namespaces_whose_parts_differ_only_by_separator_do_not_collide() {
+        let dir = TempDir::new().unwrap();
+        let catalog = open(&dir).unwrap();
+        let nested = NamespaceIdent::from_strs(["a", "b"]).unwrap();
+        let joined = NamespaceIdent::new("a\u{1f}b".to_owned());
+        let dash = NamespaceIdent::new("a-b".to_owned());
+        catalog
+            .create_namespace(&NamespaceIdent::new("a".to_owned()), HashMap::new())
+            .await
+            .unwrap();
+        for (ns, owner) in [(&nested, "nested"), (&joined, "joined"), (&dash, "dash")] {
+            catalog
+                .create_namespace(ns, HashMap::from([("owner".to_owned(), owner.to_owned())]))
+                .await
+                .unwrap();
+        }
+        for (ns, owner) in [(&nested, "nested"), (&joined, "joined"), (&dash, "dash")] {
+            let found = catalog.get_namespace(ns).await.unwrap();
+            assert_eq!(
+                found.properties().get("owner").map(String::as_str),
+                Some(owner)
+            );
+            catalog.create_table(ns, creation("t", &[])).await.unwrap();
+            assert_eq!(catalog.list_tables(ns).await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_that_does_not_match_its_file_name_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let catalog = open(&dir).unwrap();
+        let ns = NamespaceIdent::new("db".to_owned());
+        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+        let other = NamespaceIdent::new("other".to_owned());
+        std::fs::copy(
+            catalog.namespace_path(&ns).unwrap(),
+            catalog.namespace_path(&other).unwrap(),
+        )
+        .unwrap();
+        let error = catalog.get_namespace(&other).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid, "{error}");
+        let error = catalog
+            .create_namespace(&other, HashMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid, "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_over_long_table_name_is_rejected_before_anything_is_written() {
+        let dir = TempDir::new().unwrap();
+        let catalog = open(&dir).unwrap();
+        let ns = NamespaceIdent::new("db".to_owned());
+        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+        let name = "t".repeat(120);
+        let error = catalog
+            .create_table(&ns, creation(&name, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(error.to_string().contains("too long"), "{error}");
+        assert!(
+            !dir.path().join("warehouse").exists(),
+            "no metadata was written for the rejected table"
+        );
+        // A name just inside the limit works.
+        catalog
+            .create_table(&ns, creation(&"t".repeat(90), &[]))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn opening_outside_a_tokio_runtime_is_an_error_not_a_panic() {
+        let dir = TempDir::new().unwrap();
+        let error = open(&dir).unwrap_err();
+        assert!(format!("{error:#}").contains("tokio runtime"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn metadata_is_fsynced_through_its_file_and_directory() {
+        let dir = TempDir::new().unwrap();
+        let catalog = open(&dir).unwrap();
+        let ns = NamespaceIdent::new("db".to_owned());
+        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+        let table = catalog.create_table(&ns, creation("t", &[])).await.unwrap();
+        let location = table.metadata_location().unwrap();
+        // The durability step addresses exactly the file that was written, and
+        // it fails loudly if that file is missing.
+        let path = local_path_of(location).expect("local warehouse path");
+        assert!(path.is_absolute() && path.exists());
+        fsync_file_and_parent(&path).unwrap();
+        assert!(fsync_file_and_parent(&path.with_extension("missing")).is_err());
+        assert_eq!(local_path_of("s3://bucket/x.metadata.json"), None);
+        assert_eq!(local_path_of("relative/x.metadata.json"), None);
     }
 
     #[tokio::test]
