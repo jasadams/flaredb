@@ -1,6 +1,5 @@
 ---
 source: tests/common/mod.rs
-assertion_line: 280
 description: SELECT COUNT(*) FROM events WHERE value >= 3
 expression: text
 ---

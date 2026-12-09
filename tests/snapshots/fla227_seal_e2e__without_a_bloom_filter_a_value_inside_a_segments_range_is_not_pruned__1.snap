@@ -1,6 +1,5 @@
 ---
 source: tests/common/mod.rs
-assertion_line: 280
 description: "SELECT * FROM events WHERE user_name = 'bobby'"
 expression: text
 ---

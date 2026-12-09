@@ -859,19 +859,16 @@ impl IcebergSink {
         } = commit;
         let tbl = self.ensure_table(table, arrow_schema).await?;
 
-        if snapshot_id_for_segment(&tbl, segment_id).is_some() {
+        if let Some(snapshot_id) = snapshot_id_for_segment(&tbl, segment_id) {
             // Already committed (re-seal / retry after a crash): no second commit;
             // report the file that commit wrote.
-            let file = Self::committed_data_files_from(&tbl, table)
-                .await?
-                .into_iter()
-                .find(|file| file.segment_id == segment_id)
-                .with_context(|| {
-                    format!(
-                        "segment '{segment_id}' is committed but its data file is not in the table"
-                    )
-                })?;
-            return Ok(CommitOutcome::Existing(file));
+            let mut files = files_added_by_snapshot(&tbl, snapshot_id, segment_id).await?;
+            anyhow::ensure!(
+                files.len() == 1,
+                "segment '{segment_id}' is committed as {} data files, not one",
+                files.len()
+            );
+            return Ok(CommitOutcome::Existing(files.remove(0)));
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
@@ -1473,6 +1470,41 @@ pub fn local_tail_segments<'a, S: std::hash::BuildHasher>(
         .iter()
         .filter(|s| !committed.contains(&s.id))
         .collect()
+}
+
+/// The data files one snapshot added, read from that snapshot's own manifests
+/// (not every file of the table).
+async fn files_added_by_snapshot(
+    table: &Table,
+    snapshot_id: i64,
+    segment_id: &str,
+) -> Result<Vec<CommittedDataFile>> {
+    let snapshot = table
+        .metadata()
+        .snapshot_by_id(snapshot_id)
+        .with_context(|| format!("snapshot {snapshot_id} is absent from the table metadata"))?
+        .clone();
+    let manifests = table.manifest_list_reader(&snapshot).load().await?;
+    let mut files = Vec::new();
+    for manifest_file in manifests
+        .entries()
+        .iter()
+        .filter(|manifest| manifest.added_snapshot_id == snapshot_id && manifest.has_added_files())
+    {
+        let manifest = table.manifest_reader().read(manifest_file).await?;
+        for entry in manifest.entries() {
+            if entry.status() == iceberg::spec::ManifestStatus::Added {
+                let data_file = entry.data_file();
+                files.push(CommittedDataFile {
+                    segment_id: segment_id.to_owned(),
+                    url: data_file.file_path().to_owned(),
+                    record_count: data_file.record_count(),
+                    size_bytes: data_file.file_size_in_bytes(),
+                });
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// Find the snapshot whose summary carries `flaredb.segment_id == segment_id`.
