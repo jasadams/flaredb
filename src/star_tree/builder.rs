@@ -1636,13 +1636,16 @@ mod tests {
 
         // Verify country children exist.
         let de_dict_id = index.dictionaries[0]
-            .encode("DE")
+            .lookup("DE")
+            .unwrap()
             .expect("DE should be in dictionary");
         let jp_dict_id = index.dictionaries[0]
-            .encode("JP")
+            .lookup("JP")
+            .unwrap()
             .expect("JP should be in dictionary");
         let us_dict_id = index.dictionaries[0]
-            .encode("US")
+            .lookup("US")
+            .unwrap()
             .expect("US should be in dictionary");
 
         let (_, de_node) = find_child(&index.nodes, 0, de_dict_id).expect("DE child should exist");
@@ -1776,7 +1779,8 @@ mod tests {
 
         // The US and DE nodes should be leaves (no further children).
         let us_dict_id = index_large.dictionaries[0]
-            .encode("US")
+            .lookup("US")
+            .unwrap()
             .expect("US in dict");
         let (_, us_node_large) =
             find_child(&index_large.nodes, 0, us_dict_id).expect("US child exists");
@@ -1799,7 +1803,8 @@ mod tests {
 
         // The US node should have children (split into city level).
         let us_dict_id_s = index_small.dictionaries[0]
-            .encode("US")
+            .lookup("US")
+            .unwrap()
             .expect("US in dict");
         let (_us_idx, us_node_small) =
             find_child(&index_small.nodes, 0, us_dict_id_s).expect("US child exists");

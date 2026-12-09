@@ -493,7 +493,7 @@ impl StarTreeIndex {
                     values.push(read_string(&mut r)?);
                 }
                 dictionaries
-                    .push(DimensionDictionary::from_values(&name, values).with_null(has_null));
+                    .push(DimensionDictionary::from_values(&name, values)?.with_null(has_null));
             } else {
                 let mut keys = Vec::with_capacity(num_values as usize);
                 for _ in 0..num_values {
@@ -948,8 +948,14 @@ mod tests {
             .enumerate()
         {
             for val in orig_dict.utf8_values().unwrap() {
-                let orig_id = orig_dict.encode(val).expect("original encode should work");
-                let rest_id = rest_dict.encode(val).expect("restored encode should work");
+                let orig_id = orig_dict
+                    .lookup(val)
+                    .unwrap()
+                    .expect("original encode should work");
+                let rest_id = rest_dict
+                    .lookup(val)
+                    .unwrap()
+                    .expect("restored encode should work");
                 assert_eq!(
                     orig_id, rest_id,
                     "dictionary {i}: encoding of '{val}' should match"

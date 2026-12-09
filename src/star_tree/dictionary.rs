@@ -56,24 +56,24 @@ const fn int_range(data_type: &DataType) -> Option<(i128, i128)> {
     })
 }
 
-/// Order-preserving `i64` key for a logical value already known to be in
-/// range for `data_type`. Only `UInt64` needs a transform.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-const fn key_from_logical(data_type: &DataType, value: i128) -> i64 {
+/// Order-preserving `i64` key for a logical value, or `None` when the value
+/// does not fit 64 bits. Only `UInt64` needs a transform.
+fn key_from_logical(data_type: &DataType, value: i128) -> Option<i64> {
     if matches!(data_type, DataType::UInt64) {
-        ((value as u64) ^ U64_ORDER_BIT).cast_signed()
+        u64::try_from(value)
+            .ok()
+            .map(|v| (v ^ U64_ORDER_BIT).cast_signed())
     } else {
-        value as i64
+        i64::try_from(value).ok()
     }
 }
 
 /// Inverse of [`key_from_logical`].
-#[allow(clippy::cast_sign_loss)]
-const fn logical_from_key(data_type: &DataType, key: i64) -> i128 {
+fn logical_from_key(data_type: &DataType, key: i64) -> i128 {
     if matches!(data_type, DataType::UInt64) {
-        ((key as u64) ^ U64_ORDER_BIT) as i128
+        i128::from(key.cast_unsigned() ^ U64_ORDER_BIT)
     } else {
-        key as i128
+        i128::from(key)
     }
 }
 
@@ -99,6 +99,17 @@ fn parse_logical(data_type: &DataType, text: &str) -> Option<i128> {
 #[must_use]
 pub fn is_valid_dimension_literal(data_type: &DataType, text: &str) -> bool {
     int_range(data_type).is_none() || parse_logical(data_type, text).is_some()
+}
+
+/// Every value and the NULL ID must be representable as a non-negative `i32`
+/// dictionary ID (negative IDs are reserved for the star sentinel).
+fn ensure_id_space(column_name: &str, distinct: usize) -> Result<()> {
+    anyhow::ensure!(
+        i32::try_from(distinct).is_ok_and(|n| n < i32::MAX),
+        "dimension '{column_name}' has {distinct} distinct values, more than the \
+         dictionary ID space holds"
+    );
+    Ok(())
 }
 
 /// Typed value storage of a [`DimensionDictionary`].
@@ -144,31 +155,30 @@ impl DimensionDictionary {
     ///
     /// Duplicates are deduplicated. Values are sorted and assigned sequential
     /// IDs starting from 0.
-    pub fn from_values(column_name: &str, values: impl IntoIterator<Item = String>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the distinct values (plus the NULL ID) do not fit
+    /// the `i32` ID space.
+    pub fn from_values(
+        column_name: &str,
+        values: impl IntoIterator<Item = String>,
+    ) -> Result<Self> {
         let mut unique: Vec<String> = values.into_iter().collect();
         unique.sort_unstable();
         unique.dedup();
+        ensure_id_space(column_name, unique.len())?;
 
-        let value_to_id = unique
-            .iter()
-            .enumerate()
-            .map(|(id, val)| {
-                // IDs are guaranteed non-negative and sequential, so the cast
-                // from usize to i32 is safe for any realistic cardinality.
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let id_i32 = id as i32;
-                (val.clone(), id_i32)
-            })
-            .collect();
+        let value_to_id = unique.iter().cloned().zip(0_i32..).collect();
 
-        Self {
+        Ok(Self {
             column_name: column_name.to_owned(),
             values: DictValues::Utf8 {
                 sorted: unique,
                 value_to_id,
             },
             has_null: false,
-        }
+        })
     }
 
     /// Build an integer-like dictionary from order-preserving keys.
@@ -178,7 +188,8 @@ impl DimensionDictionary {
     ///
     /// # Errors
     ///
-    /// Returns an error if `data_type` is not an integer-like dimension type.
+    /// Returns an error if `data_type` is not an integer-like dimension type
+    /// or the distinct keys (plus the NULL ID) do not fit the `i32` ID space.
     pub fn from_keys(
         column_name: &str,
         data_type: DataType,
@@ -190,37 +201,12 @@ impl DimensionDictionary {
         let mut sorted: Vec<i64> = keys.into_iter().collect();
         sorted.sort_unstable();
         sorted.dedup();
+        ensure_id_space(column_name, sorted.len())?;
         Ok(Self {
             column_name: column_name.to_owned(),
             values: DictValues::Int { data_type, sorted },
             has_null: false,
         })
-    }
-
-    /// Build an integer-like dictionary from logical values (the value as it
-    /// appears in the column, widened to `i128`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `data_type` is not integer-like or a value is out
-    /// of range for it.
-    pub fn from_logical_values(
-        column_name: &str,
-        data_type: DataType,
-        values: impl IntoIterator<Item = i128>,
-    ) -> Result<Self> {
-        let (min, max) = int_range(&data_type)
-            .with_context(|| format!("{data_type} is not an integer-like dimension type"))?;
-        let keys = values
-            .into_iter()
-            .map(|v| {
-                if v < min || v > max {
-                    bail!("value {v} out of range for {data_type} dimension '{column_name}'");
-                }
-                Ok(key_from_logical(&data_type, v))
-            })
-            .collect::<Result<Vec<i64>>>()?;
-        Self::from_keys(column_name, data_type, keys)
     }
 
     /// Record whether the column contains NULLs (see [`Self::null_id`]).
@@ -238,8 +224,10 @@ impl DimensionDictionary {
     /// The ID NULL is encoded as: one past the last value, so it sorts last.
     /// `None` when the column has no NULLs.
     pub fn null_id(&self) -> Option<i32> {
+        // Constructors guarantee `len() < i32::MAX`.
         self.has_null
-            .then(|| i32::try_from(self.len()).expect("dictionary cardinality fits i32"))
+            .then(|| i32::try_from(self.len()).ok())
+            .flatten()
     }
 
     /// Size of the ID space: every value plus the NULL ID if there is one.
@@ -304,26 +292,36 @@ impl DimensionDictionary {
         self.len() == 0
     }
 
-    /// Encode the text form of a literal to its integer ID.
+    /// Look up the text form of a literal and return its integer ID.
     ///
-    /// Returns `None` if the value is not in the dictionary, including text
-    /// that is not a valid value of the dictionary's type or is out of its
-    /// range (such a literal can never equal a stored value). The caller is
-    /// responsible for handling the [`STAR_VALUE`] sentinel separately.
-    pub fn encode(&self, text: &str) -> Option<i32> {
+    /// `Ok(None)` means the literal is well-formed but not in the dictionary
+    /// (including an integer outside the type's range), so it equals no
+    /// stored value. A literal that is not well-formed for an integer-like,
+    /// date or boolean dictionary is an error, never silently "no match".
+    /// The caller handles the [`STAR_VALUE`] sentinel separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `text` is not a valid literal of the dictionary's type.
+    pub fn lookup(&self, text: &str) -> Result<Option<i32>> {
         match &self.values {
-            DictValues::Utf8 { value_to_id, .. } => value_to_id.get(text).copied(),
+            DictValues::Utf8 { value_to_id, .. } => Ok(value_to_id.get(text).copied()),
             DictValues::Int { data_type, sorted } => {
-                let logical = parse_logical(data_type, text)?;
-                let (min, max) = int_range(data_type)?;
-                if logical < min || logical > max {
-                    return None;
-                }
-                let key = key_from_logical(data_type, logical);
-                sorted
+                let logical = parse_logical(data_type, text).with_context(|| {
+                    format!(
+                        "'{text}' is not a valid {data_type} value for dimension '{}'",
+                        self.column_name
+                    )
+                })?;
+                let in_range =
+                    int_range(data_type).is_some_and(|(min, max)| logical >= min && logical <= max);
+                let Some(key) = key_from_logical(data_type, logical).filter(|_| in_range) else {
+                    return Ok(None);
+                };
+                Ok(sorted
                     .binary_search(&key)
                     .ok()
-                    .and_then(|idx| i32::try_from(idx).ok())
+                    .and_then(|idx| i32::try_from(idx).ok()))
             }
         }
     }
@@ -407,6 +405,7 @@ impl DimensionDictionary {
     ///
     /// Returns `None` for [`STAR_VALUE`] (-1), any out-of-range ID, and for
     /// integer-like dictionaries (use [`Self::decode_array`] for those).
+    #[cfg(test)]
     pub fn decode_text(&self, id: i32) -> Option<&str> {
         let idx = usize::try_from(id).ok()?;
         match &self.values {
@@ -432,7 +431,7 @@ impl DimensionDictionary {
                     out.push(if Some(id) == null_id {
                         None
                     } else {
-                        Some(self.lookup(sorted, id)?.as_str())
+                        Some(self.slot(sorted, id)?.as_str())
                     });
                 }
                 Ok(Arc::new(StringArray::from(out)))
@@ -443,15 +442,15 @@ impl DimensionDictionary {
                     keys.push(if Some(id) == null_id {
                         None
                     } else {
-                        Some(*self.lookup(sorted, id)?)
+                        Some(*self.slot(sorted, id)?)
                     });
                 }
-                Ok(keys_to_array(data_type, &keys))
+                keys_to_array(data_type, &keys)
             }
         }
     }
 
-    fn lookup<'a, T>(&self, sorted: &'a [T], id: i32) -> Result<&'a T> {
+    fn slot<'a, T>(&self, sorted: &'a [T], id: i32) -> Result<&'a T> {
         usize::try_from(id)
             .ok()
             .and_then(|idx| sorted.get(idx))
@@ -466,16 +465,18 @@ impl DimensionDictionary {
 
 /// Build the Arrow array of `data_type` from order-preserving keys
 /// (`None` is NULL).
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn keys_to_array(data_type: &DataType, keys: &[Option<i64>]) -> ArrayRef {
+fn keys_to_array(data_type: &DataType, keys: &[Option<i64>]) -> Result<ArrayRef> {
     macro_rules! build {
-        ($array:ty, $cast:ty) => {
-            Arc::new(<$array>::from_iter(
-                keys.iter().map(|k| k.map(|k| k as $cast)),
-            ))
-        };
+        ($array:ty, $native:ty) => {{
+            let values = keys
+                .iter()
+                .map(|k| k.map(<$native>::try_from).transpose())
+                .collect::<Result<Vec<Option<$native>>, _>>()
+                .with_context(|| format!("dictionary key out of range for {data_type}"))?;
+            Arc::new(<$array>::from(values)) as ArrayRef
+        }};
     }
-    match data_type {
+    Ok(match data_type {
         DataType::Int8 => build!(Int8Array, i8),
         DataType::Int16 => build!(Int16Array, i16),
         DataType::Int32 => build!(Int32Array, i32),
@@ -484,17 +485,23 @@ fn keys_to_array(data_type: &DataType, keys: &[Option<i64>]) -> ArrayRef {
         DataType::UInt16 => build!(UInt16Array, u16),
         DataType::UInt32 => build!(UInt32Array, u32),
         DataType::UInt64 => {
-            Arc::new(UInt64Array::from_iter(keys.iter().map(|k| {
-                k.map(|k| logical_from_key(&DataType::UInt64, k) as u64)
-            })))
+            let values = keys
+                .iter()
+                .map(|k| {
+                    k.map(|k| u64::try_from(logical_from_key(&DataType::UInt64, k)))
+                        .transpose()
+                })
+                .collect::<Result<Vec<Option<u64>>, _>>()
+                .context("dictionary key out of range for UInt64")?;
+            Arc::new(UInt64Array::from(values))
         }
         DataType::Date32 => build!(Date32Array, i32),
         DataType::Date64 => build!(Date64Array, i64),
         DataType::Boolean => Arc::new(BooleanArray::from_iter(
             keys.iter().map(|k| k.map(|k| k != 0)),
         )),
-        other => unreachable!("not an integer-like dimension type: {other}"),
-    }
+        other => bail!("{other} is not an integer-like dimension type"),
+    })
 }
 
 /// Result of encoding dimension columns across one or more `RecordBatch`es.
@@ -516,7 +523,6 @@ pub struct EncodedDimensions {
 /// Visit each row of a dimension column as an order-preserving key.
 ///
 /// `None` is a NULL. String columns are not handled here.
-#[allow(clippy::cast_possible_wrap)]
 fn for_each_int_key(array: &dyn Array, mut visit: impl FnMut(Option<i64>)) -> Result<()> {
     macro_rules! visit_primitive {
         ($type:ty, $key:expr) => {{
@@ -534,7 +540,9 @@ fn for_each_int_key(array: &dyn Array, mut visit: impl FnMut(Option<i64>)) -> Re
         DataType::UInt8 => visit_primitive!(UInt8Type, i64::from),
         DataType::UInt16 => visit_primitive!(UInt16Type, i64::from),
         DataType::UInt32 => visit_primitive!(UInt32Type, i64::from),
-        DataType::UInt64 => visit_primitive!(UInt64Type, |v: u64| (v ^ U64_ORDER_BIT) as i64),
+        DataType::UInt64 => {
+            visit_primitive!(UInt64Type, |v: u64| (v ^ U64_ORDER_BIT).cast_signed())
+        }
         DataType::Date32 => visit_primitive!(Date32Type, i64::from),
         DataType::Date64 => visit_primitive!(Date64Type, |v| v),
         DataType::Boolean => {
@@ -591,10 +599,11 @@ fn build_dictionary(batches: &[RecordBatch], column_name: &str) -> Result<Dimens
     });
     if data_type == DataType::Utf8 {
         let values = collect_unique_strings(batches, column_name)?;
-        return Ok(DimensionDictionary::from_values(column_name, values).with_null(has_null));
+        return Ok(DimensionDictionary::from_values(column_name, values)?.with_null(has_null));
     }
 
-    // Deduplicate per batch so memory is bounded by distinct values, not rows.
+    // A running deduplicated key set: memory is bounded by the distinct
+    // values seen so far, not by the number of rows or batches.
     let mut keys: Vec<i64> = Vec::new();
     for batch in batches {
         let idx = batch.schema().index_of(column_name)?;
@@ -607,30 +616,32 @@ fn build_dictionary(batches: &[RecordBatch], column_name: &str) -> Result<Dimens
         batch_keys.sort_unstable();
         batch_keys.dedup();
         keys.extend(batch_keys);
+        keys.sort_unstable();
+        keys.dedup();
     }
     Ok(DimensionDictionary::from_keys(column_name, data_type, keys)?.with_null(has_null))
 }
 
-/// Collect unique string values from the given column across all batches.
-fn collect_unique_strings(batches: &[RecordBatch], column_name: &str) -> Result<Vec<String>> {
-    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    let mut values: Vec<String> = Vec::with_capacity(total_rows);
+/// Collect the distinct string values of the given column across all batches.
+/// A value already seen is not copied again, so memory is bounded by the
+/// distinct values, not by the number of rows.
+fn collect_unique_strings(
+    batches: &[RecordBatch],
+    column_name: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut values = std::collections::BTreeSet::new();
+    let mut add = |value: &str| {
+        if !values.contains(value) {
+            values.insert(value.to_owned());
+        }
+    };
 
     for batch in batches {
         let col_idx = batch.schema().index_of(column_name)?;
         let array = batch.column(col_idx);
         match array.data_type() {
-            DataType::Utf8 => {
-                let string_array = array.as_string::<i32>();
-                for value in string_array.iter().flatten() {
-                    values.push(value.to_owned());
-                }
-            }
-            DataType::Utf8View => {
-                for value in array.as_string_view().iter().flatten() {
-                    values.push(value.to_owned());
-                }
-            }
+            DataType::Utf8 => array.as_string::<i32>().iter().flatten().for_each(&mut add),
+            DataType::Utf8View => array.as_string_view().iter().flatten().for_each(&mut add),
             other => {
                 bail!("dimension column '{column_name}': expected a string column, got {other}")
             }
@@ -706,16 +717,20 @@ fn encode_column(
                     }
                 },
                 Some(key) => {
-                    if let Ok(id) = sorted.binary_search(&key) {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                        builder.append_value(id as i32);
-                    } else {
-                        error.get_or_insert_with(|| {
-                            anyhow::anyhow!(
-                                "value not found in dictionary for column '{column_name}'"
-                            )
-                        });
-                        builder.append_null();
+                    match sorted
+                        .binary_search(&key)
+                        .ok()
+                        .and_then(|id| i32::try_from(id).ok())
+                    {
+                        Some(id) => builder.append_value(id),
+                        None => {
+                            error.get_or_insert_with(|| {
+                                anyhow::anyhow!(
+                                    "value not found in dictionary for column '{column_name}'"
+                                )
+                            });
+                            builder.append_null();
+                        }
                     }
                 }
             })?;
@@ -825,16 +840,17 @@ mod tests {
         let dict = DimensionDictionary::from_values(
             "country",
             vec!["US".to_owned(), "DE".to_owned(), "JP".to_owned()],
-        );
+        )
+        .unwrap();
 
         // Sorted order: DE=0, JP=1, US=2
         assert_eq!(
-            dict.encode("DE"),
+            dict.lookup("DE").unwrap(),
             Some(0),
             "DE should be first alphabetically"
         );
-        assert_eq!(dict.encode("JP"), Some(1), "JP should be second");
-        assert_eq!(dict.encode("US"), Some(2), "US should be third");
+        assert_eq!(dict.lookup("JP").unwrap(), Some(1), "JP should be second");
+        assert_eq!(dict.lookup("US").unwrap(), Some(2), "US should be third");
     }
 
     #[test]
@@ -848,7 +864,8 @@ mod tests {
                 "LA".to_owned(),
                 "SF".to_owned(),
             ],
-        );
+        )
+        .unwrap();
 
         assert_eq!(dict.len(), 3, "should have 3 unique values");
         assert_eq!(
@@ -861,15 +878,20 @@ mod tests {
     #[test]
     fn dictionary_encode_returns_none_for_unknown_value() {
         let dict =
-            DimensionDictionary::from_values("country", vec!["US".to_owned(), "DE".to_owned()]);
+            DimensionDictionary::from_values("country", vec!["US".to_owned(), "DE".to_owned()])
+                .unwrap();
 
-        assert_eq!(dict.encode("FR"), None, "unknown value should return None");
+        assert_eq!(
+            dict.lookup("FR").unwrap(),
+            None,
+            "unknown value should return None"
+        );
     }
 
     #[test]
     fn dictionary_decode_round_trip() {
         let values = vec!["alpha".to_owned(), "gamma".to_owned(), "beta".to_owned()];
-        let dict = DimensionDictionary::from_values("dim", values);
+        let dict = DimensionDictionary::from_values("dim", values).unwrap();
 
         // Sorted: alpha=0, beta=1, gamma=2
         for id in 0..dict.len() {
@@ -877,7 +899,8 @@ mod tests {
             let id_i32 = id as i32;
             let decoded = dict.decode_text(id_i32).expect("valid ID should decode");
             let re_encoded = dict
-                .encode(decoded)
+                .lookup(decoded)
+                .unwrap()
                 .expect("decoded value should re-encode");
             assert_eq!(
                 re_encoded, id_i32,
@@ -888,7 +911,7 @@ mod tests {
 
     #[test]
     fn dictionary_decode_star_value_returns_none() {
-        let dict = DimensionDictionary::from_values("country", vec!["US".to_owned()]);
+        let dict = DimensionDictionary::from_values("country", vec!["US".to_owned()]).unwrap();
 
         assert_eq!(
             dict.decode_text(STAR_VALUE),
@@ -900,7 +923,8 @@ mod tests {
     #[test]
     fn dictionary_decode_out_of_range_returns_none() {
         let dict =
-            DimensionDictionary::from_values("country", vec!["US".to_owned(), "DE".to_owned()]);
+            DimensionDictionary::from_values("country", vec!["US".to_owned(), "DE".to_owned()])
+                .unwrap();
 
         assert_eq!(
             dict.decode_text(99),
@@ -916,13 +940,13 @@ mod tests {
 
     #[test]
     fn dictionary_column_name() {
-        let dict = DimensionDictionary::from_values("city", vec!["NYC".to_owned()]);
+        let dict = DimensionDictionary::from_values("city", vec!["NYC".to_owned()]).unwrap();
         assert_eq!(dict.column_name(), "city");
     }
 
     #[test]
     fn dictionary_empty() {
-        let dict = DimensionDictionary::from_values("empty_dim", vec![]);
+        let dict = DimensionDictionary::from_values("empty_dim", vec![]).unwrap();
         assert!(dict.is_empty(), "dictionary with no values should be empty");
         assert_eq!(dict.len(), 0);
     }
@@ -1197,11 +1221,11 @@ mod tests {
             vec![Some("US"), None, Some("DE")]
         );
         // A column without NULLs has no NULL ID.
-        let no_nulls = DimensionDictionary::from_values("c", vec!["x".to_owned()]);
+        let no_nulls = DimensionDictionary::from_values("c", vec!["x".to_owned()]).unwrap();
         assert_eq!(no_nulls.null_id(), None);
         assert_eq!(no_nulls.cardinality(), 1);
         // A NULL never matches a literal or a range.
-        assert_eq!(country.encode(""), None);
+        assert_eq!(country.lookup("").unwrap(), None);
         assert!(!country.resolve_range(None, None).unwrap().contains(&2));
     }
 
@@ -1335,7 +1359,7 @@ mod tests {
     }
 
     fn ids_of(dict: &DimensionDictionary, values: &[&str]) -> Vec<Option<i32>> {
-        values.iter().map(|v| dict.encode(v)).collect()
+        values.iter().map(|v| dict.lookup(v).unwrap()).collect()
     }
 
     #[test]
@@ -1372,11 +1396,12 @@ mod tests {
             ]
         );
         // Out-of-range and malformed literals match nothing.
-        assert_eq!(dict.encode("128"), None);
-        assert_eq!(dict.encode("-129"), None);
-        assert_eq!(dict.encode("5.0"), None);
-        assert_eq!(dict.encode("abc"), None);
-        assert_eq!(dict.encode(""), None);
+        assert_eq!(dict.lookup("128").unwrap(), None);
+        assert_eq!(dict.lookup("-129").unwrap(), None);
+        // Malformed literals are errors, never "no match".
+        for malformed in ["5.0", "abc", ""] {
+            assert!(dict.lookup(malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]
@@ -1399,7 +1424,7 @@ mod tests {
             ),
             vec![Some(0), Some(1), Some(2), Some(3)]
         );
-        assert_eq!(d64.encode("9223372036854775808"), None);
+        assert_eq!(d64.lookup("9223372036854775808").unwrap(), None);
         let decoded = d64.decode_array(0..4).unwrap();
         assert_eq!(
             decoded.as_primitive::<Int64Type>().values().to_vec(),
@@ -1414,8 +1439,8 @@ mod tests {
             ids_of(&d8, &["0", "7", "200", "255"]),
             vec![Some(0), Some(1), Some(2), Some(3)]
         );
-        assert_eq!(d8.encode("256"), None);
-        assert_eq!(d8.encode("-1"), None);
+        assert_eq!(d8.lookup("256").unwrap(), None);
+        assert_eq!(d8.lookup("-1").unwrap(), None);
 
         let (d16, _) = encode_one(Arc::new(UInt16Array::from(vec![u16::MAX, 1])));
         assert_eq!(ids_of(&d16, &["1", "65535"]), vec![Some(0), Some(1)]);
@@ -1447,7 +1472,7 @@ mod tests {
             decoded.as_primitive::<UInt64Type>().values().to_vec(),
             vec![0, (1 << 63) - 1, 1 << 63, u64::MAX]
         );
-        assert_eq!(d64.encode("18446744073709551616"), None);
+        assert_eq!(d64.lookup("18446744073709551616").unwrap(), None);
     }
 
     #[test]
@@ -1470,7 +1495,10 @@ mod tests {
         ])));
         assert_eq!(db.data_type(), DataType::Boolean);
         assert_eq!(ids_of(&db, &["false", "true"]), vec![Some(0), Some(1)]);
-        assert_eq!(db.encode("1"), None, "only true/false are boolean literals");
+        assert!(
+            db.lookup("1").is_err(),
+            "only true/false are boolean literals"
+        );
         assert_eq!(
             ids.iter().collect::<Vec<_>>(),
             vec![Some(1), Some(2), Some(0), Some(1)]
@@ -1525,7 +1553,7 @@ mod tests {
         let (dict, _) = encode_one(Arc::new(Int32Array::from(vec![1, 2])));
         assert!(dict.decode_array(vec![STAR_VALUE].into_iter()).is_err());
         assert!(dict.decode_array(vec![2].into_iter()).is_err());
-        let strings = DimensionDictionary::from_values("s", vec!["a".to_owned()]);
+        let strings = DimensionDictionary::from_values("s", vec!["a".to_owned()]).unwrap();
         assert!(strings.decode_array(vec![STAR_VALUE].into_iter()).is_err());
     }
 
@@ -1580,7 +1608,8 @@ mod tests {
         let dict = DimensionDictionary::from_values(
             "d",
             ["10", "9", "2024-01-01", "b"].map(str::to_owned),
-        );
+        )
+        .unwrap();
         // Sorted: "10", "2024-01-01", "9", "b"
         assert_eq!(
             dict.resolve_range(Some(("2", true)), Some(("9", true)))
@@ -1623,7 +1652,7 @@ mod tests {
                 .unwrap()
                 .is_null(0)
         );
-        assert_eq!(dict.encode("0"), None);
+        assert_eq!(dict.lookup("0").unwrap(), None);
         assert!(
             dict.resolve_range(Some(("0", true)), None)
                 .unwrap()

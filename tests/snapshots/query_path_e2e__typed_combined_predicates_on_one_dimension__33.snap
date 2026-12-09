@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT label, SUM(amount) FROM t WHERE label IN ('a', 'b', 'c', 'q', 'r') AND label > 'a' GROUP BY label"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[label@0 as label], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([label@0], 4), input_partitions=4
+    AggregateExec: mode=Partial, gby=[label@0 as label], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[label, amount], file_type=parquet, predicate=label@3 IN (SET) ([a, b, c, q, r]) AND label@3 > a AND label@3 IN (SET) ([a, b, c, q, r]) AND label@3 > a, pruning_predicate=(label_null_count@2 != row_count@3 AND label_min@0 <= a AND a <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= b AND b <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= c AND c <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= q AND q <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= r AND r <= label_max@1) AND label_null_count@2 != row_count@3 AND label_max@1 > a AND (label_null_count@2 != row_count@3 AND label_min@0 <= a AND a <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= b AND b <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= c AND c <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= q AND q <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= r AND r <= label_max@1) AND label_null_count@2 != row_count@3 AND label_max@1 > a, required_guarantees=[label in (a, b, c, q, r)]

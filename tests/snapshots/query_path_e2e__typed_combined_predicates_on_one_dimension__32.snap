@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: "SELECT label, SUM(amount) FROM t WHERE label IN ('a', 'b', 'c', 'q', 'r') AND label > 'a' GROUP BY label"
+expression: text
+---
+CooperativeExec
+  SegmentQueryExec: segments=2, group_by=[label], aggregates=1

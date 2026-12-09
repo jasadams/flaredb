@@ -535,9 +535,9 @@ mod tests {
         let (_old_root, path) = setup_indexed_segment().await;
         let (_new_root, replacement) = setup_indexed_segment_alt().await;
         let (original, current) = replace_warm_generation::<StarTreeIndex>(&path, &replacement);
-        assert!(original.dictionaries[0].encode("US").is_some());
-        assert!(current.dictionaries[0].encode("US").is_none());
-        assert!(current.dictionaries[0].encode("FR").is_some());
+        assert!(original.dictionaries[0].lookup("US").unwrap().is_some());
+        assert!(current.dictionaries[0].lookup("US").unwrap().is_none());
+        assert!(current.dictionaries[0].lookup("FR").unwrap().is_some());
         assert!(
             !original
                 .metric_store

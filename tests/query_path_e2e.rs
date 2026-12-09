@@ -3840,3 +3840,42 @@ async fn ungrouped_aggregate_over_no_rows_returns_one_row() {
     let sql = "SELECT region, SUM(amount) FROM t WHERE region = 12345 GROUP BY region";
     assert_eq!(assert_matches_plain_scan(&indexed, &scan, sql).await, 0);
 }
+
+/// Several predicates on ONE dimension are all applied (an IN or != next to a
+/// range or = used to be ignored: the traversal applied one constraint per
+/// dimension). Integer and text dimensions; each served from the index and
+/// equal to a plain scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_combined_predicates_on_one_dimension() {
+    let (indexed, scan) = typed_harnesses().await;
+    for sql in [
+        "SELECT SUM(amount) FROM t WHERE region IN (10, 9) AND region > 9",
+        "SELECT region, SUM(amount) FROM t WHERE region IN (10, 9) AND region >= 10 GROUP BY region",
+        "SELECT SUM(amount) FROM t WHERE region != 10 AND region > 9",
+        "SELECT SUM(amount) FROM t WHERE region NOT IN (10, 9) AND region > 9",
+        "SELECT region, SUM(amount) FROM t WHERE region NOT IN (10, 9) AND region >= -5 AND region < 1000 GROUP BY region",
+        "SELECT SUM(amount) FROM t WHERE region > 5 AND region < 50 AND region IN (9, 10, 100)",
+        "SELECT SUM(amount) FROM t WHERE region = 10 AND region IN (9, 10)",
+        "SELECT SUM(amount) FROM t WHERE region = 10 AND region > 9",
+        "SELECT SUM(amount) FROM t WHERE region = 10 AND region >= -5 AND region != 9",
+        "SELECT SUM(amount) FROM t WHERE region IN (10, 9, 100) AND region != 100 AND region <= 100",
+        "SELECT label, SUM(amount) FROM t WHERE label IN ('a', 'b', 'c', 'q', 'r') AND label > 'a' GROUP BY label",
+        "SELECT SUM(amount) FROM t WHERE label != 'a' AND label >= 'b'",
+        "SELECT SUM(amount) FROM t WHERE label NOT IN ('a', 'b') AND label < 'zz'",
+        "SELECT SUM(amount) FROM t WHERE day IN (DATE '2024-01-01', DATE '2024-01-04') AND day > DATE '2024-01-01'",
+    ] {
+        indexed.assert_uses_index(sql).await;
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
+    // Contradictory combinations: no matching row. DataFusion may fold some of
+    // them away before the star-tree sees them; the answer must still match.
+    for sql in [
+        "SELECT SUM(amount) FROM t WHERE region = 10 AND region IN (9)",
+        "SELECT SUM(amount) FROM t WHERE region = 9 AND region > 9",
+        "SELECT SUM(amount) FROM t WHERE region IN (10, 9) AND region > 10 AND region < 9",
+        "SELECT SUM(amount) FROM t WHERE region IN (9) AND region NOT IN (9)",
+        "SELECT SUM(amount) FROM t WHERE label = 'b' AND label < 'b'",
+    ] {
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
+}
