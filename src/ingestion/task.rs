@@ -176,12 +176,13 @@ impl IngestionStats {
 /// Shared state for the ingestion loop, bundled to keep function signatures
 /// clean (avoids `clippy::too_many_arguments`).
 /// The table's index/write config read from the catalog at flush time (star-tree,
-/// inverted, bloom, sorted, no-dictionary). Bundled so `flush_segment` reads it in
+/// inverted, bloom, range, sorted, no-dictionary). Bundled so `flush_segment` reads it in
 /// one helper call.
 struct FlushIndexConfig {
     star_tree_config: Option<crate::star_tree::StarTreeConfig>,
     inverted_index_columns: Option<Vec<String>>,
     bloom_filter_columns: Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
+    range_index_columns: Option<Vec<String>>,
     sorted_column: Option<String>,
     no_dictionary_columns: Option<Vec<String>>,
 }
@@ -1648,6 +1649,7 @@ impl IngestionTask {
             inverted_index_columns: table
                 .and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
             bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
+            range_index_columns: table.and_then(|t| t.range_index_columns().map(<[_]>::to_vec)),
             sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
             no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
         };
@@ -1708,6 +1710,7 @@ impl IngestionTask {
             star_tree_config,
             inverted_index_columns,
             bloom_filter_columns,
+            range_index_columns,
             sorted_column,
             no_dictionary_columns,
         } = Self::read_flush_index_config(ctx)?;
@@ -1730,7 +1733,7 @@ impl IngestionTask {
             super::flush::SealIndexConfig {
                 star_tree: star_tree_config.as_ref(),
                 inverted_index_columns: inverted_index_columns.as_deref(),
-                range_index_columns: None,
+                range_index_columns: range_index_columns.as_deref(),
             },
             &watermark,
             write_config,

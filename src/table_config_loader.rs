@@ -108,6 +108,11 @@ fn register_table_config(config: &TableConfig, catalog: &Arc<RwLock<Catalog>>) -
                     .with_context(|| format!("failed to set inverted indexes on '{table_name}'"))?;
                 println!("  Inverted indexes: {}", cols.join(", "));
             }
+            if let Some(ref cols) = ic.range_index_columns {
+                cat.set_range_index_columns(table_name, cols.clone())
+                    .with_context(|| format!("failed to set range indexes on '{table_name}'"))?;
+                println!("  Range indexes: {}", cols.join(", "));
+            }
             if let Some(bloom_configs) = ic.bloom_filter_column_configs() {
                 let col_names: Vec<String> =
                     bloom_configs.iter().map(|c| c.column.clone()).collect();
@@ -335,6 +340,25 @@ mod tests {
             value["ingestionConfig"]["groupId"] = serde_json::json!(group);
         }
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn index_config_range_columns_are_applied_to_the_new_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let config: TableConfig = serde_json::from_value(serde_json::json!({
+            "tableName": "ranged",
+            "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+            "indexConfig": {"rangeIndexColumns": ["id"]},
+        }))
+        .unwrap();
+        register_table_config(&config, &catalog).unwrap();
+        let restored = Catalog::load(dir.path()).unwrap();
+        assert_eq!(
+            restored.get_table("ranged").unwrap().range_index_columns(),
+            Some(["id".to_owned()].as_slice()),
+            "rangeIndexColumns of a table config must reach the catalog"
+        );
     }
 
     #[test]
