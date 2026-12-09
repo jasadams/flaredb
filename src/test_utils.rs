@@ -39,3 +39,32 @@ pub fn write_valid_parquet(path: &Path) {
     writer.write(&batch).expect("should write batch");
     writer.close().expect("should close writer");
 }
+
+/// An [`IcebergSink`](crate::iceberg_sink::IcebergSink) over a
+/// [`FileCatalog`](crate::iceberg_file_catalog::FileCatalog) in a fresh temp
+/// directory, with a local warehouse and no services running.
+///
+/// The returned [`tempfile::TempDir`] holds the catalog directory
+/// (`<dir>/catalog`) and the warehouse (`<dir>/warehouse`); keep it alive for
+/// the test. To reopen after a restart, drop the sink and call
+/// [`IcebergSink::open_file_catalog`](crate::iceberg_sink::IcebergSink::open_file_catalog)
+/// with the same paths.
+///
+/// # Panics
+/// If the temp directory or the catalog cannot be created.
+pub async fn file_catalog_sink(
+    namespace: &str,
+) -> (tempfile::TempDir, crate::iceberg_sink::IcebergSink) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file_io =
+        iceberg::io::FileIOBuilder::new(Arc::new(iceberg::io::LocalFsStorageFactory)).build();
+    let sink = crate::iceberg_sink::IcebergSink::open_file_catalog(
+        &dir.path().join("catalog"),
+        dir.path().join("warehouse").to_str().expect("utf8 path"),
+        file_io,
+        namespace,
+    )
+    .await
+    .expect("open file catalog sink");
+    (dir, sink)
+}

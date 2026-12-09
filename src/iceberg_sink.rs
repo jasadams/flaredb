@@ -410,6 +410,45 @@ impl IcebergSink {
         }
     }
 
+    /// Open a sink over a [`crate::iceberg_file_catalog::FileCatalog`] kept in
+    /// `catalog_dir` (pointers and lock), with table data and metadata under
+    /// `warehouse` read and written through `file_io`. Creates the namespace if it
+    /// is missing and uses the same `file_io` to reopen recorded metadata.
+    ///
+    /// # Errors
+    /// The catalog directory is locked by another `FlareDB` process, or the catalog
+    /// cannot be opened or the namespace cannot be created.
+    pub async fn open_file_catalog(
+        catalog_dir: &std::path::Path,
+        warehouse: &str,
+        file_io: iceberg::io::FileIO,
+        namespace: &str,
+    ) -> Result<Self> {
+        let catalog = crate::iceberg_file_catalog::FileCatalog::open(
+            catalog_dir,
+            warehouse,
+            file_io.clone(),
+        )?;
+        let namespace_ident = NamespaceIdent::new(namespace.to_owned());
+        if !catalog
+            .namespace_exists(&namespace_ident)
+            .await
+            .context("check file catalog namespace")?
+        {
+            catalog
+                .create_namespace(&namespace_ident, HashMap::new())
+                .await
+                .with_context(|| format!("create file catalog namespace '{namespace}'"))?;
+        }
+        let sink = Self::with_catalog(Arc::new(catalog), namespace);
+        *sink
+            .metadata_file_io
+            .lock()
+            .map_err(|error| anyhow::anyhow!("owned metadata IO poisoned: {error}"))? =
+            Some(file_io);
+        Ok(sink)
+    }
+
     /// Called under shared maintenance before native DROP publication.
     pub fn fence_table_generation(&self, table: &str, native_uuid: &str) -> Result<()> {
         self.closed_generations
