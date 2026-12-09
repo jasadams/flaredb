@@ -2,7 +2,7 @@
 
 **Date:** 2026-06-20
 **Status:** North-star / directional (NOT yet implemented — current code is the hand-rolled predecessor)
-**Supersedes the catalog model in:** `2026-05-28-storage-layer-design.md`
+**Supersedes the catalog model in:** `../archive/plans/2026-05-28-storage-layer-design.md`
 **Related:** the split index/data model in `CLAUDE.md`; FLA-117 (versioned S3 keys), FLA-119 (prune-probe gating), FLA-120 (live footer size)
 
 > **For future agents:** This is the direction FlareDB is moving toward. It is a *target*, not the

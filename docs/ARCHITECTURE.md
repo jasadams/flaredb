@@ -1,348 +1,272 @@
-# Architecture
+# FlareDB architecture (the code as it is)
 
-## Overview
+Written from the code on `main` after FLA-207 (end of Back to Basics Phase 1). It describes
+what exists, not what is planned. Where two mechanisms still do the same job, the text says
+so and links the phase of [the current design](plans/2026-12-05-back-to-basics-design.md)
+that removes one. Files are named without line numbers; search for the names. Older designs
+are in [`archive/`](archive/README.md) and may describe code that is gone.
 
-rust-olap is a single-binary columnar OLAP database. The positioning: **Redpanda is to Kafka as rust-olap is to Apache Pinot.** It delivers Pinot's capabilities (low-latency OLAP, star-tree pre-aggregation indexing, real-time + historical segment queries) without the operational complexity (ZooKeeper, Helix, multiple JVM services).
+## 1. What it is
 
-Built on Apache Arrow (columnar memory format), DataFusion (SQL engine), and Parquet (on-disk format). The star-tree index, segment management, ingestion layer, and background indexer are built from scratch.
+A single-binary columnar OLAP database in pure Rust, modelled on Apache Pinot: DataFusion
+and Parquet do the generic query work, and FlareDB adds star-tree pre-aggregation, inverted,
+range and bloom indexes, upsert, and caches on top. Data arrives from Kafka (or a file
+load), sits in memory in a mutable segment, and is sealed into an immutable Parquet segment.
 
-## System Diagram
+Boundaries to keep (`AGENTS.md`): storage providers own data access and visibility,
+DataFusion operators run locally in a worker, coordination owns planning and scheduling.
 
-```
-+---------------------------------------------------------------------+
-|                          REPL (main.rs)                              |
-|  .load  .ingest  .stop  .flush  .index set/drop/status  .quit       |
-|  <SQL queries>                                                       |
-+------+----------+----+---------------+---------------+--------------+
-       |          |    |               |               |
-       v          v    |               v               v
-+-----------+ +--------+------+ +----------+ +---------------------+
-|  Segment  | |  Ingestion    | | Indexer  | |  DataFusion Query   |
-|  Writer   | |  Pipeline     | |          | |     Engine          |
-+-----------+ +---------------+ +----------+ +---------------------+
-|write_     | |IngestionTask  | |Background| | SessionContext      |
-|segment    | | (Kafka ->     | | Indexer  | |       |             |
-| (CSV/Parq | |  MutableSeg   | | (Build/  | |       v             |
-|  -> Parq) | |  -> flush)    | |  Rebuild/| | +-----------+       |
-|           | |               | |  Delete) | | | Optimizer |       |
-|build_star | |flush_batches  | |          | | | (thin     |       |
-|tree_for_  | | (+ inline     | | submit() | | |  rule)    |       |
-|segment    | |  star-tree)   | | drain()  | | +-----------+       |
-| (atomic   | |               | | cancel() | |       |             |
-|  .tmp ->  | |               | |          | |       v             |
-|  rename)  | |               | |          | | +-----------+       |
-+-----------+ +---------------+ +----------+ | | Planner   |       |
-                                              | | (resolves |       |
-                                              | |  segments)|       |
-                                              | +-----------+       |
-                                              |       |             |
-                                              |       v             |
-                                              | +-----------+       |
-                                              | |  Exec     |       |
-                                              | | seg.query()|      |
-                                              | | reaggreg() |      |
-                                              | +-----------+       |
-                                              +----------+----------+
-                                                         |
-                    +------------------------------------+--------+
-                    |                    |                        |
-                    v                    v                        v
-     +---------------------+ +---------------------+ +----------------+
-     |  ParquetSegment     | |  ParquetSegment     | | MutableSegment |
-     |  (indexed)          | |  (unindexed)        | | (in-memory)    |
-     +---------------------+ +---------------------+ +----------------+
-     | can_use_index: true | | can_use_index: false| | can_use_idx:   |
-     |                     | |                     | |  always false  |
-     | query():            | | query():            | |                |
-     |  load startree.idx  | |  read data.parquet  | | query():       |
-     |  StarTreeQuerier    | |  DataFusion agg     | |  snapshot()    |
-     |  -> pre-agg batch   | |  -> pre-agg batch   | |  aggregate     |
-     +---------------------+ +---------------------+ +----------------+
-              |                         |                     |
-              +------------+------------+                     |
-                           |                                  |
-  All return same shape:   |                                  |
-  RecordBatch with         |                                  |
-  [GROUP BY cols] +        |                                  |
-  [metric cols]            |                                  |
-  pre-aggregated           |                                  |
-  within segment           |                                  |
-                           v                                  |
-+--------------------------------------------------------------+
-|                      Segment Trait                             |
-|                   (src/segment_query.rs)                      |
-|                                                               |
-|  trait Segment: Send + Sync {                                 |
-|      fn query(&self, req: &AggregationRequest) -> Result<RB>; |
-|      fn can_use_index(&self, req: &AggregationRequest) -> bool;|
-|  }                                                            |
-|                                                               |
-|  fn reaggregate(batches, request) -> Result<RecordBatch>      |
-|    Groups by key cols, merges metrics per function             |
-+--------------------------------------------------------------+
-```
+## 2. Binary and crates
 
-## Module Structure
+- One Cargo package, `rust-olap`: a library (`src/lib.rs`, crate `rust_olap`) and one binary
+  (`src/main.rs`). There are no workspace crates yet; the three-crate split is
+  [Phase 5](plans/2026-12-05-back-to-basics-design.md#phase-5-maintenance-and-crates).
+- `src/main.rs` and `src/cli.rs`: flags (data dir, `--http`, `--flight`, memory and cache
+  sizes, S3, `--iceberg-sink-*`, `--read-replica`), startup wiring, recovery, and the
+  interactive REPL (`src/repl/`, dot-commands such as `.table`, `.load`, `.index`,
+  `.ingest`, plus SQL). It also starts the HTTP and Flight listeners and the background tasks.
+- `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
+  `Cargo.toml` (`vendor/iceberg-rust/PATCHES.md`).
+- Dependencies that matter: `datafusion` 55.1, `parquet`/`arrow`, `rdkafka` (the one approved
+  FFI dependency), `roaring`, `object_store`, `iceberg` and `iceberg-catalog-rest`.
 
-```
-src/
-  lib.rs                 -- public module declarations
-  main.rs                -- REPL, command handlers, startup/recovery
+## 3. The query session
 
-  catalog.rs             -- persistent metadata (catalog.json)
-  indexer.rs             -- background index build/rebuild/delete
-  segment.rs             -- segment writing (CSV/Parquet -> Parquet)
-  segment_query.rs       -- Segment trait, AggregationRequest types
-  parquet_segment.rs     -- Segment impl for immutable Parquet segments
-  table_provider.rs      -- DataFusion TableProvider for immutable segments
-  schema_provider.rs     -- DataFusion SchemaProvider (table registry)
+`src/session.rs` is the one place a session is built. The server (`main.rs`), the read replica
+(`read_replica.rs`) and the tests call `build_session(SessionParts)`. It builds a DataFusion
+`SessionContext` with:
 
-  star_tree/
-    mod.rs               -- re-exports StarTreeConfig
-    config.rs            -- StarTreeConfig, validation, config_hash()
-    builder.rs           -- StarTreeBuilder (RecordBatch -> StarTreeIndex)
-    format.rs            -- binary file format (read/write startree.idx)
-    query.rs             -- StarTreeQuerier (index -> pre-agg results)
-    optimizer.rs         -- DataFusion optimizer rule + plan nodes
-    aggregate.rs         -- aggregation computation helpers
-    dictionary.rs        -- dimension value encoding
+- the session config from `default_session_config()` in `lib.rs` (Parquet filter pushdown,
+  filter reordering and page index on, native bloom-on-read off) plus the caller's extensions
+  (caches, query timeout, Iceberg sink, read hooks);
+- the optional runtime environment (the shared memory pool, section 10);
+- `StarTreeOptimizer` as an extra logical optimizer rule (section 5);
+- `StarTreeQueryPlanner`, which runs DataFusion's default physical planner with
+  `SegmentQueryPlanner` registered as an extension planner;
+- the `distinctcounthll` UDAF (`src/udaf.rs`, backed by `src/hll.rs`);
+- the S3 object store, when configured.
 
-  ingestion/
-    mod.rs               -- sub-module declarations
-    config.rs            -- IngestionConfig (Kafka connection params)
-    task.rs              -- IngestionTask (Kafka consumer loop)
-    mutable_segment.rs   -- MutableSegment (in-memory write buffer)
-    mutable_table_provider.rs -- unions mutable + immutable for queries
-    flush.rs             -- flush to Parquet (+ inline star-tree build)
-    checkpoint.rs        -- Kafka offset checkpointing
-    deserialize.rs       -- JSON message -> RecordBatch
-```
+After building it, `main.rs` registers `OlapSchema` as the `datafusion.public` schema, so
+every catalog table resolves through it. The HTTP API, Flight SQL and REPL all execute SQL
+against this one context. A foreign Iceberg catalog attached with `ATTACH ICEBERG CATALOG`
+appears as another DataFusion catalog (section 8).
 
-## Data Flow
+## 4. Table providers and the scan paths
 
-### Load Path (batch)
+`OlapSchema` (`src/schema_provider.rs`) is the `SchemaProvider`. `table(name)`:
 
-```
-.load cities.csv cities
-  -> segment::write_segment()
-     -> creates {data_dir}/tables/cities/{ulid}/data.parquet
-     -> returns (SchemaRef, SegmentMetadata)
-  -> catalog.add_segment()
-  -> if table has star_tree_config:
-       submit Build job to BackgroundIndexer
-```
+1. rejects a table still being recovered (upsert tables are not served until their primary-key
+   index is rebuilt);
+2. returns an override provider if one is registered, which is how a streaming table's
+   `MutableTableProvider` replaces the sealed-only view;
+3. otherwise builds a provider over the table's sealed segments from the catalog
+   (`BoundNativeProvider` wrapping `SegmentTable`).
 
-### Ingestion Path (streaming)
+There are two scan providers today, to be merged in
+[Phase 4](plans/2026-12-05-back-to-basics-design.md#phase-4-one-query-path):
 
-```
-.ingest clicks-topic clickstream
-  -> IngestionTask::start()
-     -> Kafka StreamConsumer assigned to partition 0
-     -> loop:
-          recv message -> deserialize JSON -> RecordBatch
-          append to MutableSegment
-          if row_count >= threshold or time elapsed:
-            freeze() -> flush_batches()
-              -> write data.parquet
-              -> if star_tree_config: build startree.idx inline (spawn_blocking)
-              -> catalog.add_segment() with index metadata
-              -> save offset checkpoint
-```
+- **`SegmentTable`** (`src/table_provider.rs`): sealed Parquet segments. It groups segments
+  by storage, prunes with per-segment statistics, bloom filters and inverted indexes
+  (through each `ParquetSegment`), turns the inverted-index and upsert-validity bitmaps into
+  a Parquet `RowSelection`, and returns DataFusion's own Parquet scan. The scan source is
+  `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps DataFusion's plan shape
+  and adds the decoded-column cache. Footers come from `src/parquet_metadata_cache.rs`.
+- **`MutableTableProvider`** (`src/ingestion/mutable_table_provider.rs`): a union of the
+  table's sealed segments and its in-memory mutable segments, for tables that are ingesting.
 
-### Indexing Path (background)
+Non-aggregate queries (and aggregates the optimizer does not rewrite) take these providers
+and DataFusion's normal planning, joins, sort and aggregation.
 
-```
-.index cities set '{...}'
-  -> parse + validate StarTreeConfig
-  -> compute config_hash()
-  -> save config to catalog
-  -> scan segments: compare index_config_hash vs new hash
-     -> missing/mismatched -> queue Build/Rebuild job
-     -> matching -> skip
-  -> submit jobs to BackgroundIndexer
+## 5. The star-tree optimizer and the aggregate path
 
-BackgroundIndexer loop:
-  -> pop IndexJob from queue
-  -> Build/Rebuild:
-       build_star_tree_for_segment(segment_dir, config)
-         -> read data.parquet -> StarTreeBuilder::build() -> write startree.idx
-       catalog.update_segment_index(hash, size, timestamp)
-  -> Delete:
-       remove startree.idx file
-       catalog.clear_segment_index()
-```
+`StarTreeOptimizer` (`src/star_tree/optimizer.rs`) is a bottom-up logical rule. For an
+`Aggregate` over a table scan (with optional filter and projection) it extracts the
+aggregates, `GROUP BY` columns and equality, range and exclusion predicates, and looks up the
+table's config. If the star-tree covers every aggregate, group column and predicate, it
+replaces the `Aggregate` with a `SegmentQueryNode` carrying a string-typed
+`AggregationRequest` (`src/segment_query.rs`). Without a star-tree config, tables get four
+narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
+bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. Foreign Iceberg tables
+resolve a star-tree config from the Iceberg registry instead (section 8).
 
-### Query Path
+`SegmentQueryPlanner` (`src/query_exec.rs`) turns the node into `SegmentQueryExec`:
 
-```
-SELECT country, SUM(population) FROM cities
-WHERE device = 'mobile' GROUP BY country
+- it gathers segments: the table's sealed `ParquetSegment`s from the catalog, committed
+  Iceberg segments (the "cold tier", section 8) and the mutable segments;
+- it drops segments that statistics, bloom or inverted indexes prove cannot match;
+- segments whose star-tree covers the request answer from the index (on a rayon pool);
+  the rest are scanned through a separate scan context built from the segment's
+  `scan_provider()`;
+- `reaggregate` (`src/segment_query.rs`) merges the per-segment partial results by hand,
+  including HLL sketches, instead of DataFusion's final aggregate.
 
-1. DataFusion parses SQL -> LogicalPlan:
-   Aggregate(group=[country], aggr=[SUM(pop)])
-     Filter(device = 'mobile')
-       TableScan(cities)
+This is the second route through the engine and the largest piece of special-case code.
+[Phase 4](plans/2026-12-05-back-to-basics-design.md#phase-4-one-query-path) replaces it with a
+star-tree source that emits partial aggregate state for DataFusion's final aggregate.
 
-2. Optimizer rewrites -> SegmentQueryNode:
-   { group_by: ["country"],
-     aggregates: [{col: "pop", fn: Sum}],
-     predicates: [{col: "device", val: "mobile"}] }
+`src/query_path.rs` classifies a physical plan as `SegmentQuery`, `DataFusionScan`,
+`MetadataOnly` (unfiltered `COUNT(*)` from segment metadata) or `InvertedCount`, with
+indexed and scanned segment counts. `tests/query_path_e2e.rs` uses it (`assert_uses_index`,
+`assert_bypasses_optimizer`, `assert_partial_index`). That is the contract that an index
+feature must use its index. `tests/plan_baseline.rs` and `tests/snapshots/` pin physical
+plans with `insta`; CI runs them with `--unreferenced=reject`.
 
-3. Planner resolves table -> segments:
-   [ParquetSeg1(indexed), ParquetSeg2(unindexed), MutableSeg3]
+## 6. Indexes
 
-4. Exec calls query() on each:
-   Seg1 -> star-tree lookup  -> ("DE", 500)  ("US", 1200)
-   Seg2 -> Parquet scan+agg  -> ("DE", 300)  ("JP", 800)
-   Seg3 -> memory scan+agg   -> ("US", 100)
+All per-segment indexes are sidecar files next to the segment, rebuildable from its Parquet,
+and described in the catalog by a config hash so a config change triggers a rebuild.
 
-5. reaggregate():
-   ("DE", 800)  ("JP", 800)  ("US", 1300)
-```
+| Index | Code | File | Used for |
+|---|---|---|---|
+| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8` columns, dictionary-encoded; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version in `format.rs` (`VERSION`). |
+| Inverted | `src/inverted_index.rs` | `inverted.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
+| Range | `src/range_bitmap.rs` | `range_{column}.idx` (one per column) | Bit-sliced index for range predicates. |
+| Bloom | `src/bloom_filter.rs` | inside `data.parquet` | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
 
-### Startup Recovery
+Where they are built:
+- At seal, inline from the in-memory batch (`src/ingestion/flush.rs`: star-tree, inverted,
+  range; bloom filters via the Parquet writer properties in `src/segment.rs`).
+- Later, by `BackgroundIndexer` (`src/indexer.rs`) when an index is added or its config
+  changes on an existing table (`.index <table> set ...`), and for tables loaded with `.load`.
+- At startup `src/recovery.rs` rebuilds missing or stale indexes.
 
-```
-main()
-  -> Catalog::load(data_dir)
-  -> BackgroundIndexer::start()
-  -> recover_indexes():
-       for each table with star_tree_config:
-         compute config_hash
-         for each segment:
-           clean up orphaned .tmp files
-           if hash missing/mismatched or .startree file missing:
-             queue Build job
-  -> recover_ingestions():
-       for each table with ingestion_config:
-         load offset checkpoint
-         resume IngestionTask from checkpoint
-  -> REPL loop
-```
+Where they are read: `SegmentIndexes` (`src/segment_indexes.rs`) is the per-segment handle,
+going through byte-bounded LRU caches in `src/index_cache.rs`. `IndexFilter`
+(`src/index_filter.rs`) combines inverted and validity bitmaps. `IndexCatalog`
+(`src/index_catalog.rs`, `ManifestIndexCatalog`) answers "which artifact serves this data
+file and index kind"; today it is rebuilt per plan from the catalog and is the seam for the
+Iceberg-bound target in [`plans/2026-06-20-pinot-on-iceberg-target-architecture.md`](plans/2026-06-20-pinot-on-iceberg-target-architecture.md).
+Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
 
-## Key Abstractions
+## 7. Ingestion
 
-### Catalog (source of truth)
+- **Source.** One `IngestionTask` per table (`src/ingestion/task.rs`) consumes Kafka through
+  `rdkafka` `StreamConsumer`s, via a shared `IngestionRuntime` that dispatches partitions.
+  The format is JSON (`MessageFormat::Json`, `src/ingestion/deserialize.rs`); column
+  transforms are in `src/ingestion/transform.rs`. Offsets are checkpointed per partition
+  (`src/ingestion/checkpoint.rs`, `offsets.json` under the table directory). `--load-tables`
+  and `.table` create tables from a config file that carries schema, ingestion and indexes.
+- **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
+  memory per partition and serves query snapshots. Its buffers are the "managed" column
+  storage (`managed_*.rs`) charged to the ingestion memory budget (section 10); a forward
+  index supports upsert.
+- **Seal.** When a segment reaches `max_rows_per_segment` (default 500,000), a duration or a
+  byte limit, `flush_batches` (`src/ingestion/flush.rs`) writes it. The segment id is
+  `{table}__p{partition}__o{latest_offset}`, so a replay after a crash is idempotent.
+  **Three seal modes still exist**, chosen by which options are set: local Parquet under
+  `tables/{table}/{segment}/data.parquet`; Parquet serialized in memory and put to S3 (no
+  local file); and, when an Iceberg sink is configured, a single write of the data through
+  the sink, after which `parquet_location` holds the Iceberg data-file URL. All three then
+  record the segment in the local catalog and update the primary-key index and validity.
+  A fourth leftover, the post-seal `maybe_commit_to_iceberg` step in `task.rs`, is reached
+  only when no sink is set, so it does nothing in a running server. Removing the extra modes
+  and that step is
+  [Phase 2](plans/2026-12-05-back-to-basics-design.md#phase-2-one-storage-path).
+- **Recovery** (`src/recovery.rs`, `src/recovery_acceptance.rs` tests): on start, ingestion
+  resumes from checkpoints, orphaned segments are reconciled, upsert primary-key indexes are
+  rebuilt, and tables are marked `Recovering` until ready (`src/health.rs`).
+- **Files.** `.load` and the REPL load CSV or Parquet through the same segment writer
+  (`write_segment` in `src/segment.rs`).
 
-Persisted as `catalog.json`. All mutations followed by `save()`. Atomic writes via tmp + rename.
+## 8. Sealed storage: local catalog and Iceberg
 
-```
-Catalog
-  tables: HashMap<String, TableMetadata>
+Two mechanisms record sealed segments:
 
-TableMetadata
-  schema: SchemaRef
-  segments: Vec<SegmentMetadata>
-  star_tree_config: Option<StarTreeConfig>
-  ingestion_config: Option<IngestionConfig>
+- **Local catalog**, `catalog.json` in the data directory (`src/catalog.rs`): a single-writer
+  JSON file, written atomically, holding every table's schema, ingestion config, index
+  configs, upsert config and segment list (`TableMetadata`, `SegmentMetadata`). It is the
+  serving catalog in every writer mode (the read replica has none): queries, recovery and the optimizer read it. Segment data
+  is local files or S3 objects (`src/object_storage.rs`, `parquet_location`).
+- **Iceberg sink** (`src/iceberg_sink.rs`, enabled by `--iceberg-sink-uri`,
+  `--iceberg-sink-warehouse`, plus S3): each seal is a `fast_append` commit to an owned
+  Iceberg table in a REST catalog (catalog name `flaredb-owned`), stamped with the Kafka
+  offset watermark and the segment id (idempotency key). Types are bridged by
+  `src/iceberg_schema.rs`.
 
-SegmentMetadata
-  id: String (ULID)
-  row_count, size_bytes, created_at
-  index_config_hash: Option<String>     -- SHA-256 of config used to build
-  index_size_bytes: Option<u64>
-  indexed_at: Option<DateTime<Utc>>
-```
+When the sink is on and an Iceberg star-tree is bound to the table's current snapshot,
+aggregate queries use a **hybrid** plan (otherwise everything is read locally): committed
+segments are served by the Iceberg star-tree "cold tier" (`src/iceberg_startree/`) and only the not-yet-committed tail
+and the mutable segments are read locally. Retention and compaction are **disabled** when the sink is set (Iceberg deletes
+are not wired); without the sink, `src/retention.rs` and `src/compaction.rs` run as
+background tasks.
 
-### Segment Trait (query abstraction)
+Foreign tables: `ATTACH ICEBERG CATALOG` (`src/iceberg_attach.rs`, [`ICEBERG.md`](ICEBERG.md))
+registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.ns.table`
+(`src/iceberg_startree/ddl.rs`) builds a star-tree for an append-only foreign table and stores
+it in a separate index store, bound to the Iceberg snapshot id; the optimizer rewrites only
+when a `Ready` artifact exists for the current snapshot. Merge-on-read tables are refused.
 
-The segment decides how to answer a query. The optimizer and execution engine never reach into segment internals.
+This is three catalogs of truth (local `catalog.json`, Iceberg, `IcebergStarTreeRegistry`)
+plus `offsets.json`. Phase 2 makes Iceberg the only store of sealed data and shrinks
+`catalog.json` to a cache of table configuration.
 
-```rust
-trait Segment: Send + Sync {
-    fn query(&self, request: &AggregationRequest) -> Result<RecordBatch>;
-    fn can_use_index(&self, request: &AggregationRequest) -> bool;
-}
-```
+File lifetime for readers is a separate layer: query leases hold hardlinked generations of
+local files (`src/file_lifetime.rs`), and an owned retirement journal gates deletion
+(`src/reader_retirement.rs`, `owned_retirement.rs`, `owned_recovery.rs`, `storage_drop.rs`
+for durable `DROP`). Read deadlines come from `src/read_lifetime.rs` and
+`src/managed_query.rs`. This is the "October machinery"
+[Phase 3](plans/2026-12-05-back-to-basics-design.md#phase-3-replace-the-october-machinery)
+replaces with DataFusion cancellation and Iceberg snapshot pinning.
 
-Implementations:
-- `ParquetSegment` -- star-tree if available, Parquet scan if not
-- `MutableSegment` -- aggregates in-memory data
+## 9. Upsert validity
 
-### BackgroundIndexer (async job queue)
+Upsert is configured per table (`src/upsert/mod.rs`: `UpsertConfig`, full-row mode,
+primary-key columns, optional comparison column). It is merge-on-write:
 
-Runs as a tokio task. Processes Build/Rebuild/Delete jobs sequentially. Updates catalog after each job.
+- `PartitionUpsertManager` (`src/upsert/manager.rs`) keeps a primary-key index mapping each
+  key to its current segment and row. Ingesting a newer row invalidates the older one.
+- Validity is a `RoaringBitmap` per immutable segment, held in `BitmapRegistry`
+  (`src/bitmap_registry.rs`) and persisted as `valid_docs.bitmap`. Scans apply it as a row
+  selection; the aggregate path applies it in `SegmentQueryExec`.
+- With object storage, validity is also written as immutable versioned blobs with a small
+  current pointer in the index store (`src/shared_validity.rs`). The bitmap is the one piece
+  of segment state that cannot be rebuilt from Parquet. **Two validity stores exist**
+  (local file and shared blobs); Phase 2 collapses them.
+- The Kafka topic must be partitioned by primary key, so one writer owns each key's
+  invalidations.
 
-```
-submit(jobs) -> queue jobs, update total counter
-start()      -> spawn background loop
-shutdown()   -> signal stop, drain queue, await
-status()     -> snapshot of pending/completed/total
-cancel_jobs_for_table(name) -> remove pending jobs for a table
-pending_for_table(name)     -> count pending jobs for a table
-```
+## 10. Caches and memory
 
-### StarTreeConfig (index configuration)
+- **Index caches** (`src/index_cache.rs`): byte-bounded LRUs for star-tree, inverted, bloom
+  and range indexes (`--index-cache-size`, `--inverted-index-cache-size`,
+  `--bloom-filter-cache-size`).
+- **Decoded column cache** (`src/column_cache.rs`, `docs/decoded-column-cache.md`): whole
+  decoded Parquet columns, keyed by immutable file identity; filters and validity apply after.
+  `--column-cache-size` (default `auto`).
+- **Footer cache** (`src/parquet_metadata_cache.rs`): Parquet metadata, with object identity
+  checks for S3 (a custom cache; the design replaces it with DataFusion's).
+- **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of detected
+  memory) creates one DataFusion memory pool shared by query operators and the column cache;
+  a query reservation evicts idle cache entries before failing.
+- **Ingestion budget** (`src/memory_budget.rs`, `memory_config*`, `ingestion/memory_pressure.rs`):
+  a separate byte-credit ledger for mutable-segment buffers, with a pressure monitor. It
+  covers ingestion only and is not the DataFusion pool. Phase 3 replaces it with pool
+  reservations.
 
-```rust
-StarTreeConfig {
-    dimensions_split_order: Vec<String>,  // split order matters
-    metric_aggregations: Vec<MetricAggregation>,
-    max_leaf_records: usize,              // leaf node threshold
-}
-```
+## 11. HTTP and Flight APIs
 
-`config_hash()` produces a deterministic SHA-256 for change detection. When the hash changes, all segments are queued for rebuild.
+- HTTP (`src/http_api.rs`, `--http host:port`, axum): `POST /query/sql` (JSON result;
+  `X-Include-Stats` adds query path and segment counts), `GET /health` (task and recovery
+  state), `GET /metrics` (Prometheus). Queries run under `--query-timeout-secs`.
+- Flight SQL (`src/flight_sql.rs`, `--flight host:port`): the same `SessionContext` over
+  Arrow Flight SQL for JDBC, ADBC and Python clients; optional bearer token (`--flight-token`).
+- Both run SQL only. Table creation, load, index and ingestion control are REPL commands or
+  the `--load-tables` directory, not API calls.
 
-## Abstraction Boundaries
+## 12. The read replica
 
-| Component | Knows about | Does NOT know about |
-|-----------|-------------|---------------------|
-| Optimizer | SQL patterns (Aggregate, Filter, TableScan), AggregationRequest shape, StarTreeConfig (coverage checks) | Files, indexes, segments, how queries are answered |
-| Planner | table_name -> Vec\<dyn Segment\>, Catalog | How segments answer queries |
-| Exec | Segment trait (query method), reaggregate() | Star-tree, Parquet, memory internals |
-| ParquetSegment | startree.idx format, data.parquet via DataFusion, StarTreeQuerier | Other segments, optimizer, REPL |
-| MutableSegment | In-memory RecordBatches, DataFusion local aggregate | Disk, indexes, optimizer |
-| BackgroundIndexer | IndexJob queue, build_star_tree_for_segment(), Catalog | Query path, optimizer, REPL commands |
+`--read-replica` (`src/read_replica.rs`, `ReadReplicaEngine`) starts a query-only node with no
+`catalog.json`, ingestion or mutable tier. It hydrates schema and star-tree config from the
+Iceberg catalog and the shared index store and serves aggregates from the committed Iceberg
+star-tree. It builds its session with the same `build_session`. Its query path covers committed
+data only.
 
-## Disk Layout
+## 13. Tests and benchmarks
 
-```
-{data_dir}/
-  catalog.json                          -- metadata (atomic writes)
-  tables/
-    {table_name}/
-      offsets.json                      -- Kafka offset checkpoint
-      {segment_id}/                     -- one dir per immutable segment
-        data.parquet                    -- columnar data (always present)
-        startree.idx                    -- pre-aggregation index (if indexed)
-        startree.idx.tmp                -- in-flight build (cleaned on startup)
-```
-
-## Crash Safety
-
-| Crash point | Recovery |
-|-------------|----------|
-| After config saved, before indexing starts | Startup recovery detects stale segments, queues Build jobs |
-| During index build (writing .tmp) | Orphaned .tmp cleaned on startup; segment queued for rebuild |
-| After .startree written, before catalog updated | Hash mismatch on startup triggers rebuild (overwrites file) |
-| After catalog updated | Fully consistent, no recovery needed |
-| During delete (file removed, catalog not updated) | Catalog still has metadata but file missing; query falls back to Parquet |
-
-Key invariant: **the catalog is always the source of truth.** Sidecar files without catalog entries are ignored. Catalog entries without sidecar files trigger rebuilds.
-
-## DataFusion Integration Points
-
-1. **SchemaProvider** (`OlapSchema`) -- registers tables with DataFusion's catalog system
-2. **TableProvider** (`SegmentTable`, `MutableTableProvider`) -- implements `scan()` for raw column reads
-3. **OptimizerRule** (`StarTreeOptimizer`) -- rewrites `Aggregate(TableScan)` to custom plan nodes
-4. **ExtensionPlanner** (`StarTreePlanner`) -- converts custom logical nodes to physical execution plans
-5. **ExecutionPlan** (`StarTreeExec` / future `SegmentQueryExec`) -- executes segment queries and re-aggregation
-
-## Dependencies
-
-All pure Rust except `rdkafka` (approved FFI exception for Kafka client).
-
-| Crate | Purpose |
-|-------|---------|
-| `datafusion` | SQL engine, query planning, Parquet I/O |
-| `arrow` (via datafusion) | Columnar memory format |
-| `tokio` | Async runtime |
-| `serde` / `serde_json` | Catalog serialization |
-| `sha2` | Config hash for change detection |
-| `chrono` | Timestamps |
-| `ulid` | Segment ID generation |
-| `rdkafka` | Kafka consumer (FFI) |
-| `clap` | CLI argument parsing |
-| `rustyline` | REPL line editing |
-| `anyhow` | Error handling |
+- `scripts/dev-build cargo test --locked`; layout and commands in `.claude/build-test.md` and
+  [`TESTING.md`](TESTING.md). Container-backed Iceberg and Kafka tests are `#[ignore]`d.
+- `tests/query_path_e2e.rs` (index use), `tests/plan_baseline.rs` and `tests/snapshots/`
+  (plan snapshots, `cargo insta test --unreferenced=reject`).
+- Benchmarks use ClickBench: `benchmarks/clickbench_benchmark.sh`, table and star-tree
+  configs in `benchmarks/clickbench/`, and the committed baseline in
+  `benchmarks/baselines/2026-12-clickbench.md` (FLA-218). Later phases repeat that run.

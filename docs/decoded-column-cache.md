@@ -47,12 +47,9 @@ when pinned or other non-reclaimable memory prevents eviction. Checked operator
 reservations and cache fills enforce admission against the shared limit.
 
 The current validation and observed timings on the frozen 20-million-row
-Arcstream dataset are in [the shared-memory benchmark report](benchmarks/fla18-shared-memory-cache.md).
+Arcstream dataset are in [the shared-memory benchmark report](archive/benchmarks/fla18-shared-memory-cache.md).
 All 24 decoded-cache and pressure integration tests passed, including a real
 near-full warm aggregation. The 512 MiB NAS trial completed correctly, stayed
 within tracked reservations and evicted all retained entries under query pressure.
 RSS exceeded that managed limit, as expected from allocations outside this pool.
 Timing comparisons include recorded background activity and control drift.
-
-The previous fixed-budget results in `benchmarks/results/fla18-column-cache.md`
-remain historical; their frozen executable predates this shared-memory extension.

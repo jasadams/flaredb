@@ -1,9 +1,12 @@
-# Querying Iceberg tables (Phase 0 — read-only)
+# Querying Iceberg tables (attach, read-only)
 
 FlareDB can point at an external **Iceberg REST catalog** and `SELECT` from its
 tables through the same DataFusion session that serves native segment tables.
-This is read-only: the engine never writes to Iceberg in Phase 0. There are no
-indexes over Iceberg data yet (that is Phase 2).
+Attaching a catalog is read-only: `ATTACH ICEBERG CATALOG` never writes to the
+attached catalog. (Separately, the Iceberg sink in `src/iceberg_sink.rs` writes
+FlareDB's *own* sealed segments to an owned Iceberg table; see
+`docs/ARCHITECTURE.md`.) Star-tree indexes over attached tables are created with
+`CREATE STARTREE INDEX` (see `src/iceberg_startree/ddl.rs`).
 
 ## Attach a catalog
 
