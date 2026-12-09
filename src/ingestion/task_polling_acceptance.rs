@@ -193,6 +193,13 @@ impl CapacityFixture {
             prefix.starts_with("fla187-"),
             "fixture topics must use isolated fla187- prefix"
         );
+        let sink = Arc::new(tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                crate::iceberg_sink::IcebergSink::open_writer_warehouse(
+                    &state, None, "flaredb", None,
+                ),
+            )
+        })?);
         let mut sources = Vec::new();
         for table in ["events", "idle_a", "idle_b"] {
             let topic = format!("{prefix}-{table}");
@@ -274,8 +281,7 @@ impl CapacityFixture {
                 Arc::new(RwLock::new(HashMap::new())),
                 Arc::new(AtomicU8::new(0)),
                 bitmaps,
-                None,
-                None,
+                Arc::clone(&sink),
                 None,
                 &runtime,
             )?;

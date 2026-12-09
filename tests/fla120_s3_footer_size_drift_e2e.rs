@@ -36,7 +36,6 @@ use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, compute_bloom_filter_hash};
 use rust_olap::compaction::BackgroundCompactionTask;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
 use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
@@ -99,53 +98,48 @@ fn upsert_config() -> UpsertConfig {
 
 // ─── Ingestion helper (mirrors IngestionTask::post_flush_updates) ─────────────
 
-#[allow(clippy::too_many_arguments)]
 async fn flush_segment_to_s3(
     batch: RecordBatch,
     table: &str,
-    data_dir: &Path,
     schema: &SchemaRef,
     catalog: &Arc<RwLock<Catalog>>,
     bitmaps: &BitmapRegistry,
     upsert_mgr: &Arc<std::sync::Mutex<PartitionUpsertManager>>,
     config: &ObjectStorageConfig,
 ) -> String {
+    // Built directly, not through the seal: this test guards the footer-cache
+    // HEAD for an S3 object whose catalog size can drift, and must own the
+    // object's bytes. The object is a plain Parquet file at the segment's key.
     let row_count = batch.num_rows();
-    let meta = flush_batches(
-        vec![batch],
-        table,
-        data_dir,
-        Arc::clone(schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        i64::try_from(row_count).expect("row count fits i64") - 1,
-        Some(config),
-        None, // iceberg_write
-    )
-    .await
-    .expect("flush_batches should succeed")
-    .expect("non-empty batch yields a segment");
-
-    let parquet_location = meta
-        .parquet_location
-        .clone()
-        .expect("S3-backed flush must record a parquet_location");
-    let segment_id = meta.id.clone();
-    let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
-    // FLA-125: the M2 seal writes the Parquet directly to S3 — no local file.
-    assert!(
-        !segment_dir.join("data.parquet").exists(),
-        "M2 seal must NOT write a local data.parquet (FLA-125)"
+    let segment_id = format!(
+        "{table}__p0__o{}",
+        i64::try_from(row_count).expect("row count fits i64") - 1
     );
-    assert!(
-        !segment_dir.join("data.parquet.tmp").exists(),
-        "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
-    );
+    let mut buffer = Vec::new();
+    let mut writer =
+        datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, Arc::clone(schema), None)
+            .expect("create Parquet writer");
+    writer.write(&batch).expect("write batch");
+    writer.close().expect("close Parquet writer");
+    let size_bytes = u64::try_from(buffer.len()).expect("size fits u64");
+    object_storage::put_object_bytes(config, &config.segment_key(table, &segment_id), buffer)
+        .await
+        .expect("upload the segment object");
+    let parquet_location = config.segment_url(table, &segment_id);
+    let meta = rust_olap::catalog::SegmentMetadata {
+        id: segment_id.clone(),
+        row_count,
+        size_bytes,
+        created_at: chrono::Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
+        invalid_row_count: None,
+        inverted_index_hash: None,
+        bloom_filter_hash: None,
+        range_index_hash: None,
+        parquet_location: Some(parquet_location.clone()),
+    };
 
     {
         let mut cat = catalog.write().expect("catalog write");
@@ -539,7 +533,6 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
     let segment_id = flush_segment_to_s3(
         profiles_batch(0, TOTAL),
         "profiles",
-        &data_dir,
         &profiles_schema(),
         &catalog,
         &bitmaps,

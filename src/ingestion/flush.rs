@@ -45,6 +45,7 @@ pub struct SealIndexConfig<'a> {
 }
 
 /// Everything [`seal_segment`] needs besides the sink.
+#[derive(Debug)]
 pub struct SealInput<'a> {
     /// The frozen rows. Empty (zero rows) seals nothing.
     pub batches: Vec<RecordBatch>,
@@ -388,4 +389,295 @@ pub fn build_range_indexes_from_batches(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use super::*;
+    use crate::catalog::BloomFilterColumnConfig;
+    use crate::test_utils::{file_catalog_sink, seal_plain, seal_with};
+
+    /// (id: Int64, name: Utf8, score: Float64).
+    fn test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("score", DataType::Float64, false),
+        ]))
+    }
+
+    fn make_batch(ids: &[i64], names: &[&str], scores: &[f64]) -> RecordBatch {
+        RecordBatch::try_new(
+            test_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(names.to_vec())),
+                Arc::new(Float64Array::from(scores.to_vec())),
+            ],
+        )
+        .expect("test batch")
+    }
+
+    fn read_ids(path: &str) -> Vec<i64> {
+        let file = std::fs::File::open(path).expect("open sealed data file");
+        ParquetRecordBatchReaderBuilder::try_new(file)
+            .expect("parquet reader")
+            .build()
+            .expect("build reader")
+            .flat_map(|batch| {
+                batch
+                    .expect("batch")
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn input<'a>(
+        batches: Vec<RecordBatch>,
+        data_dir: &'a Path,
+        watermark: &'a OffsetWatermark,
+        native_uuid: Option<&'a str>,
+    ) -> SealInput<'a> {
+        SealInput {
+            batches,
+            table_name: "events",
+            data_dir,
+            schema: test_schema(),
+            indexes: SealIndexConfig::default(),
+            partition: 0,
+            latest_offset: 10,
+            watermark,
+            native_uuid,
+            write_config: SegmentWriteConfig::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn seal_of_no_rows_seals_nothing() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let watermark = OffsetWatermark::new("events", vec![(0, 10)]);
+        for batches in [Vec::new(), vec![make_batch(&[], &[], &[])]] {
+            let sealed = seal_segment(&sink, input(batches, data.path(), &watermark, None))
+                .await
+                .unwrap();
+            assert!(sealed.is_none());
+        }
+        assert!(
+            sink.committed_data_files("events")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!data.path().join("tables").exists());
+    }
+
+    #[tokio::test]
+    async fn seal_commits_the_rows_and_leaves_no_local_parquet() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let first = make_batch(&[1, 2], &["alice", "bob"], &[9.5, 8.0]);
+        let second = make_batch(&[3, 4, 5], &["carol", "dan", "eve"], &[7.5, 6.0, 9.0]);
+        let meta = seal_plain(
+            &sink,
+            data.path(),
+            "events",
+            test_schema(),
+            vec![first, second],
+            0,
+            10,
+        )
+        .await;
+
+        assert_eq!(meta.id, "events__p0__o10", "deterministic segment id");
+        assert_eq!(meta.row_count, 5);
+        assert!(meta.size_bytes > 0);
+        let location = meta.parquet_location.as_deref().expect("data file URL");
+        assert_eq!(read_ids(location).len(), 5);
+        let files = sink.committed_data_files("events").await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].url, location);
+        assert_eq!(files[0].size_bytes, meta.size_bytes);
+        // The segment directory exists for the sidecars but holds no data file.
+        let dir = data.path().join("tables/events").join(&meta.id);
+        assert!(dir.is_dir());
+        assert!(!dir.join("data.parquet").exists());
+    }
+
+    #[tokio::test]
+    async fn seal_sorts_the_data_file_by_the_sorted_column() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let meta = seal_with(
+            &sink,
+            data.path(),
+            "events",
+            test_schema(),
+            vec![make_batch(&[5, 1, 3], &["a", "b", "c"], &[1.0, 2.0, 3.0])],
+            0,
+            10,
+            SealIndexConfig::default(),
+            SegmentWriteConfig {
+                sorted_column: Some("id"),
+                ..SegmentWriteConfig::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            read_ids(meta.parquet_location.as_deref().unwrap()),
+            [1, 3, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn seal_records_the_hash_of_every_index_it_built() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let inverted = vec!["name".to_owned()];
+        let range = vec!["id".to_owned()];
+        let bloom = vec![BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        let meta = seal_with(
+            &sink,
+            data.path(),
+            "events",
+            test_schema(),
+            // Not sorted: the range index is built from the batch as given.
+            vec![make_batch(&[5, 1, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0])],
+            0,
+            10,
+            SealIndexConfig {
+                inverted_index_columns: Some(&inverted),
+                range_index_columns: Some(&range),
+                ..SealIndexConfig::default()
+            },
+            SegmentWriteConfig {
+                bloom_filter_columns: Some(&bloom),
+                ..SegmentWriteConfig::default()
+            },
+        )
+        .await;
+
+        assert_eq!(
+            meta.inverted_index_hash,
+            Some(crate::catalog::compute_inverted_index_hash(&inverted)),
+            "recovery rebuilds on every restart without it (FLA-122)"
+        );
+        assert_eq!(
+            meta.bloom_filter_hash,
+            Some(crate::catalog::compute_bloom_filter_hash(&bloom))
+        );
+        assert_eq!(
+            meta.range_index_hash,
+            Some(crate::catalog::compute_range_index_hash(&range))
+        );
+        let dir = data.path().join("tables/events").join(&meta.id);
+        assert!(dir.join(inverted_index::INVERTED_INDEX_FILENAME).exists());
+        let mut file = std::fs::File::open(dir.join("range_id.idx")).expect("range index");
+        let bitmap = crate::range_bitmap::RangeBitmap::deserialize(&mut file).unwrap();
+        // Built from the in-memory batch order [5, 1, 3].
+        assert_eq!(bitmap.gt(3).iter().collect::<Vec<u32>>(), [0]);
+        assert_eq!(bitmap.lte(1).iter().collect::<Vec<u32>>(), [1]);
+    }
+
+    #[tokio::test]
+    async fn seal_builds_the_star_tree_and_records_its_hash_and_size() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["name".to_owned()],
+            metric_aggregations: vec![crate::star_tree::config::MetricAggregation {
+                column: "score".to_owned(),
+                functions: vec![crate::star_tree::config::AggregationFunction::Sum],
+            }],
+            max_leaf_records: 2,
+        };
+        let meta = seal_with(
+            &sink,
+            data.path(),
+            "events",
+            test_schema(),
+            vec![make_batch(&[1, 2, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0])],
+            0,
+            10,
+            SealIndexConfig {
+                star_tree: Some(&config),
+                ..SealIndexConfig::default()
+            },
+            SegmentWriteConfig::default(),
+        )
+        .await;
+        let dir = data.path().join("tables/events").join(&meta.id);
+        assert!(dir.join(STAR_TREE_INDEX_FILENAME).exists());
+        assert!(!dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp")).exists());
+        assert_eq!(meta.index_config_hash, Some(config.config_hash()));
+        assert!(meta.index_size_bytes.is_some_and(|size| size > 0));
+        assert!(meta.indexed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn resealing_a_committed_segment_returns_its_file_and_commits_nothing() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let rows = || vec![make_batch(&[1, 2, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0])];
+        let first = seal_plain(&sink, data.path(), "events", test_schema(), rows(), 0, 10).await;
+        let snapshots = |table: iceberg::table::Table| table.metadata().snapshots().count();
+        let before = snapshots(sink.load_owned_table("events").await.unwrap());
+
+        let again = seal_plain(&sink, data.path(), "events", test_schema(), rows(), 0, 10).await;
+
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.parquet_location, first.parquet_location);
+        assert_eq!(again.size_bytes, first.size_bytes);
+        assert_eq!(again.row_count, first.row_count);
+        assert_eq!(sink.committed_data_files("events").await.unwrap().len(), 1);
+        assert_eq!(
+            snapshots(sink.load_owned_table("events").await.unwrap()),
+            before,
+            "a re-seal must not make a second commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_creates_no_segment_directory() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        // The native generation was dropped: the sink refuses its commits.
+        sink.fence_table_generation("events", "closed-generation")
+            .unwrap();
+        let watermark = OffsetWatermark::new("events", vec![(0, 10)]);
+        let result = seal_segment(
+            &sink,
+            input(
+                vec![make_batch(&[1], &["a"], &[1.0])],
+                data.path(),
+                &watermark,
+                Some("closed-generation"),
+            ),
+        )
+        .await;
+        assert!(result.is_err(), "a fenced generation must not commit");
+        assert!(
+            !data.path().join("tables").exists(),
+            "the segment directory is created only after the commit succeeds"
+        );
+        assert!(
+            sink.committed_data_files("events")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

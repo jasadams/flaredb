@@ -12,6 +12,8 @@
 //! Nothing is mocked. Every test uses real `MutableSegment` instances, real
 //! bitmap filtering, real Parquet files, and real catalog persistence.
 
+mod common;
+
 use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{Int64Array, StringArray};
@@ -21,7 +23,6 @@ use tempfile::TempDir;
 
 use rust_olap::bitmap_registry;
 use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
@@ -115,6 +116,11 @@ fn write_validity_bitmap(dir: &std::path::Path, bitmap: &roaring::RoaringBitmap)
 }
 
 /// Read all `RecordBatch`es from a Parquet file at the given path.
+/// The Iceberg data file a seal committed.
+fn sealed_file(meta: &rust_olap::catalog::SegmentMetadata) -> std::path::PathBuf {
+    std::path::PathBuf::from(meta.parquet_location.as_deref().expect("sealed data file"))
+}
+
 fn read_parquet_batches(parquet_path: &std::path::Path) -> Vec<RecordBatch> {
     let file = std::fs::File::open(parquet_path).expect("should open parquet");
     let reader =
@@ -451,7 +457,7 @@ fn append_only_table_unaffected() {
 // Test 5: Overlapping PK segments — flush, bitmap, and data verification
 // ---------------------------------------------------------------------------
 
-/// Write two Parquet segments with overlapping PKs through `flush_batches`,
+/// Write two Parquet segments with overlapping PKs through `seal_segment`,
 /// then write a validity bitmap to the older segment (simulating what the
 /// upsert manager does to mark superseded rows as invalid). Verify that:
 /// - Both segments are written correctly
@@ -471,47 +477,30 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
 
     // Segment 1 (older): (id=1, value=100), (id=2, value=200), (id=3, value=300).
     let batch1 = make_batch(&[1, 2, 3], &["alice", "bob", "charlie"], &[100, 200, 300]);
-    let meta1 = flush_batches(
-        vec![batch1],
-        "profiles",
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let meta1 = common::seal_plain(
+        &sink,
         data_dir,
+        "profiles",
         Arc::clone(&schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        vec![batch1],
         0,
         0,
-        None,
-        None, // iceberg_write
     )
-    .await
-    .expect("flush should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
 
     // Segment 2 (newer): (id=1, value=999), (id=4, value=400) — id=1 overwrites.
     let batch2 = make_batch(&[1, 4], &["alice_updated", "dave"], &[999, 400]);
-    let meta2 = flush_batches(
-        vec![batch2],
-        "profiles",
+    let meta2 = common::seal_plain(
+        &sink,
         data_dir,
+        "profiles",
         Arc::clone(&schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        vec![batch2],
         0,
         1,
-        None,
-        None, // iceberg_write
     )
-    .await
-    .expect("flush should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
 
     assert_eq!(meta1.row_count, 3, "segment 1 should have 3 rows");
     assert_eq!(meta2.row_count, 2, "segment 2 should have 2 rows");
@@ -519,6 +508,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
     // Simulate what the upsert manager does on rebuild: write a validity
     // bitmap to the older segment marking id=1 (row 0) as invalidated.
     let seg1_dir = data_dir.join("tables").join("profiles").join(&meta1.id);
+    let seg1_file = sealed_file(&meta1);
     let mut bitmap = RoaringBitmap::new();
     bitmap.insert(1); // row 1 (id=2) is valid
     bitmap.insert(2); // row 2 (id=3) is valid
@@ -526,7 +516,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
     write_validity_bitmap(&seg1_dir, &bitmap);
 
     // Read segment 1 and apply bitmap filter.
-    let seg1_batches = read_parquet_batches(&seg1_dir.join("data.parquet"));
+    let seg1_batches = read_parquet_batches(&seg1_file);
     let filtered = filter_batches_by_bitmap(&seg1_batches, &bitmap).expect("filter should succeed");
     let seg1_rows = extract_rows(&filtered);
 
@@ -538,8 +528,8 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
     );
 
     // Read segment 2 — no bitmap, all rows are valid.
-    let seg2_dir = data_dir.join("tables").join("profiles").join(&meta2.id);
-    let seg2_rows = extract_rows(&read_parquet_batches(&seg2_dir.join("data.parquet")));
+    let seg2_file = sealed_file(&meta2);
+    let seg2_rows = extract_rows(&read_parquet_batches(&seg2_file));
 
     assert_eq!(seg2_rows.len(), 2, "segment 2 should have 2 rows");
     assert_eq!(
@@ -750,28 +740,21 @@ async fn bitmap_registry_invalidation_across_segments() {
 
     // ── Step 4: Freeze and flush batch 1 to an immutable segment ─────
     let (frozen1, _offset1) = seg1.freeze().expect("freeze should succeed");
-    let meta1 = flush_batches(
-        frozen1,
-        table_name,
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let meta1 = common::seal_plain(
+        &sink,
         data_dir,
+        table_name,
         Arc::clone(&schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        frozen1,
         0,
         10,
-        None,
-        None, // iceberg_write
     )
-    .await
-    .expect("flush batch 1 should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
 
     let seg1_id = meta1.id.clone();
     let seg1_dir = data_dir.join("tables").join(table_name).join(&seg1_id);
+    let seg1_file = sealed_file(&meta1);
 
     // Register segment 1 in the catalog.
     {
@@ -789,7 +772,7 @@ async fn bitmap_registry_invalidation_across_segments() {
 
     // ── Step 6: Build the upsert manager's PK index from the flushed segment ─
     upsert_mgr
-        .rebuild_from_segments(&[(seg1_id.clone(), seg1_dir.clone())])
+        .rebuild_segment_index_from_batches(&seg1_id, &read_parquet_batches(&seg1_file), None)
         .expect("rebuild from segments should succeed");
 
     assert_eq!(
@@ -859,28 +842,19 @@ async fn bitmap_registry_invalidation_across_segments() {
         .expect("append batch 2 should succeed");
 
     let (frozen2, _offset2) = seg2.freeze().expect("freeze seg2 should succeed");
-    let meta2 = flush_batches(
-        frozen2,
-        table_name,
+    let meta2 = common::seal_plain(
+        &sink,
         data_dir,
+        table_name,
         Arc::clone(&schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        frozen2,
         0,
         20,
-        None,
-        None, // iceberg_write
     )
-    .await
-    .expect("flush batch 2 should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
 
     let seg2_id = meta2.id.clone();
-    let seg2_dir = data_dir.join("tables").join(table_name).join(&seg2_id);
+    let seg2_file = sealed_file(&meta2);
 
     // Register segment 2 in the catalog.
     {
@@ -901,13 +875,13 @@ async fn bitmap_registry_invalidation_across_segments() {
     // time: bitmaps are read from the in-memory registry (not disk).
 
     // Segment 1: read raw Parquet, filter by the registry bitmap.
-    let seg1_batches = read_parquet_batches(&seg1_dir.join("data.parquet"));
+    let seg1_batches = read_parquet_batches(&seg1_file);
     let seg1_bitmap = bitmap1_lock.read().expect("bitmap read lock").clone();
     let seg1_filtered =
         filter_batches_by_bitmap(&seg1_batches, &seg1_bitmap).expect("filter should succeed");
 
     // Segment 2: read raw Parquet; all rows valid.
-    let seg2_batches = read_parquet_batches(&seg2_dir.join("data.parquet"));
+    let seg2_batches = read_parquet_batches(&seg2_file);
     let seg2_bitmap_lock = {
         let reg = bitmap_registry.read().expect("registry read lock");
         let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
@@ -1066,28 +1040,20 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
 
     // ── Step 4: Freeze and flush batch 1 to immutable segment ────────
     let (frozen1, _offset1) = seg1.freeze().expect("freeze should succeed");
-    let meta1 = flush_batches(
-        frozen1,
-        table_name,
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let meta1 = common::seal_plain(
+        &sink,
         data_dir,
+        table_name,
         Arc::clone(&schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        frozen1,
         0,
         10,
-        None,
-        None, // iceberg_write
     )
-    .await
-    .expect("flush batch 1 should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
 
     let seg1_id = meta1.id.clone();
-    let seg1_dir = data_dir.join("tables").join(table_name).join(&seg1_id);
+    let seg1_file = sealed_file(&meta1);
 
     // Register segment 1 in catalog.
     {
@@ -1105,7 +1071,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
 
     // Build upsert manager's PK index from segment 1.
     upsert_mgr
-        .rebuild_from_segments(&[(seg1_id.clone(), seg1_dir.clone())])
+        .rebuild_segment_index_from_batches(&seg1_id, &read_parquet_batches(&seg1_file), None)
         .expect("rebuild from segments should succeed");
 
     // ── Step 5: Ingest batch 2 — supersedes id=1 ("alice" → "carol") ─
@@ -1115,25 +1081,16 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         .expect("append batch 2 should succeed");
 
     let (frozen2, _offset2) = seg2.freeze().expect("freeze seg2 should succeed");
-    let meta2 = flush_batches(
-        frozen2,
-        table_name,
+    let meta2 = common::seal_plain(
+        &sink,
         data_dir,
+        table_name,
         Arc::clone(&schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        frozen2,
         0,
         20,
-        None,
-        None, // iceberg_write
     )
-    .await
-    .expect("flush batch 2 should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
 
     let seg2_id = meta2.id.clone();
 

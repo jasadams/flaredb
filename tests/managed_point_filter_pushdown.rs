@@ -21,11 +21,12 @@ use object_store::{ObjectStoreExt as _, path::Path as ObjectPath};
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::bloom_filter::BloomFilterSet;
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
 use rust_olap::index_cache::{
     BloomFilterCache, CacheableIndex, InvertedIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::{
-    flush::flush_batches, mutable_segment::MutableSegment,
+    flush::SealIndexConfig, mutable_segment::MutableSegment,
     mutable_table_provider::MutableTableProvider,
 };
 use rust_olap::managed_query::ManagedQuery;
@@ -146,6 +147,7 @@ struct Fixture {
     cold: Vec<SegmentMetadata>,
     remote: Option<Arc<ObjectStorageConfig>>,
     io: Option<Arc<common::CountingObjectStore>>,
+    sink: IcebergSink,
     tmp: TempDir,
 }
 impl Fixture {
@@ -172,7 +174,16 @@ impl Fixture {
                 allow_http: true,
             })
         });
+        let sink = match config.as_deref() {
+            Some(remote) => common::s3_warehouse_sink(tmp.path(), remote, "warehouse").await,
+            None => common::local_warehouse_sink(tmp.path()).await,
+        };
         let bitmaps = bitmap_registry::new_bitmap_registry();
+        let bloom_columns = bloom_config();
+        let write_config = SegmentWriteConfig {
+            bloom_filter_columns: Some(&bloom_columns),
+            ..SegmentWriteConfig::default()
+        };
         let mut cold = Vec::new();
         for input in [
             vec![
@@ -186,25 +197,18 @@ impl Fixture {
                 ("z998", "cold-suffix", false),
             ],
         ] {
-            let metadata = flush_batches(
-                vec![batch(&input)],
-                "events",
+            let metadata = common::seal_with(
+                &sink,
                 tmp.path(),
+                "events",
                 schema(),
-                None,
-                None,
-                Some(&bloom_config()),
-                None,
-                None,
-                None,
+                vec![batch(&input)],
                 0,
                 i64::try_from(input.len()).unwrap(),
-                config.as_deref(),
-                None, // iceberg_write
+                SealIndexConfig::default(),
+                write_config,
             )
-            .await
-            .unwrap()
-            .unwrap();
+            .await;
             bitmap_registry::register_bitmap(
                 &bitmaps,
                 "events",
@@ -295,6 +299,7 @@ impl Fixture {
             cold,
             remote: config,
             io,
+            sink,
             tmp,
         };
         fixture.assert_bloom_fixture().await;
@@ -335,6 +340,7 @@ impl Fixture {
                 .unwrap();
                 (bytes, filters)
             } else {
+                let path = PathBuf::from(metadata.parquet_location.as_ref().unwrap());
                 (
                     bytes::Bytes::from(std::fs::read(&path).unwrap()),
                     BloomFilterSet::load_from_path(&path).unwrap(),
@@ -491,16 +497,9 @@ fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<Str
                 let original = rust_olap::file_lifetime::original_location(&path)
                     .unwrap()
                     .unwrap_or(path);
-                ids.push(
-                    original
-                        .parent()
-                        .unwrap()
-                        .file_name()
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned(),
-                );
+                // Sealed data files are named `{segment_id}-{count}.parquet`.
+                let stem = original.file_stem().unwrap().to_str().unwrap();
+                ids.push(stem.rsplit_once('-').unwrap().0.to_owned());
             }
         }
     }
@@ -662,25 +661,22 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         vec![vec!["hot-target", "hot-target"]]
     );
     let (captured, offset) = h.source.freeze_capture().unwrap();
-    let metadata = flush_batches(
-        captured.to_vec(),
-        "events",
+    let bloom_columns = bloom_config();
+    let metadata = common::seal_with(
+        &h.sink,
         h.tmp.path(),
+        "events",
         schema(),
-        None,
-        None,
-        Some(&bloom_config()),
-        None,
-        None,
-        None,
+        captured.to_vec(),
         0,
         offset,
-        None,
-        None, // iceberg_write
+        SealIndexConfig::default(),
+        SegmentWriteConfig {
+            bloom_filter_columns: Some(&bloom_columns),
+            ..SegmentWriteConfig::default()
+        },
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
     {
         let _publication = h.provider.publication_fence().lock().unwrap();
         h.provider

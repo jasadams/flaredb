@@ -68,3 +68,72 @@ pub async fn file_catalog_sink(
     .expect("open file catalog sink");
     (dir, sink)
 }
+
+/// Seal `batches` as the segment of `table` at (`partition`, `offset`) through
+/// the production [`seal_segment`](crate::ingestion::flush::seal_segment), with
+/// the given sidecar indexes and Parquet write options.
+///
+/// # Panics
+/// If the seal fails or the batches hold no rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a test helper over the seal input"
+)]
+pub async fn seal_with(
+    sink: &crate::iceberg_sink::IcebergSink,
+    data_dir: &Path,
+    table: &str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<RecordBatch>,
+    partition: i32,
+    offset: i64,
+    indexes: crate::ingestion::flush::SealIndexConfig<'_>,
+    write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
+) -> crate::catalog::SegmentMetadata {
+    let watermark = crate::iceberg_sink::OffsetWatermark::new(table, vec![(partition, offset)]);
+    crate::ingestion::flush::seal_segment(
+        sink,
+        crate::ingestion::flush::SealInput {
+            batches,
+            table_name: table,
+            data_dir,
+            schema,
+            indexes,
+            partition,
+            latest_offset: offset,
+            watermark: &watermark,
+            native_uuid: None,
+            write_config,
+        },
+    )
+    .await
+    .expect("seal_segment should succeed")
+    .expect("non-empty batches yield a segment")
+}
+
+/// [`seal_with`] with no sidecar indexes and default write options.
+///
+/// # Panics
+/// If the seal fails or the batches hold no rows.
+pub async fn seal_plain(
+    sink: &crate::iceberg_sink::IcebergSink,
+    data_dir: &Path,
+    table: &str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<RecordBatch>,
+    partition: i32,
+    offset: i64,
+) -> crate::catalog::SegmentMetadata {
+    seal_with(
+        sink,
+        data_dir,
+        table,
+        schema,
+        batches,
+        partition,
+        offset,
+        crate::ingestion::flush::SealIndexConfig::default(),
+        crate::iceberg_sink::SegmentWriteConfig::default(),
+    )
+    .await
+}

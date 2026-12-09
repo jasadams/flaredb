@@ -6,21 +6,19 @@
 //! No Kafka broker: JSON messages go through the production deserializer
 //! (`deserialize_json_batch`, the call `IngestionTask::process_record` makes)
 //! into a `MutableSegment`, and a seal is `MutableSegment::freeze` plus the
-//! production `flush_batches`.
+//! production `seal_segment`.
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
-use common::{OptimizationTestHarness, oracle_session};
+use common::{SealedIndexes, build_sealed_fixture, oracle_session};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::parquet::arrow::ArrowWriter;
 use rust_olap::ingestion::deserialize::deserialize_json_batch;
-use rust_olap::ingestion::flush::flush_batches;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -90,37 +88,6 @@ fn ingest(range: std::ops::Range<i64>) -> RecordBatch {
     assert_eq!(errors, 0, "every fixture message is valid");
     assert_eq!(batch.num_rows(), refs.len());
     batch
-}
-
-/// Seal rows `range`: buffer them in a mutable segment, freeze it and write
-/// the segment with the production flush. Returns the sealed Parquet file.
-async fn seal(range: std::ops::Range<i64>, dir: &Path) -> PathBuf {
-    let segment = MutableSegment::new(schema(), 0, 0);
-    segment.append(ingest(range), 0).unwrap();
-    let (batches, offset) = segment.freeze().unwrap();
-    let metadata = flush_batches(
-        batches,
-        "t",
-        dir,
-        schema(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        offset,
-        None,
-        None,
-    )
-    .await
-    .unwrap()
-    .expect("rows were flushed");
-    dir.join("tables")
-        .join("t")
-        .join(metadata.id)
-        .join("data.parquet")
 }
 
 fn write_parquet(batch: &RecordBatch, path: &Path) {
@@ -220,7 +187,7 @@ fn star_tree_config() -> StarTreeConfig {
 }
 
 async fn assert_matches_oracle(
-    harness: &OptimizationTestHarness,
+    harness: &common::OptimizationTestHarness,
     oracle: &datafusion::prelude::SessionContext,
 ) {
     for sql in QUERIES {
@@ -238,30 +205,38 @@ async fn assert_matches_oracle(
 #[tokio::test]
 async fn rows_in_the_mutable_segment_match_a_plain_read() {
     let scratch = TempDir::new().unwrap();
-    let sealed = seal(0..4, scratch.path()).await;
-    let harness = OptimizationTestHarness::builder()
-        .table("t", "")
-        .source_file(sealed)
-        .mutable_segment_batch(ingest(4..ROWS))
-        .build()
-        .await;
+    let sealed = build_sealed_fixture(
+        "t",
+        None,
+        schema(),
+        vec![vec![ingest(0..4)]],
+        SealedIndexes::default(),
+        Some(ingest(4..ROWS)),
+    )
+    .await;
     let oracle = oracle(scratch.path()).await;
-    assert_matches_oracle(&harness, &oracle).await;
+    assert_matches_oracle(&sealed.harness, &oracle).await;
 }
 
 /// Every row sealed; a star-tree on the Int16 `region` built after the seal.
 #[tokio::test]
 async fn sealed_rows_match_a_plain_read_and_use_the_star_tree() {
     let scratch = TempDir::new().unwrap();
-    let sealed = seal(0..ROWS, scratch.path()).await;
-    let harness = OptimizationTestHarness::builder()
-        .table("t", "")
-        .source_file(sealed)
-        .star_tree_config(star_tree_config())
-        .build()
-        .await;
+    let sealed = build_sealed_fixture(
+        "t",
+        None,
+        schema(),
+        vec![vec![ingest(0..ROWS)]],
+        SealedIndexes {
+            star_tree: Some(star_tree_config()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let harness = &sealed.harness;
     let oracle = oracle(scratch.path()).await;
-    assert_matches_oracle(&harness, &oracle).await;
+    assert_matches_oracle(harness, &oracle).await;
     for sql in [
         "SELECT COUNT(*) FROM t WHERE region = 10",
         "SELECT COUNT(*) FROM t WHERE region >= -5 AND region < 100",
@@ -302,15 +277,21 @@ fn a_value_that_does_not_fit_its_column_skips_only_that_row() {
 #[tokio::test]
 async fn utf8_view_star_tree_dimension_serves_equality_and_in() {
     let scratch = TempDir::new().unwrap();
-    let sealed = seal(0..ROWS, scratch.path()).await;
     let mut config = star_tree_config();
     config.dimensions_split_order = vec!["label".to_owned(), "region".to_owned()];
-    let harness = OptimizationTestHarness::builder()
-        .table("t", "")
-        .source_file(sealed)
-        .star_tree_config(config)
-        .build()
-        .await;
+    let sealed = build_sealed_fixture(
+        "t",
+        None,
+        schema(),
+        vec![vec![ingest(0..ROWS)]],
+        SealedIndexes {
+            star_tree: Some(config),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let harness = &sealed.harness;
     let oracle = oracle(scratch.path()).await;
     for sql in [
         "SELECT COUNT(*) FROM t WHERE label = 'b'",

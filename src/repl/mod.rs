@@ -141,6 +141,10 @@ impl ReplState {
         self.decoded_column_cache = Some(cache);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one construction point wires every shared registry and cache"
+    )]
     pub(crate) fn new(
         catalog: &Arc<RwLock<Catalog>>,
         data_dir: &std::path::Path,

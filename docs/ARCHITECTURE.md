@@ -22,7 +22,7 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   (`src/main.rs`). There are no workspace crates yet; the three-crate split is
   [Phase 5](plans/2026-12-05-back-to-basics-design.md#phase-5-maintenance-and-crates).
 - `src/main.rs` and `src/cli.rs`: flags (data dir, `--http`, `--flight`, memory and cache
-  sizes, S3, `--iceberg-sink-*`), startup wiring, recovery, and the
+  sizes, S3, `--iceberg-warehouse`, `--iceberg-sink-*`), startup wiring, recovery, and the
   interactive REPL (`src/repl/`, dot-commands such as `.table`, `.load`, `.index`,
   `.ingest`, plus SQL). It also starts the HTTP and Flight listeners and the background tasks.
 - `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
@@ -150,19 +150,18 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   storage (`managed_*.rs`) charged to the ingestion memory budget (section 10); a forward
   index supports upsert.
 - **Seal.** When a segment reaches `max_rows_per_segment` (default 500,000), a duration or a
-  byte limit, `flush_batches` (`src/ingestion/flush.rs`) writes it. The segment id is
-  `{table}__p{partition}__o{latest_offset}`, so a replay after a crash is idempotent.
-  **Three seal modes still exist**, chosen by which options are set: local Parquet under
-  `tables/{table}/{segment}/data.parquet`; Parquet serialized in memory and put to S3 (no
-  local file); and, when an Iceberg sink is configured, a single write of the data through
-  the sink, after which `parquet_location` holds the Iceberg data-file URL. All three then
-  record the segment in the local catalog and update the primary-key index and validity.
-  A fourth leftover, the post-seal `maybe_commit_to_iceberg` step in `task.rs`, is reached
-  only when no sink is set, so it does nothing in a running server. Removing the extra modes
-  and that step is
-  [Phase 2](plans/2026-12-05-back-to-basics-design.md#phase-2-one-storage-path).
+  byte limit, `seal_segment` (`src/ingestion/flush.rs`) seals it. It is the only seal:
+  one Iceberg commit through the writer's sink (the file catalog by default, the REST
+  catalog when `--iceberg-sink-uri` is set), after which `parquet_location` holds the
+  Iceberg data-file URL, and the star-tree, inverted and range sidecars are built from the
+  same in-memory batch into `tables/{table}/{segment}/` (no `data.parquet` there). The segment
+  directory is created only after the commit succeeds. The segment id is
+  `{table}__p{partition}__o{latest_offset}`, so a replay after a crash finds the segment
+  already committed and returns its data file without a second commit. The seal result is
+  then recorded in the local catalog and the primary-key index and validity are updated
+  (`finalize_committed_segment` in `task.rs`).
 - **Recovery** (`src/recovery.rs`, `src/recovery_acceptance.rs` tests): on start, ingestion
-  resumes from checkpoints, orphaned segments are reconciled, upsert primary-key indexes are
+  resumes from checkpoints, upsert primary-key indexes are
   rebuilt, and tables are marked `Recovering` until ready (`src/health.rs`).
 - **Files.** `.load` and the REPL load CSV or Parquet through the same segment writer
   (`write_segment` in `src/segment.rs`).
@@ -176,18 +175,24 @@ Two mechanisms record sealed segments:
   configs, upsert config and segment list (`TableMetadata`, `SegmentMetadata`). It is the
   serving catalog: queries, recovery and the optimizer read it. Segment data
   is local files or S3 objects (`src/object_storage.rs`, `parquet_location`).
-- **Iceberg sink** (`src/iceberg_sink.rs`, enabled by `--iceberg-sink-uri`,
-  `--iceberg-sink-warehouse`, plus S3): each seal is a `fast_append` commit to an owned
-  Iceberg table in a REST catalog (catalog name `flaredb-owned`), stamped with the Kafka
-  offset watermark and the segment id (idempotency key). Types are bridged by
-  `src/iceberg_schema.rs`.
+- **Iceberg sink** (`src/iceberg_sink.rs`, always present in a writer): each seal is a
+  `fast_append` commit to an owned Iceberg table, stamped with the Kafka offset watermark and
+  the segment id (idempotency key). By default the catalog is a `FileCatalog`
+  (`src/iceberg_file_catalog.rs`; pointers and lock under `<data-dir>/iceberg_catalog`) and
+  the warehouse is `--iceberg-warehouse`, default `<data-dir>/warehouse`: a local directory,
+  or `s3://bucket/prefix` written through `src/iceberg_object_store.rs` with the S3 options.
+  With `--iceberg-sink-uri` (plus `--iceberg-sink-warehouse` and S3) the catalog is an
+  Iceberg REST catalog named `flaredb-owned`. Types Iceberg lacks are bridged by
+  `src/iceberg_schema.rs`: millisecond timestamps are stored as microseconds and
+  `Int8/Int16/UInt8/UInt16/UInt32/UInt64/Date64` as the nearest lossless Iceberg type; the
+  declared Arrow types are kept in the `flaredb.ts_units` and `flaredb.arrow_types` table
+  properties, and every read returns them.
 
-When the sink is on and an Iceberg star-tree is bound to the table's current snapshot,
+When an Iceberg star-tree is bound to the table's current snapshot,
 aggregate queries use a **hybrid** plan (otherwise everything is read locally): committed
 segments are served by the Iceberg star-tree "cold tier" (`src/iceberg_startree/`) and only the not-yet-committed tail
-and the mutable segments are read locally. Retention and compaction are **disabled** when the sink is set (Iceberg deletes
-are not wired); without the sink, `src/retention.rs` and `src/compaction.rs` run as
-background tasks.
+and the mutable segments are read locally. Retention and compaction are **disabled** (Iceberg deletes are not wired);
+`src/retention.rs` and `src/compaction.rs` remain until their Iceberg replacements.
 
 Foreign tables: `ATTACH ICEBERG CATALOG` (`src/iceberg_attach.rs`, [`ICEBERG.md`](ICEBERG.md))
 registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.ns.table`

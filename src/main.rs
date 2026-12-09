@@ -888,7 +888,10 @@ async fn shutdown_repl_state(repl_state: &mut ReplState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{record_startup_error, seed_unstarted_tables};
+    use super::{
+        Cli, Parser as _, Result, build_iceberg_sink, build_object_store_config,
+        record_startup_error, seed_unstarted_tables,
+    };
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Arc, RwLock};
@@ -941,8 +944,13 @@ mod tests {
         panic!("server at {addr} did not become ready within the readiness window");
     }
 
-    fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
+    async fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
         let data_dir_buf = data_dir.to_path_buf();
+        let sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            data_dir, None, "flaredb", None,
+        )
+        .await
+        .expect("open the default file-catalog sink");
         let mut state = ReplState::new(
             catalog,
             &data_dir_buf,
@@ -950,6 +958,7 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
             None, // no S3 config in tests
+            Arc::new(sink),
             crate::repl::IndexCaches {
                 // Zero budget mirrors OlapSchema::table — the SegmentTable path
                 // does not use star-tree indexes.
@@ -984,7 +993,7 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
         handle_load(
             &catalog_arc,
@@ -1109,7 +1118,7 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
         handle_load(
             &catalog_arc,
@@ -1291,7 +1300,7 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
         handle_load(
             &catalog_arc,
             &data_dir,
@@ -1329,7 +1338,7 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
         let json_config = r#"{"dimensions_split_order":["x"],"metric_aggregations":[{"column":"y","functions":["SUM"]}]}"#;
         let result = handle_index_set(
@@ -1364,7 +1373,7 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
         handle_load(
             &catalog_arc,
@@ -1535,7 +1544,7 @@ mod tests {
         // Load two real, queryable tables into the catalog.
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
         let ready_csv = write_csv(&csv_dir, "ready.csv", "id,name\n1,alice\n2,bob\n3,carol\n");
         handle_load(
@@ -2320,5 +2329,183 @@ mod tests {
             0,
             "persisted+valid bloom filter must NOT be rebuilt on restart, got {jobs:?}"
         );
+    }
+
+    /// The writer options a server is started with for an `s3://` Iceberg
+    /// warehouse in the in-memory object store.
+    fn s3_warehouse_cli(data_dir: &Path, bucket: &str, warehouse: Option<&str>) -> Cli {
+        let mut args = vec![
+            "rust-olap".to_owned(),
+            "--data-dir".to_owned(),
+            data_dir.display().to_string(),
+        ];
+        if let Some(warehouse) = warehouse {
+            args.extend(["--iceberg-warehouse".to_owned(), warehouse.to_owned()]);
+        }
+        for (flag, value) in [
+            (
+                "--s3-endpoint",
+                rust_olap::object_storage::IN_MEMORY_ENDPOINT,
+            ),
+            ("--s3-bucket", bucket),
+            ("--s3-access-key-id", "test"),
+            ("--s3-secret-access-key", "test"),
+        ] {
+            args.extend([flag.to_owned(), value.to_owned()]);
+        }
+        args.push("--s3-allow-http".to_owned());
+        Cli::try_parse_from(args).expect("parse the writer options")
+    }
+
+    async fn sink_for(
+        cli: &Cli,
+        data_dir: &Path,
+    ) -> Result<Arc<rust_olap::iceberg_sink::IcebergSink>> {
+        let store = build_object_store_config(cli)?;
+        let policy =
+            rust_olap::read_lifetime::ReaderPolicy::production_defaults("test".to_owned())?;
+        build_iceberg_sink(cli, data_dir, store.as_deref(), &policy).await
+    }
+
+    fn events_batch() -> datafusion::arrow::record_batch::RecordBatch {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("events batch")
+    }
+
+    async fn keys(store: &Arc<dyn object_store::ObjectStore>) -> Vec<String> {
+        use futures::StreamExt as _;
+        store
+            .list(None)
+            .map(|meta| meta.expect("list object").location.to_string())
+            .collect()
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_s3_warehouse_writer_seals_into_the_store_and_keeps_its_pointers_local() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let bucket = "fla227-cli-warehouse";
+        let cli = s3_warehouse_cli(&data_dir, bucket, Some(&format!("s3://{bucket}/lake")));
+        let sink = sink_for(&cli, &data_dir).await.expect("open the sink");
+
+        let meta = {
+            let watermark = rust_olap::iceberg_sink::OffsetWatermark::new("events", vec![(0, 5)]);
+            rust_olap::ingestion::flush::seal_segment(
+                &sink,
+                rust_olap::ingestion::flush::SealInput {
+                    batches: vec![events_batch()],
+                    table_name: "events",
+                    data_dir: &data_dir,
+                    schema: events_batch().schema(),
+                    indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+                    partition: 0,
+                    latest_offset: 5,
+                    watermark: &watermark,
+                    native_uuid: None,
+                    write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+                },
+            )
+            .await
+            .expect("seal")
+            .expect("rows were sealed")
+        };
+
+        // The data file and the table's metadata files are objects in the store.
+        let store_config = build_object_store_config(&cli).unwrap().unwrap();
+        let store = rust_olap::object_storage::build_object_store(&store_config).unwrap();
+        let location = meta.parquet_location.clone().expect("data file URL");
+        assert!(
+            location.starts_with(&format!("s3://{bucket}/lake/")),
+            "{location}"
+        );
+        let objects = keys(&store).await;
+        let key = location.strip_prefix(&format!("s3://{bucket}/")).unwrap();
+        assert!(objects.iter().any(|k| k == key), "data file in the store");
+        assert!(
+            objects.iter().any(|k| k.ends_with(".metadata.json")),
+            "table metadata in the store: {objects:?}"
+        );
+        assert!(
+            objects.iter().all(|k| k.starts_with("lake/")),
+            "everything under the warehouse prefix: {objects:?}"
+        );
+        // The pointer and lock files are on local disk, not in the store.
+        let catalog_dir = data_dir.join("iceberg_catalog");
+        assert!(catalog_dir.is_dir());
+        assert!(!objects.iter().any(|k| k.contains("iceberg_catalog")));
+        assert!(!data_dir.join("warehouse").exists(), "no local warehouse");
+        // The rows are readable.
+        let (_, batches) =
+            rust_olap::object_storage::read_record_batches(&store_config, &location, None)
+                .await
+                .expect("read the sealed rows");
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+
+        // Reopening from the same data directory sees the same snapshot.
+        let before = sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .expect("committed table")
+            .snapshot_id;
+        drop(sink);
+        let reopened = sink_for(&cli, &data_dir).await.expect("reopen the sink");
+        let after = reopened
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .expect("committed table after reopen");
+        assert_eq!(after.snapshot_id, before);
+        assert_eq!(after.data_files.len(), 1);
+        assert_eq!(after.data_files[0].url, location);
+    }
+
+    #[tokio::test]
+    async fn an_s3_warehouse_without_s3_options_is_a_startup_error() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cli = Cli::try_parse_from([
+            "rust-olap",
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "--iceberg-warehouse",
+            "s3://bucket/lake",
+        ])
+        .expect("parse");
+        let error = sink_for(&cli, tmp.path())
+            .await
+            .expect_err("no S3 object store is configured");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no S3 object store is configured")
+                && message.contains("--s3-endpoint"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_s3_warehouse_in_another_bucket_is_a_startup_error() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cli = s3_warehouse_cli(tmp.path(), "configured", Some("s3://other/lake"));
+        let error = sink_for(&cli, tmp.path())
+            .await
+            .expect_err("the warehouse is not in the configured bucket");
+        assert!(format!("{error:#}").contains("not in the configured S3 bucket"));
+    }
+
+    #[tokio::test]
+    async fn without_an_iceberg_option_the_warehouse_is_under_the_data_directory() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cli = Cli::try_parse_from(["rust-olap", "--data-dir", tmp.path().to_str().unwrap()])
+            .expect("parse");
+        let _sink = sink_for(&cli, tmp.path()).await.expect("open the sink");
+        assert!(tmp.path().join("warehouse").is_dir());
+        assert!(tmp.path().join("iceberg_catalog").is_dir());
     }
 }

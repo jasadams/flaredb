@@ -6907,32 +6907,19 @@ mod managed_tests {
         segment.append(batch, 2).unwrap();
         let capture = segment.freeze_capture().unwrap().0;
         let temp = tempfile::tempdir().unwrap();
-        let metadata = crate::ingestion::flush::flush_batches(
-            capture.iter().cloned().collect(),
-            "native_lists",
+        let (_catalog, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let metadata = crate::test_utils::seal_plain(
+            &sink,
             temp.path(),
+            "native_lists",
             schema,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            capture.iter().cloned().collect(),
             0,
             0,
-            None,
-            None, // iceberg_write
         )
-        .await
-        .unwrap()
-        .unwrap();
-        let file = std::fs::File::open(
-            temp.path()
-                .join("tables/native_lists")
-                .join(metadata.id)
-                .join("data.parquet"),
-        )
-        .unwrap();
+        .await;
+        let location = metadata.parquet_location.expect("sealed data file");
+        let file = std::fs::File::open(location).unwrap();
         let batches =
             datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
                 file,
