@@ -56,9 +56,13 @@ async fn open_sink(dir: &TempDir, config: &Arc<ObjectStorageConfig>) -> IcebergS
 }
 
 async fn commit(sink: &IcebergSink, schema: &Schema, first: i64) -> Vec<String> {
+    commit_table(sink, "events", schema, first).await
+}
+
+async fn commit_table(sink: &IcebergSink, table: &str, schema: &Schema, first: i64) -> Vec<String> {
     let info = sink
         .commit_segment(SegmentCommit {
-            table: "events",
+            table,
             arrow_schema: schema,
             batches: &[batch(vec![first, first + 1, first + 2])],
             segment_id: &format!("events__p0__o{first}"),
@@ -304,4 +308,28 @@ async fn the_committed_s3_data_is_scanned_and_survives_a_restart() {
         scan_ids("fla226-restart-bucket", &store, &all).await.len(),
         9
     );
+}
+
+#[tokio::test]
+async fn a_table_name_and_warehouse_the_key_mapping_rewrites_are_still_scanned() {
+    // `~` and `%` are percent-encoded by the object-store path the scan uses, and a
+    // trailing slash on the warehouse yields `//` in the data file URL. The sink
+    // and the scan must derive the same key for all of them.
+    let bucket = "fla226-awkward-bucket";
+    let config = in_memory_s3_config(bucket);
+    let store = build_object_store(&config).expect("store");
+    let dir = TempDir::new().unwrap();
+    let schema = schema();
+    let sink = IcebergSink::open_file_catalog(
+        &dir.path().join("catalog"),
+        &format!("s3://{bucket}/prefix/"),
+        file_io(&config),
+        "flaredb",
+    )
+    .await
+    .expect("open");
+    let urls = commit_table(&sink, "t~1%", &schema, 7).await;
+    assert!(urls[0].contains("t~1%"), "{urls:?}");
+    let files = sink.committed_data_files("t~1%").await.expect("files");
+    assert_eq!(scan_ids(bucket, &store, &files).await, vec![7, 8, 9]);
 }

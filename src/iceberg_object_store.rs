@@ -27,25 +27,29 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::stream::FuturesUnordered;
 use iceberg::io::{
     FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
     StorageFactory,
 };
 use iceberg::{Error, ErrorKind, Result};
-use object_store::buffered::BufWriter;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, UploadPart};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 
 use crate::object_storage::{ObjectStorageConfig, build_object_store};
+use crate::table_provider::object_path_for_url;
 
-/// Data buffered by a writer before it switches from one `put` to a multipart
-/// upload. S3 requires at least 5 MiB for every part but the last.
+/// Size of one multipart part, and the amount a writer buffers before it
+/// switches from a single `put` to a multipart upload. S3 requires at least
+/// 5 MiB for every part but the last.
 const WRITER_MULTIPART_THRESHOLD: usize = 8 * 1024 * 1024;
+
+/// Parts uploading at once; bounds a writer's memory to this many parts.
+const MAX_PARTS_IN_FLIGHT: usize = 4;
 
 fn unexpected(message: impl Into<String>, source: impl Into<anyhow::Error>) -> Error {
     Error::new(ErrorKind::Unexpected, message).with_source(source)
@@ -100,32 +104,28 @@ impl ObjectStoreStorage {
         Self::try_from(config)
     }
 
-    /// The object-store path of an `s3://{bucket}/{key}` location.
+    /// The object-store path of an `s3://{bucket}/{key}` location, derived
+    /// exactly as the scan derives it (see [`object_path_for_url`]) so a file
+    /// written here is read back from the same key.
     fn object_path(&self, location: &str) -> Result<ObjPath> {
         let prefix = format!("s3://{}/", self.config.bucket);
-        let key = location.strip_prefix(prefix.as_str()).ok_or_else(|| {
-            Error::new(
+        if !location.starts_with(prefix.as_str()) {
+            return Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!(
                     "'{location}' is not an object in bucket '{}' (expected '{prefix}<key>')",
                     self.config.bucket
                 ),
-            )
-        })?;
-        let key = key.trim_end_matches('/');
-        if key.is_empty() {
+            ));
+        }
+        let key = object_path_for_url(location);
+        if key.as_ref().is_empty() {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!("'{location}' names the bucket, not an object in it"),
             ));
         }
-        ObjPath::parse(key).map_err(|e| {
-            Error::new(
-                ErrorKind::DataInvalid,
-                format!("'{location}' is not a valid object key"),
-            )
-            .with_source(e)
-        })
+        Ok(key)
     }
 }
 
@@ -185,12 +185,11 @@ impl Storage for ObjectStoreStorage {
     async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
         let key = self.object_path(path)?;
         Ok(Box::new(ObjectStoreFileWrite {
-            writer: Some(BufWriter::with_capacity(
-                Arc::clone(&self.store),
-                key,
-                WRITER_MULTIPART_THRESHOLD,
-            )),
+            store: Arc::clone(&self.store),
+            key,
             location: path.to_owned(),
+            buffer: BytesMut::new(),
+            state: UploadState::Buffering,
         }))
     }
 
@@ -293,47 +292,146 @@ impl FileRead for ObjectStoreFileRead {
     }
 }
 
+/// Where a writer's upload stands.
+enum UploadState {
+    /// Nothing sent yet; the object is at most one part, sent by `close` as a
+    /// single `put`.
+    Buffering,
+    /// More than one part: a multipart upload with some parts in flight.
+    Multipart {
+        upload: Box<dyn MultipartUpload>,
+        in_flight: FuturesUnordered<UploadPart>,
+    },
+    /// Closed, or failed and aborted. Nothing more can be written.
+    Closed,
+}
+
 /// A streaming upload of one object: a single `put` for a small object, a
 /// multipart upload for a large one, so a segment is never held in memory whole.
+///
+/// The writer owns its multipart handle, so a failed part or a failed completion
+/// aborts that upload (no object, no open upload) instead of leaving it behind.
+/// A writer dropped without `close` is not aborted: on S3 that leaves an
+/// incomplete multipart upload, which is invisible but billed until the bucket's
+/// lifecycle rule removes it (see `docs/ICEBERG.md`).
 struct ObjectStoreFileWrite {
-    writer: Option<BufWriter>,
+    store: Arc<dyn ObjectStore>,
+    key: ObjPath,
     location: String,
+    buffer: BytesMut,
+    state: UploadState,
+}
+
+impl ObjectStoreFileWrite {
+    /// Queue every full part of the buffer, starting the multipart upload when
+    /// the buffer first outgrows one part.
+    async fn queue_parts(&mut self) -> object_store::Result<()> {
+        if matches!(self.state, UploadState::Buffering)
+            && self.buffer.len() > WRITER_MULTIPART_THRESHOLD
+        {
+            let upload = self.store.put_multipart(&self.key).await?;
+            self.state = UploadState::Multipart {
+                upload,
+                in_flight: FuturesUnordered::new(),
+            };
+        }
+        let UploadState::Multipart { upload, in_flight } = &mut self.state else {
+            return Ok(());
+        };
+        while self.buffer.len() >= WRITER_MULTIPART_THRESHOLD {
+            let part = self.buffer.split_to(WRITER_MULTIPART_THRESHOLD).freeze();
+            in_flight.push(upload.put_part(part.into()));
+            while in_flight.len() >= MAX_PARTS_IN_FLIGHT {
+                if let Some(result) = in_flight.next().await {
+                    result?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Send the rest of the object: one `put`, or the last part and the
+    /// completion of the multipart upload.
+    async fn finish(&mut self) -> object_store::Result<()> {
+        match &mut self.state {
+            UploadState::Buffering => {
+                let bytes = std::mem::take(&mut self.buffer).freeze();
+                self.store.put(&self.key, bytes.into()).await?;
+            }
+            UploadState::Multipart { upload, in_flight } => {
+                if !self.buffer.is_empty() {
+                    let part = std::mem::take(&mut self.buffer).freeze();
+                    in_flight.push(upload.put_part(part.into()));
+                }
+                while let Some(result) = in_flight.next().await {
+                    result?;
+                }
+                upload.complete().await?;
+            }
+            UploadState::Closed => {}
+        }
+        Ok(())
+    }
+
+    /// Give up on the upload after `source` failed: wait for the parts still in
+    /// flight, abort the multipart upload, and report both failures.
+    async fn fail(&mut self, what: &str, source: object_store::Error) -> Error {
+        self.buffer.clear();
+        let abort_error = match std::mem::replace(&mut self.state, UploadState::Closed) {
+            UploadState::Multipart {
+                mut upload,
+                mut in_flight,
+            } => {
+                while in_flight.next().await.is_some() {}
+                upload.abort().await.err()
+            }
+            UploadState::Buffering | UploadState::Closed => None,
+        };
+        let message = abort_error.map_or_else(
+            || format!("{what} '{}'", self.location),
+            |abort_error| {
+                format!(
+                    "{what} '{}' (aborting the multipart upload also failed, an incomplete upload may remain: {abort_error})",
+                    self.location
+                )
+            },
+        );
+        unexpected(message, source)
+    }
 }
 
 #[async_trait]
 impl FileWrite for ObjectStoreFileWrite {
     async fn write(&mut self, bs: Bytes) -> Result<()> {
-        let writer = self.writer.as_mut().ok_or_else(|| {
-            Error::new(
+        if matches!(self.state, UploadState::Closed) {
+            return Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!("write to closed file '{}'", self.location),
-            )
-        })?;
-        if let Err(e) = writer.put(bs).await {
-            // Do not leave a half-finished multipart upload behind.
-            let _ = writer.abort().await;
-            self.writer = None;
-            return Err(unexpected(format!("write to '{}'", self.location), e));
+            ));
         }
-        Ok(())
+        self.buffer.extend_from_slice(&bs);
+        match self.queue_parts().await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fail("write to", e).await),
+        }
     }
 
     /// Completes the upload: when this returns the object is complete and visible.
+    /// On failure nothing is visible and no upload is left open.
     async fn close(&mut self) -> Result<()> {
-        let mut writer = self.writer.take().ok_or_else(|| {
-            Error::new(
+        if matches!(self.state, UploadState::Closed) {
+            return Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!("file '{}' is already closed", self.location),
-            )
-        })?;
-        if let Err(e) = writer.shutdown().await {
-            let _ = writer.abort().await;
-            return Err(unexpected(
-                format!("finish upload of '{}'", self.location),
-                e,
             ));
         }
-        Ok(())
+        match self.finish().await {
+            Ok(()) => {
+                self.state = UploadState::Closed;
+                Ok(())
+            }
+            Err(e) => Err(self.fail("finish upload of", e).await),
+        }
     }
 }
 
@@ -617,7 +715,6 @@ mod tests {
             "/tmp/key",
             "s3://ios-bucket",
             "s3://ios-bucket/",
-            "s3://ios-bucket/a/../b",
         ] {
             let error = storage.exists(bad).await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::DataInvalid, "{bad}: {error}");
@@ -666,5 +763,330 @@ mod tests {
         let factory = ObjectStoreStorageFactory::new(config("ios-debug"));
         let text = format!("{storage:?} {factory:?}");
         assert!(!text.contains("never-printed-secret"), "{text}");
+    }
+
+    #[test]
+    fn keys_are_the_ones_the_scan_reads() {
+        let (storage, _store) = storage("ios-keys");
+        for key in [
+            "plain/path/file.parquet",
+            "wh/t~1/data/f.parquet",
+            "wh/100%/f.parquet",
+            "wh/a#b[c]{d}^e|f<g>h`i\"j*k?l/f",
+            "wh//double//slash/f",
+            "wh/a/../b/f",
+            "wh/./dot/f",
+            "wh/trailing/",
+        ] {
+            let location = url("ios-keys", key);
+            assert_eq!(
+                storage.object_path(&location).unwrap(),
+                crate::table_provider::object_path_for_url(&location),
+                "{location}"
+            );
+        }
+        // Path::from encodes rather than interprets `..`, so no traversal.
+        let traversal = storage
+            .object_path(&url("ios-keys", "wh/a/../b/f"))
+            .unwrap();
+        assert_eq!(traversal.parts().count(), 5, "{traversal}");
+    }
+
+    #[tokio::test]
+    async fn an_object_written_under_an_awkward_url_is_found_by_the_scan_key() {
+        let (storage, store) = storage("ios-awkward");
+        let location = url("ios-awkward", "wh//t~1/100%/f.parquet");
+        storage
+            .write(&location, Bytes::from_static(b"data"))
+            .await
+            .unwrap();
+        let scan_key = crate::table_provider::object_path_for_url(&location);
+        assert_eq!(
+            store.get(&scan_key).await.unwrap().bytes().await.unwrap(),
+            Bytes::from_static(b"data")
+        );
+        assert!(storage.exists(&location).await.unwrap());
+        let mut writer = storage.writer(&location).await.unwrap();
+        writer.write(Bytes::from_static(b"again")).await.unwrap();
+        writer.close().await.unwrap();
+        assert_eq!(
+            store.get(&scan_key).await.unwrap().bytes().await.unwrap(),
+            Bytes::from_static(b"again")
+        );
+    }
+
+    /// A store that fails on request and counts multipart uploads.
+    #[derive(Debug)]
+    struct FaultState {
+        inner: Arc<dyn ObjectStore>,
+        fail_put: std::sync::atomic::AtomicBool,
+        fail_part: std::sync::atomic::AtomicBool,
+        fail_complete: std::sync::atomic::AtomicBool,
+        fail_abort: std::sync::atomic::AtomicBool,
+        started: std::sync::atomic::AtomicUsize,
+        finished: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FaultState {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                fail_put: false.into(),
+                fail_part: false.into(),
+                fail_complete: false.into(),
+                fail_abort: false.into(),
+                started: 0.into(),
+                finished: Arc::new(0.into()),
+            })
+        }
+
+        /// Multipart uploads started and neither completed nor aborted.
+        fn open_uploads(&self) -> usize {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.started.load(SeqCst) - self.finished.load(SeqCst)
+        }
+    }
+
+    impl std::fmt::Display for FaultyStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FaultyStore")
+        }
+    }
+
+    fn injected(what: &str) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "faulty",
+            source: format!("injected {what} failure").into(),
+        }
+    }
+
+    /// The object store the tests hand to the storage; the state is shared so
+    /// the test can switch failures on and read the upload counts.
+    #[derive(Debug)]
+    struct FaultyStore(Arc<FaultState>);
+
+    #[derive(Debug)]
+    struct FaultyUpload {
+        inner: Box<dyn MultipartUpload>,
+        store: Arc<FaultState>,
+    }
+
+    #[async_trait]
+    impl MultipartUpload for FaultyUpload {
+        fn put_part(&mut self, data: object_store::PutPayload) -> UploadPart {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.store.fail_part.load(SeqCst) {
+                return Box::pin(async { Err(injected("part")) });
+            }
+            self.inner.put_part(data)
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.store.fail_complete.load(SeqCst) {
+                return Err(injected("complete"));
+            }
+            let result = self.inner.complete().await;
+            self.store.finished.fetch_add(1, SeqCst);
+            result
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let result = self.inner.abort().await;
+            if self.store.fail_abort.load(SeqCst) {
+                return Err(injected("abort"));
+            }
+            self.store.finished.fetch_add(1, SeqCst);
+            result
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for FaultyStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if self.0.fail_put.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(injected("put"));
+            }
+            self.0.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.0
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let inner = self.0.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(FaultyUpload {
+                inner,
+                store: Arc::clone(&self.0),
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.0.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+            self.0.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.0.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    fn faulty_storage() -> (ObjectStoreStorage, Arc<FaultState>) {
+        let faulty = FaultState::new();
+        let storage = ObjectStoreStorage {
+            config: config("ios-faulty"),
+            store: Arc::new(FaultyStore(Arc::clone(&faulty))),
+        };
+        (storage, faulty)
+    }
+
+    async fn assert_nothing_left(
+        storage: &ObjectStoreStorage,
+        faulty: &Arc<FaultState>,
+        path: &str,
+    ) {
+        assert!(!storage.exists(path).await.unwrap(), "no object at {path}");
+        assert_eq!(faulty.open_uploads(), 0, "no multipart upload left open");
+    }
+
+    #[tokio::test]
+    async fn a_failed_put_on_close_of_a_small_writer_is_an_error_and_leaves_nothing() {
+        let (storage, faulty) = faulty_storage();
+        let path = url("ios-faulty", "f/small.bin");
+        let mut writer = storage.writer(&path).await.unwrap();
+        writer.write(Bytes::from_static(b"small")).await.unwrap();
+        faulty
+            .fail_put
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = writer.close().await.unwrap_err();
+        assert!(error.to_string().contains(&path), "{error}");
+        assert_nothing_left(&storage, &faulty, &path).await;
+        assert!(
+            writer.close().await.is_err(),
+            "a failed writer stays closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_part_during_close_of_a_multipart_writer_aborts_the_upload() {
+        let (storage, faulty) = faulty_storage();
+        let path = url("ios-faulty", "f/large.bin");
+        let mut writer = storage.writer(&path).await.unwrap();
+        // One full part plus a tail: the multipart upload starts on write, and the
+        // parts are sent and awaited on close.
+        writer
+            .write(Bytes::from(vec![1u8; WRITER_MULTIPART_THRESHOLD + 1]))
+            .await
+            .unwrap();
+        assert_eq!(faulty.open_uploads(), 1);
+        faulty
+            .fail_part
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = writer.close().await.unwrap_err();
+        assert!(error.to_string().contains(&path), "{error}");
+        assert_nothing_left(&storage, &faulty, &path).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_completion_aborts_the_upload() {
+        let (storage, faulty) = faulty_storage();
+        let path = url("ios-faulty", "f/complete.bin");
+        let mut writer = storage.writer(&path).await.unwrap();
+        writer
+            .write(Bytes::from(vec![1u8; WRITER_MULTIPART_THRESHOLD * 2]))
+            .await
+            .unwrap();
+        faulty
+            .fail_complete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        writer.close().await.unwrap_err();
+        assert_nothing_left(&storage, &faulty, &path).await;
+    }
+
+    #[tokio::test]
+    async fn parts_failing_while_writing_abort_the_upload_without_a_panic() {
+        let (storage, faulty) = faulty_storage();
+        let path = url("ios-faulty", "f/write.bin");
+        let mut writer = storage.writer(&path).await.unwrap();
+        writer
+            .write(Bytes::from(vec![1u8; WRITER_MULTIPART_THRESHOLD + 1]))
+            .await
+            .unwrap();
+        faulty
+            .fail_part
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Enough parts to fill the in-flight window, so the failure surfaces here.
+        let error = writer
+            .write(Bytes::from(vec![
+                2u8;
+                WRITER_MULTIPART_THRESHOLD
+                    * MAX_PARTS_IN_FLIGHT
+            ]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(&path), "{error}");
+        assert_nothing_left(&storage, &faulty, &path).await;
+        assert!(writer.write(Bytes::from_static(b"x")).await.is_err());
+        assert!(writer.close().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failing_abort_is_reported_not_swallowed() {
+        let (storage, faulty) = faulty_storage();
+        let path = url("ios-faulty", "f/abort.bin");
+        let mut writer = storage.writer(&path).await.unwrap();
+        writer
+            .write(Bytes::from(vec![1u8; WRITER_MULTIPART_THRESHOLD * 2]))
+            .await
+            .unwrap();
+        for flag in [&faulty.fail_complete, &faulty.fail_abort] {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let error = writer.close().await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("aborting the multipart upload also failed") && text.contains("abort"),
+            "{text}"
+        );
+        assert_eq!(faulty.open_uploads(), 1, "the upload really is left open");
     }
 }

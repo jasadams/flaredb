@@ -79,6 +79,15 @@ export TESTCONTAINERS_RYUK_DISABLED=true
 cargo test --test iceberg_attach_e2e -- --ignored --nocapture
 ```
 
+## Iceberg files in S3 (file catalog)
+
+A file catalog can use an `s3://bucket/prefix` warehouse; table data and Iceberg
+metadata then go through FlareDB's own object store. A large file is uploaded as a
+multipart upload, and an upload that is never finished (the process crashed
+mid-seal) stays on S3 as an invisible but billed incomplete multipart upload. Set
+the bucket's standard lifecycle rule that aborts incomplete multipart uploads after
+a few days (`AbortIncompleteMultipartUpload`).
+
 ## Dependency note
 
 The query stack uses DataFusion **55.1**, Arrow/Parquet **59.3**, and
