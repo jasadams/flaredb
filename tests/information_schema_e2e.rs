@@ -16,9 +16,10 @@ use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use tempfile::TempDir;
 
+mod common;
+
 use rust_olap::catalog::Catalog;
 use rust_olap::schema_provider::OlapSchema;
-use rust_olap::segment::write_segment;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -109,11 +110,16 @@ async fn information_schema_tables_lists_registered_table() {
         "id,name,amount\n1,alice,99.5\n2,bob,42.0\n",
     );
 
-    let (schema, metadata) = write_segment(
-        &csv, "orders", &data_dir, None, None, None, None, None, None,
+    let (schema, metadata) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
+        &data_dir,
+        "orders",
+        &csv,
+        None,
+        Default::default(),
+        Default::default(),
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
 
     let mut catalog = Catalog::load(&data_dir).expect("load catalog");
     catalog
@@ -157,11 +163,16 @@ async fn information_schema_columns_shows_schema() {
         "id,name,amount\n1,widget,10.5\n2,gadget,20.0\n",
     );
 
-    let (schema, metadata) = write_segment(
-        &csv, "products", &data_dir, None, None, None, None, None, None,
+    let (schema, metadata) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
+        &data_dir,
+        "products",
+        &csv,
+        None,
+        Default::default(),
+        Default::default(),
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
 
     let mut catalog = Catalog::load(&data_dir).expect("load catalog");
     catalog
@@ -338,16 +349,26 @@ async fn information_schema_tables_multiple_tables() {
     let csv_a = write_csv(&csv_dir, "alpha.csv", "id,name,amount\n1,a,1.0\n");
     let csv_b = write_csv(&csv_dir, "beta.csv", "id,name,amount\n2,b,2.0\n");
 
-    let (schema_a, meta_a) = write_segment(
-        &csv_a, "alpha", &data_dir, None, None, None, None, None, None,
+    let (schema_a, meta_a) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
+        &data_dir,
+        "alpha",
+        &csv_a,
+        None,
+        Default::default(),
+        Default::default(),
     )
-    .await
-    .expect("write alpha");
-    let (schema_b, meta_b) = write_segment(
-        &csv_b, "beta", &data_dir, None, None, None, None, None, None,
+    .await;
+    let (schema_b, meta_b) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
+        &data_dir,
+        "beta",
+        &csv_b,
+        None,
+        Default::default(),
+        Default::default(),
     )
-    .await
-    .expect("write beta");
+    .await;
 
     let mut catalog = Catalog::load(&data_dir).expect("load catalog");
     catalog

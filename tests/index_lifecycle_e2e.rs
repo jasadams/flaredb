@@ -31,7 +31,6 @@ use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::inverted_index::INVERTED_INDEX_FILENAME;
 use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment::write_segment;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use rust_olap::table_provider::SegmentTable;
@@ -106,12 +105,48 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(
-        csv_path, table_name, data_dir, None, None, None, None, None, None,
+    load_csv_segment_with(catalog, data_dir, csv_path, table_name, None)
+        .await
+        .0
+}
+
+/// As [`load_csv_segment`], with the star-tree `config` built by the seal.
+/// Returns the segment id and the star-tree index size in bytes.
+async fn load_indexed_csv_segment(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    csv_path: &Path,
+    table_name: &str,
+    config: &StarTreeConfig,
+) -> (String, u64) {
+    let (id, size) =
+        load_csv_segment_with(catalog, data_dir, csv_path, table_name, Some(config)).await;
+    (id, size.expect("the seal built the star-tree"))
+}
+
+async fn load_csv_segment_with(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    csv_path: &Path,
+    table_name: &str,
+    star_tree: Option<&StarTreeConfig>,
+) -> (String, Option<u64>) {
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let (schema, metadata) = common::seal_test_segment(
+        &sink,
+        data_dir,
+        table_name,
+        csv_path,
+        None,
+        SealIndexConfig {
+            star_tree,
+            ..Default::default()
+        },
+        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
     let segment_id = metadata.id.clone();
+    let index_size = metadata.index_size_bytes;
 
     let mut cat = catalog.write().expect("catalog lock");
     if cat.get_table(table_name).is_none() {
@@ -120,7 +155,7 @@ async fn load_csv_segment(
     cat.add_segment(table_name, metadata).expect("add segment");
     cat.save().expect("save catalog");
 
-    segment_id
+    (segment_id, index_size)
 }
 
 /// Wait for the background indexer to finish all pending jobs, with a timeout.
@@ -317,16 +352,13 @@ async fn background_indexer_deletes_index_files() {
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
-    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
-
     let config = cities_config();
     let config_hash = config.config_hash();
 
-    // Build the index first (directly, not via background indexer).
+    // The seal builds the index.
+    let (seg1_id, idx_size) =
+        load_indexed_csv_segment(&catalog, &data_dir, &csv1, "cities", &config).await;
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config, None)
-        .await
-        .unwrap();
 
     // Update catalog with index metadata.
     {
@@ -414,13 +446,11 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
     std::fs::create_dir_all(&csv_dir).unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
     let csv = write_csv(&csv_dir, "cities.csv", BATCH_1);
-    let segment = load_csv_segment(&catalog, &data_dir, &csv, "cities").await;
     let config = cities_config();
     let hash = config.config_hash();
+    let (segment, size) =
+        load_indexed_csv_segment(&catalog, &data_dir, &csv, "cities", &config).await;
     let directory = data_dir.join("tables/cities").join(&segment);
-    let size = rust_olap::segment::build_star_tree_for_segment(&directory, &config, None)
-        .await
-        .unwrap();
     {
         let mut cat = catalog.write().unwrap();
         cat.set_star_tree_config("cities", config.clone()).unwrap();
@@ -486,16 +516,13 @@ async fn background_indexer_rebuilds_with_new_config() {
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
-    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
-
     let config_a = cities_config();
     let hash_a = config_a.config_hash();
 
-    // Build with config A.
+    // Seal with config A.
+    let (seg1_id, idx_size) =
+        load_indexed_csv_segment(&catalog, &data_dir, &csv1, "cities", &config_a).await;
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config_a, None)
-        .await
-        .unwrap();
     {
         let mut cat = catalog.write().unwrap();
         cat.set_star_tree_config("cities", config_a.clone())
@@ -728,7 +755,7 @@ async fn catalog_clear_segment_index_resets_fields() {
 // Atomic star-tree writes — no .tmp file left behind
 // ---------------------------------------------------------------------------
 
-/// After a successful build, no .tmp file should remain.
+/// After a successful seal, no .tmp file should remain.
 #[tokio::test]
 async fn atomic_write_leaves_no_tmp_file() {
     let tmp = TempDir::new().unwrap();
@@ -739,14 +766,10 @@ async fn atomic_write_leaves_no_tmp_file() {
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
-    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
-
     let config = cities_config();
+    let (seg1_id, idx_size) =
+        load_indexed_csv_segment(&catalog, &data_dir, &csv1, "cities", &config).await;
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-
-    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config, None)
-        .await
-        .unwrap();
 
     // Final file should exist.
     assert!(seg_dir.join(STAR_TREE_INDEX_FILENAME).exists());
@@ -1094,32 +1117,32 @@ async fn inverted_index_prunes_segments_during_query() {
     let inv_cols = vec!["country".to_owned()];
 
     // Write both segments with inverted index on `country`.
-    let (schema1, meta1) = write_segment(
+    let (schema1, meta1) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
+        &data_dir,
+        "cities",
         &csv1,
-        "cities",
-        &data_dir,
         None,
-        Some(&inv_cols),
-        None,
-        None,
-        None,
-        None,
+        SealIndexConfig {
+            inverted_index_columns: Some(&inv_cols),
+            ..Default::default()
+        },
+        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
     )
-    .await
-    .expect("write_segment seg1 should succeed");
-    let (_schema2, meta2) = write_segment(
+    .await;
+    let (_schema2, meta2) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
+        &data_dir,
+        "cities",
         &csv2,
-        "cities",
-        &data_dir,
         None,
-        Some(&inv_cols),
-        None,
-        None,
-        None,
-        None,
+        SealIndexConfig {
+            inverted_index_columns: Some(&inv_cols),
+            ..Default::default()
+        },
+        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
     )
-    .await
-    .expect("write_segment seg2 should succeed");
+    .await;
 
     // Verify that inverted.idx files were created for both segments.
     let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
@@ -1135,19 +1158,15 @@ async fn inverted_index_prunes_segments_during_query() {
 
     // Build the SegmentTable from ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(
+        Arc::new(common::sealed_parquet_segment(
             seg1_dir,
             Arc::clone(&schema1),
-            None,
-            None,
-            meta1.row_count,
+            &meta1,
         )),
-        Arc::new(ParquetSegment::new(
+        Arc::new(common::sealed_parquet_segment(
             seg2_dir,
             Arc::clone(&schema1),
-            None,
-            None,
-            meta2.row_count,
+            &meta2,
         )),
     ];
     let segment_table = SegmentTable::new(
@@ -1211,19 +1230,19 @@ async fn inverted_index_handles_compound_equality_predicates() {
 
     let inv_cols = vec!["city".to_owned(), "country".to_owned()];
 
-    let (schema, meta) = write_segment(
-        &csv,
-        "cities",
+    let (schema, meta) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
         &data_dir,
+        "cities",
+        &csv,
         None,
-        Some(&inv_cols),
-        None,
-        None,
-        None,
-        None,
+        SealIndexConfig {
+            inverted_index_columns: Some(&inv_cols),
+            ..Default::default()
+        },
+        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
 
     let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
     assert!(
@@ -1231,12 +1250,10 @@ async fn inverted_index_handles_compound_equality_predicates() {
         "inverted.idx should exist"
     );
 
-    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(common::sealed_parquet_segment(
         seg_dir,
         Arc::clone(&schema),
-        None,
-        None,
-        meta.row_count,
+        &meta,
     ))];
     let segment_table = SegmentTable::new(
         schema,
@@ -1286,11 +1303,16 @@ async fn query_works_without_inverted_index() {
         "cities.csv",
         "city,country,population\nTokyo,JP,14000000\nBerlin,DE,3600000\n",
     );
-    let (schema, meta) = write_segment(
-        &csv, "cities", &data_dir, None, None, None, None, None, None,
+    let (schema, meta) = common::seal_test_segment(
+        &common::local_warehouse_sink(&data_dir).await,
+        &data_dir,
+        "cities",
+        &csv,
+        None,
+        SealIndexConfig::default(),
+        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
 
     let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
     assert!(
@@ -1298,12 +1320,10 @@ async fn query_works_without_inverted_index() {
         "inverted.idx should NOT exist when no columns configured"
     );
 
-    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(common::sealed_parquet_segment(
         seg_dir,
         Arc::clone(&schema),
-        None,
-        None,
-        meta.row_count,
+        &meta,
     ))];
     let segment_table = SegmentTable::new(
         schema,

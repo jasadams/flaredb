@@ -35,13 +35,15 @@ use std::sync::{Arc, RwLock};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
+mod common;
+
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog};
 use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
+use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
-use rust_olap::segment::{build_star_tree_for_segment, write_segment};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
@@ -138,23 +140,29 @@ impl Harness {
 
         let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
-        let mut seg_ids = Vec::new();
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let star_tree = star_tree_config();
         for (i, csv) in [SEG1_CSV, SEG2_CSV].iter().enumerate() {
             let csv_path = csv_dir.join(format!("seg{i}.csv"));
             std::fs::write(&csv_path, csv).expect("write csv");
-            let (schema, meta) = write_segment(
-                &csv_path,
-                "t",
+            // The star-tree, when registered, is built by the seal itself.
+            let (schema, meta) = common::seal_test_segment(
+                &sink,
                 &data_dir,
+                "t",
+                &csv_path,
                 None,
-                Some(&inverted_cols),
-                Some(&bloom_cfgs),
-                None,
-                None,
-                None,
+                SealIndexConfig {
+                    star_tree: register_star_tree.then_some(&star_tree),
+                    inverted_index_columns: Some(&inverted_cols),
+                    range_index_columns: None,
+                },
+                rust_olap::iceberg_sink::SegmentWriteConfig {
+                    bloom_filter_columns: Some(&bloom_cfgs),
+                    ..Default::default()
+                },
             )
-            .await
-            .expect("write_segment should succeed");
+            .await;
 
             let seg_dir = data_dir.join("tables").join("t").join(&meta.id);
             assert!(
@@ -171,8 +179,6 @@ impl Harness {
             cat.add_segment("t", meta).expect("add segment");
             cat.save().expect("save catalog");
             drop(cat);
-
-            seg_ids.push(seg_dir);
         }
 
         {
@@ -184,18 +190,10 @@ impl Harness {
                     .expect("set bloom filter columns");
             }
             if register_star_tree {
-                cat.set_star_tree_config("t", star_tree_config())
+                cat.set_star_tree_config("t", star_tree)
                     .expect("set star-tree config");
             }
             cat.save().expect("save catalog");
-        }
-
-        if register_star_tree {
-            for seg_dir in &seg_ids {
-                build_star_tree_for_segment(seg_dir, &star_tree_config(), None)
-                    .await
-                    .expect("build star-tree should succeed");
-            }
         }
 
         let caches = Caches {

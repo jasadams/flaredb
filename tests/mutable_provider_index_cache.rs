@@ -20,12 +20,13 @@ use datafusion::catalog::TableProvider;
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
+mod common;
+
 use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::segment::write_segment;
 
 /// 64 MB budget — large enough that nothing is evicted during the test.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
@@ -54,19 +55,21 @@ async fn setup_indexed_catalog() -> (
     )
     .expect("write csv");
 
-    let (schema, seg_meta) = write_segment(
-        &csv_path,
-        "cities",
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let inverted = ["city".to_owned(), "country".to_owned()];
+    let (schema, seg_meta) = common::seal_test_segment(
+        &sink,
         &data_dir,
+        "cities",
+        &csv_path,
         None,
-        Some(&["city".to_owned(), "country".to_owned()]),
-        None,
-        None,
-        None,
-        None,
+        rust_olap::ingestion::flush::SealIndexConfig {
+            inverted_index_columns: Some(&inverted),
+            ..Default::default()
+        },
+        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
     )
-    .await
-    .expect("write_segment with inverted index should succeed");
+    .await;
 
     // Confirm the inverted index file exists so the cache has something to load.
     let seg_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
