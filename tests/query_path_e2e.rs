@@ -3879,3 +3879,61 @@ async fn typed_combined_predicates_on_one_dimension() {
         assert_matches_plain_scan(&indexed, &scan, sql).await;
     }
 }
+
+/// The range-index COUNT(*) rewrite builds its request from the range and
+/// equality predicates only, so it must not take a query that also has
+/// `!=` / NOT IN / IN (they were silently dropped).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_index_count_star_does_not_drop_exclusions() {
+    let indexed = build_range_index_harness().await;
+    let scan = OptimizationTestHarness::builder()
+        .table("ri", RANGE_INDEX_CSV)
+        .build()
+        .await;
+    for sql in [
+        "SELECT COUNT(*) FROM ri WHERE value >= 200 AND value != 300",
+        "SELECT COUNT(*) FROM ri WHERE value >= 200 AND value NOT IN (300, 400)",
+        "SELECT COUNT(*) FROM ri WHERE value >= 200 AND value IN (200, 300, 400, 500, 600)",
+        "SELECT COUNT(*) FROM ri WHERE value >= 200 AND value < 600",
+    ] {
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
+}
+
+/// IN and OR-of-equalities on a table without a star-tree go to the plain
+/// scan (the upsert aggregate rewrite has no IN support). That scan must still
+/// apply the segment's validity bitmap, or superseded rows would be returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upsert_validity_bitmap_applies_to_in_and_or_scans() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", UPSERT_NULLABLE_TABLE_CSV)
+        .build()
+        .await;
+    let segment_id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+        .id
+        .clone();
+    // Row 0 (`/a`, 10) is superseded: only row 1 stays valid.
+    let bitmap = roaring::RoaringBitmap::from_iter([1]);
+    bitmap
+        .serialize_into(
+            std::fs::File::create(
+                h.tmp_dir
+                    .path()
+                    .join("data/tables/t")
+                    .join(segment_id)
+                    .join("valid_docs.bitmap"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE page_url IN ('/a', '/b', '/c', '/d')",
+        "SELECT COUNT(*) FROM t WHERE page_url = '/a' OR page_url = '/b'",
+        "SELECT COUNT(*) FROM t WHERE page_url = '/a'",
+        "SELECT COUNT(*) FROM t",
+    ] {
+        let rows = sorted_rows_and_types(&h.execute_sql(sql).await).1;
+        let expected = if sql.ends_with("'/a'") { "0" } else { "1" };
+        assert_eq!(rows, vec![expected.to_owned()], "{sql}");
+    }
+}

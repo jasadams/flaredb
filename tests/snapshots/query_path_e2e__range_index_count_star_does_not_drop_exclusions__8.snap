@@ -1,0 +1,12 @@
+---
+source: tests/common/mod.rs
+description: SELECT COUNT(*) FROM ri WHERE value >= 200 AND value < 600
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          LeaseExec: files=1
+            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=value@2 >= 200 AND value@2 < 600 AND value@2 >= 200 AND value@2 < 600, pruning_predicate=value_null_count@1 != row_count@2 AND value_max@0 >= 200 AND value_null_count@1 != row_count@2 AND value_min@3 < 600 AND value_null_count@1 != row_count@2 AND value_max@0 >= 200 AND value_null_count@1 != row_count@2 AND value_min@3 < 600, required_guarantees=[]

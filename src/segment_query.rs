@@ -122,6 +122,59 @@ pub(crate) fn dimension_literal(value: &str, data_type: &DataType) -> Result<Exp
     }
 }
 
+/// Filter expressions for the equality, IN and exclusion predicates of
+/// `request`, with literals typed to each column's type in `schema`.
+///
+/// `column` builds the column reference. `equality_override` lets a caller
+/// supply its own expression for an equality predicate (the mutable segment
+/// filters dictionary-ID columns on the ID); `Ok(None)` uses the typed form.
+///
+/// # Errors
+///
+/// Returns an error if a predicate column is not in `schema` or a literal is
+/// not a valid value of the column's type.
+pub(crate) fn typed_set_filters(
+    schema: &Schema,
+    request: &AggregationRequest,
+    column: &dyn Fn(&str) -> Expr,
+    equality_override: &dyn Fn(&EqualityPredicate) -> Result<Option<Expr>>,
+) -> Result<Vec<Expr>> {
+    let column_type = |name: &str| -> Result<DataType> {
+        Ok(schema
+            .field_with_name(name)
+            .with_context(|| format!("predicate column '{name}' not in segment schema"))?
+            .data_type()
+            .clone())
+    };
+    let mut filters = Vec::new();
+    for predicate in &request.predicates {
+        let expr = match equality_override(predicate)? {
+            Some(expr) => expr,
+            None => column(&predicate.column).eq(dimension_literal(
+                &predicate.value,
+                &column_type(&predicate.column)?,
+            )?),
+        };
+        filters.push(expr);
+    }
+    for ip in &request.in_predicates {
+        let data_type = column_type(&ip.column)?;
+        let list = ip
+            .values
+            .iter()
+            .map(|v| dimension_literal(v, &data_type))
+            .collect::<Result<Vec<_>>>()?;
+        filters.push(column(&ip.column).in_list(list, false));
+    }
+    for ep in &request.exclusion_predicates {
+        let data_type = column_type(&ep.column)?;
+        for value in &ep.values {
+            filters.push(column(&ep.column).not_eq(dimension_literal(value, &data_type)?));
+        }
+    }
+    Ok(filters)
+}
+
 /// Build a literal expression for a predicate value, typed to the column's
 /// Arrow type. Timestamp values are epoch-millisecond strings (the
 /// optimizer's normalized form) and are converted to the column's timestamp

@@ -19,13 +19,22 @@ use super::dictionary::DimensionDictionary;
 /// Magic number: ASCII `STARTREE` = `0x5354_4152_5452_4545`.
 const MAGIC: u64 = 0x5354_4152_5452_4545;
 
-/// Format version 4: chunked LZ4-compressed metric columns with lazy reads.
+/// Format version 6.
 ///
+/// - Header: magic, version, dimension/node/doc/metric counts, tree and
+///   column offsets (44 bytes).
+/// - Dimension dictionaries (one per dimension): column name, a value-type tag
+///   (string, Int8..Int64, UInt8..UInt64, Date32, Date64, Boolean), a NULL
+///   flag (NULL has its own dictionary ID, one past the last value), the value
+///   count, then the values: length-prefixed strings, or 8-byte little-endian
+///   order-preserving `i64` keys for integer-like types.
+/// - Metric specs, with a tag marking COUNT(column) states that exclude NULLs.
 /// - Tree section: 28-byte fixed-size node array (structure only, no data).
 /// - Dimension columns: bit-packed dictionary IDs at minimum width.
 /// - Metric columns: per-column chunked LZ4-compressed forward indexes.
 ///
-/// Replaces v3's single-blob ZSTD-compressed metric columns.
+/// v5 had string-only dictionaries and no NULL ID; a v5 file is rejected with
+/// an error naming both versions.
 pub const VERSION: u32 = 6;
 
 /// Header: 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8 = 44 bytes.

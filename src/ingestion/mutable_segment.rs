@@ -3858,36 +3858,6 @@ impl MutableSegment {
         let table_us = 0u128;
 
         let t0 = Instant::now();
-        for predicate in &request.predicates {
-            // If the column was emitted as Int32 dict IDs, translate the literal
-            // to its dict ID and filter on the integer; a value absent from this
-            // segment's dictionary maps to -1, which matches no row.
-            let filter_expr = if let Some(values) = values_map.get(&predicate.column) {
-                let id = dict_id_of(values, &predicate.value)?;
-                col(&predicate.column).eq(lit(id))
-            } else {
-                let literal = batch_schema
-                    .field_with_name(&predicate.column)
-                    .map_or_else(
-                        |_| Ok(lit(&predicate.value)),
-                        |field| {
-                            crate::segment_query::dimension_literal(
-                                &predicate.value,
-                                field.data_type(),
-                            )
-                        },
-                    )
-                    .with_context(|| format!("equality value on column '{}'", predicate.column))?;
-                col(&predicate.column).eq(literal)
-            };
-            df = df.filter(filter_expr).with_context(|| {
-                format!(
-                    "failed to apply filter: {} = '{}'",
-                    predicate.column, predicate.value
-                )
-            })?;
-        }
-
         // Apply range predicates as filters, typed to the snapshot column's
         // type (raw timestamp bounds arrive as epoch-millisecond strings).
         // Range predicate columns are always emitted in their table-schema
@@ -3906,45 +3876,27 @@ impl MutableSegment {
             }
         }
 
-        // Apply IN predicates as filters. IN columns are emitted in their
-        // table-schema type (never Int32 dict IDs), so typed literals are valid.
-        for ip in &request.in_predicates {
-            let field = batch_schema.field_with_name(&ip.column).with_context(|| {
-                format!(
-                    "IN predicate column '{}' not in mutable segment snapshot",
-                    ip.column
-                )
-            })?;
-            let list = ip
-                .values
-                .iter()
-                .map(|v| crate::segment_query::dimension_literal(v, field.data_type()))
-                .collect::<Result<Vec<_>>>()?;
+        // Equality, IN and exclusion predicates. IN and exclusion columns are
+        // emitted in their table-schema type (never Int32 dict IDs); a column
+        // emitted as dictionary IDs filters an equality on the ID instead, and
+        // a value absent from this segment's dictionary maps to -1 (no row).
+        for filter in crate::segment_query::typed_set_filters(
+            &batch_schema,
+            request,
+            &|name| col(name),
+            &|predicate| {
+                values_map
+                    .get(&predicate.column)
+                    .map(|values| {
+                        dict_id_of(values, &predicate.value)
+                            .map(|id| col(&predicate.column).eq(lit(id)))
+                    })
+                    .transpose()
+            },
+        )? {
             df = df
-                .filter(col(&ip.column).in_list(list, false))
-                .with_context(|| format!("failed to apply IN filter on '{}'", ip.column))?;
-        }
-
-        // Apply exclusion predicates as filters. Exclusion columns are
-        // emitted in their table-schema type (never Int32 dict IDs).
-        for ep in &request.exclusion_predicates {
-            let field = batch_schema.field_with_name(&ep.column).with_context(|| {
-                format!(
-                    "exclusion predicate column '{}' not in mutable segment snapshot",
-                    ep.column
-                )
-            })?;
-            for value in &ep.values {
-                let literal = crate::segment_query::dimension_literal(value, field.data_type())?;
-                df = df
-                    .filter(col(&ep.column).not_eq(literal))
-                    .with_context(|| {
-                        format!(
-                            "failed to apply exclusion filter: {} != '{}'",
-                            ep.column, value
-                        )
-                    })?;
-            }
+                .filter(filter)
+                .context("failed to apply a predicate filter")?;
         }
         let filter_us = t0.elapsed().as_micros();
 

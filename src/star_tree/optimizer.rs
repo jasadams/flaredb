@@ -824,16 +824,6 @@ fn all_predicates_covered(predicates: &[ExtractedPredicate], config: &StarTreeCo
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
 }
 
-/// Check whether all IN predicate columns are among the star-tree dimensions.
-fn all_in_predicates_covered(predicates: &[ExtractedInPredicate], config: &StarTreeConfig) -> bool {
-    let dims: HashSet<&str> = config
-        .dimensions_split_order
-        .iter()
-        .map(String::as_str)
-        .collect();
-    predicates.iter().all(|p| dims.contains(p.column.as_str()))
-}
-
 /// Check whether all exclusion predicate columns are among the star-tree
 /// dimensions.
 fn all_exclusion_predicates_covered(
@@ -903,9 +893,9 @@ fn literals_fit_column_types(
     ranges: &[RangePredicate],
 ) -> bool {
     let fits = |column: &str, text: &str| {
-        schema.field_with_name(column).map_or(true, |field| {
-            is_valid_dimension_literal(field.data_type(), text)
-        })
+        schema
+            .field_with_name(column)
+            .is_ok_and(|field| is_valid_dimension_literal(field.data_type(), text))
     };
     extracted.equality.iter().all(|p| fits(&p.column, &p.value))
         && extracted
@@ -1148,7 +1138,6 @@ impl StarTreeOptimizer {
         if !all_aggs_covered(&agg_funcs, &star_tree_config)
             || !all_group_by_covered(&group_by, &star_tree_config)
             || !all_predicates_covered(&extracted.equality, &star_tree_config)
-            || !all_in_predicates_covered(&extracted.in_list, &star_tree_config)
             || !all_exclusion_predicates_covered(&extracted.exclusion, &star_tree_config)
         {
             return Ok(None);
@@ -1176,6 +1165,9 @@ impl StarTreeOptimizer {
 
         // ── Step 7: Build the SegmentQuery logical node ─────────────
         let request = build_star_tree_request(group_by, &agg_funcs, &extracted, range_predicates);
+        if !super::serve::all_in_predicates_covered(&request, &star_tree_config) {
+            return Ok(None);
+        }
 
         tracing::debug!(table = %node_table_ref, "query rewritten to use star-tree index");
 
@@ -1306,41 +1298,8 @@ impl StarTreeOptimizer {
             "upsert aggregate rewritten to SegmentQueryExec for bitmap filtering"
         );
 
-        let request = AggregationRequest {
-            group_by: group_by.to_vec(),
-            aggregates: agg_funcs
-                .iter()
-                .map(|a| AggregateExpr {
-                    column: a.column.clone(),
-                    function: a.function.into(),
-                })
-                .collect(),
-            predicates: extracted
-                .equality
-                .iter()
-                .map(|p| EqualityPredicate {
-                    column: p.column.clone(),
-                    value: p.value.clone(),
-                })
-                .collect(),
-            range_predicates,
-            in_predicates: extracted
-                .in_list
-                .iter()
-                .map(|p| InPredicate {
-                    column: p.column.clone(),
-                    values: p.values.clone(),
-                })
-                .collect(),
-            exclusion_predicates: extracted
-                .exclusion
-                .iter()
-                .map(|e| ExclusionPredicate {
-                    column: e.column.clone(),
-                    values: e.values.clone(),
-                })
-                .collect(),
-        };
+        let request =
+            build_star_tree_request(group_by.to_vec(), agg_funcs, extracted, range_predicates);
 
         let node = SegmentQueryNode::new(
             datafusion::common::TableReference::bare(table_name.to_owned()),
@@ -1454,8 +1413,12 @@ impl StarTreeOptimizer {
             return None;
         }
 
-        // Must have at least one range predicate.
-        if extracted.range.is_empty() {
+        // Must have at least one range predicate, and nothing this rewrite
+        // would drop: it builds its request from range and equality only.
+        if extracted.range.is_empty()
+            || !extracted.exclusion.is_empty()
+            || !extracted.in_list.is_empty()
+        {
             return None;
         }
 

@@ -1372,30 +1372,7 @@ pub(crate) fn filter_scan_dataframe(
     mut df: datafusion::dataframe::DataFrame,
     request: &AggregationRequest,
 ) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    use datafusion::prelude::lit;
     let schema = Arc::new(df.schema().as_arrow().clone());
-    // Apply equality predicates as filters, typed to the column's schema type
-    // for integer, date and boolean columns.
-    for predicate in &request.predicates {
-        let literal = schema
-            .field_with_name(&predicate.column)
-            .map_or_else(
-                |_| Ok(lit(&predicate.value)),
-                |field| {
-                    crate::segment_query::dimension_literal(&predicate.value, field.data_type())
-                },
-            )
-            .with_context(|| format!("equality value on column '{}'", predicate.column))?;
-        df = df
-            .filter(crate::segment_query::storage_column(&predicate.column).eq(literal))
-            .with_context(|| {
-                format!(
-                    "failed to apply filter: {} = '{}'",
-                    predicate.column, predicate.value
-                )
-            })?;
-    }
-
     // Apply range predicates as filters, typed to the column's schema
     // type (raw timestamp bounds arrive as epoch-millisecond strings).
     for rp in &request.range_predicates {
@@ -1412,47 +1389,19 @@ pub(crate) fn filter_scan_dataframe(
         }
     }
 
-    // Apply IN predicates as filters.
-    for ip in &request.in_predicates {
-        let data_type = scan_column_type(&schema, &ip.column)?;
-        let list = ip
-            .values
-            .iter()
-            .map(|v| crate::segment_query::dimension_literal(v, &data_type))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+    // Apply equality, IN and exclusion predicates, typed to the column types.
+    for filter in crate::segment_query::typed_set_filters(
+        &schema,
+        request,
+        &|name| crate::segment_query::storage_column(name),
+        &|_| Ok(None),
+    )? {
         df = df
-            .filter(crate::segment_query::storage_column(&ip.column).in_list(list, false))
-            .with_context(|| format!("failed to apply IN filter on '{}'", ip.column))?;
-    }
-
-    // Apply exclusion predicates as filters.
-    for ep in &request.exclusion_predicates {
-        let data_type = scan_column_type(&schema, &ep.column)?;
-        for value in &ep.values {
-            let literal = crate::segment_query::dimension_literal(value, &data_type)?;
-            df = df
-                .filter(crate::segment_query::storage_column(&ep.column).not_eq(literal))
-                .with_context(|| {
-                    format!(
-                        "failed to apply exclusion filter: {} != '{}'",
-                        ep.column, value
-                    )
-                })?;
-        }
+            .filter(filter)
+            .context("failed to apply a predicate filter")?;
     }
 
     Ok(df)
-}
-
-fn scan_column_type(
-    schema: &datafusion::arrow::datatypes::Schema,
-    column: &str,
-) -> anyhow::Result<datafusion::arrow::datatypes::DataType> {
-    Ok(schema
-        .field_with_name(column)
-        .with_context(|| format!("predicate column '{column}' not in segment schema"))?
-        .data_type()
-        .clone())
 }
 
 #[derive(Debug)]

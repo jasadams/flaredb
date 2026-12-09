@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: SELECT COUNT(*) FROM t
+expression: text
+---
+ProjectionExec: expr=[1 as count(*)]
+  PlaceholderRowExec
