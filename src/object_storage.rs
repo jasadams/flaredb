@@ -30,7 +30,11 @@ use object_store::{ObjectStore, ObjectStoreExt};
 /// All fields must be valid at construction time; there is no lazy validation.
 /// Build this from CLI args (see `cli.rs`) when `s3_endpoint` and `s3_bucket`
 /// are both set.
-#[derive(Clone)]
+///
+/// Serializable because the Iceberg storage adapter
+/// ([`crate::iceberg_object_store`]) carries it as its serialized state; the
+/// serialized form holds the credentials, so it must never be logged.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ObjectStorageConfig {
     /// HTTP/HTTPS endpoint URL for the S3-compatible service.
     pub endpoint: String,
