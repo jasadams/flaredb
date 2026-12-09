@@ -14,6 +14,8 @@
 //! persistence, real background indexer tasks, and real star-tree
 //! construction.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -26,7 +28,7 @@ use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use rust_olap::ingestion::flush::flush_batches;
+use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::inverted_index::INVERTED_INDEX_FILENAME;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment::write_segment;
@@ -770,7 +772,7 @@ async fn atomic_write_leaves_no_tmp_file() {
 // Inline indexing during flush
 // ---------------------------------------------------------------------------
 
-/// Flush batches with a star-tree config produces both data.parquet and
+/// Sealing batches with a star-tree config produces both the Iceberg data file and
 /// startree.idx, with catalog metadata populated.
 #[tokio::test]
 async fn flush_with_star_tree_config_builds_index_inline() {
@@ -796,29 +798,25 @@ async fn flush_with_star_tree_config_builds_index_inline() {
     let config = cities_config();
     let config_hash = config.config_hash();
 
-    let metadata = flush_batches(
-        vec![batch],
-        "cities",
-        data_dir,
-        Arc::clone(&schema),
-        Some(&config),
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        0,
-        None,
-        None, // iceberg_write
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let metadata = common::seal_with(
+        &sink,
+        common::SealSpec::new(data_dir, "cities", Arc::clone(&schema), vec![batch], 0, 0).indexes(
+            SealIndexConfig {
+                star_tree: Some(&config),
+                ..Default::default()
+            },
+        ),
     )
-    .await
-    .expect("flush should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
 
-    // Verify data.parquet exists.
+    // The data file is the committed Iceberg file; the segment directory holds
+    // only the sidecar indexes.
     let seg_dir = data_dir.join("tables").join("cities").join(&metadata.id);
-    assert!(seg_dir.join("data.parquet").exists());
+    assert!(
+        std::path::Path::new(metadata.parquet_location.as_deref().expect("data file")).exists()
+    );
+    assert!(!seg_dir.join("data.parquet").exists());
 
     // Verify startree.idx exists alongside it.
     assert!(
@@ -850,7 +848,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
     );
 }
 
-/// Flush batches WITHOUT a star-tree config produces only data.parquet.
+/// Sealing batches WITHOUT a star-tree config produces only the Iceberg data file.
 #[tokio::test]
 async fn flush_without_star_tree_config_skips_index() {
     let tmp = TempDir::new().unwrap();
@@ -870,30 +868,24 @@ async fn flush_without_star_tree_config_skips_index() {
     )
     .unwrap();
 
-    let metadata = flush_batches(
-        vec![batch],
-        "cities",
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let metadata = common::seal_plain(
+        &sink,
         data_dir,
+        "cities",
         Arc::clone(&schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        vec![batch],
         0,
         0,
-        None,
-        None, // iceberg_write
     )
-    .await
-    .expect("flush should succeed")
-    .expect("should return Some");
+    .await;
 
     let seg_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
-    // data.parquet should exist.
-    assert!(seg_dir.join("data.parquet").exists());
+    // The committed data file exists.
+    assert!(
+        std::path::Path::new(metadata.parquet_location.as_deref().expect("data file")).exists()
+    );
 
     // startree.idx should NOT exist.
     assert!(
@@ -1370,47 +1362,30 @@ async fn flush_with_inverted_index_then_query() {
 
     let inv_cols = vec!["country".to_owned()];
 
-    // Flush segment 1 (JP cities).
-    let meta1 = flush_batches(
-        vec![batch1],
-        "cities",
-        data_dir,
-        Arc::clone(&schema),
-        None,
-        Some(&inv_cols),
-        None,
-        None,
-        None,
-        None,
-        0,
-        0,
-        None,
-        None, // iceberg_write
-    )
-    .await
-    .expect("flush should succeed")
-    .expect("should return Some for non-empty batch");
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let inverted = SealIndexConfig {
+        inverted_index_columns: Some(&inv_cols),
+        ..Default::default()
+    };
+    let write_config = rust_olap::iceberg_sink::SegmentWriteConfig::default();
 
-    // Flush segment 2 (DE cities).
-    let meta2 = flush_batches(
-        vec![batch2],
-        "cities",
-        data_dir,
-        Arc::clone(&schema),
-        None,
-        Some(&inv_cols),
-        None,
-        None,
-        None,
-        None,
-        0,
-        1,
-        None,
-        None, // iceberg_write
+    // Seal segment 1 (JP cities).
+    let meta1 = common::seal_with(
+        &sink,
+        common::SealSpec::new(data_dir, "cities", Arc::clone(&schema), vec![batch1], 0, 0)
+            .indexes(inverted)
+            .write_config(write_config),
     )
-    .await
-    .expect("flush should succeed")
-    .expect("should return Some for non-empty batch");
+    .await;
+
+    // Seal segment 2 (DE cities).
+    let meta2 = common::seal_with(
+        &sink,
+        common::SealSpec::new(data_dir, "cities", Arc::clone(&schema), vec![batch2], 0, 1)
+            .indexes(inverted)
+            .write_config(write_config),
+    )
+    .await;
 
     // Verify inverted.idx exists for both segments.
     let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
@@ -1420,20 +1395,8 @@ async fn flush_with_inverted_index_then_query() {
 
     // Register with DataFusion and query.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(
-            seg1_dir,
-            Arc::clone(&schema),
-            None,
-            None,
-            meta1.row_count,
-        )),
-        Arc::new(ParquetSegment::new(
-            seg2_dir,
-            Arc::clone(&schema),
-            None,
-            None,
-            meta2.row_count,
-        )),
+        common::sealed_segment(data_dir, "cities", &meta1, Arc::clone(&schema), None),
+        common::sealed_segment(data_dir, "cities", &meta2, Arc::clone(&schema), None),
     ];
     let segment_table = SegmentTable::new(
         schema,

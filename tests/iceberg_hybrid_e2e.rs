@@ -24,7 +24,7 @@
 //!      served by the Iceberg cold scan and still returns the ground truth.
 //!
 //! Both register the committed segment the faithful single-copy way:
-//! [`rust_olap::ingestion::flush::flush_batches`] with an
+//! [`rust_olap::ingestion::flush::seal_segment`] with an
 //! [`rust_olap::ingestion::flush::IcebergSegmentWrite`] — one seal that commits to
 //! Iceberg, builds the local star-tree, and records the S3 `parquet_location`.
 //!
@@ -58,7 +58,7 @@ use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry}
 use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use rust_olap::ingestion::flush::{IcebergSegmentWrite, flush_batches};
+use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
@@ -156,34 +156,32 @@ fn collect_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
 /// The single-copy seal: ONE Iceberg commit (the single data copy) that also
 /// builds the per-segment local star-tree (when `cfg` is `Some`) and records the
 /// Iceberg data-file URL as `parquet_location`. No local `data.parquet`. This is
-/// the faithful M3 writer path (`flush_batches` + `IcebergSegmentWrite`).
+/// the faithful M3 writer path (`seal_segment`).
 async fn seal_single_copy(
     data_dir: &std::path::Path,
     sink: &IcebergSink,
     cfg: Option<&StarTreeConfig>,
 ) -> SegmentMetadata {
     let watermark = OffsetWatermark::new("events", vec![(0, 100)]);
-    let iceberg_write = IcebergSegmentWrite {
-        native_uuid: None,
+    seal_segment(
         sink,
-        watermark: &watermark,
-        write_config: SegmentWriteConfig::default(),
-    };
-    flush_batches(
-        vec![batch_of(&committed_rows())],
-        "events",
-        data_dir,
-        events_schema(),
-        cfg,  // star_tree_config — builds the local startree.idx
-        None, // inverted_index_columns
-        None, // bloom_filter_columns
-        None, // range_index_columns
-        None, // sorted_column
-        None, // no_dictionary_columns
-        0,    // partition
-        100,  // latest_offset → deterministic id events__p0__o100 == SEGMENT_ID
-        None, // object_store_config (M3 records the Iceberg URL itself)
-        Some(iceberg_write),
+        SealInput {
+            batches: vec![batch_of(&committed_rows())],
+            table_name: "events",
+            data_dir,
+            schema: events_schema(),
+            // builds the local startree.idx
+            indexes: SealIndexConfig {
+                star_tree: cfg,
+                ..Default::default()
+            },
+            partition: 0,
+            // deterministic id events__p0__o100 == SEGMENT_ID
+            latest_offset: 100,
+            watermark: &watermark,
+            native_uuid: None,
+            write_config: SegmentWriteConfig::default(),
+        },
     )
     .await
     .expect("single-copy seal should succeed")

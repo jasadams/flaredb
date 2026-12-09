@@ -586,10 +586,51 @@ impl SegmentIndexes {
     ///
     /// Returns `None` if the file does not exist or contains no statistics.
     pub fn load_column_stats(segment_dir: &Path) -> Option<HashMap<String, ColumnStats>> {
-        let parquet_path = segment_dir.join("data.parquet");
-        let file = std::fs::File::open(&parquet_path).ok()?;
+        let file = std::fs::File::open(segment_dir.join("data.parquet")).ok()?;
         let reader = SerializedFileReader::new(file).ok()?;
         Self::column_stats_from_metadata(reader.metadata())
+    }
+
+    /// [`Self::load_column_stats`] for a data file that is not
+    /// `{segment_dir}/data.parquet` (the Iceberg data file of a sealed segment),
+    /// keeping only the statistics that are comparable with the `declared` type
+    /// of their column (see [`Self::column_stats_for_declared`]).
+    pub fn load_column_stats_from_file(
+        parquet_path: &Path,
+        declared: &datafusion::arrow::datatypes::Schema,
+    ) -> Option<HashMap<String, ColumnStats>> {
+        let file = std::fs::File::open(parquet_path).ok()?;
+        let reader = SerializedFileReader::new(file).ok()?;
+        Self::column_stats_for_declared(reader.metadata(), declared)
+    }
+
+    /// [`Self::column_stats_from_metadata`], keeping only the columns whose
+    /// statistics are comparable with predicates on the `declared` column type.
+    ///
+    /// A sealed segment's data file stores some declared types as another
+    /// Iceberg type (`UInt64` as decimal bytes, `Date64` as days); comparing the
+    /// raw statistics with a literal of the declared type would prune wrongly. A
+    /// column whose file type is not in the same statistics domain as its
+    /// declared type gets no statistics, so it is never pruned.
+    pub(crate) fn column_stats_for_declared(
+        metadata: &datafusion::parquet::file::metadata::ParquetMetaData,
+        declared: &datafusion::arrow::datatypes::Schema,
+    ) -> Option<HashMap<String, ColumnStats>> {
+        let mut stats = Self::column_stats_from_metadata(metadata)?;
+        let file = datafusion::parquet::arrow::parquet_to_arrow_schema(
+            metadata.file_metadata().schema_descr(),
+            metadata.file_metadata().key_value_metadata(),
+        )
+        .ok()?;
+        stats.retain(|name, _| {
+            match (declared.field_with_name(name), file.field_with_name(name)) {
+                (Ok(declared), Ok(file)) => {
+                    stats_domain_matches(declared.data_type(), file.data_type())
+                }
+                _ => false,
+            }
+        });
+        (!stats.is_empty()).then_some(stats)
     }
 
     /// Compute per-column min/max statistics from already-loaded Parquet footer
@@ -644,60 +685,7 @@ impl SegmentIndexes {
             let rg_meta = metadata.row_group(rg_idx);
 
             for col_idx in 0..rg_meta.num_columns() {
-                let col_meta = rg_meta.column(col_idx);
-                let col_name = col_meta.column_descr().name().to_owned();
-
-                let Some(statistics) = col_meta.statistics() else {
-                    continue;
-                };
-
-                let logical_type = col_meta.column_descr().logical_type_ref();
-                let converted = col_meta.column_descr().converted_type();
-                let (rg_min, rg_max) = extract_min_max(
-                    statistics,
-                    logical_type,
-                    arrow_types.get(&col_name),
-                    converted,
-                );
-
-                let entry = stats_map.entry(col_name).or_insert(StatsAccumulator {
-                    min: None,
-                    max: None,
-                    null_count: Some(0),
-                    row_groups_with_stats: 0,
-                });
-                entry.row_groups_with_stats += 1;
-                entry.null_count = match (entry.null_count, statistics.null_count_opt()) {
-                    (Some(acc), Some(n)) => acc.checked_add(n),
-                    _ => None,
-                };
-
-                // Merge: global min = min(all rg mins)
-                if let Some(new_min) = rg_min {
-                    entry.min = Some(match entry.min.take() {
-                        Some(existing)
-                            if existing.partial_cmp(&new_min) == Some(std::cmp::Ordering::Less) =>
-                        {
-                            existing
-                        }
-                        Some(existing) if existing.partial_cmp(&new_min).is_none() => existing,
-                        _ => new_min,
-                    });
-                }
-
-                // Merge: global max = max(all rg maxes)
-                if let Some(new_max) = rg_max {
-                    entry.max = Some(match entry.max.take() {
-                        Some(existing)
-                            if existing.partial_cmp(&new_max)
-                                == Some(std::cmp::Ordering::Greater) =>
-                        {
-                            existing
-                        }
-                        Some(existing) if existing.partial_cmp(&new_max).is_none() => existing,
-                        _ => new_max,
-                    });
-                }
+                accumulate_column_stats(&mut stats_map, rg_meta.column(col_idx), &arrow_types);
             }
         }
 
@@ -734,6 +722,105 @@ impl SegmentIndexes {
     pub const fn column_stats(&self) -> Option<&HashMap<String, ColumnStats>> {
         self.column_stats.as_ref()
     }
+}
+
+/// Fold one column chunk's statistics into the per-column accumulators.
+///
+/// A column with no statistics, or whose statistics no predicate bound can be
+/// compared with (decimal), adds nothing and so never prunes.
+fn accumulate_column_stats(
+    stats_map: &mut HashMap<String, StatsAccumulator>,
+    col_meta: &datafusion::parquet::file::metadata::ColumnChunkMetaData,
+    arrow_types: &HashMap<String, datafusion::arrow::datatypes::DataType>,
+) {
+    let col_name = col_meta.column_descr().name().to_owned();
+
+    let Some(statistics) = col_meta.statistics() else {
+        return;
+    };
+    // Decimal statistics are big-endian two's-complement bytes that
+    // no predicate bound compares with: never prune on them.
+    if matches!(
+        arrow_types.get(&col_name),
+        Some(
+            datafusion::arrow::datatypes::DataType::Decimal128(..)
+                | datafusion::arrow::datatypes::DataType::Decimal256(..)
+        )
+    ) {
+        return;
+    }
+
+    let logical_type = col_meta.column_descr().logical_type_ref();
+    let converted = col_meta.column_descr().converted_type();
+    let (rg_min, rg_max) = extract_min_max(
+        statistics,
+        logical_type,
+        arrow_types.get(&col_name),
+        converted,
+    );
+
+    let entry = stats_map.entry(col_name).or_insert(StatsAccumulator {
+        min: None,
+        max: None,
+        null_count: Some(0),
+        row_groups_with_stats: 0,
+    });
+    entry.row_groups_with_stats += 1;
+    entry.null_count = match (entry.null_count, statistics.null_count_opt()) {
+        (Some(acc), Some(n)) => acc.checked_add(n),
+        _ => None,
+    };
+
+    // Merge: global min = min(all rg mins)
+    if let Some(new_min) = rg_min {
+        entry.min = Some(match entry.min.take() {
+            Some(existing) if existing.partial_cmp(&new_min) == Some(std::cmp::Ordering::Less) => {
+                existing
+            }
+            Some(existing) if existing.partial_cmp(&new_min).is_none() => existing,
+            _ => new_min,
+        });
+    }
+
+    // Merge: global max = max(all rg maxes)
+    if let Some(new_max) = rg_max {
+        entry.max = Some(match entry.max.take() {
+            Some(existing)
+                if existing.partial_cmp(&new_max) == Some(std::cmp::Ordering::Greater) =>
+            {
+                existing
+            }
+            Some(existing) if existing.partial_cmp(&new_max).is_none() => existing,
+            _ => new_max,
+        });
+    }
+}
+
+/// Whether min/max statistics of a column stored as `file` compare correctly
+/// with a literal of the `declared` type: the same type, integers of any width
+/// (statistics are widened to Int64; `UInt64` is excluded, its values need not
+/// fit), strings, floats, or timestamps (the file's unit is converted to
+/// milliseconds when the statistics are read).
+fn stats_domain_matches(
+    declared: &datafusion::arrow::datatypes::DataType,
+    file: &datafusion::arrow::datatypes::DataType,
+) -> bool {
+    use datafusion::arrow::datatypes::DataType::{
+        Float32, Float64, Int8, Int16, Int32, Int64, LargeUtf8, Timestamp, UInt8, UInt16, UInt32,
+        Utf8, Utf8View,
+    };
+    if declared == file {
+        return true;
+    }
+    let integer = |t: &datafusion::arrow::datatypes::DataType| {
+        matches!(t, Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32)
+    };
+    let string =
+        |t: &datafusion::arrow::datatypes::DataType| matches!(t, Utf8 | LargeUtf8 | Utf8View);
+    (integer(declared) && integer(file))
+        || (string(declared) && string(file))
+        || (matches!(declared, Float32 | Float64) && matches!(file, Float32 | Float64))
+        || (matches!(declared, Timestamp(..)) && matches!(file, Timestamp(..)))
 }
 
 /// `(multiplier, divisor)` pair that converts a raw Int64 timestamp stat in

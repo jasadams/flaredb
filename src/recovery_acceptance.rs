@@ -135,7 +135,10 @@ impl Startup {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(ParquetMetadataCache::new(16)),
-            None,
+            crate::repl::StorageWiring {
+                object_store_config: None,
+                iceberg_sink: Arc::clone(&sink),
+            },
             crate::repl::IndexCaches {
                 star_tree: Arc::new(StarTreeIndexCache::new(0)),
                 inverted: Arc::new(InvertedIndexCache::new(1024 * 1024)),
@@ -144,7 +147,6 @@ impl Startup {
             },
         );
         state.ingestion_budget = Some(ingestion_budget());
-        state.iceberg_sink = Some(Arc::clone(&sink));
         let recovery = crate::seed_recovery_registry(&catalog).unwrap();
         Self {
             data,
@@ -1097,7 +1099,7 @@ async fn assert_sql_keys(startup: &Startup, table: &str, expected: &[i64]) {
 
 async fn local_crash_recovery_installs_durable_winners(brokers: &str) {
     let mut startup = Startup::new(brokers, &["local_events"]).await;
-    startup.state.iceberg_sink = None;
+    startup.state.iceberg_sink = empty_sink().await;
     // Crash image after a local replacement and checkpoint became durable:
     // the superseded physical row remains on disk with an explicit empty bitmap.
     startup.add_local_segment("local_events", "local_events__p0__o10", vec![20, 10]);
@@ -1149,7 +1151,7 @@ async fn local_crash_recovery_installs_durable_winners(brokers: &str) {
         Some(26)
     );
     assert_local_durable_validity(&startup);
-    reset_local_startup(&mut startup);
+    reset_local_startup(&mut startup).await;
     startup.recover();
     assert_eq!(
         rust_olap::health::status_nonblocking(&startup.recovery, "local_events"),
@@ -1188,14 +1190,35 @@ fn assert_local_durable_validity(startup: &Startup) {
     assert_eq!(winners, 6);
 }
 
-fn reset_local_startup(startup: &mut Startup) {
+/// A sink over a catalog that holds no table: nothing is committed, so recovery
+/// sees only the local segments a fixture adds.
+async fn empty_sink() -> Arc<IcebergSink> {
+    let warehouse = tempfile::tempdir().unwrap().keep();
+    let memory = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+        .load(
+            "owned",
+            HashMap::from([(
+                MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                warehouse.to_str().unwrap().to_owned(),
+            )]),
+        )
+        .await
+        .unwrap();
+    Arc::new(IcebergSink::with_catalog(Arc::new(memory), "recovery"))
+}
+
+async fn reset_local_startup(startup: &mut Startup) {
     let mut state = ReplState::new(
         &startup.catalog,
         startup.data.path(),
         Arc::new(RwLock::new(HashMap::new())),
         Arc::new(RwLock::new(HashMap::new())),
         Arc::new(ParquetMetadataCache::new(16)),
-        None,
+        crate::repl::StorageWiring {
+            object_store_config: None,
+            iceberg_sink: empty_sink().await,
+        },
         crate::repl::IndexCaches {
             star_tree: Arc::new(StarTreeIndexCache::new(0)),
             inverted: Arc::new(InvertedIndexCache::new(0)),
@@ -1305,7 +1328,7 @@ async fn command_partial_install_failure_restores_registrations(brokers: &str) {
 
 async fn partial_install_fixture(brokers: &str) -> Startup {
     let mut startup = Startup::new(brokers, &["events"]).await;
-    startup.state.iceberg_sink = None;
+    startup.state.iceberg_sink = empty_sink().await;
     startup.add_local_segment("events", "events__p0__o10", vec![10]);
     let physical_schema = Arc::new(Schema::new(vec![Field::new(
         "other",
@@ -1331,7 +1354,7 @@ async fn partial_install_fixture(brokers: &str) -> Startup {
 
 async fn local_partial_publication_repairs_validity_before_ready(brokers: &str) {
     let mut startup = Startup::new(brokers, &["local_events"]).await;
-    startup.state.iceberg_sink = None;
+    startup.state.iceberg_sink = empty_sink().await;
     startup.add_local_segment("local_events", "local_events__p0__o10", vec![20, 10]);
     startup.add_local_segment("local_events", "local_events__p0__o20", vec![20]);
     startup.add_local_segment("local_events", "local_events__p1__o7", vec![200]);
@@ -1372,7 +1395,7 @@ async fn local_partial_publication_repairs_validity_before_ready(brokers: &str) 
     .expect("partial publication replays every record after the previous checkpoint");
     assert_sql_keys(&startup, "local_events", &[10, 20, 40, 50, 200]).await;
     startup.shutdown().await;
-    reset_local_startup(&mut startup);
+    reset_local_startup(&mut startup).await;
     startup.recover();
     startup.assert_start_offsets("local_events", &[(0, 27), (1, 8)]);
     assert_sql_keys(&startup, "local_events", &[10, 20, 40, 50, 200]).await;

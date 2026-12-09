@@ -56,7 +56,6 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
 use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
@@ -732,9 +731,20 @@ impl HarnessBuilder {
             }
             for seg_id in &seg_ids {
                 let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
-                let parquet_path = seg_dir.join("data.parquet");
-                rust_olap::ingestion::flush::build_range_indexes(&parquet_path, &seg_dir, ri_cols)
-                    .expect("build_range_indexes should succeed");
+                let file = std::fs::File::open(seg_dir.join("data.parquet")).expect("open segment");
+                let batches: Vec<datafusion::arrow::record_batch::RecordBatch> =
+                    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                        file,
+                    )
+                    .expect("parquet reader")
+                    .build()
+                    .expect("build reader")
+                    .collect::<Result<_, _>>()
+                    .expect("read batches");
+                rust_olap::ingestion::flush::build_range_indexes_from_batches(
+                    &batches, &seg_dir, ri_cols,
+                )
+                .expect("build range indexes should succeed");
             }
         }
 
@@ -1118,6 +1128,359 @@ pub fn create_test_session(
     (ctx, inverted_cache, table_providers)
 }
 
+// ---------------------------------------------------------------------------
+// Sealing: every fixture seals through the production `seal_segment`.
+// ---------------------------------------------------------------------------
+
+/// A writer sink over a file catalog with a local warehouse, both under
+/// `data_dir` — what the server opens without `--iceberg-warehouse`.
+pub async fn local_warehouse_sink(data_dir: &Path) -> rust_olap::iceberg_sink::IcebergSink {
+    std::fs::create_dir_all(data_dir).expect("create data dir");
+    rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(data_dir, None, "flaredb", None)
+        .await
+        .expect("open local warehouse sink")
+}
+
+/// A writer sink whose warehouse is `s3://{bucket}/{prefix}` in the in-memory
+/// store of `config`; the catalog pointers and lock live under `data_dir`.
+pub async fn s3_warehouse_sink(
+    data_dir: &Path,
+    config: &rust_olap::object_storage::ObjectStorageConfig,
+    prefix: &str,
+) -> rust_olap::iceberg_sink::IcebergSink {
+    std::fs::create_dir_all(data_dir).expect("create data dir");
+    let warehouse = format!("s3://{}/{prefix}", config.bucket);
+    rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+        data_dir,
+        Some(&warehouse),
+        "flaredb",
+        Some(config),
+    )
+    .await
+    .expect("open s3 warehouse sink")
+}
+
+/// One segment to seal through [`seal_with`]: where it goes, its rows, and
+/// optionally its sidecar indexes and Parquet write options.
+pub struct SealSpec<'a> {
+    data_dir: &'a Path,
+    table: &'a str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+    partition: i32,
+    offset: i64,
+    indexes: rust_olap::ingestion::flush::SealIndexConfig<'a>,
+    write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'a>,
+}
+
+impl<'a> SealSpec<'a> {
+    /// A segment of `table` at (`partition`, `offset`) with no indexes and the
+    /// default write options.
+    pub fn new(
+        data_dir: &'a Path,
+        table: &'a str,
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+        partition: i32,
+        offset: i64,
+    ) -> Self {
+        Self {
+            data_dir,
+            table,
+            schema,
+            batches,
+            partition,
+            offset,
+            indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+            write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        }
+    }
+
+    pub fn indexes(mut self, indexes: rust_olap::ingestion::flush::SealIndexConfig<'a>) -> Self {
+        self.indexes = indexes;
+        self
+    }
+
+    pub fn write_config(
+        mut self,
+        write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'a>,
+    ) -> Self {
+        self.write_config = write_config;
+        self
+    }
+}
+
+/// Seal `spec` through the production `seal_segment`.
+pub async fn seal_with(
+    sink: &rust_olap::iceberg_sink::IcebergSink,
+    spec: SealSpec<'_>,
+) -> rust_olap::catalog::SegmentMetadata {
+    let watermark = rust_olap::iceberg_sink::OffsetWatermark::new(
+        spec.table,
+        vec![(spec.partition, spec.offset)],
+    );
+    rust_olap::ingestion::flush::seal_segment(
+        sink,
+        rust_olap::ingestion::flush::SealInput {
+            batches: spec.batches,
+            table_name: spec.table,
+            data_dir: spec.data_dir,
+            schema: spec.schema,
+            indexes: spec.indexes,
+            partition: spec.partition,
+            latest_offset: spec.offset,
+            watermark: &watermark,
+            native_uuid: None,
+            write_config: spec.write_config,
+        },
+    )
+    .await
+    .expect("seal_segment should succeed")
+    .expect("non-empty batches yield a segment")
+}
+
+/// [`seal_with`] with no sidecar indexes and default write options.
+pub async fn seal_plain(
+    sink: &rust_olap::iceberg_sink::IcebergSink,
+    data_dir: &Path,
+    table: &str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+    partition: i32,
+    offset: i64,
+) -> rust_olap::catalog::SegmentMetadata {
+    seal_with(
+        sink,
+        SealSpec::new(data_dir, table, schema, batches, partition, offset),
+    )
+    .await
+}
+
+/// Put `batch` as a plain Parquet object at the native
+/// `tables/{table}/{segment}/data.parquet` key of the in-memory store and
+/// describe it as a catalog segment. The caller registers it.
+pub async fn put_native_s3_segment(
+    config: &rust_olap::object_storage::ObjectStorageConfig,
+    table: &str,
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    batch: &datafusion::arrow::record_batch::RecordBatch,
+    partition: i32,
+    offset: i64,
+) -> rust_olap::catalog::SegmentMetadata {
+    let segment_id = format!("{table}__p{partition}__o{offset}");
+    let mut buffer = Vec::new();
+    let mut writer =
+        datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, Arc::clone(schema), None)
+            .expect("create Parquet writer");
+    writer.write(batch).expect("write batch");
+    writer.close().expect("close Parquet writer");
+    let size_bytes = u64::try_from(buffer.len()).expect("size fits u64");
+    rust_olap::object_storage::put_object_bytes(
+        config,
+        &config.segment_key(table, &segment_id),
+        buffer,
+    )
+    .await
+    .expect("upload the segment object");
+    rust_olap::catalog::SegmentMetadata {
+        id: segment_id.clone(),
+        row_count: batch.num_rows(),
+        size_bytes,
+        created_at: chrono::Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
+        invalid_row_count: None,
+        inverted_index_hash: None,
+        bloom_filter_hash: None,
+        range_index_hash: None,
+        parquet_location: Some(config.segment_url(table, &segment_id)),
+    }
+}
+
+/// A `ParquetSegment` over a sealed segment: its data file is the Iceberg data
+/// file the seal committed (`meta.parquet_location`) and its sidecar indexes are
+/// in `{data_dir}/tables/{table}/{id}/`. Index caches are unbounded.
+pub fn sealed_segment(
+    data_dir: &Path,
+    table: &str,
+    meta: &rust_olap::catalog::SegmentMetadata,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    star_tree_config: Option<StarTreeConfig>,
+) -> Arc<rust_olap::parquet_segment::ParquetSegment> {
+    use rust_olap::index_cache::{
+        BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+    };
+    Arc::new(
+        rust_olap::parquet_segment::ParquetSegment::with_index_cache_and_location(
+            data_dir.join("tables").join(table).join(&meta.id),
+            schema,
+            star_tree_config,
+            None,
+            meta.row_count,
+            Arc::new(StarTreeIndexCache::new(usize::MAX)),
+            Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+            Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+            Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+            meta.parquet_location.clone(),
+            meta.size_bytes,
+        ),
+    )
+}
+
+/// The indexes a sealed fixture table is configured with. They are set on the
+/// catalog table and built by the seal.
+#[derive(Default, Clone)]
+pub struct SealedIndexes {
+    pub star_tree: Option<StarTreeConfig>,
+    pub inverted: Option<Vec<String>>,
+    pub bloom: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>>,
+    pub range: Option<Vec<String>>,
+}
+
+/// A table whose segments were sealed through `seal_segment`, with the writer's
+/// sink kept so a test can read the Iceberg commits back.
+pub struct SealedFixture {
+    pub harness: OptimizationTestHarness,
+    pub sink: rust_olap::iceberg_sink::IcebergSink,
+    pub segments: Vec<rust_olap::catalog::SegmentMetadata>,
+    pub data_dir: PathBuf,
+    pub schema: datafusion::arrow::datatypes::SchemaRef,
+}
+
+/// Seal each entry of `segment_batches` as one segment (partition 0, offsets
+/// 10, 20, ...) of `table`, register them in a fresh catalog configured with
+/// `indexes`, and serve the table through the production session. With
+/// `bucket`, the warehouse is `s3://{bucket}/warehouse` in the in-memory store;
+/// without, a local warehouse under the data directory. `hot_rows` stay in a
+/// live mutable segment registered like a table with active ingestion.
+pub async fn build_sealed_fixture(
+    table: &str,
+    bucket: Option<&str>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    segment_batches: Vec<Vec<datafusion::arrow::record_batch::RecordBatch>>,
+    indexes: SealedIndexes,
+    hot_rows: Option<datafusion::arrow::record_batch::RecordBatch>,
+) -> SealedFixture {
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table(table, Arc::clone(&schema))
+            .expect("create table");
+        if let Some(config) = &indexes.star_tree {
+            cat.set_star_tree_config(table, config.clone())
+                .expect("set star tree config");
+        }
+        if let Some(columns) = &indexes.inverted {
+            cat.set_inverted_index_columns(table, columns.clone())
+                .expect("set inverted columns");
+        }
+        if let Some(configs) = &indexes.bloom {
+            cat.set_bloom_filter_columns(table, configs.clone())
+                .expect("set bloom columns");
+        }
+        if let Some(columns) = &indexes.range {
+            cat.set_range_index_columns(table, columns.clone())
+                .expect("set range columns");
+        }
+    }
+
+    let s3 = bucket.map(in_memory_s3_config);
+    let sink = match &s3 {
+        Some(config) => s3_warehouse_sink(&data_dir, config, "warehouse").await,
+        None => local_warehouse_sink(&data_dir).await,
+    };
+    let mut segments = Vec::new();
+    for (index, batches) in segment_batches.into_iter().enumerate() {
+        let offset = i64::try_from(index + 1).expect("segment index") * 10;
+        let meta = seal_with(
+            &sink,
+            SealSpec::new(&data_dir, table, Arc::clone(&schema), batches, 0, offset)
+                .indexes(rust_olap::ingestion::flush::SealIndexConfig {
+                    star_tree: indexes.star_tree.as_ref(),
+                    inverted_index_columns: indexes.inverted.as_deref(),
+                    range_index_columns: indexes.range.as_deref(),
+                })
+                .write_config(rust_olap::iceberg_sink::SegmentWriteConfig {
+                    bloom_filter_columns: indexes.bloom.as_deref(),
+                    ..Default::default()
+                }),
+        )
+        .await;
+        catalog
+            .write()
+            .expect("catalog write")
+            .add_segment(table, meta.clone())
+            .expect("add segment");
+        segments.push(meta);
+    }
+    catalog
+        .read()
+        .expect("catalog read")
+        .save()
+        .expect("save catalog");
+    let mut mutable_segment = None;
+    let mut mutable_list = None;
+    let mutable_registry = hot_rows.map(|rows| {
+        let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        segment.append(rows, 0).expect("append hot rows");
+        mutable_segment = Some(Arc::clone(&segment));
+        let list = Arc::new(RwLock::new(vec![segment]));
+        mutable_list = Some(Arc::clone(&list));
+        let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
+            std::collections::HashMap::from([(table.to_owned(), list)]),
+        ));
+        registry
+    });
+    let (ctx, inverted_cache, table_providers) =
+        create_test_session(&catalog, &data_dir, None, mutable_registry, s3);
+    let mut mutable_provider = None;
+    if let Some(list) = mutable_list {
+        use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+        use rust_olap::table_provider::SegmentTable;
+        let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            Vec::new(),
+            Arc::clone(&cache),
+        ));
+        let provider =
+            Arc::new(MutableTableProvider::new(Arc::clone(&schema), empty, list, cache).unwrap());
+        provider
+            .refresh_immutable_from_catalog(&catalog, table)
+            .expect("refresh immutable snapshot from catalog");
+        mutable_provider = Some(Arc::clone(&provider));
+        ctx.register_table(
+            format!("public.{table}"),
+            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .expect("register mutable table provider override");
+        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+            &table_providers,
+            table,
+            provider,
+        )
+        .expect("register mutable table provider in planner registry");
+    }
+    SealedFixture {
+        harness: OptimizationTestHarness {
+            ctx,
+            managed: false,
+            catalog,
+            mutable_provider,
+            mutable_segment,
+            inverted_cache,
+            tmp_dir: tmp,
+        },
+        sink,
+        segments,
+        data_dir,
+        schema,
+    }
+}
+
 /// In-memory S3 store configuration shared with `tests/s3_inmemory_e2e.rs`
 /// (the same `IN_MEMORY_ENDPOINT` + fixed test credentials that suite uses).
 /// Registering the resulting config on a session mirrors `main.rs` with
@@ -1220,8 +1583,8 @@ pub async fn build_upsert_nullable_harness(managed: bool) -> OptimizationTestHar
 }
 
 /// Build an S3-backed plan harness (FLA-194): one table whose single sealed
-/// segment goes through the production M2 flush path — Parquet written
-/// straight to the in-memory object store (no local `data.parquet`),
+/// segment goes through the production seal — one Iceberg commit into an
+/// `s3://` warehouse in the in-memory object store (no local `data.parquet`),
 /// star-tree index built locally from the in-memory batch — and served
 /// through [`create_test_session`] with the S3 store registered, mirroring
 /// `main.rs` when S3 is configured. The returned harness plans queries
@@ -1248,27 +1611,17 @@ pub async fn build_s3_plan_harness(
     }
 
     let config = in_memory_s3_config(bucket);
-    let meta = flush_batches(
-        batches,
-        table,
-        &data_dir,
-        schema,
-        star_tree_config.as_ref(),
-        // inverted index / bloom filters / range index / sorted column /
-        // no-dictionary columns
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        0,
-        Some(&config),
-        None, // iceberg_write
+    let sink = s3_warehouse_sink(&data_dir, &config, &format!("{table}-warehouse")).await;
+    let meta = seal_with(
+        &sink,
+        SealSpec::new(&data_dir, table, schema, batches, 0, 0).indexes(
+            rust_olap::ingestion::flush::SealIndexConfig {
+                star_tree: star_tree_config.as_ref(),
+                ..Default::default()
+            },
+        ),
     )
-    .await
-    .expect("flush_batches should succeed")
-    .expect("non-empty batch yields a segment");
+    .await;
 
     {
         let mut cat = catalog.write().expect("catalog write");

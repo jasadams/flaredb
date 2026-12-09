@@ -42,7 +42,6 @@ use object_store::{ObjectStore, ObjectStoreExt as _};
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::catalog::Catalog;
 use rust_olap::compaction::{BackgroundCompactionTask, CompactionPolicy};
-use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
 use rust_olap::object_storage::{self, ObjectStorageConfig};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
@@ -117,9 +116,9 @@ fn s3_config(bucket: &str) -> Arc<ObjectStorageConfig> {
 
 // ─── Ingestion helpers (mirror the production flush → post-flush sequence) ────
 
-/// Flush a batch to an S3-backed (M2) segment, reproducing the EXACT production
+/// Seal a batch into an S3-warehouse segment, reproducing the EXACT production
 /// ordering from `IngestionTask::post_flush_updates`:
-///   1. `flush_batches` writes the Parquet DIRECTLY to S3 — NO local
+///   1. `seal_segment` commits the rows to Iceberg in the S3 warehouse — NO local
 ///      `data.parquet` (FLA-125),
 ///   2. publish catalog membership and the initial live bitmap atomically
 ///      under the production catalog -> registry transaction,
@@ -143,25 +142,17 @@ async fn flush_segment_to_s3(
     offset: i64,
 ) -> String {
     let row_count = batch.num_rows();
-    let meta = flush_batches(
-        vec![batch],
-        table,
+    let sink = common::s3_warehouse_sink(data_dir, config, "warehouse").await;
+    let meta = common::seal_plain(
+        &sink,
         data_dir,
+        table,
         Arc::clone(schema),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        vec![batch],
         partition,
         offset,
-        Some(config),
-        None, // iceberg_write
     )
-    .await
-    .expect("flush_batches should succeed")
-    .expect("non-empty batch yields a segment");
+    .await;
 
     let parquet_location = meta
         .parquet_location

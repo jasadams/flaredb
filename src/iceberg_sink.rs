@@ -98,6 +98,9 @@ pub const PROP_UPSERT_CONFIG: &str = "flaredb.config.upsert";
 /// omitted (they pass through unchanged). See
 /// `docs/archive/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
 pub const PROP_TS_UNITS: &str = "flaredb.ts_units";
+/// Table property recording the declared Arrow type of each column Iceberg
+/// stores as another type (`col=Type` comma list); see [`crate::iceberg_schema`].
+pub const PROP_ARROW_TYPES: &str = "flaredb.arrow_types";
 
 /// One committed Iceberg data file backing a sealed segment — the inputs a read
 /// reader needs to register it as a native-scan segment (single-copy step 2).
@@ -204,6 +207,28 @@ pub struct SegmentWriteConfig<'a> {
     pub sorted_column: Option<&'a str>,
     /// High-cardinality columns written without a dictionary (delta-encoded).
     pub no_dictionary_columns: Option<&'a [String]>,
+}
+
+/// Rolling target of a seal's data file: never roll. A sealed segment is exactly
+/// one data file (the catalog records one `parquet_location` per segment), and
+/// Iceberg's default target, 512 MiB, would split a larger segment into several.
+const SEGMENT_FILE_TARGET_SIZE: usize = usize::MAX;
+
+/// What [`IcebergSink::commit_segment_internal`] did.
+enum CommitOutcome {
+    /// This call committed the segment.
+    New(CommittedSegmentInfo),
+    /// The segment id was already committed; the file that commit wrote.
+    Existing(CommittedDataFile),
+}
+
+impl CommitOutcome {
+    fn into_new(self) -> Option<CommittedSegmentInfo> {
+        match self {
+            Self::New(info) => Some(info),
+            Self::Existing(_) => None,
+        }
+    }
 }
 
 /// The result of committing one sealed segment to Iceberg.
@@ -448,6 +473,72 @@ impl IcebergSink {
         Ok(sink)
     }
 
+    /// Open the writer's default sink: a file catalog under
+    /// `<data_dir>/iceberg_catalog` with its warehouse at `warehouse`, or at
+    /// `<data_dir>/warehouse` when none is given.
+    ///
+    /// An absolute (or relative, made absolute) local path stores table data and
+    /// metadata files on local disk. An `s3://bucket/prefix` URL stores them in
+    /// the object store `object_store` names, through the same adapter the scan
+    /// uses, while the catalog's pointers and lock stay on local disk.
+    ///
+    /// # Errors
+    /// An `s3://` warehouse without object-store configuration, or in another
+    /// bucket than the configured one; the warehouse directory cannot be
+    /// created; or [`Self::open_file_catalog`] fails.
+    pub async fn open_writer_warehouse(
+        data_dir: &std::path::Path,
+        warehouse: Option<&str>,
+        namespace: &str,
+        object_store: Option<&crate::object_storage::ObjectStorageConfig>,
+    ) -> Result<Self> {
+        let (location, file_io) = match warehouse {
+            Some(url) if url.starts_with("s3://") => {
+                let config = object_store.with_context(|| {
+                    format!(
+                        "the Iceberg warehouse '{url}' is in S3 but no S3 object store is \
+                         configured: set --s3-endpoint, --s3-bucket and the S3 credentials"
+                    )
+                })?;
+                let prefix = format!("s3://{}/", config.bucket);
+                anyhow::ensure!(
+                    url.starts_with(&prefix),
+                    "the Iceberg warehouse '{url}' is not in the configured S3 bucket '{}' \
+                     (expected '{prefix}<prefix>')",
+                    config.bucket
+                );
+                let file_io = iceberg::io::FileIOBuilder::new(Arc::new(
+                    crate::iceberg_object_store::ObjectStoreStorageFactory::new(config.clone()),
+                ))
+                .build();
+                (url.trim_end_matches('/').to_owned(), file_io)
+            }
+            local => {
+                let path =
+                    local.map_or_else(|| data_dir.join("warehouse"), std::path::PathBuf::from);
+                let path = std::path::absolute(&path)
+                    .with_context(|| format!("resolve warehouse '{}'", path.display()))?;
+                std::fs::create_dir_all(&path)
+                    .with_context(|| format!("create warehouse '{}'", path.display()))?;
+                let location = path
+                    .to_str()
+                    .with_context(|| format!("warehouse '{}' is not UTF-8", path.display()))?
+                    .to_owned();
+                let file_io =
+                    iceberg::io::FileIOBuilder::new(Arc::new(iceberg::io::LocalFsStorageFactory))
+                        .build();
+                (location, file_io)
+            }
+        };
+        Self::open_file_catalog(
+            &data_dir.join("iceberg_catalog"),
+            &location,
+            file_io,
+            namespace,
+        )
+        .await
+    }
+
     /// Called under shared maintenance before native DROP publication.
     pub fn fence_table_generation(&self, table: &str, native_uuid: &str) -> Result<()> {
         self.closed_generations
@@ -567,6 +658,9 @@ impl IcebergSink {
         // property so every read reconstructs the declared (ms) precision.
         let (normalized, ts_overrides) =
             crate::iceberg_schema::normalize_arrow_schema_for_iceberg(arrow_schema);
+        // Likewise for the scalar types Iceberg stores as another type.
+        let (normalized, type_overrides) =
+            crate::iceberg_schema::normalize_scalar_types_for_iceberg(&normalized);
         let schema = arrow_schema_to_schema_auto_assign_ids(&normalized)
             .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
         let mut table_props = self.reader_policy.to_properties();
@@ -574,6 +668,12 @@ impl IcebergSink {
             table_props.insert(
                 PROP_TS_UNITS.to_owned(),
                 crate::iceberg_schema::encode_ts_units(&ts_overrides),
+            );
+        }
+        if !type_overrides.is_empty() {
+            table_props.insert(
+                PROP_ARROW_TYPES.to_owned(),
+                crate::iceberg_schema::encode_arrow_types(&type_overrides),
             );
         }
         let creation = TableCreation::builder()
@@ -693,21 +793,49 @@ impl IcebergSink {
         &self,
         commit: SegmentCommit<'_>,
     ) -> Result<Option<CommittedSegmentInfo>> {
-        self.commit_segment_internal(commit, None).await
+        Ok(self.commit_segment_internal(commit, None).await?.into_new())
     }
     pub async fn commit_segment_with_generation(
         &self,
         commit: SegmentCommit<'_>,
         native_uuid: &str,
     ) -> Result<Option<CommittedSegmentInfo>> {
-        self.commit_segment_internal(commit, Some(native_uuid))
-            .await
+        Ok(self
+            .commit_segment_internal(commit, Some(native_uuid))
+            .await?
+            .into_new())
     }
+
+    /// Commit a sealed segment and return its one data file: the file this call
+    /// wrote, or, when the segment id was already committed (a re-seal after a
+    /// crash), the file that commit wrote, with no second commit.
+    ///
+    /// # Errors
+    /// As [`Self::commit_segment`], or the segment is not exactly one data file.
+    pub async fn commit_segment_file(
+        &self,
+        commit: SegmentCommit<'_>,
+        native_uuid: Option<&str>,
+    ) -> Result<CommittedDataFile> {
+        let segment_id = commit.segment_id.to_owned();
+        let files = match self.commit_segment_internal(commit, native_uuid).await? {
+            CommitOutcome::New(info) => info.data_files,
+            CommitOutcome::Existing(file) => vec![file],
+        };
+        let [file] = <[CommittedDataFile; 1]>::try_from(files).map_err(|files| {
+            anyhow::anyhow!(
+                "segment '{segment_id}' must be exactly one data file, got {}",
+                files.len()
+            )
+        })?;
+        Ok(file)
+    }
+
     async fn commit_segment_internal(
         &self,
         commit: SegmentCommit<'_>,
         native_uuid: Option<&str>,
-    ) -> Result<Option<CommittedSegmentInfo>> {
+    ) -> Result<CommitOutcome> {
         let _maintenance = self.maintenance.lock().await;
         if let Some(closed) = self
             .closed_generations
@@ -731,15 +859,23 @@ impl IcebergSink {
         } = commit;
         let tbl = self.ensure_table(table, arrow_schema).await?;
 
-        if snapshot_id_for_segment(&tbl, segment_id).is_some() {
-            // Already committed (re-seal / retry after a crash) — skip.
-            return Ok(None);
+        if let Some(snapshot_id) = snapshot_id_for_segment(&tbl, segment_id) {
+            // Already committed (re-seal / retry after a crash): no second commit;
+            // report the file that commit wrote.
+            let mut files = files_added_by_snapshot(&tbl, snapshot_id, segment_id).await?;
+            anyhow::ensure!(
+                files.len() == 1,
+                "segment '{segment_id}' is committed as {} data files, not one",
+                files.len()
+            );
+            return Ok(CommitOutcome::Existing(files.remove(0)));
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
-        let data_files = write_batches_as_data_files(&tbl, batches, segment_id, props)
-            .await
-            .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
+        let data_files =
+            write_batches_as_data_files(&tbl, batches, segment_id, props, SEGMENT_FILE_TARGET_SIZE)
+                .await
+                .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
         // Capture each data file's URL/size/rows BEFORE `add_data_files` consumes
         // the `Vec<DataFile>` — single-copy step 4 stores the URL as the segment's
@@ -777,13 +913,14 @@ impl IcebergSink {
             .load_table(&self.table_ident(table))
             .await
             .context("failed to reload owned table after commit")?;
-        Ok(reloaded
+        let snapshot_id = reloaded
             .metadata()
             .current_snapshot_id()
-            .map(|snapshot_id| CommittedSegmentInfo {
-                snapshot_id,
-                data_files: committed_files,
-            }))
+            .context("owned table has no snapshot after its commit")?;
+        Ok(CommitOutcome::New(CommittedSegmentInfo {
+            snapshot_id,
+            data_files: committed_files,
+        }))
     }
 
     /// The owned table's current snapshot id, if the table exists and is
@@ -1203,15 +1340,10 @@ async fn committed_files_in_table(
 
 fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
     let arrow: ArrowSchema = table.metadata().current_schema().as_ref().try_into()?;
-    let declared = table
-        .metadata()
-        .properties()
-        .get(PROP_TS_UNITS)
-        .map_or_else(
-            || arrow.clone(),
-            |units| crate::iceberg_schema::denormalize_arrow_schema(&arrow, units),
-        );
-    Ok(Arc::new(declared))
+    Ok(Arc::new(crate::iceberg_schema::declared_schema(
+        &arrow,
+        table.metadata().properties(),
+    )))
 }
 
 /// Read a committed Iceberg data file's primary-key columns (in physical row
@@ -1226,6 +1358,22 @@ pub(crate) async fn read_pk_columns_via_file_io(
     pk_cols: &[String],
 ) -> Result<Vec<RecordBatch>> {
     read_pk_columns_bounded(table, url, pk_cols, None).await
+}
+
+/// The schema of `file` with each column's type the table declares for it, so
+/// a read returns the declared Arrow type, not the type the data file stores.
+fn declared_projection(file: &ArrowSchema, declared: &ArrowSchema) -> Result<SchemaRef> {
+    let fields = file
+        .fields()
+        .iter()
+        .map(|f| {
+            let field = declared
+                .field_with_name(f.name())
+                .with_context(|| format!("column '{}' is not in the table schema", f.name()))?;
+            Ok(Arc::new(field.clone().with_nullable(f.is_nullable())))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
 pub(crate) async fn read_pk_columns_bounded(
@@ -1284,15 +1432,21 @@ pub(crate) async fn stream_pk_columns_bounded(
         })
         .collect::<Result<Vec<usize>>>()?;
     let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
+    let declared = declared_arrow_schema(table)?;
     let mut reader = builder
         .with_projection(mask)
         .build()
         .with_context(|| format!("build parquet reader for '{url}'"))?;
+    // The projection's declared schema, computed once for every batch.
+    let target = declared_projection(reader.schema(), &declared)?;
     while let Some(batch) = reader.next().await {
         if let Some(token) = &lifetime {
             token.check()?;
         }
-        consume(batch.with_context(|| format!("read PK batch from '{url}'"))?)?;
+        let batch = batch.with_context(|| format!("read PK batch from '{url}'"))?;
+        consume(crate::iceberg_schema::cast_batch_to_schema(
+            &batch, &target,
+        )?)?;
     }
     if let Some(token) = &lifetime {
         token.check()?;
@@ -1316,6 +1470,41 @@ pub fn local_tail_segments<'a, S: std::hash::BuildHasher>(
         .iter()
         .filter(|s| !committed.contains(&s.id))
         .collect()
+}
+
+/// The data files one snapshot added, read from that snapshot's own manifests
+/// (not every file of the table).
+async fn files_added_by_snapshot(
+    table: &Table,
+    snapshot_id: i64,
+    segment_id: &str,
+) -> Result<Vec<CommittedDataFile>> {
+    let snapshot = table
+        .metadata()
+        .snapshot_by_id(snapshot_id)
+        .with_context(|| format!("snapshot {snapshot_id} is absent from the table metadata"))?
+        .clone();
+    let manifests = table.manifest_list_reader(&snapshot).load().await?;
+    let mut files = Vec::new();
+    for manifest_file in manifests
+        .entries()
+        .iter()
+        .filter(|manifest| manifest.added_snapshot_id == snapshot_id && manifest.has_added_files())
+    {
+        let manifest = table.manifest_reader().read(manifest_file).await?;
+        for entry in manifest.entries() {
+            if entry.status() == iceberg::spec::ManifestStatus::Added {
+                let data_file = entry.data_file();
+                files.push(CommittedDataFile {
+                    segment_id: segment_id.to_owned(),
+                    url: data_file.file_path().to_owned(),
+                    record_count: data_file.record_count(),
+                    size_bytes: data_file.file_size_in_bytes(),
+                });
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// Find the snapshot whose summary carries `flaredb.segment_id == segment_id`.
@@ -1344,7 +1533,7 @@ fn build_segment_writer_properties(
     )
 }
 
-/// Write `batches` as one (or more) Iceberg data file(s) under the table's
+/// Write `batches` as Iceberg data file(s) under the table's
 /// warehouse location via iceberg-rust's `DataFileWriter` (which derives the
 /// `DataFile` descriptor + column stats for us).
 ///
@@ -1356,6 +1545,7 @@ async fn write_batches_as_data_files(
     batches: &[RecordBatch],
     file_prefix: &str,
     props: WriterProperties,
+    target_file_size: usize,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let location_generator =
         DefaultLocationGenerator::new(table.metadata()).context("location generator")?;
@@ -1367,8 +1557,9 @@ async fn write_batches_as_data_files(
         DefaultFileNameGenerator::new(file_prefix.to_owned(), None, DataFileFormat::Parquet);
     let parquet_writer_builder =
         ParquetWriterBuilder::new(props, table.metadata().current_schema().clone());
-    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+    let rolling = RollingFileWriterBuilder::new(
         parquet_writer_builder,
+        target_file_size,
         table.file_io().clone(),
         location_generator,
         file_name_generator,
@@ -2265,5 +2456,54 @@ mod tests {
         );
         assert!(committed.contains("events__p1__o0"));
         assert!(committed.contains("events__p2__o0"));
+    }
+
+    /// The writer rolls to a new file once a target size is passed; a seal must
+    /// never roll, or one segment would be several data files.
+    #[tokio::test]
+    async fn a_seal_never_rolls_its_data_file_however_large_the_segment() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field};
+        let (_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let table = sink.ensure_table("events", &schema).await.unwrap();
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|chunk| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from_iter_values(
+                        (0..50_000).map(|i| i64::from(chunk) * 50_000 + i),
+                    ))],
+                )
+                .unwrap()
+            })
+            .collect();
+        let props = || build_segment_writer_properties(&schema, SegmentWriteConfig::default());
+
+        // A tiny target does roll: the premise of the test.
+        let rolled = write_batches_as_data_files(&table, &batches, "rolled", props(), 1)
+            .await
+            .unwrap();
+        assert!(
+            rolled.len() > 1,
+            "a target of one byte must split the segment"
+        );
+
+        // The target a seal uses never does, so the segment stays one file.
+        let sealed = write_batches_as_data_files(
+            &table,
+            &batches,
+            "sealed",
+            props(),
+            SEGMENT_FILE_TARGET_SIZE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].record_count(), 200_000);
     }
 }

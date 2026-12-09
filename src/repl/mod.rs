@@ -59,6 +59,15 @@ pub struct IndexCaches {
     pub range: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
 }
 
+/// Where sealed data goes: the optional S3 object store and the Iceberg sink
+/// every writer seals through.
+pub struct StorageWiring {
+    /// S3 object storage configuration, when S3 is configured.
+    pub object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    /// The sink every seal commits through.
+    pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+}
+
 /// Mutable REPL state shared across command handlers.
 pub struct ReplState {
     pub ingestion_budget: Option<rust_olap::memory_budget::Budget>,
@@ -124,11 +133,9 @@ pub struct ReplState {
     /// `CREATE/DROP STARTREE INDEX` DDL handler from this single construction
     /// point so they all see the same state.
     pub iceberg_startree_registry: Arc<rust_olap::iceberg_startree::IcebergStarTreeRegistry>,
-    /// Optional owned-table Iceberg sink (Phase 3). When `Some`, sealed segments
-    /// are committed as Iceberg snapshots (best-effort, never blocking the seal).
-    /// `None` (the default) preserves the pre-Phase-3 local-only seal behavior.
-    /// Built from startup config in `main.rs` and set after construction.
-    pub iceberg_sink: Option<Arc<rust_olap::iceberg_sink::IcebergSink>>,
+    /// The Iceberg sink every writer seals through: the file catalog by default,
+    /// the REST catalog when configured. Built from startup config in `main.rs`.
+    pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
 }
 
 impl ReplState {
@@ -149,9 +156,13 @@ impl ReplState {
         health_registry: HealthRegistry,
         task_health: TaskHealthRegistry,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
-        object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+        storage: StorageWiring,
         index_caches: IndexCaches,
     ) -> Self {
+        let StorageWiring {
+            object_store_config,
+            iceberg_sink,
+        } = storage;
         let IndexCaches {
             star_tree: star_tree_cache,
             inverted: inverted_cache,
@@ -210,7 +221,7 @@ impl ReplState {
             iceberg_startree_registry: Arc::new(
                 rust_olap::iceberg_startree::IcebergStarTreeRegistry::new(),
             ),
-            iceberg_sink: None,
+            iceberg_sink,
         }
     }
 }
@@ -355,7 +366,7 @@ async fn handle_input(
             data_dir,
             table_name,
             repl_state.decoded_column_cache.as_deref(),
-            repl_state.iceberg_sink.as_ref(),
+            Some(&repl_state.iceberg_sink),
         )
         .await?;
         return Ok(false);

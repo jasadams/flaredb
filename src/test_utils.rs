@@ -68,3 +68,108 @@ pub async fn file_catalog_sink(
     .expect("open file catalog sink");
     (dir, sink)
 }
+
+/// One segment to seal through [`seal_with`]: where it goes, its rows, and
+/// optionally its sidecar indexes and Parquet write options.
+pub struct SealSpec<'a> {
+    data_dir: &'a Path,
+    table: &'a str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<RecordBatch>,
+    partition: i32,
+    offset: i64,
+    indexes: crate::ingestion::flush::SealIndexConfig<'a>,
+    write_config: crate::iceberg_sink::SegmentWriteConfig<'a>,
+}
+
+impl<'a> SealSpec<'a> {
+    /// A segment of `table` at (`partition`, `offset`) with no indexes and the
+    /// default write options.
+    pub fn new(
+        data_dir: &'a Path,
+        table: &'a str,
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        batches: Vec<RecordBatch>,
+        partition: i32,
+        offset: i64,
+    ) -> Self {
+        Self {
+            data_dir,
+            table,
+            schema,
+            batches,
+            partition,
+            offset,
+            indexes: crate::ingestion::flush::SealIndexConfig::default(),
+            write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
+        }
+    }
+
+    /// The sidecar indexes to build.
+    #[must_use]
+    pub const fn indexes(mut self, indexes: crate::ingestion::flush::SealIndexConfig<'a>) -> Self {
+        self.indexes = indexes;
+        self
+    }
+
+    /// The Parquet write options (bloom, sorted and no-dictionary columns).
+    #[must_use]
+    pub const fn write_config(
+        mut self,
+        write_config: crate::iceberg_sink::SegmentWriteConfig<'a>,
+    ) -> Self {
+        self.write_config = write_config;
+        self
+    }
+}
+
+/// Seal `spec` through the production
+/// [`seal_segment`](crate::ingestion::flush::seal_segment).
+///
+/// # Panics
+/// If the seal fails or the batches hold no rows.
+pub async fn seal_with(
+    sink: &crate::iceberg_sink::IcebergSink,
+    spec: SealSpec<'_>,
+) -> crate::catalog::SegmentMetadata {
+    let watermark =
+        crate::iceberg_sink::OffsetWatermark::new(spec.table, vec![(spec.partition, spec.offset)]);
+    crate::ingestion::flush::seal_segment(
+        sink,
+        crate::ingestion::flush::SealInput {
+            batches: spec.batches,
+            table_name: spec.table,
+            data_dir: spec.data_dir,
+            schema: spec.schema,
+            indexes: spec.indexes,
+            partition: spec.partition,
+            latest_offset: spec.offset,
+            watermark: &watermark,
+            native_uuid: None,
+            write_config: spec.write_config,
+        },
+    )
+    .await
+    .expect("seal_segment should succeed")
+    .expect("non-empty batches yield a segment")
+}
+
+/// [`seal_with`] with no sidecar indexes and default write options.
+///
+/// # Panics
+/// If the seal fails or the batches hold no rows.
+pub async fn seal_plain(
+    sink: &crate::iceberg_sink::IcebergSink,
+    data_dir: &Path,
+    table: &str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<RecordBatch>,
+    partition: i32,
+    offset: i64,
+) -> crate::catalog::SegmentMetadata {
+    seal_with(
+        sink,
+        SealSpec::new(data_dir, table, schema, batches, partition, offset),
+    )
+    .await
+}

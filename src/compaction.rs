@@ -517,25 +517,6 @@ impl BackgroundCompactionTask {
         self
     }
 
-    /// Drive the same production pass deterministically in concurrency fixtures.
-    #[cfg(test)]
-    pub(crate) fn run_test_pass(&self) {
-        let context = CompactionContext {
-            catalog: &self.catalog,
-            data_dir: &self.data_dir,
-            bitmap_registry: &self.bitmap_registry,
-            pk_index_registry: &self.pk_index_registry,
-            provider_registry: &self.provider_registry,
-            parquet_metadata_cache: &self.parquet_metadata_cache,
-            decoded_column_cache: self.decoded_column_cache.as_deref(),
-            object_store_config: self.object_store_config.as_deref(),
-            deferred_deletes: &self.deferred_deletes,
-            orphan_grace: self.orphan_grace,
-            retirement_mode: RetirementMode::Managed,
-        };
-        scan_and_compact(&context, &self.policy);
-    }
-
     /// Spawn the background scanning loop if it is not already running.
     ///
     /// The loop scans all upsert tables for compaction candidates at the

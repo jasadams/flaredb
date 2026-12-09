@@ -167,6 +167,16 @@ pub(super) fn pipeline(
             },
         }]
     });
+    // Every task seals through the file-catalog sink under `dir`, as a writer
+    // started without `--iceberg-warehouse` does.
+    let sink = Arc::new(
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                crate::iceberg_sink::IcebergSink::open_writer_warehouse(dir, None, "flaredb", None),
+            )
+        })
+        .expect("open the file-catalog sink"),
+    );
     let tasks = partitions
         .iter()
         .zip(&segments)
@@ -190,8 +200,7 @@ pub(super) fn pipeline(
                 Arc::clone(&health),
                 Arc::new(AtomicU8::new(0)),
                 Arc::clone(&bitmaps),
-                None,
-                None,
+                Arc::clone(&sink),
                 None,
                 runtime,
             )
@@ -521,11 +530,11 @@ pub(super) async fn broker_fixture() {
         Some(1999)
     );
     assert_eq!(
-        partition_rows(&catalog, dir.path(), "table_a", 0),
+        partition_rows(&catalog, "table_a", 0),
         (0..2000).collect::<Vec<i64>>()
     );
     assert_eq!(
-        partition_rows(&catalog, dir.path(), "table_b", 0),
+        partition_rows(&catalog, "table_b", 0),
         (50..2000).collect::<Vec<i64>>()
     );
     assert_eq!(old_child.len(), 1);
@@ -844,21 +853,26 @@ async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
         Some(1)
     );
     IngestionTask::flush_segment(&contexts[1]).await.unwrap();
-    let saved = Catalog::load(dir.path()).unwrap();
-    let segments = saved
-        .get_table("partitions")
+    // The restart rebuild, as `prepare_post_flush_pk` and recovery do it: the
+    // committed snapshot names each data file, whose PK columns are read back.
+    let view = contexts[0]
+        .iceberg_sink
+        .capture_committed_snapshot("partitions")
+        .await
         .unwrap()
-        .segments()
-        .iter()
-        .map(|meta| {
-            (
-                meta.id.clone(),
-                dir.path().join("tables/partitions").join(&meta.id),
-            )
-        })
-        .collect::<Vec<_>>();
+        .expect("committed table");
     let mut restored = PartitionUpsertManager::new(vec!["city".to_owned()]);
-    restored.rebuild_from_segments(&segments).unwrap();
+    for file in &view.data_files {
+        let batches = view
+            .read_pk_batches(file, &["city".to_owned()])
+            .await
+            .unwrap();
+        let segment_dir = dir.path().join("tables/partitions").join(&file.segment_id);
+        let bitmap = crate::parquet_segment::ParquetSegment::load_bitmap(&segment_dir).unwrap();
+        restored
+            .rebuild_segment_index_from_batches(&file.segment_id, &batches, bitmap.as_ref())
+            .unwrap();
+    }
     assert_eq!(restored.len(), 2);
     assert_eq!(
         restored
@@ -1098,12 +1112,7 @@ fn startup_feasibility_and_queue_counts_use_checked_exact_terms() {
     );
 }
 
-fn partition_rows(
-    catalog: &Arc<RwLock<Catalog>>,
-    dir: &std::path::Path,
-    table: &str,
-    partition: i32,
-) -> Vec<i64> {
+fn partition_rows(catalog: &Arc<RwLock<Catalog>>, table: &str, partition: i32) -> Vec<i64> {
     let ids = catalog
         .read()
         .unwrap()
@@ -1112,13 +1121,12 @@ fn partition_rows(
         .segments()
         .iter()
         .filter(|meta| meta.id.starts_with(&format!("{table}__p{partition}__o")))
-        .map(|meta| meta.id.clone())
+        .map(|meta| meta.parquet_location.clone().expect("sealed data file"))
         .collect::<Vec<_>>();
     let mut values = Vec::new();
-    for id in ids {
+    for location in ids {
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            std::fs::File::open(dir.join("tables").join(table).join(id).join("data.parquet"))
-                .unwrap(),
+            std::fs::File::open(location).unwrap(),
         )
         .unwrap()
         .build()
@@ -1189,10 +1197,7 @@ async fn failure_after_checkpoint_retains_one_durable_published_winner() {
             .len(),
         1
     );
-    assert_eq!(
-        partition_rows(&catalog, dir.path(), "published", 0),
-        vec![1]
-    );
+    assert_eq!(partition_rows(&catalog, "published", 0), vec![1]);
 }
 
 async fn immutable_oversize_broker_record_replays_at_larger_cap(
@@ -1291,10 +1296,7 @@ async fn immutable_oversize_broker_record_replays_at_larger_cap(
         OffsetCheckpoint::load(&checkpoint, topic).unwrap().get(0),
         Some(2006)
     );
-    assert_eq!(
-        partition_rows(catalog, dir, "large_replay", 0),
-        vec![1, 99, 100]
-    );
+    assert_eq!(partition_rows(catalog, "large_replay", 0), vec![1, 99, 100]);
 }
 
 async fn shutdown_during_frozen_persistence(

@@ -107,7 +107,7 @@ fn prepare_initial_validity(
     Ok(Some(bitmap))
 }
 
-/// Maximum number of attempts for `flush_batches()` (initial + retries).
+/// Maximum number of attempts for `seal_segment()` (initial + retries).
 /// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
 const MAX_FLUSH_RETRIES: u32 = 4;
 
@@ -176,12 +176,13 @@ impl IngestionStats {
 /// Shared state for the ingestion loop, bundled to keep function signatures
 /// clean (avoids `clippy::too_many_arguments`).
 /// The table's index/write config read from the catalog at flush time (star-tree,
-/// inverted, bloom, sorted, no-dictionary). Bundled so `flush_segment` reads it in
+/// inverted, bloom, range, sorted, no-dictionary). Bundled so `flush_segment` reads it in
 /// one helper call.
 struct FlushIndexConfig {
     star_tree_config: Option<crate::star_tree::StarTreeConfig>,
     inverted_index_columns: Option<Vec<String>>,
     bloom_filter_columns: Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
+    range_index_columns: Option<Vec<String>>,
     sorted_column: Option<String>,
     no_dictionary_columns: Option<Vec<String>>,
 }
@@ -239,15 +240,9 @@ struct LoopContext {
     /// in memory during upsert processing and flushed to disk alongside
     /// offset checkpoints.
     bitmap_registry: crate::bitmap_registry::BitmapRegistry,
-    /// S3 object storage configuration. When set, flushed segments are
-    /// uploaded to S3 and the local Parquet file is removed. `None` for
-    /// local-only deployments.
-    object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
-    /// Optional owned-table Iceberg sink (Phase 3). When set, each sealed
-    /// segment is committed as an Iceberg snapshot after the local catalog
-    /// commit — best-effort, never blocking the seal. `None` preserves the
-    /// pre-Phase-3 local-only behavior.
-    iceberg_sink: Option<std::sync::Arc<crate::iceberg_sink::IcebergSink>>,
+    /// The Iceberg sink every seal commits through: the one durable copy of a
+    /// sealed segment.
+    iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
     /// Optional shared index store `(object-store config, prefix)` (Phase 5c.2).
     /// When set (S3 + a configured index store), each flushed segment's validity
     /// bitmap is also published as an immutable shared version. `None` preserves
@@ -773,8 +768,7 @@ impl IngestionTask {
         health_registry: HealthRegistry,
         memory_pressure: Arc<AtomicU8>,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
-        object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
-        iceberg_sink: Option<std::sync::Arc<crate::iceberg_sink::IcebergSink>>,
+        iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
         validity_store: Option<(
             std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
             std::sync::Arc<str>,
@@ -794,14 +788,6 @@ impl IngestionTask {
             .with_context(|| format!("ingestion table '{}' missing", config.table_name))?
             .table_uuid()
             .to_owned();
-
-        // Reconcile orphaned segments from prior crashes before starting consumption.
-        {
-            let cat = catalog
-                .read()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            super::flush::reconcile_orphaned_segments(&data_dir, &config.table_name, &cat)?;
-        }
 
         let _ = start_offset;
 
@@ -854,7 +840,6 @@ impl IngestionTask {
             health_registry,
             memory_pressure,
             bitmap_registry,
-            object_store_config,
             iceberg_sink,
             validity_store,
         };
@@ -1664,6 +1649,7 @@ impl IngestionTask {
             inverted_index_columns: table
                 .and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
             bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
+            range_index_columns: table.and_then(|t| t.range_index_columns().map(<[_]>::to_vec)),
             sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
             no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
         };
@@ -1724,12 +1710,12 @@ impl IngestionTask {
             star_tree_config,
             inverted_index_columns,
             bloom_filter_columns,
+            range_index_columns,
             sorted_column,
             no_dictionary_columns,
         } = Self::read_flush_index_config(ctx)?;
 
         Self::prepare_upsert_publication(ctx, &frozen).await?;
-        let is_single_write = ctx.iceberg_sink.is_some();
         let write_config = crate::iceberg_sink::SegmentWriteConfig {
             bloom_filter_columns: bloom_filter_columns.as_deref(),
             sorted_column: sorted_column.as_deref(),
@@ -1739,34 +1725,19 @@ impl IngestionTask {
             ctx.config.topic.clone(),
             vec![(ctx.partition, latest_offset)],
         );
-        let iceberg_write = if is_single_write {
-            ctx.iceberg_sink
-                .as_deref()
-                .map(|sink| super::flush::IcebergSegmentWrite {
-                    sink,
-                    native_uuid: Some(&ctx.native_uuid),
-                    watermark: &watermark,
-                    write_config,
-                })
-        } else {
-            None
-        };
 
         let flush_start = std::time::Instant::now();
-        let segment_meta = Self::flush_batches_with_retry(
+        let segment_meta = Self::seal_with_retry(
+            ctx,
             &frozen,
-            &ctx.config.table_name,
-            &ctx.data_dir,
-            Arc::clone(&ctx.schema),
-            star_tree_config.as_ref(),
-            inverted_index_columns.as_deref(),
-            bloom_filter_columns.as_deref(),
-            sorted_column.as_deref(),
-            no_dictionary_columns.as_deref(),
-            ctx.partition,
+            super::flush::SealIndexConfig {
+                star_tree: star_tree_config.as_ref(),
+                inverted_index_columns: inverted_index_columns.as_deref(),
+                range_index_columns: range_index_columns.as_deref(),
+            },
+            &watermark,
+            write_config,
             latest_offset,
-            ctx.object_store_config.as_deref(),
-            iceberg_write,
         )
         .await;
         let flush_elapsed = flush_start.elapsed().as_secs_f64();
@@ -1777,16 +1748,8 @@ impl IngestionTask {
         let segment_meta = Self::record_flush_outcome(ctx, segment_meta)?;
 
         if let Some(meta) = segment_meta {
-            Self::finalize_after_flush(
-                ctx,
-                is_single_write,
-                &frozen,
-                meta,
-                latest_offset,
-                star_tree_config.as_ref(),
-                write_config,
-            )
-            .await?;
+            Self::finalize_committed_segment(ctx, meta, latest_offset, star_tree_config.as_ref())
+                .await?;
         }
 
         Self::record_segment_count_gauge(ctx);
@@ -1813,9 +1776,7 @@ impl IngestionTask {
     }
 
     async fn prepare_upsert_publication(ctx: &LoopContext, frozen: &[RecordBatch]) -> Result<()> {
-        let Some(sink) = ctx.iceberg_sink.as_deref() else {
-            return Ok(());
-        };
+        let sink = ctx.iceberg_sink.as_ref();
         let upsert = ctx
             .catalog
             .read()
@@ -1835,34 +1796,6 @@ impl IngestionTask {
         Ok(())
     }
 
-    /// Dispatch post-flush finalization: single-copy (M3 append-only) committed
-    /// the data inside the flush, so just do local bookkeeping; otherwise the
-    /// dual-write path does bookkeeping + the best-effort Iceberg commit.
-    #[allow(clippy::too_many_arguments)]
-    async fn finalize_after_flush(
-        ctx: &LoopContext,
-        is_single_write: bool,
-        frozen: &[RecordBatch],
-        meta: crate::catalog::SegmentMetadata,
-        latest_offset: i64,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
-    ) -> Result<()> {
-        if is_single_write {
-            Self::finalize_committed_segment(ctx, meta, latest_offset, star_tree_config).await
-        } else {
-            Self::finalize_sealed_segment(
-                ctx,
-                frozen,
-                meta,
-                latest_offset,
-                star_tree_config,
-                write_config,
-            )
-            .await
-        }
-    }
-
     /// Update the segment-count gauge after a successful flush.
     fn record_segment_count_gauge(ctx: &LoopContext) {
         // Precision loss is acceptable: segment counts won't exceed 2^52.
@@ -1876,11 +1809,11 @@ impl IngestionTask {
         }
     }
 
-    /// Single-copy (M3 append-only) post-seal finalization. The ONE write to
-    /// Iceberg already happened inside the flush (so `meta.parquet_location` is the
-    /// Iceberg data-file URL); here we only apply the local catalog/bookkeeping and
-    /// publish the star-tree config to Iceberg (5a) so a reader can learn it.
-    /// There is NO second Iceberg commit (vs `finalize_sealed_segment`).
+    /// Post-seal finalization. The seal's one Iceberg commit already happened
+    /// (so `meta.parquet_location` is the Iceberg data-file URL); here we apply
+    /// the local catalog bookkeeping and publish the star-tree and upsert
+    /// configs to Iceberg so a reader can learn them. There is no second
+    /// segment commit.
     async fn finalize_committed_segment(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
@@ -1888,19 +1821,16 @@ impl IngestionTask {
         star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
     ) -> Result<()> {
         let pk_batches = Self::prepare_post_flush_pk(ctx, &meta).await?;
-        let flushed_validity =
-            Self::post_flush_updates(ctx, meta, latest_offset, pk_batches.as_deref())?;
+        let flushed_validity = Self::post_flush_updates(ctx, meta, pk_batches.as_deref())?;
         #[cfg(test)]
         Self::inject_failure(ctx, 4)?;
         Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
         #[cfg(test)]
         Self::inject_failure(ctx, 5)?;
-        // Publish the star-tree config so a reader with no local config learns it (5a). The
-        // data is already in Iceberg (the single write happened in the flush), so
-        // unlike `maybe_commit_to_iceberg` there is no segment commit here.
-        if let Some(sink) = ctx.iceberg_sink.as_deref()
-            && let Some(config) = star_tree_config
-            && let Err(e) = sink
+        // Publish the star-tree config so a reader with no local config learns it.
+        if let Some(config) = star_tree_config
+            && let Err(e) = ctx
+                .iceberg_sink
                 .set_table_star_tree_config(&ctx.config.table_name, config)
                 .await
         {
@@ -1911,60 +1841,6 @@ impl IngestionTask {
             );
         }
         // Publish the upsert config too (so a reader's append-only gate works).
-        Self::maybe_publish_upsert_config(ctx).await;
-        #[cfg(test)]
-        Self::inject_failure(ctx, 6)?;
-        Self::complete_flush(ctx, latest_offset)?;
-        #[cfg(test)]
-        Self::inject_failure(ctx, 7)?;
-        Ok(())
-    }
-
-    /// Post-seal finalization: apply local catalog updates + shared validity, then
-    /// commit the sealed segment to the owned Iceberg sink. Extracted from
-    /// `flush_segment` so each stays a cohesive unit.
-    async fn finalize_sealed_segment(
-        ctx: &LoopContext,
-        frozen: &[RecordBatch],
-        meta: crate::catalog::SegmentMetadata,
-        latest_offset: i64,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
-    ) -> Result<()> {
-        let segment_id = meta.id.clone();
-        let pk_batches = Self::prepare_post_flush_pk(ctx, &meta).await?;
-        let flushed_validity =
-            Self::post_flush_updates(ctx, meta, latest_offset, pk_batches.as_deref())?;
-        #[cfg(test)]
-        Self::inject_failure(ctx, 4)?;
-        Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
-        #[cfg(test)]
-        Self::inject_failure(ctx, 5)?;
-        // Phase 3: after the local catalog commit, commit the sealed segment to
-        // the owned Iceberg sink (best-effort — never fails the seal).
-        let watermark = crate::iceberg_sink::OffsetWatermark::new(
-            ctx.config.topic.clone(),
-            vec![(ctx.partition, latest_offset)],
-        );
-        if let Some(first) = frozen.first() {
-            // Use the post-capture schema after dictionary casts and invalid-row removal.
-            let arrow_schema = first.schema();
-            Self::maybe_commit_to_iceberg(
-                ctx.iceberg_sink.as_deref(),
-                crate::iceberg_sink::SegmentCommit {
-                    table: &ctx.config.table_name,
-                    arrow_schema: arrow_schema.as_ref(),
-                    batches: frozen,
-                    segment_id: &segment_id,
-                    watermark: &watermark,
-                    schema_id: 0,
-                    write_config,
-                },
-                Some(&ctx.native_uuid),
-                star_tree_config,
-            )
-            .await;
-        }
         Self::maybe_publish_upsert_config(ctx).await;
         #[cfg(test)]
         Self::inject_failure(ctx, 6)?;
@@ -2007,9 +1883,7 @@ impl IngestionTask {
     /// Best-effort + idempotent (skips when unchanged); mirrors the star-tree
     /// config publish. No-op for append-only tables / when no sink is configured.
     async fn maybe_publish_upsert_config(ctx: &LoopContext) {
-        let Some(sink) = ctx.iceberg_sink.as_deref() else {
-            return;
-        };
+        let sink = ctx.iceberg_sink.as_ref();
         let upsert_cfg = ctx.catalog.read().ok().and_then(|cat| {
             cat.get_table(&ctx.config.table_name)
                 .and_then(|t| t.upsert_config().cloned())
@@ -2023,71 +1897,6 @@ impl IngestionTask {
                 table = %ctx.config.table_name,
                 error = %format!("{e:#}"),
                 "failed to publish upsert config to Iceberg (a reader with no local config may not see it)",
-            );
-        }
-    }
-
-    /// Best-effort (Phase 3): commit the just-sealed segment to the owned
-    /// Iceberg sink, if one is configured.
-    ///
-    /// Runs AFTER the local catalog commit, so a sink failure can never block or
-    /// fail the seal — the segment is already durable and queryable locally; a
-    /// missing Iceberg commit is reconciled later. Idempotent on the segment id.
-    ///
-    /// Takes its inputs explicitly (rather than a `LoopContext`) so the seal→sink
-    /// path is directly testable without standing up a full ingestion loop.
-    async fn maybe_commit_to_iceberg(
-        sink: Option<&crate::iceberg_sink::IcebergSink>,
-        commit: crate::iceberg_sink::SegmentCommit<'_>,
-        native_uuid: Option<&str>,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-    ) {
-        let Some(sink) = sink else {
-            return;
-        };
-        if commit.batches.is_empty() {
-            return;
-        }
-        let table_name = commit.table;
-        let segment_id = commit.segment_id;
-        let result = if let Some(uuid) = native_uuid {
-            sink.commit_segment_with_generation(commit, uuid).await
-        } else {
-            sink.commit_segment(commit).await
-        };
-
-        match &result {
-            Ok(Some(info)) => tracing::info!(
-                table = %table_name,
-                segment = %segment_id,
-                snapshot_id = info.snapshot_id,
-                "committed sealed segment to Iceberg sink",
-            ),
-            Ok(None) => tracing::debug!(
-                table = %table_name,
-                segment = %segment_id,
-                "sealed segment already in Iceberg sink (idempotent skip)",
-            ),
-            Err(e) => tracing::warn!(
-                table = %table_name,
-                segment = %segment_id,
-                error = %format!("{e:#}"),
-                "Iceberg sink commit failed; segment remains locally sealed, will reconcile",
-            ),
-        }
-
-        // Phase 5a: publish the table's star-tree config to Iceberg table
-        // properties so a reader with no local config can learn it. Only on a
-        // successful commit (the owned table exists); idempotent (no-op when
-        // unchanged), so this is a rare extra commit, not one per seal.
-        if result.is_ok()
-            && let Some(config) = star_tree_config
-            && let Err(e) = sink.set_table_star_tree_config(table_name, config).await
-        {
-            tracing::warn!(
-                table = %table_name,
-                error = %format!("{e:#}"),
-                "failed to publish star-tree config to Iceberg (a reader with no local config may not see it)",
             );
         }
     }
@@ -2112,7 +1921,7 @@ impl IngestionTask {
         let data_dir = ctx.data_dir.clone();
         let table = ctx.config.table_name.clone();
         let native_uuid = ctx.native_uuid.clone();
-        let sink = ctx.iceberg_sink.clone();
+        let sink = Arc::clone(&ctx.iceberg_sink);
         let store_cfg = Arc::clone(store_cfg);
         let prefix = Arc::clone(prefix);
         let flushed_validity = flushed_validity.to_vec();
@@ -2128,17 +1937,13 @@ impl IngestionTask {
                 current.table_uuid() == native_uuid,
                 "validity publication generation has been dropped"
             );
-            let gate = sink.as_ref().map(|sink| sink.maintenance_gate());
-            let _maintenance = gate.as_ref().map(|gate| runtime.block_on(gate.lock()));
-            let shared_uuid = if let Some(sink) = &sink {
-                runtime
-                    .block_on(sink.load_owned_table(&table))?
-                    .metadata()
-                    .uuid()
-                    .to_string()
-            } else {
-                native_uuid.clone()
-            };
+            let gate = sink.maintenance_gate();
+            let _maintenance = runtime.block_on(gate.lock());
+            let shared_uuid = runtime
+                .block_on(sink.load_owned_table(&table))?
+                .metadata()
+                .uuid()
+                .to_string();
             for (segment, bitmap) in flushed_validity {
                 let qualified = crate::owned_recovery::persist_validity_binding(
                     &data_dir,
@@ -2170,11 +1975,9 @@ impl IngestionTask {
         // the sealed files. This storage barrier runs outside publication.
         let table_dir = ctx.data_dir.join("tables").join(&ctx.config.table_name);
         let segment_dir = table_dir.join(&meta.id);
-        if segment_dir.exists() {
-            std::fs::File::open(&segment_dir)?.sync_all()?;
-            std::fs::File::open(&table_dir)?.sync_all()?;
-            std::fs::File::open(ctx.data_dir.join("tables"))?.sync_all()?;
-        }
+        std::fs::File::open(&segment_dir)?.sync_all()?;
+        std::fs::File::open(&table_dir)?.sync_all()?;
+        std::fs::File::open(ctx.data_dir.join("tables"))?.sync_all()?;
         if ctx.upsert_manager.is_none() {
             return Ok(None);
         }
@@ -2187,48 +1990,17 @@ impl IngestionTask {
             .context("upsert configuration disappeared during seal")?
             .primary_key_columns
             .clone();
-        let path = ctx
-            .data_dir
-            .join("tables")
-            .join(&ctx.config.table_name)
-            .join(&meta.id)
-            .join("data.parquet");
-        let batches = if path.exists() {
-            tokio::task::spawn_blocking(move || -> Result<Vec<RecordBatch>> {
-                let file = std::fs::File::open(path)?;
-                let reader =
-                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
-                        .build()?;
-                reader
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(Into::into)
-            })
-            .await
-            .context("PK storage reader failed")??
-        } else if let Some(sink) = ctx.iceberg_sink.as_deref() {
-            let view = sink
-                .capture_committed_snapshot(&ctx.config.table_name)
-                .await?
-                .context("committed table missing during PK publication")?;
-            let file = view
-                .data_files
-                .iter()
-                .find(|file| file.segment_id == meta.id)
-                .context("sealed segment missing from committed generation")?;
-            view.read_pk_batches(file, &columns).await?
-        } else {
-            let url = meta
-                .parquet_location
-                .as_ref()
-                .context("sealed segment has no physical data location")?;
-            let config = ctx
-                .object_store_config
-                .as_ref()
-                .context("object storage configuration missing")?;
-            crate::object_storage::read_record_batches(config, url, Some(&columns))
-                .await?
-                .1
-        };
+        let view = ctx
+            .iceberg_sink
+            .capture_committed_snapshot(&ctx.config.table_name)
+            .await?
+            .context("committed table missing during PK publication")?;
+        let file = view
+            .data_files
+            .iter()
+            .find(|file| file.segment_id == meta.id)
+            .context("sealed segment missing from committed generation")?;
+        let batches = view.read_pk_batches(file, &columns).await?;
         Ok(Some(batches))
     }
 
@@ -2238,7 +2010,6 @@ impl IngestionTask {
     fn post_flush_updates(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
-        _latest_offset: i64,
         pk_batches: Option<&[RecordBatch]>,
     ) -> Result<Vec<(String, roaring::RoaringBitmap)>> {
         let _publication = ctx
@@ -2250,15 +2021,6 @@ impl IngestionTask {
         ctx.table_provider
             .stage_flush_unfenced(ctx.mutable_segment.as_ref(), &new_segment_id)?;
         let flushed_row_count = meta.row_count;
-        // Whether this segment's Parquet lives in object storage (M2 `tables/…`
-        // or M3 Iceberg). Object-store seals write NO local data.parquet, so the
-        // PK rebuild below streams the PK columns from object storage. See
-        // `flush_batches`.
-        let is_s3_backed = meta.parquet_location.is_some();
-        // The object-store URL (M2 `tables/…` or M3 Iceberg). Captured before
-        // `meta` is moved into the catalog — the PK index is rebuilt by re-reading
-        // PK columns from here (no local Parquet exists on either path).
-
         // Admission sees flush membership, validity and hot removal as one
         // manager-serialized publication, using compaction's lock order.
         let mut publication_manager = ctx
@@ -2353,79 +2115,45 @@ impl IngestionTask {
             Vec::new()
         };
 
-        // Keep the manager through bitmap checkpoint publication; the remaining
-        // cleanup only removes a stale local copy and cannot change visibility.
+        // Keep the manager through bitmap checkpoint publication.
         drop(publication_manager);
-
-        // Object-store seals (M2 `tables/…` and M3 Iceberg) write NO local
-        // data.parquet — the data is PUT/committed straight to object storage and
-        // every index builds from the in-memory batch. There is therefore nothing
-        // to remove here. This guarded cleanup remains as a defensive sweep for a
-        // pre-FLA-125 leftover (e.g. a segment dir staged by an older binary);
-        // best-effort — a leftover local file only wastes disk and must never halt
-        // ingestion.
-        if is_s3_backed {
-            let parquet_path = ctx
-                .data_dir
-                .join("tables")
-                .join(&ctx.config.table_name)
-                .join(&new_segment_id)
-                .join("data.parquet");
-            if parquet_path.exists()
-                && let Err(e) = std::fs::remove_file(&parquet_path)
-            {
-                tracing::warn!(
-                    table = ctx.config.table_name,
-                    segment_id = %new_segment_id,
-                    "uploaded segment to S3 but failed to remove stale local copy {}: {e}",
-                    parquet_path.display(),
-                );
-            }
-        }
 
         Ok(flushed_validity)
     }
 
-    /// Attempt to flush frozen batches with exponential backoff.
+    /// Seal the frozen batches with exponential backoff.
     ///
     /// Retries up to [`MAX_FLUSH_RETRIES`] times. On transient failures the
     /// frozen data is retained (it is passed by reference), so each retry
-    /// operates on the same batches. Returns the last error wrapped with
-    /// context if all attempts fail.
-    #[allow(clippy::too_many_arguments)]
-    async fn flush_batches_with_retry(
+    /// operates on the same batches; a retry after a successful commit finds the
+    /// segment already committed and commits nothing again. Returns the last
+    /// error wrapped with context if all attempts fail.
+    async fn seal_with_retry(
+        ctx: &LoopContext,
         frozen: &[RecordBatch],
-        table_name: &str,
-        data_dir: &std::path::Path,
-        schema: SchemaRef,
-        star_tree_config: Option<&crate::star_tree::StarTreeConfig>,
-        inverted_index_columns: Option<&[String]>,
-        bloom_filter_columns: Option<&[crate::catalog::BloomFilterColumnConfig]>,
-        sorted_column: Option<&str>,
-        no_dictionary_columns: Option<&[String]>,
-        partition: i32,
+        indexes: super::flush::SealIndexConfig<'_>,
+        watermark: &crate::iceberg_sink::OffsetWatermark,
+        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
         latest_offset: i64,
-        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-        iceberg_write: Option<super::flush::IcebergSegmentWrite<'_>>,
     ) -> Result<Option<crate::catalog::SegmentMetadata>> {
+        let table_name = ctx.config.table_name.as_str();
         let mut last_error = None;
 
         for attempt in 0..MAX_FLUSH_RETRIES {
-            match super::flush::flush_batches(
-                frozen.to_vec(),
-                table_name,
-                data_dir,
-                Arc::clone(&schema),
-                star_tree_config,
-                inverted_index_columns,
-                bloom_filter_columns,
-                None,
-                sorted_column,
-                no_dictionary_columns,
-                partition,
-                latest_offset,
-                object_store_config,
-                iceberg_write,
+            match super::flush::seal_segment(
+                &ctx.iceberg_sink,
+                super::flush::SealInput {
+                    batches: frozen.to_vec(),
+                    table_name,
+                    data_dir: &ctx.data_dir,
+                    schema: Arc::clone(&ctx.schema),
+                    indexes,
+                    partition: ctx.partition,
+                    latest_offset,
+                    watermark,
+                    native_uuid: Some(&ctx.native_uuid),
+                    write_config,
+                },
             )
             .await
             {
@@ -2777,154 +2505,5 @@ mod tests {
     #[ignore = "requires isolated Redpanda through testcontainers (Podman/Docker)"]
     async fn multi_partition_ingestion_consumes_all_partitions() {
         acceptance::broker_fixture().await;
-    }
-
-    /// Phase 3 (container-free): the exact seal→sink helper `flush_segment`
-    /// invokes commits the sealed segment to an Iceberg catalog, stamped with the
-    /// offset watermark, and is idempotent.
-    ///
-    /// Uses an in-process `MemoryCatalog` (in-memory `FileIO`) so it runs in the
-    /// normal suite — no podman/MinIO. This closes the seal→sink integration gap
-    /// without a live Kafka loop: it drives the real `maybe_commit_to_iceberg`
-    /// end-to-end (write data file → `fast_append` → readback).
-    #[tokio::test]
-    async fn maybe_commit_to_iceberg_commits_sealed_segment_to_memory_catalog() {
-        use std::collections::HashMap;
-
-        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
-        use futures::TryStreamExt as _;
-        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-        use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
-
-        use crate::iceberg_sink::{IcebergSink, PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID};
-
-        // In-process Iceberg catalog (default `MemoryStorageFactory` → in-memory
-        // `FileIO`); the warehouse path is just a key prefix.
-        let tmp = tempfile::tempdir().expect("tmp");
-        let warehouse = tmp.path().to_str().expect("utf8 path").to_owned();
-        let memcat: Arc<dyn Catalog> = Arc::new(
-            MemoryCatalogBuilder::default()
-                .load(
-                    "owned",
-                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), warehouse)]),
-                )
-                .await
-                .expect("memory catalog"),
-        );
-        let sink = IcebergSink::with_catalog(Arc::clone(&memcat), "flaredb");
-
-        // A sealed segment's captured batch (post-capture schema).
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("country", DataType::Utf8, true),
-            Field::new("v", DataType::Int64, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec!["US", "DE", "US"])) as ArrayRef,
-                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
-            ],
-        )
-        .expect("batch");
-        let frozen = vec![batch];
-        let frozen_schema = frozen[0].schema();
-        let segment_id = "events__p0__o7";
-        let cfg = crate::star_tree::config::StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned()],
-            metric_aggregations: vec![crate::star_tree::config::MetricAggregation {
-                column: "v".to_owned(),
-                functions: vec![crate::star_tree::config::AggregationFunction::Sum],
-            }],
-            max_leaf_records: 1,
-        };
-
-        // Drive the EXACT helper `flush_segment` calls after the local commit,
-        // passing the star-tree config so the Phase-5a auto-publish fires.
-        let watermark = crate::iceberg_sink::OffsetWatermark::new("events", vec![(0, 7)]);
-        IngestionTask::maybe_commit_to_iceberg(
-            Some(&sink),
-            crate::iceberg_sink::SegmentCommit {
-                table: "events",
-                arrow_schema: frozen_schema.as_ref(),
-                batches: &frozen,
-                segment_id,
-                watermark: &watermark,
-                schema_id: 0,
-                write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
-            },
-            None,
-            Some(&cfg),
-        )
-        .await;
-
-        // Phase 5a: the config was published to the table property (so a reader
-        // can learn it).
-        assert_eq!(
-            sink.get_table_star_tree_config("events").await,
-            Some(cfg),
-            "the star-tree config must be published to Iceberg table properties"
-        );
-
-        // The segment was committed with the watermark + segment id in the summary.
-        let ident = TableIdent::new(
-            NamespaceIdent::new("flaredb".to_owned()),
-            "events".to_owned(),
-        );
-        let table = memcat.load_table(&ident).await.expect("committed table");
-        let snap = table
-            .metadata()
-            .snapshots()
-            .find(|s| {
-                s.summary().additional_properties.get(PROP_SEGMENT_ID)
-                    == Some(&segment_id.to_owned())
-            })
-            .expect("a snapshot for the sealed segment");
-        assert_eq!(
-            snap.summary().additional_properties.get(PROP_KAFKA_OFFSETS),
-            Some(&"events:0=7".to_owned()),
-            "the snapshot must carry the offset watermark"
-        );
-
-        // Idempotent: re-committing the same segment id adds no new snapshot.
-        IngestionTask::maybe_commit_to_iceberg(
-            Some(&sink),
-            crate::iceberg_sink::SegmentCommit {
-                table: "events",
-                arrow_schema: frozen_schema.as_ref(),
-                batches: &frozen,
-                segment_id,
-                watermark: &watermark,
-                schema_id: 0,
-                write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
-            },
-            None,
-            None,
-        )
-        .await;
-        let reloaded = memcat.load_table(&ident).await.expect("reload");
-        let count = reloaded
-            .metadata()
-            .snapshots()
-            .filter(|s| {
-                s.summary().additional_properties.get(PROP_SEGMENT_ID)
-                    == Some(&segment_id.to_owned())
-            })
-            .count();
-        assert_eq!(
-            count, 1,
-            "re-committing the same segment id must be a no-op"
-        );
-
-        // The sealed rows are readable back from the Iceberg commit.
-        let scan = reloaded.scan().build().expect("scan");
-        let batches: Vec<RecordBatch> = scan
-            .to_arrow()
-            .await
-            .expect("to_arrow")
-            .try_collect()
-            .await
-            .expect("collect");
-        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(rows, 3, "all sealed rows must be readable from Iceberg");
     }
 }

@@ -2459,25 +2459,18 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         .unwrap()
         .star_tree_config()
         .cloned();
-    let metadata = rust_olap::ingestion::flush::flush_batches(
-        captured.to_vec(),
-        "events",
-        &h.tmp_dir.path().join("data"),
-        schema,
-        config.as_ref(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        offset,
-        None,
-        None, // iceberg_write
+    let data_dir = h.tmp_dir.path().join("data");
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let metadata = common::seal_with(
+        &sink,
+        common::SealSpec::new(&data_dir, "events", schema, captured.to_vec(), 0, offset).indexes(
+            rust_olap::ingestion::flush::SealIndexConfig {
+                star_tree: config.as_ref(),
+                ..Default::default()
+            },
+        ),
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
     {
         let _publication = provider.publication_fence().lock().unwrap();
         provider.stage_flush_unfenced(source, &metadata.id).unwrap();

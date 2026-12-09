@@ -17,6 +17,13 @@
 //!   writer AND a reader with no local config.
 //!
 //! Design: `docs/archive/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
+//!
+//! The same boundary bridges the scalar types Iceberg does not store as declared:
+//! `Int8`/`Int16`/`UInt8`/`UInt16` are stored as `int`, `UInt32` as `long`,
+//! `UInt64` as `decimal(20,0)` and `Date64` as `date`, each the nearest lossless
+//! Iceberg type. The declared Arrow type of every such column is recorded in the
+//! [`PROP_ARROW_TYPES`](crate::iceberg_sink::PROP_ARROW_TYPES) table property, so
+//! reads return the declared type.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +32,9 @@ use anyhow::{Context, Result};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
+
+/// Precision of the `decimal` that stores a `UInt64` (`u64::MAX` has 20 digits).
+const UINT64_DECIMAL_PRECISION: u8 = 20;
 
 /// The single timestamp precision Iceberg uses for FlareDB-downgraded columns.
 const ICEBERG_TS_UNIT: TimeUnit = TimeUnit::Microsecond;
@@ -85,6 +95,129 @@ pub fn normalize_arrow_schema_for_iceberg(
         ArrowSchema::new(fields).with_metadata(schema.metadata().clone()),
         overrides,
     )
+}
+
+/// The Iceberg storage type for a declared type Iceberg does not store as
+/// declared, or `None` when the type is stored as itself.
+const fn iceberg_storage_type(declared: &DataType) -> Option<DataType> {
+    match declared {
+        DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16 => {
+            Some(DataType::Int32)
+        }
+        DataType::UInt32 => Some(DataType::Int64),
+        DataType::UInt64 => Some(DataType::Decimal128(UINT64_DECIMAL_PRECISION, 0)),
+        DataType::Date64 => Some(DataType::Date32),
+        _ => None,
+    }
+}
+
+/// Normalize the scalar types Iceberg stores differently (see the module docs).
+///
+/// Returns the schema with each such column rewritten to its Iceberg storage
+/// type (name, nullability and metadata kept) and the `(column, declared type)`
+/// list to record in the `flaredb.arrow_types` property (empty when nothing was
+/// rewritten).
+#[must_use]
+pub fn normalize_scalar_types_for_iceberg(
+    schema: &ArrowSchema,
+) -> (ArrowSchema, Vec<(String, DataType)>) {
+    let mut overrides = Vec::new();
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            if let Some(storage) = iceberg_storage_type(f.data_type()) {
+                overrides.push((f.name().clone(), f.data_type().clone()));
+                return Arc::new(
+                    Field::new(f.name(), storage, f.is_nullable())
+                        .with_metadata(f.metadata().clone()),
+                );
+            }
+            f.clone()
+        })
+        .collect();
+    (
+        ArrowSchema::new(fields).with_metadata(schema.metadata().clone()),
+        overrides,
+    )
+}
+
+/// The declared types [`encode_arrow_types`] can record: exactly the types
+/// [`iceberg_storage_type`] rewrites.
+fn parse_declared_type(token: &str) -> Option<DataType> {
+    match token {
+        "Int8" => Some(DataType::Int8),
+        "Int16" => Some(DataType::Int16),
+        "UInt8" => Some(DataType::UInt8),
+        "UInt16" => Some(DataType::UInt16),
+        "UInt32" => Some(DataType::UInt32),
+        "UInt64" => Some(DataType::UInt64),
+        "Date64" => Some(DataType::Date64),
+        _ => None,
+    }
+}
+
+/// Encode declared-type overrides for the `flaredb.arrow_types` table property
+/// (`col=Type` comma list, e.g. `region=Int16,huge=UInt64`).
+#[must_use]
+pub fn encode_arrow_types(overrides: &[(String, DataType)]) -> String {
+    overrides
+        .iter()
+        .map(|(col, declared)| format!("{col}={declared}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Decode a `flaredb.arrow_types` property into a `column → declared type` map.
+/// Malformed entries are skipped (the property is FlareDB-written).
+#[must_use]
+pub fn decode_arrow_types(encoded: &str) -> HashMap<String, DataType> {
+    encoded
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|entry| {
+            let (col, declared) = entry.rsplit_once('=')?;
+            Some((col.to_owned(), parse_declared_type(declared)?))
+        })
+        .collect()
+}
+
+/// Reconstruct `FlareDB`'s declared schema from an Iceberg-derived schema.
+///
+/// Uses the table's properties: restores timestamp units (`flaredb.ts_units`)
+/// and the declared scalar types (`flaredb.arrow_types`). Every other column
+/// passes through unchanged.
+#[must_use]
+pub fn declared_schema<S: std::hash::BuildHasher>(
+    schema: &ArrowSchema,
+    properties: &HashMap<String, String, S>,
+) -> ArrowSchema {
+    let with_units = properties
+        .get(crate::iceberg_sink::PROP_TS_UNITS)
+        .map_or_else(
+            || schema.clone(),
+            |units| denormalize_arrow_schema(schema, units),
+        );
+    let Some(encoded) = properties.get(crate::iceberg_sink::PROP_ARROW_TYPES) else {
+        return with_units;
+    };
+    let types = decode_arrow_types(encoded);
+    let fields: Vec<Arc<Field>> = with_units
+        .fields()
+        .iter()
+        .map(|f| {
+            types.get(f.name()).map_or_else(
+                || f.clone(),
+                |declared| {
+                    Arc::new(
+                        Field::new(f.name(), declared.clone(), f.is_nullable())
+                            .with_metadata(f.metadata().clone()),
+                    )
+                },
+            )
+        })
+        .collect();
+    ArrowSchema::new(fields).with_metadata(with_units.metadata().clone())
 }
 
 /// Encode timestamp-unit overrides for the `flaredb.ts_units` table property

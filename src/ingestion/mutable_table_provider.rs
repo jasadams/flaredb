@@ -1509,25 +1509,17 @@ mod tests {
             .unwrap(),
         );
         let (captured, offset) = source.freeze_capture().unwrap();
-        let meta = crate::ingestion::flush::flush_batches(
-            captured.to_vec(),
-            "cities",
+        let (_warehouse, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let meta = crate::test_utils::seal_plain(
+            &sink,
             tmp.path(),
+            "cities",
             schema,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            captured.to_vec(),
             0,
             offset,
-            None,
-            None, // iceberg_write
         )
-        .await
-        .unwrap()
-        .unwrap();
+        .await;
         {
             let _publication = provider.publication_fence().lock().unwrap();
             provider.stage_flush_unfenced(&source, &meta.id).unwrap();
@@ -1980,25 +1972,17 @@ mod tests {
         );
 
         // 2. Durable Parquet write for the new immutable segment.
-        let new_meta = crate::ingestion::flush::flush_batches(
-            frozen.to_vec(),
-            table_name,
+        let (_warehouse, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let new_meta = crate::test_utils::seal_plain(
+            &sink,
             &data_dir,
+            table_name,
             Arc::clone(&schema),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            frozen.to_vec(),
             0,
             latest_offset,
-            None,
-            None, // iceberg_write
         )
-        .await
-        .expect("flush_batches should succeed")
-        .expect("flush should produce segment metadata");
+        .await;
 
         // Still must not have dropped (durability invariant — drop comes last).
         let at_parquet = count_via_scan(&provider, table_name).await;
