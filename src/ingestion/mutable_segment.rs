@@ -301,13 +301,13 @@ const fn is_string_type(data_type: &DataType) -> bool {
 
 /// The batch with every `Utf8View` column as `Utf8`, the form the dictionary
 /// columns ingest. A batch without such a column is returned as is.
-fn normalize_string_views(batch: &RecordBatch) -> Result<RecordBatch> {
+fn normalize_string_views(batch: RecordBatch) -> Result<RecordBatch> {
     if !batch
         .columns()
         .iter()
         .any(|column| column.data_type() == &DataType::Utf8View)
     {
-        return Ok(batch.clone());
+        return Ok(batch);
     }
     let columns = batch
         .columns()
@@ -2299,7 +2299,7 @@ impl MutableSegment {
             .map_err(|_| anyhow::anyhow!("mutable destructive publication epoch exhausted"))
     }
     pub(crate) fn required_append_peak(&self, batch: &RecordBatch) -> Result<usize> {
-        let batch = &normalize_string_views(batch)?;
+        let batch = &normalize_string_views(batch.clone())?;
         let buffer = self
             .buffer
             .read()
@@ -2707,7 +2707,7 @@ impl MutableSegment {
             batch.schema().fields() == self.schema.fields(),
             "append schema mismatch"
         );
-        let batch = normalize_string_views(&batch)?;
+        let batch = normalize_string_views(batch)?;
         let buffer = self
             .buffer
             .read()
