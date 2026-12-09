@@ -124,11 +124,9 @@ pub struct ReplState {
     /// `CREATE/DROP STARTREE INDEX` DDL handler from this single construction
     /// point so they all see the same state.
     pub iceberg_startree_registry: Arc<rust_olap::iceberg_startree::IcebergStarTreeRegistry>,
-    /// Optional owned-table Iceberg sink (Phase 3). When `Some`, sealed segments
-    /// are committed as Iceberg snapshots (best-effort, never blocking the seal).
-    /// `None` (the default) preserves the pre-Phase-3 local-only seal behavior.
-    /// Built from startup config in `main.rs` and set after construction.
-    pub iceberg_sink: Option<Arc<rust_olap::iceberg_sink::IcebergSink>>,
+    /// The Iceberg sink every writer seals through: the file catalog by default,
+    /// the REST catalog when configured. Built from startup config in `main.rs`.
+    pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
 }
 
 impl ReplState {
@@ -150,6 +148,7 @@ impl ReplState {
         task_health: TaskHealthRegistry,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
         object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+        iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
         index_caches: IndexCaches,
     ) -> Self {
         let IndexCaches {
@@ -210,7 +209,7 @@ impl ReplState {
             iceberg_startree_registry: Arc::new(
                 rust_olap::iceberg_startree::IcebergStarTreeRegistry::new(),
             ),
-            iceberg_sink: None,
+            iceberg_sink,
         }
     }
 }
@@ -355,7 +354,7 @@ async fn handle_input(
             data_dir,
             table_name,
             repl_state.decoded_column_cache.as_deref(),
-            repl_state.iceberg_sink.as_ref(),
+            Some(&repl_state.iceberg_sink),
         )
         .await?;
         return Ok(false);

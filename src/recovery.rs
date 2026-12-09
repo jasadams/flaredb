@@ -460,20 +460,17 @@ fn shared_validity_namespace(
             return Ok(table_name.to_owned());
         }
         let native_uuid = table.table_uuid().to_owned();
-        let shared_uuid = if let Some(sink) = &repl_state.iceberg_sink {
-            let gate = sink.maintenance_gate();
-            let runtime = tokio::runtime::Handle::current();
-            let _maintenance = runtime.block_on(gate.lock());
-            let ident = iceberg::TableIdent::new(sink.namespace().clone(), table_name.to_owned());
-            if runtime.block_on(sink.catalog().table_exists(&ident))? {
-                runtime
-                    .block_on(sink.load_owned_table(table_name))?
-                    .metadata()
-                    .uuid()
-                    .to_string()
-            } else {
-                native_uuid
-            }
+        let sink = &repl_state.iceberg_sink;
+        let gate = sink.maintenance_gate();
+        let runtime = tokio::runtime::Handle::current();
+        let _maintenance = runtime.block_on(gate.lock());
+        let ident = iceberg::TableIdent::new(sink.namespace().clone(), table_name.to_owned());
+        let shared_uuid = if runtime.block_on(sink.catalog().table_exists(&ident))? {
+            runtime
+                .block_on(sink.load_owned_table(table_name))?
+                .metadata()
+                .uuid()
+                .to_string()
         } else {
             native_uuid
         };
@@ -573,13 +570,10 @@ pub fn start_ingestion_pipeline(
     // been reconciled. This also closes crashes between sink commit and local
     // catalog/validity publication. Existing local tails remain independently
     // present and their valid rows are applied after the committed history.
-    let committed = if let Some(sink) = repl_state.iceberg_sink.as_ref() {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(sink.capture_committed_snapshot(table_name))
-        })?
-    } else {
-        None
-    };
+    let sink = &repl_state.iceberg_sink;
+    let committed = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(sink.capture_committed_snapshot(table_name))
+    })?;
     let mut recovered_manager = None;
     let mut recovered_validity_ids = std::collections::HashSet::new();
     if let Some(view) = committed.as_ref() {
@@ -1157,8 +1151,7 @@ pub fn start_ingestion_pipeline(
             Arc::clone(&repl_state.health_registry),
             Arc::clone(&repl_state.memory_pressure_flag),
             Arc::clone(&repl_state.bitmap_registry),
-            repl_state.object_store_config.clone(),
-            repl_state.iceberg_sink.clone(),
+            Arc::clone(&repl_state.iceberg_sink),
             validity_store.clone(),
             repl_state
                 .ingestion_runtime

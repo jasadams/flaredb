@@ -183,6 +183,17 @@ async fn main() -> Result<()> {
         .with_object_store_config(object_store_config.clone())
         .with_recovery_registry(Arc::clone(&recovery_registry));
 
+    // Every writer seals through an Iceberg sink: the file catalog by default,
+    // the REST catalog when `--iceberg-sink-uri` is set. Fail loudly if
+    // half-configured (no degraded mode).
+    let iceberg_sink = build_iceberg_sink(
+        &cli,
+        &data_dir,
+        object_store_config.as_deref(),
+        &reader_policy,
+    )
+    .await?;
+
     let mut repl_state = ReplState::new(
         &catalog_arc,
         &data_dir,
@@ -190,6 +201,7 @@ async fn main() -> Result<()> {
         Arc::clone(&task_health),
         Arc::clone(&parquet_metadata_cache),
         object_store_config.clone(),
+        Arc::clone(&iceberg_sink),
         crate::repl::IndexCaches {
             // Zero budget: the SegmentTable native-scan path threaded through
             // ReplState does not consult star-tree indexes (the non-zero
@@ -213,54 +225,17 @@ async fn main() -> Result<()> {
     // table excludes invalidated (dead) rows, not just predicated queries.
     let olap_schema = olap_schema.with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
 
-    // Phase 3: build the owned-table Iceberg sink if configured. When set, each
-    // sealed segment is also committed as an Iceberg snapshot (best-effort, never
-    // blocking the seal). Requires the S3 object store + a warehouse; fail loudly
-    // if half-configured (no degraded mode).
-    if let Some(uri) = cli.iceberg_sink_uri.clone() {
-        let warehouse = cli.iceberg_sink_warehouse.clone().context(
-            "--iceberg-sink-warehouse (FLAREDB_ICEBERG_SINK_WAREHOUSE) is required when \
-             --iceberg-sink-uri is set",
-        )?;
-        let store = object_store_config.as_ref().context(
-            "the Iceberg sink requires the S3 object store: set \
-             --s3-endpoint/--s3-bucket and credentials",
-        )?;
-        let sink = rust_olap::iceberg_sink::IcebergSink::connect(&iceberg_sink_config(
-            &uri,
-            &warehouse,
-            &cli.iceberg_sink_namespace,
-            store,
-        ))
-        .await
-        .context("failed to connect the owned Iceberg sink")?
-        .with_reader_policy(reader_policy.clone())?;
-        let sink = Arc::new(sink);
-        tracing::info!(
-            %uri,
-            %warehouse,
-            namespace = %cli.iceberg_sink_namespace,
-            "Iceberg sink configured for owned-table seal commits"
-        );
-
-        // Phase 4: register the sink's catalog on the read-side registry under
-        // the reserved owned name so the `IcebergSegmentSource` (and the
-        // `CREATE STARTREE INDEX` DDL) can resolve owned tables for cold reads.
-        repl_state
-            .iceberg_startree_registry
-            .register_catalog(
-                rust_olap::iceberg_sink::OWNED_CATALOG_NAME,
-                sink.catalog(),
-                object_store_config.clone(),
-            )
-            .context("failed to register owned Iceberg catalog for reads")?;
-
-        // Single-copy (M3): no reconciliation pass — a sealed segment's seal IS
-        // its Iceberg commit (the ONE write), so a locally-sealed-but-uncommitted
-        // segment can no longer exist (the dual-write crash window is gone).
-
-        repl_state.iceberg_sink = Some(sink);
-    }
+    // Register the sink's catalog on the read-side registry under the reserved
+    // owned name so the `IcebergSegmentSource` (and the `CREATE STARTREE INDEX`
+    // DDL) can resolve owned tables for cold reads.
+    repl_state
+        .iceberg_startree_registry
+        .register_catalog(
+            rust_olap::iceberg_sink::OWNED_CATALOG_NAME,
+            iceberg_sink.catalog(),
+            object_store_config.clone(),
+        )
+        .context("failed to register owned Iceberg catalog for reads")?;
 
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
         format!(
@@ -283,20 +258,20 @@ async fn main() -> Result<()> {
         Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
             data_dir: data_dir.clone(),
             policy: reader_policy.clone(),
-            native_remote: repl_state.iceberg_sink.is_none(),
-            owned: repl_state.iceberg_sink.as_ref().map(|sink| {
+            native_remote: false,
+            owned: Some(
                 Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
-                    sink: Arc::clone(sink),
+                    sink: Arc::clone(&repl_state.iceberg_sink),
                     policy: reader_policy.clone(),
-                }) as Arc<dyn rust_olap::reader_retirement::RetirementAuthority>
-            }),
+                }) as Arc<dyn rust_olap::reader_retirement::RetirementAuthority>,
+            ),
         }),
     )?;
 
     rust_olap::storage_drop::recover_pending_drops(
         &data_dir,
         &catalog_arc,
-        repl_state.iceberg_sink.as_ref(),
+        Some(&repl_state.iceberg_sink),
     )
     .await?;
 
@@ -345,16 +320,13 @@ async fn main() -> Result<()> {
     }
     // Phase 4: thread the owned Iceberg sink so the planner serves an owned
     // table's committed sealed data from its Iceberg star-tree (cold tier).
-    if let Some(sink) = repl_state.iceberg_sink.as_ref() {
-        segment_query_planner = segment_query_planner.with_iceberg_sink(Arc::clone(sink));
-    }
+    segment_query_planner =
+        segment_query_planner.with_iceberg_sink(Arc::clone(&repl_state.iceberg_sink));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
     let mut query_config = rust_olap::default_session_config();
-    if let Some(sink) = &repl_state.iceberg_sink {
-        query_config = query_config.with_extension(Arc::clone(sink));
-    }
+    query_config = query_config.with_extension(Arc::clone(&repl_state.iceberg_sink));
     let config = query_config
         .with_extension(Arc::new(rust_olap::managed_query::QuerySettings {
             timeout: Duration::from_secs(cli.query_timeout_secs),
@@ -401,26 +373,18 @@ async fn main() -> Result<()> {
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
     repl_state.indexer.start();
-    // Single-copy (M3): when the Iceberg sink is configured, every sealed segment
-    // is a committed Iceberg data file. Retention and upsert compaction REMOVE or
-    // REWRITE segments by deleting their S3 object, but iceberg-rust b4c73df has no
-    // delete-commit API — so the Iceberg snapshot keeps referencing the deleted
-    // data file, dangling into a 404 for every reader (the reader AND this
-    // writer's committed-scan path). Disable both until the dep supports
-    // delete-commits; correctness is unaffected (the validity bitmap keeps dead
-    // upsert rows masked) — only space reclamation waits. See project memory
-    // "retention/compaction segment-removal is dep-blocked".
-    if repl_state.iceberg_sink.is_some() {
-        tracing::warn!(
-            "Iceberg sink configured (single-copy M3): retention + compaction are \
-             DISABLED — segment removal/rewrite is dep-blocked on iceberg-rust \
-             delete-commit support. Dead upsert rows stay masked by the validity \
-             bitmap; space reclamation resumes when the dependency supports deletes."
-        );
-    } else {
-        repl_state.retention_task.start();
-        repl_state.compaction_task.start();
-    }
+    // Every sealed segment is a committed Iceberg data file. Retention and upsert
+    // compaction REMOVE or REWRITE segments by deleting their object, but
+    // iceberg-rust has no delete-commit API: the Iceberg snapshot would keep
+    // referencing the deleted data file and every reader would hit a missing
+    // file. They stay off until FLA-230 replaces them; correctness is unaffected
+    // (the validity bitmap keeps dead upsert rows masked), only space reclamation
+    // waits.
+    tracing::warn!(
+        "retention and compaction are DISABLED: segment removal and rewrite wait for \
+         Iceberg-based replacements. Dead upsert rows stay masked by the validity \
+         bitmap; space is not reclaimed meanwhile."
+    );
 
     if let Some(h) = repl_state.indexer.take_handle() {
         spawn_task_monitor("indexer", h, &task_health);
@@ -690,20 +654,60 @@ fn build_object_store_config(
     )))
 }
 
-/// Build the canonical owned-table Iceberg sink config.
-fn iceberg_sink_config(
-    uri: &str,
-    warehouse: &str,
-    namespace: &str,
-    store: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
-) -> rust_olap::iceberg_sink::IcebergSinkConfig {
-    rust_olap::iceberg_sink::IcebergSinkConfig {
-        catalog_name: "flaredb-owned".to_owned(),
-        uri: uri.to_owned(),
-        warehouse: warehouse.to_owned(),
-        namespace: namespace.to_owned(),
-        object_store: store.as_ref().clone(),
-    }
+/// Build the sink every writer seals through. With `--iceberg-sink-uri`, the
+/// REST catalog (which requires S3 and `--iceberg-sink-warehouse`); otherwise the
+/// file catalog with its warehouse at `--iceberg-warehouse` (default
+/// `<data-dir>/warehouse`), local or `s3://`.
+async fn build_iceberg_sink(
+    cli: &Cli,
+    data_dir: &std::path::Path,
+    object_store: Option<&rust_olap::object_storage::ObjectStorageConfig>,
+    reader_policy: &rust_olap::read_lifetime::ReaderPolicy,
+) -> Result<Arc<rust_olap::iceberg_sink::IcebergSink>> {
+    let sink = if let Some(uri) = cli.iceberg_sink_uri.as_deref() {
+        let warehouse = cli.iceberg_sink_warehouse.clone().context(
+            "--iceberg-sink-warehouse (FLAREDB_ICEBERG_SINK_WAREHOUSE) is required when \
+             --iceberg-sink-uri is set",
+        )?;
+        let store = object_store.context(
+            "the Iceberg REST sink requires the S3 object store: set \
+             --s3-endpoint/--s3-bucket and credentials",
+        )?;
+        let sink = rust_olap::iceberg_sink::IcebergSink::connect(
+            &rust_olap::iceberg_sink::IcebergSinkConfig {
+                catalog_name: "flaredb-owned".to_owned(),
+                uri: uri.to_owned(),
+                warehouse: warehouse.clone(),
+                namespace: cli.iceberg_sink_namespace.clone(),
+                object_store: store.clone(),
+            },
+        )
+        .await
+        .context("failed to connect the owned Iceberg sink")?;
+        tracing::info!(
+            %uri,
+            %warehouse,
+            namespace = %cli.iceberg_sink_namespace,
+            "Iceberg REST sink configured for seal commits"
+        );
+        sink
+    } else {
+        let sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            data_dir,
+            cli.iceberg_warehouse.as_deref(),
+            &cli.iceberg_sink_namespace,
+            object_store,
+        )
+        .await
+        .context("failed to open the Iceberg file catalog")?;
+        tracing::info!(
+            warehouse = cli.iceberg_warehouse.as_deref().unwrap_or("<data-dir>/warehouse"),
+            namespace = %cli.iceberg_sink_namespace,
+            "Iceberg file catalog configured for seal commits"
+        );
+        sink
+    };
+    Ok(Arc::new(sink.with_reader_policy(reader_policy.clone())?))
 }
 
 /// Seed the recovery registry from the catalog (FLA-121).

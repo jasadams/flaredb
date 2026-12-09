@@ -132,9 +132,21 @@ pub struct Cli {
     #[arg(long, env = "FLAREDB_S3_ALLOW_HTTP")]
     pub s3_allow_http: bool,
 
-    /// Iceberg REST catalog URI for the owned-table sink (Phase 3). When set,
-    /// each sealed segment is also committed as an Iceberg snapshot (best-effort,
-    /// never blocking the seal). Requires the S3 object store to be configured.
+    /// Where the file-catalog Iceberg warehouse lives: a local directory or
+    /// `s3://bucket/prefix`. Every sealed segment is one Iceberg commit into it.
+    /// Defaults to `<data-dir>/warehouse`. An `s3://` warehouse needs the S3
+    /// options and the bucket must be the configured one; the catalog's pointers
+    /// and lock stay on local disk under the data directory.
+    #[arg(
+        long,
+        env = "FLAREDB_ICEBERG_WAREHOUSE",
+        conflicts_with = "iceberg_sink_uri"
+    )]
+    pub iceberg_warehouse: Option<String>,
+
+    /// Iceberg REST catalog URI for the owned-table sink. When set, every sealed
+    /// segment is committed through this catalog instead of the file catalog.
+    /// Requires the S3 object store to be configured.
     #[arg(long, env = "FLAREDB_ICEBERG_SINK_URI")]
     pub iceberg_sink_uri: Option<String>,
 

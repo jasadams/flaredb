@@ -448,6 +448,72 @@ impl IcebergSink {
         Ok(sink)
     }
 
+    /// Open the writer's default sink: a file catalog under
+    /// `<data_dir>/iceberg_catalog` with its warehouse at `warehouse`, or at
+    /// `<data_dir>/warehouse` when none is given.
+    ///
+    /// An absolute (or relative, made absolute) local path stores table data and
+    /// metadata files on local disk. An `s3://bucket/prefix` URL stores them in
+    /// the object store `object_store` names, through the same adapter the scan
+    /// uses, while the catalog's pointers and lock stay on local disk.
+    ///
+    /// # Errors
+    /// An `s3://` warehouse without object-store configuration, or in another
+    /// bucket than the configured one; the warehouse directory cannot be
+    /// created; or [`Self::open_file_catalog`] fails.
+    pub async fn open_writer_warehouse(
+        data_dir: &std::path::Path,
+        warehouse: Option<&str>,
+        namespace: &str,
+        object_store: Option<&crate::object_storage::ObjectStorageConfig>,
+    ) -> Result<Self> {
+        let (location, file_io) = match warehouse {
+            Some(url) if url.starts_with("s3://") => {
+                let config = object_store.with_context(|| {
+                    format!(
+                        "the Iceberg warehouse '{url}' is in S3 but no S3 object store is \
+                         configured: set --s3-endpoint, --s3-bucket and the S3 credentials"
+                    )
+                })?;
+                let prefix = format!("s3://{}/", config.bucket);
+                anyhow::ensure!(
+                    url.starts_with(&prefix),
+                    "the Iceberg warehouse '{url}' is not in the configured S3 bucket '{}' \
+                     (expected '{prefix}<prefix>')",
+                    config.bucket
+                );
+                let file_io = iceberg::io::FileIOBuilder::new(Arc::new(
+                    crate::iceberg_object_store::ObjectStoreStorageFactory::new(config.clone()),
+                ))
+                .build();
+                (url.trim_end_matches('/').to_owned(), file_io)
+            }
+            local => {
+                let path =
+                    local.map_or_else(|| data_dir.join("warehouse"), std::path::PathBuf::from);
+                let path = std::path::absolute(&path)
+                    .with_context(|| format!("resolve warehouse '{}'", path.display()))?;
+                std::fs::create_dir_all(&path)
+                    .with_context(|| format!("create warehouse '{}'", path.display()))?;
+                let location = path
+                    .to_str()
+                    .with_context(|| format!("warehouse '{}' is not UTF-8", path.display()))?
+                    .to_owned();
+                let file_io =
+                    iceberg::io::FileIOBuilder::new(Arc::new(iceberg::io::LocalFsStorageFactory))
+                        .build();
+                (location, file_io)
+            }
+        };
+        Self::open_file_catalog(
+            &data_dir.join("iceberg_catalog"),
+            &location,
+            file_io,
+            namespace,
+        )
+        .await
+    }
+
     /// Called under shared maintenance before native DROP publication.
     pub fn fence_table_generation(&self, table: &str, native_uuid: &str) -> Result<()> {
         self.closed_generations
