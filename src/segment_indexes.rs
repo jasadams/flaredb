@@ -1023,8 +1023,6 @@ mod tests {
     use super::*;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
     use crate::inverted_index::INVERTED_INDEX_FILENAME;
-    use crate::segment::build_star_tree_for_segment;
-    use crate::segment::write_segment;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
@@ -1062,8 +1060,8 @@ mod tests {
     }
 
     /// Set up a segment directory with a Parquet file and a star-tree index.
-    /// Returns (tmp_dir_guard, segment_dir).
-    async fn setup_indexed_segment() -> (TempDir, PathBuf) {
+    /// Returns (tmp_dir_guard, segment_dir, sealed data file).
+    async fn setup_indexed_segment() -> (TempDir, PathBuf, PathBuf) {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
         let csv_dir = tmp.path().join("csvs");
@@ -1071,23 +1069,26 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
-        )
-        .await
-        .expect("write_segment should succeed");
-
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-
         let config = test_star_tree_config();
-        build_star_tree_for_segment(&segment_dir, &config, None)
-            .await
-            .expect("build star-tree should succeed");
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig {
+                star_tree: Some(&config),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
+
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
 
         let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
         assert!(idx_path.exists(), "star-tree index file should exist");
 
-        (tmp, segment_dir)
+        let data_file = crate::test_utils::sealed_data_file(&seg_meta);
+        (tmp, segment_dir, data_file)
     }
 
     /// Set up a segment directory with a Parquet file and an inverted index.
@@ -1100,21 +1101,19 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path,
-            "cities",
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            Some(&["city".to_owned(), "country".to_owned()]),
-            None,
-            None,
-            None,
-            None,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig {
+                inverted_index_columns: Some(&["city".to_owned(), "country".to_owned()]),
+                ..Default::default()
+            },
+            Default::default(),
         )
-        .await
-        .expect("write_segment with inverted index should succeed");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
         let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
         assert!(idx_path.exists(), "inverted index file should exist");
 
@@ -1237,7 +1236,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn star_tree_returns_some_when_cache_and_file_exist() {
-        let (_tmp, segment_dir) = setup_indexed_segment().await;
+        let (_tmp, segment_dir, _data_file) = setup_indexed_segment().await;
 
         let cache = Arc::new(StarTreeIndexCache::new(100 * 1024 * 1024));
         let indexes = SegmentIndexes::new(
@@ -1303,23 +1302,32 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bloom_returns_some_when_cache_and_file_exist() {
-        let (_tmp, segment_dir) = setup_indexed_segment().await;
+        let (_tmp, segment_dir, data_file) = setup_indexed_segment().await;
 
-        // The segment has a data.parquet file, so bloom filters should load.
+        // The segment's sealed data file is named by its binding, so bloom
+        // filters should load.
         let cache = Arc::new(BloomFilterCache::new(100 * 1024 * 1024));
         let indexes = SegmentIndexes::new(
-            segment_dir,
+            segment_dir.clone(),
             None,
             None,
             Some(Arc::clone(&cache)),
             None,
             None,
+        )
+        .with_catalog(
+            Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
+            crate::index_catalog::DataBinding::local_file(
+                Arc::from("cities"),
+                segment_dir,
+                data_file,
+            ),
         );
 
         let result = indexes.bloom().expect("should not error");
         assert!(
             result.is_some(),
-            "bloom() should return Some when cache and data.parquet exist"
+            "bloom() should return Some when cache and the sealed data file exist"
         );
 
         assert_eq!(
@@ -1508,10 +1516,23 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn load_column_stats_from_parquet() {
-        let (_tmp, segment_dir) = setup_indexed_segment().await;
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_path = write_test_csv(tmp.path());
+        let (schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
+        )
+        .await;
 
-        let stats = SegmentIndexes::load_column_stats(&segment_dir)
-            .expect("should load column stats from data.parquet");
+        let stats = SegmentIndexes::load_column_stats_from_file(
+            &crate::test_utils::sealed_data_file(&seg_meta),
+            &schema,
+        )
+        .expect("should load column stats from the sealed data file");
 
         // The CSV has: city (string), country (string), population (int64).
         // population values: 8000000, 4000000, 2700000, 3700000, 1500000, 14000000
@@ -1557,15 +1578,20 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
+        let (schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+        .await;
 
-        let stats = SegmentIndexes::load_column_stats(&segment_dir)
-            .expect("should load column stats from data.parquet");
+        let stats = SegmentIndexes::load_column_stats_from_file(
+            &crate::test_utils::sealed_data_file(&seg_meta),
+            &schema,
+        )
+        .expect("should load column stats from the sealed data file");
         let pop_stats = &stats["population"];
         assert_eq!(
             pop_stats.null_count,

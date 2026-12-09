@@ -1165,7 +1165,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::segment::write_segment;
     use crate::table_provider::SegmentTable;
 
     /// Helper: write a small CSV file and return its path.
@@ -1689,28 +1688,21 @@ mod tests {
             "immutable.csv",
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
-        let (schema, meta) = write_segment(
-            &csv,
-            "hybrid_test",
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "hybrid_test",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
         let seg_dir = data_dir.join("tables").join("hybrid_test").join(&meta.id);
 
-        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         ));
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
@@ -1779,28 +1771,21 @@ mod tests {
             "immutable.csv",
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
-        let (schema, meta) = write_segment(
-            &csv,
-            "filter_hybrid",
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "filter_hybrid",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
         let seg_dir = data_dir.join("tables").join("filter_hybrid").join(&meta.id);
 
-        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         ));
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
@@ -1892,11 +1877,14 @@ mod tests {
             "immutable.csv",
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
-        let (schema, meta) = write_segment(
-            &csv, table_name, &data_dir, None, None, None, None, None, None,
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            table_name,
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
         // Build a catalog that knows about the committed segment so
         // refresh_immutable_from_catalog can rebuild the SegmentTable from it.
@@ -1912,12 +1900,10 @@ mod tests {
         };
 
         let seg_dir = data_dir.join("tables").join(table_name).join(&meta.id);
-        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         ));
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),

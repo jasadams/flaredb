@@ -163,8 +163,8 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
 - **Recovery** (`src/recovery.rs`, `src/recovery_acceptance.rs` tests): on start, ingestion
   resumes from checkpoints, upsert primary-key indexes are
   rebuilt, and tables are marked `Recovering` until ready (`src/health.rs`).
-- **Files.** `.load` and the REPL load CSV or Parquet through the same segment writer
-  (`write_segment` in `src/segment.rs`).
+- **Files.** `.load` and the REPL load CSV or Parquet through the one seal function
+  (`seal_loaded` in `src/file_load.rs`).
 
 ## 8. Sealed storage: local catalog and Iceberg
 

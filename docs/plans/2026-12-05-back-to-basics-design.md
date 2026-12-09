@@ -252,7 +252,7 @@ Tickets:
    so a restart queues no rebuild; the end-to-end tests build segments through the real
    seal.
 7. FLA-229: the unit tests in `src/` build segments through the real seal;
-   `write_segment` is deleted.
+   the old local segment writer is deleted.
 8. FLA-230: delete in-place Parquet rewrites (compaction, retention, the bloom
    rewrite). Phase 5 rebuilds maintenance on Iceberg.
 9. FLA-231: segments and resume offsets come from Iceberg at startup for every

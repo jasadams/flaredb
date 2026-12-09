@@ -1608,12 +1608,20 @@ async fn admitted_segment_query_survives_production_mutation(
     );
     assert_eq!(rows(&base, "SELECT value FROM events").await.len(), ROWS);
     if indexed {
-        rust_olap::segment::build_star_tree_for_segment(
+        let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(directory.join("data.parquet")).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        rust_olap::segment::build_star_tree_from_batches(
             &directory,
+            batches,
             &retirement_index_config(),
             None,
         )
-        .await
         .unwrap();
     }
     let (lifetime, reader_clock) = retirement_lifetime();

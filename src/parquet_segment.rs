@@ -1948,8 +1948,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::segment::build_star_tree_for_segment;
-    use crate::segment::write_segment;
+    use crate::catalog::SegmentMetadata;
     use crate::segment_query::EqualityPredicate;
     use crate::segment_query::ExclusionPredicate;
     use crate::segment_query::{AggFunction, AggregateExpr, RangePredicate};
@@ -2148,7 +2147,13 @@ mod tests {
     /// Returns (segment_dir, schema).
     async fn setup_segment(
         with_star_tree: bool,
-    ) -> (TempDir, PathBuf, SchemaRef, Option<StarTreeConfig>) {
+    ) -> (
+        TempDir,
+        PathBuf,
+        SchemaRef,
+        Option<StarTreeConfig>,
+        SegmentMetadata,
+    ) {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
         let csv_dir = tmp.path().join("csvs");
@@ -2156,33 +2161,36 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (schema, seg_meta) = write_segment(
-            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
+        let config = with_star_tree.then(test_star_tree_config);
+        let (schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig {
+                star_tree: config.as_ref(),
+                ..Default::default()
+            },
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-
-        let config = if with_star_tree {
-            let config = test_star_tree_config();
-            build_star_tree_for_segment(&segment_dir, &config, None)
-                .await
-                .expect("build star-tree should succeed");
-            Some(config)
-        } else {
-            None
-        };
-
-        (tmp, segment_dir, schema, config)
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
+        (tmp, segment_dir, schema, config, seg_meta)
     }
 
     // ─── can_use_index tests ────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_when_index_exists_and_covers_request() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2204,9 +2212,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_without_config() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(true).await;
         // Create segment without star-tree config.
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2228,10 +2243,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_without_index_file() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
         // Has config but no actual index file.
         let config = Some(test_star_tree_config());
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2253,8 +2275,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_agg() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2276,8 +2305,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_group_by() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["population".to_owned()], // Not a dimension.
@@ -2299,8 +2335,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -2325,8 +2368,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_for_dimension_range_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -2354,8 +2404,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_non_dimension_range_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         // population spans [1,500,000, 14,000,000]; a lower bound of
         // 2,000,000 BINDS (it excludes Munich), so FLA-106 elision must not
@@ -2411,8 +2468,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_elides_vacuous_non_dimension_range_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         assert!(
             segment.can_use_index(&vacuous_range_request()),
@@ -2423,13 +2487,26 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn elided_vacuous_range_query_matches_scan_results() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
-        let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
+        let star_tree_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config,
+            None,
+            0,
+            &meta,
+        );
         // Same data, no star-tree config → forced raw scan with the raw
         // predicate: the index-independent ground truth.
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let scan_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = vacuous_range_request();
         assert!(
@@ -2469,7 +2546,7 @@ mod tests {
         // FLA-106 hard requirement: elision must NEVER route a segment with
         // invalidated rows to the star-tree (whose pre-aggregations include
         // the dead rows) — the FLA-96 bug class.
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         let mut bitmap = RoaringBitmap::new();
         for i in 0..6 {
@@ -2477,7 +2554,14 @@ mod tests {
         }
         bitmap.remove(4); // Invalidate row 4 (Munich, DE, 1,500,000).
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            Some(bitmap),
+            0,
+            &meta,
+        );
 
         let request = vacuous_range_request();
         assert!(
@@ -2509,8 +2593,15 @@ mod tests {
         // One vacuous + one binding non-dimension range predicate: the
         // segment cannot serve the binding one from the star-tree, so the
         // WHOLE request must stay on the scan path with ALL raw predicates.
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let mut request = vacuous_range_request();
         request.range_predicates.push(RangePredicate {
@@ -2547,8 +2638,15 @@ mod tests {
         // traversal) combined with a vacuous non-dimension one: elision
         // drops only the vacuous predicate and the dimension filter must
         // still apply.
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let mut request = vacuous_range_request();
         request.range_predicates.push(RangePredicate {
@@ -2582,8 +2680,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_for_dimension_exclusion_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2608,8 +2713,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_non_dimension_exclusion_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2634,11 +2746,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn star_tree_and_scan_return_same_results_with_exclusion() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
-        let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let star_tree_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config,
+            None,
+            0,
+            &meta,
+        );
+        let scan_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         // Exclude DE — the dashboard use case of filtering out empty strings
         // or specific values.
@@ -2696,9 +2821,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_with_exclusion_predicate() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
         // No star-tree config — forces scan path.
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2740,8 +2872,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_star_tree_returns_correct_group_by_country() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2793,8 +2932,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_star_tree_with_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -2825,9 +2971,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_returns_correct_group_by_country() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
         // No star-tree config — forces scan path.
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2873,8 +3026,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_with_predicate() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -2903,8 +3063,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_count_star() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2960,8 +3127,8 @@ mod tests {
         use object_store::path::Path as ObjPath;
 
         // Write a segment locally so we have real parquet bytes to publish.
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let local_parquet = segment_dir.join("data.parquet");
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let local_parquet = crate::test_utils::sealed_data_file(&meta);
         let bytes = std::fs::read(&local_parquet).expect("read segment parquet bytes");
         let file_size = bytes.len() as u64;
 
@@ -3084,11 +3251,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn star_tree_and_scan_return_same_results() {
         // Set up segment WITH star-tree index.
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
-        let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let star_tree_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config,
+            None,
+            0,
+            &meta,
+        );
+        let scan_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -3143,11 +3323,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn star_tree_and_scan_return_same_results_with_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
-        let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let star_tree_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config,
+            None,
+            0,
+            &meta,
+        );
+        let scan_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["city".to_owned()],
@@ -3190,11 +3383,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn star_tree_and_scan_return_same_total() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
-        let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let star_tree_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config,
+            None,
+            0,
+            &meta,
+        );
+        let scan_segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -3362,7 +3568,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_when_bitmap_has_invalidated_rows() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         // Create a bitmap with all 6 rows valid, then invalidate one.
         let mut bitmap = RoaringBitmap::new();
@@ -3371,7 +3577,14 @@ mod tests {
         }
         bitmap.remove(2); // Invalidate row 2 (Chicago).
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            Some(bitmap),
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -3394,7 +3607,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_when_bitmap_is_full() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         // All 6 rows valid — no invalidations.
         let mut bitmap = RoaringBitmap::new();
@@ -3402,7 +3615,14 @@ mod tests {
             bitmap.insert(i);
         }
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            Some(bitmap),
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -3424,7 +3644,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_filters_invalidated_rows_via_bitmap() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
 
         // CSV data (6 rows):
         //   0: NYC,US,8000000
@@ -3442,7 +3662,14 @@ mod tests {
         bitmap.remove(1); // LA, US, 4000000
         bitmap.remove(4); // Munich, DE, 1500000
 
-        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap), 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            Some(bitmap),
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -3480,7 +3707,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_with_bitmap_count_star_excludes_invalidated() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
 
         // Invalidate rows 0 (NYC) and 5 (Tokyo).
         let mut bitmap = RoaringBitmap::new();
@@ -3490,7 +3717,14 @@ mod tests {
         bitmap.remove(0); // NYC
         bitmap.remove(5); // Tokyo
 
-        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap), 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            Some(bitmap),
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -3525,9 +3759,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_with_no_bitmap_returns_all_rows() {
         // Verify append-only (no bitmap) path is unaffected by bitmap changes.
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
 
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -3551,7 +3792,7 @@ mod tests {
     async fn query_with_bitmap_and_invalidation_falls_back_to_scan() {
         // When bitmap has invalidated rows, even with star-tree, it should
         // fall back to scan and produce correct filtered results.
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         let mut bitmap = RoaringBitmap::new();
         for i in 0..6 {
@@ -3559,7 +3800,14 @@ mod tests {
         }
         bitmap.remove(3); // Invalidate Berlin (DE, 3700000).
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            Some(bitmap),
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -3606,7 +3854,7 @@ mod tests {
         // The bitmap branch of the scan path must filter HLL input by the
         // validity bitmap AND the query predicates. The bug: only the bitmap
         // was applied, so the sketch covered every valid row in the segment.
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         let mut bitmap = RoaringBitmap::new();
         for i in 0..6 {
@@ -3614,7 +3862,14 @@ mod tests {
         }
         bitmap.remove(0); // Invalidate NYC (US).
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            config,
+            Some(bitmap),
+            0,
+            &meta,
+        );
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -3661,14 +3916,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lazy_loaded_segment_uses_star_tree_on_query() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             100 * 1024 * 1024,
         ));
 
         // Create segment in lazy mode — star_tree_index should be None.
-        let segment = ParquetSegment::with_index_cache(
+        let segment = ParquetSegment::with_index_cache_and_location(
             segment_dir,
             schema,
             config,
@@ -3678,6 +3933,8 @@ mod tests {
             None,
             None,
             None,
+            Some(meta.parquet_location.clone().expect("sealed data file")),
+            meta.size_bytes,
         );
 
         let request = AggregationRequest {
@@ -3731,14 +3988,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lazy_segment_without_index_file_falls_back_to_scan() {
         // Set up segment WITHOUT star-tree index file.
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
         let config = Some(test_star_tree_config());
 
         let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             100 * 1024 * 1024,
         ));
 
-        let segment = ParquetSegment::with_index_cache(
+        let segment = ParquetSegment::with_index_cache_and_location(
             segment_dir,
             schema,
             config,
@@ -3748,6 +4005,8 @@ mod tests {
             None,
             None,
             None,
+            Some(meta.parquet_location.clone().expect("sealed data file")),
+            meta.size_bytes,
         );
 
         let request = AggregationRequest {
@@ -3805,7 +4064,13 @@ mod tests {
     /// Set up a second, distinct indexed segment (different table name).
     async fn setup_segment_alt(
         with_star_tree: bool,
-    ) -> (TempDir, PathBuf, SchemaRef, Option<StarTreeConfig>) {
+    ) -> (
+        TempDir,
+        PathBuf,
+        SchemaRef,
+        Option<StarTreeConfig>,
+        SegmentMetadata,
+    ) {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
         let csv_dir = tmp.path().join("csvs");
@@ -3813,33 +4078,21 @@ mod tests {
 
         let csv_path = write_test_csv_alt(&csv_dir);
 
-        let (schema, seg_meta) = write_segment(
-            &csv_path,
-            "countries",
+        let config = with_star_tree.then(test_star_tree_config);
+        let (schema, seg_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "countries",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig {
+                star_tree: config.as_ref(),
+                ..Default::default()
+            },
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
-
-        let config = if with_star_tree {
-            let config = test_star_tree_config();
-            build_star_tree_for_segment(&segment_dir, &config, None)
-                .await
-                .expect("build star-tree should succeed");
-            Some(config)
-        } else {
-            None
-        };
-
-        (tmp, segment_dir, schema, config)
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "countries", &seg_meta);
+        (tmp, segment_dir, schema, config, seg_meta)
     }
 
     /// Query-path assertion test per CLAUDE.md: verifies that the lazy
@@ -3848,8 +4101,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lazy_cache_star_tree_path_matches_scan_path() {
         // Set up two distinct indexed segments.
-        let (_tmp_a, seg_dir_a, schema_a, config_a) = setup_segment(true).await;
-        let (_tmp_b, seg_dir_b, _schema_b, _config_b) = setup_segment_alt(true).await;
+        let (_tmp_a, seg_dir_a, schema_a, config_a, meta_a) = setup_segment(true).await;
+        let (_tmp_b, seg_dir_b, _schema_b, _config_b, _meta_b) = setup_segment_alt(true).await;
 
         // Probe to determine index byte sizes.
         let idx_path_a = seg_dir_a.join(STAR_TREE_INDEX_FILENAME);
@@ -3866,7 +4119,7 @@ mod tests {
         let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(max_bytes));
 
         // Create segment A in lazy mode with the shared cache.
-        let segment_a = ParquetSegment::with_index_cache(
+        let segment_a = ParquetSegment::with_index_cache_and_location(
             seg_dir_a.clone(),
             Arc::clone(&schema_a),
             config_a.clone(),
@@ -3876,6 +4129,8 @@ mod tests {
             None,
             None,
             None,
+            Some(meta_a.parquet_location.clone().expect("sealed data file")),
+            meta_a.size_bytes,
         );
 
         let request = AggregationRequest {
@@ -3925,12 +4180,13 @@ mod tests {
 
         // --- Phase 3: Segment A now falls back to scan ---
         // Create a fresh segment A without cache to force scan path.
-        let scan_segment = ParquetSegment::new(
+        let scan_segment = crate::test_utils::sealed_parquet_segment_with(
             seg_dir_a,
             Arc::clone(&schema_a),
             None, // No config => forces scan
             None,
             0,
+            &meta_a,
         );
 
         assert!(
@@ -3965,8 +4221,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stats_prune_equality_outside_range() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // population range: [1500000, 14000000], query for 99999999 → outside range → prune
         let request = AggregationRequest {
@@ -3992,8 +4255,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stats_prune_equality_inside_range() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // population range: [1500000, 14000000], query for 8000000 → inside range → don't prune
         let request = AggregationRequest {
@@ -4019,8 +4289,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stats_prune_range_no_overlap() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // country range: [DE, US] (as bytes), query for >= "ZZ" → no overlap → prune
         let request = AggregationRequest {
@@ -4049,8 +4326,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stats_prune_range_has_overlap() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // country range: [DE, US] (as bytes), query for >= "D" → overlaps → don't prune
         let request = AggregationRequest {
@@ -4261,7 +4545,7 @@ mod tests {
     /// Set up a segment with inverted index and bloom filter on the
     /// `country` column (string). Uses the standard cities test CSV:
     /// NYC/US, LA/US, Chicago/US, Berlin/DE, Munich/DE, Tokyo/JP.
-    async fn setup_segment_with_indexes() -> (TempDir, PathBuf, SchemaRef) {
+    async fn setup_segment_with_indexes() -> (TempDir, PathBuf, SchemaRef, SegmentMetadata) {
         use crate::catalog::BloomFilterColumnConfig;
 
         let tmp = TempDir::new().expect("create temp dir");
@@ -4277,22 +4561,23 @@ mod tests {
             ndv: Some(10),
         }];
 
-        let (schema, seg_meta) = write_segment(
-            &csv_path,
-            "cities",
+        let (schema, seg_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            Some(&inv_cols),
-            Some(&bloom_cols),
-            None,
-            None,
-            None,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig {
+                inverted_index_columns: Some(&inv_cols),
+                ..Default::default()
+            },
+            crate::iceberg_sink::SegmentWriteConfig {
+                bloom_filter_columns: Some(&bloom_cols),
+                ..Default::default()
+            },
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-        (tmp, segment_dir, schema)
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
+        (tmp, segment_dir, schema, seg_meta)
     }
 
     fn count_star_request_with_eq(column: &str, value: &str) -> AggregationRequest {
@@ -4314,8 +4599,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_stats_out_of_range() {
-        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // population range: [1500000, 14000000], query for 99999999 → outside range
         let request = count_star_request_with_eq("population", "99999999");
@@ -4327,8 +4619,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_bloom_proves_absent() {
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // Bloom filter on "country" — "ZZ" is definitely not in the segment.
         let request = count_star_request_with_eq("country", "ZZ");
@@ -4340,8 +4639,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_value_absent_from_segment() {
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // "FR" passes stats (it's within the [DE, US] range) and may
         // pass bloom (false positives are possible), but the inverted
@@ -4361,8 +4667,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_matching_rows_returns_false() {
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            None,
+            6,
+            &meta,
+        );
 
         // "US" is present in the segment — should NOT prune.
         let request = count_star_request_with_eq("country", "US");
@@ -4380,6 +4693,7 @@ mod tests {
     fn indexed_segment_with_shared_caches(
         segment_dir: PathBuf,
         schema: SchemaRef,
+        meta: &SegmentMetadata,
         inverted_columns: Option<Arc<[String]>>,
         bloom_columns: Option<Arc<[String]>>,
     ) -> (
@@ -4399,8 +4713,8 @@ mod tests {
             Some(Arc::clone(&inverted_cache)),
             Some(Arc::clone(&bloom_cache)),
             None,
-            None,
-            0,
+            meta.parquet_location.clone(),
+            meta.size_bytes,
         )
         .with_index_columns(inverted_columns, bloom_columns);
         (segment, inverted_cache, bloom_cache)
@@ -4416,13 +4730,14 @@ mod tests {
     /// load entirely, so the cache miss count stays at zero.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_does_not_load_inverted_for_non_indexed_column() {
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
         // Catalog says only `country` is inverted/bloom-indexed.
         let inverted_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
         let bloom_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
         let (segment, inverted_cache, _bloom_cache) = indexed_segment_with_shared_caches(
             segment_dir,
             schema,
+            &meta,
             Some(inverted_columns),
             Some(bloom_columns),
         );
@@ -4445,12 +4760,13 @@ mod tests {
     /// predicate on the non-bloom column `city` must not load the bloom set.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_does_not_load_bloom_for_non_indexed_column() {
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
         let inverted_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
         let bloom_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
         let (segment, _inverted_cache, bloom_cache) = indexed_segment_with_shared_caches(
             segment_dir,
             schema,
+            &meta,
             Some(inverted_columns),
             Some(bloom_columns),
         );
@@ -4472,7 +4788,7 @@ mod tests {
     /// gate must not suppress the load for covered columns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_still_probes_inverted_for_indexed_column() {
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
         // Gate bloom OFF (empty bloom set) so the inverted index is the stage
         // that must do the pruning — otherwise bloom proves `FR` absent first
         // and the inverted index is never consulted.
@@ -4481,6 +4797,7 @@ mod tests {
         let (segment, inverted_cache, bloom_cache) = indexed_segment_with_shared_caches(
             segment_dir,
             schema,
+            &meta,
             Some(inverted_columns),
             Some(bloom_columns),
         );
@@ -4514,9 +4831,9 @@ mod tests {
     /// the `None` inverted gate must therefore fall through to a real load.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_probes_inverted_when_columns_unknown() {
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
         let (segment, inverted_cache, _bloom_cache) =
-            indexed_segment_with_shared_caches(segment_dir, schema, None, None);
+            indexed_segment_with_shared_caches(segment_dir, schema, &meta, None, None);
 
         // `city = 'LA'` is present, so the segment does NOT prune — but with an
         // unknown inverted-column set the gate must still LOAD the inverted
@@ -4534,7 +4851,7 @@ mod tests {
         // Create an upsert segment where all rows matching "US" are
         // invalidated. can_prune should still return false because it
         // intentionally does NOT check the validity bitmap.
-        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
 
         // Create with all 6 rows valid initially.
         let mut valid_bitmap = RoaringBitmap::new();
@@ -4546,7 +4863,14 @@ mod tests {
         valid_bitmap.remove(1);
         valid_bitmap.remove(2);
 
-        let segment = ParquetSegment::new(segment_dir, schema, None, Some(valid_bitmap), 6);
+        let segment = crate::test_utils::sealed_parquet_segment_with(
+            segment_dir,
+            schema,
+            None,
+            Some(valid_bitmap),
+            6,
+            &meta,
+        );
 
         // "US" rows exist in the inverted index but are all dead.
         // can_prune should return false — the segment scan will

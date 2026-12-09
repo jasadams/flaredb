@@ -978,7 +978,7 @@ mod tests {
     // ─── rebuild_from_segments helpers ─────────────────────────────────
 
     /// Write a `RecordBatch` as `data.parquet` inside the given segment dir.
-    fn write_segment_parquet(segment_dir: &Path, batch: &RecordBatch) {
+    fn write_parquet_fixture(segment_dir: &Path, batch: &RecordBatch) {
         std::fs::create_dir_all(segment_dir).expect("create segment dir");
         let parquet_path = segment_dir.join("data.parquet");
         let file = std::fs::File::create(&parquet_path).expect("create parquet file");
@@ -1019,7 +1019,7 @@ mod tests {
             &["u1", "u2", "u3"],
             &[100, 200, 300],
         );
-        write_segment_parquet(&seg_dir, &batch);
+        write_parquet_fixture(&seg_dir, &batch);
 
         let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
         mgr.rebuild_from_segments(&[("seg_001".to_owned(), seg_dir)])
@@ -1043,7 +1043,7 @@ mod tests {
             &["u1", "u2", "u3", "u4"],
             &[100, 200, 300, 400],
         );
-        write_segment_parquet(&seg_dir, &batch);
+        write_parquet_fixture(&seg_dir, &batch);
 
         // Bitmap: rows 0 and 2 are valid, rows 1 and 3 are invalidated.
         let mut bitmap = RoaringBitmap::new();
@@ -1070,12 +1070,12 @@ mod tests {
         // Older segment: (t1, u1) -> row 0, (t2, u2) -> row 1
         let seg1_dir = tmp.path().join("seg_old");
         let batch1 = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[100, 200]);
-        write_segment_parquet(&seg1_dir, &batch1);
+        write_parquet_fixture(&seg1_dir, &batch1);
 
         // Newer segment: (t1, u1) -> row 0 (overwrites old), (t3, u3) -> row 1 (new)
         let seg2_dir = tmp.path().join("seg_new");
         let batch2 = make_batch(&schema, &["t1", "t3"], &["u1", "u3"], &[999, 300]);
-        write_segment_parquet(&seg2_dir, &batch2);
+        write_parquet_fixture(&seg2_dir, &batch2);
 
         let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
         mgr.rebuild_from_segments(&[
@@ -1116,7 +1116,7 @@ mod tests {
         // Older segment: (t1, u1) at row 0
         let seg1_dir = tmp.path().join("seg_old");
         let batch1 = make_batch(&schema, &["t1"], &["u1"], &[100]);
-        write_segment_parquet(&seg1_dir, &batch1);
+        write_parquet_fixture(&seg1_dir, &batch1);
 
         // Newer segment: (t1, u1) at row 0, (t2, u2) at row 1.
         // Bitmap invalidates row 0, so (t1, u1) in this segment is dead.
@@ -1130,7 +1130,7 @@ mod tests {
         // So the final state: (t1, u1) -> seg_old, (t2, u2) -> seg_new.
         let seg2_dir = tmp.path().join("seg_new");
         let batch2 = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[999, 200]);
-        write_segment_parquet(&seg2_dir, &batch2);
+        write_parquet_fixture(&seg2_dir, &batch2);
 
         let mut bitmap = RoaringBitmap::new();
         bitmap.insert(1); // Only row 1 is valid; row 0 is invalidated.
