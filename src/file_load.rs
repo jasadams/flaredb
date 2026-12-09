@@ -101,6 +101,7 @@ pub async fn load_file(
             .get_table(table_name)
             .map(|table| table.table_uuid().to_owned())
             .with_context(|| format!("table '{table_name}' vanished during load"))?;
+        drop(cat);
         (previous, uuid)
     };
 
