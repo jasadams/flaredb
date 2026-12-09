@@ -50,6 +50,12 @@ enum ValueEncoding {
     Int64 {
         unsigned: bool,
     },
+    /// A scale-0 decimal, the Iceberg form of an Arrow `UInt64` column (FLA-227):
+    /// a `FIXED_LEN_BYTE_ARRAY` of `width` bytes holding the big-endian
+    /// two's-complement integer.
+    IntegerDecimal {
+        width: usize,
+    },
     /// Floats (`-0.0`/`+0.0`/NaN hash differently from their text), booleans,
     /// INT96 and fixed-length types: a text literal cannot be mapped to the
     /// hashed bytes safely, so these columns never prove absence.
@@ -72,6 +78,14 @@ impl ValueEncoding {
             PhysicalType::BYTE_ARRAY => Self::Utf8Bytes,
             PhysicalType::INT32 => Self::Int32 { unsigned },
             PhysicalType::INT64 => Self::Int64 { unsigned },
+            PhysicalType::FIXED_LEN_BYTE_ARRAY
+                if descr.converted_type() == ConvertedType::DECIMAL && descr.type_scale() == 0 =>
+            {
+                usize::try_from(descr.type_length())
+                    .ok()
+                    .filter(|width| (1..=16).contains(width))
+                    .map_or(Self::Unprobeable, |width| Self::IntegerDecimal { width })
+            }
             _ => Self::Unprobeable,
         }
     }
@@ -98,6 +112,16 @@ impl ValueEncoding {
                 .parse::<u64>()
                 .ok()
                 .map(|v| v.to_le_bytes().to_vec()),
+            Self::IntegerDecimal { width } => {
+                let value = literal.parse::<i128>().ok()?;
+                let bytes = value.to_be_bytes();
+                let (dropped, kept) = bytes.split_at(bytes.len() - width);
+                // The value must fit the stored width, or it cannot be present.
+                let sign = if value < 0 { 0xff } else { 0 };
+                let fits = dropped.iter().all(|byte| *byte == sign)
+                    && (kept[0] & 0x80 != 0) == (value < 0);
+                fits.then(|| kept.to_vec())
+            }
             Self::Unprobeable => None,
         }
     }
@@ -1201,5 +1225,56 @@ mod tests {
                 "{col}={lit} proves nothing"
             );
         }
+    }
+
+    /// FLA-228: a `UInt64` column sealed into Iceberg is a scale-0 decimal, hashed
+    /// as its big-endian bytes. The probe must hash the same bytes, so a truly
+    /// absent value is pruned and no present value, whatever its size, is.
+    #[test]
+    fn decimal_bridged_unsigned_probe_matches_writer_hash() {
+        use datafusion::arrow::array::{ArrayRef, Decimal128Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let values: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![5_i128, i128::from(u64::MAX)])
+                .with_precision_and_scale(20, 0)
+                .expect("decimal(20,0)"),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "u64",
+            DataType::Decimal128(20, 0),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).expect("batch");
+        let tmp = TempDir::new().expect("tmp");
+        let path = tmp.path().join("t.parquet");
+        let props = WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).expect("create"),
+            schema,
+            Some(props),
+        )
+        .expect("writer");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+
+        let set = <BloomFilterSet as CacheableIndex>::load_from_path(&path).expect("load");
+        for present in ["5", "18446744073709551615"] {
+            assert!(
+                !set.is_literal_absent("u64", present),
+                "{present} is present"
+            );
+        }
+        for absent in ["6", "18446744073709551613"] {
+            assert!(set.is_literal_absent("u64", absent), "{absent} is absent");
+        }
+        // Wider than the stored 9 bytes: cannot be a value, proves nothing.
+        assert!(!set.is_literal_absent("u64", &i128::MAX.to_string()));
+        assert!(!set.is_literal_absent("u64", "not-a-number"));
     }
 }
