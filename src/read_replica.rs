@@ -234,7 +234,6 @@ pub async fn build_engine(
         pk_states: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     });
     let session_config = crate::default_session_config()
-        .with_information_schema(true)
         .with_extension(admission)
         .with_extension(Arc::clone(&column_cache));
 

@@ -981,27 +981,13 @@ pub fn oracle_session() -> SessionContext {
     )
 }
 
-/// The single test session builder — mirrors the inline builder in
-/// `src/main.rs` (~lines 336-422) for the parts that shape plans:
-///
-/// - [`rust_olap::default_session_config`] (the Parquet pushdown/reorder/
-///   page-index settings `main.rs` uses) plus `information_schema`,
-/// - `StarTreeOptimizer` as the optimizer rule,
-/// - `SegmentQueryPlanner` inside `StarTreeQueryPlanner` with the same caches
-///   `main.rs` wires: star-tree index, inverted, bloom, range, decoded
-///   column, parquet metadata, mutable segments, table providers, and the
-///   bitmap registry,
-/// - the `DISTINCTCOUNTHLL` udaf registered on the context,
-/// - `OlapSchema` (with the bitmap registry, as `main.rs` does) on `public`.
-///
-/// - the S3 object-store wiring `main.rs` installs when `--s3-endpoint`/
-///   `--s3-bucket` are set (the `s3_config` parameter plays the role of
-///   `build_object_store_config(&cli)?`): `OlapSchema::
-///   with_object_store_config`, `SegmentQueryPlanner::
-///   with_object_store_config`, and `register_s3_object_store` on the
-///   context. `None` mirrors a default local-only run; pass
-///   [`in_memory_s3_config`] to mirror an S3-configured run over the
-///   in-memory store `tests/s3_inmemory_e2e.rs` uses.
+/// The single test session builder. It calls `rust_olap::session::build_session`,
+/// the same function the server uses, so the config, optimizer rule, query
+/// planner, `DISTINCTCOUNTHLL` udaf and (when `s3_config` is given) S3 store
+/// are the server's. Around it the harness wires the caches and
+/// `OlapSchema` the way `src/main.rs` does. `None` for `s3_config` is a
+/// local-only run; pass [`in_memory_s3_config`] for an S3-configured run over
+/// the in-memory store `tests/s3_inmemory_e2e.rs` uses.
 ///
 /// One deliberate deviation: `target_partitions` is pinned to
 /// [`TEST_TARGET_PARTITIONS`] instead of the machine's core count. The plan
@@ -1097,23 +1083,17 @@ pub fn create_test_session(
     };
 
     let config = rust_olap::default_session_config()
-        .with_information_schema(true)
         // Pinned for cross-machine plan determinism (FLA-194 finding 1);
         // `main.rs` leaves the machine default.
         .with_target_partitions(TEST_TARGET_PARTITIONS);
     let mut parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
     parts.config = config;
+    parts.object_store = s3_config;
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
         .expect("register schema");
-    // main.rs registers the S3 store on the context only when S3 is
-    // configured; all Parquet reads for S3-backed segments then resolve
-    // through it. (Consumes `s3_config` — the last use.)
-    if let Some(s3) = s3_config {
-        rust_olap::register_s3_object_store(&ctx, &s3).expect("register S3 object store");
-    }
     (ctx, inverted_cache, table_providers)
 }
 

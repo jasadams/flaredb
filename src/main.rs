@@ -368,7 +368,6 @@ async fn main() -> Result<()> {
             timeout: Duration::from_secs(cli.query_timeout_secs),
             managed_gc: cli.reader_safe_gc,
         }))
-        .with_information_schema(true)
         .with_extension(Arc::clone(&column_cache));
 
     let runtime_builder = RuntimeEnvBuilder::new();
