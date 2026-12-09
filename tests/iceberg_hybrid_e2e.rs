@@ -58,7 +58,7 @@ use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry}
 use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
+use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
@@ -175,9 +175,8 @@ async fn seal_single_copy(
                 star_tree: cfg,
                 ..Default::default()
             },
-            partition: 0,
             // deterministic id events__p0__o100 == SEGMENT_ID
-            latest_offset: 100,
+            segment_id: streaming_segment_id("events", 0, 100),
             watermark: &watermark,
             native_uuid: None,
             write_config: SegmentWriteConfig::default(),

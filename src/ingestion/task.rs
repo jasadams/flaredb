@@ -2148,8 +2148,11 @@ impl IngestionTask {
                     data_dir: &ctx.data_dir,
                     schema: Arc::clone(&ctx.schema),
                     indexes,
-                    partition: ctx.partition,
-                    latest_offset,
+                    segment_id: super::flush::streaming_segment_id(
+                        table_name,
+                        ctx.partition,
+                        latest_offset,
+                    ),
                     watermark,
                     native_uuid: Some(&ctx.native_uuid),
                     write_config,

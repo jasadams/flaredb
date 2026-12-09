@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::TableParquetOptions;
 use datafusion::dataframe::DataFrameWriteOptions;
@@ -218,6 +219,37 @@ async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
         _ => {
             bail!("Unsupported file type: .{ext} (use .csv or .parquet)");
         }
+    }
+}
+
+/// Read a source file (CSV or Parquet) into memory, with `transforms` applied.
+///
+/// Returns the schema (including any derived columns) and the batches, ready to
+/// seal.
+///
+/// # Errors
+/// The file cannot be read or parsed, or a transform fails.
+pub async fn read_source_batches(
+    source_path: &Path,
+    transforms: Option<&[TransformConfig]>,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let df = read_source_file(source_path).await?;
+    let base_schema: SchemaRef = Arc::clone(df.schema().inner());
+    let batches = df
+        .collect()
+        .await
+        .with_context(|| format!("failed to read {}", source_path.display()))?;
+    match transforms.filter(|t| !t.is_empty()) {
+        Some(transforms) => {
+            let full_schema = Arc::new(compute_full_schema(&base_schema, transforms));
+            let transformed = batches
+                .iter()
+                .map(|batch| apply_transforms(batch, transforms))
+                .collect::<Result<_>>()
+                .context("failed to apply transforms to the source file")?;
+            Ok((full_schema, transformed))
+        }
+        None => Ok((base_schema, batches)),
     }
 }
 

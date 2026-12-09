@@ -21,10 +21,11 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
+mod common;
+
 use rust_olap::catalog::Catalog;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
-use rust_olap::segment::{build_star_tree_for_segment, write_segment};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{
     STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
@@ -104,11 +105,16 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(
-        csv_path, table_name, data_dir, None, None, None, None, None, None,
+    let (schema, metadata) = common::seal_test_segment(
+        &common::local_warehouse_sink(data_dir).await,
+        data_dir,
+        table_name,
+        csv_path,
+        None,
+        Default::default(),
+        Default::default(),
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
     let segment_id = metadata.id.clone();
 
     let mut cat = catalog.write().expect("catalog lock");
@@ -246,9 +252,7 @@ async fn query_uses_star_tree_after_index_build() {
     // background indexer does).
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .expect("star-tree build should succeed");
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
 
         // Verify the index file was actually created.
         assert!(
@@ -317,9 +321,7 @@ async fn partial_index_coverage_returns_correct_results() {
 
     // Build star-tree only for segment 1 — segment 2 has no index.
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config, None).await;
 
     let ctx = create_session(&catalog, &data_dir);
 
@@ -364,9 +366,7 @@ async fn missing_index_file_falls_back_to_parquet() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config, None).await;
 
     // Delete the index file — simulating corruption or manual deletion.
     std::fs::remove_file(seg1_dir.join(STAR_TREE_INDEX_FILENAME)).unwrap();
@@ -414,9 +414,7 @@ async fn config_change_rebuilds_index_correctly() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config_a, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config_a, None).await;
 
     let ctx_a = create_session(&catalog, &data_dir);
     let results_a = ctx_a
@@ -446,9 +444,7 @@ async fn config_change_rebuilds_index_correctly() {
     }
 
     // Rebuild with config B.
-    build_star_tree_for_segment(&seg1_dir, &config_b, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config_b, None).await;
 
     // Config B doesn't cover GROUP BY country — should fall back to Parquet.
     let ctx_b = create_session(&catalog, &data_dir);
@@ -508,9 +504,7 @@ async fn drop_config_falls_back_to_parquet_scan() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config, None).await;
 
     // Drop the star-tree config — but leave the index file on disk.
     {
@@ -568,9 +562,7 @@ async fn multi_segment_group_by_re_aggregates_correctly() {
 
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     let ctx = create_session(&catalog, &data_dir);
@@ -623,9 +615,7 @@ async fn multi_segment_total_aggregation() {
 
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     let ctx = create_session(&catalog, &data_dir);
@@ -687,9 +677,7 @@ async fn hll_query_through_star_tree() {
 
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .expect("star-tree build with HLL should succeed");
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     let ctx = create_session(&catalog, &data_dir);
@@ -794,9 +782,7 @@ async fn where_filter_on_star_tree_dimension() {
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     // Query WITH star-tree — should match baseline.
@@ -849,9 +835,7 @@ async fn where_filter_value_missing_from_one_segment() {
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     let ctx = create_session(&catalog, &data_dir);
@@ -959,9 +943,7 @@ async fn setup_events_env(tmp: &TempDir) -> (Arc<RwLock<Catalog>>, PathBuf, Sess
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("events").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     let ctx = create_session(&catalog, &data_dir);
@@ -1247,9 +1229,7 @@ async fn hll_partial_index_coverage() {
 
     // Build star-tree only for segment 1 — segment 2 has no index.
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config, None).await;
 
     let ctx = create_session(&catalog, &data_dir);
     ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
@@ -1342,9 +1322,7 @@ async fn range_predicate_lower_bound_matches_scan() {
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     let ctx_with_index = create_session(&catalog, &data_dir);
@@ -1406,9 +1384,7 @@ async fn range_predicate_both_bounds_matches_scan() {
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     let ctx_with_index = create_session(&catalog, &data_dir);
@@ -1589,9 +1565,7 @@ async fn setup_clickstream_env(tmp: &TempDir) -> SessionContext {
         cat.save().unwrap();
     }
     let seg_dir = data_dir.join("tables").join("clicks").join(&seg1_id);
-    build_star_tree_for_segment(&seg_dir, &config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
 
     create_session(&catalog, &data_dir)
 }
@@ -1666,9 +1640,7 @@ JP,mobile,Safari,/home,500
         .join("tables")
         .join("clicks_sentinel")
         .join(&seg1_id);
-    build_star_tree_for_segment(&seg_dir, &config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
 
     let ctx = create_session(&catalog, &data_dir);
 
@@ -1799,9 +1771,7 @@ async fn star_tree_results_match_parquet_scan_results() {
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
     }
 
     // Query WITH star-tree.
@@ -1833,19 +1803,16 @@ async fn load_csv_segment_with_transforms(
     table_name: &str,
     transforms: &[rust_olap::ingestion::transform::TransformConfig],
 ) -> String {
-    let (full_schema, metadata) = write_segment(
-        csv_path,
-        table_name,
+    let (full_schema, metadata) = common::seal_test_segment(
+        &common::local_warehouse_sink(data_dir).await,
         data_dir,
+        table_name,
+        csv_path,
         Some(transforms),
-        None,
-        None,
-        None,
-        None,
-        None,
+        Default::default(),
+        Default::default(),
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
     let segment_id = metadata.id.clone();
 
     let mut cat = catalog.write().expect("catalog lock");
@@ -1966,9 +1933,7 @@ event_time,event_type,value
     }
 
     let seg_dir = data_dir.join("tables").join("events").join(&seg_id);
-    build_star_tree_for_segment(&seg_dir, &star_config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &star_config, None).await;
 
     // Query WITHOUT star-tree (baseline, Parquet scan).
     // Create a session without the optimizer rule to force Parquet scan.

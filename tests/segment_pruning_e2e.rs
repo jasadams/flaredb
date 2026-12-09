@@ -29,7 +29,6 @@ use tempfile::TempDir;
 
 use rust_olap::catalog::BloomFilterColumnConfig;
 use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment::write_segment;
 use rust_olap::table_provider::SegmentTable;
 
 mod common;
@@ -44,32 +43,72 @@ fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     path
 }
 
-/// Write a segment from a CSV file with optional inverted index and bloom
-/// filter columns. Returns the schema and the segment directory path.
+/// Seal a segment from a CSV file through the production seal, with optional
+/// inverted index and bloom filter columns. Returns the schema, the segment
+/// directory (sidecar indexes), the row count and the sealed data file.
 async fn write_test_segment(
     csv_path: &Path,
     table_name: &str,
     data_dir: &Path,
     inverted_columns: Option<&[String]>,
     bloom_configs: Option<&[BloomFilterColumnConfig]>,
-) -> (datafusion::arrow::datatypes::SchemaRef, PathBuf, usize) {
-    let (schema, meta) = write_segment(
-        csv_path,
-        table_name,
+) -> (
+    datafusion::arrow::datatypes::SchemaRef,
+    PathBuf,
+    usize,
+    String,
+) {
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let (schema, meta) = common::seal_test_segment(
+        &sink,
         data_dir,
+        table_name,
+        csv_path,
         None,
-        inverted_columns,
-        bloom_configs,
-        None,
-        None,
-        None,
+        rust_olap::ingestion::flush::SealIndexConfig {
+            inverted_index_columns: inverted_columns,
+            ..Default::default()
+        },
+        rust_olap::iceberg_sink::SegmentWriteConfig {
+            bloom_filter_columns: bloom_configs,
+            ..Default::default()
+        },
     )
-    .await
-    .expect("write_segment should succeed");
+    .await;
 
     let seg_dir = data_dir.join("tables").join(table_name).join(&meta.id);
+    let data_file = meta.parquet_location.expect("the sealed data file");
 
-    (schema, seg_dir, meta.row_count)
+    (schema, seg_dir, meta.row_count, data_file)
+}
+
+/// A segment whose data file is the sealed Iceberg file at `data_file` and whose
+/// indexes load lazily from `seg_dir`.
+fn local_segment(
+    seg_dir: PathBuf,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    row_count: usize,
+    data_file: String,
+) -> ParquetSegment {
+    use rust_olap::index_cache::{
+        BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+    };
+    let size = std::fs::metadata(&data_file)
+        .expect("stat the sealed data file")
+        .len();
+    ParquetSegment::with_index_cache_and_location(
+        seg_dir,
+        schema,
+        None,
+        None,
+        row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(data_file),
+        size,
+    )
 }
 
 /// Collect all string values from a named column across result batches.
@@ -307,29 +346,27 @@ async fn bloom_filter_prunes_absent_segment() {
 
     // Write segment 1: Tokyo, Delhi
     let csv1 = write_csv(&csv_dir, "seg1.csv", SEGMENT1_CSV);
-    let (schema1, seg1_path, rc1) =
+    let (schema1, seg1_path, rc1, seg1_path_file) =
         write_test_segment(&csv1, "cities", &data_dir, None, Some(&bloom_configs)).await;
 
     // Write segment 2: London, Paris
     let csv2 = write_csv(&csv_dir, "seg2.csv", SEGMENT2_CSV);
-    let (_schema2, seg2_path, rc2) =
+    let (_schema2, seg2_path, rc2, seg2_path_file) =
         write_test_segment(&csv2, "cities", &data_dir, None, Some(&bloom_configs)).await;
 
     // Create SegmentTable WITH bloom filter pruning enabled via ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg1_path,
             Arc::clone(&schema1),
-            None,
-            None,
             rc1,
+            seg1_path_file,
         )),
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg2_path,
             Arc::clone(&schema1),
-            None,
-            None,
             rc2,
+            seg2_path_file,
         )),
     ];
     let segment_table = SegmentTable::new(
@@ -405,15 +442,14 @@ async fn bloom_filter_safe_fallback_without_bloom_data() {
 
     // Write a segment WITHOUT bloom filters — no bloom_configs passed.
     let csv1 = write_csv(&csv_dir, "seg1.csv", SEGMENT1_CSV);
-    let (schema, seg_path, rc) =
+    let (schema, seg_path, rc, seg_path_file) =
         write_test_segment(&csv1, "fallback_test", &data_dir, None, None).await;
 
-    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(local_segment(
         seg_path,
         Arc::clone(&schema),
-        None,
-        None,
         rc,
+        seg_path_file,
     ))];
     let segment_table = SegmentTable::new(
         schema,
@@ -473,29 +509,27 @@ async fn inverted_index_prunes_segments() {
 
     // Write segment 1: Tokyo, Delhi — WITH inverted index on "city".
     let csv1 = write_csv(&csv_dir, "seg1.csv", SEGMENT1_CSV);
-    let (schema1, seg1_path, rc1) =
+    let (schema1, seg1_path, rc1, seg1_path_file) =
         write_test_segment(&csv1, "inv_test", &data_dir, Some(&inv_columns), None).await;
 
     // Write segment 2: London, Paris — WITH inverted index on "city".
     let csv2 = write_csv(&csv_dir, "seg2.csv", SEGMENT2_CSV);
-    let (_schema2, seg2_path, rc2) =
+    let (_schema2, seg2_path, rc2, seg2_path_file) =
         write_test_segment(&csv2, "inv_test", &data_dir, Some(&inv_columns), None).await;
 
     // Create SegmentTable — inverted indexes loaded lazily by ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg1_path,
             Arc::clone(&schema1),
-            None,
-            None,
             rc1,
+            seg1_path_file,
         )),
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg2_path,
             Arc::clone(&schema1),
-            None,
-            None,
             rc2,
+            seg2_path_file,
         )),
     ];
     let segment_table = SegmentTable::new(
@@ -807,7 +841,7 @@ async fn correctness_regression_results_identical() {
 
     // Write segments with BOTH bloom filters AND inverted indexes.
     let csv1 = write_csv(&csv_dir, "seg1.csv", SEGMENT1_CSV);
-    let (schema1, seg1_path, rc1) = write_test_segment(
+    let (schema1, seg1_path, rc1, seg1_path_file) = write_test_segment(
         &csv1,
         "regression_test",
         &data_dir,
@@ -817,7 +851,7 @@ async fn correctness_regression_results_identical() {
     .await;
 
     let csv2 = write_csv(&csv_dir, "seg2.csv", SEGMENT2_CSV);
-    let (_schema2, seg2_path, rc2) = write_test_segment(
+    let (_schema2, seg2_path, rc2, seg2_path_file) = write_test_segment(
         &csv2,
         "regression_test",
         &data_dir,
@@ -828,19 +862,17 @@ async fn correctness_regression_results_identical() {
 
     // Session A: pruning ENABLED (indexes loaded lazily via ParquetSegments).
     let pruning_segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg1_path,
             Arc::clone(&schema1),
-            None,
-            None,
             rc1,
+            seg1_path_file,
         )),
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg2_path,
             Arc::clone(&schema1),
-            None,
-            None,
             rc2,
+            seg2_path_file,
         )),
     ];
     let pruning_table = SegmentTable::new(
@@ -855,27 +887,25 @@ async fn correctness_regression_results_identical() {
 
     // Session B: pruning DISABLED — write fresh segments without any indexes.
     let csv1b = write_csv(&csv_dir, "seg1b.csv", SEGMENT1_CSV);
-    let (schema1b, seg1b_path, rc1b) =
+    let (schema1b, seg1b_path, rc1b, seg1b_path_file) =
         write_test_segment(&csv1b, "regression_noidx", &data_dir, None, None).await;
 
     let csv2b = write_csv(&csv_dir, "seg2b.csv", SEGMENT2_CSV);
-    let (_schema2b, seg2b_path, rc2b) =
+    let (_schema2b, seg2b_path, rc2b, seg2b_path_file) =
         write_test_segment(&csv2b, "regression_noidx", &data_dir, None, None).await;
 
     let no_pruning_segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg1b_path,
             Arc::clone(&schema1b),
-            None,
-            None,
             rc1b,
+            seg1b_path_file,
         )),
-        Arc::new(ParquetSegment::new(
+        Arc::new(local_segment(
             seg2b_path,
             Arc::clone(&schema1b),
-            None,
-            None,
             rc2b,
+            seg2b_path_file,
         )),
     ];
     let no_pruning_table = SegmentTable::new(
@@ -1289,22 +1319,22 @@ async fn build_s3_bloom_segment_overlapping_stats(
     let csv_path = write_csv(csv_dir, &format!("bloomseg{seg}.csv"), &csv);
 
     // NO inverted index (None) — isolate the bloom path. Bloom on event_id.
-    let (schema, seg_dir, row_count) =
+    let (schema, seg_dir, row_count, data_file) =
         write_test_segment(&csv_path, "events", data_dir, None, Some(&bloom_configs)).await;
 
     let store = object_storage::build_object_store(config).expect("build in-memory store");
-    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_path = PathBuf::from(&data_file);
     let parquet_size = std::fs::metadata(&parquet_path)
-        .expect("stat data.parquet")
+        .expect("stat the sealed data file")
         .len();
     let object_key = format!("tables/events/bloomseg{seg}/data.parquet");
     object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
         .await
         .expect("upload parquet to in-memory store");
-    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+    std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
     assert!(
-        !parquet_path.exists(),
+        !seg_dir.join("data.parquet").exists() && !parquet_path.exists(),
         "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
     );
     assert!(
@@ -1371,7 +1401,7 @@ async fn build_s3_segment_without_local_parquet(
     }
     let csv_path = write_csv(csv_dir, &format!("seg{seg}.csv"), &csv);
 
-    let (schema, seg_dir, row_count) = write_test_segment(
+    let (schema, seg_dir, row_count, data_file) = write_test_segment(
         &csv_path,
         "events",
         data_dir,
@@ -1384,22 +1414,22 @@ async fn build_s3_segment_without_local_parquet(
     // copy. build_object_store caches by config identity, so this is the same
     // store instance register_s3_object_store wires onto the SessionContext.
     let store = object_storage::build_object_store(config).expect("build in-memory store");
-    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_path = PathBuf::from(&data_file);
     let parquet_size = std::fs::metadata(&parquet_path)
-        .expect("stat data.parquet")
+        .expect("stat the sealed data file")
         .len();
     let object_key = format!("tables/events/seg{seg}/data.parquet");
     object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
         .await
         .expect("upload parquet to in-memory store");
-    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+    std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
     assert!(
         seg_dir.join("inverted.idx").exists(),
         "fixture invariant: inverted index must stay LOCAL (seg {seg})"
     );
     assert!(
-        !parquet_path.exists(),
+        !seg_dir.join("data.parquet").exists() && !parquet_path.exists(),
         "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
     );
 
@@ -1662,7 +1692,7 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
     }
     let csv_path = write_csv(csv_dir, &format!("fla129bloom{seg}.csv"), &csv);
 
-    let (schema, seg_dir, row_count) = write_test_segment(
+    let (schema, seg_dir, row_count, data_file) = write_test_segment(
         &csv_path,
         "events",
         data_dir,
@@ -1673,22 +1703,22 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
 
     // Upload Parquet (with embedded bloom), delete local copy.
     let store = object_storage::build_object_store(config).expect("build in-memory store");
-    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_path = PathBuf::from(&data_file);
     let parquet_size = std::fs::metadata(&parquet_path)
-        .expect("stat data.parquet")
+        .expect("stat the sealed data file")
         .len();
     let object_key = format!("tables/events/fla129bloom{seg}/data.parquet");
     object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
         .await
         .expect("upload parquet to in-memory store");
-    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+    std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
     assert!(
         seg_dir.join("inverted.idx").exists(),
         "fixture invariant: inverted index must stay LOCAL (seg {seg})"
     );
     assert!(
-        !parquet_path.exists(),
+        !seg_dir.join("data.parquet").exists() && !parquet_path.exists(),
         "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
     );
 
@@ -1745,7 +1775,7 @@ async fn build_s3_segment_tenant_inverted_only(
     }
     let csv_path = write_csv(csv_dir, &format!("fla129nobloom{seg}.csv"), &csv);
 
-    let (schema, seg_dir, row_count) = write_test_segment(
+    let (schema, seg_dir, row_count, data_file) = write_test_segment(
         &csv_path,
         "events",
         data_dir,
@@ -1756,22 +1786,22 @@ async fn build_s3_segment_tenant_inverted_only(
 
     // Upload Parquet (no bloom embedded), delete local copy.
     let store = object_storage::build_object_store(config).expect("build in-memory store");
-    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_path = PathBuf::from(&data_file);
     let parquet_size = std::fs::metadata(&parquet_path)
-        .expect("stat data.parquet")
+        .expect("stat the sealed data file")
         .len();
     let object_key = format!("tables/events/fla129nobloom{seg}/data.parquet");
     object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
         .await
         .expect("upload parquet to in-memory store");
-    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+    std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
     assert!(
         seg_dir.join("inverted.idx").exists(),
         "fixture invariant: inverted index must stay LOCAL (seg {seg})"
     );
     assert!(
-        !parquet_path.exists(),
+        !seg_dir.join("data.parquet").exists() && !parquet_path.exists(),
         "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
     );
 

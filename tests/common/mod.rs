@@ -56,12 +56,12 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
+use rust_olap::file_load::load_file;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
 use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
-use rust_olap::segment::{build_star_tree_for_segment, write_segment};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
@@ -659,8 +659,6 @@ impl HarnessBuilder {
 
         let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
-        let transforms_ref = self.transform_configs.as_deref();
-        let inverted_ref = self.inverted_index_columns.as_deref();
         let bloom_cfgs: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>> =
             self.bloom_columns.as_ref().map(|cols| {
                 cols.iter()
@@ -671,100 +669,68 @@ impl HarnessBuilder {
                     })
                     .collect()
             });
-        let bloom_ref = bloom_cfgs.as_deref();
 
         let csv_path = self
             .source_file
             .clone()
             .unwrap_or_else(|| write_csv(&csv_dir, "data.csv", &self.csv_content));
-        let seg1_id = load_csv_segment_with_blooms(
-            &catalog,
-            &data_dir,
-            &csv_path,
-            &self.table_name,
-            transforms_ref,
-            inverted_ref,
-            bloom_ref,
-        )
-        .await;
 
-        let mut seg_ids = vec![seg1_id];
+        // The table is configured before its segments are loaded, so every index
+        // is built at load as it is in production.
+        let sink = local_warehouse_sink(&data_dir).await;
+        {
+            let (base_schema, _) = rust_olap::segment::read_source_batches(&csv_path, None)
+                .await
+                .expect("read the source file schema");
+            let mut cat = catalog.write().unwrap();
+            cat.create_table(&self.table_name, base_schema)
+                .expect("create table");
+            if let Some(configs) = &self.transform_configs {
+                cat.set_transform_configs(&self.table_name, configs.clone())
+                    .expect("set transforms");
+            }
+            if let Some(columns) = &self.inverted_index_columns {
+                cat.set_inverted_index_columns(&self.table_name, columns.clone())
+                    .expect("set inverted index columns");
+            }
+            if let Some(configs) = &bloom_cfgs {
+                cat.set_bloom_filter_columns(&self.table_name, configs.clone())
+                    .expect("set bloom filter columns");
+            }
+            if let Some(columns) = &self.range_index_columns {
+                cat.set_range_index_columns(&self.table_name, columns.clone())
+                    .expect("set range index columns");
+            }
+            if let Some(config) = &self.star_tree_config {
+                cat.set_star_tree_config(&self.table_name, config.clone())
+                    .expect("set star-tree config");
+            }
+            cat.save().expect("save catalog");
+        }
 
+        load_file(&catalog, &data_dir, &csv_path, &self.table_name, &sink)
+            .await
+            .expect("load the first segment");
+        if !self.index_second_segment {
+            catalog
+                .write()
+                .unwrap()
+                .clear_star_tree_config(&self.table_name)
+                .expect("clear star-tree config");
+        }
         for (i, extra) in self.extra_csvs.iter().enumerate() {
             let extra_path = write_csv(&csv_dir, &format!("data{}.csv", i + 2), extra);
-            let extra_seg_id = load_csv_segment_with_blooms(
-                &catalog,
-                &data_dir,
-                &extra_path,
-                &self.table_name,
-                transforms_ref,
-                inverted_ref,
-                bloom_ref,
-            )
-            .await;
-            seg_ids.push(extra_seg_id);
+            load_file(&catalog, &data_dir, &extra_path, &self.table_name, &sink)
+                .await
+                .expect("load an extra segment");
         }
-
-        // Configure inverted index columns on the catalog so the optimizer
-        // can detect coverage and route to the INVERTED_COUNT path.
-        // Register the Parquet bloom filter columns the segments were written with.
-        if let Some(configs) = &bloom_cfgs {
+        if !self.index_second_segment
+            && let Some(config) = &self.star_tree_config
+        {
             let mut cat = catalog.write().unwrap();
-            cat.set_bloom_filter_columns(&self.table_name, configs.clone())
-                .expect("set bloom filter columns");
+            cat.set_star_tree_config(&self.table_name, config.clone())
+                .expect("restore star-tree config");
             cat.save().expect("save catalog");
-        }
-        if let Some(columns) = &self.inverted_index_columns {
-            let mut cat = catalog.write().unwrap();
-            cat.set_inverted_index_columns(&self.table_name, columns.clone())
-                .expect("set inverted index columns");
-            cat.save().expect("save catalog");
-        }
-
-        // Build range indexes for segments that have range index columns configured.
-        if let Some(ri_cols) = &self.range_index_columns {
-            {
-                let mut cat = catalog.write().unwrap();
-                cat.set_range_index_columns(&self.table_name, ri_cols.clone())
-                    .expect("set range index columns");
-                cat.save().expect("save catalog");
-            }
-            for seg_id in &seg_ids {
-                let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
-                let file = std::fs::File::open(seg_dir.join("data.parquet")).expect("open segment");
-                let batches: Vec<datafusion::arrow::record_batch::RecordBatch> =
-                    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                        file,
-                    )
-                    .expect("parquet reader")
-                    .build()
-                    .expect("build reader")
-                    .collect::<Result<_, _>>()
-                    .expect("read batches");
-                rust_olap::ingestion::flush::build_range_indexes_from_batches(
-                    &batches, &seg_dir, ri_cols,
-                )
-                .expect("build range indexes should succeed");
-            }
-        }
-
-        if let Some(config) = &self.star_tree_config {
-            {
-                let mut cat = catalog.write().unwrap();
-                cat.set_star_tree_config(&self.table_name, config.clone())
-                    .unwrap();
-                cat.save().unwrap();
-            }
-
-            for (i, seg_id) in seg_ids.iter().enumerate() {
-                if i > 0 && !self.index_second_segment {
-                    continue;
-                }
-                let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
-                build_star_tree_for_segment(&seg_dir, config, None)
-                    .await
-                    .expect("star-tree build should succeed");
-            }
         }
 
         // Register a live mutable segment when requested, mirroring a table
@@ -885,81 +851,113 @@ pub fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     path
 }
 
-pub async fn load_csv_segment_with_transforms(
-    catalog: &Arc<RwLock<Catalog>>,
+/// Seal a CSV or Parquet file as one segment through the production
+/// [`seal_loaded`](rust_olap::file_load::seal_loaded), exactly as `.load` does:
+/// one Iceberg commit into `sink`, a ULID segment id, and the sidecar indexes
+/// built from the file's rows. Returns the schema (derived columns included)
+/// and the segment's metadata; registering it in a catalog is the caller's.
+pub async fn seal_test_segment(
+    sink: &rust_olap::iceberg_sink::IcebergSink,
     data_dir: &Path,
-    csv_path: &Path,
     table_name: &str,
+    source: &Path,
     transforms: Option<&[TransformConfig]>,
-    inverted_index_columns: Option<&[String]>,
-) -> String {
-    load_csv_segment_with_blooms(
-        catalog,
-        data_dir,
-        csv_path,
-        table_name,
-        transforms,
-        inverted_index_columns,
-        None,
+    indexes: rust_olap::ingestion::flush::SealIndexConfig<'_>,
+    write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'_>,
+) -> (
+    datafusion::arrow::datatypes::SchemaRef,
+    rust_olap::catalog::SegmentMetadata,
+) {
+    let (schema, batches) = rust_olap::segment::read_source_batches(source, transforms)
+        .await
+        .expect("read the source file");
+    let metadata = rust_olap::file_load::seal_loaded(
+        sink,
+        rust_olap::file_load::LoadedSegment {
+            batches,
+            table_name,
+            data_dir,
+            schema: Arc::clone(&schema),
+            indexes,
+            native_uuid: None,
+            write_config,
+        },
     )
     .await
+    .expect("seal_loaded should succeed")
+    .expect("the source file has rows");
+    (schema, metadata)
 }
 
-/// As [`load_csv_segment_with_transforms`], also writing Parquet bloom filters
-/// for `bloom_columns`.
-pub async fn load_csv_segment_with_blooms(
+/// Build the star-tree of a sealed segment after the fact, as the background
+/// indexer does: read the segment's committed data file, named by the catalog,
+/// and build the index into `segment_dir`. Returns the index size in bytes.
+///
+/// # Panics
+/// If the segment is not in the catalog or the build fails.
+pub async fn build_star_tree_for_sealed_segment(
     catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    csv_path: &Path,
-    table_name: &str,
+    segment_dir: &Path,
+    config: &StarTreeConfig,
     transforms: Option<&[TransformConfig]>,
-    inverted_index_columns: Option<&[String]>,
-    bloom_columns: Option<&[rust_olap::catalog::BloomFilterColumnConfig]>,
-) -> String {
-    let (full_schema, metadata) = write_segment(
-        csv_path,
-        table_name,
-        data_dir,
-        transforms,
-        inverted_index_columns,
-        bloom_columns,
+) -> u64 {
+    let segment_id = segment_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("segment directory name");
+    let table = segment_dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .expect("table directory name");
+    let location = catalog
+        .read()
+        .expect("catalog read")
+        .get_table(table)
+        .expect("table in catalog")
+        .segments()
+        .iter()
+        .find(|segment| segment.id == segment_id)
+        .and_then(|segment| segment.parquet_location.clone())
+        .expect("sealed segment with a data file in the catalog");
+    let batches =
+        datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(&location).expect("open the sealed data file"),
+        )
+        .expect("parquet reader")
+        .build()
+        .expect("build reader")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read the sealed data file");
+    rust_olap::segment::build_star_tree_from_batches(segment_dir, batches, config, transforms)
+        .expect("star-tree build should succeed")
+}
+
+/// A [`ParquetSegment`](rust_olap::parquet_segment::ParquetSegment) over a
+/// sealed segment: its data file is the committed Iceberg file the metadata
+/// records, and its indexes load lazily from `segment_dir` through caches that
+/// never evict.
+pub fn sealed_parquet_segment(
+    segment_dir: PathBuf,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    metadata: &rust_olap::catalog::SegmentMetadata,
+) -> rust_olap::parquet_segment::ParquetSegment {
+    use rust_olap::index_cache::{
+        BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+    };
+    rust_olap::parquet_segment::ParquetSegment::with_index_cache_and_location(
+        segment_dir,
+        schema,
         None,
         None,
-        None,
+        metadata.row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        metadata.parquet_location.clone(),
+        metadata.size_bytes,
     )
-    .await
-    .expect("write_segment should succeed");
-    let segment_id = metadata.id.clone();
-    let mut cat = catalog.write().expect("catalog lock");
-    if cat.get_table(table_name).is_none() {
-        if let Some(configs) = transforms.filter(|t| !t.is_empty()) {
-            // write_segment returns the full schema (base + derived columns).
-            // create_table needs the BASE schema; set_transform_configs will
-            // then recompute the full schema from base + transforms.
-            let derived_names: std::collections::HashSet<&str> = configs
-                .iter()
-                .map(|tc| tc.derived_column.as_str())
-                .collect();
-            let base_fields: Vec<std::sync::Arc<datafusion::arrow::datatypes::Field>> = full_schema
-                .fields()
-                .iter()
-                .filter(|f| !derived_names.contains(f.name().as_str()))
-                .map(std::sync::Arc::clone)
-                .collect();
-            let base_schema =
-                std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(base_fields));
-            cat.create_table(table_name, base_schema)
-                .expect("create table");
-            cat.set_transform_configs(table_name, configs.to_vec())
-                .expect("set transforms");
-        } else {
-            cat.create_table(table_name, full_schema)
-                .expect("create table");
-        }
-    }
-    cat.add_segment(table_name, metadata).expect("add segment");
-    cat.save().expect("save catalog");
-    segment_id
 }
 
 /// Build a typed `RecordBatch` from header-prefixed CSV text, casting each
@@ -1227,8 +1225,11 @@ pub async fn seal_with(
             data_dir: spec.data_dir,
             schema: spec.schema,
             indexes: spec.indexes,
-            partition: spec.partition,
-            latest_offset: spec.offset,
+            segment_id: rust_olap::ingestion::flush::streaming_segment_id(
+                spec.table,
+                spec.partition,
+                spec.offset,
+            ),
             watermark: &watermark,
             native_uuid: None,
             write_config: spec.write_config,

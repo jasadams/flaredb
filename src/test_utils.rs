@@ -142,8 +142,11 @@ pub async fn seal_with(
             data_dir: spec.data_dir,
             schema: spec.schema,
             indexes: spec.indexes,
-            partition: spec.partition,
-            latest_offset: spec.offset,
+            segment_id: crate::ingestion::flush::streaming_segment_id(
+                spec.table,
+                spec.partition,
+                spec.offset,
+            ),
             watermark: &watermark,
             native_uuid: None,
             write_config: spec.write_config,
@@ -172,4 +175,45 @@ pub async fn seal_plain(
         SealSpec::new(data_dir, table, schema, batches, partition, offset),
     )
     .await
+}
+
+/// Seal a CSV or Parquet file as one segment through the production
+/// [`seal_loaded`](crate::file_load::seal_loaded), exactly as `.load` does: one
+/// Iceberg commit into `sink`, a ULID segment id, and the sidecar indexes built
+/// from the file's rows. Returns the schema (derived columns included) and the
+/// segment's metadata; registering it in a catalog is the caller's.
+///
+/// # Panics
+/// If the file cannot be read or has no rows, or the seal fails.
+pub async fn seal_test_segment(
+    sink: &crate::iceberg_sink::IcebergSink,
+    data_dir: &Path,
+    table_name: &str,
+    source: &Path,
+    transforms: Option<&[crate::ingestion::transform::TransformConfig]>,
+    indexes: crate::ingestion::flush::SealIndexConfig<'_>,
+    write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
+) -> (
+    datafusion::arrow::datatypes::SchemaRef,
+    crate::catalog::SegmentMetadata,
+) {
+    let (schema, batches) = crate::segment::read_source_batches(source, transforms)
+        .await
+        .expect("read the source file");
+    let metadata = crate::file_load::seal_loaded(
+        sink,
+        crate::file_load::LoadedSegment {
+            batches,
+            table_name,
+            data_dir,
+            schema: Arc::clone(&schema),
+            indexes,
+            native_uuid: None,
+            write_config,
+        },
+    )
+    .await
+    .expect("seal_loaded should succeed")
+    .expect("the source file has rows");
+    (schema, metadata)
 }

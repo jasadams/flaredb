@@ -12,6 +12,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
+
+mod common;
+
 use rust_olap::bitmap_registry::{get_bitmap, new_bitmap_registry, register_bitmap};
 use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::StarTreeIndexCache;
@@ -19,7 +22,6 @@ use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::query_exec::{SegmentQueryPlanner, execute_scan_query_public};
 use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::segment::{build_star_tree_for_segment, write_segment};
 use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, reaggregate};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
@@ -214,10 +216,16 @@ async fn add_csv_segment(
 ) -> String {
     let csv = root.join(format!("{name}.csv"));
     std::fs::write(&csv, rows).unwrap();
-    let (schema, metadata) =
-        write_segment(&csv, "events", root, None, None, None, None, None, None)
-            .await
-            .unwrap();
+    let (schema, metadata) = common::seal_test_segment(
+        &common::local_warehouse_sink(root).await,
+        root,
+        "events",
+        &csv,
+        None,
+        Default::default(),
+        Default::default(),
+    )
+    .await;
     let id = metadata.id.clone();
     let mut catalog = catalog.write().unwrap();
     if catalog.get_table("events").is_none() {
@@ -225,6 +233,58 @@ async fn add_csv_segment(
     }
     catalog.add_segment("events", metadata).unwrap();
     id
+}
+
+/// The sealed data file of segment `id`, as the catalog records it.
+fn sealed_data_file(catalog: &Arc<RwLock<Catalog>>, id: &str) -> String {
+    sealed_metadata(catalog, id)
+        .parquet_location
+        .expect("sealed segment with a data file")
+}
+
+fn sealed_metadata(
+    catalog: &Arc<RwLock<Catalog>>,
+    id: &str,
+) -> rust_olap::catalog::SegmentMetadata {
+    catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .segments()
+        .iter()
+        .find(|segment| segment.id == id)
+        .cloned()
+        .expect("sealed segment in the catalog")
+}
+
+/// A segment over the sealed data file of `id`, its indexes loading from the
+/// segment directory through `star_tree_cache`.
+fn sealed_segment(
+    catalog: &Arc<RwLock<Catalog>>,
+    root: &Path,
+    id: &str,
+    schema: SchemaRef,
+    star_tree: Option<StarTreeConfig>,
+    bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
+    star_tree_cache: Arc<StarTreeIndexCache>,
+) -> ParquetSegment {
+    let metadata = sealed_metadata(catalog, id);
+    let location = metadata.parquet_location.expect("sealed data file");
+    let size = std::fs::metadata(&location).unwrap().len();
+    ParquetSegment::with_index_cache_and_location(
+        root.join("tables/events").join(id),
+        schema,
+        star_tree,
+        bitmap,
+        metadata.row_count,
+        star_tree_cache,
+        None,
+        None,
+        None,
+        Some(location),
+        size,
+    )
 }
 
 fn indexed_config() -> StarTreeConfig {
@@ -244,6 +304,7 @@ async fn mixed_index_fixture() -> (
     Arc<RwLock<RoaringBitmap>>,
     std::path::PathBuf,
     Arc<rust_olap::column_cache::DecodedColumnCache>,
+    Arc<RwLock<Catalog>>,
 ) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -259,31 +320,35 @@ async fn mixed_index_fixture() -> (
         .unwrap()
         .set_star_tree_config("events", config.clone())
         .unwrap();
-    build_star_tree_for_segment(&root.join("tables/events").join(&indexed), &config, None)
-        .await
-        .unwrap();
+    common::build_star_tree_for_sealed_segment(
+        &catalog,
+        &root.join("tables/events").join(&indexed),
+        &config,
+        None,
+    )
+    .await;
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &indexed, (0u32..2).collect()).unwrap();
     let bitmap = get_bitmap(&registry, "events", &indexed).unwrap();
     let schema = catalog_schema(&catalog);
     let segments = vec![
-        Arc::new(ParquetSegment::with_index_cache(
-            root.join("tables/events").join(&indexed),
+        Arc::new(sealed_segment(
+            &catalog,
+            root,
+            &indexed,
             Arc::clone(&schema),
             Some(config.clone()),
             Some(Arc::clone(&bitmap)),
-            2,
             Arc::new(StarTreeIndexCache::new(1 << 20)),
-            None,
-            None,
-            None,
         )),
-        Arc::new(ParquetSegment::new(
-            root.join("tables/events").join(fallback),
+        Arc::new(sealed_segment(
+            &catalog,
+            root,
+            &fallback,
             Arc::clone(&schema),
             Some(config),
             None,
-            2,
+            Arc::new(StarTreeIndexCache::new(0)),
         )),
     ];
     let planner = SegmentQueryPlanner::new(
@@ -297,7 +362,7 @@ async fn mixed_index_fixture() -> (
     .with_bitmap_registry(registry)
     .with_column_cache(Arc::clone(&cache));
     let mut parts = rust_olap::session::SessionParts::new(
-        StarTreeOptimizer::new(catalog),
+        StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
@@ -314,12 +379,12 @@ async fn mixed_index_fixture() -> (
     )
     .unwrap();
     let directory = root.join("tables/events").join(indexed);
-    (tmp, ctx, bitmap, directory, cache)
+    (tmp, ctx, bitmap, directory, cache, catalog)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn index_becoming_invalid_after_planning_remains_in_mixed_fallback_total() {
-    let (_tmp, ctx, bitmap, _directory, cache) = mixed_index_fixture().await;
+    let (_tmp, ctx, bitmap, _directory, cache, _catalog) = mixed_index_fixture().await;
     let plan = ctx
         .sql("SELECT SUM(v) FROM events")
         .await
@@ -502,7 +567,7 @@ async fn catalog_constructor_binds_bitmap_before_generation_publication_can_adva
             constructor.join().unwrap()
         })
     });
-    let directory = root.join("tables/events").join(&id);
+    let data_file = std::path::PathBuf::from(sealed_data_file(&catalog, &id));
     let schema = old_provider.schema();
     let replacement = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -515,9 +580,8 @@ async fn catalog_constructor_binds_bitmap_before_generation_publication_can_adva
     {
         let mut catalog = catalog.write().unwrap();
         rust_olap::file_lifetime::with_local_mutation(|| {
-            std::fs::rename(&directory, directory.with_extension("old"))?;
-            std::fs::create_dir_all(&directory)?;
-            let file = directory.join("data.parquet");
+            std::fs::rename(&data_file, data_file.with_extension("old"))?;
+            let file = data_file.clone();
             let mut writer = ArrowWriter::try_new(std::fs::File::create(&file)?, schema, None)?;
             writer.write(&replacement)?;
             writer.close()?;
@@ -558,7 +622,7 @@ async fn catalog_constructor_binds_bitmap_before_generation_publication_can_adva
 }
 
 async fn uncached_index_change_uses_admitted_generation(replace: bool) {
-    let (_tmp, ctx, bitmap, directory, cache) = mixed_index_fixture().await;
+    let (tmp, ctx, bitmap, directory, cache, catalog) = mixed_index_fixture().await;
     let plan = ctx
         .sql("SELECT SUM(v) FROM events")
         .await
@@ -579,8 +643,10 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         exclusion_predicates: vec![],
         in_predicates: vec![],
     };
-    let guard = ParquetSegment::with_index_cache(
-        directory.clone(),
+    let guard = sealed_segment(
+        &catalog,
+        tmp.path(),
+        directory.file_name().unwrap().to_str().unwrap(),
         Arc::new(
             ctx.table("events")
                 .await
@@ -591,11 +657,7 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         ),
         Some(indexed_config()),
         Some(Arc::clone(&bitmap)),
-        2,
         Arc::new(StarTreeIndexCache::new(0)),
-        None,
-        None,
-        None,
     );
     assert!(rust_olap::segment_query::Segment::can_use_index(
         &guard, &request
@@ -609,11 +671,8 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         std::fs::create_dir(&directory).unwrap();
         // The old plan must use its admitted data, even when the current path
         // now has a valid index for an unrelated generation.
-        std::fs::copy(retired.join("data.parquet"), directory.join("data.parquet")).unwrap();
         let config = indexed_config();
-        build_star_tree_for_segment(&directory, &config, None)
-            .await
-            .unwrap();
+        common::build_star_tree_for_sealed_segment(&catalog, &directory, &config, None).await;
         std::fs::remove_dir_all(retired).unwrap();
     } else {
         std::fs::remove_file(
@@ -656,7 +715,7 @@ async fn sidecar_directory_replacement_after_planning_uses_admitted_raw_fallback
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unchanged_genuine_index_stays_indexed_after_raw_admission() {
-    let (_tmp, ctx, _bitmap, _directory, cache) = mixed_index_fixture().await;
+    let (_tmp, ctx, _bitmap, _directory, cache, _catalog) = mixed_index_fixture().await;
     let plan = ctx
         .sql("SELECT SUM(v) FROM events")
         .await
@@ -688,7 +747,6 @@ struct RemoteIndexedFixture {
 
 async fn publish_remote_fixture(
     catalog: &Arc<RwLock<Catalog>>,
-    directory: &Path,
     id: &str,
 ) -> (
     Arc<rust_olap::object_storage::ObjectStorageConfig>,
@@ -698,7 +756,8 @@ async fn publish_remote_fixture(
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path as ObjectPath;
 
-    let bytes = std::fs::read(directory.join("data.parquet")).unwrap();
+    let data_file = sealed_data_file(catalog, id);
+    let bytes = std::fs::read(&data_file).unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
     let config = Arc::new(rust_olap::object_storage::ObjectStorageConfig {
         endpoint: rust_olap::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
@@ -714,7 +773,7 @@ async fn publish_remote_fixture(
         .put(&ObjectPath::from("immutable.parquet"), bytes.into())
         .await
         .unwrap();
-    std::fs::remove_file(directory.join("data.parquet")).unwrap();
+    std::fs::remove_file(&data_file).unwrap();
     {
         let mut catalog = catalog.write().unwrap();
         let mut metadata = catalog.get_table("events").unwrap().segments()[0].clone();
@@ -737,10 +796,8 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         .unwrap()
         .set_star_tree_config("events", index.clone())
         .unwrap();
-    build_star_tree_for_segment(&directory, &index, None)
-        .await
-        .unwrap();
-    let (config, location, size) = publish_remote_fixture(&catalog, &directory, &id).await;
+    common::build_star_tree_for_sealed_segment(&catalog, &directory, &index, None).await;
+    let (config, location, size) = publish_remote_fixture(&catalog, &id).await;
     let authority = rust_olap::file_lifetime::remote_store_config_authority(&config).unwrap();
     let retirement_key = rust_olap::file_lifetime::scoped_remote_key(&authority, &location);
     let registry = new_bitmap_registry();
@@ -1078,22 +1135,20 @@ async fn mutable_sealed_upsert_fixture() -> (
     .with_bitmap_registry(Arc::clone(&registry))
     .with_mutable_segments(mutable_registry);
     let parts = rust_olap::session::SessionParts::new(
-        StarTreeOptimizer::new(catalog),
+        StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
     );
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
-    let immutable = Arc::new(ParquetSegment::with_index_cache(
-        temporary.path().join("tables/events").join(sealed),
+    let immutable = Arc::new(sealed_segment(
+        &catalog,
+        temporary.path(),
+        &sealed,
         Arc::clone(&schema),
         None,
         Some(Arc::clone(&bitmap)),
-        1,
         Arc::new(StarTreeIndexCache::new(0)),
-        None,
-        None,
-        None,
     ));
     let metadata = Arc::new(ParquetMetadataCache::new(16));
     let provider = MutableTableProvider::new(

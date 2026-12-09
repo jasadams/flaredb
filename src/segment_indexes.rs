@@ -303,6 +303,21 @@ struct StatsAccumulator {
     /// this equals the file's row-group count are min/max (and the null
     /// count) proven to cover every row — see [`ColumnStats::null_count`].
     row_groups_with_stats: usize,
+    /// A row group's statistics cannot be compared with a predicate bound, so
+    /// the other row groups' bounds do not cover the column.
+    unusable: bool,
+}
+
+impl StatsAccumulator {
+    const fn new() -> Self {
+        Self {
+            min: None,
+            max: None,
+            null_count: Some(0),
+            row_groups_with_stats: 0,
+            unusable: false,
+        }
+    }
 }
 
 // ─── SegmentIndexes ────────────────────────────────────────────────────
@@ -695,6 +710,9 @@ impl SegmentIndexes {
         let result: HashMap<String, ColumnStats> = stats_map
             .into_iter()
             .filter_map(|(name, acc)| {
+                if acc.unusable {
+                    return None;
+                }
                 let null_count = if acc.row_groups_with_stats == num_row_groups {
                     acc.null_count
                 } else {
@@ -727,7 +745,8 @@ impl SegmentIndexes {
 /// Fold one column chunk's statistics into the per-column accumulators.
 ///
 /// A column with no statistics, or whose statistics no predicate bound can be
-/// compared with (decimal), adds nothing and so never prunes.
+/// compared with (a decimal that is not a non-negative integer fitting `u64`),
+/// adds nothing and so never prunes.
 fn accumulate_column_stats(
     stats_map: &mut HashMap<String, StatsAccumulator>,
     col_meta: &datafusion::parquet::file::metadata::ColumnChunkMetaData,
@@ -738,33 +757,44 @@ fn accumulate_column_stats(
     let Some(statistics) = col_meta.statistics() else {
         return;
     };
-    // Decimal statistics are big-endian two's-complement bytes that
-    // no predicate bound compares with: never prune on them.
-    if matches!(
-        arrow_types.get(&col_name),
-        Some(
-            datafusion::arrow::datatypes::DataType::Decimal128(..)
-                | datafusion::arrow::datatypes::DataType::Decimal256(..)
-        )
-    ) {
-        return;
-    }
-
     let logical_type = col_meta.column_descr().logical_type_ref();
     let converted = col_meta.column_descr().converted_type();
-    let (rg_min, rg_max) = extract_min_max(
-        statistics,
-        logical_type,
-        arrow_types.get(&col_name),
-        converted,
-    );
+    let (rg_min, rg_max) = match arrow_types.get(&col_name) {
+        // A scale-0 decimal is an integer (the Iceberg form of a `UInt64`
+        // column): compare its statistics as `u64` when they fit.
+        Some(datafusion::arrow::datatypes::DataType::Decimal128(_, 0)) => {
+            let datafusion::parquet::file::statistics::Statistics::FixedLenByteArray(bounds) =
+                statistics
+            else {
+                return;
+            };
+            let bound = |value: Option<&datafusion::parquet::data_type::FixedLenByteArray>| {
+                value
+                    .and_then(|v| decimal_bytes_as_u64(v.data()))
+                    .map(ColumnStatValue::UInt64)
+            };
+            let (min, max) = (bound(bounds.min_opt()), bound(bounds.max_opt()));
+            if min.is_none() || max.is_none() {
+                stats_map
+                    .entry(col_name)
+                    .or_insert_with(StatsAccumulator::new)
+                    .unusable = true;
+                return;
+            }
+            (min, max)
+        }
+        // Other decimal statistics are big-endian two's-complement bytes that
+        // no predicate bound compares with: never prune on them.
+        Some(
+            datafusion::arrow::datatypes::DataType::Decimal128(..)
+            | datafusion::arrow::datatypes::DataType::Decimal256(..),
+        ) => return,
+        arrow_type => extract_min_max(statistics, logical_type, arrow_type, converted),
+    };
 
-    let entry = stats_map.entry(col_name).or_insert(StatsAccumulator {
-        min: None,
-        max: None,
-        null_count: Some(0),
-        row_groups_with_stats: 0,
-    });
+    let entry = stats_map
+        .entry(col_name)
+        .or_insert_with(StatsAccumulator::new);
     entry.row_groups_with_stats += 1;
     entry.null_count = match (entry.null_count, statistics.null_count_opt()) {
         (Some(acc), Some(n)) => acc.checked_add(n),
@@ -796,18 +826,33 @@ fn accumulate_column_stats(
     }
 }
 
+/// A decimal statistic (big-endian two's-complement bytes) as a `u64`, when it is
+/// a non-negative integer that fits.
+fn decimal_bytes_as_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let mut widened = if bytes[0] & 0x80 == 0 {
+        [0; 16]
+    } else {
+        [0xff; 16]
+    };
+    widened[16 - bytes.len()..].copy_from_slice(bytes);
+    u64::try_from(i128::from_be_bytes(widened)).ok()
+}
+
 /// Whether min/max statistics of a column stored as `file` compare correctly
 /// with a literal of the `declared` type: the same type, integers of any width
-/// (statistics are widened to Int64; `UInt64` is excluded, its values need not
-/// fit), strings, floats, or timestamps (the file's unit is converted to
+/// (statistics are widened to Int64), a `UInt64` stored as a scale-0 decimal
+/// (statistics are read as `u64`), strings, floats, or timestamps (the file's unit is converted to
 /// milliseconds when the statistics are read).
 fn stats_domain_matches(
     declared: &datafusion::arrow::datatypes::DataType,
     file: &datafusion::arrow::datatypes::DataType,
 ) -> bool {
     use datafusion::arrow::datatypes::DataType::{
-        Float32, Float64, Int8, Int16, Int32, Int64, LargeUtf8, Timestamp, UInt8, UInt16, UInt32,
-        Utf8, Utf8View,
+        Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, LargeUtf8, Timestamp, UInt8,
+        UInt16, UInt32, UInt64, Utf8, Utf8View,
     };
     if declared == file {
         return true;
@@ -818,6 +863,7 @@ fn stats_domain_matches(
     let string =
         |t: &datafusion::arrow::datatypes::DataType| matches!(t, Utf8 | LargeUtf8 | Utf8View);
     (integer(declared) && integer(file))
+        || (matches!(declared, UInt64) && matches!(file, Decimal128(_, 0)))
         || (string(declared) && string(file))
         || (matches!(declared, Float32 | Float64) && matches!(file, Float32 | Float64))
         || (matches!(declared, Timestamp(..)) && matches!(file, Timestamp(..)))
@@ -1740,5 +1786,59 @@ mod tests {
             &bstats,
             &range_pred(None, Some(("xxx", true)))
         ));
+    }
+
+    /// FLA-228: a `UInt64` column sealed into Iceberg is a scale-0 decimal; its
+    /// statistics are read as `u64` so a value outside `[min, max]` prunes, and a
+    /// column holding a value that is not a `u64` has no statistics at all.
+    #[test]
+    fn decimal_bridged_unsigned_statistics_are_read_as_u64() {
+        use datafusion::arrow::array::Decimal128Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let declared = Schema::new(vec![Field::new("u64", DataType::UInt64, false)]);
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "u64",
+            DataType::Decimal128(20, 0),
+            false,
+        )]));
+        let stats_of = |row_groups: &[Vec<i128>]| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("t.parquet");
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .build();
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(&path).unwrap(),
+                Arc::clone(&file_schema),
+                Some(props),
+            )
+            .unwrap();
+            for values in row_groups {
+                let column = Decimal128Array::from(values.clone())
+                    .with_precision_and_scale(20, 0)
+                    .unwrap();
+                writer
+                    .write(
+                        &RecordBatch::try_new(Arc::clone(&file_schema), vec![Arc::new(column)])
+                            .unwrap(),
+                    )
+                    .unwrap();
+                writer.flush().unwrap();
+            }
+            writer.close().unwrap();
+            SegmentIndexes::load_column_stats_from_file(&path, &declared)
+        };
+
+        let stats = stats_of(&[vec![7, 9], vec![5, i128::from(u64::MAX)]]).expect("statistics");
+        let column = &stats["u64"];
+        assert_eq!(column.min, ColumnStatValue::UInt64(5));
+        assert_eq!(column.max, ColumnStatValue::UInt64(u64::MAX));
+        // One row group holds a value no `u64` can: no bound covers the column.
+        assert!(stats_of(&[vec![7, 9], vec![-1, 5]]).is_none());
+        assert!(stats_of(&[vec![7, 9], vec![5, i128::from(u64::MAX) + 1]]).is_none());
     }
 }

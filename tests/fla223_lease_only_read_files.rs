@@ -13,10 +13,11 @@ use tempfile::TempDir;
 
 use rust_olap::catalog::BloomFilterColumnConfig;
 use rust_olap::file_lifetime::acquire_local;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment::write_segment;
+use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::segment_query::Segment;
 use rust_olap::table_provider::SegmentTable;
+
+mod common;
 
 const SEGMENT1_CSV: &str = "city,country\nTokyo,Japan\nDelhi,India\n";
 const SEGMENT2_CSV: &str = "city,country\nLondon,UK\nParis,France\n";
@@ -45,26 +46,28 @@ async fn fixture(bloom: bool, inverted: bool) -> Fixture {
     for (name, csv) in [("seg1.csv", SEGMENT1_CSV), ("seg2.csv", SEGMENT2_CSV)] {
         let csv_path = csv_dir.join(name);
         std::fs::write(&csv_path, csv).expect("write csv");
-        let (written_schema, meta) = write_segment(
-            &csv_path,
-            "cities",
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let (written_schema, meta) = common::seal_test_segment(
+            &sink,
             &data_dir,
+            "cities",
+            &csv_path,
             None,
-            inverted.then_some(inverted_columns.as_slice()),
-            bloom.then_some(bloom_configs.as_slice()),
-            None,
-            None,
-            None,
+            SealIndexConfig {
+                inverted_index_columns: inverted.then_some(inverted_columns.as_slice()),
+                ..Default::default()
+            },
+            rust_olap::iceberg_sink::SegmentWriteConfig {
+                bloom_filter_columns: bloom.then_some(bloom_configs.as_slice()),
+                ..Default::default()
+            },
         )
-        .await
-        .expect("write segment");
+        .await;
         let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
-        segments.push(Arc::new(ParquetSegment::new(
+        segments.push(Arc::new(common::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&written_schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         )));
         schema = Some(written_schema);
     }
