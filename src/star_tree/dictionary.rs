@@ -602,22 +602,16 @@ fn build_dictionary(batches: &[RecordBatch], column_name: &str) -> Result<Dimens
         return Ok(DimensionDictionary::from_values(column_name, values)?.with_null(has_null));
     }
 
-    // A running deduplicated key set: memory is bounded by the distinct
-    // values seen so far, not by the number of rows or batches.
-    let mut keys: Vec<i64> = Vec::new();
+    // A running set of distinct keys: memory is bounded by the distinct values
+    // seen, and the work is linear in the rows; `from_keys` sorts once.
+    let mut keys: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for batch in batches {
         let idx = batch.schema().index_of(column_name)?;
-        let mut batch_keys: Vec<i64> = Vec::new();
         for_each_int_key(batch.column(idx).as_ref(), |key| {
             if let Some(key) = key {
-                batch_keys.push(key);
+                keys.insert(key);
             }
         })?;
-        batch_keys.sort_unstable();
-        batch_keys.dedup();
-        keys.extend(batch_keys);
-        keys.sort_unstable();
-        keys.dedup();
     }
     Ok(DimensionDictionary::from_keys(column_name, data_type, keys)?.with_null(has_null))
 }
@@ -1682,6 +1676,61 @@ mod tests {
         )
         .unwrap();
         assert!(encode_dimensions(&[a, b], &["dim".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn many_batches_build_one_sorted_dictionary() {
+        // Many small batches with overlapping and fresh values, plus NULLs.
+        let batches: Vec<RecordBatch> = (0..300_i64)
+            .map(|b| {
+                let values: Vec<Option<i64>> = (0..50_i64)
+                    .map(|i| {
+                        if i == 49 {
+                            None
+                        } else {
+                            Some(((b * 37 + i * 11) % 1000) - 500)
+                        }
+                    })
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("dim", DataType::Int64, true)])),
+                    vec![Arc::new(Int64Array::from(values))],
+                )
+                .unwrap()
+            })
+            .collect();
+        let expected: std::collections::BTreeSet<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let encoded = encode_dimensions(&batches, &["dim".to_owned()]).unwrap();
+        let dict = &encoded.dictionaries[0];
+        assert_eq!(dict.len(), expected.len());
+        assert!(dict.has_null());
+        let decoded = dict
+            .decode_array(0..i32::try_from(dict.len()).unwrap())
+            .unwrap();
+        assert_eq!(
+            decoded.as_primitive::<Int64Type>().values().to_vec(),
+            expected.into_iter().collect::<Vec<_>>(),
+            "ascending, deduplicated"
+        );
+        // Every row of every batch encodes to its value's ID (or the NULL ID).
+        for (batch, encoded) in batches.iter().zip(&encoded.batches) {
+            let ids = encoded.column(0).as_primitive::<Int32Type>();
+            for (value, id) in batch.column(0).as_primitive::<Int64Type>().iter().zip(ids) {
+                match value {
+                    Some(v) => assert_eq!(dict.lookup(&v.to_string()).unwrap(), id),
+                    None => assert_eq!(dict.null_id(), id),
+                }
+            }
+        }
     }
 
     #[test]
