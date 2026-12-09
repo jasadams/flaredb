@@ -1587,7 +1587,6 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::catalog::Catalog;
-    use crate::segment::write_segment;
     use crate::star_tree::builder::StarTreeBuilder;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -2229,32 +2228,20 @@ mod tests {
             "city,country,population\nNYC,US,8000000\nLA,US,4000000\nChicago,US,2700000\nBerlin,DE,3700000\nMunich,DE,1500000\nTokyo,JP,14000000\n",
         );
 
-        // Write the segment using the segment writer.
-        let (schema, seg_meta) = write_segment(
-            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
-        )
-        .await
-        .expect("write_segment should succeed");
-
-        // Build star-tree index for this segment's data.
-        let seg_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-        let parquet_path = seg_dir.join("data.parquet");
-
-        // Read back the parquet data to build the star-tree.
-        let read_ctx = SessionContext::new();
-        let df = read_ctx
-            .read_parquet(
-                parquet_path.to_str().expect("valid UTF-8"),
-                ParquetReadOptions::default(),
-            )
-            .await
-            .expect("should read parquet");
-        let batches = df.collect().await.expect("should collect batches");
-
+        // Seal the segment through the production seal; the star-tree index is
+        // built from the sealed rows at seal time.
         let config = test_star_tree_config();
-        let index = StarTreeBuilder::build(&batches, &config).expect("build star-tree");
-        let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
-        index.write_to(&idx_path).expect("write star-tree index");
+        let (schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig {
+                star_tree: Some(&config),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
 
         // Create catalog with the table and segment.
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
@@ -2297,12 +2284,10 @@ mod tests {
             .iter()
             .map(|seg| {
                 let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
-                Arc::new(crate::parquet_segment::ParquetSegment::new(
+                Arc::new(crate::test_utils::sealed_parquet_segment(
                     seg_dir,
                     Arc::clone(&schema),
-                    None,
-                    None,
-                    seg.row_count,
+                    seg,
                 ))
             })
             .collect();

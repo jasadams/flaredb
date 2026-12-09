@@ -414,8 +414,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::segment::build_star_tree_for_segment;
-    use crate::segment::write_segment;
+    use crate::ingestion::flush::SealIndexConfig;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
@@ -462,18 +461,20 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
-        )
-        .await
-        .expect("write_segment should succeed");
-
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-
         let config = test_star_tree_config();
-        build_star_tree_for_segment(&segment_dir, &config, None)
-            .await
-            .expect("build star-tree should succeed");
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv_path,
+            SealIndexConfig {
+                star_tree: Some(&config),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
+
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
 
         let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
         assert!(idx_path.exists(), "star-tree index file should exist");
@@ -712,13 +713,6 @@ mod tests {
         let csv_path = csv_dir.join("cities.csv");
         std::fs::write(&csv_path, csv).expect("write csv");
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
-        )
-        .await
-        .expect("write_segment should succeed");
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-
         let config = StarTreeConfig {
             dimensions_split_order: vec!["country".to_owned()],
             metric_aggregations: vec![
@@ -733,9 +727,18 @@ mod tests {
             ],
             max_leaf_records: 10,
         };
-        build_star_tree_for_segment(&segment_dir, &config, None)
-            .await
-            .expect("build star-tree should succeed");
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv_path,
+            SealIndexConfig {
+                star_tree: Some(&config),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
 
         let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
 
@@ -784,7 +787,7 @@ mod tests {
         assert!(!loaded.nodes.is_empty(), "loaded index should be valid");
     }
 
-    /// Write a different CSV so `write_segment` produces a distinct segment
+    /// Write a different CSV so the seal produces a distinct segment
     /// directory (different table name) with its own star-tree index file.
     fn write_test_csv_alt(dir: &std::path::Path) -> std::path::PathBuf {
         let csv_path = dir.join("countries.csv");
@@ -811,26 +814,20 @@ mod tests {
 
         let csv_path = write_test_csv_alt(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path,
-            "countries",
-            &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("write_segment should succeed");
-
-        let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
-
         let config = test_star_tree_config();
-        build_star_tree_for_segment(&segment_dir, &config, None)
-            .await
-            .expect("build star-tree should succeed");
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "countries",
+            &csv_path,
+            SealIndexConfig {
+                star_tree: Some(&config),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
+
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "countries", &seg_meta);
 
         let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
         assert!(idx_path.exists(), "star-tree index file should exist");
@@ -952,21 +949,19 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path,
-            "cities",
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            Some(&["city".to_owned(), "country".to_owned()]),
-            None,
-            None,
-            None,
-            None,
+            "cities",
+            &csv_path,
+            SealIndexConfig {
+                inverted_index_columns: Some(&["city".to_owned(), "country".to_owned()]),
+                ..Default::default()
+            },
+            Default::default(),
         )
-        .await
-        .expect("write_segment with inverted index should succeed");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
         let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
         assert!(idx_path.exists(), "inverted index file should exist");
 
@@ -983,21 +978,19 @@ mod tests {
 
         let csv_path = write_test_csv_alt(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path,
-            "countries",
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            Some(&["city".to_owned(), "country".to_owned()]),
-            None,
-            None,
-            None,
-            None,
+            "countries",
+            &csv_path,
+            SealIndexConfig {
+                inverted_index_columns: Some(&["city".to_owned(), "country".to_owned()]),
+                ..Default::default()
+            },
+            Default::default(),
         )
-        .await
-        .expect("write_segment with inverted index should succeed");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "countries", &seg_meta);
         let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
         assert!(idx_path.exists(), "inverted index file should exist");
 

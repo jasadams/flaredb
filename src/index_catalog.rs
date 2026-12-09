@@ -508,7 +508,6 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::segment::{build_star_tree_for_segment, write_segment};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
@@ -537,33 +536,31 @@ mod tests {
     }
 
     /// Build a segment dir with a Parquet file, a star-tree index, and an
-    /// inverted index. Returns (guard, segment_dir).
-    async fn setup_segment() -> (TempDir, PathBuf) {
+    /// inverted index. Returns (guard, segment_dir, sealed data file).
+    async fn setup_segment() -> (TempDir, PathBuf, PathBuf) {
         let tmp = TempDir::new().expect("temp dir");
         let data_dir = tmp.path().join("data");
         let csv_dir = tmp.path().join("csvs");
         std::fs::create_dir_all(&csv_dir).expect("csv dir");
         let csv_path = write_test_csv(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(
-            &csv_path,
-            "cities",
+        let config = star_tree_config();
+        let (_schema, seg_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            Some(&["city".to_owned(), "country".to_owned()]),
-            None,
-            None,
-            None,
-            None,
+            "cities",
+            &csv_path,
+            crate::ingestion::flush::SealIndexConfig {
+                star_tree: Some(&config),
+                inverted_index_columns: Some(&["city".to_owned(), "country".to_owned()]),
+                ..Default::default()
+            },
+            Default::default(),
         )
-        .await
-        .expect("write_segment");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-        build_star_tree_for_segment(&segment_dir, &star_tree_config(), None)
-            .await
-            .expect("build star-tree");
-        (tmp, segment_dir)
+        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
+        let data_file = crate::test_utils::sealed_data_file(&seg_meta);
+        (tmp, segment_dir, data_file)
     }
 
     fn local_binding(segment_dir: &Path) -> DataBinding {
@@ -613,7 +610,7 @@ mod tests {
     async fn resolve_matches_accessor_paths() {
         // The "pure indirection" proof: resolve yields the SAME local paths the
         // pre-refactor SegmentIndexes accessors compute.
-        let (_tmp, seg) = setup_segment().await;
+        let (_tmp, seg, data_file) = setup_segment().await;
         let catalog = ManifestIndexCatalog::empty();
         let binding = local_binding(&seg);
 
@@ -641,14 +638,13 @@ mod tests {
             )
         );
 
+        // Bloom filters live in the sealed data file the binding names.
+        let sealed = DataBinding::local_file(Arc::from("cities"), seg.clone(), data_file.clone());
         let bloom = catalog
-            .resolve(&binding, IndexKind::Bloom, None)
+            .resolve(&sealed, IndexKind::Bloom, None)
             .expect("resolve ok")
-            .expect("bloom (data.parquet) present");
-        assert_eq!(
-            bloom.location.as_local_file(),
-            Some(seg.join("data.parquet").as_path())
-        );
+            .expect("bloom (sealed data file) present");
+        assert_eq!(bloom.location.as_local_file(), Some(data_file.as_path()));
 
         // Range sidecar for a specific column matches range_{col}.idx.
         assert!(
@@ -680,7 +676,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn from_table_gates_star_tree_on_config() {
-        let (_tmp, seg) = setup_segment().await;
+        let (_tmp, seg, _data_file) = setup_segment().await;
 
         // A table registered WITHOUT a star-tree config must not resolve the
         // star-tree sidecar even though the file exists on disk — mirroring the

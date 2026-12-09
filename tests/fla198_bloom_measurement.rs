@@ -259,7 +259,7 @@ fn footer_range(bytes: &[u8]) -> std::ops::Range<u64> {
     (size - 8 - metadata_len)..size
 }
 
-fn write_segment_parquet(
+fn write_parquet_fixture(
     dir: &Path,
     segment: usize,
 ) -> (Vec<u8>, std::ops::Range<u64>, Vec<std::ops::Range<u64>>) {
@@ -339,7 +339,7 @@ async fn publish_fixture(
     let mut files = Vec::with_capacity(SEGMENTS);
     let mut layouts = std::collections::HashMap::with_capacity(SEGMENTS);
     for segment in 0..SEGMENTS {
-        let (bytes, footer, bloom) = write_segment_parquet(dir, segment);
+        let (bytes, footer, bloom) = write_parquet_fixture(dir, segment);
         let object = format!("tables/events/seg{segment}/data.parquet");
         let size = bytes.len() as u64;
         store

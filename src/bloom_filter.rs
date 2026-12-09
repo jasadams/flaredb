@@ -467,7 +467,6 @@ mod tests {
     use super::*;
     use crate::catalog::BloomFilterColumnConfig;
     use crate::index_cache::{BloomFilterCache, CacheableIndex};
-    use crate::segment::write_segment;
 
     /// Create a CSV with bloom-filter-eligible string columns and write a
     /// segment that has bloom filters enabled. Returns (tmp_dir, parquet_path).
@@ -500,22 +499,22 @@ mod tests {
                 ndv: None,
             },
         ];
-        let (_schema, seg_meta) = write_segment(
-            &csv_path,
-            "events",
+        let sink = crate::test_utils::local_warehouse_sink(&data_dir).await;
+        let (_schema, seg_meta) = crate::test_utils::seal_test_segment(
+            &sink,
             &data_dir,
+            "events",
+            &csv_path,
             None,
-            None,
-            Some(&bloom_configs),
-            None,
-            None,
-            None,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            crate::iceberg_sink::SegmentWriteConfig {
+                bloom_filter_columns: Some(&bloom_configs),
+                ..Default::default()
+            },
         )
-        .await
-        .expect("write_segment with bloom filters should succeed");
+        .await;
 
-        let segment_dir = data_dir.join("tables").join("events").join(&seg_meta.id);
-        let parquet_path = segment_dir.join("data.parquet");
+        let parquet_path = crate::test_utils::sealed_data_file(&seg_meta);
         assert!(parquet_path.exists(), "parquet file should exist");
 
         (tmp, parquet_path)

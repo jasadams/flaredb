@@ -890,7 +890,6 @@ mod tests {
     use crate::catalog::SegmentMetadata;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
     use crate::parquet_metadata_cache::ParquetMetadataCache;
-    use crate::segment::write_segment;
     use chrono::{TimeZone, Utc};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::prelude::SessionContext;
@@ -948,25 +947,15 @@ mod tests {
     async fn native_admission_keeps_original_generation_and_bitmap() {
         let directory = TempDir::new().unwrap();
         let csv = write_csv(directory.path(), "rows.csv", "id\n1\n2\n");
-        let (arrow_schema, metadata) = write_segment(
-            &csv,
-            "items",
+        let (arrow_schema, metadata) = crate::test_utils::seal_csv_segment(
             directory.path(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "items",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .unwrap();
-        let source = directory
-            .path()
-            .join("tables")
-            .join("items")
-            .join(&metadata.id)
-            .join("data.parquet");
+        .await;
+        let source = crate::test_utils::sealed_data_file(&metadata);
         let mut catalog = Catalog::load(directory.path()).unwrap();
         catalog.create_table("items", arrow_schema).unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
@@ -1358,19 +1347,14 @@ mod tests {
     async fn native_admission_rejects_stale_same_id_published_storage() {
         let directory = TempDir::new().unwrap();
         let csv = write_csv(directory.path(), "rows.csv", "id\n1\n2\n");
-        let (schema, metadata) = write_segment(
-            &csv,
-            "items",
+        let (schema, metadata) = crate::test_utils::seal_csv_segment(
             directory.path(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "items",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .unwrap();
+        .await;
         let mut catalog = Catalog::load(directory.path()).unwrap();
         catalog.create_table("items", Arc::clone(&schema)).unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
@@ -1551,19 +1535,14 @@ mod tests {
     async fn native_capture_waits_for_atomic_hot_append_and_cold_invalidation() {
         let directory = TempDir::new().unwrap();
         let csv = write_csv(directory.path(), "old.csv", "id\n1\n");
-        let (arrow_schema, metadata) = write_segment(
-            &csv,
-            "items",
+        let (arrow_schema, metadata) = crate::test_utils::seal_csv_segment(
             directory.path(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "items",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .unwrap();
+        .await;
         let mut catalog = Catalog::load(directory.path()).unwrap();
         catalog
             .create_table("items", Arc::clone(&arrow_schema))
@@ -1994,16 +1973,22 @@ mod tests {
         );
 
         // Write segments to disk using the segment writer.
-        let (schema, meta1) = write_segment(
-            &csv1, "cities", &data_dir, None, None, None, None, None, None,
+        let (schema, meta1) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv1,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment for batch1 should succeed");
-        let (_schema2, meta2) = write_segment(
-            &csv2, "cities", &data_dir, None, None, None, None, None, None,
+        .await;
+        let (_schema2, meta2) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv2,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment for batch2 should succeed");
+        .await;
 
         // Build a catalog with the table and both segments.
         let mut catalog = Catalog::load(&data_dir).expect("should load catalog");

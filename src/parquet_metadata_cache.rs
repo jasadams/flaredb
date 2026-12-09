@@ -989,7 +989,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::segment::write_segment;
 
     // ── helpers ──────────────────────────────────────────────────────────
 
@@ -1017,7 +1016,7 @@ mod tests {
         path
     }
 
-    fn write_segment_csv(dir: &std::path::Path, name: &str) -> PathBuf {
+    fn write_cities_csv(dir: &std::path::Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(
             &path,
@@ -1512,7 +1511,7 @@ mod tests {
         std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
         // Write two segments.
-        let csv1 = write_segment_csv(&csv_dir, "batch1.csv");
+        let csv1 = write_cities_csv(&csv_dir, "batch1.csv");
         let csv2 = {
             let p = csv_dir.join("batch2.csv");
             std::fs::write(
@@ -1523,35 +1522,37 @@ mod tests {
             p
         };
 
-        let (schema, meta1) = write_segment(
-            &csv1, "cities", &data_dir, None, None, None, None, None, None,
+        let (schema, meta1) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv1,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment 1");
-        let (_s, meta2) = write_segment(
-            &csv2, "cities", &data_dir, None, None, None, None, None, None,
+        .await;
+        let (_s, meta2) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv2,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment 2");
+        .await;
 
         let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
         let seg2_dir = data_dir.join("tables").join("cities").join(&meta2.id);
 
         let cache = Arc::new(ParquetMetadataCache::new(1024));
 
-        let seg1 = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        let seg1 = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg1_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta1.row_count,
+            &meta1,
         ));
-        let seg2 = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        let seg2 = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg2_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta2.row_count,
+            &meta2,
         ));
 
         let table =
@@ -1611,33 +1612,29 @@ mod tests {
         let csv_dir = tmp.path().join("csvs");
         std::fs::create_dir_all(&csv_dir).expect("create dirs");
 
-        let csv = write_segment_csv(&csv_dir, "cities.csv");
+        let csv = write_cities_csv(&csv_dir, "cities.csv");
 
         // Write segment with an inverted index on "country" so that a filter
         // on country produces a bitmap → get_or_load is called during planning.
-        let (schema, meta) = write_segment(
-            &csv,
-            "cities",
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            Some(&["country".to_owned()]),
-            None,
-            None,
-            None,
-            None,
+            "cities",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig {
+                inverted_index_columns: Some(&["country".to_owned()]),
+                ..Default::default()
+            },
+            Default::default(),
         )
-        .await
-        .expect("write_segment");
+        .await;
         let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
 
         let cache = Arc::new(ParquetMetadataCache::new(1024));
 
-        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         ));
         let table = crate::table_provider::SegmentTable::new(
             Arc::clone(&schema),
@@ -1690,23 +1687,24 @@ mod tests {
         let csv_dir = tmp.path().join("csvs");
         std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-        let csv = write_segment_csv(&csv_dir, "data.csv");
-        let (schema, meta) = write_segment(
-            &csv, "cities", &data_dir, None, None, None, None, None, None,
+        let csv = write_cities_csv(&csv_dir, "data.csv");
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "cities",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment");
+        .await;
         let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
-        let parquet_path = seg_dir.join("data.parquet");
+        let parquet_path = crate::test_utils::sealed_data_file(&meta);
 
         let cache = Arc::new(ParquetMetadataCache::new(1024));
 
-        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir.clone(),
             Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         ));
         let table = crate::table_provider::SegmentTable::new(
             Arc::clone(&schema),
@@ -1738,24 +1736,15 @@ mod tests {
             .expect("write replacement csv");
             p
         };
-        let (_new_schema, new_meta) = write_segment(
-            &csv2,
-            "cities_tmp",
+        let (_new_schema, new_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "cities_tmp",
+            &csv2,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write replacement segment");
-        let new_seg_dir = data_dir
-            .join("tables")
-            .join("cities_tmp")
-            .join(&new_meta.id);
-        let new_parquet = new_seg_dir.join("data.parquet");
+        .await;
+        let new_parquet = crate::test_utils::sealed_data_file(&new_meta);
 
         // Copy the new parquet file over the old one (simulates in-place swap).
         std::fs::copy(&new_parquet, &parquet_path).expect("copy new parquet over old");
@@ -1765,12 +1754,17 @@ mod tests {
         assert_eq!(cache.entry_count(), 0, "invalidate must clear entry");
 
         // Build a new SegmentTable pointing at the same (now replaced) path.
-        let seg_new = Arc::new(crate::parquet_segment::ParquetSegment::new(
+        // The replaced segment keeps the old location; only its rows and size
+        // are the new file's.
+        let mut replaced_meta = meta.clone();
+        replaced_meta.row_count = new_meta.row_count;
+        replaced_meta.size_bytes = std::fs::metadata(&parquet_path)
+            .expect("stat replaced file")
+            .len();
+        let seg_new = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            new_meta.row_count,
+            &replaced_meta,
         ));
         let table_new = crate::table_provider::SegmentTable::new(
             Arc::clone(&schema),
@@ -1789,7 +1783,13 @@ mod tests {
             .collect()
             .await
             .expect("collect2 — must not fail with stale metadata");
-        assert!(!results2.is_empty());
+        let sum = results2[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .expect("SUM(population) is Int64")
+            .value(0);
+        assert_eq!(sum, 9_535_230, "the query must read the replaced file");
 
         // A fresh miss must have occurred (entry was invalidated).
         assert_eq!(

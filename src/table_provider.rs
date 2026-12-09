@@ -1210,7 +1210,6 @@ mod tests {
 
     use super::*;
     use crate::parquet_metadata_cache::ParquetMetadataCache;
-    use crate::segment::write_segment;
     use datafusion::prelude::*;
     use tempfile::TempDir;
 
@@ -1245,32 +1244,22 @@ mod tests {
         );
 
         // Write two segments using the segment writer.
-        let (schema1, meta1) = write_segment(
+        let (schema1, meta1) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "test_table",
             &csv1,
-            "test_table",
-            &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment for batch1 should succeed");
-        let (schema2, meta2) = write_segment(
+        .await;
+        let (schema2, meta2) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "test_table",
             &csv2,
-            "test_table",
-            &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment for batch2 should succeed");
+        .await;
 
         // Schemas from both CSV files should match.
         assert_eq!(
@@ -1283,19 +1272,15 @@ mod tests {
         let seg2_dir = data_dir.join("tables").join("test_table").join(&meta2.id);
 
         // Create ParquetSegments and wrap in a SegmentTable.
-        let seg1 = Arc::new(ParquetSegment::new(
+        let seg1 = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg1_dir,
             Arc::clone(&schema1),
-            None,
-            None,
-            meta1.row_count,
+            &meta1,
         ));
-        let seg2 = Arc::new(ParquetSegment::new(
+        let seg2 = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg2_dir,
             Arc::clone(&schema1),
-            None,
-            None,
-            meta2.row_count,
+            &meta2,
         ));
         let segment_table = SegmentTable::new(schema1, vec![seg1, seg2], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
@@ -1338,10 +1323,14 @@ mod tests {
             "b.csv",
             "city,country,population\nTokyo,Japan,1\nDelhi,India,2\nParis,France,3\n",
         );
-        let (schema, meta) =
-            write_segment(&csv, "t", &data_dir, None, None, None, None, None, None)
-                .await
-                .expect("write_segment");
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "t",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
+        )
+        .await;
         let seg_dir = data_dir.join("tables").join("t").join(&meta.id);
 
         // Row 1 (Delhi) is invalidated → only rows 0 (Tokyo) and 2 (Paris) valid.
@@ -1358,7 +1347,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            meta.parquet_location.clone(),
             meta.size_bytes,
         ));
         let segment_table = SegmentTable::new(Arc::clone(&schema), vec![seg], no_cache());
@@ -1424,28 +1413,21 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
 
-        let (schema, meta) = write_segment(
-            &csv,
-            "proj_test",
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "proj_test",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
         let seg_dir = data_dir.join("tables").join("proj_test").join(&meta.id);
 
-        let seg = Arc::new(ParquetSegment::new(
+        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         ));
         let segment_table = SegmentTable::new(schema, vec![seg], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
@@ -1489,28 +1471,21 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\nShanghai,China,24870000\n",
         );
 
-        let (schema, meta) = write_segment(
-            &csv,
-            "filter_test",
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "filter_test",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
         let seg_dir = data_dir.join("tables").join("filter_test").join(&meta.id);
 
-        let seg = Arc::new(ParquetSegment::new(
+        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta.row_count,
+            &meta,
         ));
         let segment_table = SegmentTable::new(schema, vec![seg], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
@@ -1581,49 +1556,35 @@ mod tests {
             "city,country,population\nLondon,UK,8982000\nParis,France,2161000\n",
         );
 
-        let (schema, meta1) = write_segment(
+        let (schema, meta1) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "multi_test",
             &csv1,
-            "multi_test",
-            &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
-        let (_schema2, meta2) = write_segment(
+        .await;
+        let (_schema2, meta2) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "multi_test",
             &csv2,
-            "multi_test",
-            &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment should succeed");
+        .await;
 
         let seg1_dir = data_dir.join("tables").join("multi_test").join(&meta1.id);
         let seg2_dir = data_dir.join("tables").join("multi_test").join(&meta2.id);
 
-        let seg1 = Arc::new(ParquetSegment::new(
+        let seg1 = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg1_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta1.row_count,
+            &meta1,
         ));
-        let seg2 = Arc::new(ParquetSegment::new(
+        let seg2 = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg2_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            meta2.row_count,
+            &meta2,
         ));
         let segment_table = SegmentTable::new(schema, vec![seg1, seg2], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
@@ -1917,32 +1878,22 @@ mod tests {
             "city,country,population\nLondon,UK,8982000\nParis,France,2161000\nBerlin,Germany,3645000\n",
         );
 
-        let (schema, local_meta) = write_segment(
+        let (schema, local_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "test_table",
             &csv_local,
-            "test_table",
-            &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment for local should succeed");
-        let (schema2, s3_meta) = write_segment(
+        .await;
+        let (schema2, s3_meta) = crate::test_utils::seal_csv_segment(
+            &data_dir,
+            "test_table",
             &csv_s3,
-            "test_table",
-            &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment for s3 source should succeed");
+        .await;
         assert_eq!(schema, schema2, "both segments should share a schema");
 
         let local_seg_dir = data_dir
@@ -1951,11 +1902,11 @@ mod tests {
             .join(&local_meta.id);
         let s3_seg_dir = data_dir.join("tables").join("test_table").join(&s3_meta.id);
 
-        // Read the S3 segment's parquet bytes from where write_segment placed
-        // them, then publish them into an InMemory object store under an
+        // Read the S3 segment's parquet bytes from its sealed data file, then
+        // publish them into an InMemory object store under an
         // s3-style key. parquet_path() will return the s3:// URL, so the local
         // copy is never read by the scan.
-        let s3_parquet_path = s3_seg_dir.join("data.parquet");
+        let s3_parquet_path = crate::test_utils::sealed_data_file(&s3_meta);
         let s3_bytes = std::fs::read(&s3_parquet_path).expect("read s3 segment parquet bytes");
         let s3_len = s3_bytes.len() as u64;
         let object_key = format!("tables/test_table/{}/data.parquet", s3_meta.id);
@@ -1968,16 +1919,14 @@ mod tests {
             .expect("put s3 segment bytes into InMemory store");
 
         // Local segment via the standard constructor.
-        let local_seg = Arc::new(ParquetSegment::new(
+        let local_seg = Arc::new(crate::test_utils::sealed_parquet_segment(
             local_seg_dir,
             Arc::clone(&schema),
-            None,
-            None,
-            local_meta.row_count,
+            &local_meta,
         ));
 
         // S3 segment: parquet_location set to the s3:// URL, size from the
-        // byte length. Its own (empty) segment_dir holds no data.parquet, so
+        // byte length. Its own segment_dir holds only sidecar indexes, so
         // the scan must resolve the file against the registered s3 store.
         let s3_seg = Arc::new(ParquetSegment::with_index_cache_and_location(
             s3_seg_dir,
@@ -2104,22 +2053,17 @@ mod tests {
             "city,country,population\nLondon,UK,8982000\nParis,France,2161000\nBerlin,Germany,3645000\n",
         );
 
-        let (schema, s3_meta) = write_segment(
-            &csv,
-            "test_table",
+        let (schema, s3_meta) = crate::test_utils::seal_csv_segment(
             &data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            "test_table",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .expect("write_segment for s3 source should succeed");
+        .await;
 
         let s3_seg_dir = data_dir.join("tables").join("test_table").join(&s3_meta.id);
-        let s3_parquet_path = s3_seg_dir.join("data.parquet");
+        let s3_parquet_path = crate::test_utils::sealed_data_file(&s3_meta);
         let s3_bytes = std::fs::read(&s3_parquet_path).expect("read s3 segment parquet bytes");
         let s3_len = s3_bytes.len() as u64;
         let object_key = format!("tables/test_table/{}/data.parquet", s3_meta.id);
@@ -2214,22 +2158,18 @@ mod tests {
 
         let csv = write_csv(csv_dir, &format!("{bucket}.csv"), csv_content);
         let table_name = format!("{bucket}_table");
-        let (schema, meta) = write_segment(
-            &csv,
-            &table_name,
+        let (schema, meta) = crate::test_utils::seal_csv_segment(
             data_dir,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            &table_name,
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
         )
-        .await
-        .unwrap_or_else(|e| panic!("write_segment for {bucket}: {e}"));
+        .await;
 
         let seg_dir = data_dir.join("tables").join(&table_name).join(&meta.id);
-        let bytes = std::fs::read(seg_dir.join("data.parquet")).expect("read segment bytes");
+        let bytes =
+            std::fs::read(crate::test_utils::sealed_data_file(&meta)).expect("read segment bytes");
         let len = bytes.len() as u64;
 
         let store = InMemory::new();

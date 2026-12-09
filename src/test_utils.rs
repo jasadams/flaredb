@@ -69,6 +69,19 @@ pub async fn file_catalog_sink(
     (dir, sink)
 }
 
+/// A writer sink whose Iceberg warehouse is `<data_dir>/warehouse`, so sealed
+/// data files live under the caller's own temp directory and are removed with
+/// it (unlike [`file_catalog_sink`], whose directory the sink's `TempDir` owns).
+///
+/// # Panics
+/// If the directory or the sink cannot be created.
+pub async fn local_warehouse_sink(data_dir: &Path) -> crate::iceberg_sink::IcebergSink {
+    std::fs::create_dir_all(data_dir).expect("create data dir");
+    crate::iceberg_sink::IcebergSink::open_writer_warehouse(data_dir, None, "flaredb", None)
+        .await
+        .expect("open local warehouse sink")
+}
+
 /// One segment to seal through [`seal_with`]: where it goes, its rows, and
 /// optionally its sidecar indexes and Parquet write options.
 pub struct SealSpec<'a> {
@@ -216,4 +229,102 @@ pub async fn seal_test_segment(
     .expect("seal_loaded should succeed")
     .expect("the source file has rows");
     (schema, metadata)
+}
+
+/// [`seal_test_segment`] into a local warehouse under `data_dir` (see
+/// [`local_warehouse_sink`]), with no transforms. The segment's sidecar
+/// directory is `<data_dir>/tables/<table>/<id>`.
+///
+/// # Panics
+/// If the file cannot be read or has no rows, or the seal fails.
+pub async fn seal_csv_segment(
+    data_dir: &Path,
+    table_name: &str,
+    source: &Path,
+    indexes: crate::ingestion::flush::SealIndexConfig<'_>,
+    write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
+) -> (
+    datafusion::arrow::datatypes::SchemaRef,
+    crate::catalog::SegmentMetadata,
+) {
+    let sink = local_warehouse_sink(data_dir).await;
+    seal_test_segment(
+        &sink,
+        data_dir,
+        table_name,
+        source,
+        None,
+        indexes,
+        write_config,
+    )
+    .await
+}
+
+/// The sidecar directory of a segment sealed under `data_dir`.
+pub fn segment_dir(
+    data_dir: &Path,
+    table_name: &str,
+    metadata: &crate::catalog::SegmentMetadata,
+) -> std::path::PathBuf {
+    data_dir.join("tables").join(table_name).join(&metadata.id)
+}
+
+/// The committed data file of a sealed segment, as a local path.
+///
+/// # Panics
+/// If the segment records no data file.
+pub fn sealed_data_file(metadata: &crate::catalog::SegmentMetadata) -> std::path::PathBuf {
+    std::path::PathBuf::from(
+        metadata
+            .parquet_location
+            .as_deref()
+            .expect("a sealed segment records its data file"),
+    )
+}
+
+/// A [`ParquetSegment`](crate::parquet_segment::ParquetSegment) over a sealed
+/// segment: its data file is the committed Iceberg file the metadata records,
+/// and its indexes load lazily from `segment_dir` through caches that never
+/// evict.
+pub fn sealed_parquet_segment(
+    segment_dir: std::path::PathBuf,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    metadata: &crate::catalog::SegmentMetadata,
+) -> crate::parquet_segment::ParquetSegment {
+    sealed_parquet_segment_with(
+        segment_dir,
+        schema,
+        None,
+        None,
+        metadata.row_count,
+        metadata,
+    )
+}
+
+/// [`sealed_parquet_segment`] with a star-tree configuration, an upsert validity
+/// bitmap and the catalog row count the segment reports.
+pub fn sealed_parquet_segment_with(
+    segment_dir: std::path::PathBuf,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    star_tree_config: Option<crate::star_tree::StarTreeConfig>,
+    valid_doc_ids: Option<roaring::RoaringBitmap>,
+    catalog_row_count: usize,
+    metadata: &crate::catalog::SegmentMetadata,
+) -> crate::parquet_segment::ParquetSegment {
+    use crate::index_cache::{
+        BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+    };
+    crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
+        segment_dir,
+        schema,
+        star_tree_config,
+        valid_doc_ids.map(|bitmap| Arc::new(std::sync::RwLock::new(bitmap))),
+        catalog_row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        metadata.parquet_location.clone(),
+        metadata.size_bytes,
+    )
 }
