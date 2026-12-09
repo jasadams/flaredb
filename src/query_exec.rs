@@ -903,8 +903,38 @@ impl SegmentQueryExec {
             })?;
         }
 
+        // Re-aggregation keys group columns as `Utf8`; the plan's schema keeps
+        // the table's own string type (`Utf8View` for a table loaded from
+        // Parquet), so give each column the type the plan declared.
+        let final_batch = Self::conform_to_schema(final_batch, &self.schema)?;
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
         Ok(Box::pin(stream))
+    }
+
+    /// `batch` with each column cast to the type `schema` declares for it.
+    fn conform_to_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+        if batch.num_columns() != schema.fields().len()
+            || batch
+                .columns()
+                .iter()
+                .zip(schema.fields())
+                .all(|(column, field)| column.data_type() == field.data_type())
+        {
+            return Ok(batch);
+        }
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(schema.fields())
+            .map(|(column, field)| {
+                if column.data_type() == field.data_type() {
+                    Ok(Arc::clone(column))
+                } else {
+                    datafusion::arrow::compute::cast(column.as_ref(), field.data_type())
+                }
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
     }
 
     async fn prune_segments(
