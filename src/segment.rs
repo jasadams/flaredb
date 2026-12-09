@@ -310,41 +310,11 @@ mod tests {
     use datafusion::parquet::file::reader::FileReader;
     use tempfile::TempDir;
 
-    /// Seal `source` as one segment through the production seal, with the given
-    /// Parquet write options.
-    async fn seal_csv(
-        sink: &crate::iceberg_sink::IcebergSink,
-        data_dir: &Path,
-        table: &str,
-        source: &Path,
-        write_config: Option<crate::iceberg_sink::SegmentWriteConfig<'_>>,
-    ) -> (SchemaRef, SegmentMetadata) {
-        crate::test_utils::seal_test_segment(
-            sink,
-            data_dir,
-            table,
-            source,
-            None,
-            crate::ingestion::flush::SealIndexConfig::default(),
-            write_config.unwrap_or_default(),
-        )
-        .await
-    }
-
-    /// The sealed data file of `metadata` as a path.
-    fn sealed_file(metadata: &SegmentMetadata) -> std::path::PathBuf {
-        std::path::PathBuf::from(
-            metadata
-                .parquet_location
-                .as_deref()
-                .expect("a sealed segment records its data file"),
-        )
-    }
-
     /// Read every batch of the sealed data file of `metadata`.
     fn read_sealed_batches(metadata: &SegmentMetadata) -> Vec<RecordBatch> {
         datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            std::fs::File::open(sealed_file(metadata)).expect("open the sealed data file"),
+            std::fs::File::open(crate::test_utils::sealed_data_file(metadata))
+                .expect("open the sealed data file"),
         )
         .expect("create reader builder")
         .build()
@@ -361,19 +331,20 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let sink = crate::test_utils::local_warehouse_sink(data_dir).await;
-        let (schema, metadata) = seal_csv(&sink, data_dir, "cities", &source, None).await;
+        let (schema, metadata) = crate::test_utils::seal_csv_segment(
+            data_dir,
+            "cities",
+            &source,
+            Default::default(),
+            Default::default(),
+        )
+        .await;
 
         // Verify the sealed Parquet file was created.
-        let parquet_path = std::path::PathBuf::from(
-            metadata
-                .parquet_location
-                .as_deref()
-                .expect("a sealed segment records its data file"),
-        );
+        let parquet_path = crate::test_utils::sealed_data_file(&metadata);
         assert!(
             parquet_path.exists(),
-            "data.parquet should exist at {}",
+            "the sealed data file should exist at {}",
             parquet_path.display()
         );
 
@@ -433,8 +404,14 @@ mod tests {
         )
         .expect("write CSV");
 
-        let sink = crate::test_utils::local_warehouse_sink(data_dir).await;
-        let (_schema, metadata) = seal_csv(&sink, data_dir, "cities", &csv_path, None).await;
+        let (_schema, metadata) = crate::test_utils::seal_csv_segment(
+            data_dir,
+            "cities",
+            &csv_path,
+            Default::default(),
+            Default::default(),
+        )
+        .await;
 
         let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
@@ -488,8 +465,14 @@ mod tests {
         )
         .expect("write CSV");
 
-        let sink = crate::test_utils::local_warehouse_sink(data_dir).await;
-        let (_schema, metadata) = seal_csv(&sink, data_dir, "cities", &csv_path, None).await;
+        let (_schema, metadata) = crate::test_utils::seal_csv_segment(
+            data_dir,
+            "cities",
+            &csv_path,
+            Default::default(),
+            Default::default(),
+        )
+        .await;
 
         let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
@@ -563,21 +546,20 @@ mod tests {
             },
         ];
 
-        let sink = crate::test_utils::local_warehouse_sink(data_dir).await;
-        let (_schema, metadata) = seal_csv(
-            &sink,
+        let (_schema, metadata) = crate::test_utils::seal_csv_segment(
             data_dir,
             "cities",
             &csv_path,
-            Some(crate::iceberg_sink::SegmentWriteConfig {
+            Default::default(),
+            crate::iceberg_sink::SegmentWriteConfig {
                 bloom_filter_columns: Some(&bloom_configs),
                 ..Default::default()
-            }),
+            },
         )
         .await;
 
         // Verify the Parquet file exists and has bloom filter metadata.
-        let parquet_path = sealed_file(&metadata);
+        let parquet_path = crate::test_utils::sealed_data_file(&metadata);
         assert!(parquet_path.exists(), "the sealed data file should exist");
 
         // Open the Parquet file and check bloom filter offsets in row group
@@ -658,20 +640,19 @@ mod tests {
             ndv: Some(100),
         }];
 
-        let sink = crate::test_utils::local_warehouse_sink(data_dir).await;
-        let (_schema, metadata) = seal_csv(
-            &sink,
+        let (_schema, metadata) = crate::test_utils::seal_csv_segment(
             data_dir,
             "bloom_test",
             &csv_path,
-            Some(crate::iceberg_sink::SegmentWriteConfig {
+            Default::default(),
+            crate::iceberg_sink::SegmentWriteConfig {
                 bloom_filter_columns: Some(&bloom_configs),
                 ..Default::default()
-            }),
+            },
         )
         .await;
 
-        let parquet_path = sealed_file(&metadata);
+        let parquet_path = crate::test_utils::sealed_data_file(&metadata);
         assert!(parquet_path.exists(), "the sealed data file should exist");
 
         // Register the Parquet file in DataFusion and query for a value that
@@ -758,10 +739,16 @@ mod tests {
         )
         .expect("write CSV");
 
-        let sink = crate::test_utils::local_warehouse_sink(data_dir).await;
-        let (_schema, metadata) = seal_csv(&sink, data_dir, "cities", &csv_path, None).await;
+        let (_schema, metadata) = crate::test_utils::seal_csv_segment(
+            data_dir,
+            "cities",
+            &csv_path,
+            Default::default(),
+            Default::default(),
+        )
+        .await;
 
-        let parquet_path = sealed_file(&metadata);
+        let parquet_path = crate::test_utils::sealed_data_file(&metadata);
 
         let file =
             std::fs::File::open(&parquet_path).expect("should open Parquet file for inspection");
@@ -1070,7 +1057,7 @@ mod tests {
                 }),
         )
         .await;
-        let parquet_path = sealed_file(&metadata);
+        let parquet_path = crate::test_utils::sealed_data_file(&metadata);
 
         // Read back the Parquet file metadata and verify sorting columns.
         let file = File::open(&parquet_path).expect("open parquet file");
@@ -1139,7 +1126,7 @@ mod tests {
             crate::test_utils::SealSpec::new(tmp.path(), "scores", schema, vec![batch], 0, 0),
         )
         .await;
-        let parquet_path = sealed_file(&metadata);
+        let parquet_path = crate::test_utils::sealed_data_file(&metadata);
 
         // Read back the Parquet file metadata and verify no sorting columns.
         let file = File::open(&parquet_path).expect("open parquet file");

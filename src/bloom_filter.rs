@@ -514,7 +514,7 @@ mod tests {
         )
         .await;
 
-        let parquet_path = PathBuf::from(seg_meta.parquet_location.expect("the sealed data file"));
+        let parquet_path = crate::test_utils::sealed_data_file(&seg_meta);
         assert!(parquet_path.exists(), "parquet file should exist");
 
         (tmp, parquet_path)

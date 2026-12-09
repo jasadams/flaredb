@@ -1754,10 +1754,17 @@ mod tests {
         assert_eq!(cache.entry_count(), 0, "invalidate must clear entry");
 
         // Build a new SegmentTable pointing at the same (now replaced) path.
+        // The replaced segment keeps the old location; only its rows and size
+        // are the new file's.
+        let mut replaced_meta = meta.clone();
+        replaced_meta.row_count = new_meta.row_count;
+        replaced_meta.size_bytes = std::fs::metadata(&parquet_path)
+            .expect("stat replaced file")
+            .len();
         let seg_new = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg_dir,
             Arc::clone(&schema),
-            &new_meta,
+            &replaced_meta,
         ));
         let table_new = crate::table_provider::SegmentTable::new(
             Arc::clone(&schema),
@@ -1776,7 +1783,13 @@ mod tests {
             .collect()
             .await
             .expect("collect2 — must not fail with stale metadata");
-        assert!(!results2.is_empty());
+        let sum = results2[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .expect("SUM(population) is Int64")
+            .value(0);
+        assert_eq!(sum, 9_535_230, "the query must read the replaced file");
 
         // A fresh miss must have occurred (entry was invalidated).
         assert_eq!(

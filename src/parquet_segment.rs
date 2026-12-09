@@ -4620,20 +4620,28 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_prune_bloom_proves_absent() {
         let (_tmp, segment_dir, schema, meta) = setup_segment_with_indexes().await;
-        let segment = crate::test_utils::sealed_parquet_segment_with(
+        // Only the bloom filter on `country` is consulted: no inverted index is
+        // declared, so it cannot be what rejects the value.
+        let no_inverted: Arc<[String]> = Arc::from(Vec::<String>::new());
+        let bloom_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
+        let (segment, _inverted_cache, bloom_cache) = indexed_segment_with_shared_caches(
             segment_dir,
             schema,
-            None,
-            None,
-            6,
             &meta,
+            Some(no_inverted),
+            Some(bloom_columns),
         );
 
-        // Bloom filter on "country" — "ZZ" is definitely not in the segment.
-        let request = count_star_request_with_eq("country", "ZZ");
+        // "FR" lies inside the column's [DE, US] range, so min/max statistics
+        // cannot prune it; only the bloom filter can prove it absent.
+        let request = count_star_request_with_eq("country", "FR");
         assert!(
             segment.can_prune(&request),
             "bloom filter proving absence should prune"
+        );
+        assert!(
+            bloom_cache.miss_count() > 0,
+            "the bloom filter must have been loaded to prune"
         );
     }
 
