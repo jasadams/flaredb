@@ -16,7 +16,7 @@
 //!   cast cold batches back, so `SELECT *` / aggregation stay ms-visible on the
 //!   writer AND a stateless replica (which has no local config).
 //!
-//! Design: `docs/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
+//! Design: `docs/archive/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
 
 use std::collections::HashMap;
 use std::sync::Arc;

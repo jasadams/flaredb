@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Real independent-process reader and retirement tests. See docs/reader-lifetime-e2e.md.
+//! Real independent-process reader and retirement tests. See docs/archive/reader-lifetime-e2e.md.
 use anyhow::{Context, Result, ensure};
 use datafusion::arrow::{
     array::{ArrayRef, Int64Array, StringArray},

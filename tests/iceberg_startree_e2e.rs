@@ -555,7 +555,7 @@ impl IcebergTestEnv {
     /// datafusion 53.1.0) and wire this helper to author + commit the delete.
     ///
     /// Left as an explicit failure so a silent no-op can never mask a `MoR` test.
-    /// See `docs/plans/2026-06-21-phase2b-startree-mor-deletes-design.md` §7-A.
+    /// See `docs/archive/plans/2026-06-21-phase2b-startree-mor-deletes-design.md` §7-A.
     async fn apply_delete_on_events(&self) {
         let _catalog = self.seed_catalog().await;
         panic!(

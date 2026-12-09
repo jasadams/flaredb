@@ -87,8 +87,15 @@ Read `docs/CODING_STANDARDS.md` before writing any code. Key rules:
 - No fallback/degraded-mode code — fix root causes
 
 ## Project structure
-- `src/main.rs` — SQL REPL with CSV/Parquet loading via DataFusion
+- `src/main.rs`, `src/cli.rs` — the server binary: CLI flags, startup wiring, HTTP and Flight SQL listeners, and the interactive REPL (`src/repl/`)
+- `src/lib.rs` — the engine library (`rust_olap`); `src/session.rs` builds the one query session
+- `src/` — engine modules: catalog, table providers, star-tree and other indexes, ingestion, upsert, Iceberg sink and read replica; `docs/ARCHITECTURE.md` maps them
+- `tests/` — integration tests, including `tests/query_path_e2e.rs` and the plan snapshots in `tests/snapshots/`
+- `benchmarks/` — ClickBench scripts and the committed baselines; `deploy/` — container and cluster configs; `vendor/iceberg-rust/` — patched Iceberg copy
 - `data/` — sample data files for testing
+- `docs/ARCHITECTURE.md` — what the code is today, read first
+- `docs/plans/` — the current design (`2026-12-05-back-to-basics-design.md`) and the Pinot-on-Iceberg target
+- `docs/archive/` — superseded designs, handoffs and investigations; history only
 - `docs/CODING_STANDARDS.md` — full coding standards and patterns
 - `docs/review-logs/` — daily code review findings (fed back into coding standards via ADD skill Step 0)
 

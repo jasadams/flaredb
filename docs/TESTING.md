@@ -3,19 +3,19 @@
 ## Automated Tests
 
 ```bash
-cargo test                    # run all 316 tests
-cargo test --lib              # library unit tests only (288)
-cargo test --test star_tree_e2e    # star-tree query correctness (9)
-cargo test --test index_lifecycle_e2e  # index lifecycle operations (14)
+cargo test                    # run all tests (use scripts/dev-build, see .claude/build-test.md)
+cargo test --lib              # library unit tests only
+cargo test --test star_tree_e2e    # star-tree query correctness
+cargo test --test index_lifecycle_e2e  # index lifecycle operations
 ```
 
 Test suites:
 
-| Suite | Count | What it covers |
-|-------|-------|----------------|
-| `src/` unit tests | 288 | Catalog, indexer, ingestion, star-tree builder/query/optimizer, segment query, table provider |
-| `tests/star_tree_e2e.rs` | 9 | Query correctness: indexed vs unindexed segments, partial coverage, config change, drop fallback, multi-segment re-aggregation |
-| `tests/index_lifecycle_e2e.rs` | 14 | Background indexer (build/delete/rebuild), cancel jobs, config hash, catalog metadata persistence, atomic writes, inline flush indexing, startup recovery |
+| Suite | What it covers |
+|-------|----------------|
+| `src/` unit tests | Catalog, indexer, ingestion, star-tree builder/query/optimizer, segment query, table provider |
+| `tests/star_tree_e2e.rs` | Query correctness: indexed vs unindexed segments, partial coverage, config change, drop fallback, multi-segment re-aggregation |
+| `tests/index_lifecycle_e2e.rs` | Background indexer (build/delete/rebuild), cancel jobs, config hash, catalog metadata persistence, atomic writes, inline flush indexing, startup recovery |
 
 ## Manual REPL Testing
 

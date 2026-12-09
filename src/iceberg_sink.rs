@@ -96,7 +96,7 @@ pub const PROP_UPSERT_CONFIG: &str = "flaredb.config.upsert";
 /// casts µs→declared so queries/`SELECT *` stay ms-visible (Pinot parity) on the
 /// writer AND a stateless replica (which has no local config). µs/ns columns are
 /// omitted (they pass through unchanged). See
-/// `docs/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
+/// `docs/archive/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
 pub const PROP_TS_UNITS: &str = "flaredb.ts_units";
 
 /// One committed Iceberg data file backing a sealed segment — the inputs a read
