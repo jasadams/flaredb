@@ -18,6 +18,8 @@
 //! managed reader policy; it is not an allowed publication path for modern owned
 //! immutable objects or for an already admitted reader.
 
+mod common;
+
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -109,37 +111,19 @@ async fn flush_segment_to_s3(
 ) -> String {
     // Built directly, not through the seal: this test guards the footer-cache
     // HEAD for an S3 object whose catalog size can drift, and must own the
-    // object's bytes. The object is a plain Parquet file at the segment's key.
+    // object's bytes.
     let row_count = batch.num_rows();
-    let segment_id = format!(
-        "{table}__p0__o{}",
-        i64::try_from(row_count).expect("row count fits i64") - 1
-    );
-    let mut buffer = Vec::new();
-    let mut writer =
-        datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, Arc::clone(schema), None)
-            .expect("create Parquet writer");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close Parquet writer");
-    let size_bytes = u64::try_from(buffer.len()).expect("size fits u64");
-    object_storage::put_object_bytes(config, &config.segment_key(table, &segment_id), buffer)
-        .await
-        .expect("upload the segment object");
-    let parquet_location = config.segment_url(table, &segment_id);
-    let meta = rust_olap::catalog::SegmentMetadata {
-        id: segment_id.clone(),
-        row_count,
-        size_bytes,
-        created_at: chrono::Utc::now(),
-        index_config_hash: None,
-        index_size_bytes: None,
-        indexed_at: None,
-        invalid_row_count: None,
-        inverted_index_hash: None,
-        bloom_filter_hash: None,
-        range_index_hash: None,
-        parquet_location: Some(parquet_location.clone()),
-    };
+    let meta = common::put_native_s3_segment(
+        config,
+        table,
+        schema,
+        &batch,
+        0,
+        i64::try_from(row_count).expect("row count fits i64") - 1,
+    )
+    .await;
+    let segment_id = meta.id.clone();
+    let parquet_location = meta.parquet_location.clone().expect("remote location");
 
     {
         let mut cat = catalog.write().expect("catalog write");

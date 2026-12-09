@@ -1700,8 +1700,9 @@ impl Catalog {
 
     /// Set the columns on which to build range (bit-sliced) indexes.
     ///
-    /// Validates that all specified columns exist in the table schema.
-    /// Returns an error if the table does not exist or any column is missing.
+    /// Validates that all specified columns exist in the table schema and are
+    /// `Int64` (the range index is built over Int64 values). Returns an error
+    /// if the table does not exist or a column is missing or not `Int64`.
     pub fn set_range_index_columns(
         &mut self,
         table_name: &str,
@@ -1714,8 +1715,16 @@ impl Catalog {
 
         let schema = table.schema();
         for col in &columns {
-            if schema.field_with_name(col).is_err() {
-                bail!("column '{col}' not found in table '{table_name}' schema");
+            let field = schema.field_with_name(col).map_err(|_| {
+                anyhow::anyhow!("column '{col}' not found in table '{table_name}' schema")
+            })?;
+            // The range index is a bit-sliced index over Int64 values; a seal
+            // that cannot build it would fail after its Iceberg commit.
+            if field.data_type() != &datafusion::arrow::datatypes::DataType::Int64 {
+                bail!(
+                    "range index column '{col}' of table '{table_name}' must be Int64, not {}",
+                    field.data_type()
+                );
             }
         }
 
@@ -1825,6 +1834,42 @@ mod tests {
     use crate::star_tree::config::{AggregationFunction, MetricAggregation};
     use chrono::TimeZone;
     use tempfile::TempDir;
+
+    #[test]
+    fn range_index_columns_must_exist_and_be_int64() {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        let directory = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("count", DataType::Int32, false),
+        ]));
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", schema).unwrap();
+        for column in ["name", "count"] {
+            let error = catalog
+                .set_range_index_columns("items", vec![column.to_owned()])
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("must be Int64"),
+                "a non-Int64 range column must be refused at configuration, not fail a seal: {error}"
+            );
+        }
+        let error = catalog
+            .set_range_index_columns("items", vec!["absent".to_owned()])
+            .unwrap_err();
+        assert!(error.to_string().contains("not found"));
+        assert!(
+            catalog
+                .get_table("items")
+                .unwrap()
+                .range_index_columns()
+                .is_none()
+        );
+        catalog
+            .set_range_index_columns("items", vec!["id".to_owned()])
+            .unwrap();
+    }
 
     #[test]
     fn publication_revision_is_per_table_and_shadow_catalog_isolated() {

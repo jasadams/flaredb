@@ -135,8 +135,10 @@ impl Startup {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(ParquetMetadataCache::new(16)),
-            None,
-            Arc::clone(&sink),
+            crate::repl::StorageWiring {
+                object_store_config: None,
+                iceberg_sink: Arc::clone(&sink),
+            },
             crate::repl::IndexCaches {
                 star_tree: Arc::new(StarTreeIndexCache::new(0)),
                 inverted: Arc::new(InvertedIndexCache::new(1024 * 1024)),
@@ -1213,8 +1215,10 @@ async fn reset_local_startup(startup: &mut Startup) {
         Arc::new(RwLock::new(HashMap::new())),
         Arc::new(RwLock::new(HashMap::new())),
         Arc::new(ParquetMetadataCache::new(16)),
-        None,
-        empty_sink().await,
+        crate::repl::StorageWiring {
+            object_store_config: None,
+            iceberg_sink: empty_sink().await,
+        },
         crate::repl::IndexCaches {
             star_tree: Arc::new(StarTreeIndexCache::new(0)),
             inverted: Arc::new(InvertedIndexCache::new(0)),

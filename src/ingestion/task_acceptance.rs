@@ -853,33 +853,24 @@ async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
         Some(1)
     );
     IngestionTask::flush_segment(&contexts[1]).await.unwrap();
-    let saved = Catalog::load(dir.path()).unwrap();
-    let segments = saved
-        .get_table("partitions")
+    // The restart rebuild, as `prepare_post_flush_pk` and recovery do it: the
+    // committed snapshot names each data file, whose PK columns are read back.
+    let view = contexts[0]
+        .iceberg_sink
+        .capture_committed_snapshot("partitions")
+        .await
         .unwrap()
-        .segments()
-        .iter()
-        .map(|meta| {
-            (
-                meta.id.clone(),
-                dir.path().join("tables/partitions").join(&meta.id),
-                meta.parquet_location.clone().expect("sealed data file"),
-            )
-        })
-        .collect::<Vec<_>>();
+        .expect("committed table");
     let mut restored = PartitionUpsertManager::new(vec!["city".to_owned()]);
-    for (id, segment_dir, location) in &segments {
-        let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            std::fs::File::open(location).unwrap(),
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap();
-        let bitmap = crate::parquet_segment::ParquetSegment::load_bitmap(segment_dir).unwrap();
+    for file in &view.data_files {
+        let batches = view
+            .read_pk_batches(file, &["city".to_owned()])
+            .await
+            .unwrap();
+        let segment_dir = dir.path().join("tables/partitions").join(&file.segment_id);
+        let bitmap = crate::parquet_segment::ParquetSegment::load_bitmap(&segment_dir).unwrap();
         restored
-            .index_segment_batches(id, &batches, bitmap.as_ref())
+            .rebuild_segment_index_from_batches(&file.segment_id, &batches, bitmap.as_ref())
             .unwrap();
     }
     assert_eq!(restored.len(), 2);

@@ -1821,8 +1821,7 @@ impl IngestionTask {
         star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
     ) -> Result<()> {
         let pk_batches = Self::prepare_post_flush_pk(ctx, &meta).await?;
-        let flushed_validity =
-            Self::post_flush_updates(ctx, meta, latest_offset, pk_batches.as_deref())?;
+        let flushed_validity = Self::post_flush_updates(ctx, meta, pk_batches.as_deref())?;
         #[cfg(test)]
         Self::inject_failure(ctx, 4)?;
         Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
@@ -1976,11 +1975,9 @@ impl IngestionTask {
         // the sealed files. This storage barrier runs outside publication.
         let table_dir = ctx.data_dir.join("tables").join(&ctx.config.table_name);
         let segment_dir = table_dir.join(&meta.id);
-        if segment_dir.exists() {
-            std::fs::File::open(&segment_dir)?.sync_all()?;
-            std::fs::File::open(&table_dir)?.sync_all()?;
-            std::fs::File::open(ctx.data_dir.join("tables"))?.sync_all()?;
-        }
+        std::fs::File::open(&segment_dir)?.sync_all()?;
+        std::fs::File::open(&table_dir)?.sync_all()?;
+        std::fs::File::open(ctx.data_dir.join("tables"))?.sync_all()?;
         if ctx.upsert_manager.is_none() {
             return Ok(None);
         }
@@ -2013,7 +2010,6 @@ impl IngestionTask {
     fn post_flush_updates(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
-        _latest_offset: i64,
         pk_batches: Option<&[RecordBatch]>,
     ) -> Result<Vec<(String, roaring::RoaringBitmap)>> {
         let _publication = ctx

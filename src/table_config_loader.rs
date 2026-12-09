@@ -362,6 +362,20 @@ mod tests {
     }
 
     #[test]
+    fn a_non_int64_range_column_fails_the_config_load_with_a_clear_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let config: TableConfig = serde_json::from_value(serde_json::json!({
+            "tableName": "ranged",
+            "schema": [{"name": "label", "type": "Utf8", "nullable": false}],
+            "indexConfig": {"rangeIndexColumns": ["label"]},
+        }))
+        .unwrap();
+        let error = register_table_config(&config, &catalog).unwrap_err();
+        assert!(format!("{error:#}").contains("must be Int64"), "{error:#}");
+    }
+
+    #[test]
     fn configured_sources_register_and_restore_all_groups_before_intake() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));

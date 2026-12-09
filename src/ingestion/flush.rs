@@ -21,9 +21,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::SchemaRef;
 
 use crate::catalog::SegmentMetadata;
-use crate::iceberg_sink::{
-    CommittedDataFile, IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
-};
+use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
 use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
@@ -67,25 +65,6 @@ pub struct SealInput<'a> {
     pub native_uuid: Option<&'a str>,
     /// Parquet write tuning (bloom, sorted and no-dictionary columns).
     pub write_config: SegmentWriteConfig<'a>,
-}
-
-/// Pick the single data file a sealed segment's commit produced.
-///
-/// A bounded sealed segment is exactly one Iceberg data file: the catalog
-/// registers one `parquet_location` per segment, so a split into several files
-/// fails the seal rather than store one URL and lose the other files' rows.
-fn single_committed_file(
-    files: Vec<CommittedDataFile>,
-    segment_id: &str,
-) -> Result<CommittedDataFile> {
-    match <[_]>::len(&files) {
-        1 => Ok(files.into_iter().next().expect("len checked == 1")),
-        0 => anyhow::bail!("Iceberg commit for '{segment_id}' produced no data file"),
-        n => anyhow::bail!(
-            "Iceberg commit for '{segment_id}' produced {n} data files; \
-             one segment must be one data file"
-        ),
-    }
 }
 
 /// Seal one segment: one Iceberg commit, then the sidecar indexes.
@@ -140,27 +119,12 @@ pub async fn seal_segment(
         schema_id: 0,
         write_config,
     };
-    let info = match native_uuid {
-        Some(uuid) => sink.commit_segment_with_generation(commit, uuid).await,
-        None => sink.commit_segment(commit).await,
-    }
-    .with_context(|| format!("Iceberg commit failed for segment '{segment_id}'"))?;
-    // `None`: the id was already committed (a re-seal after a crash before the
-    // catalog write); the existing data file is the segment's file.
-    let data_file = match info {
-        Some(info) => single_committed_file(info.data_files, &segment_id)?,
-        None => sink
-            .committed_data_files(table_name)
-            .await?
-            .into_iter()
-            .find(|file| file.segment_id == segment_id)
-            .with_context(|| {
-                format!(
-                    "segment '{segment_id}' reported already committed but no matching \
-                     Iceberg data file was found"
-                )
-            })?,
-    };
+    // A segment id that was already committed (a re-seal after a crash before
+    // the catalog write) yields the file of that commit, with no second commit.
+    let data_file = sink
+        .commit_segment_file(commit, native_uuid)
+        .await
+        .with_context(|| format!("Iceberg commit failed for segment '{segment_id}'"))?;
 
     let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
     std::fs::create_dir_all(&segment_dir).with_context(|| {
@@ -399,7 +363,7 @@ mod tests {
 
     use super::*;
     use crate::catalog::BloomFilterColumnConfig;
-    use crate::test_utils::{file_catalog_sink, seal_plain, seal_with};
+    use crate::test_utils::{SealSpec, file_catalog_sink, seal_plain, seal_with};
 
     /// (id: Int64, name: Utf8, score: Float64).
     fn test_schema() -> SchemaRef {
@@ -519,17 +483,18 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let meta = seal_with(
             &sink,
-            data.path(),
-            "events",
-            test_schema(),
-            vec![make_batch(&[5, 1, 3], &["a", "b", "c"], &[1.0, 2.0, 3.0])],
-            0,
-            10,
-            SealIndexConfig::default(),
-            SegmentWriteConfig {
+            SealSpec::new(
+                data.path(),
+                "events",
+                test_schema(),
+                vec![make_batch(&[5, 1, 3], &["a", "b", "c"], &[1.0, 2.0, 3.0])],
+                0,
+                10,
+            )
+            .write_config(SegmentWriteConfig {
                 sorted_column: Some("id"),
                 ..SegmentWriteConfig::default()
-            },
+            }),
         )
         .await;
         assert_eq!(
@@ -551,22 +516,23 @@ mod tests {
         }];
         let meta = seal_with(
             &sink,
-            data.path(),
-            "events",
-            test_schema(),
-            // Not sorted: the range index is built from the batch as given.
-            vec![make_batch(&[5, 1, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0])],
-            0,
-            10,
-            SealIndexConfig {
+            SealSpec::new(
+                data.path(),
+                "events",
+                test_schema(), // Not sorted: the range index is built from the batch as given.
+                vec![make_batch(&[5, 1, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0])],
+                0,
+                10,
+            )
+            .indexes(SealIndexConfig {
                 inverted_index_columns: Some(&inverted),
                 range_index_columns: Some(&range),
                 ..SealIndexConfig::default()
-            },
-            SegmentWriteConfig {
+            })
+            .write_config(SegmentWriteConfig {
                 bloom_filter_columns: Some(&bloom),
                 ..SegmentWriteConfig::default()
-            },
+            }),
         )
         .await;
 
@@ -606,17 +572,18 @@ mod tests {
         };
         let meta = seal_with(
             &sink,
-            data.path(),
-            "events",
-            test_schema(),
-            vec![make_batch(&[1, 2, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0])],
-            0,
-            10,
-            SealIndexConfig {
+            SealSpec::new(
+                data.path(),
+                "events",
+                test_schema(),
+                vec![make_batch(&[1, 2, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0])],
+                0,
+                10,
+            )
+            .indexes(SealIndexConfig {
                 star_tree: Some(&config),
                 ..SealIndexConfig::default()
-            },
-            SegmentWriteConfig::default(),
+            }),
         )
         .await;
         let dir = data.path().join("tables/events").join(&meta.id);

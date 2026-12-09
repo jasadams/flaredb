@@ -200,8 +200,10 @@ async fn main() -> Result<()> {
         Arc::clone(&health_registry),
         Arc::clone(&task_health),
         Arc::clone(&parquet_metadata_cache),
-        object_store_config.clone(),
-        Arc::clone(&iceberg_sink),
+        crate::repl::StorageWiring {
+            object_store_config: object_store_config.clone(),
+            iceberg_sink: Arc::clone(&iceberg_sink),
+        },
         crate::repl::IndexCaches {
             // Zero budget: the SegmentTable native-scan path threaded through
             // ReplState does not consult star-tree indexes (the non-zero
@@ -957,8 +959,10 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            None, // no S3 config in tests
-            Arc::new(sink),
+            crate::repl::StorageWiring {
+                object_store_config: None, // no S3 config in tests
+                iceberg_sink: Arc::new(sink),
+            },
             crate::repl::IndexCaches {
                 // Zero budget mirrors OlapSchema::table — the SegmentTable path
                 // does not use star-tree indexes.
@@ -2441,12 +2445,58 @@ mod tests {
         assert!(catalog_dir.is_dir());
         assert!(!objects.iter().any(|k| k.contains("iceberg_catalog")));
         assert!(!data_dir.join("warehouse").exists(), "no local warehouse");
-        // The rows are readable.
-        let (_, batches) =
-            rust_olap::object_storage::read_record_batches(&store_config, &location, None)
-                .await
-                .expect("read the sealed rows");
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+        // The pointer and lock files exist in the local catalog directory.
+        assert!(catalog_dir.join("LOCK").is_file());
+        let pointers = std::fs::read_dir(catalog_dir.join("tables"))
+            .expect("pointer directory")
+            .count();
+        assert_eq!(pointers, 1, "one pointer for the one table");
+
+        // A query returns the rows: the sealed segment served from the store.
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("catalog")));
+        {
+            let mut cat = catalog.write().expect("catalog lock");
+            cat.create_table("events", events_batch().schema())
+                .expect("create table");
+            cat.add_segment("events", meta.clone())
+                .expect("add segment");
+        }
+        let olap_schema = OlapSchema::new(
+            Arc::clone(&catalog),
+            Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+            None,
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        )
+        .with_object_store_config(Some(Arc::clone(&store_config)));
+        let mut parts = rust_olap::session::SessionParts::new(
+            StarTreeOptimizer::new(Arc::clone(&catalog)),
+            StarTreeQueryPlanner {
+                extension_planners: vec![],
+            },
+        );
+        parts.object_store = Some(Arc::clone(&store_config));
+        let ctx = rust_olap::session::build_session(parts).expect("session");
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+        let rows = ctx
+            .sql("SELECT COUNT(*), SUM(id) FROM events")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query the sealed segment");
+        let value = |column: usize| {
+            rows[0]
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64")
+                .value(0)
+        };
+        assert_eq!((value(0), value(1)), (3, 6));
 
         // Reopening from the same data directory sees the same snapshot.
         let before = sink

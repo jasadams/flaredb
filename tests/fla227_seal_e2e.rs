@@ -228,10 +228,13 @@ async fn assert_sealed_segments(fixture: &SealedFixture) {
         .await,
         1
     );
-    let absent = "SELECT * FROM events WHERE user_name = 'nobody'";
+    // 'bobby' is absent but lies inside the first segment's min/max
+    // ('alice'..'carol'), so only that segment's bloom filter can prune it; the
+    // second segment ('dave'..'frank') is excluded by its statistics.
+    let absent = "SELECT * FROM events WHERE user_name = 'bobby'";
     assert!(
         contains_empty_exec(h.plan_unrecorded(absent).await.as_ref()),
-        "an absent value must be pruned by the bloom filters of every segment"
+        "an absent value must be pruned by the bloom filter"
     );
     assert!(
         h.execute_sql(absent)
@@ -304,14 +307,14 @@ async fn resealing_a_committed_segment_returns_the_same_file_and_commits_nothing
 
     let again: SegmentMetadata = common::seal_with(
         &fixture.sink,
-        &fixture.data_dir,
-        "events",
-        schema(),
-        segments().remove(0),
-        0,
-        10,
-        rust_olap::ingestion::flush::SealIndexConfig::default(),
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        common::SealSpec::new(
+            &fixture.data_dir,
+            "events",
+            schema(),
+            segments().remove(0),
+            0,
+            10,
+        ),
     )
     .await;
 
@@ -325,4 +328,54 @@ async fn resealing_a_committed_segment_returns_the_same_file_and_commits_nothing
     );
     let files_after = fixture.sink.committed_data_files("events").await.unwrap();
     assert_eq!(files_after.len(), files_before.len());
+}
+
+/// The same absent value is NOT pruned when no bloom filter is configured: the
+/// pruning above is the bloom filter's, not min/max statistics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_bloom_filter_a_value_inside_a_segments_range_is_not_pruned() {
+    let without_bloom = SealedIndexes {
+        bloom: None,
+        ..indexes()
+    };
+    let fixture =
+        build_sealed_fixture("events", None, schema(), segments(), without_bloom, None).await;
+    let absent = "SELECT * FROM events WHERE user_name = 'bobby'";
+    assert!(
+        !contains_empty_exec(fixture.harness.plan_unrecorded(absent).await.as_ref()),
+        "without bloom filters the segment whose range holds the value must be scanned"
+    );
+    assert!(
+        fixture
+            .harness
+            .execute_sql(absent)
+            .await
+            .iter()
+            .all(|b| b.num_rows() == 0)
+    );
+}
+
+/// A range predicate on the configured column is answered from the range index
+/// the seal built, not by scanning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_predicate_uses_the_range_index_the_seal_builds() {
+    let range_only = SealedIndexes {
+        range: Some(vec!["value".to_owned()]),
+        ..SealedIndexes::default()
+    };
+    let fixture =
+        build_sealed_fixture("events", None, schema(), segments(), range_only, None).await;
+    for meta in &fixture.segments {
+        assert!(
+            fixture
+                .data_dir
+                .join("tables/events")
+                .join(&meta.id)
+                .join("range_value.idx")
+                .exists()
+        );
+    }
+    let sql = "SELECT COUNT(*) FROM events WHERE value >= 3";
+    fixture.harness.assert_inverted_count(sql).await;
+    assert_eq!(count(&fixture, sql).await, 4);
 }

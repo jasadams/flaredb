@@ -2463,17 +2463,12 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
     let sink = common::local_warehouse_sink(&data_dir).await;
     let metadata = common::seal_with(
         &sink,
-        &data_dir,
-        "events",
-        schema,
-        captured.to_vec(),
-        0,
-        offset,
-        rust_olap::ingestion::flush::SealIndexConfig {
-            star_tree: config.as_ref(),
-            ..Default::default()
-        },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        common::SealSpec::new(&data_dir, "events", schema, captured.to_vec(), 0, offset).indexes(
+            rust_olap::ingestion::flush::SealIndexConfig {
+                star_tree: config.as_ref(),
+                ..Default::default()
+            },
+        ),
     )
     .await;
     {

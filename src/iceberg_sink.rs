@@ -209,6 +209,28 @@ pub struct SegmentWriteConfig<'a> {
     pub no_dictionary_columns: Option<&'a [String]>,
 }
 
+/// Rolling target of a seal's data file: never roll. A sealed segment is exactly
+/// one data file (the catalog records one `parquet_location` per segment), and
+/// Iceberg's default target, 512 MiB, would split a larger segment into several.
+const SEGMENT_FILE_TARGET_SIZE: usize = usize::MAX;
+
+/// What [`IcebergSink::commit_segment_internal`] did.
+enum CommitOutcome {
+    /// This call committed the segment.
+    New(CommittedSegmentInfo),
+    /// The segment id was already committed; the file that commit wrote.
+    Existing(CommittedDataFile),
+}
+
+impl CommitOutcome {
+    fn into_new(self) -> Option<CommittedSegmentInfo> {
+        match self {
+            Self::New(info) => Some(info),
+            Self::Existing(_) => None,
+        }
+    }
+}
+
 /// The result of committing one sealed segment to Iceberg.
 ///
 /// Carries the snapshot id plus the data file(s) written. Single-copy step 4
@@ -771,21 +793,49 @@ impl IcebergSink {
         &self,
         commit: SegmentCommit<'_>,
     ) -> Result<Option<CommittedSegmentInfo>> {
-        self.commit_segment_internal(commit, None).await
+        Ok(self.commit_segment_internal(commit, None).await?.into_new())
     }
     pub async fn commit_segment_with_generation(
         &self,
         commit: SegmentCommit<'_>,
         native_uuid: &str,
     ) -> Result<Option<CommittedSegmentInfo>> {
-        self.commit_segment_internal(commit, Some(native_uuid))
-            .await
+        Ok(self
+            .commit_segment_internal(commit, Some(native_uuid))
+            .await?
+            .into_new())
     }
+
+    /// Commit a sealed segment and return its one data file: the file this call
+    /// wrote, or, when the segment id was already committed (a re-seal after a
+    /// crash), the file that commit wrote, with no second commit.
+    ///
+    /// # Errors
+    /// As [`Self::commit_segment`], or the segment is not exactly one data file.
+    pub async fn commit_segment_file(
+        &self,
+        commit: SegmentCommit<'_>,
+        native_uuid: Option<&str>,
+    ) -> Result<CommittedDataFile> {
+        let segment_id = commit.segment_id.to_owned();
+        let files = match self.commit_segment_internal(commit, native_uuid).await? {
+            CommitOutcome::New(info) => info.data_files,
+            CommitOutcome::Existing(file) => vec![file],
+        };
+        let [file] = <[CommittedDataFile; 1]>::try_from(files).map_err(|files| {
+            anyhow::anyhow!(
+                "segment '{segment_id}' must be exactly one data file, got {}",
+                files.len()
+            )
+        })?;
+        Ok(file)
+    }
+
     async fn commit_segment_internal(
         &self,
         commit: SegmentCommit<'_>,
         native_uuid: Option<&str>,
-    ) -> Result<Option<CommittedSegmentInfo>> {
+    ) -> Result<CommitOutcome> {
         let _maintenance = self.maintenance.lock().await;
         if let Some(closed) = self
             .closed_generations
@@ -810,14 +860,25 @@ impl IcebergSink {
         let tbl = self.ensure_table(table, arrow_schema).await?;
 
         if snapshot_id_for_segment(&tbl, segment_id).is_some() {
-            // Already committed (re-seal / retry after a crash) — skip.
-            return Ok(None);
+            // Already committed (re-seal / retry after a crash): no second commit;
+            // report the file that commit wrote.
+            let file = Self::committed_data_files_from(&tbl, table)
+                .await?
+                .into_iter()
+                .find(|file| file.segment_id == segment_id)
+                .with_context(|| {
+                    format!(
+                        "segment '{segment_id}' is committed but its data file is not in the table"
+                    )
+                })?;
+            return Ok(CommitOutcome::Existing(file));
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
-        let data_files = write_batches_as_data_files(&tbl, batches, segment_id, props)
-            .await
-            .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
+        let data_files =
+            write_batches_as_data_files(&tbl, batches, segment_id, props, SEGMENT_FILE_TARGET_SIZE)
+                .await
+                .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
         // Capture each data file's URL/size/rows BEFORE `add_data_files` consumes
         // the `Vec<DataFile>` — single-copy step 4 stores the URL as the segment's
@@ -855,13 +916,14 @@ impl IcebergSink {
             .load_table(&self.table_ident(table))
             .await
             .context("failed to reload owned table after commit")?;
-        Ok(reloaded
+        let snapshot_id = reloaded
             .metadata()
             .current_snapshot_id()
-            .map(|snapshot_id| CommittedSegmentInfo {
-                snapshot_id,
-                data_files: committed_files,
-            }))
+            .context("owned table has no snapshot after its commit")?;
+        Ok(CommitOutcome::New(CommittedSegmentInfo {
+            snapshot_id,
+            data_files: committed_files,
+        }))
     }
 
     /// The owned table's current snapshot id, if the table exists and is
@@ -1301,11 +1363,10 @@ pub(crate) async fn read_pk_columns_via_file_io(
     read_pk_columns_bounded(table, url, pk_cols, None).await
 }
 
-/// Cast `batch`'s columns to the types the table declares for them, so a read
-/// returns the declared Arrow type, not the type the Iceberg data file stores.
-fn align_to_declared(batch: &RecordBatch, declared: &ArrowSchema) -> Result<RecordBatch> {
-    let fields = batch
-        .schema()
+/// The schema of `file` with each column's type the table declares for it, so
+/// a read returns the declared Arrow type, not the type the data file stores.
+fn declared_projection(file: &ArrowSchema, declared: &ArrowSchema) -> Result<SchemaRef> {
+    let fields = file
         .fields()
         .iter()
         .map(|f| {
@@ -1315,7 +1376,7 @@ fn align_to_declared(batch: &RecordBatch, declared: &ArrowSchema) -> Result<Reco
             Ok(Arc::new(field.clone().with_nullable(f.is_nullable())))
         })
         .collect::<Result<Vec<_>>>()?;
-    crate::iceberg_schema::cast_batch_to_schema(batch, &Arc::new(ArrowSchema::new(fields)))
+    Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
 pub(crate) async fn read_pk_columns_bounded(
@@ -1379,12 +1440,16 @@ pub(crate) async fn stream_pk_columns_bounded(
         .with_projection(mask)
         .build()
         .with_context(|| format!("build parquet reader for '{url}'"))?;
+    // The projection's declared schema, computed once for every batch.
+    let target = declared_projection(reader.schema(), &declared)?;
     while let Some(batch) = reader.next().await {
         if let Some(token) = &lifetime {
             token.check()?;
         }
         let batch = batch.with_context(|| format!("read PK batch from '{url}'"))?;
-        consume(align_to_declared(&batch, &declared)?)?;
+        consume(crate::iceberg_schema::cast_batch_to_schema(
+            &batch, &target,
+        )?)?;
     }
     if let Some(token) = &lifetime {
         token.check()?;
@@ -1436,7 +1501,7 @@ fn build_segment_writer_properties(
     )
 }
 
-/// Write `batches` as one (or more) Iceberg data file(s) under the table's
+/// Write `batches` as Iceberg data file(s) under the table's
 /// warehouse location via iceberg-rust's `DataFileWriter` (which derives the
 /// `DataFile` descriptor + column stats for us).
 ///
@@ -1448,6 +1513,7 @@ async fn write_batches_as_data_files(
     batches: &[RecordBatch],
     file_prefix: &str,
     props: WriterProperties,
+    target_file_size: usize,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let location_generator =
         DefaultLocationGenerator::new(table.metadata()).context("location generator")?;
@@ -1459,8 +1525,9 @@ async fn write_batches_as_data_files(
         DefaultFileNameGenerator::new(file_prefix.to_owned(), None, DataFileFormat::Parquet);
     let parquet_writer_builder =
         ParquetWriterBuilder::new(props, table.metadata().current_schema().clone());
-    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+    let rolling = RollingFileWriterBuilder::new(
         parquet_writer_builder,
+        target_file_size,
         table.file_io().clone(),
         location_generator,
         file_name_generator,
@@ -2357,5 +2424,54 @@ mod tests {
         );
         assert!(committed.contains("events__p1__o0"));
         assert!(committed.contains("events__p2__o0"));
+    }
+
+    /// The writer rolls to a new file once a target size is passed; a seal must
+    /// never roll, or one segment would be several data files.
+    #[tokio::test]
+    async fn a_seal_never_rolls_its_data_file_however_large_the_segment() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field};
+        let (_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let table = sink.ensure_table("events", &schema).await.unwrap();
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|chunk| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from_iter_values(
+                        (0..50_000).map(|i| i64::from(chunk) * 50_000 + i),
+                    ))],
+                )
+                .unwrap()
+            })
+            .collect();
+        let props = || build_segment_writer_properties(&schema, SegmentWriteConfig::default());
+
+        // A tiny target does roll: the premise of the test.
+        let rolled = write_batches_as_data_files(&table, &batches, "rolled", props(), 1)
+            .await
+            .unwrap();
+        assert!(
+            rolled.len() > 1,
+            "a target of one byte must split the segment"
+        );
+
+        // The target a seal uses never does, so the segment stays one file.
+        let sealed = write_batches_as_data_files(
+            &table,
+            &batches,
+            "sealed",
+            props(),
+            SEGMENT_FILE_TARGET_SIZE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].record_count(), 200_000);
     }
 }

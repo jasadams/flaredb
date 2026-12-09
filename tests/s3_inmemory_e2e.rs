@@ -81,155 +81,121 @@ fn profiles_batch(base: i64, rows: i64) -> RecordBatch {
 
 // ─── Ingestion helper (mirrors the production flush → post-flush sequence) ────
 
-/// Seal a batch into an S3-warehouse segment, reproducing the production
-/// ordering from `IngestionTask::post_flush_updates`:
-///   1. `seal_segment` commits the rows to Iceberg in the S3 warehouse — NO local
-///      data.parquet (FLA-125),
-///   2. register the segment in the catalog,
-///   3. register an all-valid bitmap (upsert only),
-///   4. rebuild the PK index by STREAMING the PK columns from S3 (no local file
-///      to scan).
-///
-/// Returns the new segment id.
-#[allow(clippy::too_many_arguments)]
-async fn flush_segment_to_s3(
-    batch: RecordBatch,
-    table: &str,
-    data_dir: &Path,
-    schema: &SchemaRef,
-    catalog: &Arc<RwLock<Catalog>>,
-    bitmaps: &BitmapRegistry,
-    upsert_mgr: Option<&Arc<std::sync::Mutex<PartitionUpsertManager>>>,
-    config: &ObjectStorageConfig,
-    partition: i32,
-    offset: i64,
-) -> String {
-    let row_count = batch.num_rows();
-    let sink = common::s3_warehouse_sink(data_dir, config, "warehouse").await;
-    let meta = common::seal_plain(
-        &sink,
-        data_dir,
-        table,
-        Arc::clone(schema),
-        vec![batch],
-        partition,
-        offset,
-    )
-    .await;
-    publish_s3_segment(
-        meta, row_count, table, data_dir, catalog, bitmaps, upsert_mgr, config,
-    )
-    .await
+/// The table, stores and registries a segment is published into.
+struct S3Fixture<'a> {
+    table: &'a str,
+    data_dir: &'a Path,
+    schema: &'a SchemaRef,
+    catalog: &'a Arc<RwLock<Catalog>>,
+    bitmaps: &'a BitmapRegistry,
+    upsert_mgr: Option<&'a Arc<std::sync::Mutex<PartitionUpsertManager>>>,
+    config: &'a ObjectStorageConfig,
 }
 
-/// As [`flush_segment_to_s3`], but the object is a plain Parquet file at the
-/// native `tables/{table}/{segment}/data.parquet` key, registered directly in
-/// the catalog. The compaction tests rewrite and delete exactly that native
-/// layout (compaction is removed by FLA-230, with these fixtures).
-#[allow(clippy::too_many_arguments)]
-async fn put_native_segment_to_s3(
-    batch: RecordBatch,
-    table: &str,
-    data_dir: &Path,
-    schema: &SchemaRef,
-    catalog: &Arc<RwLock<Catalog>>,
-    bitmaps: &BitmapRegistry,
-    upsert_mgr: Option<&Arc<std::sync::Mutex<PartitionUpsertManager>>>,
-    config: &ObjectStorageConfig,
-    partition: i32,
-    offset: i64,
-) -> String {
-    let row_count = batch.num_rows();
-    let segment_id = format!("{table}__p{partition}__o{offset}");
-    let mut buffer = Vec::new();
-    let mut writer =
-        datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, Arc::clone(schema), None)
-            .expect("create Parquet writer");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close Parquet writer");
-    let size_bytes = u64::try_from(buffer.len()).expect("size fits u64");
-    object_storage::put_object_bytes(config, &config.segment_key(table, &segment_id), buffer)
-        .await
-        .expect("upload the segment object");
-    let meta = rust_olap::catalog::SegmentMetadata {
-        id: segment_id.clone(),
-        row_count,
-        size_bytes,
-        created_at: chrono::Utc::now(),
-        index_config_hash: None,
-        index_size_bytes: None,
-        indexed_at: None,
-        invalid_row_count: None,
-        inverted_index_hash: None,
-        bloom_filter_hash: None,
-        range_index_hash: None,
-        parquet_location: Some(config.segment_url(table, &segment_id)),
-    };
-    publish_s3_segment(
-        meta, row_count, table, data_dir, catalog, bitmaps, upsert_mgr, config,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn publish_s3_segment(
-    meta: rust_olap::catalog::SegmentMetadata,
-    row_count: usize,
-    table: &str,
-    data_dir: &Path,
-    catalog: &Arc<RwLock<Catalog>>,
-    bitmaps: &BitmapRegistry,
-    upsert_mgr: Option<&Arc<std::sync::Mutex<PartitionUpsertManager>>>,
-    config: &ObjectStorageConfig,
-) -> String {
-    let parquet_location = meta
-        .parquet_location
-        .clone()
-        .expect("S3-backed flush must record a parquet_location");
-    let segment_id = meta.id.clone();
-    let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
-    // FLA-125: the M2 seal writes the Parquet directly to S3 — there is NO local
-    // data.parquet (nor .tmp) at any point.
-    assert!(
-        !segment_dir.join("data.parquet").exists(),
-        "M2 seal must NOT write a local data.parquet (FLA-125)"
-    );
-    assert!(
-        !segment_dir.join("data.parquet.tmp").exists(),
-        "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
-    );
-
-    {
-        let mut cat = catalog.write().expect("catalog write");
-        cat.add_segment(table, meta).expect("add segment");
-        cat.save().expect("save catalog");
+impl S3Fixture<'_> {
+    /// Seal a batch into an S3-warehouse segment, reproducing the production
+    /// ordering from `IngestionTask::post_flush_updates`:
+    ///   1. `seal_segment` commits the rows to Iceberg in the S3 warehouse — NO
+    ///      local data.parquet (FLA-125),
+    ///   2. register the segment in the catalog,
+    ///   3. register an all-valid bitmap (upsert only),
+    ///   4. rebuild the PK index by STREAMING the PK columns from S3 (no local
+    ///      file to scan).
+    ///
+    /// Returns the new segment id.
+    async fn seal(&self, batch: RecordBatch, partition: i32, offset: i64) -> String {
+        let row_count = batch.num_rows();
+        let sink = common::s3_warehouse_sink(self.data_dir, self.config, "warehouse").await;
+        let meta = common::seal_plain(
+            &sink,
+            self.data_dir,
+            self.table,
+            Arc::clone(self.schema),
+            vec![batch],
+            partition,
+            offset,
+        )
+        .await;
+        self.publish(meta, row_count).await
     }
 
-    if let Some(mgr) = upsert_mgr {
-        let mut bitmap = roaring::RoaringBitmap::new();
-        bitmap.insert_range(0..u32::try_from(row_count).expect("row count fits u32"));
-        bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap)
-            .expect("register bitmap");
-
-        // No local file: stream the PK columns from S3, exactly as
-        // `post_flush_updates` does for object-store-backed segments. Read the PK
-        // columns under a short lock, then release it before the await so the
-        // guard is never held across an await point.
-        let pk_cols = {
-            let guard = mgr.lock().expect("upsert manager lock");
-            guard.primary_key_columns().to_vec()
-        };
-        let (_, batches) =
-            object_storage::read_record_batches(config, &parquet_location, Some(&pk_cols))
-                .await
-                .expect("stream S3 segment for PK rebuild");
-        let mut guard = mgr.lock().expect("upsert manager lock");
-        guard
-            .rebuild_segment_index_from_batches(&segment_id, &batches, None)
-            .expect("PK index rebuild must succeed");
+    /// As [`Self::seal`], but the object is a plain Parquet file at the native
+    /// `tables/{table}/{segment}/data.parquet` key, registered directly in the
+    /// catalog. The compaction tests rewrite and delete exactly that native
+    /// layout (compaction is removed by FLA-230, with these fixtures).
+    async fn put_native(&self, batch: RecordBatch, partition: i32, offset: i64) -> String {
+        let row_count = batch.num_rows();
+        let meta = common::put_native_s3_segment(
+            self.config,
+            self.table,
+            self.schema,
+            &batch,
+            partition,
+            offset,
+        )
+        .await;
+        self.publish(meta, row_count).await
     }
 
-    segment_id
+    async fn publish(&self, meta: rust_olap::catalog::SegmentMetadata, row_count: usize) -> String {
+        let Self {
+            table,
+            data_dir,
+            catalog,
+            bitmaps,
+            upsert_mgr,
+            config,
+            ..
+        } = *self;
+        let parquet_location = meta
+            .parquet_location
+            .clone()
+            .expect("S3-backed flush must record a parquet_location");
+        let segment_id = meta.id.clone();
+        let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
+        // FLA-125: the M2 seal writes the Parquet directly to S3 — there is NO local
+        // data.parquet (nor .tmp) at any point.
+        assert!(
+            !segment_dir.join("data.parquet").exists(),
+            "M2 seal must NOT write a local data.parquet (FLA-125)"
+        );
+        assert!(
+            !segment_dir.join("data.parquet.tmp").exists(),
+            "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
+        );
+
+        {
+            let mut cat = catalog.write().expect("catalog write");
+            cat.add_segment(table, meta).expect("add segment");
+            cat.save().expect("save catalog");
+        }
+
+        if let Some(mgr) = upsert_mgr {
+            let mut bitmap = roaring::RoaringBitmap::new();
+            bitmap.insert_range(0..u32::try_from(row_count).expect("row count fits u32"));
+            bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap)
+                .expect("register bitmap");
+
+            // No local file: stream the PK columns from S3, exactly as
+            // `post_flush_updates` does for object-store-backed segments. Read the PK
+            // columns under a short lock, then release it before the await so the
+            // guard is never held across an await point.
+            let pk_cols = {
+                let guard = mgr.lock().expect("upsert manager lock");
+                guard.primary_key_columns().to_vec()
+            };
+            let (_, batches) =
+                object_storage::read_record_batches(config, &parquet_location, Some(&pk_cols))
+                    .await
+                    .expect("stream S3 segment for PK rebuild");
+            let mut guard = mgr.lock().expect("upsert manager lock");
+            guard
+                .rebuild_segment_index_from_batches(&segment_id, &batches, None)
+                .expect("PK index rebuild must succeed");
+        }
+
+        segment_id
+    }
 }
 
 /// Backdate a segment's `created_at` so it clears the compaction age gate
@@ -485,18 +451,16 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
         "user_id".to_owned(),
     ])));
 
-    let segment_id = put_native_segment_to_s3(
-        profiles_batch(0, TOTAL),
-        "profiles",
-        &data_dir,
-        &profiles_schema(),
-        &catalog,
-        &bitmaps,
-        Some(&upsert_mgr),
-        &config,
-        0,
-        TOTAL - 1,
-    )
+    let segment_id = S3Fixture {
+        table: "profiles",
+        data_dir: &data_dir,
+        schema: &profiles_schema(),
+        catalog: &catalog,
+        bitmaps: &bitmaps,
+        upsert_mgr: Some(&upsert_mgr),
+        config: &config,
+    }
+    .put_native(profiles_batch(0, TOTAL), 0, TOTAL - 1)
     .await;
 
     let key = config.segment_key("profiles", &segment_id);
@@ -717,18 +681,16 @@ async fn compaction_fully_dead_deletes_s3_object() {
         "user_id".to_owned(),
     ])));
 
-    let segment_id = put_native_segment_to_s3(
-        profiles_batch(0, TOTAL),
-        "profiles",
-        &data_dir,
-        &profiles_schema(),
-        &catalog,
-        &bitmaps,
-        Some(&upsert_mgr),
-        &config,
-        0,
-        TOTAL - 1,
-    )
+    let segment_id = S3Fixture {
+        table: "profiles",
+        data_dir: &data_dir,
+        schema: &profiles_schema(),
+        catalog: &catalog,
+        bitmaps: &bitmaps,
+        upsert_mgr: Some(&upsert_mgr),
+        config: &config,
+    }
+    .put_native(profiles_batch(0, TOTAL), 0, TOTAL - 1)
     .await;
 
     let key = config.segment_key("profiles", &segment_id);
@@ -888,30 +850,34 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
     for s in 0..SEGMENTS {
         let base = s * ROWS_PER_SEGMENT;
         event_segment_ids.push(
-            flush_segment_to_s3(
+            S3Fixture {
+                table: "events",
+                data_dir: &data_dir,
+                schema: &s3_events_schema(),
+                catalog: &catalog1,
+                bitmaps: &bitmaps1,
+                upsert_mgr: None,
+                config: &config,
+            }
+            .seal(
                 s3_events_batch(base, ROWS_PER_SEGMENT),
-                "events",
-                &data_dir,
-                &s3_events_schema(),
-                &catalog1,
-                &bitmaps1,
-                None,
-                &config,
                 0,
                 base + ROWS_PER_SEGMENT - 1,
             )
             .await,
         );
         profile_segment_ids.push(
-            flush_segment_to_s3(
+            S3Fixture {
+                table: "profiles",
+                data_dir: &data_dir,
+                schema: &profiles_schema(),
+                catalog: &catalog1,
+                bitmaps: &bitmaps1,
+                upsert_mgr: Some(&upsert_mgr),
+                config: &config,
+            }
+            .seal(
                 profiles_batch(base, ROWS_PER_SEGMENT),
-                "profiles",
-                &data_dir,
-                &profiles_schema(),
-                &catalog1,
-                &bitmaps1,
-                Some(&upsert_mgr),
-                &config,
                 0,
                 base + ROWS_PER_SEGMENT - 1,
             )
@@ -1069,17 +1035,18 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     let sink = common::s3_warehouse_sink(tmp.path(), &config, "warehouse").await;
     let metadata = common::seal_with(
         &sink,
-        tmp.path(),
-        "events",
-        Arc::clone(&schema),
-        vec![s3_events_batch(0, 8)],
-        0,
-        7,
-        rust_olap::ingestion::flush::SealIndexConfig {
+        common::SealSpec::new(
+            tmp.path(),
+            "events",
+            Arc::clone(&schema),
+            vec![s3_events_batch(0, 8)],
+            0,
+            7,
+        )
+        .indexes(rust_olap::ingestion::flush::SealIndexConfig {
             star_tree: Some(&index),
             ..Default::default()
-        },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        }),
     )
     .await;
     assert!(metadata.parquet_location.is_some());
@@ -1216,17 +1183,18 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
         let sink = common::s3_warehouse_sink(tmp.path(), &config, "warehouse").await;
         let metadata = common::seal_with(
             &sink,
-            tmp.path(),
-            "events",
-            Arc::clone(&schema),
-            vec![batch.clone()],
-            0,
-            1,
-            rust_olap::ingestion::flush::SealIndexConfig {
+            common::SealSpec::new(
+                tmp.path(),
+                "events",
+                Arc::clone(&schema),
+                vec![batch.clone()],
+                0,
+                1,
+            )
+            .indexes(rust_olap::ingestion::flush::SealIndexConfig {
                 star_tree: Some(&index),
                 ..Default::default()
-            },
-            rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            }),
         )
         .await;
         let directory = tmp.path().join("tables/events").join(&metadata.id);

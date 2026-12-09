@@ -1160,37 +1160,78 @@ pub async fn s3_warehouse_sink(
     .expect("open s3 warehouse sink")
 }
 
-/// Seal `batches` as the segment of `table` at (`partition`, `offset`) through
-/// the production `seal_segment` with the given indexes and write options.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a test helper over the seal input"
-)]
-pub async fn seal_with(
-    sink: &rust_olap::iceberg_sink::IcebergSink,
-    data_dir: &Path,
-    table: &str,
+/// One segment to seal through [`seal_with`]: where it goes, its rows, and
+/// optionally its sidecar indexes and Parquet write options.
+pub struct SealSpec<'a> {
+    data_dir: &'a Path,
+    table: &'a str,
     schema: datafusion::arrow::datatypes::SchemaRef,
     batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     partition: i32,
     offset: i64,
-    indexes: rust_olap::ingestion::flush::SealIndexConfig<'_>,
-    write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'_>,
+    indexes: rust_olap::ingestion::flush::SealIndexConfig<'a>,
+    write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'a>,
+}
+
+impl<'a> SealSpec<'a> {
+    /// A segment of `table` at (`partition`, `offset`) with no indexes and the
+    /// default write options.
+    pub fn new(
+        data_dir: &'a Path,
+        table: &'a str,
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+        partition: i32,
+        offset: i64,
+    ) -> Self {
+        Self {
+            data_dir,
+            table,
+            schema,
+            batches,
+            partition,
+            offset,
+            indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+            write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        }
+    }
+
+    pub fn indexes(mut self, indexes: rust_olap::ingestion::flush::SealIndexConfig<'a>) -> Self {
+        self.indexes = indexes;
+        self
+    }
+
+    pub fn write_config(
+        mut self,
+        write_config: rust_olap::iceberg_sink::SegmentWriteConfig<'a>,
+    ) -> Self {
+        self.write_config = write_config;
+        self
+    }
+}
+
+/// Seal `spec` through the production `seal_segment`.
+pub async fn seal_with(
+    sink: &rust_olap::iceberg_sink::IcebergSink,
+    spec: SealSpec<'_>,
 ) -> rust_olap::catalog::SegmentMetadata {
-    let watermark = rust_olap::iceberg_sink::OffsetWatermark::new(table, vec![(partition, offset)]);
+    let watermark = rust_olap::iceberg_sink::OffsetWatermark::new(
+        spec.table,
+        vec![(spec.partition, spec.offset)],
+    );
     rust_olap::ingestion::flush::seal_segment(
         sink,
         rust_olap::ingestion::flush::SealInput {
-            batches,
-            table_name: table,
-            data_dir,
-            schema,
-            indexes,
-            partition,
-            latest_offset: offset,
+            batches: spec.batches,
+            table_name: spec.table,
+            data_dir: spec.data_dir,
+            schema: spec.schema,
+            indexes: spec.indexes,
+            partition: spec.partition,
+            latest_offset: spec.offset,
             watermark: &watermark,
             native_uuid: None,
-            write_config,
+            write_config: spec.write_config,
         },
     )
     .await
@@ -1210,16 +1251,51 @@ pub async fn seal_plain(
 ) -> rust_olap::catalog::SegmentMetadata {
     seal_with(
         sink,
-        data_dir,
-        table,
-        schema,
-        batches,
-        partition,
-        offset,
-        rust_olap::ingestion::flush::SealIndexConfig::default(),
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        SealSpec::new(data_dir, table, schema, batches, partition, offset),
     )
     .await
+}
+
+/// Put `batch` as a plain Parquet object at the native
+/// `tables/{table}/{segment}/data.parquet` key of the in-memory store and
+/// describe it as a catalog segment. The caller registers it.
+pub async fn put_native_s3_segment(
+    config: &rust_olap::object_storage::ObjectStorageConfig,
+    table: &str,
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    batch: &datafusion::arrow::record_batch::RecordBatch,
+    partition: i32,
+    offset: i64,
+) -> rust_olap::catalog::SegmentMetadata {
+    let segment_id = format!("{table}__p{partition}__o{offset}");
+    let mut buffer = Vec::new();
+    let mut writer =
+        datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, Arc::clone(schema), None)
+            .expect("create Parquet writer");
+    writer.write(batch).expect("write batch");
+    writer.close().expect("close Parquet writer");
+    let size_bytes = u64::try_from(buffer.len()).expect("size fits u64");
+    rust_olap::object_storage::put_object_bytes(
+        config,
+        &config.segment_key(table, &segment_id),
+        buffer,
+    )
+    .await
+    .expect("upload the segment object");
+    rust_olap::catalog::SegmentMetadata {
+        id: segment_id.clone(),
+        row_count: batch.num_rows(),
+        size_bytes,
+        created_at: chrono::Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
+        invalid_row_count: None,
+        inverted_index_hash: None,
+        bloom_filter_hash: None,
+        range_index_hash: None,
+        parquet_location: Some(config.segment_url(table, &segment_id)),
+    }
 }
 
 /// A `ParquetSegment` over a sealed segment: its data file is the Iceberg data
@@ -1321,21 +1397,16 @@ pub async fn build_sealed_fixture(
         let offset = i64::try_from(index + 1).expect("segment index") * 10;
         let meta = seal_with(
             &sink,
-            &data_dir,
-            table,
-            Arc::clone(&schema),
-            batches,
-            0,
-            offset,
-            rust_olap::ingestion::flush::SealIndexConfig {
-                star_tree: indexes.star_tree.as_ref(),
-                inverted_index_columns: indexes.inverted.as_deref(),
-                range_index_columns: indexes.range.as_deref(),
-            },
-            rust_olap::iceberg_sink::SegmentWriteConfig {
-                bloom_filter_columns: indexes.bloom.as_deref(),
-                ..Default::default()
-            },
+            SealSpec::new(&data_dir, table, Arc::clone(&schema), batches, 0, offset)
+                .indexes(rust_olap::ingestion::flush::SealIndexConfig {
+                    star_tree: indexes.star_tree.as_ref(),
+                    inverted_index_columns: indexes.inverted.as_deref(),
+                    range_index_columns: indexes.range.as_deref(),
+                })
+                .write_config(rust_olap::iceberg_sink::SegmentWriteConfig {
+                    bloom_filter_columns: indexes.bloom.as_deref(),
+                    ..Default::default()
+                }),
         )
         .await;
         catalog
@@ -1543,17 +1614,12 @@ pub async fn build_s3_plan_harness(
     let sink = s3_warehouse_sink(&data_dir, &config, &format!("{table}-warehouse")).await;
     let meta = seal_with(
         &sink,
-        &data_dir,
-        table,
-        schema,
-        batches,
-        0,
-        0,
-        rust_olap::ingestion::flush::SealIndexConfig {
-            star_tree: star_tree_config.as_ref(),
-            ..Default::default()
-        },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        SealSpec::new(&data_dir, table, schema, batches, 0, 0).indexes(
+            rust_olap::ingestion::flush::SealIndexConfig {
+                star_tree: star_tree_config.as_ref(),
+                ..Default::default()
+            },
+        ),
     )
     .await;
 

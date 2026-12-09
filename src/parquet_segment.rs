@@ -187,6 +187,37 @@ impl std::fmt::Debug for ParquetSegment {
     }
 }
 
+/// Where a segment's Parquet file is, classified once from its catalog
+/// `parquet_location`.
+enum DataLocation {
+    /// `{segment_dir}/data.parquet` (no recorded location).
+    SegmentDir,
+    /// A local file elsewhere: the Iceberg data file of a seal into a local
+    /// warehouse.
+    Local(PathBuf),
+    /// An object-store URL (`s3://…`).
+    Remote,
+}
+
+impl DataLocation {
+    fn of(parquet_location: Option<&str>) -> Self {
+        match parquet_location {
+            None => Self::SegmentDir,
+            Some(url) if url.starts_with("s3://") => Self::Remote,
+            Some(path) => Self::Local(PathBuf::from(path)),
+        }
+    }
+
+    /// The file on local disk, if the data is local.
+    fn local_path(&self, segment_dir: &Path) -> Option<PathBuf> {
+        match self {
+            Self::SegmentDir => Some(segment_dir.join("data.parquet")),
+            Self::Local(path) => Some(path.clone()),
+            Self::Remote => None,
+        }
+    }
+}
+
 impl ParquetSegment {
     /// Create a new `ParquetSegment` wrapping the given segment directory.
     ///
@@ -333,11 +364,8 @@ impl ParquetSegment {
         size_bytes: u64,
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-        let local_path = parquet_location.as_ref().map_or_else(
-            || Some(segment_dir.join("data.parquet")),
-            |location| (!location.starts_with("s3://")).then(|| PathBuf::from(location)),
-        );
-        let local_generation = local_path.map(|path| {
+        let location = DataLocation::of(parquet_location.as_deref());
+        let local_generation = location.local_path(&segment_dir).map(|path| {
             crate::file_lifetime::local_generation(&path)
                 .map_err(|error| Arc::<str>::from(error.to_string()))
         });
@@ -358,14 +386,14 @@ impl ParquetSegment {
 
         // A segment sealed into a local warehouse has its data file there, not in
         // the segment directory; its statistics and bloom filters come from it.
-        let local_data_file = parquet_location
-            .as_deref()
-            .filter(|location| !location.starts_with("s3://"))
-            .map(PathBuf::from);
-        let column_stats = local_data_file.as_deref().map_or_else(
-            || SegmentIndexes::load_column_stats(&segment_dir),
-            |path| SegmentIndexes::load_column_stats_from_file(path, schema.as_ref()),
-        );
+        let column_stats = match &location {
+            DataLocation::Local(path) => {
+                SegmentIndexes::load_column_stats_from_file(path, schema.as_ref())
+            }
+            DataLocation::SegmentDir | DataLocation::Remote => {
+                SegmentIndexes::load_column_stats(&segment_dir)
+            }
+        };
 
         let mut indexes = SegmentIndexes::new(
             segment_dir.clone(),
@@ -375,7 +403,7 @@ impl ParquetSegment {
             range_cache,
             column_stats,
         );
-        if let Some(data_file) = local_data_file {
+        if let DataLocation::Local(data_file) = location {
             indexes = indexes.with_catalog(
                 Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
                 crate::index_catalog::DataBinding::local_file(
@@ -499,29 +527,22 @@ impl ParquetSegment {
         table_name: &str,
     ) -> Self {
         let table: Arc<str> = Arc::from(table_name);
-        let binding = self.parquet_location.as_ref().map_or_else(
-            || {
-                crate::index_catalog::DataBinding::local(
-                    Arc::clone(&table),
-                    self.segment_dir.clone(),
-                )
-            },
-            |url| {
-                if url.starts_with("s3://") {
-                    crate::index_catalog::DataBinding::object(
-                        Arc::clone(&table),
-                        self.segment_dir.clone(),
-                        Arc::from(url.as_str()),
-                    )
-                } else {
-                    crate::index_catalog::DataBinding::local_file(
-                        Arc::clone(&table),
-                        self.segment_dir.clone(),
-                        PathBuf::from(url),
-                    )
-                }
-            },
-        );
+        let binding = match (
+            DataLocation::of(self.parquet_location.as_deref()),
+            &self.parquet_location,
+        ) {
+            (DataLocation::Local(data_file), _) => crate::index_catalog::DataBinding::local_file(
+                table,
+                self.segment_dir.clone(),
+                data_file,
+            ),
+            (DataLocation::Remote, Some(url)) => crate::index_catalog::DataBinding::object(
+                table,
+                self.segment_dir.clone(),
+                Arc::from(url.as_str()),
+            ),
+            _ => crate::index_catalog::DataBinding::local(table, self.segment_dir.clone()),
+        };
         self.indexes = self.indexes.with_catalog(catalog, binding);
         self
     }

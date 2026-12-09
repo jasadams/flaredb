@@ -650,10 +650,6 @@ impl SegmentIndexes {
     /// statistics.
     ///
     /// [`load_column_stats`]: Self::load_column_stats
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one pass over row groups and columns"
-    )]
     pub(crate) fn column_stats_from_metadata(
         metadata: &datafusion::parquet::file::metadata::ParquetMetaData,
     ) -> Option<HashMap<String, ColumnStats>> {
@@ -689,71 +685,7 @@ impl SegmentIndexes {
             let rg_meta = metadata.row_group(rg_idx);
 
             for col_idx in 0..rg_meta.num_columns() {
-                let col_meta = rg_meta.column(col_idx);
-                let col_name = col_meta.column_descr().name().to_owned();
-
-                let Some(statistics) = col_meta.statistics() else {
-                    continue;
-                };
-                // Decimal statistics are big-endian two's-complement bytes that
-                // no predicate bound compares with: never prune on them.
-                if matches!(
-                    arrow_types.get(&col_name),
-                    Some(
-                        datafusion::arrow::datatypes::DataType::Decimal128(..)
-                            | datafusion::arrow::datatypes::DataType::Decimal256(..)
-                    )
-                ) {
-                    continue;
-                }
-
-                let logical_type = col_meta.column_descr().logical_type_ref();
-                let converted = col_meta.column_descr().converted_type();
-                let (rg_min, rg_max) = extract_min_max(
-                    statistics,
-                    logical_type,
-                    arrow_types.get(&col_name),
-                    converted,
-                );
-
-                let entry = stats_map.entry(col_name).or_insert(StatsAccumulator {
-                    min: None,
-                    max: None,
-                    null_count: Some(0),
-                    row_groups_with_stats: 0,
-                });
-                entry.row_groups_with_stats += 1;
-                entry.null_count = match (entry.null_count, statistics.null_count_opt()) {
-                    (Some(acc), Some(n)) => acc.checked_add(n),
-                    _ => None,
-                };
-
-                // Merge: global min = min(all rg mins)
-                if let Some(new_min) = rg_min {
-                    entry.min = Some(match entry.min.take() {
-                        Some(existing)
-                            if existing.partial_cmp(&new_min) == Some(std::cmp::Ordering::Less) =>
-                        {
-                            existing
-                        }
-                        Some(existing) if existing.partial_cmp(&new_min).is_none() => existing,
-                        _ => new_min,
-                    });
-                }
-
-                // Merge: global max = max(all rg maxes)
-                if let Some(new_max) = rg_max {
-                    entry.max = Some(match entry.max.take() {
-                        Some(existing)
-                            if existing.partial_cmp(&new_max)
-                                == Some(std::cmp::Ordering::Greater) =>
-                        {
-                            existing
-                        }
-                        Some(existing) if existing.partial_cmp(&new_max).is_none() => existing,
-                        _ => new_max,
-                    });
-                }
+                accumulate_column_stats(&mut stats_map, rg_meta.column(col_idx), &arrow_types);
             }
         }
 
@@ -789,6 +721,78 @@ impl SegmentIndexes {
     /// Access the pre-loaded column statistics for this segment.
     pub const fn column_stats(&self) -> Option<&HashMap<String, ColumnStats>> {
         self.column_stats.as_ref()
+    }
+}
+
+/// Fold one column chunk's statistics into the per-column accumulators.
+///
+/// A column with no statistics, or whose statistics no predicate bound can be
+/// compared with (decimal), adds nothing and so never prunes.
+fn accumulate_column_stats(
+    stats_map: &mut HashMap<String, StatsAccumulator>,
+    col_meta: &datafusion::parquet::file::metadata::ColumnChunkMetaData,
+    arrow_types: &HashMap<String, datafusion::arrow::datatypes::DataType>,
+) {
+    let col_name = col_meta.column_descr().name().to_owned();
+
+    let Some(statistics) = col_meta.statistics() else {
+        return;
+    };
+    // Decimal statistics are big-endian two's-complement bytes that
+    // no predicate bound compares with: never prune on them.
+    if matches!(
+        arrow_types.get(&col_name),
+        Some(
+            datafusion::arrow::datatypes::DataType::Decimal128(..)
+                | datafusion::arrow::datatypes::DataType::Decimal256(..)
+        )
+    ) {
+        return;
+    }
+
+    let logical_type = col_meta.column_descr().logical_type_ref();
+    let converted = col_meta.column_descr().converted_type();
+    let (rg_min, rg_max) = extract_min_max(
+        statistics,
+        logical_type,
+        arrow_types.get(&col_name),
+        converted,
+    );
+
+    let entry = stats_map.entry(col_name).or_insert(StatsAccumulator {
+        min: None,
+        max: None,
+        null_count: Some(0),
+        row_groups_with_stats: 0,
+    });
+    entry.row_groups_with_stats += 1;
+    entry.null_count = match (entry.null_count, statistics.null_count_opt()) {
+        (Some(acc), Some(n)) => acc.checked_add(n),
+        _ => None,
+    };
+
+    // Merge: global min = min(all rg mins)
+    if let Some(new_min) = rg_min {
+        entry.min = Some(match entry.min.take() {
+            Some(existing) if existing.partial_cmp(&new_min) == Some(std::cmp::Ordering::Less) => {
+                existing
+            }
+            Some(existing) if existing.partial_cmp(&new_min).is_none() => existing,
+            _ => new_min,
+        });
+    }
+
+    // Merge: global max = max(all rg maxes)
+    if let Some(new_max) = rg_max {
+        entry.max = Some(match entry.max.take() {
+            Some(existing)
+                if existing.partial_cmp(&new_max) == Some(std::cmp::Ordering::Greater) =>
+            {
+                existing
+            }
+            Some(existing) if existing.partial_cmp(&new_max).is_none() => existing,
+            _ => new_max,
+        });
     }
 }
 

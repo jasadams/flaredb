@@ -26,8 +26,7 @@ use rust_olap::index_cache::{
     BloomFilterCache, CacheableIndex, InvertedIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::{
-    flush::SealIndexConfig, mutable_segment::MutableSegment,
-    mutable_table_provider::MutableTableProvider,
+    mutable_segment::MutableSegment, mutable_table_provider::MutableTableProvider,
 };
 use rust_olap::managed_query::ManagedQuery;
 use rust_olap::object_storage::{self, ObjectStorageConfig};
@@ -199,14 +198,15 @@ impl Fixture {
         ] {
             let metadata = common::seal_with(
                 &sink,
-                tmp.path(),
-                "events",
-                schema(),
-                vec![batch(&input)],
-                0,
-                i64::try_from(input.len()).unwrap(),
-                SealIndexConfig::default(),
-                write_config,
+                common::SealSpec::new(
+                    tmp.path(),
+                    "events",
+                    schema(),
+                    vec![batch(&input)],
+                    0,
+                    i64::try_from(input.len()).unwrap(),
+                )
+                .write_config(write_config),
             )
             .await;
             bitmap_registry::register_bitmap(
@@ -664,17 +664,18 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
     let bloom_columns = bloom_config();
     let metadata = common::seal_with(
         &h.sink,
-        h.tmp.path(),
-        "events",
-        schema(),
-        captured.to_vec(),
-        0,
-        offset,
-        SealIndexConfig::default(),
-        SegmentWriteConfig {
+        common::SealSpec::new(
+            h.tmp.path(),
+            "events",
+            schema(),
+            captured.to_vec(),
+            0,
+            offset,
+        )
+        .write_config(SegmentWriteConfig {
             bloom_filter_columns: Some(&bloom_columns),
             ..SegmentWriteConfig::default()
-        },
+        }),
     )
     .await;
     {

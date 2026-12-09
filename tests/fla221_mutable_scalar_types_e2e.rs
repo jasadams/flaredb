@@ -19,6 +19,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::parquet::arrow::ArrowWriter;
 use rust_olap::ingestion::deserialize::deserialize_json_batch;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -41,6 +42,14 @@ fn schema() -> SchemaRef {
         Field::new("label", DataType::Utf8View, true),
         Field::new("amount", DataType::Int32, true),
     ]))
+}
+
+/// Rows `range` as a seal receives them: buffered in a mutable segment and
+/// frozen, exactly as `IngestionTask::flush_segment` captures them.
+fn frozen(range: std::ops::Range<i64>) -> Vec<RecordBatch> {
+    let segment = MutableSegment::new(schema(), 0, 0);
+    segment.append(ingest(range), 0).unwrap();
+    segment.freeze().unwrap().0
 }
 
 const ROWS: i64 = 24;
@@ -209,7 +218,7 @@ async fn rows_in_the_mutable_segment_match_a_plain_read() {
         "t",
         None,
         schema(),
-        vec![vec![ingest(0..4)]],
+        vec![frozen(0..4)],
         SealedIndexes::default(),
         Some(ingest(4..ROWS)),
     )
@@ -218,7 +227,7 @@ async fn rows_in_the_mutable_segment_match_a_plain_read() {
     assert_matches_oracle(&sealed.harness, &oracle).await;
 }
 
-/// Every row sealed; a star-tree on the Int16 `region` built after the seal.
+/// Every row sealed; the seal builds a star-tree on the Int16 `region`.
 #[tokio::test]
 async fn sealed_rows_match_a_plain_read_and_use_the_star_tree() {
     let scratch = TempDir::new().unwrap();
@@ -226,7 +235,7 @@ async fn sealed_rows_match_a_plain_read_and_use_the_star_tree() {
         "t",
         None,
         schema(),
-        vec![vec![ingest(0..ROWS)]],
+        vec![frozen(0..ROWS)],
         SealedIndexes {
             star_tree: Some(star_tree_config()),
             ..Default::default()
@@ -283,7 +292,7 @@ async fn utf8_view_star_tree_dimension_serves_equality_and_in() {
         "t",
         None,
         schema(),
-        vec![vec![ingest(0..ROWS)]],
+        vec![frozen(0..ROWS)],
         SealedIndexes {
             star_tree: Some(config),
             ..Default::default()

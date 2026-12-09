@@ -59,6 +59,15 @@ pub struct IndexCaches {
     pub range: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
 }
 
+/// Where sealed data goes: the optional S3 object store and the Iceberg sink
+/// every writer seals through.
+pub struct StorageWiring {
+    /// S3 object storage configuration, when S3 is configured.
+    pub object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    /// The sink every seal commits through.
+    pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+}
+
 /// Mutable REPL state shared across command handlers.
 pub struct ReplState {
     pub ingestion_budget: Option<rust_olap::memory_budget::Budget>,
@@ -141,20 +150,19 @@ impl ReplState {
         self.decoded_column_cache = Some(cache);
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one construction point wires every shared registry and cache"
-    )]
     pub(crate) fn new(
         catalog: &Arc<RwLock<Catalog>>,
         data_dir: &std::path::Path,
         health_registry: HealthRegistry,
         task_health: TaskHealthRegistry,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
-        object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
-        iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+        storage: StorageWiring,
         index_caches: IndexCaches,
     ) -> Self {
+        let StorageWiring {
+            object_store_config,
+            iceberg_sink,
+        } = storage;
         let IndexCaches {
             star_tree: star_tree_cache,
             inverted: inverted_cache,

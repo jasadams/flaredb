@@ -801,17 +801,12 @@ async fn flush_with_star_tree_config_builds_index_inline() {
     let sink = common::local_warehouse_sink(data_dir).await;
     let metadata = common::seal_with(
         &sink,
-        data_dir,
-        "cities",
-        Arc::clone(&schema),
-        vec![batch],
-        0,
-        0,
-        SealIndexConfig {
-            star_tree: Some(&config),
-            ..Default::default()
-        },
-        rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        common::SealSpec::new(data_dir, "cities", Arc::clone(&schema), vec![batch], 0, 0).indexes(
+            SealIndexConfig {
+                star_tree: Some(&config),
+                ..Default::default()
+            },
+        ),
     )
     .await;
 
@@ -1377,28 +1372,18 @@ async fn flush_with_inverted_index_then_query() {
     // Seal segment 1 (JP cities).
     let meta1 = common::seal_with(
         &sink,
-        data_dir,
-        "cities",
-        Arc::clone(&schema),
-        vec![batch1],
-        0,
-        0,
-        inverted,
-        write_config,
+        common::SealSpec::new(data_dir, "cities", Arc::clone(&schema), vec![batch1], 0, 0)
+            .indexes(inverted)
+            .write_config(write_config),
     )
     .await;
 
     // Seal segment 2 (DE cities).
     let meta2 = common::seal_with(
         &sink,
-        data_dir,
-        "cities",
-        Arc::clone(&schema),
-        vec![batch2],
-        0,
-        1,
-        inverted,
-        write_config,
+        common::SealSpec::new(data_dir, "cities", Arc::clone(&schema), vec![batch2], 0, 1)
+            .indexes(inverted)
+            .write_config(write_config),
     )
     .await;
 
