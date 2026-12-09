@@ -37,7 +37,6 @@ pub mod query_exec;
 pub mod query_path;
 pub mod range_bitmap;
 pub mod read_lifetime;
-pub mod read_replica;
 pub mod reader_retirement;
 pub mod retention;
 pub mod scan_bloom_policy;

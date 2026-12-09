@@ -92,14 +92,6 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    // Phase 5a: stateless cold READ replica. A self-contained, read-only server
-    // path that hydrates its catalog from Iceberg (no local `catalog.json`), with
-    // no ingestion/recovery/mutable tier. Returns early — none of the writer's
-    // ingestion machinery below runs.
-    if cli.read_replica {
-        return run_read_replica(&cli, &data_dir, start_time, metrics_handle).await;
-    }
-
     let mut catalog = Catalog::load(&data_dir).context("failed to load catalog")?;
     catalog.set_reader_policy(&reader_policy)?;
     catalog.save()?;
@@ -413,7 +405,7 @@ async fn main() -> Result<()> {
     // is a committed Iceberg data file. Retention and upsert compaction REMOVE or
     // REWRITE segments by deleting their S3 object, but iceberg-rust b4c73df has no
     // delete-commit API — so the Iceberg snapshot keeps referencing the deleted
-    // data file, dangling into a 404 for every reader (the replica AND this
+    // data file, dangling into a 404 for every reader (the reader AND this
     // writer's committed-scan path). Disable both until the dep supports
     // delete-commits; correctness is unaffected (the validity bitmap keeps dead
     // upsert rows masked) — only space reclamation waits. See project memory
@@ -667,8 +659,7 @@ async fn main() -> Result<()> {
 /// Build the S3/`MinIO` object-store config from the CLI, or `None` when S3 is
 /// not configured. Validates credentials upfront: empty strings are accepted by
 /// the S3 builder but deferred to the first I/O call with an opaque auth error,
-/// so fail fast with a clear message instead. Shared by the writer path and the
-/// read-replica path.
+/// so fail fast with a clear message instead.
 fn build_object_store_config(
     cli: &Cli,
 ) -> Result<Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>> {
@@ -699,9 +690,7 @@ fn build_object_store_config(
     )))
 }
 
-/// Build the canonical owned-table Iceberg sink config. Shared by the writer
-/// (seal → commit) and the read replica (hydrate-from-Iceberg) so both connect
-/// to the same catalog identically.
+/// Build the canonical owned-table Iceberg sink config.
 fn iceberg_sink_config(
     uri: &str,
     warehouse: &str,
@@ -714,204 +703,6 @@ fn iceberg_sink_config(
         warehouse: warehouse.to_owned(),
         namespace: namespace.to_owned(),
         object_store: store.as_ref().clone(),
-    }
-}
-
-/// Run as a stateless cold READ replica (Phase 5a).
-///
-/// A self-contained, read-only server: it hydrates its catalog purely from the
-/// shared Iceberg catalog + the shared index store (NO local `catalog.json`),
-/// serves owned tables' committed cold data via the Phase-4a owned-star-tree
-/// path, and runs **no ingestion, recovery, or mutable tier**. This is the
-/// "spin up a node, query terabytes in S3" differentiator.
-///
-/// Fails loudly (no degraded mode) if the prerequisites are missing: the shared
-/// Iceberg catalog (`--iceberg-sink-uri`/`-warehouse`), the S3 object store, and
-/// at least one server listener (`--http`/`--flight`). `--load-tables` is
-/// rejected — a replica does not ingest.
-async fn run_read_replica(
-    cli: &Cli,
-    data_dir: &std::path::Path,
-    start_time: Instant,
-    metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
-) -> Result<()> {
-    let http_addr = replica_listener(cli.http.as_deref(), "HTTP")?;
-    let flight_addr = replica_listener(cli.flight.as_deref(), "Flight SQL")?;
-    anyhow::ensure!(
-        http_addr.is_some() || flight_addr.is_some(),
-        "--read-replica requires a server listener: set --http and/or --flight \
-         (a replica has no REPL and does not ingest)"
-    );
-    anyhow::ensure!(
-        cli.load_tables.is_none(),
-        "--load-tables is incompatible with --read-replica: a replica does not ingest, \
-         it learns tables from the shared Iceberg catalog"
-    );
-
-    // The replica reads everything from the shared Iceberg catalog + the S3 index
-    // store; both are mandatory (fail loud — no local fallback).
-    let store = build_object_store_config(cli)?.context(
-        "--read-replica requires the S3 object store: set --s3-endpoint/--s3-bucket \
-         and credentials",
-    )?;
-    let uri = cli.iceberg_sink_uri.as_deref().context(
-        "--read-replica requires --iceberg-sink-uri (FLAREDB_ICEBERG_SINK_URI): \
-         the shared Iceberg catalog to read from",
-    )?;
-    let warehouse = cli.iceberg_sink_warehouse.as_deref().context(
-        "--read-replica requires --iceberg-sink-warehouse (FLAREDB_ICEBERG_SINK_WAREHOUSE)",
-    )?;
-
-    let sink = Arc::new(
-        rust_olap::iceberg_sink::IcebergSink::connect(&iceberg_sink_config(
-            uri,
-            warehouse,
-            &cli.iceberg_sink_namespace,
-            &store,
-        ))
-        .await
-        .context("read-replica: failed to connect the shared Iceberg catalog")?,
-    );
-
-    let replica_config = build_replica_config(cli)?;
-    let mut engine =
-        rust_olap::read_replica::build_engine(&sink, &store, data_dir, &replica_config)
-            .await
-            .context("read-replica: failed to build the query engine from Iceberg")?;
-    engine.ctx = with_query_settings(&engine.ctx, cli);
-
-    // A replica has no recovery/ingestion in flight; every hydrated table is
-    // immediately servable (committed cold data via the owned star-tree).
-    let recovery_registry = rust_olap::health::new_recovery_registry();
-    mark_all_ready(&recovery_registry, &engine.catalog);
-    let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
-    let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
-
-    let table_count = engine
-        .catalog
-        .read()
-        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
-        .list_tables()
-        .len();
-    tracing::info!(
-        %uri,
-        %warehouse,
-        namespace = %cli.iceberg_sink_namespace,
-        tables = table_count,
-        "Read-replica engine hydrated from Iceberg (no local catalog.json)"
-    );
-    println!("FlareDB read-replica mode (stateless cold reads from Iceberg)");
-    println!(
-        "Hydrated {table_count} owned table(s) from Iceberg; index cache at {}",
-        data_dir.display()
-    );
-    println!("Running in server mode (no REPL, no ingestion). Press Ctrl+C to stop.");
-
-    let http = http_addr.map(|addr| {
-        (
-            addr,
-            http_api::AppState {
-                ctx: engine.ctx.clone(),
-                catalog: Arc::clone(&engine.catalog),
-                start_time,
-                ingestion_health: Arc::clone(&health_registry),
-                task_health: Arc::clone(&task_health),
-                recovery: Arc::clone(&recovery_registry),
-                query_timeout: Duration::from_secs(cli.query_timeout_secs),
-                metrics_handle: metrics_handle.clone(),
-            },
-        )
-    });
-    let flight = flight_addr.map(|addr| (addr, engine.ctx.clone(), cli.flight_token.clone()));
-    spawn_replica_servers(http, flight);
-
-    tokio::signal::ctrl_c()
-        .await
-        .context("failed to listen for Ctrl+C")?;
-    println!("Shutting down read replica...");
-    Ok(())
-}
-
-fn replica_listener(address: Option<&str>, protocol: &str) -> Result<Option<SocketAddr>> {
-    address
-        .map(|address| {
-            address
-                .parse()
-                .with_context(|| format!("invalid {protocol} listen address: {address}"))
-        })
-        .transpose()
-}
-
-fn with_query_settings(ctx: &SessionContext, cli: &Cli) -> SessionContext {
-    let mut state = ctx.state();
-    let config =
-        state
-            .config()
-            .clone()
-            .with_extension(Arc::new(rust_olap::managed_query::QuerySettings {
-                timeout: Duration::from_secs(cli.query_timeout_secs),
-                managed_gc: cli.reader_safe_gc,
-            }));
-    *state.config_mut() = config;
-    SessionContext::new_with_state(state)
-}
-
-/// Build the read-replica cache/memory tuning config from the CLI. The shared
-/// index-store prefix mirrors the writer's (`FLAREDB_ICEBERG_INDEX_PREFIX`,
-/// same default) so the replica can rediscover committed star-tree artifacts.
-fn build_replica_config(cli: &Cli) -> Result<rust_olap::read_replica::ReadReplicaConfig> {
-    let index_prefix = std::env::var("FLAREDB_ICEBERG_INDEX_PREFIX")
-        .unwrap_or_else(|_| "flaredb-iceberg-startree".to_owned());
-    let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
-    Ok(rust_olap::read_replica::ReadReplicaConfig {
-        index_cache_bytes: parse_memory_size(&cli.index_cache_size).with_context(|| {
-            format!(
-                "invalid --index-cache-size value: '{}'",
-                cli.index_cache_size
-            )
-        })?,
-        inverted_cache_bytes: parse_memory_size(&cli.inverted_index_cache_size).with_context(
-            || {
-                format!(
-                    "invalid --inverted-index-cache-size value: '{}'",
-                    cli.inverted_index_cache_size
-                )
-            },
-        )?,
-        bloom_cache_bytes: parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
-            format!(
-                "invalid --bloom-filter-cache-size value: '{}'",
-                cli.bloom_filter_cache_size
-            )
-        })?,
-        column_cache_bytes: resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?,
-        range_cache_bytes: 256 * 1024 * 1024,
-        memory_limit_bytes,
-        index_prefix,
-    })
-}
-
-/// Spawn the read replica's HTTP and/or Flight SQL servers as background tasks.
-/// Each is started only when its listen address is present.
-fn spawn_replica_servers(
-    http: Option<(SocketAddr, http_api::AppState)>,
-    flight: Option<(SocketAddr, SessionContext, Option<String>)>,
-) {
-    if let Some((addr, http_state)) = http {
-        tokio::spawn(async move {
-            if let Err(e) = http_api::start_http_server(addr, http_state).await {
-                eprintln!("HTTP server error: {e:#}");
-            }
-        });
-    }
-    if let Some((addr, flight_ctx, flight_token)) = flight {
-        tokio::spawn(async move {
-            if let Err(e) =
-                flight_sql::start_flight_sql_server(addr, flight_ctx, flight_token).await
-            {
-                eprintln!("Flight SQL server error: {e:#}");
-            }
-        });
     }
 }
 

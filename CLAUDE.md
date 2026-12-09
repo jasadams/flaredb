@@ -89,7 +89,7 @@ Read `docs/CODING_STANDARDS.md` before writing any code. Key rules:
 ## Project structure
 - `src/main.rs`, `src/cli.rs` — the server binary: CLI flags, startup wiring, HTTP and Flight SQL listeners, and the interactive REPL (`src/repl/`)
 - `src/lib.rs` — the engine library (`rust_olap`); `src/session.rs` builds the one query session
-- `src/` — engine modules: catalog, table providers, star-tree and other indexes, ingestion, upsert, Iceberg sink and read replica; `docs/ARCHITECTURE.md` maps them
+- `src/` — engine modules: catalog, table providers, star-tree and other indexes, ingestion, upsert, Iceberg sink; `docs/ARCHITECTURE.md` maps them
 - `tests/` — integration tests, including `tests/query_path_e2e.rs` and the plan snapshots in `tests/snapshots/`
 - `benchmarks/` — ClickBench scripts and the committed baselines; `deploy/` — container and cluster configs; `vendor/iceberg-rust/` — patched Iceberg copy
 - `data/` — sample data files for testing

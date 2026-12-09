@@ -946,7 +946,7 @@ struct InstalledGate {
 static GATES: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, InstalledGate>>> =
     std::sync::OnceLock::new();
 
-/// Install the writer gate; replicas never call this. Activation replays roots
+/// Install the writer gate. Activation replays roots
 /// and restarts full holds. No observer means no destructive managed cleanup.
 pub fn install_writer_gate(
     data_dir: &Path,

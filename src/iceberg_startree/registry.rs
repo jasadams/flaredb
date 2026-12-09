@@ -365,7 +365,7 @@ impl IcebergStarTreeRegistry {
     /// CURRENT snapshot, register the config + mark it `Ready` + observe the
     /// snapshot. Returns whether an artifact was found.
     ///
-    /// This is how a stateless read replica (and a restarted writer) learns that
+    /// This is how a reader with no local config (and a restarted writer) learns that
     /// an owned star-tree is built without re-running the DDL — the artifact in
     /// the shared store is the source of truth, the in-memory `Ready` flag is
     /// derived. Existence is checked by fetching the artifact key (no `head`

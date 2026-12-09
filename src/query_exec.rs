@@ -2027,8 +2027,8 @@ impl SegmentQueryPlanner {
         // stream the data from the single Iceberg copy (`parquet_location` = S3).
         // A monolithic cold scan would orphan the star-tree entirely — making
         // COUNT/GROUP BY full-scan object storage and failing aggregations like
-        // DISTINCTCOUNTHLL. The cold scan below is kept only for the stateless
-        // replica, which has no local star-tree dirs.
+        // DISTINCTCOUNTHLL. The cold scan below serves only segments with no local
+        // star-tree dirs.
         if self.has_local_star_tree(table_name, &segment_metas) {
             return (Vec::new(), segment_metas);
         }
@@ -2131,7 +2131,7 @@ impl SegmentQueryPlanner {
     /// Whether any of `segment_metas` has a locally-built star-tree index on
     /// disk. The writer builds one per sealed segment at flush, so its committed
     /// (single-copy Iceberg) segments retain a local `startree.idx` even though
-    /// their data lives only in Iceberg; a stateless replica has no local
+    /// their data lives only in Iceberg; a reader with no local config has no local
     /// segment dirs and so returns `false` (keeping the cold-scan fallback).
     /// Used to route committed append-only serving through the per-segment
     /// star-tree path instead of a star-tree-less cold scan.
@@ -2284,20 +2284,7 @@ impl SegmentQueryPlanner {
         &self,
         session: &dyn datafusion::catalog::Session,
         query_node: &SegmentQueryNode,
-    ) -> Result<(Self, Option<Arc<crate::read_replica::PreparedReplicaView>>)> {
-        let admitted_view = if let Some(views) = session
-            .config()
-            .get_extension::<crate::read_replica::AdmittedViews>()
-        {
-            views
-                .tables
-                .lock()
-                .await
-                .get(query_node.table_name())
-                .cloned()
-        } else {
-            None
-        };
+    ) -> Result<Self> {
         let native_view = if let Some(views) = session
             .config()
             .get_extension::<crate::managed_query::NativeAdmittedViews>(
@@ -2319,21 +2306,7 @@ impl SegmentQueryPlanner {
                 .get_table(query_node.table_name())
                 .is_some_and(|table| table.reader_policy().is_some())
         {
-            if admitted_view.is_none() {
-                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-            }
-            let token = session
-                .config()
-                .get_extension::<crate::read_lifetime::ReadLifetime>()
-                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
-            token.check()?;
-            if let Some(views) = session
-                .config()
-                .get_extension::<crate::read_replica::AdmittedViews>()
-                && !Arc::ptr_eq(&token, &views.lifetime)
-            {
-                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-            }
+            return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
         }
         if let Some(view) = &native_view {
             let token = session
@@ -2350,12 +2323,6 @@ impl SegmentQueryPlanner {
             token.check()?;
         }
         let mut admitted_planner = self.clone();
-        if let Some(view) = &admitted_view {
-            admitted_planner.catalog = Arc::clone(&view.catalog);
-            admitted_planner.bitmap_registry = Some(view.bitmaps.clone());
-            admitted_planner.frozen_validity = true;
-            admitted_planner.segment_cache = Arc::clone(&view.segment_cache);
-        }
         if let Some(view) = &native_view {
             admitted_planner.catalog = Arc::clone(&view.catalog);
             admitted_planner.bitmap_registry = Some(view.bitmaps.clone());
@@ -2375,7 +2342,7 @@ impl SegmentQueryPlanner {
                 .admission_leases
                 .clone_from(&view.local_leases);
         }
-        Ok((admitted_planner, admitted_view))
+        Ok(admitted_planner)
     }
 
     async fn plan_foreign(
@@ -2461,49 +2428,14 @@ impl SegmentQueryPlanner {
         &self,
         session: &dyn datafusion::catalog::Session,
         query_node: &SegmentQueryNode,
-        admitted_view: Option<&Arc<crate::read_replica::PreparedReplicaView>>,
         segment_metas: Vec<crate::catalog::SegmentMetadata>,
     ) -> Result<(Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>)> {
         // Phase 4 hybrid split: committed sealed segments → owned Iceberg
         // star-tree (cold); only the uncommitted tail stays local.
-        let (cold_iceberg, local_metas) = if let Some(view) = admitted_view {
-            if self.table_is_upsert(query_node.table_name()) {
-                (Vec::new(), segment_metas)
-            } else if let (Some(source), Some(snapshot)) = (
-                &self.iceberg_segment_source,
-                view.table.metadata().current_snapshot_id(),
-            ) {
-                let reference = crate::iceberg_startree::source::IcebergTableRef {
-                    catalog: crate::iceberg_sink::OWNED_CATALOG_NAME.to_owned(),
-                    namespace: self
-                        .iceberg_sink
-                        .as_ref()
-                        .context("replica sink absent")
-                        .map_err(|e| DataFusionError::External(e.into()))?
-                        .namespace()
-                        .to_url_string(),
-                    table: query_node.table_name().to_owned(),
-                };
-                let cold = source
-                    .segments_for_bounded_snapshot(
-                        &reference,
-                        snapshot,
-                        Some(Arc::clone(&view.table)),
-                        self.read_lifetime.clone(),
-                    )
-                    .await
-                    .map_err(|e| DataFusionError::External(e.into()))?;
-                if cold.is_empty() {
-                    (Vec::new(), segment_metas)
-                } else {
-                    (cold, Vec::new())
-                }
-            } else {
-                (Vec::new(), segment_metas)
-            }
-        } else if let Some(views) = session
-            .config()
-            .get_extension::<crate::managed_query::AdmittedIcebergTables>()
+        let (cold_iceberg, local_metas) = if let Some(views) =
+            session
+                .config()
+                .get_extension::<crate::managed_query::AdmittedIcebergTables>()
         {
             let loaded = views
                 .tables
@@ -2818,13 +2750,13 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             return Ok(None); // Not our node — delegate to another planner.
         };
 
-        let (admitted_planner, admitted_view) = self.admitted_planner(session, query_node).await?;
+        let admitted_planner = self.admitted_planner(session, query_node).await?;
         let this = &admitted_planner;
         if let Some(plan) = this.plan_foreign(session, query_node).await? {
             return Ok(Some(plan));
         }
 
-        let segments = if admitted_view.is_none() && this.read_lifetime.is_none() {
+        let segments = if this.read_lifetime.is_none() {
             this.capture_owned_query_segments(query_node).await?
         } else {
             let (
@@ -2860,7 +2792,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             };
 
             let (cold_iceberg, local_metas) = this
-                .split_admitted_segments(session, query_node, admitted_view.as_ref(), segment_metas)
+                .split_admitted_segments(session, query_node, segment_metas)
                 .await?;
 
             let planner = this.clone();
@@ -4077,7 +4009,7 @@ mod tests {
         );
     }
 
-    /// The stateless replica has no local segment dirs — only the catalog entry
+    /// A reader with no local config has no local segment dirs — only the catalog entry
     /// pointing at the Iceberg copy. `has_local_star_tree` must return false so
     /// the cold-scan fallback engages.
     #[test]
@@ -4086,7 +4018,7 @@ mod tests {
         let data_dir = tmp.path().to_path_buf();
         let planner = planner_at(data_dir);
 
-        // No tables/events/<seg>/startree.idx on disk (replica layout).
+        // No tables/events/<seg>/startree.idx on disk (no local segment dirs).
         assert!(
             !planner.has_local_star_tree("events", &[seg_meta("events__p0__o100")]),
             "absent startree.idx must return false (keep the cold-scan fallback)"

@@ -1879,7 +1879,7 @@ impl IngestionTask {
     /// Single-copy (M3 append-only) post-seal finalization. The ONE write to
     /// Iceberg already happened inside the flush (so `meta.parquet_location` is the
     /// Iceberg data-file URL); here we only apply the local catalog/bookkeeping and
-    /// publish the star-tree config to Iceberg (5a) so a replica can learn it.
+    /// publish the star-tree config to Iceberg (5a) so a reader can learn it.
     /// There is NO second Iceberg commit (vs `finalize_sealed_segment`).
     async fn finalize_committed_segment(
         ctx: &LoopContext,
@@ -1895,7 +1895,7 @@ impl IngestionTask {
         Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
         #[cfg(test)]
         Self::inject_failure(ctx, 5)?;
-        // Publish the star-tree config so a stateless replica learns it (5a). The
+        // Publish the star-tree config so a reader with no local config learns it (5a). The
         // data is already in Iceberg (the single write happened in the flush), so
         // unlike `maybe_commit_to_iceberg` there is no segment commit here.
         if let Some(sink) = ctx.iceberg_sink.as_deref()
@@ -1907,10 +1907,10 @@ impl IngestionTask {
             tracing::warn!(
                 table = %ctx.config.table_name,
                 error = %format!("{e:#}"),
-                "failed to publish star-tree config to Iceberg (a read replica may not see it)",
+                "failed to publish star-tree config to Iceberg (a reader with no local config may not see it)",
             );
         }
-        // Publish the upsert config too (so a replica's append-only gate works).
+        // Publish the upsert config too (so a reader's append-only gate works).
         Self::maybe_publish_upsert_config(ctx).await;
         #[cfg(test)]
         Self::inject_failure(ctx, 6)?;
@@ -2002,7 +2002,7 @@ impl IngestionTask {
     }
 
     /// Publish the table's upsert config to Iceberg table properties so a read
-    /// replica can tell upsert from append-only (single-copy step 2: the gate that
+    /// reader can tell upsert from append-only (single-copy step 2: the gate that
     /// decides whether committed sealed data is served on the native scan path).
     /// Best-effort + idempotent (skips when unchanged); mirrors the star-tree
     /// config publish. No-op for append-only tables / when no sink is configured.
@@ -2022,7 +2022,7 @@ impl IngestionTask {
             tracing::warn!(
                 table = %ctx.config.table_name,
                 error = %format!("{e:#}"),
-                "failed to publish upsert config to Iceberg (a read replica may not see it)",
+                "failed to publish upsert config to Iceberg (a reader with no local config may not see it)",
             );
         }
     }
@@ -2077,7 +2077,7 @@ impl IngestionTask {
         }
 
         // Phase 5a: publish the table's star-tree config to Iceberg table
-        // properties so a stateless read replica can learn it. Only on a
+        // properties so a reader with no local config can learn it. Only on a
         // successful commit (the owned table exists); idempotent (no-op when
         // unchanged), so this is a rare extra commit, not one per seal.
         if result.is_ok()
@@ -2087,7 +2087,7 @@ impl IngestionTask {
             tracing::warn!(
                 table = %table_name,
                 error = %format!("{e:#}"),
-                "failed to publish star-tree config to Iceberg (a read replica may not see it)",
+                "failed to publish star-tree config to Iceberg (a reader with no local config may not see it)",
             );
         }
     }
@@ -2857,7 +2857,7 @@ mod tests {
         )
         .await;
 
-        // Phase 5a: the config was published to the table property (so a replica
+        // Phase 5a: the config was published to the table property (so a reader
         // can learn it).
         assert_eq!(
             sink.get_table_star_tree_config("events").await,
