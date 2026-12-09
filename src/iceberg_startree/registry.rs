@@ -41,8 +41,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use iceberg::{Catalog, NamespaceIdent, TableIdent};
+use anyhow::{Result, anyhow};
+use iceberg::Catalog;
 
 use crate::object_storage::ObjectStorageConfig;
 use crate::star_tree::config::StarTreeConfig;
