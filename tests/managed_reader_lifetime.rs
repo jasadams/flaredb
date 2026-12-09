@@ -403,9 +403,23 @@ async fn flight_info_schema_discovery_has_its_own_deadline() -> Result<()> {
     assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
     Ok(())
 }
+/// Budget for the Flight lifecycle tests below.
+///
+/// The service starts its deadline inside `ManagedQuery::begin`, so catalog
+/// admission, planning and the first poll all spend it, and the tests cannot
+/// move that start (the service builds its own clock). Expiry is forced by
+/// sleeping past the budget, which scheduler noise can only lengthen; the
+/// fragile side is the work that must finish *inside* a budget. A cold
+/// unoptimised first query costs about 20 ms and a descheduled CI thread can
+/// stall for more, so a 50 or 100 ms budget failed before the phase under test.
+/// One second leaves roughly forty times the measured setup cost.
+const FLIGHT_BUDGET: Duration = Duration::from_secs(1);
+/// Sleep past the budget so expiry never depends on timer precision.
+const EXPIRY_MARGIN: Duration = Duration::from_millis(50);
+
 #[tokio::test]
 async fn flight_doget_starts_a_fresh_execution_after_flightinfo_expires() -> Result<()> {
-    let timeout = Duration::from_millis(50);
+    let timeout = FLIGHT_BUDGET;
     let service = flight_sql::FlareFlightSqlService::new(
         SessionContext::new_with_config(settings(timeout)),
         None,
@@ -417,7 +431,7 @@ async fn flight_doget_starts_a_fresh_execution_after_flightinfo_expires() -> Res
         )
         .await?;
     assert_eq!(info.get_ref().endpoint.len(), 1);
-    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    tokio::time::sleep(timeout + EXPIRY_MARGIN).await;
     let mut stream = service
         .do_get_statement(
             ticket("SELECT 7 AS value"),
@@ -438,7 +452,7 @@ async fn flight_doget_starts_a_fresh_execution_after_flightinfo_expires() -> Res
 }
 #[tokio::test]
 async fn flight_partial_stream_reports_deadline_after_backpressure() -> Result<()> {
-    let timeout = Duration::from_millis(100);
+    let timeout = FLIGHT_BUDGET;
     let ctx = SessionContext::new_with_config(settings(timeout));
     ctx.register_table("items", Arc::new(memory(8192, 4)))?;
     let service = flight_sql::FlareFlightSqlService::new(ctx, None);
@@ -453,7 +467,7 @@ async fn flight_partial_stream_reports_deadline_after_backpressure() -> Result<(
     assert!(!schema.data_header.is_empty());
     let first = stream.next().await.context("Flight partial batch")??;
     assert!(!first.data_body.is_empty());
-    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    tokio::time::sleep(timeout + EXPIRY_MARGIN).await;
     let error = stream
         .next()
         .await
