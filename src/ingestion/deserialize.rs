@@ -15,8 +15,8 @@ use anyhow::{Context, Result};
 use datafusion::arrow::array::{
     ArrayRef, BooleanBuilder, Date32Builder, Date64Builder, Float32Builder, Float64Builder,
     Int8Builder, Int16Builder, Int32Builder, Int64Builder, LargeStringBuilder, ListBuilder,
-    RecordBatch, StringBuilder, TimestampMillisecondBuilder, UInt8Builder, UInt16Builder,
-    UInt32Builder, UInt64Builder, new_empty_array,
+    RecordBatch, StringBuilder, StringViewBuilder, TimestampMillisecondBuilder, UInt8Builder,
+    UInt16Builder, UInt32Builder, UInt64Builder, new_empty_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef, TimeUnit};
 use serde_json::Value;
@@ -213,11 +213,12 @@ fn build_column(
             row_valid,
             capacity,
         )),
-        DataType::Utf8View => datafusion::arrow::compute::cast(
-            &build_utf8_column(field_name, parsed_rows, row_valid, capacity),
-            &DataType::Utf8View,
-        )
-        .context("failed to build a Utf8View column"),
+        DataType::Utf8View => Ok(build_utf8_view_column(
+            field_name,
+            parsed_rows,
+            row_valid,
+            capacity,
+        )),
         DataType::LargeUtf8 => Ok(build_large_utf8_column(
             field_name,
             parsed_rows,
@@ -496,6 +497,25 @@ fn build_utf8_column(
     capacity: usize,
 ) -> ArrayRef {
     let mut builder = StringBuilder::with_capacity(capacity, capacity * 32);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::String(s)) => builder.append_value(s),
+            _ => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+fn build_utf8_view_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> ArrayRef {
+    let mut builder = StringViewBuilder::with_capacity(capacity);
     for (row, valid) in parsed_rows.iter().zip(row_valid) {
         if !valid {
             continue;

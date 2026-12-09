@@ -18,7 +18,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
     Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float32Array, Float64Array, Int32Array,
-    Int64Array, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder, UInt64Array,
+    Int64Array, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder, StringViewArray,
+    UInt64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
@@ -335,6 +336,14 @@ fn normalize_string_views(batch: RecordBatch) -> Result<RecordBatch> {
         .collect::<Vec<_>>();
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
         .context("failed to rebuild a batch with Utf8 string columns")
+}
+
+/// Total bytes of the present values of a string column.
+fn expanded_string_bytes<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Result<usize> {
+    values.flatten().try_fold(0_usize, |sum, value| {
+        sum.checked_add(value.len())
+            .context("expanded bytes overflow")
+    })
 }
 
 fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
@@ -2299,7 +2308,6 @@ impl MutableSegment {
             .map_err(|_| anyhow::anyhow!("mutable destructive publication epoch exhausted"))
     }
     pub(crate) fn required_append_peak(&self, batch: &RecordBatch) -> Result<usize> {
-        let batch = &normalize_string_views(batch.clone())?;
         let buffer = self
             .buffer
             .read()
@@ -2319,16 +2327,38 @@ impl MutableSegment {
                     }
                 }
                 ColSource::Dict(index) => {
-                    let array = batch
-                        .column(column)
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .context("expected Utf8 input")?;
-                    expanded[index] = array.iter().flatten().try_fold(0_usize, |sum, value| {
-                        sum.checked_add(value.len())
-                            .context("expanded bytes overflow")
-                    })?;
-                    super::managed_dictionary::ManagedDictionary::empty_required(array)?
+                    // Sized from the input as it arrives; `Utf8View` is read
+                    // in place, never cast just to be measured.
+                    let (expanded_bytes, required) = match batch.column(column).data_type() {
+                        DataType::Utf8View => {
+                            let array = batch
+                                .column(column)
+                                .as_any()
+                                .downcast_ref::<StringViewArray>()
+                                .context("expected Utf8View input")?;
+                            (
+                                expanded_string_bytes(array.iter())?,
+                                super::managed_dictionary::ManagedDictionary::empty_required(
+                                    array,
+                                )?,
+                            )
+                        }
+                        _ => {
+                            let array = batch
+                                .column(column)
+                                .as_any()
+                                .downcast_ref::<StringArray>()
+                                .context("expected Utf8 input")?;
+                            (
+                                expanded_string_bytes(array.iter())?,
+                                super::managed_dictionary::ManagedDictionary::empty_required(
+                                    array,
+                                )?,
+                            )
+                        }
+                    };
+                    expanded[index] = expanded_bytes;
+                    required
                 }
             };
             bytes = bytes
@@ -7828,6 +7858,35 @@ mod scalar_type_tests {
             assert_eq!(snapshot[0].column(0).as_ref(), batch.column(0).as_ref());
             assert_eq!(snapshot[0].column(1).as_ref(), batch.column(1).as_ref());
         }
+    }
+
+    #[test]
+    fn append_peak_of_a_utf8_view_batch_equals_that_of_the_same_utf8_batch() {
+        use datafusion::arrow::array::StringViewArray;
+        let values = vec![
+            Some("a"),
+            None,
+            Some("a longer string than twelve bytes"),
+            Some("a"),
+        ];
+        let view_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
+        let utf8_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let view = RecordBatch::try_new(
+            Arc::clone(&view_schema),
+            vec![Arc::new(StringViewArray::from(values.clone()))],
+        )
+        .unwrap();
+        let utf8 = RecordBatch::try_new(
+            Arc::clone(&utf8_schema),
+            vec![Arc::new(StringArray::from(values))],
+        )
+        .unwrap();
+        let (view_segment, _view_budgets) = segment(&view_schema, true);
+        let (utf8_segment, _utf8_budgets) = segment(&utf8_schema, true);
+        assert_eq!(
+            view_segment.required_append_peak(&view).unwrap(),
+            utf8_segment.required_append_peak(&utf8).unwrap()
+        );
     }
 
     #[test]
