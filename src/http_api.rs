@@ -983,9 +983,9 @@ mod tests {
     #[tokio::test]
     async fn http_query_information_schema_tables() {
         use datafusion::arrow::datatypes::{Field, Schema};
-        use datafusion::execution::SessionStateBuilder;
-        use datafusion::prelude::SessionConfig;
+        use rust_olap::query_exec::SegmentQueryPlanner;
         use rust_olap::schema_provider::OlapSchema;
+        use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -1009,18 +1009,31 @@ mod tests {
         ));
         let olap_schema = OlapSchema::new(
             Arc::clone(&catalog_arc),
-            inverted_cache,
-            bloom_cache,
+            Arc::clone(&inverted_cache),
+            Arc::clone(&bloom_cache),
             None,
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
 
-        let config = SessionConfig::new().with_information_schema(true);
-        let session_state = SessionStateBuilder::new()
-            .with_config(config)
-            .with_default_features()
-            .build();
-        let ctx = SessionContext::new_with_state(session_state);
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog_arc),
+            data_dir.clone(),
+            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+                256 * 1024 * 1024,
+            )),
+            Some(Arc::clone(&inverted_cache)),
+            Some(Arc::clone(&bloom_cache)),
+            None,
+        );
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
+            optimizer,
+            query_planner,
+        ))
+        .expect("build FlareDB session");
         ctx.catalog("datafusion")
             .expect("default catalog")
             .register_schema("public", Arc::new(olap_schema))

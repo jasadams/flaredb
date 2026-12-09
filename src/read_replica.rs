@@ -23,7 +23,6 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, ensure};
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionContext;
 
@@ -235,24 +234,19 @@ pub async fn build_engine(
         pk_states: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     });
     let session_config = crate::default_session_config()
-        .with_information_schema(true)
         .with_extension(admission)
         .with_extension(Arc::clone(&column_cache));
 
     let runtime_env = build_replica_runtime(config, memory_pool)?;
     let session_config = with_worker_hooks(session_config, &parquet_metadata_cache, &column_cache);
-    let builder = SessionStateBuilder::new()
-        .with_config(session_config)
-        .with_runtime_env(runtime_env)
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner));
-    let state = builder.build();
-
-    let ctx = SessionContext::new_with_state(state);
-    ctx.register_udaf(crate::udaf::distinctcounthll_udaf_owned());
-    crate::register_s3_object_store(&ctx, object_store_config)
-        .context("read-replica: register S3 object store")?;
+    let ctx = crate::session::build_session(crate::session::SessionParts {
+        config: session_config,
+        runtime_env: Some(runtime_env),
+        optimizer,
+        query_planner,
+        object_store: Some(Arc::clone(object_store_config)),
+    })
+    .context("read-replica: build query session")?;
     ctx.catalog("datafusion")
         .context("read-replica: default DataFusion catalog not found")?
         .register_schema("public", Arc::new(olap_schema))

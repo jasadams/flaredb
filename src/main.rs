@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::Catalog;
@@ -369,7 +368,6 @@ async fn main() -> Result<()> {
             timeout: Duration::from_secs(cli.query_timeout_secs),
             managed_gc: cli.reader_safe_gc,
         }))
-        .with_information_schema(true)
         .with_extension(Arc::clone(&column_cache));
 
     let runtime_builder = RuntimeEnvBuilder::new();
@@ -391,22 +389,14 @@ async fn main() -> Result<()> {
             Arc::clone(&column_cache),
         ),
     );
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_runtime_env(runtime_env)
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
-
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
-
-    // Register S3/MinIO object store when --s3-endpoint and --s3-bucket are set.
-    // All subsequent Parquet reads for S3-backed segments resolve through this store.
+    let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts {
+        config,
+        runtime_env: Some(runtime_env),
+        optimizer,
+        query_planner,
+        object_store: object_store_config.clone(),
+    })?;
     if let Some(ref s3_config) = object_store_config {
-        rust_olap::register_s3_object_store(&ctx, s3_config)
-            .context("failed to register S3 object store")?;
         tracing::info!(
             endpoint = %s3_config.endpoint,
             bucket = %s3_config.bucket,
@@ -1110,7 +1100,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::SessionContext;
     use tempfile::TempDir;
 
@@ -1298,12 +1287,8 @@ mod tests {
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
-        let state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_query_planner(Arc::new(query_planner))
-            .build();
-        let ctx = SessionContext::new_with_state(state);
+        let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 
         ctx.catalog("datafusion")
             .expect("default catalog should exist")
@@ -1657,12 +1642,8 @@ mod tests {
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
-        let state = datafusion::execution::SessionStateBuilder::new()
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_query_planner(Arc::new(query_planner))
-            .build();
-        let ctx = SessionContext::new_with_state(state);
+        let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 
         let cat = catalog_arc.read().unwrap();
         let table_meta = cat.get_table("cities").expect("table");
@@ -1812,18 +1793,32 @@ mod tests {
         ));
         let olap_schema = OlapSchema::new(
             Arc::clone(&catalog_arc),
-            inverted_cache,
-            bloom_cache,
+            Arc::clone(&inverted_cache),
+            Arc::clone(&bloom_cache),
             None,
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         )
         .with_recovery_registry(Arc::clone(&recovery));
 
-        let session_state = SessionStateBuilder::new()
-            .with_config(rust_olap::default_session_config().with_information_schema(true))
-            .with_default_features()
-            .build();
-        let ctx = SessionContext::new_with_state(session_state);
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog_arc),
+            data_dir.clone(),
+            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+                256 * 1024 * 1024,
+            )),
+            Some(Arc::clone(&inverted_cache)),
+            Some(Arc::clone(&bloom_cache)),
+            None,
+        );
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
+            optimizer,
+            query_planner,
+        ))
+        .expect("build FlareDB session");
         ctx.catalog("datafusion")
             .expect("default catalog")
             .register_schema("public", Arc::new(olap_schema))

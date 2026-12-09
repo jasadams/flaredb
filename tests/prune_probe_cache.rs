@@ -32,7 +32,6 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
@@ -258,12 +257,8 @@ fn build_session(
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))

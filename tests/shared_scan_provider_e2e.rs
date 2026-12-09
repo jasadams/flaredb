@@ -7,7 +7,6 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Result as DataFusionResult;
-use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
@@ -296,15 +295,14 @@ async fn mixed_index_fixture() -> (
     )
     .with_bitmap_registry(registry)
     .with_column_cache(Arc::clone(&cache));
-    let state = SessionStateBuilder::new()
-        .with_config(rust_olap::default_session_config().with_extension(Arc::clone(&cache)))
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(catalog)))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let mut parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(catalog),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+        },
+    );
+    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.register_table(
         "events",
         Arc::new(SegmentTable::new(
@@ -760,16 +758,15 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     .with_bitmap_registry(registry)
     .with_column_cache(Arc::clone(&decoded))
     .with_object_store_config(Arc::clone(&config));
-    let state = SessionStateBuilder::new()
-        .with_config(rust_olap::default_session_config().with_extension(Arc::clone(&decoded)))
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(Arc::clone(&catalog))))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let mut parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(Arc::clone(&catalog)),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
-    rust_olap::register_s3_object_store(&ctx, &config).unwrap();
+        },
+    );
+    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&decoded));
+    parts.object_store = Some(config.clone());
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     let schema = catalog_schema(&catalog);
     let segment = Arc::new(
         ParquetSegment::with_index_cache_and_location(
@@ -1078,15 +1075,13 @@ async fn mutable_sealed_upsert_fixture() -> (
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_mutable_segments(mutable_registry);
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(catalog)))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(catalog),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        },
+    );
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     let immutable = Arc::new(ParquetSegment::with_index_cache(
         temporary.path().join("tables/events").join(sealed),
         Arc::clone(&schema),

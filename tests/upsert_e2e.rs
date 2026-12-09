@@ -17,8 +17,6 @@ use std::sync::{Arc, RwLock};
 use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::bitmap_registry;
@@ -977,12 +975,8 @@ async fn bitmap_registry_invalidation_across_segments() {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
@@ -1213,12 +1207,8 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
