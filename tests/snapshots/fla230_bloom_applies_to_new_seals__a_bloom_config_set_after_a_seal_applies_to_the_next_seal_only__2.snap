@@ -1,0 +1,12 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(*) FROM events WHERE user_name = 'erin'"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          LeaseExec: files=1
+            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=user_name@0 = erin AND user_name@0 = erin, pruning_predicate=user_name_null_count@2 != row_count@3 AND user_name_min@0 <= erin AND erin <= user_name_max@1 AND user_name_null_count@2 != row_count@3 AND user_name_min@0 <= erin AND erin <= user_name_max@1, required_guarantees=[user_name in (erin)]

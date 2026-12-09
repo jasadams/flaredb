@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: "SELECT * FROM events WHERE user_name = 'ernie'"
+expression: text
+---
+FilterExec: user_name@0 = ernie
+  EmptyExec

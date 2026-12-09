@@ -10,13 +10,11 @@ use datafusion::prelude::SessionContext;
 use rustyline::DefaultEditor;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::compaction::BackgroundCompactionTask;
 use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use rust_olap::indexer::BackgroundIndexer;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::task::IngestionTask;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::retention::BackgroundRetentionTask;
 
 use crate::table_config_loader::apply_table_config;
 use commands::bloom::handle_bloom;
@@ -24,7 +22,6 @@ use commands::index::handle_index;
 use commands::ingestion::{handle_flush, handle_ingest, handle_status, handle_stop};
 use commands::inverted::handle_inverted;
 use commands::load::handle_load;
-use commands::retention::handle_retention;
 use commands::table::{handle_create, handle_drop, handle_schema, handle_tables};
 use commands::transform::handle_transform;
 
@@ -74,8 +71,6 @@ pub struct ReplState {
     pub ingestion_runtime: Option<Arc<rust_olap::ingestion::task::IngestionRuntime>>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
     pub indexer: BackgroundIndexer,
-    pub retention_task: BackgroundRetentionTask,
-    pub compaction_task: BackgroundCompactionTask,
     pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
     /// Shared startup and background-task failures exposed by `AppState`.
@@ -98,15 +93,15 @@ pub struct ReplState {
     /// per-row disk I/O.
     pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
     /// Shared registry of live table providers. Ingestion registers each
-    /// table's `MutableTableProvider` here so background tasks (compaction)
-    /// can refresh the immutable segment snapshot after deleting segments.
+    /// table's `MutableTableProvider` here so background tasks (index builds)
+    /// can refresh the immutable segment snapshot.
     pub table_provider_registry:
         rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
     /// Process-wide LRU cache for Parquet footer metadata. Shared with
-    /// background retention/compaction tasks so file replacements and
-    /// deletions can invalidate stale entries.
+    /// background tasks so file replacements and deletions can invalidate
+    /// stale entries.
     pub parquet_metadata_cache: Arc<ParquetMetadataCache>,
-    /// Shared storage cache, invalidated by retention, compaction, and DROP.
+    /// Shared storage cache, invalidated by DROP.
     pub decoded_column_cache: Option<Arc<rust_olap::column_cache::DecodedColumnCache>>,
     /// Zero-budget star-tree LRU cache shared with the live
     /// `MutableTableProvider` native-scan path so all four index caches are
@@ -143,10 +138,6 @@ impl ReplState {
         &mut self,
         cache: Arc<rust_olap::column_cache::DecodedColumnCache>,
     ) {
-        self.retention_task
-            .set_decoded_column_cache(Arc::clone(&cache));
-        self.compaction_task
-            .set_decoded_column_cache(Arc::clone(&cache));
         self.decoded_column_cache = Some(cache);
     }
 
@@ -174,22 +165,6 @@ impl ReplState {
         let table_provider_registry =
             rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
 
-        let compaction_task = {
-            let task = BackgroundCompactionTask::new(
-                Arc::clone(catalog),
-                data_dir.to_path_buf(),
-                Arc::clone(&bitmap_registry),
-                Arc::clone(&pk_index_registry),
-                Arc::clone(&table_provider_registry),
-                Arc::clone(&parquet_metadata_cache),
-            );
-            if let Some(ref config) = object_store_config {
-                task.with_object_store_config(Arc::clone(config))
-            } else {
-                task
-            }
-        };
-
         Self {
             ingestion_budget: None,
             ingestion_runtime: None,
@@ -197,12 +172,6 @@ impl ReplState {
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone()),
-            retention_task: BackgroundRetentionTask::new(
-                Arc::clone(catalog),
-                data_dir.to_path_buf(),
-                Arc::clone(&parquet_metadata_cache),
-            ),
-            compaction_task,
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
             task_health,
@@ -379,11 +348,6 @@ async fn handle_input(
 
     if let Some(rest) = input.strip_prefix(".transform") {
         handle_transform(catalog, rest.trim())?;
-        return Ok(false);
-    }
-
-    if let Some(rest) = input.strip_prefix(".retention") {
-        handle_retention(catalog, rest.trim())?;
         return Ok(false);
     }
 

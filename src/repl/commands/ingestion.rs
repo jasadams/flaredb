@@ -223,8 +223,8 @@ pub async fn handle_stop(
         registry.remove(table_name);
     }
 
-    // Retain the published provider and validity generation for queries and
-    // compaction after stop; rebuilding a local-only SegmentTable would lose
+    // Retain the published provider and validity generation for queries
+    // after stop; rebuilding a local-only SegmentTable would lose
     // object-store identity and upsert validity.
     let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
         &repl_state.table_provider_registry,

@@ -126,7 +126,7 @@ struct LruEntry<T> {
 }
 
 /// Identity of the immutable file backing a decoded index. Path reuse after
-/// compaction or index rebuild must not reuse a previous row-position space.
+/// an index rebuild must not reuse a previous row-position space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IndexFileGeneration {
     size: u64,

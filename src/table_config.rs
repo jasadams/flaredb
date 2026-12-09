@@ -18,8 +18,6 @@ pub struct TableConfig {
     pub index_config: Option<IndexConfig>,
     #[serde(default)]
     pub upsert_config: Option<UpsertConfig>,
-    #[serde(default)]
-    pub retention_config: Option<RetentionConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,11 +69,6 @@ pub struct IndexConfig {
     pub star_tree_config: Option<StarTreeConfig>,
     #[serde(default)]
     pub sorted_column: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RetentionConfig {
-    pub period: String,
 }
 
 impl IndexConfig {

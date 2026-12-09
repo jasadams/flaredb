@@ -305,10 +305,6 @@ struct TableMetadataDef {
     /// backward compatibility with catalog files created before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transform_configs: Option<Vec<TransformConfig>>,
-    /// Optional data retention period in seconds. Segments older than this
-    /// are automatically deleted by the background retention task.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    retention_period_secs: Option<u64>,
     /// Optional list of columns on which to build inverted (bitmap) indexes
     /// for fast equality filtering during Parquet scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,10 +357,6 @@ pub struct SegmentMetadata {
     /// When the star-tree index was last built for this segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<DateTime<Utc>>,
-    /// Number of rows invalidated by upsert operations. Used by the
-    /// background compaction task to decide which segments need rewriting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invalid_row_count: Option<usize>,
     /// Hash of the inverted index column config used to build this segment's
     /// inverted index. Used to detect config changes that require a rebuild.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,7 +401,6 @@ pub struct TableMetadata {
     pub star_tree_config: Option<StarTreeConfig>,
     ingestion_config: Option<IngestionConfig>,
     transform_configs: Option<Vec<TransformConfig>>,
-    retention_period: Option<chrono::Duration>,
     inverted_index_columns: Option<Vec<String>>,
     bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
     upsert_config: Option<UpsertConfig>,
@@ -477,11 +468,6 @@ impl TableMetadata {
     /// The transform configs, if any.
     pub fn transform_configs(&self) -> Option<&[TransformConfig]> {
         self.transform_configs.as_deref()
-    }
-
-    /// The data retention period, if any.
-    pub const fn retention_period(&self) -> Option<&chrono::Duration> {
-        self.retention_period.as_ref()
     }
 
     /// The columns configured for inverted (bitmap) indexes, if any.
@@ -555,21 +541,6 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
             Schema::new(base_fields)
         },
     )
-}
-
-#[cfg(test)]
-thread_local! { static DIRECTORY_SYNC_FAILURES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
-
-#[cfg(test)]
-pub(crate) fn with_directory_sync_failures<T>(failures: u8, operation: impl FnOnce() -> T) -> T {
-    struct Reset(u8);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DIRECTORY_SYNC_FAILURES.with(|value| value.set(self.0));
-        }
-    }
-    let _reset = Reset(DIRECTORY_SYNC_FAILURES.with(|value| value.replace(failures)));
-    operation()
 }
 
 /// Publication may have reached disk; callers must retain physical generations.
@@ -732,22 +703,6 @@ impl Catalog {
                 schema
             };
 
-            let retention_period = def
-                .retention_period_secs
-                .map(|secs| {
-                    let secs_i64 = i64::try_from(secs).with_context(|| {
-                        format!(
-                            "retention_period_secs {secs} overflows i64 for table '{name}'"
-                        )
-                    })?;
-                    chrono::Duration::try_seconds(secs_i64).with_context(|| {
-                        format!(
-                            "retention_period_secs {secs} overflows chrono::Duration for table '{name}'"
-                        )
-                    })
-                })
-                .transpose()?;
-
             tables.insert(
                 name,
                 TableMetadata {
@@ -759,7 +714,6 @@ impl Catalog {
                     star_tree_config: def.star_tree_config,
                     ingestion_config,
                     transform_configs: def.transform_configs,
-                    retention_period,
                     inverted_index_columns: def.inverted_index_columns,
                     bloom_filter_columns: def.bloom_filter_columns,
                     upsert_config: def.upsert_config,
@@ -772,12 +726,7 @@ impl Catalog {
 
         let tables_dir = data_dir.join("tables");
         Self::cleanup_tmp_files(&tables_dir);
-        // Recover incomplete compactions BEFORE validating segments, so that
-        // segments in `.old`/`.compacting` state are restored to their normal
-        // directory names and won't be incorrectly quarantined.
-        crate::compaction::recover_incomplete_compactions(data_dir);
         Self::validate_segments(&tables_dir, &mut tables);
-        let corrections = Self::reconcile_invalid_row_counts(data_dir, &mut tables);
 
         let catalog = Self {
             publication_allocator: 0,
@@ -786,12 +735,6 @@ impl Catalog {
             tables,
             data_dir: data_dir.to_path_buf(),
         };
-
-        if corrections > 0
-            && let Err(e) = catalog.save()
-        {
-            tracing::warn!("failed to save catalog after bitmap reconciliation: {e}");
-        }
 
         Ok(catalog)
     }
@@ -918,98 +861,6 @@ impl Catalog {
         );
     }
 
-    /// Reconcile `invalid_row_count` for all segments by checking their
-    /// on-disk validity bitmaps.
-    ///
-    /// After a crash between a bitmap write and a catalog update, the catalog's
-    /// `invalid_row_count` may be stale. This method reads the actual bitmap
-    /// files and corrects any mismatches. Returns the number of corrections
-    /// made so the caller can decide whether to persist the updated catalog.
-    fn reconcile_invalid_row_counts(
-        data_dir: &Path,
-        tables: &mut HashMap<String, TableMetadata>,
-    ) -> u32 {
-        let tables_dir = data_dir.join("tables");
-        let mut corrections = 0u32;
-
-        for (table_name, table_meta) in tables.iter_mut() {
-            for segment in &mut table_meta.segments {
-                let bitmap_path = tables_dir
-                    .join(table_name)
-                    .join(&segment.id)
-                    .join("valid_docs.bitmap");
-
-                if !bitmap_path.exists() {
-                    // No bitmap = append-only table or bitmap cleaned up by
-                    // compaction. Warn if the catalog claims invalid rows.
-                    if segment.invalid_row_count.is_some_and(|c| c > 0) {
-                        tracing::warn!(
-                            table = %table_name,
-                            segment_id = %segment.id,
-                            "segment has invalid_row_count but no bitmap file on disk"
-                        );
-                    }
-                    continue;
-                }
-
-                // Load bitmap and compute actual invalid count.
-                let bitmap = match std::fs::File::open(&bitmap_path) {
-                    Ok(file) => {
-                        let reader = std::io::BufReader::new(file);
-                        match roaring::RoaringBitmap::deserialize_from(reader) {
-                            Ok(bm) => bm,
-                            Err(e) => {
-                                tracing::warn!(
-                                    table = %table_name,
-                                    segment_id = %segment.id,
-                                    "failed to deserialize bitmap: {e}"
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            table = %table_name,
-                            segment_id = %segment.id,
-                            "failed to open bitmap file: {e}"
-                        );
-                        continue;
-                    }
-                };
-
-                let valid_rows = usize::try_from(bitmap.len()).unwrap_or(usize::MAX);
-                let invalid_count = segment.row_count.saturating_sub(valid_rows);
-                let catalog_count = segment.invalid_row_count.unwrap_or(0);
-
-                if invalid_count != catalog_count {
-                    tracing::info!(
-                        table = %table_name,
-                        segment_id = %segment.id,
-                        catalog_count,
-                        actual_count = invalid_count,
-                        "corrected stale invalid_row_count"
-                    );
-                    segment.invalid_row_count = if invalid_count > 0 {
-                        Some(invalid_count)
-                    } else {
-                        None
-                    };
-                    corrections += 1;
-                }
-            }
-        }
-
-        if corrections > 0 {
-            tracing::info!(
-                corrections,
-                "reconciled invalid_row_count from on-disk bitmaps"
-            );
-        }
-
-        corrections
-    }
-
     /// Save the catalog to `{data_dir}/catalog.json` atomically.
     ///
     /// Writes to a temporary file in the same directory, then renames it into
@@ -1029,19 +880,7 @@ impl Catalog {
     }
 
     pub fn save(&self) -> Result<()> {
-        self.save_with_directory_sync(|| {
-            #[cfg(test)]
-            if DIRECTORY_SYNC_FAILURES.with(|value| {
-                let failures = value.get();
-                value.set(failures >> 1);
-                failures & 1 != 0
-            }) {
-                return Err(std::io::Error::other(
-                    "injected catalog directory sync failure",
-                ));
-            }
-            std::fs::File::open(&self.data_dir)?.sync_all()
-        })
+        self.save_with_directory_sync(|| std::fs::File::open(&self.data_dir)?.sync_all())
     }
 
     fn serialize_catalog(&self) -> Result<String> {
@@ -1051,18 +890,6 @@ impl Catalog {
             // on-disk format is always backward-compatible.  The full schema is
             // recomputed from base + transform_configs at load time.
             let schema_to_save = base_schema_for(meta);
-
-            let retention_period_secs = meta
-                .retention_period
-                .map(|d| {
-                    u64::try_from(d.num_seconds()).with_context(|| {
-                        format!(
-                            "retention_period for table '{name}' has negative seconds ({})",
-                            d.num_seconds()
-                        )
-                    })
-                })
-                .transpose()?;
 
             table_defs.insert(
                 name.clone(),
@@ -1077,7 +904,6 @@ impl Catalog {
                         .as_ref()
                         .map(IngestionConfigDef::from_config),
                     transform_configs: meta.transform_configs.clone(),
-                    retention_period_secs,
                     inverted_index_columns: meta.inverted_index_columns.clone(),
                     bloom_filter_columns: meta.bloom_filter_columns.clone(),
                     upsert_config: meta.upsert_config.clone(),
@@ -1228,7 +1054,6 @@ impl Catalog {
                 star_tree_config,
                 ingestion_config: None,
                 transform_configs: None,
-                retention_period: None,
                 inverted_index_columns: None,
                 bloom_filter_columns: None,
                 upsert_config,
@@ -1506,28 +1331,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// Update the invalid row count for a specific segment after upsert
-    /// operations invalidate rows.
-    ///
-    /// Returns an error if the table or segment does not exist.
-    pub fn update_segment_invalid_rows(
-        &mut self,
-        table_name: &str,
-        segment_id: &str,
-        invalid_count: usize,
-    ) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-
-        let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
-            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
-
-        segment.invalid_row_count = Some(invalid_count);
-        Ok(())
-    }
-
     /// Clear the index metadata for a specific segment (e.g. when the index is
     /// deleted or needs to be rebuilt).
     ///
@@ -1636,29 +1439,6 @@ impl Catalog {
             .position(|s| s.id == segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
         table.segments.remove(pos);
-        Ok(())
-    }
-
-    /// Set the data retention period for a table.
-    ///
-    /// Segments older than `period` will be automatically deleted by the
-    /// background retention task. Returns an error if the table does not exist.
-    pub fn set_retention_period(
-        &mut self,
-        table_name: &str,
-        period: chrono::Duration,
-    ) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.retention_period = Some(period);
-        Ok(())
-    }
-
-    /// Clear the data retention period for a table.
-    ///
-    /// Returns an error if the table does not exist.
-    pub fn clear_retention_period(&mut self, table_name: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.retention_period = None;
         Ok(())
     }
 
@@ -2075,7 +1855,6 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
-            invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
@@ -3288,7 +3067,6 @@ mod tests {
             index_config_hash: Some("abc123def456".to_owned()),
             index_size_bytes: Some(8_192),
             indexed_at: Some(indexed_at),
-            invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
@@ -4262,215 +4040,6 @@ mod tests {
         assert!(
             result.unwrap_err().to_string().contains("not found"),
             "error should mention 'not found'"
-        );
-    }
-
-    // -- retention_period tests --
-
-    #[test]
-    fn set_and_get_retention_period() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-
-        // Initially None.
-        assert!(
-            catalog
-                .get_table("events")
-                .unwrap()
-                .retention_period()
-                .is_none(),
-            "retention_period should be None initially"
-        );
-
-        // Set retention period.
-        let period = chrono::Duration::try_days(90).expect("valid duration");
-        catalog
-            .set_retention_period("events", period)
-            .expect("should set retention period");
-
-        let stored = catalog
-            .get_table("events")
-            .unwrap()
-            .retention_period()
-            .expect("retention_period should be set");
-        assert_eq!(
-            stored.num_seconds(),
-            90 * 24 * 3600,
-            "retention period should be 90 days in seconds"
-        );
-    }
-
-    #[test]
-    fn clear_retention_period() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-
-        let period = chrono::Duration::try_hours(24).expect("valid duration");
-        catalog
-            .set_retention_period("events", period)
-            .expect("should set");
-        assert!(
-            catalog
-                .get_table("events")
-                .unwrap()
-                .retention_period()
-                .is_some(),
-            "should be set"
-        );
-
-        catalog
-            .clear_retention_period("events")
-            .expect("should clear");
-        assert!(
-            catalog
-                .get_table("events")
-                .unwrap()
-                .retention_period()
-                .is_none(),
-            "should be None after clear"
-        );
-    }
-
-    #[test]
-    fn set_retention_period_missing_table_errors() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-
-        let period = chrono::Duration::try_days(7).expect("valid duration");
-        let result = catalog.set_retention_period("nonexistent", period);
-        assert!(result.is_err());
-        assert!(
-            result.unwrap_err().to_string().contains("not found"),
-            "error should mention 'not found'"
-        );
-    }
-
-    #[test]
-    fn clear_retention_period_missing_table_errors() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-
-        let result = catalog.clear_retention_period("nonexistent");
-        assert!(result.is_err());
-        assert!(
-            result.unwrap_err().to_string().contains("not found"),
-            "error should mention 'not found'"
-        );
-    }
-
-    #[test]
-    fn retention_period_round_trip_through_catalog() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-
-        let period = chrono::Duration::try_days(30).expect("valid duration");
-        catalog
-            .set_retention_period("events", period)
-            .expect("should set");
-        catalog.save().expect("should save");
-
-        // Reload and verify.
-        let loaded = Catalog::load(data_dir).expect("should load");
-        let stored = loaded
-            .get_table("events")
-            .expect("table should exist")
-            .retention_period()
-            .expect("retention_period should survive round-trip");
-        assert_eq!(
-            stored.num_seconds(),
-            30 * 24 * 3600,
-            "retention period should be 30 days after round-trip"
-        );
-    }
-
-    #[test]
-    fn retention_period_none_omitted_from_json() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("plain", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-        assert!(
-            !value["tables"]["plain"]
-                .as_object()
-                .expect("table should be an object")
-                .contains_key("retention_period_secs"),
-            "retention_period_secs key should be absent from JSON when None"
-        );
-    }
-
-    #[test]
-    fn retention_period_present_in_json_when_set() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create");
-        let period = chrono::Duration::try_hours(48).expect("valid duration");
-        catalog
-            .set_retention_period("events", period)
-            .expect("should set");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-
-        let rps = &value["tables"]["events"]["retention_period_secs"];
-        assert_eq!(
-            rps.as_u64(),
-            Some(48 * 3600),
-            "retention_period_secs should be 48 hours in seconds"
-        );
-    }
-
-    #[test]
-    fn catalog_backward_compat_loads_old_format_without_retention_period() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Simulate an old-format catalog without `retention_period_secs`.
-        let old_json = r#"{
-            "version": 1,
-            "tables": {
-                "legacy": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false}
-                        ]
-                    },
-                    "segments": []
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), old_json)
-            .expect("should write old format catalog");
-
-        let loaded = Catalog::load(data_dir).expect("should load old format");
-        let table = loaded.get_table("legacy").expect("table should exist");
-        assert!(
-            table.retention_period().is_none(),
-            "retention_period should be None for old catalog format"
         );
     }
 
@@ -5500,262 +5069,5 @@ mod tests {
         );
         assert!(!tmp_index.exists(), "startree.idx.tmp should be cleaned up");
         assert!(real_file.exists(), "non-.tmp files should not be removed");
-    }
-
-    // -- Bitmap reconciliation tests --
-
-    /// Helper: write a `RoaringBitmap` to the given path using the same format
-    /// that `ParquetSegment::load_bitmap` reads.
-    fn write_bitmap(path: &Path, bitmap: &roaring::RoaringBitmap) {
-        std::fs::create_dir_all(path.parent().expect("bitmap path should have parent"))
-            .expect("should create parent dir");
-        let file = std::fs::File::create(path).expect("should create bitmap file");
-        let mut writer = std::io::BufWriter::new(file);
-        bitmap
-            .serialize_into(&mut writer)
-            .expect("should serialize bitmap");
-    }
-
-    #[test]
-    fn reconcile_corrects_stale_invalid_row_count() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Write a catalog with one segment: row_count=1000, invalid_row_count=0.
-        let catalog_json = r#"{
-            "version": 1,
-            "tables": {
-                "events": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false},
-                            {"name": "name", "data_type": "Utf8", "nullable": true},
-                            {"name": "amount", "data_type": "Float64", "nullable": false}
-                        ]
-                    },
-                    "segments": [
-                        {
-                            "id": "seg-upsert",
-                            "row_count": 1000,
-                            "size_bytes": 50000,
-                            "created_at": "2026-05-28T10:30:00Z",
-                            "invalid_row_count": 0
-                        }
-                    ]
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
-
-        // Create a valid parquet file so segment passes validation.
-        let seg_dir = data_dir.join("tables").join("events").join("seg-upsert");
-        write_valid_parquet(&seg_dir.join("data.parquet"));
-
-        // Write a bitmap where only 990 out of 1000 rows are valid
-        // (10 rows were invalidated by upserts).
-        let mut bitmap = roaring::RoaringBitmap::new();
-        for i in 0..990u32 {
-            bitmap.insert(i);
-        }
-        write_bitmap(&seg_dir.join("valid_docs.bitmap"), &bitmap);
-
-        // Load the catalog — reconciliation should correct the count.
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.segments().len(),
-            1,
-            "segment should survive validation"
-        );
-        assert_eq!(
-            table.segments()[0].invalid_row_count,
-            Some(10),
-            "invalid_row_count should be corrected from 0 to 10"
-        );
-
-        // Verify the correction was persisted to disk.
-        let reloaded = Catalog::load(data_dir).expect("should reload catalog");
-        let table = reloaded.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.segments()[0].invalid_row_count,
-            Some(10),
-            "corrected invalid_row_count should be persisted"
-        );
-    }
-
-    #[test]
-    fn reconcile_handles_missing_bitmap_gracefully() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Write a catalog with one segment that claims 5 invalid rows but has
-        // no bitmap file on disk (e.g. append-only table or bitmap cleaned up).
-        let catalog_json = r#"{
-            "version": 1,
-            "tables": {
-                "events": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false},
-                            {"name": "name", "data_type": "Utf8", "nullable": true},
-                            {"name": "amount", "data_type": "Float64", "nullable": false}
-                        ]
-                    },
-                    "segments": [
-                        {
-                            "id": "seg-no-bitmap",
-                            "row_count": 1000,
-                            "size_bytes": 50000,
-                            "created_at": "2026-05-28T10:30:00Z",
-                            "invalid_row_count": 5
-                        }
-                    ]
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
-
-        // Create a valid parquet file so segment passes validation.
-        let seg_dir = data_dir.join("tables").join("events").join("seg-no-bitmap");
-        write_valid_parquet(&seg_dir.join("data.parquet"));
-
-        // Do NOT create a bitmap file — the segment has no bitmap on disk.
-
-        // Load the catalog — should not crash and should keep the segment.
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.segments().len(),
-            1,
-            "segment should survive even without bitmap file"
-        );
-        // The invalid_row_count should remain unchanged since there's no bitmap
-        // to reconcile against.
-        assert_eq!(
-            table.segments()[0].invalid_row_count,
-            Some(5),
-            "invalid_row_count should remain unchanged when no bitmap exists"
-        );
-    }
-
-    #[test]
-    fn reconcile_sets_none_when_all_rows_valid() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Write a catalog with one segment: row_count=1000, invalid_row_count=5.
-        let catalog_json = r#"{
-            "version": 1,
-            "tables": {
-                "events": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false},
-                            {"name": "name", "data_type": "Utf8", "nullable": true},
-                            {"name": "amount", "data_type": "Float64", "nullable": false}
-                        ]
-                    },
-                    "segments": [
-                        {
-                            "id": "seg-all-valid",
-                            "row_count": 1000,
-                            "size_bytes": 50000,
-                            "created_at": "2026-05-28T10:30:00Z",
-                            "invalid_row_count": 5
-                        }
-                    ]
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
-
-        // Create a valid parquet file.
-        let seg_dir = data_dir.join("tables").join("events").join("seg-all-valid");
-        write_valid_parquet(&seg_dir.join("data.parquet"));
-
-        // Write a bitmap where all 1000 rows are valid.
-        let mut bitmap = roaring::RoaringBitmap::new();
-        for i in 0..1000u32 {
-            bitmap.insert(i);
-        }
-        write_bitmap(&seg_dir.join("valid_docs.bitmap"), &bitmap);
-
-        // Load the catalog — reconciliation should correct 5 to None (0).
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.segments()[0].invalid_row_count,
-            None,
-            "invalid_row_count should be None when all rows are valid"
-        );
-    }
-
-    #[test]
-    fn reconcile_no_change_when_count_already_correct() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Write a catalog where the invalid_row_count already matches the bitmap.
-        let catalog_json = r#"{
-            "version": 1,
-            "tables": {
-                "events": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false},
-                            {"name": "name", "data_type": "Utf8", "nullable": true},
-                            {"name": "amount", "data_type": "Float64", "nullable": false}
-                        ]
-                    },
-                    "segments": [
-                        {
-                            "id": "seg-correct",
-                            "row_count": 1000,
-                            "size_bytes": 50000,
-                            "created_at": "2026-05-28T10:30:00Z",
-                            "invalid_row_count": 10
-                        }
-                    ]
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
-
-        // Create a valid parquet file.
-        let seg_dir = data_dir.join("tables").join("events").join("seg-correct");
-        write_valid_parquet(&seg_dir.join("data.parquet"));
-
-        // Write a bitmap with 990 valid rows (10 invalid) — matches the catalog.
-        let mut bitmap = roaring::RoaringBitmap::new();
-        for i in 0..990u32 {
-            bitmap.insert(i);
-        }
-        write_bitmap(&seg_dir.join("valid_docs.bitmap"), &bitmap);
-
-        // Get the catalog.json modification time before reload.
-        let catalog_path = data_dir.join("catalog.json");
-        let mtime_before = std::fs::metadata(&catalog_path)
-            .expect("catalog.json should exist")
-            .modified()
-            .expect("should get mtime");
-
-        // Load the catalog — no corrections needed, catalog should not be re-saved.
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.segments()[0].invalid_row_count,
-            Some(10),
-            "invalid_row_count should remain 10 when already correct"
-        );
-
-        // Verify the catalog was NOT re-saved (mtime should be unchanged).
-        let mtime_after = std::fs::metadata(&catalog_path)
-            .expect("catalog.json should exist")
-            .modified()
-            .expect("should get mtime");
-        assert_eq!(
-            mtime_before, mtime_after,
-            "catalog.json should not be re-saved when no corrections were needed"
-        );
     }
 }

@@ -143,7 +143,6 @@ pub async fn seal_segment(
         index_config_hash: sidecars.star_tree_hash,
         index_size_bytes: sidecars.star_tree_size,
         indexed_at: sidecars.star_tree_size.map(|_| Utc::now()),
-        invalid_row_count: None,
         inverted_index_hash: sidecars.inverted_hash,
         bloom_filter_hash: write_config
             .bloom_filter_columns

@@ -141,7 +141,6 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         index_config_hash: None,
         index_size_bytes: None,
         indexed_at: None,
-        invalid_row_count: None,
         inverted_index_hash: None,
         bloom_filter_hash: None,
         range_index_hash: None,

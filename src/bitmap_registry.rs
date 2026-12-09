@@ -56,9 +56,9 @@ pub fn register_bitmap(
 /// Publish initial validity and catalog membership as one storage transaction.
 ///
 /// Upsert ingestion must retain its publication-manager guard around this call.
-/// Initial bitmap disk preparation precedes this transaction. Admission and
-/// compaction take catalog before registry, so neither can observe membership
-/// without the corresponding live bitmap. The immutable UUID fences DROP/recreate.
+/// Initial bitmap disk preparation precedes this transaction. Admission takes
+/// catalog before registry, so it cannot observe membership without the
+/// corresponding live bitmap. The immutable UUID fences DROP/recreate.
 pub fn publish_segment(
     catalog: &Arc<RwLock<Catalog>>,
     registry: &BitmapRegistry,
@@ -191,22 +191,13 @@ pub fn resolve_validity(
     }
 }
 
-/// Flush all bitmaps for a table to disk and update the catalog's
-/// `invalid_row_count` for each segment.
+/// Flush all bitmaps for a table to disk.
 ///
-/// For each registered bitmap in the table:
-/// 1. Read-lock the bitmap and serialize to `valid_docs.bitmap` via atomic
-///    write (`.tmp` then rename)
-/// 2. Compute the invalid row count and update the catalog
+/// For each registered bitmap in the table, read-lock the bitmap and serialize
+/// it to `valid_docs.bitmap` via atomic write (`.tmp` then rename).
 ///
 /// This runs during segment flush — not per-row — so flushing all bitmaps
 /// for the table is acceptable.
-///
-/// The registry snapshot is taken while holding the catalog write lock:
-/// compaction holds that lock across its directory swap and registry bitmap
-/// replacement, so snapshotting under it guarantees we never write a
-/// pre-compaction (old `doc_id` space) bitmap into a post-compaction segment
-/// directory (FLA-89).
 ///
 /// Returns the `(segment_id, bitmap)` pairs actually written (those still
 /// referenced by the catalog). The ingestion flush path uses this to also
@@ -222,8 +213,8 @@ pub fn flush_dirty_bitmaps(
     data_dir: &Path,
     table_name: &str,
 ) -> Result<Vec<(String, RoaringBitmap)>> {
-    let mut cat = catalog
-        .write()
+    let cat = catalog
+        .read()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
 
     let bitmaps_snapshot: Vec<(String, RoaringBitmap)> = {
@@ -253,7 +244,7 @@ pub fn flush_dirty_bitmaps(
     let mut flushed: Vec<(String, RoaringBitmap)> = Vec::with_capacity(bitmaps_snapshot.len());
     for (segment_id, bitmap) in &bitmaps_snapshot {
         // Only flush bitmaps for segments the catalog still references, checked
-        // under the catalog write lock we hold here. `delete_dead_segment`
+        // under the catalog lock we hold here. `delete_dead_segment`
         // removes a segment's catalog entry and its registry bitmap atomically
         // under this same lock, but if a stale registry entry ever outlives its
         // catalog entry, the segment directory may already have been removed by
@@ -261,13 +252,12 @@ pub fn flush_dirty_bitmaps(
         // would fail the flush and HALT the table's consumer (FLA-88). A segment
         // absent from the catalog has no live data, so its bitmap is irrelevant;
         // skip it rather than letting one deleted segment wedge ingestion.
-        let Some(total_rows) = cat
+        if !cat
             .get_table(table_name)
-            .and_then(|t| t.segments().iter().find(|s| s.id == *segment_id))
-            .map(|s| s.row_count)
-        else {
+            .is_some_and(|t| t.segments().iter().any(|s| s.id == *segment_id))
+        {
             continue;
-        };
+        }
 
         let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
 
@@ -298,25 +288,16 @@ pub fn flush_dirty_bitmaps(
 
         std::fs::File::open(&segment_dir)?.sync_all()?;
 
-        // Update the catalog's invalid_row_count for this segment.
-        let valid_rows = usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
-        let invalid_count = total_rows.saturating_sub(valid_rows);
-        cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
-
         flushed.push((segment_id.clone(), bitmap.clone()));
     }
-
-    cat.save()
-        .context("failed to save catalog after bitmap flush")?;
-    drop(cat);
 
     Ok(flushed)
 }
 
 /// Remove a single segment's bitmap from the registry.
 ///
-/// Must be called when a segment is deleted (e.g. by compaction removing a
-/// fully-dead segment) so that subsequent [`flush_dirty_bitmaps`] calls do
+/// Must be called when a segment is deleted (e.g. when its table is
+/// dropped) so that subsequent [`flush_dirty_bitmaps`] calls do
 /// not attempt to write into the deleted segment directory.
 pub fn remove_segment_bitmap(
     registry: &BitmapRegistry,

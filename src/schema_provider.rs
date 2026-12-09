@@ -584,8 +584,10 @@ impl OlapSchema {
             if let Some(bitmap) = bitmap {
                 crate::bitmap_registry::register_bitmap(&bitmaps, name, &segment.id, bitmap)?;
             } else {
+                // Every upsert segment gets its initial validity on disk before
+                // it is published; without it, superseded rows would read as live.
                 anyhow::ensure!(
-                    segment.invalid_row_count.is_none_or(|count| count == 0),
+                    table.upsert_config().is_none(),
                     "committed native segment '{}' has missing validity",
                     segment.id
                 );
@@ -928,7 +930,6 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
-            invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
@@ -1863,6 +1864,63 @@ mod tests {
             err.to_string().contains("recovering"),
             "gate error should mention recovering, got: {err}"
         );
+    }
+
+    #[test]
+    fn capture_bitmaps_rejects_an_upsert_segment_without_validity() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("load");
+        catalog
+            .create_table_with_config(
+                "upserts",
+                test_schema(),
+                None,
+                Some(crate::upsert::UpsertConfig {
+                    mode: crate::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+            )
+            .expect("create upsert table");
+        catalog
+            .add_segment("upserts", test_segment("seg001"))
+            .expect("add segment");
+        catalog
+            .create_table("appends", test_schema())
+            .expect("create append table");
+        catalog
+            .add_segment("appends", test_segment("seg002"))
+            .expect("add segment");
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        let lifetime = crate::read_lifetime::ReadLifetime::unmanaged();
+        let cat = schema.catalog.read().unwrap();
+
+        let error = schema
+            .capture_bitmaps(
+                "upserts",
+                cat.get_table("upserts").unwrap(),
+                tmp.path(),
+                &lifetime,
+            )
+            .expect_err("an upsert segment with no bitmap must not read as all-valid");
+        assert!(error.to_string().contains("missing validity"), "{error}");
+
+        // An append-only table has no validity by design.
+        schema
+            .capture_bitmaps(
+                "appends",
+                cat.get_table("appends").unwrap(),
+                tmp.path(),
+                &lifetime,
+            )
+            .expect("append-only segments need no bitmap");
     }
 
     #[tokio::test]

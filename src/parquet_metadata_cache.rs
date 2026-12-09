@@ -27,8 +27,8 @@ use crate::parquet_object_reader::ObjectStoreParquetReader;
 ///
 /// Validated on each lookup by comparing the file's current size and
 /// modification time against the stored values. Segments are immutable in
-/// place, so a mismatch means a new file was written (compaction or retention
-/// replaced the directory) and the stale entry is discarded.
+/// place, so a mismatch means a new file was written (the directory was
+/// replaced) and the stale entry is discarded.
 ///
 /// `max_entries = 0` disables storage: metadata is loaded on every access but
 /// the result is not kept.  This is appropriate for tests that do not need
@@ -50,12 +50,12 @@ struct CacheInner {
 ///
 /// - `Local`: a local-filesystem Parquet file, keyed by its absolute path and
 ///   validated on every lookup against the file's current size + mtime
-///   (compaction/retention can replace a local file in place).
+///   (a local file can be replaced in place).
 /// - `Immutable`: an object-store URL (S3/GCS/Azure), keyed per-URL with no
 ///   per-lookup size/mtime validation — the footer is fetched at most once per
 ///   node. The cold fetch derives the footer offset from a live `store.head()`
-///   (NOT the catalog size), so it is correct even when compaction or the
-///   bloom-filter rewrite replaced the object in place at the same key with a
+///   (NOT the catalog size), so it is correct even when a backend replaced the
+///   object in place at the same key with a
 ///   different size (FLA-120).
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 enum CacheKey {
@@ -435,9 +435,9 @@ impl ParquetMetadataCache {
     /// lookup is a hit.
     ///
     /// On a cold miss the footer offset is derived from the object's REAL size
-    /// via a `store.head()`, NOT a caller-supplied catalog size. Compaction and
-    /// the bloom-filter rewrite replace an S3 segment in place at the same key
-    /// with a different-sized object (FLA-120), so trusting the catalog
+    /// via a `store.head()`, NOT a caller-supplied catalog size. A backend that
+    /// replaces an S3 segment in place at the same key with a different-sized
+    /// object (FLA-120), so trusting the catalog
     /// `size_bytes` would issue the footer suffix range past EOF (HTTP 416) or
     /// read the wrong bytes. Reading the live size makes the cold load
     /// self-healing. The footer and page indexes are then read via `store` and
@@ -458,9 +458,9 @@ impl ParquetMetadataCache {
         self.miss_count.fetch_add(1, Ordering::Relaxed);
 
         // Derive the footer offset from the object's REAL size via a HEAD, not
-        // the caller-supplied `file_size` (the catalog `size_bytes`). Compaction
-        // and the bloom-filter rewrite replace an S3 segment in place at the same
-        // key with a different-sized object, and the catalog size can drift from
+        // the caller-supplied `file_size` (the catalog `size_bytes`). A backend that
+        // replaces an S3 segment in place at the same key with a different-sized
+        // object, and the catalog size can drift from
         // the live object (FLA-120). A stale size issues the footer suffix range
         // past EOF (HTTP 416) or reads the wrong trailing bytes. One HEAD per
         // cold load is bounded — the result is cached — and matches the
@@ -489,8 +489,7 @@ impl ParquetMetadataCache {
     }
 
     /// Remove the cached entry for `path`, forcing a fresh load on the next
-    /// access.  Called by compaction and retention after replacing or deleting
-    /// a segment file.
+    /// access.  Called after replacing or deleting a segment file.
     pub fn invalidate(&self, path: &Path) {
         let key = CacheKey::Local(path.to_path_buf());
         let Ok(mut inner) = self.inner.lock() else {
@@ -1252,7 +1251,7 @@ mod tests {
         let cache = ParquetMetadataCache::new(1024);
         cache.put(&path, Arc::clone(&pq_meta1), size1, mtime1);
 
-        // Overwrite the file (simulate compaction).
+        // Overwrite the file (simulate an in-place replacement).
         // Use a different write_batch_size to force a slightly different file.
         {
             let schema = Arc::new(Schema::new(vec![
@@ -1729,7 +1728,7 @@ mod tests {
         assert!(!results1.is_empty());
         assert_eq!(cache.miss_count(), 1, "one miss for one segment");
 
-        // Simulate compaction: replace the parquet file with new content.
+        // Simulate an in-place replacement: replace the parquet file with new content.
         let csv2 = {
             let p = csv_dir.join("new_data.csv");
             std::fs::write(

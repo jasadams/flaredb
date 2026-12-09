@@ -191,8 +191,9 @@ Two mechanisms record sealed segments:
 When an Iceberg star-tree is bound to the table's current snapshot,
 aggregate queries use a **hybrid** plan (otherwise everything is read locally): committed
 segments are served by the Iceberg star-tree "cold tier" (`src/iceberg_startree/`) and only the not-yet-committed tail
-and the mutable segments are read locally. Retention and compaction are **disabled** (Iceberg deletes are not wired);
-`src/retention.rs` and `src/compaction.rs` remain until their Iceberg replacements.
+and the mutable segments are read locally. There is no retention or compaction: a sealed data file is never
+rewritten or deleted in place, and a bloom config applies to segments sealed after it is set. Iceberg-based
+compaction, retention and snapshot expiry are Phase 5.
 
 Foreign tables: `ATTACH ICEBERG CATALOG` (`src/iceberg_attach.rs`, [`ICEBERG.md`](ICEBERG.md))
 registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.ns.table`

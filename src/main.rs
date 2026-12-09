@@ -171,8 +171,8 @@ async fn main() -> Result<()> {
         Arc::clone(&parquet_metadata_cache),
     );
 
-    // Build the S3 config early so it can be shared with both the compaction
-    // task and the SessionContext object-store registry below.
+    // Build the S3 config early so it can be shared with the indexer
+    // and the SessionContext object-store registry below.
     let object_store_config = build_object_store_config(&cli)?;
 
     // Make the catalog-backed scan path (used by queries the optimizer does not
@@ -375,27 +375,8 @@ async fn main() -> Result<()> {
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
     repl_state.indexer.start();
-    // Every sealed segment is a committed Iceberg data file. Retention and upsert
-    // compaction REMOVE or REWRITE segments by deleting their object, but
-    // iceberg-rust has no delete-commit API: the Iceberg snapshot would keep
-    // referencing the deleted data file and every reader would hit a missing
-    // file. They stay off until FLA-230 replaces them; correctness is unaffected
-    // (the validity bitmap keeps dead upsert rows masked), only space reclamation
-    // waits.
-    tracing::warn!(
-        "retention and compaction are DISABLED: segment removal and rewrite wait for \
-         Iceberg-based replacements. Dead upsert rows stay masked by the validity \
-         bitmap; space is not reclaimed meanwhile."
-    );
-
     if let Some(h) = repl_state.indexer.take_handle() {
         spawn_task_monitor("indexer", h, &task_health);
-    }
-    if let Some(h) = repl_state.retention_task.take_handle() {
-        spawn_task_monitor("retention", h, &task_health);
-    }
-    if let Some(h) = repl_state.compaction_task.take_handle() {
-        spawn_task_monitor("compaction", h, &task_health);
     }
 
     {
@@ -524,11 +505,6 @@ async fn main() -> Result<()> {
         println!("  .transform <table> set '<json>'               — set transform configs");
         println!("  .transform <table> show                      — show current transforms");
         println!("  .transform <table> clear                     — clear transforms");
-        println!(
-            "  .retention <table> <duration>                — set retention (e.g. 90d, 24h, 30m)"
-        );
-        println!("  .retention <table> off                       — clear retention period");
-        println!("  .retention <table>                           — show current retention period");
         println!("  .inverted <table> set <col1,col2,...>         — set inverted index columns");
         println!("  .inverted <table> show                       — show inverted index config");
         println!("  .inverted <table> clear                      — clear inverted index config");
@@ -881,8 +857,6 @@ async fn shutdown_repl_state(repl_state: &mut ReplState) {
     }
 
     repl_state.indexer.shutdown().await;
-    repl_state.retention_task.shutdown().await;
-    repl_state.compaction_task.shutdown().await;
     if let Some(ref monitor) = repl_state.memory_pressure_monitor {
         monitor.shutdown();
     }
@@ -912,8 +886,7 @@ mod tests {
     use rust_olap::table_config::TableConfig;
 
     use crate::recovery::{
-        TableIndexInfo, collect_bloom_filter_jobs, collect_inverted_index_jobs,
-        collect_star_tree_jobs,
+        TableIndexInfo, collect_inverted_index_jobs, collect_star_tree_jobs, recover_indexes,
     };
     use crate::repl::ReplState;
     use crate::repl::commands::index::handle_index_set;
@@ -1910,7 +1883,6 @@ mod tests {
                 sorted_column: None,
             }),
             upsert_config: None,
-            retention_config: None,
         };
 
         let updated =
@@ -1988,7 +1960,6 @@ mod tests {
                     index_config_hash: Some(old_hash.clone()),
                     index_size_bytes: None,
                     indexed_at: None,
-                    invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
@@ -2022,7 +1993,6 @@ mod tests {
                 sorted_column: None,
             }),
             upsert_config: None,
-            retention_config: None,
         };
 
         sync_index_config_from_file(&catalog_arc, &table_config).expect("sync should succeed");
@@ -2034,9 +2004,6 @@ mod tests {
                 name: "test_table".to_owned(),
                 star_tree_config: table.star_tree_config().cloned(),
                 inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
-                bloom_configs: table
-                    .bloom_filter_columns()
-                    .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec),
                 segments: table.segments().to_vec(),
             }
         };
@@ -2126,7 +2093,6 @@ mod tests {
                 index_config_hash: None,
                 index_size_bytes: None,
                 indexed_at: None,
-                invalid_row_count: None,
                 inverted_index_hash: None,
                 bloom_filter_hash: None,
                 range_index_hash: None,
@@ -2153,9 +2119,6 @@ mod tests {
             name: table.to_owned(),
             star_tree_config: meta.star_tree_config().cloned(),
             inverted_columns: meta.inverted_index_columns().map(<[String]>::to_vec),
-            bloom_configs: meta
-                .bloom_filter_columns()
-                .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec),
             segments: meta.segments().to_vec(),
         }
     }
@@ -2254,85 +2217,65 @@ mod tests {
         );
     }
 
-    /// FLA-122 bloom path: a segment whose bloom filter hash survived a
-    /// save+reload (and whose Parquet carries the bloom filters) must NOT be
-    /// rebuilt on every restart.
-    #[test]
-    fn bloom_filter_skips_rebuild_when_persisted_and_valid() {
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion::parquet::arrow::ArrowWriter;
+    /// A bloom config applies to segments sealed after it is set. A table with an
+    /// already-sealed segment that has no bloom filter gets no index job on
+    /// restart: there is no in-place Parquet rewrite to queue.
+    #[tokio::test]
+    async fn bloom_config_on_sealed_segment_queues_no_index_job_after_restart() {
         use rust_olap::catalog::BloomFilterColumnConfig;
 
         let tmp = TempDir::new().expect("temp dir");
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
 
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("city", DataType::Utf8, false),
-            Field::new("pop", DataType::Int64, false),
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
         ]));
-        let seg_dir = data_dir.join("tables").join("events").join("seg_001");
-        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["nyc", "sf"])),
-                Arc::new(Int64Array::from(vec![1_i64, 2])),
-            ],
-        )
-        .expect("create batch");
-        let file = std::fs::File::create(seg_dir.join("data.parquet")).expect("create parquet");
-        let mut writer =
-            ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("create writer");
-        writer.write(&batch).expect("write batch");
-        writer.close().expect("close writer");
-
-        let bloom_configs = vec![BloomFilterColumnConfig {
-            column: "city".to_owned(),
-            fpp: 0.01,
-            ndv: None,
-        }];
-        let bloom_hash = rust_olap::catalog::compute_bloom_filter_hash(&bloom_configs);
-
-        let mut cat = Catalog::load(&data_dir).expect("load catalog");
-        cat.create_table_with_config("events", schema, None, None)
-            .expect("create table");
-        cat.set_bloom_filter_columns("events", bloom_configs.clone())
+        {
+            let mut cat = Catalog::load(&data_dir).expect("load catalog");
+            cat.create_table_with_config("events", schema, None, None)
+                .expect("create table");
+            cat.add_segment(
+                "events",
+                rust_olap::catalog::SegmentMetadata {
+                    id: "seg_001".to_owned(),
+                    row_count: 2,
+                    size_bytes: 1024,
+                    created_at: chrono::Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                    range_index_hash: None,
+                    parquet_location: None,
+                },
+            )
+            .expect("add sealed segment");
+            cat.set_bloom_filter_columns(
+                "events",
+                vec![BloomFilterColumnConfig {
+                    column: "city".to_owned(),
+                    fpp: 0.01,
+                    ndv: None,
+                }],
+            )
             .expect("set bloom columns");
-        cat.add_segment(
-            "events",
-            rust_olap::catalog::SegmentMetadata {
-                id: "seg_001".to_owned(),
-                row_count: 2,
-                size_bytes: 1024,
-                created_at: chrono::Utc::now(),
-                index_config_hash: None,
-                index_size_bytes: None,
-                indexed_at: None,
-                invalid_row_count: None,
-                inverted_index_hash: None,
-                bloom_filter_hash: None,
-                range_index_hash: None,
-                parquet_location: None,
-            },
-        )
-        .expect("add segment");
-        cat.update_segment_bloom_filter("events", "seg_001", &bloom_hash)
-            .expect("commit bloom hash");
-        cat.save().expect("save catalog");
+            cat.save().expect("save catalog");
+        }
 
-        let reloaded = Catalog::load(&data_dir).expect("reload catalog");
-        let catalog_arc = Arc::new(RwLock::new(reloaded));
-
-        let table_info = table_index_info(&catalog_arc, "events");
-        let table_dir = data_dir.join("tables").join("events");
-        let jobs = collect_bloom_filter_jobs(&table_info, &table_dir);
-        assert_eq!(
-            jobs.len(),
-            0,
-            "persisted+valid bloom filter must NOT be rebuilt on restart, got {jobs:?}"
-        );
+        // Restart: reload the catalog and run startup index recovery.
+        let reloaded = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("reload")));
+        let mut repl_state = test_repl_state(&reloaded, &data_dir).await;
+        recover_indexes(&reloaded, &data_dir, &repl_state).expect("recover indexes");
+        let status = repl_state.indexer.status();
+        assert_eq!(status.total, 0, "no index job may be queued for bloom");
+        assert_eq!(status.pending, 0);
+        repl_state.indexer.shutdown().await;
     }
 
     /// The writer options a server is started with for an `s3://` Iceberg

@@ -1676,8 +1676,7 @@ impl From<AggregationFunction> for AggFunction {
 /// to batch arrival order.
 ///
 /// Used by `MutableSegment` (batches assembled in strict doc-id order under
-/// one buffer read lock) and compaction (batches read in doc-id order from
-/// a sequential reader).
+/// one buffer read lock).
 pub fn filter_batches_by_bitmap(
     batches: &[RecordBatch],
     bitmap: &roaring::RoaringBitmap,

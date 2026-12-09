@@ -1,4 +1,4 @@
-//! Production ingestion/compaction overlap without a broker or scheduler timing.
+//! Production ingestion overlap without a broker or scheduler timing.
 use super::acceptance::{local_runtime, pipeline};
 use super::*;
 use datafusion::arrow::array::Int64Array;

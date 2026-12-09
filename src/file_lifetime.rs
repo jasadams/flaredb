@@ -2,7 +2,7 @@
 //!
 //! Local leases keep a hardlink to the selected file generation outside the
 //! table directory. Operators reopen that path after decoded-cache eviction;
-//! retention, DROP, and compaction may retire the original without changing
+//! DROP may retire the original without changing
 //! the query's data. Leases retain filesystem blocks, never decoded columns.
 
 use std::collections::{HashMap, HashSet};
@@ -524,7 +524,7 @@ fn clean_exited_namespaces(root: &Path) -> Result<()> {
 /// Capture a source's immutable generation when constructing its storage view.
 ///
 /// A provider checks this against its eventual lease to reject stale file/row
-/// visibility pairings after compaction replacement.
+/// visibility pairings after a replacement.
 ///
 /// # Errors
 /// Returns an error if the source cannot be resolved.

@@ -25,7 +25,6 @@ pub struct TableIndexInfo {
     pub name: String,
     pub star_tree_config: Option<StarTreeConfig>,
     pub inverted_columns: Option<Vec<String>>,
-    pub bloom_configs: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>>,
     pub segments: Vec<rust_olap::catalog::SegmentMetadata>,
 }
 
@@ -100,38 +99,6 @@ pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> 
     jobs
 }
 
-pub fn collect_bloom_filter_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    let Some(ref configs) = table.bloom_configs else {
-        return Vec::new();
-    };
-    let config_hash = rust_olap::catalog::compute_bloom_filter_hash(configs);
-    let mut jobs = Vec::new();
-    for seg in &table.segments {
-        let seg_dir = table_dir.join(&seg.id);
-        let rebuilding_path = seg_dir.join("data.parquet.rebuilding");
-        if rebuilding_path.exists()
-            && let Err(e) = std::fs::remove_file(&rebuilding_path)
-        {
-            eprintln!(
-                "Warning: failed to clean up {}: {e}",
-                rebuilding_path.display()
-            );
-        }
-        let needs_build = seg.bloom_filter_hash.as_ref() != Some(&config_hash);
-        if needs_build {
-            jobs.push(IndexJob {
-                table_name: table.name.clone(),
-                segment_id: seg.id.clone(),
-                action: IndexAction::BloomFilter {
-                    configs: configs.clone(),
-                    config_hash: config_hash.clone(),
-                },
-            });
-        }
-    }
-    jobs
-}
-
 pub fn recover_indexes(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -145,9 +112,8 @@ pub fn recover_indexes(
             .into_iter()
             .filter_map(|name| {
                 let table = cat.get_table(name)?;
-                let has_any_index = table.star_tree_config().is_some()
-                    || table.inverted_index_columns().is_some()
-                    || table.bloom_filter_columns().is_some();
+                let has_any_index =
+                    table.star_tree_config().is_some() || table.inverted_index_columns().is_some();
                 if !has_any_index {
                     return None;
                 }
@@ -155,9 +121,6 @@ pub fn recover_indexes(
                     name: name.to_owned(),
                     star_tree_config: table.star_tree_config().cloned(),
                     inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
-                    bloom_configs: table
-                        .bloom_filter_columns()
-                        .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec),
                     segments: table.segments().to_vec(),
                 })
             })
@@ -173,7 +136,6 @@ pub fn recover_indexes(
         let table_dir = data_dir.join("tables").join(&table.name);
         all_jobs.extend(collect_star_tree_jobs(table, &table_dir));
         all_jobs.extend(collect_inverted_index_jobs(table, &table_dir));
-        all_jobs.extend(collect_bloom_filter_jobs(table, &table_dir));
     }
 
     if all_jobs.is_empty() {
@@ -737,7 +699,6 @@ pub fn start_ingestion_pipeline(
                 index_config_hash: None,
                 index_size_bytes: None,
                 indexed_at: None,
-                invalid_row_count: None,
                 inverted_index_hash: None,
                 bloom_filter_hash: None,
                 range_index_hash: None,
@@ -1124,7 +1085,7 @@ pub fn start_ingestion_pipeline(
     )
     .context("failed to register MutableTableProvider with DataFusion")?;
 
-    // Register the live provider so background tasks (compaction) can refresh
+    // Register the live provider so background tasks (index builds) can refresh
     // its immutable snapshot when the segment set changes outside the flush
     // path.
     rust_olap::ingestion::mutable_table_provider::register_table_provider(
