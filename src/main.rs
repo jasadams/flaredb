@@ -977,8 +977,7 @@ mod tests {
             &data_dir,
             csv_a.to_str().unwrap(),
             "cities",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("first load should succeed");
@@ -998,8 +997,7 @@ mod tests {
             &data_dir,
             csv_b.to_str().unwrap(),
             "cities",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await;
         assert!(
@@ -1102,8 +1100,7 @@ mod tests {
             &data_dir,
             csv_a.to_str().unwrap(),
             "cities",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("first load should succeed");
@@ -1171,8 +1168,7 @@ mod tests {
             &data_dir,
             csv_b.to_str().unwrap(),
             "cities",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("second load should succeed");
@@ -1283,8 +1279,7 @@ mod tests {
             &data_dir,
             csv.to_str().unwrap(),
             "t",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("load should succeed");
@@ -1357,8 +1352,7 @@ mod tests {
             &data_dir,
             csv_a.to_str().unwrap(),
             "cities",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("load seg1");
@@ -1378,8 +1372,7 @@ mod tests {
             &data_dir,
             csv_b.to_str().unwrap(),
             "cities",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("load seg2");
@@ -1529,8 +1522,7 @@ mod tests {
             &data_dir,
             ready_csv.to_str().unwrap(),
             "ready_table",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("load ready_table");
@@ -1541,8 +1533,7 @@ mod tests {
             &data_dir,
             recovering_csv.to_str().unwrap(),
             "recovering_table",
-            &repl_state.indexer,
-            None,
+            &repl_state.iceberg_sink,
         )
         .await
         .expect("load recovering_table");
@@ -2352,8 +2343,7 @@ mod tests {
                     data_dir: &data_dir,
                     schema: events_batch().schema(),
                     indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
-                    partition: 0,
-                    latest_offset: 5,
+                    segment_id: rust_olap::ingestion::flush::streaming_segment_id("events", 0, 5),
                     watermark: &watermark,
                     native_uuid: None,
                     write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),

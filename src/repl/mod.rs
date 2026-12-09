@@ -389,8 +389,7 @@ async fn handle_input(
             data_dir,
             path,
             table_name,
-            &repl_state.indexer,
-            repl_state.object_store_config.as_deref(),
+            &repl_state.iceberg_sink,
         )
         .await?;
         return Ok(false);

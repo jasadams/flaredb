@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod column_cache;
 pub mod deadline_storage;
 pub mod file_lifetime;
+pub mod file_load;
 pub mod health;
 pub mod hll;
 pub mod iceberg_attach;

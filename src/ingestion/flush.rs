@@ -55,11 +55,12 @@ pub struct SealInput<'a> {
     pub schema: SchemaRef,
     /// Sidecar indexes to build.
     pub indexes: SealIndexConfig<'a>,
-    /// Source partition; with `latest_offset` it names the segment.
-    pub partition: i32,
-    /// Latest source offset in the segment.
-    pub latest_offset: i64,
-    /// The offset watermark stamped into the commit's snapshot.
+    /// The segment's identity: the Iceberg commit's idempotency key and the
+    /// name of its sidecar directory. A streaming seal uses
+    /// [`streaming_segment_id`]; `.load` uses a ULID.
+    pub segment_id: String,
+    /// The offset watermark stamped into the commit's snapshot. A segment with
+    /// no source offsets (`.load`) carries an empty one.
     pub watermark: &'a OffsetWatermark,
     /// Original native generation; `None` explicitly denotes a standalone fixture.
     pub native_uuid: Option<&'a str>,
@@ -67,13 +68,19 @@ pub struct SealInput<'a> {
     pub write_config: SegmentWriteConfig<'a>,
 }
 
+/// The id of the segment a streaming seal makes from `table`'s `partition`, up to
+/// `latest_offset`: replaying the same source messages names the same segment.
+#[must_use]
+pub fn streaming_segment_id(table_name: &str, partition: i32, latest_offset: i64) -> String {
+    format!("{table_name}__p{partition}__o{latest_offset}")
+}
+
 /// Seal one segment: one Iceberg commit, then the sidecar indexes.
 ///
-/// Returns `None` when the batches hold no rows. The segment id is
-/// `{table}__p{partition}__o{latest_offset}`, so replaying the same source
-/// messages names the same segment; the sink recognises it as already committed
-/// and the existing data file is returned without a second commit. The sidecars
-/// are rebuilt from the batch either way, each written atomically.
+/// Returns `None` when the batches hold no rows. Sealing a segment id that was
+/// already committed (a replay of the same source messages) makes no second
+/// commit: the sink recognises it and the existing data file is returned. The
+/// sidecars are rebuilt from the batch either way, each written atomically.
 ///
 /// # Errors
 /// The commit fails, the commit produced other than one data file, or a sidecar
@@ -88,8 +95,7 @@ pub async fn seal_segment(
         data_dir,
         schema,
         indexes,
-        partition,
-        latest_offset,
+        segment_id,
         watermark,
         native_uuid,
         write_config,
@@ -99,7 +105,6 @@ pub async fn seal_segment(
     if row_count == 0 {
         return Ok(None);
     }
-    let segment_id = format!("{table_name}__p{partition}__o{latest_offset}");
 
     let merged = concat_batches(&schema, &batches)
         .context("failed to concatenate record batches for seal")?;
@@ -416,8 +421,7 @@ mod tests {
             data_dir,
             schema: test_schema(),
             indexes: SealIndexConfig::default(),
-            partition: 0,
-            latest_offset: 10,
+            segment_id: streaming_segment_id("events", 0, 10),
             watermark,
             native_uuid,
             write_config: SegmentWriteConfig::default(),

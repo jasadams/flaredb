@@ -260,7 +260,8 @@ pub struct SegmentCommit<'a> {
     pub batches: &'a [RecordBatch],
     /// The deterministic segment id (idempotency key).
     pub segment_id: &'a str,
-    /// The Kafka offset watermark stamped into the snapshot summary.
+    /// The Kafka offset watermark stamped into the snapshot summary; empty for a
+    /// segment with no source offsets (`.load`).
     pub watermark: &'a OffsetWatermark,
     /// The schema id stamped into the snapshot summary.
     pub schema_id: i32,
@@ -1261,6 +1262,10 @@ fn merge_ancestry_watermark(
     merged: &mut Option<OffsetWatermark>,
     incoming: OffsetWatermark,
 ) -> Result<()> {
+    // A segment with no source offsets (`.load`) says nothing about any topic.
+    if incoming.offsets.is_empty() {
+        return Ok(());
+    }
     let Some(current) = merged else {
         *merged = Some(incoming);
         return Ok(());

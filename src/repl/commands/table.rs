@@ -521,18 +521,30 @@ mod lifetime_drop_tests {
         let (sink, fault, uuid) = owned_fixture(root.path(), &native).await?;
         let csv = root.path().join("cold.csv");
         std::fs::write(&csv, "id\n7\n")?;
-        let (_, segment) = rust_olap::segment::write_segment(
-            &csv,
-            "hot",
-            root.path(),
+        let (schema, batches) = rust_olap::segment::read_source_batches(&csv, None).await?;
+        // The segment is native to the table, not to the owned table whose drop
+        // this test races: its data file lives in a warehouse of its own.
+        let native_sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            &root.path().join("native"),
             None,
-            None,
-            None,
-            None,
-            None,
+            "flaredb",
             None,
         )
         .await?;
+        let segment = rust_olap::file_load::seal_loaded(
+            &native_sink,
+            rust_olap::file_load::LoadedSegment {
+                batches,
+                table_name: "hot",
+                data_dir: root.path(),
+                schema,
+                indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+                native_uuid: None,
+                write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            },
+        )
+        .await?
+        .expect("the file has a row");
         native.write().unwrap().add_segment("hot", segment)?;
         let schema = rust_olap::schema_provider::OlapSchema::new(
             native.clone(),
