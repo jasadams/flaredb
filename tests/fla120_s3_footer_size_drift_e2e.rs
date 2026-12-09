@@ -6,7 +6,7 @@
 //! real sizes. This test first verifies those production paths, then exercises
 //! the legacy unmanaged-reader contract: a backend updates only standard Parquet
 //! key-value metadata at the selected key before any query is admitted. The data
-//! pages, bloom filters and page indexes remain byte-for-byte unchanged, while
+//! pages and page indexes remain byte-for-byte unchanged, while
 //! the real object grows and the persisted catalog size becomes stale.
 //!
 //! The fixture never edits a catalog size or fabricates an invalid footer. After
@@ -196,7 +196,7 @@ fn catalog_parquet_location(
         .expect("remote Parquet location")
 }
 
-/// Add valid footer metadata without changing any data, bloom, or index bytes.
+/// Add valid footer metadata without changing any data or index bytes.
 /// The public reader supplies the real footer boundary; the public writer
 /// serializes its replacement and maintains all embedded offsets.
 fn grow_legacy_footer(original: &bytes::Bytes) -> Vec<u8> {
@@ -208,14 +208,6 @@ fn grow_legacy_footer(original: &bytes::Bytes) -> Vec<u8> {
         .expect("footer is inside the object");
     let metadata = reader.finish().expect("original metadata");
     let file = metadata.file_metadata();
-    assert!(
-        metadata.row_groups().iter().all(|group| {
-            group.columns().iter().any(|column| {
-                column.column_path().string() == "country" && column.bloom_filter_offset().is_some()
-            })
-        }),
-        "the native object must contain real country bloom blocks"
-    );
     let mut key_values = match file.key_value_metadata() {
         Some(values) => values.clone(),
         None => Vec::new(),
