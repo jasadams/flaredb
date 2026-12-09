@@ -120,7 +120,7 @@ and described in the catalog by a config hash so a config change triggers a rebu
 |---|---|---|---|
 | Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8` columns, dictionary-encoded; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version in `format.rs` (`VERSION`). |
 | Inverted | `src/inverted_index.rs` | `inverted.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
-| Range | `src/range_bitmap.rs` | `range.idx` | Bit-sliced index for range predicates. |
+| Range | `src/range_bitmap.rs` | `range_{column}.idx` (one per column) | Bit-sliced index for range predicates. |
 | Bloom | `src/bloom_filter.rs` | inside `data.parquet` | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
 
 Where they are built:
@@ -175,7 +175,7 @@ Two mechanisms record sealed segments:
 - **Local catalog**, `catalog.json` in the data directory (`src/catalog.rs`): a single-writer
   JSON file, written atomically, holding every table's schema, ingestion config, index
   configs, upsert config and segment list (`TableMetadata`, `SegmentMetadata`). It is the
-  serving catalog in every mode: queries, recovery and the optimizer read it. Segment data
+  serving catalog in every writer mode (the read replica has none): queries, recovery and the optimizer read it. Segment data
   is local files or S3 objects (`src/object_storage.rs`, `parquet_location`).
 - **Iceberg sink** (`src/iceberg_sink.rs`, enabled by `--iceberg-sink-uri`,
   `--iceberg-sink-warehouse`, plus S3): each seal is a `fast_append` commit to an owned
