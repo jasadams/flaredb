@@ -331,6 +331,7 @@ impl OptimizationTestHarness {
             bloom_columns: None,
             source_file: None,
             mutable_segment_csv: None,
+            mutable_segment_batch: None,
         }
     }
 
@@ -577,6 +578,9 @@ pub struct HarnessBuilder {
     /// (base + derived), as the ingestion task applies transforms before
     /// appending.
     pub mutable_segment_csv: Option<String>,
+    /// `Some` registers a live mutable segment holding this ready-made batch
+    /// (its schema must be the table's), for column types a CSV cannot hold.
+    pub mutable_segment_batch: Option<datafusion::arrow::record_batch::RecordBatch>,
 }
 
 impl HarnessBuilder {
@@ -593,6 +597,14 @@ impl HarnessBuilder {
 
     pub fn mutable_segment(mut self, csv: &str) -> Self {
         self.mutable_segment_csv = Some(csv.to_owned());
+        self
+    }
+
+    pub fn mutable_segment_batch(
+        mut self,
+        batch: datafusion::arrow::record_batch::RecordBatch,
+    ) -> Self {
+        self.mutable_segment_batch = Some(batch);
         self
     }
 
@@ -751,7 +763,11 @@ impl HarnessBuilder {
         // when empty after a flush).
         let mut mutable_segment_handle: Option<Arc<MutableSegment>> = None;
         let mut mutable_table_list: Option<Arc<RwLock<Vec<Arc<MutableSegment>>>>> = None;
-        let mutable_registry = self.mutable_segment_csv.as_ref().map(|csv| {
+        let mutable_csv = self
+            .mutable_segment_csv
+            .as_deref()
+            .or_else(|| self.mutable_segment_batch.is_some().then_some(""));
+        let mutable_registry = mutable_csv.map(|csv| {
             let full_schema = {
                 let cat = catalog.read().unwrap();
                 let schema = Arc::clone(
@@ -770,6 +786,11 @@ impl HarnessBuilder {
             if !csv.trim().is_empty() {
                 let batch = batch_from_csv(&full_schema, csv);
                 segment.append(batch, 0).expect("append to mutable segment");
+            }
+            if let Some(batch) = &self.mutable_segment_batch {
+                segment
+                    .append(batch.clone(), 0)
+                    .expect("append batch to mutable segment");
             }
             mutable_segment_handle = Some(Arc::clone(&segment));
             let list = Arc::new(RwLock::new(vec![segment]));

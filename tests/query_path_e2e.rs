@@ -3439,8 +3439,8 @@ region,is_mobile,day,label,amount
 30,,2024-01-05,,8192
 ";
 
-// Mutable segments cannot hold Date32 columns, so the segment-kind tests use
-// this day-less shape (Int64, Boolean and Utf8 dimensions).
+// The segment-kind tests use this day-less shape (Int64, Boolean and Utf8
+// dimensions); mutable segments hold Date32 too (FLA-221).
 const TYPED_M_SEG1: &str = "\
 region,is_mobile,label,amount
 10,true,a,1

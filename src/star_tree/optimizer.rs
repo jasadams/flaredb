@@ -354,10 +354,13 @@ fn extract_literal_text(expr: &Expr) -> Option<String> {
     }
 }
 
-/// Canonical text of a string, integer, date or boolean scalar.
+/// Canonical text of a string (`Utf8`, `Utf8View` or `LargeUtf8`), integer,
+/// date or boolean scalar.
 fn scalar_text(scalar: &ScalarValue) -> Option<String> {
     match scalar {
-        ScalarValue::Utf8(Some(s)) => Some(s.clone()),
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::Utf8View(Some(s))
+        | ScalarValue::LargeUtf8(Some(s)) => Some(s.clone()),
         ScalarValue::Int8(Some(v)) => Some(v.to_string()),
         ScalarValue::Int16(Some(v)) => Some(v.to_string()),
         ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => Some(v.to_string()),

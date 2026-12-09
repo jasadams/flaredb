@@ -67,7 +67,9 @@ pub struct PreparedDictionary {
     frozen_directory: Option<Directory<FrozenKeys>>,
 }
 impl ManagedDictionary {
-    pub(crate) fn empty_required(source: &StringArray) -> Result<usize> {
+    pub(crate) fn empty_required<'a>(
+        source: &impl datafusion::arrow::array::StringArrayType<'a>,
+    ) -> Result<usize> {
         let unique: std::collections::HashSet<&str> = source.iter().flatten().collect();
         let count = unique.len();
         let mut bytes = unique.iter().try_fold(0_usize, |sum, value| {

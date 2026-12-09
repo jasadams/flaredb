@@ -650,8 +650,8 @@ pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Res
             }
             return reaggregate_total(batch, request);
         }
-        // For grouped results, still run through reaggregate_grouped to
-        // normalize Utf8View → Utf8 in GROUP BY columns.
+        // A grouped result still runs through reaggregate_grouped: one
+        // segment's batch can hold the same key more than once.
         return reaggregate_grouped(batch, request);
     }
 
@@ -1444,8 +1444,8 @@ impl GroupedMetricAccumulators {
 /// Re-aggregate a concatenated batch, merging rows with matching GROUP BY keys.
 ///
 /// Group keys are compared in Arrow's row format, so every column keeps its
-/// real type (integers, dates, booleans and NULLs included; `Utf8View`
-/// is normalized to `Utf8`). Output groups are sorted by key.
+/// real type (integers, dates, booleans, strings and NULLs included). Output
+/// groups are sorted by key.
 fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Result<RecordBatch> {
     use datafusion::arrow::compute::take;
     use datafusion::arrow::row::{RowConverter, SortField};
@@ -1453,17 +1453,7 @@ fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Res
     let num_gb = request.group_by.len();
     let num_rows = batch.num_rows();
 
-    let gb_arrays: Vec<ArrayRef> = (0..num_gb)
-        .map(|i| {
-            let column = batch.column(i);
-            if column.data_type() == &DataType::Utf8View {
-                datafusion::arrow::compute::cast(column.as_ref(), &DataType::Utf8)
-                    .context("failed to normalize Utf8View group-by column")
-            } else {
-                Ok(Arc::clone(column))
-            }
-        })
-        .collect::<Result<_>>()?;
+    let gb_arrays: Vec<ArrayRef> = (0..num_gb).map(|i| Arc::clone(batch.column(i))).collect();
 
     let converter = RowConverter::new(
         gb_arrays
