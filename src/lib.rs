@@ -16,6 +16,7 @@ pub mod health;
 pub mod hll;
 pub mod iceberg_attach;
 pub mod iceberg_file_catalog;
+pub mod iceberg_object_store;
 pub mod iceberg_schema;
 pub mod iceberg_sink;
 pub mod iceberg_startree;

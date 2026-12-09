@@ -248,7 +248,9 @@ impl FileCatalog {
     /// neither the table nor its namespace names one); `file_io` reads and writes
     /// everything under it. Use a plain absolute path with a local `FileIO`
     /// (`LocalFsStorageFactory`): a `file://` URL would be read back as a relative
-    /// path by the read side.
+    /// path by the read side. For `s3://bucket/prefix`, build `file_io` from
+    /// [`ObjectStoreStorageFactory`](crate::iceberg_object_store::ObjectStoreStorageFactory)
+    /// with the same bucket's configuration.
     ///
     /// # Errors
     /// Fails if the directory cannot be created, or if another `FlareDB` process

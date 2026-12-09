@@ -867,9 +867,7 @@ impl ParquetSegment {
                 store
             };
             let authority = crate::table_provider::object_store_url_for_url(url)?;
-            let key = object_store::path::Path::from(
-                crate::table_provider::url_to_object_store_path(url),
-            );
+            let key = crate::table_provider::object_path_for_url(url);
             self.metadata_cache
                 .get_or_load_native(&store, &key, authority.as_str(), None)
                 .await?

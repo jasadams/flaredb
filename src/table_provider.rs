@@ -1078,6 +1078,16 @@ pub(crate) fn object_store_url_for_url(url: &str) -> datafusion::common::Result<
     )
 }
 
+/// The [`object_store::path::Path`] a segment URL names: [`url_to_object_store_path`]
+/// parsed the way `DataFusion` parses a `PartitionedFile` path. The scan and the
+/// Iceberg storage adapter ([`crate::iceberg_object_store`]) both derive their
+/// object keys through this one function, so a file written under a URL is read
+/// back from the same key (`Path::from` percent-encodes characters such as `~`
+/// and `%` and collapses empty segments).
+pub(crate) fn object_path_for_url(url: &str) -> object_store::path::Path {
+    object_store::path::Path::from(url_to_object_store_path(url))
+}
+
 /// Convert a full URL or absolute path to the object store path component.
 ///
 /// `DataFusion`'s `PartitionedFile` takes the path *within* the object store:
