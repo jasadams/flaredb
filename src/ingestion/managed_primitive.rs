@@ -13,7 +13,7 @@ pub const CHUNK_ROWS: usize = 4096;
 /// Boolean (bit-packed), the signed and unsigned integers, Float32/64,
 /// Date32/64 and Timestamp. The one list of types shared by the builders, the
 /// managed chunks and the capture sizing.
-pub(crate) const fn is_scalar_column_type(data_type: &DataType) -> bool {
+pub const fn is_scalar_column_type(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Boolean
@@ -35,14 +35,15 @@ pub(crate) const fn is_scalar_column_type(data_type: &DataType) -> bool {
 
 /// Bytes of value storage for `rows` values of a scalar column type: one bit
 /// per Boolean, the type's own width for everything else (no widening).
-pub(crate) fn scalar_value_bytes(data_type: &DataType, rows: usize) -> Result<usize> {
+pub fn scalar_value_bytes(data_type: &DataType, rows: usize) -> Result<usize> {
     debug_assert!(is_scalar_column_type(data_type));
-    match data_type.primitive_width() {
-        None => Ok(rows.div_ceil(8)),
-        Some(width) => rows
-            .checked_mul(width)
-            .context("scalar value bytes overflow"),
-    }
+    data_type.primitive_width().map_or_else(
+        || Ok(rows.div_ceil(8)),
+        |width| {
+            rows.checked_mul(width)
+                .context("scalar value bytes overflow")
+        },
+    )
 }
 #[derive(Debug)]
 struct Chunk {

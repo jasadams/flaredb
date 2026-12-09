@@ -460,9 +460,8 @@ fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) ->
 /// all-null arrays; absent stats simply never prune.
 fn int_min_max<T>(array: &dyn Array) -> Option<(ColumnStatValue, ColumnStatValue)>
 where
-    T: datafusion::arrow::datatypes::ArrowPrimitiveType,
-    T::Native: Into<i64> + datafusion::arrow::datatypes::ArrowNativeType,
-    T::Native: PartialOrd,
+    T: datafusion::arrow::datatypes::ArrowNumericType,
+    T::Native: Into<i64>,
 {
     let arr = array
         .as_any()
