@@ -2260,6 +2260,7 @@ mod tests {
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
+        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
         let segment_query_planner = crate::query_exec::SegmentQueryPlanner::new(
             Arc::clone(&catalog),
             data_dir.clone(),
@@ -2267,13 +2268,14 @@ mod tests {
             None,
             None,
             None,
+            Arc::clone(&sink),
         );
 
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
 
-        let parts = crate::session::SessionParts::new(optimizer, query_planner);
+        let parts = crate::session::SessionParts::new(optimizer, query_planner, sink);
         let ctx = crate::session::build_session(parts).expect("build FlareDB session");
 
         // Register the table using our SegmentTable provider.
@@ -2741,6 +2743,7 @@ mod tests {
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
+        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
         let planner = crate::query_exec::SegmentQueryPlanner::new(
             Arc::clone(&catalog),
             data_dir.clone(),
@@ -2748,11 +2751,12 @@ mod tests {
             None,
             None,
             None,
+            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let parts = crate::session::SessionParts::new(optimizer, query_planner);
+        let parts = crate::session::SessionParts::new(optimizer, query_planner, sink);
         let ctx = crate::session::build_session(parts).expect("build FlareDB session");
 
         // Register the table provider.

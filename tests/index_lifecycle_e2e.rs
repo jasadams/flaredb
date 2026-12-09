@@ -198,6 +198,7 @@ async fn indexed_population_sum_plan(
         None,
         Arc::new(ParquetMetadataCache::new(0)),
     );
+    let planner_sink = common::planner_sink(&data_dir);
     let planner = SegmentQueryPlanner::new(
         Arc::clone(catalog),
         data_dir.to_path_buf(),
@@ -205,12 +206,14 @@ async fn indexed_population_sum_plan(
         Some(inverted),
         Some(bloom),
         None,
+        Arc::clone(&planner_sink),
     );
     let parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(catalog)),
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
+        Arc::clone(&planner_sink),
     );
     let context = rust_olap::session::build_session(parts).expect("build FlareDB session");
     context
@@ -1118,7 +1121,7 @@ async fn inverted_index_prunes_segments_during_query() {
 
     // Write both segments with inverted index on `country`.
     let (schema1, meta1) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "cities",
         &csv1,
@@ -1131,7 +1134,7 @@ async fn inverted_index_prunes_segments_during_query() {
     )
     .await;
     let (_schema2, meta2) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "cities",
         &csv2,
@@ -1231,7 +1234,7 @@ async fn inverted_index_handles_compound_equality_predicates() {
     let inv_cols = vec!["city".to_owned(), "country".to_owned()];
 
     let (schema, meta) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "cities",
         &csv,
@@ -1304,7 +1307,7 @@ async fn query_works_without_inverted_index() {
         "city,country,population\nTokyo,JP,14000000\nBerlin,DE,3600000\n",
     );
     let (schema, meta) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "cities",
         &csv,

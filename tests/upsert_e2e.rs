@@ -464,8 +464,8 @@ fn append_only_table_unaffected() {
 /// - The validity bitmap correctly filters out invalidated rows
 /// - Reading the newer segment shows the updated values
 ///
-/// This exercises the same Parquet + bitmap mechanics that
-/// `PartitionUpsertManager::rebuild_from_segments` depends on.
+/// This exercises the same Parquet + bitmap mechanics that the primary-key
+/// index rebuild from committed segments depends on.
 #[tokio::test]
 async fn overlapping_pk_segments_with_bitmap_filtering() {
     use roaring::RoaringBitmap;
@@ -936,6 +936,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
+    let planner_sink = common::planner_sink(&data_dir);
     let segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         data_dir.to_path_buf(),
@@ -943,13 +944,15 @@ async fn bitmap_registry_invalidation_across_segments() {
         Some(inverted_cache),
         Some(bloom_cache),
         None,
+        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(bitmap_registry.clone());
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    let parts =
+        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
@@ -1151,6 +1154,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
+    let planner_sink = common::planner_sink(&data_dir);
     let segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         data_dir.to_path_buf(),
@@ -1158,13 +1162,15 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         Some(inverted_cache),
         Some(bloom_cache),
         None,
+        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(bitmap_registry.clone());
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    let parts =
+        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")

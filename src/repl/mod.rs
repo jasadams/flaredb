@@ -335,7 +335,7 @@ async fn handle_input(
             data_dir,
             table_name,
             repl_state.decoded_column_cache.as_deref(),
-            Some(&repl_state.iceberg_sink),
+            &repl_state.iceberg_sink,
         )
         .await?;
         return Ok(false);

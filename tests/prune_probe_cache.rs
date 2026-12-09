@@ -244,6 +244,7 @@ fn build_session(
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+    let planner_sink = common::planner_sink(&data_dir);
     let segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(catalog),
         data_dir.to_path_buf(),
@@ -251,11 +252,13 @@ fn build_session(
         Some(Arc::clone(&caches.inverted)),
         Some(Arc::clone(&caches.bloom)),
         Some(Arc::clone(&caches.range)),
+        Arc::clone(&planner_sink),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    let parts =
+        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")

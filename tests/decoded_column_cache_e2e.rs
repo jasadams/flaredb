@@ -1134,6 +1134,7 @@ async fn apply_production_retirement(
     let catalog = retirement_catalog(data_dir, directory, rows);
     catalog.save().unwrap();
     let catalog = Arc::new(RwLock::new(catalog));
+    let sink = common::local_warehouse_sink(data_dir).await;
     rust_olap::reader_retirement::install_writer_gate(
         data_dir,
         retirement_policy(),
@@ -1141,8 +1142,10 @@ async fn apply_production_retirement(
         Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
             data_dir: data_dir.to_owned(),
             policy: retirement_policy(),
-            owned: None,
-            native_remote: true,
+            owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
+                sink: Arc::clone(&sink),
+                policy: retirement_policy(),
+            }),
         }),
     )
     .unwrap();
@@ -1153,7 +1156,7 @@ async fn apply_production_retirement(
                 data_dir,
                 "events",
                 Some(&cache),
-                None,
+                &sink,
             )
             .await
             .unwrap();
@@ -1184,8 +1187,11 @@ async fn finish_production_retirement(
     mutation: &str,
 ) {
     use rust_olap::reader_retirement::collect_writer_roots;
-    collect_writer_roots(data_dir, &catalog.write().unwrap(), 64, |_| {
-        anyhow::bail!("physical cleanup before full production hold")
+    // The collector runs on a blocking thread in production.
+    tokio::task::block_in_place(|| {
+        collect_writer_roots(data_dir, &catalog.write().unwrap(), 64, |_| {
+            anyhow::bail!("physical cleanup before full production hold")
+        })
     })
     .unwrap();
     let held =
@@ -1206,15 +1212,17 @@ async fn finish_production_retirement(
     let identity = original.join("data.parquet").to_string_lossy().into_owned();
     let mut deleted = 0;
     for _ in 0..8 {
-        deleted += collect_writer_roots(data_dir, &catalog.write().unwrap(), 64, |object| {
-            let path = Path::new(object);
-            if path.is_dir() {
-                std::fs::remove_dir_all(path)?;
-            } else if path.exists() {
-                std::fs::remove_file(path)?;
-            }
-            cache.invalidate_location(&identity);
-            Ok(())
+        deleted += tokio::task::block_in_place(|| {
+            collect_writer_roots(data_dir, &catalog.write().unwrap(), 64, |object| {
+                let path = Path::new(object);
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path)?;
+                } else if path.exists() {
+                    std::fs::remove_file(path)?;
+                }
+                cache.invalidate_location(&identity);
+                Ok(())
+            })
         })
         .unwrap();
     }
@@ -1278,11 +1286,13 @@ async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
         None,
         Arc::new(ParquetMetadataCache::new(16)),
     );
+    let sink = common::local_warehouse_sink(tmp.path()).await;
     let admitted = native
         .admit_native(
             "events",
             Arc::clone(&lifetime),
             std::time::Duration::from_millis(1000),
+            sink,
         )
         .await
         .unwrap()
@@ -1366,7 +1376,7 @@ async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
     finish_production_retirement(tmp.path(), retired_catalog, &cache, &directory, mutation).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_evicted_scan_resumes_after_drop_removes_table_directory() {
     resumed_warm_scan_survives_file_mutation("drop").await;
 }
@@ -1517,6 +1527,7 @@ async fn optimized_retirement_context(
     )
     .unwrap();
     let bitmap = rust_olap::bitmap_registry::get_bitmap(&registry, "events", "segment").unwrap();
+    let planner_sink = common::planner_sink(&data_dir);
     let planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         data_dir.to_owned(),
@@ -1524,6 +1535,7 @@ async fn optimized_retirement_context(
         None,
         None,
         None,
+        Arc::clone(&planner_sink),
     )
     .with_column_cache(Arc::clone(cache))
     .with_bitmap_registry(Arc::clone(&registry));
@@ -1535,12 +1547,14 @@ async fn optimized_retirement_context(
         Arc::new(ParquetMetadataCache::new(16)),
     )
     .with_bitmap_registry(registry);
+    let sink = common::local_warehouse_sink(data_dir).await;
     let admitted = Arc::new(
         storage
             .admit_native(
                 "events",
                 Arc::clone(&lifetime),
                 std::time::Duration::from_millis(1000),
+                sink,
             )
             .await
             .unwrap()
@@ -1557,6 +1571,7 @@ async fn optimized_retirement_context(
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
+        Arc::clone(&planner_sink),
     );
     parts.config = base
         .copied_config()

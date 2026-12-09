@@ -1100,14 +1100,12 @@ where
     Ok(deleted)
 }
 
-/// Native authority, with an optional owned Iceberg reachability authority.
-/// Remote roots are protected until an owned authority is explicitly attached.
+/// Native authority, with the owned Iceberg reachability authority that decides
+/// the fate of remote roots.
 pub struct NativeRetirementAuthority {
     pub data_dir: PathBuf,
     pub policy: ReaderPolicy,
-    pub owned: Option<std::sync::Arc<dyn RetirementAuthority>>,
-    /// Explicit native-only deployment: there is no owned shared catalog.
-    pub native_remote: bool,
+    pub owned: std::sync::Arc<dyn RetirementAuthority>,
 }
 
 impl RetirementAuthority for NativeRetirementAuthority {
@@ -1117,31 +1115,17 @@ impl RetirementAuthority for NativeRetirementAuthority {
         catalog: &crate::catalog::Catalog,
         budget: usize,
     ) -> Result<usize> {
-        self.owned.as_ref().map_or_else(
-            || {
-                crate::owned_recovery::reconstruct_registered_native_validity(
-                    data_dir,
-                    &self.policy,
-                    budget,
-                )
-            },
-            |owned| owned.reconstruct(data_dir, catalog, budget),
-        )
+        self.owned.reconstruct(data_dir, catalog, budget)
     }
     fn expire_eligible(
         &self,
         root: &RetirementRoot,
         catalog: &crate::catalog::Catalog,
     ) -> Result<()> {
-        if let Some(owned) = &self.owned {
-            owned.expire_eligible(root, catalog)?;
-        }
-        Ok(())
+        self.owned.expire_eligible(root, catalog)
     }
     fn maintenance_guard(&self) -> Result<Option<Box<dyn Send>>> {
-        self.owned
-            .as_ref()
-            .map_or(Ok(None), |owned| owned.maintenance_guard())
+        self.owned.maintenance_guard()
     }
     fn observe(
         &self,
@@ -1225,19 +1209,15 @@ impl RetirementAuthority for NativeRetirementAuthority {
                 .iter()
                 .any(|object| object.starts_with("s3://"))
         {
-            if let Some(owned) = &self.owned {
-                let remote = owned.observe(root, catalog)?;
-                observation.current |= remote.current;
-                observation.retained_reference |= remote.retained_reference;
-                observation.active_staging |= remote.active_staging;
-                if remote.policy != observation.policy
-                    || remote.table_uuid != root.table_uuid
-                    || remote.authority != root.authority
-                {
-                    observation.policy = None;
-                }
-            } else if !self.native_remote {
-                observation.retained_reference = true;
+            let remote = self.owned.observe(root, catalog)?;
+            observation.current |= remote.current;
+            observation.retained_reference |= remote.retained_reference;
+            observation.active_staging |= remote.active_staging;
+            if remote.policy != observation.policy
+                || remote.table_uuid != root.table_uuid
+                || remote.authority != root.authority
+            {
+                observation.policy = None;
             }
         }
         Ok(observation)
@@ -1257,11 +1237,15 @@ mod installed_tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("data.parquet"), b"immutable data").unwrap();
         let policy = ReaderPolicy::new("native-test".into(), 10, 1030).unwrap();
+        // The owned authority reaches its sink through the current runtime.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let (_owned_dir, owned) =
+            runtime.block_on(crate::test_utils::owned_retirement_authority(&policy));
         let authority = std::sync::Arc::new(NativeRetirementAuthority {
             data_dir: data_dir.to_owned(),
             policy: policy.clone(),
-            owned: None,
-            native_remote: false,
+            owned,
         });
         install_writer_gate(data_dir, policy.clone(), false, authority.clone()).unwrap();
         let root = RetirementRoot {
@@ -1425,11 +1409,11 @@ mod installed_tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("data.parquet"), b"legacy immutable source").unwrap();
         let policy = ReaderPolicy::new("rollout".into(), 10, 1030).unwrap();
+        let (_owned_dir, owned) = crate::test_utils::owned_retirement_authority_blocking(&policy);
         let authority = NativeRetirementAuthority {
             data_dir: data_dir.to_owned(),
             policy: policy.clone(),
-            owned: None,
-            native_remote: true,
+            owned,
         };
         let root = RetirementRoot {
             root_id: "legacy-root".into(),
@@ -1469,35 +1453,6 @@ mod installed_tests {
             "explicit advertisement starts a new full hold"
         );
         assert!(source.exists());
-    }
-    #[test]
-    fn native_authority_never_collects_remote_without_owned_reachability() {
-        let directory = tempfile::tempdir().unwrap();
-        let catalog = crate::catalog::Catalog::load(directory.path()).unwrap();
-        let policy = ReaderPolicy::new("remote-test".into(), 10, 1030).unwrap();
-        let authority = NativeRetirementAuthority {
-            data_dir: directory.path().to_owned(),
-            policy: policy.clone(),
-            owned: None,
-            native_remote: false,
-        };
-        let root = RetirementRoot {
-            root_id: "remote".into(),
-            table_uuid: "uuid".into(),
-            authority: directory.path().to_string_lossy().into_owned(),
-            identity: "s3://bucket/immutable".into(),
-            policy_id: policy.policy_id,
-            objects: vec!["s3://bucket/immutable".into()],
-            state: RetirementState::Prepared,
-            next_object: 0,
-            retained_bytes: 1,
-        };
-        assert!(
-            authority
-                .observe(&root, &catalog)
-                .unwrap()
-                .retained_reference
-        );
     }
 }
 
@@ -1677,11 +1632,15 @@ mod inventory_tests {
             fs::create_dir_all(&directory).unwrap();
             fs::write(directory.join("data.parquet"), b"immutable bytes").unwrap();
         }
+        // The owned authority reaches its sink through the current runtime.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let (_owned_dir, owned) =
+            runtime.block_on(crate::test_utils::owned_retirement_authority(&policy));
         let authority = std::sync::Arc::new(NativeRetirementAuthority {
             data_dir: data_dir.to_owned(),
             policy: policy.clone(),
-            owned: None,
-            native_remote: true,
+            owned,
         });
         install_writer_gate(data_dir, policy.clone(), true, authority.clone()).unwrap();
         let mut cursor = NativeInventoryCursor::default();
@@ -1738,7 +1697,6 @@ impl std::fmt::Debug for NativeRetirementAuthority {
         f.debug_struct("NativeRetirementAuthority")
             .field("data_dir", &self.data_dir)
             .field("policy", &self.policy)
-            .field("native_remote", &self.native_remote)
             .finish_non_exhaustive()
     }
 }

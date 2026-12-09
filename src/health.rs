@@ -71,11 +71,24 @@ pub enum RecoveryStatus {
     /// The table's recovery failed. It is no longer gated (queries proceed and
     /// surface the underlying fault) but the failure is recorded for `/health`.
     Failed,
+    /// The table's committed state could not be rebuilt from Iceberg at startup,
+    /// so its data is not known. Queries against it are refused with the cause
+    /// (see [`unavailable_cause_nonblocking`]) instead of answering from stale or
+    /// empty state.
+    Unavailable,
+}
+
+/// One table's registry entry: its status and, for
+/// [`RecoveryStatus::Unavailable`], why.
+#[derive(Debug, Clone)]
+pub struct RecoveryEntry {
+    status: RecoveryStatus,
+    cause: Option<Arc<str>>,
 }
 
 /// Shared registry of per-table recovery status, written by the background
 /// recovery task and read (non-blocking) by the query path and `/health`.
-pub type RecoveryRegistry = Arc<RwLock<HashMap<String, RecoveryStatus>>>;
+pub type RecoveryRegistry = Arc<RwLock<HashMap<String, RecoveryEntry>>>;
 
 /// Construct an empty recovery registry.
 #[must_use]
@@ -98,7 +111,57 @@ pub fn mark(
     registry
         .write()
         .map_err(|e| anyhow::anyhow!("recovery registry lock poisoned: {e}"))?
-        .insert(table.to_owned(), status);
+        .insert(
+            table.to_owned(),
+            RecoveryEntry {
+                status,
+                cause: None,
+            },
+        );
+    Ok(())
+}
+
+/// Mark a table's recovery status only when the registry has none for it,
+/// preserving an explicit earlier status.
+///
+/// # Errors
+/// Returns an error if the registry `RwLock` is poisoned.
+pub fn mark_if_absent(
+    registry: &RecoveryRegistry,
+    table: &str,
+    status: RecoveryStatus,
+) -> anyhow::Result<()> {
+    registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("recovery registry lock poisoned: {e}"))?
+        .entry(table.to_owned())
+        .or_insert(RecoveryEntry {
+            status,
+            cause: None,
+        });
+    Ok(())
+}
+
+/// Mark a table [`RecoveryStatus::Unavailable`], keeping the cause queries are
+/// refused with.
+///
+/// # Errors
+/// Returns an error if the registry `RwLock` is poisoned.
+pub fn mark_unavailable(
+    registry: &RecoveryRegistry,
+    table: &str,
+    cause: &str,
+) -> anyhow::Result<()> {
+    registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("recovery registry lock poisoned: {e}"))?
+        .insert(
+            table.to_owned(),
+            RecoveryEntry {
+                status: RecoveryStatus::Unavailable,
+                cause: Some(Arc::from(cause)),
+            },
+        );
     Ok(())
 }
 
@@ -114,7 +177,20 @@ pub fn mark(
 /// "not gated".
 #[must_use]
 pub fn status_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<RecoveryStatus> {
-    registry.try_read().ok().and_then(|g| g.get(table).copied())
+    registry
+        .try_read()
+        .ok()
+        .and_then(|g| g.get(table).map(|entry| entry.status))
+}
+
+/// Why `table` is [`RecoveryStatus::Unavailable`], without blocking on the lock.
+#[must_use]
+pub fn unavailable_cause_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<String> {
+    registry.try_read().ok().and_then(|g| {
+        g.get(table)
+            .filter(|entry| entry.status == RecoveryStatus::Unavailable)
+            .and_then(|entry| entry.cause.as_deref().map(str::to_owned))
+    })
 }
 
 /// Snapshot the entire recovery registry without ever blocking on the lock.
@@ -126,5 +202,9 @@ pub fn status_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<Re
 pub fn snapshot_nonblocking(
     registry: &RecoveryRegistry,
 ) -> Option<HashMap<String, RecoveryStatus>> {
-    registry.try_read().ok().map(|g| g.clone())
+    registry.try_read().ok().map(|g| {
+        g.iter()
+            .map(|(table, entry)| (table.clone(), entry.status))
+            .collect()
+    })
 }

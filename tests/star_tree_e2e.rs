@@ -78,6 +78,7 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
+    let planner_sink = common::planner_sink(&data_dir);
     let segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(catalog),
         data_dir.to_path_buf(),
@@ -85,11 +86,13 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
         None,
         None,
         None,
+        Arc::clone(&planner_sink),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    let parts =
+        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
@@ -106,7 +109,7 @@ async fn load_csv_segment(
     table_name: &str,
 ) -> String {
     let (schema, metadata) = common::seal_test_segment(
-        &common::local_warehouse_sink(data_dir).await,
+        &*common::local_warehouse_sink(data_dir).await,
         data_dir,
         table_name,
         csv_path,
@@ -1804,7 +1807,7 @@ async fn load_csv_segment_with_transforms(
     transforms: &[rust_olap::ingestion::transform::TransformConfig],
 ) -> String {
     let (full_schema, metadata) = common::seal_test_segment(
-        &common::local_warehouse_sink(data_dir).await,
+        &*common::local_warehouse_sink(data_dir).await,
         data_dir,
         table_name,
         csv_path,

@@ -379,15 +379,16 @@ impl Engine {
             Some(Arc::clone(&inverted_cache)),
             Some(bloom_cache),
             Some(range_cache),
+            Arc::clone(sink),
         )
         .with_object_store_config(Arc::clone(&s3))
-        .with_iceberg_segment_source(Arc::clone(&source))
-        .with_iceberg_sink(Arc::clone(sink));
+        .with_iceberg_segment_source(Arc::clone(&source));
 
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let mut parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        let mut parts =
+            rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(sink));
         parts.object_store = Some(Arc::new(env.object_store_config.clone()));
         let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
         ctx.catalog("datafusion")

@@ -1,17 +1,14 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use roaring::RoaringBitmap;
 use xxhash_rust::xxh64::xxh64;
 
 use crate::ingestion::mutable_segment::MutableSegment;
-use crate::parquet_segment::ParquetSegment;
 
 const COLUMN_SEPARATOR: u8 = 0xFF;
 const NULL_MARKER: u8 = 0x00;
@@ -110,8 +107,8 @@ impl PartitionUpsertManager {
     ///
     /// **Important:** After `freeze()` compacts invalidated rows, the mutable
     /// `doc_id` values no longer correspond to Parquet row positions. Callers
-    /// MUST call [`rebuild_segment_index`] immediately after this method to
-    /// correct the `doc_id` values by re-scanning the written Parquet file.
+    /// MUST call [`Self::rebuild_segment_index_from_batches`] immediately after
+    /// this method to correct the `doc_id` values from the written data file.
     #[cfg(test)]
     pub(crate) fn remap_mutable_to_immutable(&mut self, new_segment_id: &str) {
         for loc in self.pk_index.values_mut() {
@@ -139,29 +136,8 @@ impl PartitionUpsertManager {
         }
     }
 
-    /// Rebuild PK index entries for a single immutable segment by scanning
-    /// its Parquet file. This corrects `doc_id` values that become stale when
-    /// rows are compacted out during `freeze()`.
-    ///
-    /// Removes all existing entries pointing to `segment_id`, then re-inserts
-    /// them with correct Parquet row positions by delegating to
-    /// [`rebuild_from_segments`].
-    pub fn rebuild_segment_index(
-        &mut self,
-        segment_id: &str,
-        segment_dir: &std::path::Path,
-    ) -> Result<()> {
-        // Remove all stale entries for this segment.
-        self.pk_index.retain(|_, loc| {
-            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
-        });
-
-        // Re-scan the Parquet file and insert with correct doc_ids.
-        self.rebuild_from_segments(&[(segment_id.to_owned(), segment_dir.to_path_buf())])
-    }
-
-    /// Like [`rebuild_segment_index`], but rebuilds from in-memory batches rather
-    /// than re-reading a local `data.parquet`.
+    /// Rebuild PK index entries for a single immutable segment from its rows,
+    /// removing the stale entries that point to it first.
     ///
     /// Single-copy (M3): a sealed segment has no local Parquet — its rows are read
     /// back from the Iceberg copy (the sealed source of truth), in committed order,
@@ -309,83 +285,6 @@ impl PartitionUpsertManager {
         by_segment
     }
 
-    /// Rebuild the PK index from existing immutable segments on disk.
-    ///
-    /// Called during startup when an upsert table already has flushed segments.
-    /// Segments must be provided in oldest-first order so that newer segments'
-    /// entries overwrite older ones (last-writer-wins).
-    ///
-    /// For each segment:
-    /// 1. Read the Parquet `data.parquet` file (only PK columns via projection)
-    /// 2. Load the validity bitmap if it exists (`valid_docs.bitmap`)
-    /// 3. For each valid row, hash the PK columns and insert into the index
-    pub fn rebuild_from_segments(&mut self, segment_dirs: &[(String, PathBuf)]) -> Result<()> {
-        for (segment_id, segment_dir) in segment_dirs {
-            let parquet_path = segment_dir.join("data.parquet");
-            if !parquet_path.exists() {
-                bail!(
-                    "data.parquet not found for segment '{segment_id}' at {}",
-                    parquet_path.display()
-                );
-            }
-
-            // Load validity bitmap (returns None for append-only segments).
-            let bitmap = ParquetSegment::load_bitmap(segment_dir).with_context(|| {
-                format!("failed to load validity bitmap for segment '{segment_id}'")
-            })?;
-
-            // Open the Parquet file and set up projection for PK columns only.
-            let file = std::fs::File::open(&parquet_path).with_context(|| {
-                format!(
-                    "failed to open parquet file for segment '{segment_id}': {}",
-                    parquet_path.display()
-                )
-            })?;
-
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file).with_context(|| {
-                format!("failed to create parquet reader for segment '{segment_id}'")
-            })?;
-
-            // Compute projection indices for PK columns only.
-            let arrow_schema = builder.schema();
-            let pk_column_indices: Vec<usize> = self
-                .primary_key_columns
-                .iter()
-                .map(|col_name| {
-                    arrow_schema.index_of(col_name).map_err(|_| {
-                        anyhow::anyhow!(
-                            "PK column '{col_name}' not found in segment '{segment_id}'"
-                        )
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            // Build the projection mask before consuming the builder, since
-            // `parquet_schema()` borrows and `with_projection()` moves.
-            let projection = datafusion::parquet::arrow::ProjectionMask::roots(
-                builder.parquet_schema(),
-                pk_column_indices,
-            );
-            let reader = builder
-                .with_projection(projection)
-                .build()
-                .with_context(|| {
-                    format!("failed to build parquet reader for segment '{segment_id}'")
-                })?;
-
-            let mut batches = Vec::new();
-            for batch_result in reader {
-                batches.push(batch_result.with_context(|| {
-                    format!("failed to read parquet batch from segment '{segment_id}'")
-                })?);
-            }
-
-            self.index_segment_batches(segment_id, &batches, bitmap.as_ref())?;
-        }
-
-        Ok(())
-    }
-
     /// Index a single segment's (PK-projected) record batches into the PK index.
     ///
     /// Doc IDs are assigned by row position in file order across the batches;
@@ -393,9 +292,8 @@ impl PartitionUpsertManager {
     /// skipped. Newer segments must be indexed after older ones so their entries
     /// win (last-writer-wins).
     ///
-    /// This is the batch-based core shared by [`rebuild_from_segments`] (local
-    /// file read) and startup recovery for S3-backed segments (Parquet streamed
-    /// from object storage into memory — no local copy).
+    /// Startup recovery reads each committed segment's primary-key columns from
+    /// its Iceberg data file and indexes them here, oldest commit first.
     pub fn index_segment_batches(
         &mut self,
         segment_id: &str,
@@ -581,14 +479,10 @@ impl PartitionUpsertManager {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Int64Array, StringArray};
     use datafusion::arrow::datatypes::{Field, Schema};
-    use datafusion::parquet::arrow::ArrowWriter;
-    use roaring::RoaringBitmap;
-    use tempfile::TempDir;
 
     use super::*;
 
@@ -973,207 +867,6 @@ mod tests {
         assert!(old.is_some(), "should replace existing entry");
         assert_eq!(old.unwrap().doc_id, 0);
         assert_eq!(mgr.len(), 2, "count should stay the same after replacement");
-    }
-
-    // ─── rebuild_from_segments helpers ─────────────────────────────────
-
-    /// Write a `RecordBatch` as `data.parquet` inside the given segment dir.
-    fn write_parquet_fixture(segment_dir: &Path, batch: &RecordBatch) {
-        std::fs::create_dir_all(segment_dir).expect("create segment dir");
-        let parquet_path = segment_dir.join("data.parquet");
-        let file = std::fs::File::create(&parquet_path).expect("create parquet file");
-        let mut writer =
-            ArrowWriter::try_new(file, batch.schema(), None).expect("create arrow writer");
-        writer.write(batch).expect("write batch");
-        writer.close().expect("close writer");
-    }
-
-    /// Write a validity bitmap to `valid_docs.bitmap` inside the given segment dir.
-    fn write_bitmap(segment_dir: &Path, bitmap: &RoaringBitmap) {
-        let bitmap_path = segment_dir.join("valid_docs.bitmap");
-        let file = std::fs::File::create(&bitmap_path).expect("create bitmap file");
-        let mut writer = std::io::BufWriter::new(file);
-        bitmap
-            .serialize_into(&mut writer)
-            .expect("serialize bitmap");
-    }
-
-    // ─── rebuild_from_segments tests ──────────────────────────────────
-
-    #[test]
-    fn rebuild_empty_segment_list_returns_empty_index() {
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        mgr.rebuild_from_segments(&[])
-            .expect("rebuild with empty list should succeed");
-        assert_eq!(mgr.len(), 0, "index should be empty with no segments");
-    }
-
-    #[test]
-    fn rebuild_single_segment_all_rows_valid() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let seg_dir = tmp.path().join("seg_001");
-        let schema = pk_schema();
-        let batch = make_batch(
-            &schema,
-            &["t1", "t2", "t1"],
-            &["u1", "u2", "u3"],
-            &[100, 200, 300],
-        );
-        write_parquet_fixture(&seg_dir, &batch);
-
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        mgr.rebuild_from_segments(&[("seg_001".to_owned(), seg_dir)])
-            .expect("rebuild should succeed");
-
-        assert_eq!(
-            mgr.len(),
-            3,
-            "index should contain 3 entries (one per unique PK)"
-        );
-    }
-
-    #[test]
-    fn rebuild_single_segment_with_bitmap_filters_invalidated_rows() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let seg_dir = tmp.path().join("seg_002");
-        let schema = pk_schema();
-        let batch = make_batch(
-            &schema,
-            &["t1", "t2", "t3", "t4"],
-            &["u1", "u2", "u3", "u4"],
-            &[100, 200, 300, 400],
-        );
-        write_parquet_fixture(&seg_dir, &batch);
-
-        // Bitmap: rows 0 and 2 are valid, rows 1 and 3 are invalidated.
-        let mut bitmap = RoaringBitmap::new();
-        bitmap.insert(0);
-        bitmap.insert(2);
-        write_bitmap(&seg_dir, &bitmap);
-
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        mgr.rebuild_from_segments(&[("seg_002".to_owned(), seg_dir)])
-            .expect("rebuild should succeed");
-
-        assert_eq!(
-            mgr.len(),
-            2,
-            "index should contain 2 entries (invalidated rows excluded)"
-        );
-    }
-
-    #[test]
-    fn rebuild_multiple_segments_newer_overwrites_older() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let schema = pk_schema();
-
-        // Older segment: (t1, u1) -> row 0, (t2, u2) -> row 1
-        let seg1_dir = tmp.path().join("seg_old");
-        let batch1 = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[100, 200]);
-        write_parquet_fixture(&seg1_dir, &batch1);
-
-        // Newer segment: (t1, u1) -> row 0 (overwrites old), (t3, u3) -> row 1 (new)
-        let seg2_dir = tmp.path().join("seg_new");
-        let batch2 = make_batch(&schema, &["t1", "t3"], &["u1", "u3"], &[999, 300]);
-        write_parquet_fixture(&seg2_dir, &batch2);
-
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        mgr.rebuild_from_segments(&[
-            ("seg_old".to_owned(), seg1_dir),
-            ("seg_new".to_owned(), seg2_dir),
-        ])
-        .expect("rebuild should succeed");
-
-        assert_eq!(
-            mgr.len(),
-            3,
-            "index should have 3 unique PKs: (t1,u1), (t2,u2), (t3,u3)"
-        );
-
-        // Verify that (t1, u1) now points to the newer segment.
-        let pk_hash = mgr
-            .hash_primary_key(&make_batch(&schema, &["t1"], &["u1"], &[0]), 0)
-            .expect("hash should succeed");
-        let location = mgr
-            .pk_index
-            .get(&pk_hash)
-            .expect("PK (t1, u1) should exist in index");
-        assert!(
-            matches!(
-                &location.segment_ref,
-                SegmentRef::Immutable { segment_id } if segment_id == "seg_new"
-            ),
-            "PK (t1, u1) should point to the newer segment 'seg_new', got: {:?}",
-            location.segment_ref
-        );
-    }
-
-    #[test]
-    fn rebuild_multiple_segments_with_bitmap_on_newer() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let schema = pk_schema();
-
-        // Older segment: (t1, u1) at row 0
-        let seg1_dir = tmp.path().join("seg_old");
-        let batch1 = make_batch(&schema, &["t1"], &["u1"], &[100]);
-        write_parquet_fixture(&seg1_dir, &batch1);
-
-        // Newer segment: (t1, u1) at row 0, (t2, u2) at row 1.
-        // Bitmap invalidates row 0, so (t1, u1) in this segment is dead.
-        // The older segment's (t1, u1) should have been overwritten by the
-        // newer one, then the bitmap excludes it -- so the final state should
-        // have (t1, u1) pointing at seg_old (because seg_new's row was skipped).
-        //
-        // Wait -- actually, segments are processed oldest-first, so seg_old is
-        // processed first (inserting t1,u1 -> seg_old), then seg_new is
-        // processed and row 0 is skipped (bitmap), row 1 is inserted.
-        // So the final state: (t1, u1) -> seg_old, (t2, u2) -> seg_new.
-        let seg2_dir = tmp.path().join("seg_new");
-        let batch2 = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[999, 200]);
-        write_parquet_fixture(&seg2_dir, &batch2);
-
-        let mut bitmap = RoaringBitmap::new();
-        bitmap.insert(1); // Only row 1 is valid; row 0 is invalidated.
-        write_bitmap(&seg2_dir, &bitmap);
-
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        mgr.rebuild_from_segments(&[
-            ("seg_old".to_owned(), seg1_dir),
-            ("seg_new".to_owned(), seg2_dir),
-        ])
-        .expect("rebuild should succeed");
-
-        assert_eq!(
-            mgr.len(),
-            2,
-            "index should have 2 PKs: (t1,u1) from old, (t2,u2) from new"
-        );
-
-        // (t1, u1) should still point at seg_old since seg_new's row was invalidated.
-        let pk_hash = mgr
-            .hash_primary_key(&make_batch(&schema, &["t1"], &["u1"], &[0]), 0)
-            .expect("hash should succeed");
-        let location = mgr.pk_index.get(&pk_hash).expect("PK should exist");
-        assert!(
-            matches!(
-                &location.segment_ref,
-                SegmentRef::Immutable { segment_id } if segment_id == "seg_old"
-            ),
-            "(t1, u1) should still point to seg_old since seg_new's copy was invalidated"
-        );
-
-        // (t2, u2) should point at seg_new.
-        let pk_hash2 = mgr
-            .hash_primary_key(&make_batch(&schema, &["t2"], &["u2"], &[0]), 0)
-            .expect("hash should succeed");
-        let location2 = mgr.pk_index.get(&pk_hash2).expect("PK should exist");
-        assert!(
-            matches!(
-                &location2.segment_ref,
-                SegmentRef::Immutable { segment_id } if segment_id == "seg_new"
-            ),
-            "(t2, u2) should point to seg_new"
-        );
     }
 
     // ─── evict_if_over_cap tests ─────────────────────────────────────

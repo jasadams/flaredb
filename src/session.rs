@@ -39,12 +39,17 @@ impl std::fmt::Debug for SessionParts {
 }
 
 impl SessionParts {
-    /// Parts with the default `FlareDB` session config, `DataFusion`'s default
+    /// Parts with the default `FlareDB` session config carrying the writer's
+    /// sink (admission loads owned tables through it), `DataFusion`'s default
     /// runtime and no object store.
     #[must_use]
-    pub fn new(optimizer: StarTreeOptimizer, query_planner: StarTreeQueryPlanner) -> Self {
+    pub fn new(
+        optimizer: StarTreeOptimizer,
+        query_planner: StarTreeQueryPlanner,
+        sink: Arc<crate::iceberg_sink::IcebergSink>,
+    ) -> Self {
         Self {
-            config: crate::default_session_config(),
+            config: crate::default_session_config().with_extension(sink),
             runtime_env: None,
             optimizer,
             query_planner,

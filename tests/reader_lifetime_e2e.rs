@@ -522,8 +522,7 @@ async fn remote_validity_drop_recreate_recovers_lost_journal_without_cross_gener
     let authority = Arc::new(NativeRetirementAuthority {
         data_dir: directory.path().to_owned(),
         policy: policy.clone(),
-        owned: Some(owned),
-        native_remote: false,
+        owned,
     });
     install_writer_gate(directory.path(), policy.clone(), true, authority.clone())?;
     let store = build_object_store(&env.object_store_config)?;
@@ -593,7 +592,7 @@ async fn remote_validity_drop_recreate_recovers_lost_journal_without_cross_gener
                 Arc::clone(&catalog),
                 directory.path().into(),
                 "events".into(),
-                Some(Arc::clone(&sink)),
+                Arc::clone(&sink),
             )
             .await?;
             assert!(!sink.catalog().table_exists(&ident("events")).await?);

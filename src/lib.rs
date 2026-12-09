@@ -9,6 +9,7 @@ pub mod cache_memory_pool;
 pub mod cached_parquet_source;
 pub mod catalog;
 pub mod column_cache;
+pub mod committed_recovery;
 pub mod deadline_storage;
 pub mod file_lifetime;
 pub mod file_load;

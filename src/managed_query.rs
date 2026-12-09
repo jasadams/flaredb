@@ -137,6 +137,8 @@ fn freeze_catalogs(
             let schema = original
                 .schema(&schema_name)
                 .ok_or_else(|| anyhow::anyhow!("schema disappeared during admission"))?;
+            // The writer's owned tables live in `datafusion.public`, served by an
+            // `OlapSchema` that requires the writer's sink when it admits a table.
             let owned = if catalog_name == "datafusion" && schema_name == "public" {
                 state
                     .config()
@@ -172,6 +174,7 @@ struct AdmissionSchema {
         std::collections::HashMap<String, Arc<dyn datafusion::catalog::TableProvider>>,
     >,
     qualified_prefix: String,
+    /// The session's writer sink, read for `datafusion.public` only.
     owned: Option<Arc<crate::iceberg_sink::IcebergSink>>,
     timeout: Duration,
 }
@@ -201,13 +204,14 @@ impl datafusion::catalog::SchemaProvider for AdmissionSchema {
             .original
             .downcast_ref::<crate::schema_provider::OlapSchema>()
         {
+            let sink = self.owned.clone().ok_or_else(|| {
+                datafusion::common::DataFusionError::Execution(
+                    "the session has no Iceberg sink extension for the native table schema"
+                        .to_owned(),
+                )
+            })?;
             self.lifetime
-                .run(storage.admit_native_with_owned(
-                    name,
-                    Arc::clone(&self.lifetime),
-                    self.timeout,
-                    self.owned.clone(),
-                ))
+                .run(storage.admit_native(name, Arc::clone(&self.lifetime), self.timeout, sink))
                 .await?
                 .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?
         } else {

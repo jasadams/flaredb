@@ -2460,7 +2460,12 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         .star_tree_config()
         .cloned();
     let data_dir = h.tmp_dir.path().join("data");
-    let sink = common::local_warehouse_sink(&data_dir).await;
+    let sink = h
+        .ctx
+        .state()
+        .config()
+        .get_extension::<rust_olap::iceberg_sink::IcebergSink>()
+        .expect("the harness session carries the writer's sink");
     let metadata = common::seal_with(
         &sink,
         common::SealSpec::new(&data_dir, "events", schema, captured.to_vec(), 0, offset).indexes(
@@ -2478,9 +2483,7 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         catalog.add_segment("events", metadata).unwrap();
         catalog.save().unwrap();
     }
-    provider
-        .finish_flush(&h.catalog, "events", source, || Ok(()))
-        .unwrap();
+    provider.finish_flush(&h.catalog, "events", source).unwrap();
     assert_eq!(source.num_rows(), 0);
     let plan = query.plan(df).await.unwrap();
     // Admission captured before the flush published: guard the bound plan
@@ -2530,8 +2533,11 @@ async fn fla189_managed_nullable_count_and_mutable_invalidation() {
             .collect::<Vec<_>>()
     );
     // The direct (unmanaged) plan of the same statement, guarded like every
-    // harness statement: planned once, recorded, then executed.
-    let direct_plan = h
+    // harness statement: planned once, recorded, then executed. A managed
+    // harness's tables carry the reader policy, which refuses an unmanaged read,
+    // so the same fixture is built unmanaged.
+    let direct = build_upsert_nullable_harness(false).await;
+    let direct_plan = direct
         .ctx
         .sql(sql)
         .await
@@ -2540,7 +2546,7 @@ async fn fla189_managed_nullable_count_and_mutable_invalidation() {
         .await
         .unwrap();
     record_plan(sql, direct_plan.as_ref());
-    let direct = datafusion::physical_plan::collect(direct_plan, h.ctx.task_ctx())
+    let direct = datafusion::physical_plan::collect(direct_plan, direct.ctx.task_ctx())
         .await
         .unwrap();
     println!("FLA189 nullable direct_index={:?}", fla189_rows(&direct));
@@ -2663,6 +2669,7 @@ async fn fla189_direct_extension_plan_keeps_original_admitted_deadline() {
     )
     .await
     .unwrap();
+    let planner_sink = common::planner_sink(&h.tmp_dir.path().join("data"));
     let planner =
         DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SegmentQueryPlanner::new(
             Arc::clone(&h.catalog),
@@ -2673,6 +2680,7 @@ async fn fla189_direct_extension_plan_keeps_original_admitted_deadline() {
             None,
             None,
             None,
+            Arc::clone(&planner_sink),
         ))]);
     let state = query.ctx.state();
     let mut plans = Vec::new();

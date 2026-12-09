@@ -33,6 +33,8 @@
 //! cargo test --test iceberg_startree_e2e -- --ignored --nocapture
 //! ```
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -599,6 +601,7 @@ impl Engine {
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog))
             .with_iceberg_registry(Arc::clone(&registry));
+        let planner_sink = common::planner_sink(&tempfile::tempdir().expect("tmp").keep());
         let planner = SegmentQueryPlanner::new(
             Arc::clone(&catalog),
             tempfile::tempdir().expect("tmp").keep(),
@@ -606,6 +609,7 @@ impl Engine {
             None,
             None,
             None,
+            Arc::clone(&planner_sink),
         )
         .with_object_store_config(Arc::clone(&s3))
         .with_iceberg_segment_source(Arc::clone(&source));
@@ -613,7 +617,11 @@ impl Engine {
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let mut parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        let mut parts = rust_olap::session::SessionParts::new(
+            optimizer,
+            query_planner,
+            Arc::clone(&planner_sink),
+        );
         parts.object_store = Some(Arc::new(env.object_store_config.clone()));
         let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 

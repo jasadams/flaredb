@@ -109,7 +109,7 @@ pub async fn drop_table(
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     name: String,
-    sink: Option<Arc<IcebergSink>>,
+    sink: Arc<IcebergSink>,
 ) -> Result<Vec<String>> {
     tokio::task::spawn_blocking(move || {
         let runtime = tokio::runtime::Handle::current();
@@ -125,20 +125,16 @@ pub async fn drop_table(
         // their immutable archive indefinitely. Unknown policy never authorizes
         // physical collection.
         let policy = table.reader_policy().cloned();
-        let gate = sink.as_ref().map(|sink| sink.maintenance_gate());
-        let _publication = gate.as_ref().map(|gate| runtime.block_on(gate.lock()));
-        let owned = if let Some(sink) = &sink {
-            runtime.block_on(async {
-                let ident = iceberg::TableIdent::new(sink.namespace().clone(), name.clone());
-                if sink.catalog().table_exists(&ident).await? {
-                    Ok::<_, anyhow::Error>(Some(sink.load_owned_table(&name).await?))
-                } else {
-                    Ok(None)
-                }
-            })?
-        } else {
-            None
-        };
+        let gate = sink.maintenance_gate();
+        let _publication = runtime.block_on(gate.lock());
+        let owned = runtime.block_on(async {
+            let ident = iceberg::TableIdent::new(sink.namespace().clone(), name.clone());
+            if sink.catalog().table_exists(&ident).await? {
+                Ok::<_, anyhow::Error>(Some(sink.load_owned_table(&name).await?))
+            } else {
+                Ok(None)
+            }
+        })?;
         if let Some(owned) = &owned {
             crate::owned_retirement::journal_owned_drop(
                 owned,
@@ -185,9 +181,7 @@ pub async fn drop_table(
             })?;
         }
         publish_native_drop(&mut catalog, &name, table, &source, &archive, &descriptor)?;
-        if let Some(sink) = &sink {
-            runtime.block_on(finish_shared(sink, &pending))?;
-        }
+        runtime.block_on(finish_shared(&sink, &pending))?;
         ensure!(
             catalog.get_table(&name).is_none(),
             "native DROP visibility unexpectedly restored"
@@ -205,7 +199,7 @@ pub async fn drop_table(
 pub async fn recover_pending_drops(
     data_dir: &Path,
     native: &Arc<RwLock<Catalog>>,
-    sink: Option<&Arc<IcebergSink>>,
+    sink: &Arc<IcebergSink>,
 ) -> Result<usize> {
     let directory = data_dir.join("reader-pending-drops");
     if !directory.try_exists()? {
@@ -238,16 +232,9 @@ pub async fn recover_pending_drops(
             completed += 1;
             continue;
         }
-        if let Some(sink) = sink {
-            let gate = sink.maintenance_gate();
-            let _publication = gate.lock().await;
-            finish_shared(sink, &pending).await?;
-        } else {
-            ensure!(
-                pending.owned_uuid.is_none(),
-                "pending owned DROP requires configured sink before admission"
-            );
-        }
+        let gate = sink.maintenance_gate();
+        let _publication = gate.lock().await;
+        finish_shared(sink, &pending).await?;
         remove_pending(&path)?;
         completed += 1;
     }

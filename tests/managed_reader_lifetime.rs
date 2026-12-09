@@ -86,7 +86,7 @@ fn injected_query(clock: Arc<Clock>, duration: Duration) -> ManagedQuery {
         SessionContext::new_with_config(settings(duration).with_extension(Arc::clone(&lifetime)));
     ManagedQuery { ctx, lifetime }
 }
-fn native_context(
+async fn native_context(
     directory: &std::path::Path,
 ) -> Result<(SessionContext, Arc<rust_olap::schema_provider::OlapSchema>)> {
     let mut catalog = rust_olap::catalog::Catalog::load(directory)?;
@@ -103,7 +103,13 @@ fn native_context(
         None,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     ));
-    let ctx = SessionContext::new_with_config(settings(Duration::from_secs(30)));
+    let sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+        directory, None, "flaredb", None,
+    )
+    .await?;
+    let ctx = SessionContext::new_with_config(
+        settings(Duration::from_secs(30)).with_extension(Arc::new(sink)),
+    );
     ctx.catalog("datafusion")
         .context("default catalog missing")?
         .register_schema("public", native.clone())?;
@@ -113,7 +119,7 @@ fn native_context(
 #[tokio::test]
 async fn native_library_override_cannot_exceed_persisted_q() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let (ctx, _) = native_context(directory.path())?;
+    let (ctx, _) = native_context(directory.path()).await?;
     let query = ManagedQuery::begin(&ctx, Some(Duration::from_secs(60))).await?;
     let error = query.collect("SELECT * FROM items").await.unwrap_err();
     assert!(format!("{error:#}").contains("timeout"), "{error:#}");
@@ -133,7 +139,7 @@ async fn native_library_override_cannot_exceed_persisted_q() -> Result<()> {
 #[tokio::test]
 async fn managed_native_provider_owns_policy_in_plain_contexts() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let (_, native) = native_context(directory.path())?;
+    let (_, native) = native_context(directory.path()).await?;
     let provider = native
         .table("items")
         .await?

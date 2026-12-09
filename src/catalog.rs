@@ -410,6 +410,7 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
+    #[cfg(test)]
     pub(crate) const fn publication_revision(&self) -> u64 {
         self.publication_revision
     }
@@ -724,10 +725,6 @@ impl Catalog {
             );
         }
 
-        let tables_dir = data_dir.join("tables");
-        Self::cleanup_tmp_files(&tables_dir);
-        Self::validate_segments(&tables_dir, &mut tables);
-
         let catalog = Self {
             publication_allocator: 0,
             publication_uncertain: std::sync::atomic::AtomicBool::new(false),
@@ -737,128 +734,6 @@ impl Catalog {
         };
 
         Ok(catalog)
-    }
-
-    /// Clean up leftover `.tmp` files from incomplete flushes after a crash.
-    ///
-    /// Walks `{tables_dir}/{table}/{segment}/` looking for `*.tmp` files and
-    /// removes them. Non-`.tmp` files are left untouched.
-    fn cleanup_tmp_files(tables_dir: &Path) {
-        if tables_dir.is_dir()
-            && let Ok(table_entries) = std::fs::read_dir(tables_dir)
-        {
-            for table_entry in table_entries.flatten() {
-                if !table_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    continue;
-                }
-                let Ok(seg_entries) = std::fs::read_dir(table_entry.path()) else {
-                    continue;
-                };
-                for seg_entry in seg_entries.flatten() {
-                    if !seg_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        continue;
-                    }
-                    let Ok(file_entries) = std::fs::read_dir(seg_entry.path()) else {
-                        continue;
-                    };
-                    for file_entry in file_entries.flatten() {
-                        let path = file_entry.path();
-                        if path.extension().is_some_and(|ext| ext == "tmp") {
-                            eprintln!("Cleaning up incomplete flush artifact: {}", path.display());
-                            if let Err(e) = std::fs::remove_file(&path) {
-                                eprintln!("Warning: failed to remove {}: {e}", path.display());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Validate that every segment in the catalog has a readable Parquet file
-    /// on disk. Segments whose data files are missing or corrupt are removed
-    /// from the in-memory catalog and logged as warnings.
-    ///
-    /// This method only modifies the in-memory `tables` map — it does NOT
-    /// persist changes to disk.
-    fn validate_segments(tables_dir: &Path, tables: &mut HashMap<String, TableMetadata>) {
-        let mut total_segments: usize = 0;
-        let mut quarantined: usize = 0;
-
-        for (table_name, table_meta) in tables.iter_mut() {
-            let initial_count = table_meta.segments.len();
-            total_segments += initial_count;
-
-            table_meta.segments.retain(|segment| {
-                // Remote segments (S3/object-store) cannot be validated
-                // locally. Trust the catalog entry: if the segment was
-                // persisted with a `parquet_location`, it was successfully
-                // uploaded before the catalog write. We rely on `size_bytes`
-                // being correct (set from the Parquet file before upload).
-                if segment.parquet_location.is_some() {
-                    tracing::debug!(
-                        segment = %segment.id,
-                        table = %table_name,
-                        "skipping local validation for remote segment"
-                    );
-                    return true;
-                }
-
-                let parquet_path = tables_dir
-                    .join(table_name)
-                    .join(&segment.id)
-                    .join("data.parquet");
-
-                // Check 1: file must exist.
-                if !parquet_path.exists() {
-                    tracing::warn!(
-                        "Quarantining segment '{}' in table '{}': \
-                         data file missing at {}",
-                        segment.id,
-                        table_name,
-                        parquet_path.display()
-                    );
-                    return false;
-                }
-
-                // Check 2: file must be a readable Parquet file (valid footer).
-                match std::fs::File::open(&parquet_path) {
-                    Ok(file) => {
-                        match datafusion::parquet::file::reader::SerializedFileReader::new(file) {
-                            Ok(_) => true,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Quarantining segment '{}' in table '{}': \
-                                     corrupt parquet file at {}: {e}",
-                                    segment.id,
-                                    table_name,
-                                    parquet_path.display()
-                                );
-                                false
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Quarantining segment '{}' in table '{}': \
-                             failed to open data file at {}: {e}",
-                            segment.id,
-                            table_name,
-                            parquet_path.display()
-                        );
-                        false
-                    }
-                }
-            });
-
-            quarantined += initial_count - table_meta.segments.len();
-        }
-
-        let table_count = tables.len();
-        tracing::info!(
-            "Validated {total_segments} segments across {table_count} tables, \
-             quarantined {quarantined}"
-        );
     }
 
     /// Save the catalog to `{data_dir}/catalog.json` atomically.
@@ -1087,6 +962,20 @@ impl Catalog {
         }
 
         table.segments.push(segment);
+        Ok(())
+    }
+
+    /// Replace a table's whole segment list.
+    ///
+    /// Startup recovery installs the list Iceberg holds, in commit order. Does
+    /// NOT touch segment files on disk. Returns an error if the table does not
+    /// exist.
+    pub fn replace_segments(
+        &mut self,
+        table_name: &str,
+        segments: Vec<SegmentMetadata>,
+    ) -> Result<()> {
+        self.table_for_mutation(table_name)?.segments = segments;
         Ok(())
     }
 
@@ -1612,6 +1501,7 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation};
+    use crate::test_utils::write_valid_parquet;
     use chrono::TimeZone;
     use tempfile::TempDir;
 
@@ -4886,188 +4776,5 @@ mod tests {
             table.upsert_config().is_none(),
             "upsert_config should be None for old catalog format"
         );
-    }
-
-    // -- Segment validation on startup tests --
-
-    use crate::test_utils::write_valid_parquet;
-
-    /// Helper: set up a catalog.json with a table that has the given segment IDs.
-    fn write_catalog_with_segments(data_dir: &Path, table_name: &str, segment_ids: &[&str]) {
-        let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
-        catalog
-            .create_table(table_name, test_schema())
-            .expect("should create table");
-        for &seg_id in segment_ids {
-            catalog
-                .add_segment(table_name, test_segment(seg_id))
-                .expect("should add segment");
-        }
-        catalog.save().expect("should save catalog");
-    }
-
-    #[test]
-    fn validate_removes_segment_with_missing_parquet_file() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Create a catalog referencing segment "seg-missing" but do NOT create
-        // the parquet file on disk.
-        write_catalog_with_segments(data_dir, "events", &["seg-missing"]);
-
-        // Load the catalog — validation should quarantine the missing segment.
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert!(
-            table.segments().is_empty(),
-            "segment with missing parquet file should be quarantined"
-        );
-    }
-
-    #[test]
-    fn validate_removes_segment_with_corrupt_parquet_file() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Create a catalog referencing segment "seg-corrupt".
-        write_catalog_with_segments(data_dir, "events", &["seg-corrupt"]);
-
-        // Write invalid data to the parquet file path.
-        let parquet_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-corrupt")
-            .join("data.parquet");
-        std::fs::create_dir_all(parquet_path.parent().expect("should have parent"))
-            .expect("should create segment dir");
-        std::fs::write(&parquet_path, b"this is not a valid parquet file")
-            .expect("should write corrupt file");
-
-        // Load the catalog — validation should quarantine the corrupt segment.
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert!(
-            table.segments().is_empty(),
-            "segment with corrupt parquet file should be quarantined"
-        );
-    }
-
-    #[test]
-    fn validate_keeps_valid_segment() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Create a catalog referencing segment "seg-valid".
-        write_catalog_with_segments(data_dir, "events", &["seg-valid"]);
-
-        // Write a valid Parquet file at the expected path.
-        let parquet_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-valid")
-            .join("data.parquet");
-        write_valid_parquet(&parquet_path);
-
-        // Load the catalog — validation should keep the valid segment.
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.segments().len(),
-            1,
-            "valid segment should be retained"
-        );
-        assert_eq!(
-            table.segments()[0].id,
-            "seg-valid",
-            "retained segment should be seg-valid"
-        );
-    }
-
-    #[test]
-    fn validate_quarantines_bad_segments_keeps_good_ones() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Create a catalog with three segments: one valid, one missing, one corrupt.
-        write_catalog_with_segments(
-            data_dir,
-            "events",
-            &["seg-good", "seg-missing", "seg-corrupt"],
-        );
-
-        // Create valid parquet for seg-good.
-        let good_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-good")
-            .join("data.parquet");
-        write_valid_parquet(&good_path);
-
-        // Create corrupt parquet for seg-corrupt.
-        let corrupt_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-corrupt")
-            .join("data.parquet");
-        std::fs::create_dir_all(corrupt_path.parent().expect("should have parent"))
-            .expect("should create dir");
-        std::fs::write(&corrupt_path, b"not-parquet").expect("should write corrupt file");
-
-        // seg-missing has no file at all.
-
-        // Load the catalog — only seg-good should survive.
-        let catalog = Catalog::load(data_dir).expect("should load catalog");
-        let table = catalog.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.segments().len(),
-            1,
-            "only the valid segment should survive validation"
-        );
-        assert_eq!(
-            table.segments()[0].id,
-            "seg-good",
-            "surviving segment should be seg-good"
-        );
-    }
-
-    #[test]
-    fn load_cleans_up_orphaned_tmp_files() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Create a catalog with one table and one segment.
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-        catalog.save().expect("should save");
-
-        // Plant orphaned .tmp files in a segment directory.
-        let seg_dir = data_dir
-            .join("tables")
-            .join("events")
-            .join("fake_segment_01");
-        std::fs::create_dir_all(&seg_dir).expect("should create segment dir");
-
-        let tmp_parquet = seg_dir.join("data.parquet.tmp");
-        let tmp_index = seg_dir.join("startree.idx.tmp");
-        let real_file = seg_dir.join("data.parquet");
-
-        std::fs::write(&tmp_parquet, b"incomplete").expect("should write tmp parquet");
-        std::fs::write(&tmp_index, b"incomplete").expect("should write tmp index");
-        std::fs::write(&real_file, b"real data").expect("should write real file");
-
-        assert!(tmp_parquet.exists());
-        assert!(tmp_index.exists());
-
-        // Reload catalog — should clean up .tmp files.
-        let _catalog = Catalog::load(data_dir).expect("should load");
-
-        assert!(
-            !tmp_parquet.exists(),
-            "data.parquet.tmp should be cleaned up"
-        );
-        assert!(!tmp_index.exists(), "startree.idx.tmp should be cleaned up");
-        assert!(real_file.exists(), "non-.tmp files should not be removed");
     }
 }
