@@ -880,23 +880,34 @@ mod tests {
     }
 
     #[test]
-    fn type_coercion_float_truncated_to_int() {
-        let schema = make_schema(&[("count", DataType::Int32, false)]);
-
-        let messages: Vec<&[u8]> = vec![br#"{"count": 7.9}"#];
-
-        let (batch, errors) =
-            deserialize_json_batch(&messages, &schema).expect("should truncate float to int");
-
-        assert_eq!(errors, 0);
+    fn fractional_number_into_integer_column_is_a_per_row_error() {
+        // 7.9 into Int32 used to store 7. A fractional number is a wrongly
+        // typed value, so it is a per-row error; an integral float is fine.
+        let schema = make_schema(&[
+            ("i32_col", DataType::Int32, true),
+            ("u8_col", DataType::UInt8, true),
+        ]);
+        let messages: Vec<&[u8]> = vec![
+            br#"{"i32_col": 7.9, "u8_col": 1}"#,
+            br#"{"i32_col": -3.5, "u8_col": 1}"#,
+            br#"{"i32_col": 1, "u8_col": 0.5}"#,
+            br#"{"i32_col": 7.0, "u8_col": 255.0}"#,
+            br#"{"i32_col": 1e300, "u8_col": 1}"#,
+        ];
+        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
+        assert_eq!(errors, 4);
         assert_eq!(batch.num_rows(), 1);
-
-        let arr = batch
+        let i32s = batch
             .column(0)
             .as_any()
             .downcast_ref::<Int32Array>()
             .unwrap();
-        assert_eq!(arr.value(0), 7, "7.9 should truncate to 7");
+        let u8s = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!((i32s.value(0), u8s.value(0)), (7, 255));
     }
 
     #[test]
@@ -1305,24 +1316,6 @@ mod tests {
             (d64.value(0), d64.value(1)),
             (1_641_600_000_000, -2_208_988_800_000)
         );
-    }
-
-    #[test]
-    fn fractional_numbers_truncate_into_integers_but_must_then_fit() {
-        let schema = make_schema(&[("i8_col", DataType::Int8, true)]);
-        let messages: Vec<&[u8]> = vec![
-            br#"{"i8_col": 3.9}"#,
-            br#"{"i8_col": -3.9}"#,
-            br#"{"i8_col": 127.5}"#,
-            br#"{"i8_col": 128.0}"#,
-            br#"{"i8_col": 1e300}"#,
-        ];
-        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
-        assert_eq!(errors, 2);
-        let values = batch
-            .column(0)
-            .as_primitive::<datafusion::arrow::datatypes::Int8Type>();
-        assert_eq!(values.values().to_vec(), vec![3, -3, 127]);
     }
 
     #[test]
