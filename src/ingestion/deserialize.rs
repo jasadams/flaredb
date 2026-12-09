@@ -245,12 +245,11 @@ fn extract_json_value<'a>(
 // an Arrow null when the JSON field is missing/null.
 // ---------------------------------------------------------------------------
 
-/// The integer a JSON number denotes, if it fits `T`.
+/// The integer a JSON number denotes, if it is one and fits `T`.
 ///
-/// Integers must fit `T` exactly. A fractional number is truncated toward
-/// zero first (the established behaviour for floats sent to integer columns)
-/// and the truncated value must then fit `T`. Out-of-range values are
-/// `None`, never saturated.
+/// An integer must fit `T` exactly. A float is accepted only when it is a
+/// whole number (`5.0`) that fits; a fractional number (`3.9`) is a wrongly
+/// typed value, not a number to truncate. Nothing is saturated.
 fn json_int<T: TryFrom<i128>>(val: &Value) -> Option<T> {
     let Value::Number(n) = val else {
         return None;
@@ -260,7 +259,7 @@ fn json_int<T: TryFrom<i128>>(val: &Value) -> Option<T> {
     } else if let Some(u) = n.as_u64() {
         i128::from(u)
     } else {
-        let f = n.as_f64().filter(|f| f.is_finite())?;
+        let f = n.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0)?;
         // Beyond 2^100 no 64-bit column can hold the value; reject before the
         // saturating float-to-int cast could produce a wrong in-range number.
         if f.abs() >= 2f64.powi(100) {
@@ -268,18 +267,18 @@ fn json_int<T: TryFrom<i128>>(val: &Value) -> Option<T> {
         }
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "spec requires truncating float to int; magnitude checked above"
+            reason = "f is a whole number below 2^100, so the cast is exact"
         )]
         {
-            f.trunc() as i128
+            f as i128
         }
     };
     T::try_from(wide).ok()
 }
 
 /// A `Date64` value: epoch milliseconds that are a whole number of days.
-/// Arrow defines `Date64` that way and Parquet stores it as days, so a value
-/// with a time-of-day part would silently lose it on seal.
+/// The Arrow specification defines `Date64` as a whole number of days held
+/// in milliseconds, so a value with a time-of-day part is not a valid one.
 fn json_date64(val: &Value) -> Option<i64> {
     const DAY_MS: i64 = 86_400_000;
     json_int::<i64>(val).filter(|ms| ms % DAY_MS == 0)
