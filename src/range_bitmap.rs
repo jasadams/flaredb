@@ -206,11 +206,6 @@ impl std::fmt::Debug for RangeBitmap {
 }
 
 impl RangeBitmap {
-    // ─── Filename constant ───────────────────────────────────────────
-
-    /// Filename for the range index in a segment directory.
-    pub const RANGE_BITMAP_FILENAME: &'static str = "range.idx";
-
     // ─── Accessors ───────────────────────────────────────────────────
 
     /// Total number of rows in this index (including nulls).
