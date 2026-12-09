@@ -8,6 +8,42 @@ use datafusion::arrow::array::{Array, ArrayRef, make_array};
 use datafusion::arrow::datatypes::DataType;
 
 pub const CHUNK_ROWS: usize = 4096;
+
+/// Whether `data_type` is a fixed-width scalar the mutable segment stores:
+/// Boolean (bit-packed), the signed and unsigned integers, Float32/64,
+/// Date32/64 and Timestamp. The one list of types shared by the builders, the
+/// managed chunks and the capture sizing.
+pub(crate) const fn is_scalar_column_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+    )
+}
+
+/// Bytes of value storage for `rows` values of a scalar column type: one bit
+/// per Boolean, the type's own width for everything else (no widening).
+pub(crate) fn scalar_value_bytes(data_type: &DataType, rows: usize) -> Result<usize> {
+    debug_assert!(is_scalar_column_type(data_type));
+    match data_type.primitive_width() {
+        None => Ok(rows.div_ceil(8)),
+        Some(width) => rows
+            .checked_mul(width)
+            .context("scalar value bytes overflow"),
+    }
+}
 #[derive(Debug)]
 struct Chunk {
     values: OwnedMutableBytes,
@@ -50,11 +86,7 @@ impl Primitive {
                 .and_then(|count| count.checked_mul(std::mem::size_of::<Chunk>()))
                 .context("primitive directory overflow")?
         };
-        let values = if *data_type == DataType::Boolean {
-            CHUNK_ROWS / 8
-        } else {
-            CHUNK_ROWS * 8
-        };
+        let values = scalar_value_bytes(data_type, CHUNK_ROWS)?;
         count
             .checked_mul(values + CHUNK_ROWS / 8)
             .and_then(|bytes| bytes.checked_add(directory))
@@ -71,10 +103,7 @@ impl Primitive {
             });
         }
         ensure!(
-            matches!(
-                data_type,
-                DataType::Int64 | DataType::Float64 | DataType::Timestamp(_, _) | DataType::Boolean
-            ),
+            is_scalar_column_type(&data_type),
             "unsupported managed primitive {data_type}"
         );
         Ok(Self {
@@ -84,12 +113,13 @@ impl Primitive {
             list: None,
         })
     }
+    /// Bytes of value storage in one chunk.
     fn value_bytes(&self) -> usize {
-        if self.data_type == DataType::Boolean {
-            CHUNK_ROWS / 8
-        } else {
-            CHUNK_ROWS * 8
-        }
+        scalar_value_bytes(&self.data_type, CHUNK_ROWS).expect("chunk bytes fit usize")
+    }
+    /// Bytes per value; `None` for the bit-packed Boolean.
+    fn width(&self) -> Option<usize> {
+        self.data_type.primitive_width()
     }
     pub(crate) fn prepare(&self, source: &dyn Array) -> Result<PreparedPrimitive> {
         if let Some(list) = &self.list {
@@ -148,9 +178,13 @@ impl Primitive {
                     data.buffers()[0].as_slice()[source_index / 8] & (1 << (source_index % 8)) != 0;
                 bitmap_set(&mut chunk.values, target, value && valid);
             } else if valid {
-                let source_offset = (data.offset() + index) * 8;
-                chunk.values.as_mut_slice()[target * 8..(target + 1) * 8].copy_from_slice(
-                    &data.buffers()[0].as_slice()[source_offset..source_offset + 8],
+                let width = self
+                    .data_type
+                    .primitive_width()
+                    .expect("fixed-width scalar");
+                let source_offset = (data.offset() + index) * width;
+                chunk.values.as_mut_slice()[target * width..(target + 1) * width].copy_from_slice(
+                    &data.buffers()[0].as_slice()[source_offset..source_offset + width],
                 );
             }
             chunk.len += 1;
@@ -189,11 +223,7 @@ impl Primitive {
             .active
             .as_ref()
             .context("missing active primitive chunk")?;
-        let value_bytes = if self.data_type == DataType::Boolean {
-            chunk.len.div_ceil(8)
-        } else {
-            chunk.len * 8
-        };
+        let value_bytes = scalar_value_bytes(&self.data_type, chunk.len)?;
         Ok(make_array(
             ArrayData::builder(self.data_type.clone())
                 .len(chunk.len)
@@ -232,8 +262,9 @@ impl Primitive {
             let value = chunk.values.as_slice()[row / 8] & (1 << (row % 8)) != 0;
             bitmap_set(values, target, valid && value);
         } else if valid {
-            values.as_mut_slice()[target * 8..(target + 1) * 8]
-                .copy_from_slice(&chunk.values.as_slice()[row * 8..(row + 1) * 8]);
+            let width = self.width().expect("fixed-width scalar");
+            values.as_mut_slice()[target * width..(target + 1) * width]
+                .copy_from_slice(&chunk.values.as_slice()[row * width..(row + 1) * width]);
         }
     }
     pub(crate) fn truncate(&mut self, len: usize) {

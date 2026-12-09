@@ -17,8 +17,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, Int32Array,
-    Int64Array, Int64Builder, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder,
+    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float32Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder, UInt64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
@@ -28,7 +28,10 @@ use roaring::RoaringBitmap;
 use super::managed_backing::{Directory, array_tag_count, copy_array_tagged, copy_batch_tagged};
 use super::managed_dictionary::PreparedDictionary;
 use super::managed_list::ListSize;
-use super::managed_primitive::{CHUNK_ROWS, PreparedPrimitive, Primitive, PrimitiveTags};
+use super::managed_primitive::{
+    CHUNK_ROWS, PreparedPrimitive, Primitive, PrimitiveTags, is_scalar_column_type,
+    scalar_value_bytes,
+};
 use crate::ingestion::forward_index::DictColumn;
 use crate::memory_budget::{
     AllocationClass, AllocationTag, Budget, OwnedBytes, OwnedMutableBytes, Reservation,
@@ -290,55 +293,41 @@ use crate::segment_query::{
 const INITIAL_BUILDER_CAPACITY: usize = 4096;
 
 fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
-    use datafusion::arrow::array::{
-        TimestampMicrosecondBuilder, TimestampMillisecondBuilder, TimestampNanosecondBuilder,
-        TimestampSecondBuilder,
-    };
-    use datafusion::arrow::datatypes::TimeUnit;
     match dt {
-        DataType::Int64 => Ok(Box::new(Int64Builder::with_capacity(
-            INITIAL_BUILDER_CAPACITY,
-        ))),
-        DataType::Timestamp(TimeUnit::Second, _) => Ok(Box::new(
-            TimestampSecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
-        )),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok(Box::new(
-            TimestampMillisecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
-        )),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(Box::new(
-            TimestampMicrosecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
-        )),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(Box::new(
-            TimestampNanosecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
-        )),
-        DataType::Float64 => Ok(Box::new(Float64Builder::with_capacity(
-            INITIAL_BUILDER_CAPACITY,
-        ))),
         DataType::Utf8 => Ok(Box::new(StringDictionaryBuilder::<Int32Type>::new())),
-        DataType::Boolean => Ok(Box::new(BooleanBuilder::with_capacity(
-            INITIAL_BUILDER_CAPACITY,
-        ))),
         DataType::List(field) if field.data_type() == &DataType::Utf8 => Ok(Box::new(
             datafusion::arrow::array::ListBuilder::new(StringBuilder::new())
                 .with_field(field.clone()),
+        )),
+        // Every other supported type is a fixed-width scalar. Arrow's own
+        // factory returns the typed builder, so the column keeps its declared
+        // Arrow type (no widening).
+        scalar if is_scalar_column_type(scalar) => Ok(datafusion::arrow::array::make_builder(
+            scalar,
+            INITIAL_BUILDER_CAPACITY,
         )),
         other => bail!("unsupported column type for builder: {other}"),
     }
 }
 
-/// Copy values of a typed timestamp array into its matching builder.
-fn append_timestamp_values<T>(builder: &mut dyn ArrayBuilder, array: &dyn Array) -> Result<()>
+/// Copy the values of a primitive array into its matching typed builder.
+fn append_primitive_values<T>(builder: &mut dyn ArrayBuilder, array: &dyn Array) -> Result<()>
 where
-    T: datafusion::arrow::datatypes::ArrowTimestampType,
+    T: datafusion::arrow::datatypes::ArrowPrimitiveType,
 {
     let arr = array
         .as_any()
         .downcast_ref::<datafusion::arrow::array::PrimitiveArray<T>>()
-        .context("timestamp array type does not match its schema unit")?;
+        .with_context(|| format!("array type does not match its schema type {}", T::DATA_TYPE))?;
     let b = builder
         .as_any_mut()
         .downcast_mut::<datafusion::arrow::array::PrimitiveBuilder<T>>()
-        .context("timestamp builder type does not match its schema unit")?;
+        .with_context(|| {
+            format!(
+                "builder type does not match its schema type {}",
+                T::DATA_TYPE
+            )
+        })?;
     for i in 0..arr.len() {
         if arr.is_null(i) {
             b.append_null();
@@ -351,6 +340,11 @@ where
 
 #[allow(clippy::too_many_lines)]
 fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) -> Result<()> {
+    use datafusion::arrow::datatypes::{
+        Date32Type, Date64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int64Type, TimeUnit,
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
     match array.data_type() {
         DataType::List(field) if field.data_type() == &DataType::Utf8 => {
             let array = array
@@ -379,59 +373,29 @@ fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) ->
                 builder.append(array.is_valid(row));
             }
         }
-        DataType::Int64 => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .context("expected Int64Array")?;
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<Int64Builder>()
-                .context("expected Int64Builder")?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    b.append_null();
-                } else {
-                    b.append_value(arr.value(i));
-                }
-            }
+        DataType::Int8 => append_primitive_values::<Int8Type>(builder, array)?,
+        DataType::Int16 => append_primitive_values::<Int16Type>(builder, array)?,
+        DataType::Int32 => append_primitive_values::<Int32Type>(builder, array)?,
+        DataType::Int64 => append_primitive_values::<Int64Type>(builder, array)?,
+        DataType::UInt8 => append_primitive_values::<UInt8Type>(builder, array)?,
+        DataType::UInt16 => append_primitive_values::<UInt16Type>(builder, array)?,
+        DataType::UInt32 => append_primitive_values::<UInt32Type>(builder, array)?,
+        DataType::UInt64 => append_primitive_values::<UInt64Type>(builder, array)?,
+        DataType::Float32 => append_primitive_values::<Float32Type>(builder, array)?,
+        DataType::Float64 => append_primitive_values::<Float64Type>(builder, array)?,
+        DataType::Date32 => append_primitive_values::<Date32Type>(builder, array)?,
+        DataType::Date64 => append_primitive_values::<Date64Type>(builder, array)?,
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            append_primitive_values::<TimestampSecondType>(builder, array)?;
         }
-        DataType::Timestamp(unit, _) => {
-            use datafusion::arrow::datatypes::{
-                TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-                TimestampNanosecondType, TimestampSecondType,
-            };
-            match unit {
-                TimeUnit::Second => {
-                    append_timestamp_values::<TimestampSecondType>(builder, array)?;
-                }
-                TimeUnit::Millisecond => {
-                    append_timestamp_values::<TimestampMillisecondType>(builder, array)?;
-                }
-                TimeUnit::Microsecond => {
-                    append_timestamp_values::<TimestampMicrosecondType>(builder, array)?;
-                }
-                TimeUnit::Nanosecond => {
-                    append_timestamp_values::<TimestampNanosecondType>(builder, array)?;
-                }
-            }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            append_primitive_values::<TimestampMillisecondType>(builder, array)?;
         }
-        DataType::Float64 => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .context("expected Float64Array")?;
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<Float64Builder>()
-                .context("expected Float64Builder")?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    b.append_null();
-                } else {
-                    b.append_value(arr.value(i));
-                }
-            }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            append_primitive_values::<TimestampMicrosecondType>(builder, array)?;
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            append_primitive_values::<TimestampNanosecondType>(builder, array)?;
         }
         DataType::Utf8 => {
             let arr = array
@@ -494,16 +458,57 @@ fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) ->
 /// millisecond truncation can only WIDEN the range — pruning stays sound.
 /// Returns `None` for types without stats support (e.g. Boolean) and for
 /// all-null arrays; absent stats simply never prune.
+fn int_min_max<T>(array: &dyn Array) -> Option<(ColumnStatValue, ColumnStatValue)>
+where
+    T: datafusion::arrow::datatypes::ArrowPrimitiveType,
+    T::Native: Into<i64> + datafusion::arrow::datatypes::ArrowNativeType,
+    T::Native: PartialOrd,
+{
+    let arr = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::PrimitiveArray<T>>()?;
+    let min = datafusion::arrow::compute::min(arr)?;
+    let max = datafusion::arrow::compute::max(arr)?;
+    Some((
+        ColumnStatValue::Int64(min.into()),
+        ColumnStatValue::Int64(max.into()),
+    ))
+}
+
 fn array_min_max(array: &dyn Array) -> Option<(ColumnStatValue, ColumnStatValue)> {
     use datafusion::arrow::compute;
     use datafusion::arrow::datatypes::TimeUnit;
 
     match array.data_type() {
-        DataType::Int64 => {
-            let arr = array.as_any().downcast_ref::<Int64Array>()?;
+        // Every integer type up to Int64, and Date32 (days) / Date64 (epoch
+        // milliseconds), keep their raw value as an `Int64` stat: the form the
+        // Parquet statistics use and the form predicate bounds are parsed in.
+        DataType::Int8 => int_min_max::<datafusion::arrow::datatypes::Int8Type>(array),
+        DataType::Int16 => int_min_max::<datafusion::arrow::datatypes::Int16Type>(array),
+        DataType::Int32 => int_min_max::<datafusion::arrow::datatypes::Int32Type>(array),
+        DataType::Int64 => int_min_max::<datafusion::arrow::datatypes::Int64Type>(array),
+        DataType::UInt8 => int_min_max::<datafusion::arrow::datatypes::UInt8Type>(array),
+        DataType::UInt16 => int_min_max::<datafusion::arrow::datatypes::UInt16Type>(array),
+        DataType::UInt32 => int_min_max::<datafusion::arrow::datatypes::UInt32Type>(array),
+        DataType::Date32 => int_min_max::<datafusion::arrow::datatypes::Date32Type>(array),
+        DataType::Date64 => int_min_max::<datafusion::arrow::datatypes::Date64Type>(array),
+        // Values above `i64::MAX` have no `Int64` form (see `ColumnStatValue`).
+        DataType::UInt64 => {
+            let arr = array.as_any().downcast_ref::<UInt64Array>()?;
             Some((
-                ColumnStatValue::Int64(compute::min(arr)?),
-                ColumnStatValue::Int64(compute::max(arr)?),
+                ColumnStatValue::UInt64(compute::min(arr)?),
+                ColumnStatValue::UInt64(compute::max(arr)?),
+            ))
+        }
+        DataType::Float32 => {
+            // A predicate bound is parsed as an f64 but compared to the column
+            // in f32, so it can land up to half an f32 step away from the
+            // stored value. Widening the range by one step each way keeps
+            // pruning sound; it can only keep more segments.
+            let arr = array.as_any().downcast_ref::<Float32Array>()?;
+            Some((
+                ColumnStatValue::Double(f64::from(compute::min(arr)?.next_down())),
+                ColumnStatValue::Double(f64::from(compute::max(arr)?.next_up())),
             ))
         }
         DataType::Timestamp(unit, _) => {
@@ -945,11 +950,7 @@ impl SegmentBuffer {
             }
             let values = match *source {
                 ColSource::Primitive(index) => {
-                    if self.ns_schema.field(index).data_type() == &DataType::Boolean {
-                        rows.div_ceil(8)
-                    } else {
-                        rows.checked_mul(8).context("capture values overflow")?
-                    }
+                    scalar_value_bytes(self.ns_schema.field(index).data_type(), rows)?
                 }
                 ColSource::Dict(index) => strings[index],
             };
@@ -1334,13 +1335,7 @@ impl SegmentBuffer {
                 }
                 let value_bytes = match *source {
                     ColSource::Dict(index) => self.expanded_strings[index],
-                    ColSource::Primitive(_) if datatype == &DataType::Boolean => {
-                        plan.rows.div_ceil(8)
-                    }
-                    ColSource::Primitive(_) => plan
-                        .rows
-                        .checked_mul(8)
-                        .context("capture values overflow")?,
+                    ColSource::Primitive(_) => scalar_value_bytes(datatype, plan.rows)?,
                 };
                 column.values = Some(Self::allocate_capture(&mut credit, value_bytes)?);
                 column.nulls = Some(Self::allocate_capture(&mut credit, plan.rows.div_ceil(8))?);
@@ -1523,7 +1518,7 @@ impl SegmentBuffer {
                 ColSource::Primitive(index) => self.write_capture_primitive(
                     index,
                     (row, target),
-                    datatype == &DataType::Boolean,
+                    datatype,
                     values,
                     nulls,
                     &mut cursor,
@@ -1538,7 +1533,7 @@ impl SegmentBuffer {
         &self,
         index: usize,
         position: (usize, usize),
-        boolean: bool,
+        datatype: &DataType,
         values: &mut crate::memory_budget::OwnedMutableBytes,
         nulls: &mut crate::memory_budget::OwnedMutableBytes,
         cursor: &mut (usize, usize),
@@ -1556,12 +1551,16 @@ impl SegmentBuffer {
             let valid = array.is_valid(local);
             bitmap_set(nulls, target, valid);
             let data = array.to_data();
-            if boolean {
+            if let Some(width) = datatype.primitive_width() {
+                if valid {
+                    let local = data.offset() + local;
+                    values.as_mut_slice()[target * width..(target + 1) * width].copy_from_slice(
+                        &data.buffers()[0].as_slice()[local * width..(local + 1) * width],
+                    );
+                }
+            } else {
                 let value = data.buffers()[0].as_slice()[local / 8] & (1 << (local % 8)) != 0;
                 bitmap_set(values, target, valid && value);
-            } else if valid {
-                values.as_mut_slice()[target * 8..(target + 1) * 8]
-                    .copy_from_slice(&data.buffers()[0].as_slice()[local * 8..(local + 1) * 8]);
             }
             return;
         }
@@ -2356,16 +2355,11 @@ impl MutableSegment {
             .iter()
             .map(|field| match field.data_type() {
                 DataType::Utf8 => Ok(Arc::new(StringArray::from(vec![Some("")])) as ArrayRef),
-                DataType::Int64 => Ok(Arc::new(Int64Array::from(vec![Some(0)])) as ArrayRef),
-                DataType::Float64 => Ok(Arc::new(Float64Array::from(vec![Some(0.0)])) as ArrayRef),
-                DataType::Boolean => Ok(Arc::new(datafusion::arrow::array::BooleanArray::from(
-                    vec![Some(false)],
-                )) as ArrayRef),
-                DataType::Timestamp(_, _) => datafusion::arrow::compute::cast(
-                    &Int64Array::from(vec![Some(0)]),
-                    field.data_type(),
-                )
-                .map_err(Into::into),
+                // A zero of the column's own type (Boolean: false).
+                scalar if is_scalar_column_type(scalar) => {
+                    datafusion::arrow::compute::cast(&Int64Array::from(vec![Some(0)]), scalar)
+                        .map_err(Into::into)
+                }
                 DataType::List(field) if field.data_type() == &DataType::Utf8 => {
                     let child = Arc::new(StringArray::from(Vec::<Option<&str>>::new())) as ArrayRef;
                     let array = datafusion::arrow::array::ListArray::try_new(
@@ -7496,5 +7490,269 @@ mod managed_tests {
         );
         drop((snapshot, segment));
         assert_eq!(used(&budget), 0);
+    }
+}
+
+#[cfg(test)]
+mod scalar_type_tests {
+    //! FLA-221: every integer, unsigned, float and date type is buffered with
+    //! its declared Arrow type, including type extremes and NULLs, on both the
+    //! unmanaged and the memory-managed storage paths.
+    use super::*;
+    use crate::memory_budget::{Group, MemoryBudgets};
+    use crate::memory_config::{
+        DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
+        ValueSources, resolve_profile,
+    };
+    use datafusion::arrow::array::{
+        Date32Array, Date64Array, Int8Array, Int16Array, UInt8Array, UInt16Array, UInt32Array,
+    };
+
+    fn budgets(limit: usize) -> MemoryBudgets {
+        let profile = resolve_profile(&ResolveInput {
+            envelope: NodeEnvelope {
+                explicit: ValueSources::fixed(limit * 6),
+                ..NodeEnvelope::default()
+            },
+            headroom: ValueSources::fixed(0),
+            role: RuntimeRole::Writer,
+            registrations: std::array::from_fn(|index| {
+                Some(Registration {
+                    group: Group::ALL[index],
+                    state: RegistrationState::Managed {
+                        default: Some(DefaultCap::Fixed(limit)),
+                        minimum: 1,
+                    },
+                })
+            }),
+            overrides: std::array::from_fn(|_| ValueSources::default()),
+        })
+        .unwrap();
+        MemoryBudgets::new(&profile)
+    }
+
+    /// One column of `rows` rows cycling through `[low, high, NULL, other]`.
+    fn cycle<A: From<Vec<Option<N>>>, N: Copy>(pattern: [Option<N>; 4], rows: usize) -> ArrayRef
+    where
+        A: Array + 'static,
+    {
+        Arc::new(A::from(
+            (0..rows).map(|i| pattern[i % 4]).collect::<Vec<_>>(),
+        ))
+    }
+
+    /// (name, array, expected (min, max) stat) for every supported scalar
+    /// type, built from `rows` rows.
+    fn columns(
+        rows: usize,
+    ) -> Vec<(
+        &'static str,
+        ArrayRef,
+        Option<(ColumnStatValue, ColumnStatValue)>,
+    )> {
+        let int =
+            |min: i64, max: i64| Some((ColumnStatValue::Int64(min), ColumnStatValue::Int64(max)));
+        vec![
+            (
+                "i8",
+                cycle::<Int8Array, _>([Some(i8::MIN), Some(i8::MAX), None, Some(-1)], rows),
+                int(i64::from(i8::MIN), i64::from(i8::MAX)),
+            ),
+            (
+                "i16",
+                cycle::<Int16Array, _>([Some(i16::MIN), Some(i16::MAX), None, Some(-1)], rows),
+                int(i64::from(i16::MIN), i64::from(i16::MAX)),
+            ),
+            (
+                "i32",
+                cycle::<Int32Array, _>([Some(i32::MIN), Some(i32::MAX), None, Some(-1)], rows),
+                int(i64::from(i32::MIN), i64::from(i32::MAX)),
+            ),
+            (
+                "i64",
+                cycle::<Int64Array, _>([Some(i64::MIN), Some(i64::MAX), None, Some(-1)], rows),
+                int(i64::MIN, i64::MAX),
+            ),
+            (
+                "u8",
+                cycle::<UInt8Array, _>([Some(0), Some(u8::MAX), None, Some(1)], rows),
+                int(0, i64::from(u8::MAX)),
+            ),
+            (
+                "u16",
+                cycle::<UInt16Array, _>([Some(0), Some(u16::MAX), None, Some(1)], rows),
+                int(0, i64::from(u16::MAX)),
+            ),
+            (
+                "u32",
+                cycle::<UInt32Array, _>([Some(0), Some(u32::MAX), None, Some(1)], rows),
+                int(0, i64::from(u32::MAX)),
+            ),
+            (
+                // Above i64::MAX: must not wrap to a negative stat.
+                "u64",
+                cycle::<UInt64Array, _>(
+                    [Some(0), Some(u64::MAX), None, Some(i64::MAX as u64 + 1)],
+                    rows,
+                ),
+                Some((
+                    ColumnStatValue::UInt64(0),
+                    ColumnStatValue::UInt64(u64::MAX),
+                )),
+            ),
+            (
+                "f32",
+                cycle::<Float32Array, _>([Some(f32::MIN), Some(f32::MAX), None, Some(-0.5)], rows),
+                None,
+            ),
+            (
+                "f64",
+                cycle::<Float64Array, _>([Some(f64::MIN), Some(f64::MAX), None, Some(-0.5)], rows),
+                Some((
+                    ColumnStatValue::Double(f64::MIN),
+                    ColumnStatValue::Double(f64::MAX),
+                )),
+            ),
+            (
+                // 1900-01-01 is before the epoch.
+                "d32",
+                cycle::<Date32Array, _>([Some(-25_567), Some(i32::MAX), None, Some(0)], rows),
+                int(-25_567, i64::from(i32::MAX)),
+            ),
+            (
+                "d64",
+                cycle::<Date64Array, _>(
+                    [Some(-2_208_988_800_000), Some(i64::MAX), None, Some(0)],
+                    rows,
+                ),
+                int(-2_208_988_800_000, i64::MAX),
+            ),
+        ]
+    }
+
+    /// A segment on the managed or unmanaged path; the returned budgets must
+    /// outlive it.
+    fn segment(schema: &SchemaRef, managed: bool) -> (MutableSegment, Option<MemoryBudgets>) {
+        if managed {
+            let budgets = budgets(8 * 1024 * 1024);
+            let budget = budgets.budget(Group::Ingestion).unwrap();
+            let segment =
+                MutableSegment::new_managed(Arc::clone(schema), 0, 0, budget, false).unwrap();
+            (segment, Some(budgets))
+        } else {
+            (MutableSegment::new(Arc::clone(schema), 0, 0), None)
+        }
+    }
+
+    #[test]
+    fn every_scalar_type_round_trips_with_its_declared_type() {
+        // CHUNK_ROWS + 5 crosses a managed chunk boundary.
+        let rows = CHUNK_ROWS + 5;
+        for managed in [false, true] {
+            let columns = columns(rows);
+            let schema = Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|(name, array, _)| Field::new(*name, array.data_type().clone(), true))
+                    .collect::<Vec<_>>(),
+            ));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                columns
+                    .iter()
+                    .map(|(_, array, _)| Arc::clone(array))
+                    .collect(),
+            )
+            .unwrap();
+            let (segment, _budgets) = segment(&schema, managed);
+            segment.append(batch.clone(), 0).unwrap();
+            assert_eq!(segment.num_rows(), rows);
+
+            let snapshot = segment.snapshot().unwrap();
+            let out = datafusion::arrow::compute::concat_batches(&snapshot[0].schema(), &snapshot)
+                .unwrap();
+            for (index, (name, array, _)) in columns.iter().enumerate() {
+                assert_eq!(
+                    out.column(index).data_type(),
+                    array.data_type(),
+                    "{name} (managed={managed}) keeps its declared Arrow type"
+                );
+                assert_eq!(
+                    out.column(index).as_ref(),
+                    array.as_ref(),
+                    "{name} (managed={managed}) values and NULLs round-trip"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_scalar_type_records_min_max_stats() {
+        for managed in [false, true] {
+            let columns = columns(8);
+            let schema = Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|(name, array, _)| Field::new(*name, array.data_type().clone(), true))
+                    .collect::<Vec<_>>(),
+            ));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                columns
+                    .iter()
+                    .map(|(_, array, _)| Arc::clone(array))
+                    .collect(),
+            )
+            .unwrap();
+            let (segment, _budgets) = segment(&schema, managed);
+            segment.append(batch, 0).unwrap();
+            let buffer = segment.buffer.read().unwrap();
+            for (name, _, expected) in &columns {
+                let stats = &buffer.stats[name];
+                match expected {
+                    Some((min, max)) => {
+                        assert_eq!(&stats.min, min, "{name} min (managed={managed})");
+                        assert_eq!(&stats.max, max, "{name} max (managed={managed})");
+                    }
+                    None => {
+                        // Float32: the range covers the data and is widened by
+                        // one f32 step so a predicate bound parsed as f64 can
+                        // never be pruned wrongly.
+                        assert!(stats.min <= ColumnStatValue::Double(f64::from(f32::MIN)));
+                        assert!(stats.max >= ColumnStatValue::Double(f64::from(f32::MAX)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_null_columns_have_no_stats_and_keep_their_type() {
+        for managed in [false, true] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("i16", DataType::Int16, true),
+                Field::new("d32", DataType::Date32, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int16Array::from(vec![None, None])),
+                    Arc::new(Date32Array::from(vec![None, None])),
+                ],
+            )
+            .unwrap();
+            let (segment, _budgets) = segment(&schema, managed);
+            segment.append(batch.clone(), 0).unwrap();
+            let snapshot = segment.snapshot().unwrap();
+            assert_eq!(snapshot[0].columns()[0].as_ref(), batch.column(0).as_ref());
+            assert_eq!(snapshot[0].columns()[1].as_ref(), batch.column(1).as_ref());
+            assert!(segment.buffer.read().unwrap().stats.get("i16").is_none());
+        }
+    }
+
+    #[test]
+    fn unsupported_type_is_rejected_not_dropped() {
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Binary, true)]));
+        assert!(SegmentBuffer::new(&schema).is_err());
     }
 }
