@@ -4818,7 +4818,7 @@ mod tests {
         let config = UpsertConfig {
             mode: crate::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned(), "name".to_owned()],
-            comparison_column: Some("updated_at".to_owned()),
+            comparison_column: None,
             max_entries: None,
         };
 

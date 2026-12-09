@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, bail};
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use serde::{Deserialize, Serialize};
 
 /// Upsert mode for a table.
@@ -30,9 +30,10 @@ pub struct UpsertConfig {
     /// required. All columns must exist in the table schema.
     pub primary_key_columns: Vec<String>,
 
-    /// Optional column used to determine which record is "newer" when two
-    /// records share the same primary key. The record with the higher
-    /// comparison value wins. If `None`, last-writer-wins (arrival order).
+    /// Reserved for choosing the "newer" record by a column value. Not supported
+    /// yet: [`UpsertConfig::validate`] refuses a config that sets it, because a
+    /// repeated primary key is always resolved by arrival order (last writer
+    /// wins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_column: Option<String>,
 
@@ -44,32 +45,15 @@ pub struct UpsertConfig {
     pub max_entries: Option<usize>,
 }
 
-const fn is_ordered_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-    )
-}
-
 impl UpsertConfig {
     /// Validate this config against the table's Arrow schema.
     ///
     /// Checks that:
     /// - At least one primary key column is specified
     /// - All primary key columns exist in the schema
-    /// - The comparison column (if set) exists and has an ordered type
+    /// - No comparison column is set: the engine resolves a repeated key by
+    ///   arrival order only, so a configuration that asks for anything else is
+    ///   refused rather than accepted and ignored
     pub fn validate(&self, schema: &SchemaRef) -> Result<()> {
         if self.primary_key_columns.is_empty() {
             bail!("upsert config must specify at least one primary key column");
@@ -85,18 +69,8 @@ impl UpsertConfig {
             }
         }
 
-        if let Some(ref cmp_col) = self.comparison_column {
-            let field = schema.field_with_name(cmp_col).map_err(|_| {
-                anyhow::anyhow!("comparison column '{cmp_col}' does not exist in the table schema")
-            })?;
-
-            if !is_ordered_type(field.data_type()) {
-                bail!(
-                    "comparison column '{cmp_col}' has non-ordered type {} \
-                     (must be numeric, date, or timestamp)",
-                    field.data_type()
-                );
-            }
+        if self.comparison_column.is_some() {
+            bail!("comparison_column is not supported yet: the record that arrives last wins");
         }
 
         Ok(())
@@ -125,7 +99,7 @@ pub fn new_pk_index_registry() -> PkIndexRegistry {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::{Field, Schema, TimeUnit};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
     use super::*;
 
@@ -147,7 +121,7 @@ mod tests {
         UpsertConfig {
             mode: UpsertMode::Full,
             primary_key_columns: vec!["tenant_id".to_owned(), "canonical_id".to_owned()],
-            comparison_column: Some("updated_at".to_owned()),
+            comparison_column: None,
             max_entries: None,
         }
     }
@@ -200,41 +174,21 @@ mod tests {
     }
 
     #[test]
-    fn nonexistent_comparison_column_rejected() {
+    fn comparison_column_is_refused_not_ignored() {
         let schema = test_schema();
-        let config = UpsertConfig {
-            mode: UpsertMode::Full,
-            primary_key_columns: vec!["tenant_id".to_owned()],
-            comparison_column: Some("no_such_col".to_owned()),
-            max_entries: None,
-        };
-        let err = config.validate(&schema).unwrap_err().to_string();
-        assert!(err.contains("'no_such_col' does not exist"), "got: {err}");
-    }
-
-    #[test]
-    fn non_ordered_comparison_column_rejected() {
-        let schema = test_schema();
-        let config = UpsertConfig {
-            mode: UpsertMode::Full,
-            primary_key_columns: vec!["tenant_id".to_owned()],
-            comparison_column: Some("name".to_owned()),
-            max_entries: None,
-        };
-        let err = config.validate(&schema).unwrap_err().to_string();
-        assert!(err.contains("non-ordered type"), "got: {err}");
-    }
-
-    #[test]
-    fn numeric_comparison_column_accepted() {
-        let schema = test_schema();
-        let config = UpsertConfig {
-            mode: UpsertMode::Full,
-            primary_key_columns: vec!["tenant_id".to_owned()],
-            comparison_column: Some("age".to_owned()),
-            max_entries: None,
-        };
-        config.validate(&schema).expect("Int32 should be accepted");
+        for column in ["updated_at", "age", "name", "no_such_col"] {
+            let config = UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["tenant_id".to_owned()],
+                comparison_column: Some(column.to_owned()),
+                max_entries: None,
+            };
+            let err = config.validate(&schema).unwrap_err().to_string();
+            assert!(
+                err.contains("comparison_column is not supported yet"),
+                "got: {err}"
+            );
+        }
     }
 
     #[test]
