@@ -541,7 +541,7 @@ fn for_each_int_key(array: &dyn Array, mut visit: impl FnMut(Option<i64>)) -> Re
         DataType::UInt16 => visit_primitive!(UInt16Type, i64::from),
         DataType::UInt32 => visit_primitive!(UInt32Type, i64::from),
         DataType::UInt64 => {
-            visit_primitive!(UInt64Type, |v: u64| (v ^ U64_ORDER_BIT).cast_signed())
+            visit_primitive!(UInt64Type, |v: u64| (v ^ U64_ORDER_BIT).cast_signed());
         }
         DataType::Date32 => visit_primitive!(Date32Type, i64::from),
         DataType::Date64 => visit_primitive!(Date64Type, |v| v),
@@ -717,20 +717,19 @@ fn encode_column(
                     }
                 },
                 Some(key) => {
-                    match sorted
+                    if let Some(id) = sorted
                         .binary_search(&key)
                         .ok()
                         .and_then(|id| i32::try_from(id).ok())
                     {
-                        Some(id) => builder.append_value(id),
-                        None => {
-                            error.get_or_insert_with(|| {
-                                anyhow::anyhow!(
-                                    "value not found in dictionary for column '{column_name}'"
-                                )
-                            });
-                            builder.append_null();
-                        }
+                        builder.append_value(id);
+                    } else {
+                        error.get_or_insert_with(|| {
+                            anyhow::anyhow!(
+                                "value not found in dictionary for column '{column_name}'"
+                            )
+                        });
+                        builder.append_null();
                     }
                 }
             })?;
