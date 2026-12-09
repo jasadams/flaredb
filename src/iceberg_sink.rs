@@ -117,7 +117,7 @@ pub struct CommittedDataFile {
     pub size_bytes: u64,
 }
 
-/// One immutable Iceberg metadata generation captured for recovery or hydration.
+/// One immutable Iceberg metadata generation captured for recovery.
 ///
 /// Files, configuration and offsets are resolved from the same loaded table.
 /// Data files are ordered by their append ancestry, oldest first. This owned
@@ -131,7 +131,6 @@ pub struct CommittedSnapshot {
     pub watermark: Option<OffsetWatermark>,
     pub schema: SchemaRef,
     pub upsert_config: Option<UpsertConfig>,
-    pub star_tree_config: Option<StarTreeConfig>,
 }
 
 /// Reconstructed storage state; installing it into a live provider belongs to
@@ -670,10 +669,6 @@ impl IcebergSink {
             .get(PROP_UPSERT_CONFIG)
             .map(|json| serde_json::from_str(json).context("decode committed upsert config"))
             .transpose()?;
-        let star_tree_config = properties
-            .get(PROP_STAR_TREE_CONFIG)
-            .map(|json| serde_json::from_str(json).context("decode committed star-tree config"))
-            .transpose()?;
         Ok(Some(CommittedSnapshot {
             snapshot_id: captured.metadata().current_snapshot_id(),
             schema: declared_arrow_schema(&captured)?,
@@ -681,7 +676,6 @@ impl IcebergSink {
             data_files,
             watermark,
             upsert_config,
-            star_tree_config,
         }))
     }
 

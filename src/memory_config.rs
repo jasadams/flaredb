@@ -789,9 +789,9 @@ mod tests {
     #[test]
     fn defaults_run_once_even_when_overridden() {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        fn default(role: RuntimeRole, envelope: usize) -> Result<usize, ConfigError> {
+        fn default(_role: RuntimeRole, envelope: usize) -> Result<usize, ConfigError> {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(envelope / if role == RuntimeRole::Writer { 4 } else { 8 })
+            Ok(envelope / 4)
         }
         let mut input = context_fixture();
         input.registrations[0] = Some(Registration {

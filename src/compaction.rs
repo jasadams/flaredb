@@ -566,7 +566,7 @@ impl BackgroundCompactionTask {
 
         let handle = tokio::spawn(async move {
             // Startup never deletes unknown objects. A restart does not drain
-            // independent replicas; durable replay always starts a full hold.
+            // independent readers; durable replay always starts a full hold.
 
             loop {
                 if shutdown.load(Ordering::Relaxed) {
