@@ -147,7 +147,8 @@ fn can_coerce(val: &Value, dt: &DataType) -> bool {
         DataType::Int8 => coerce_int::<i8>(val),
         DataType::Int16 => coerce_int::<i16>(val),
         DataType::Int32 | DataType::Date32 => coerce_int::<i32>(val),
-        DataType::Int64 | DataType::Date64 => coerce_int::<i64>(val),
+        DataType::Int64 => coerce_int::<i64>(val),
+        DataType::Date64 => json_date64(val).is_some(),
         DataType::UInt8 => coerce_int::<u8>(val),
         DataType::UInt16 => coerce_int::<u16>(val),
         DataType::UInt32 => coerce_int::<u32>(val),
@@ -270,6 +271,14 @@ fn json_int<T: TryFrom<i128>>(val: &Value) -> Option<T> {
     T::try_from(wide).ok()
 }
 
+/// A `Date64` value: epoch milliseconds that are a whole number of days.
+/// Arrow defines `Date64` that way and Parquet stores it as days, so a value
+/// with a time-of-day part would silently lose it on seal.
+fn json_date64(val: &Value) -> Option<i64> {
+    const DAY_MS: i64 = 86_400_000;
+    json_int::<i64>(val).filter(|ms| ms % DAY_MS == 0)
+}
+
 fn coerce_int<T: TryFrom<i128>>(val: &Value) -> bool {
     json_int::<T>(val).is_some()
 }
@@ -308,9 +317,8 @@ build_int_column!(build_uint8_column, UInt8Builder, u8);
 build_int_column!(build_uint16_column, UInt16Builder, u16);
 build_int_column!(build_uint32_column, UInt32Builder, u32);
 build_int_column!(build_uint64_column, UInt64Builder, u64);
-// Date32 is days and Date64 is milliseconds since the epoch, as integers.
+// Date32 is days since the epoch, as an integer.
 build_int_column!(build_date32_column, Date32Builder, i32);
-build_int_column!(build_date64_column, Date64Builder, i64);
 
 /// Parse a timestamp string to epoch milliseconds.
 ///
@@ -372,6 +380,27 @@ fn build_timestamp_millis_column(
                 }
             }
             _ => builder.append_null(),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn build_date64_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> Result<ArrayRef> {
+    let mut builder = Date64Builder::with_capacity(capacity);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(value) => builder.append_value(
+                json_date64(value).context("JSON value is not a whole number of days in ms")?,
+            ),
+            None => builder.append_null(),
         }
     }
     Ok(Arc::new(builder.finish()))
@@ -1249,14 +1278,15 @@ mod tests {
             br#"{"d32": 19000, "d64": 1641600000000}"#,
             br#"{"d32": -25567, "d64": -2208988800000}"#,
             br#"{"d32": null}"#,
-            br#"{"d32": "2022-01-01", "d64": 1}"#,
+            br#"{"d32": "2022-01-01", "d64": 0}"#,
             br#"{"d32": 1, "d64": "2022-01-01"}"#,
-            br#"{"d32": 3000000000, "d64": 1}"#,
+            br#"{"d32": 3000000000, "d64": 0}"#,
+            br#"{"d32": 1, "d64": 86400001}"#,
         ];
         let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
         assert_eq!(
-            errors, 3,
-            "string into either date and an out-of-range Date32"
+            errors, 4,
+            "string into either date, out-of-range Date32, Date64 with a time part"
         );
         assert_eq!(batch.num_rows(), 3);
         assert_eq!(batch.column(0).data_type(), &DataType::Date32);

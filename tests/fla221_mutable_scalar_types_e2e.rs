@@ -282,10 +282,11 @@ fn a_value_that_does_not_fit_its_column_skips_only_that_row() {
         bad("ucount", json!(-1)),
         bad("day", json!("2022-01-01")),
         bad("huge", json!(-1)),
+        bad("day64", json!(86_400_001)),
         message(2),
     ];
     let refs: Vec<&[u8]> = messages.iter().map(Vec::as_slice).collect();
     let (batch, errors) = deserialize_json_batch(&refs, &schema()).unwrap();
-    assert_eq!(errors, 4);
+    assert_eq!(errors, 5);
     assert_eq!(batch.num_rows(), 2);
 }
