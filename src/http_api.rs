@@ -451,7 +451,7 @@ async fn health_check(
     State(state): State<AppState>,
 ) -> Result<Json<HealthResponse>, (StatusCode, Json<serde_json::Value>)> {
     // /health is a liveness probe and MUST stay responsive even when the
-    // catalog write lock is contended (flush/compaction). Blocking on
+    // catalog write lock is contended (flush). Blocking on
     // `catalog.read()` would queue this handler behind a pending writer, so a
     // slow query holding read locks could wedge /health entirely (FLA-108
     // bug #3). Use a bounded non-blocking `try_read` instead: the segment count
@@ -638,7 +638,7 @@ async fn query_sql(
         Err(QueryError::Execution(e)) => {
             // Surface execution failures at ERROR with the SQL + underlying cause
             // — these are the 500s. Before FLA-117 this arm was silent, so a
-            // compaction-induced Parquet range/decode fault produced an opaque
+            // Parquet range/decode fault produced an opaque
             // 500 with no server-side breadcrumb.
             tracing::error!(sql = %req.sql, error = %e, "SQL execution failed (HTTP 500)");
             (

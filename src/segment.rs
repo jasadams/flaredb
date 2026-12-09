@@ -391,7 +391,6 @@ pub async fn write_segment(
         index_config_hash: None,
         index_size_bytes: None,
         indexed_at: None,
-        invalid_row_count: None,
         inverted_index_hash: None,
         bloom_filter_hash: None,
         range_index_hash: None,

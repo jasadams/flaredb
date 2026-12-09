@@ -32,13 +32,13 @@ pub struct TableHealth {
 /// and read by the health endpoint.
 pub type HealthRegistry = Arc<RwLock<HashMap<String, TableHealth>>>;
 
-/// Health snapshot for a single background task (indexer, retention, compaction).
+/// Health snapshot for a single background task (indexer, ingestion).
 ///
 /// Written by the task monitor spawned in `main.rs` and read by the `/health`
 /// endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct BackgroundTaskHealth {
-    /// Human-readable task name (e.g. "indexer", "retention", "compaction").
+    /// Human-readable task name (e.g. "indexer").
     pub name: String,
     /// Current status: "running", "stopped", "panicked", or "error".
     pub status: String,

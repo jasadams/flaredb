@@ -420,7 +420,7 @@ impl SegmentQueryExec {
         // Prune segments whose cheap indexes (stats, bloom, inverted)
         // prove no rows can match. Uses `can_prune()` which avoids the
         // expensive validity bitmap intersection — O(1)/O(index) instead
-        // of O(dead-rows) on upsert tables during compaction.
+        // of O(dead-rows) on upsert tables.
         let segments = Self::prune_segments(&table_name, segments, &request).await?;
 
         let admitted_scans =
@@ -1567,7 +1567,7 @@ pub struct SegmentQueryPlanner {
     /// Cache of `ParquetSegment` instances keyed by `"table_name/segment_id"`.
     /// Avoids re-reading star-tree indexes and validity bitmaps from disk on
     /// every query. Entries are evicted when a segment disappears from the
-    /// catalog (e.g., after compaction replaces it).
+    /// catalog (e.g., after DROP).
     segment_cache: Arc<RwLock<HashMap<String, Arc<ParquetSegment>>>>,
     /// Shared LRU cache for star-tree indexes. Segments created via this
     /// planner use lazy loading: indexes are loaded on first query and
@@ -2518,7 +2518,7 @@ impl SegmentQueryPlanner {
         table_schema: &SchemaRef,
         index_inputs: &TableIndexInputs<'_>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        // Compaction publishes catalog identity and bitmap under its write
+        // Publication of catalog identity and bitmap happens under the catalog write
         // lock. Keep the matching read guard through generation construction;
         // a metadata clone from an earlier async planning phase must retry if
         // publication changed instead of combining old visibility with new data.
@@ -2566,7 +2566,7 @@ impl SegmentQueryPlanner {
             .map_err(|e| DataFusionError::Internal(format!("segment cache lock poisoned: {e}")))?;
 
         // Evict entries for THIS table that are no longer in the catalog
-        // (e.g., after compaction replaced segments). Keep other tables' entries.
+        // (e.g., after DROP). Keep other tables' entries.
         let table_prefix = format!("{table_name}/");
         cache.retain(|key, _| {
             if key.starts_with(&table_prefix) {
@@ -3738,7 +3738,6 @@ mod tests {
                     index_config_hash: None,
                     index_size_bytes: None,
                     indexed_at: None,
-                    invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
@@ -3776,7 +3775,6 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
-            invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
@@ -3845,7 +3843,6 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
-            invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,

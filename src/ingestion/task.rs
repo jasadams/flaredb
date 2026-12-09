@@ -2022,7 +2022,7 @@ impl IngestionTask {
             .stage_flush_unfenced(ctx.mutable_segment.as_ref(), &new_segment_id)?;
         let flushed_row_count = meta.row_count;
         // Admission sees flush membership, validity and hot removal as one
-        // manager-serialized publication, using compaction's lock order.
+        // manager-serialized publication.
         let mut publication_manager = ctx
             .upsert_manager
             .as_ref()
@@ -2034,7 +2034,7 @@ impl IngestionTask {
             .transpose()?;
 
         // Prepare initial disk validity before exposing catalog membership.
-        // Readers and compaction must acquire one coherent membership/live-mask
+        // Readers must acquire one coherent membership/live-mask
         // generation; bitmap publication uses the catalog -> registry order.
         let segment_dir = ctx
             .data_dir
@@ -2065,7 +2065,7 @@ impl IngestionTask {
         // Initial membership and live validity are now visible together. Keep
         // the manager guard through PK remapping and mutable-row removal.
         if let Some(ref mut mgr) = publication_manager {
-            // Manager precedes catalog, matching admission and compaction.
+            // Manager precedes catalog, matching admission.
             let pk_max_entries = {
                 let cat = ctx
                     .catalog
@@ -2226,7 +2226,6 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
-            invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,

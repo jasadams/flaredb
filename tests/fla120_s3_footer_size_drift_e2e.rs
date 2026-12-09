@@ -23,7 +23,6 @@ mod common;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -35,17 +34,14 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
-use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, compute_bloom_filter_hash};
-use rust_olap::compaction::BackgroundCompactionTask;
-use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
+use rust_olap::catalog::Catalog;
 use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::upsert::manager::PartitionUpsertManager;
-use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry};
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt as _};
@@ -159,23 +155,6 @@ async fn flush_segment_to_s3(
 
 // ─── Catalog probes ──────────────────────────────────────────────────────────
 
-fn backdate_segment(catalog: &Arc<RwLock<Catalog>>, table: &str, segment_id: &str) {
-    let mut cat = catalog.write().expect("catalog write");
-    let seg = cat
-        .get_table(table)
-        .expect("table exists")
-        .segments()
-        .iter()
-        .find(|s| s.id == segment_id)
-        .expect("segment exists")
-        .clone();
-    let mut modified = seg;
-    modified.created_at = chrono::Utc::now() - chrono::Duration::minutes(5);
-    cat.remove_segment(table, segment_id).expect("remove");
-    cat.add_segment(table, modified).expect("add");
-    cat.save().expect("save");
-}
-
 fn invalidate_rows(bitmaps: &BitmapRegistry, table: &str, segment_id: &str, count: u32) {
     let lock = bitmap_registry::get_bitmap(bitmaps, table, segment_id)
         .expect("segment has a registry bitmap");
@@ -183,19 +162,6 @@ fn invalidate_rows(bitmaps: &BitmapRegistry, table: &str, segment_id: &str, coun
     for doc in 0..count {
         bm.remove(doc);
     }
-}
-
-fn catalog_row_count(
-    catalog: &Arc<RwLock<Catalog>>,
-    table: &str,
-    segment_id: &str,
-) -> Option<usize> {
-    let cat = catalog.read().expect("catalog read");
-    cat.get_table(table)?
-        .segments()
-        .iter()
-        .find(|s| s.id == segment_id)
-        .map(|s| s.row_count)
 }
 
 fn catalog_size_bytes(
@@ -209,19 +175,6 @@ fn catalog_size_bytes(
         .iter()
         .find(|s| s.id == segment_id)
         .map(|s| s.size_bytes)
-}
-
-fn catalog_bloom_hash(
-    catalog: &Arc<RwLock<Catalog>>,
-    table: &str,
-    segment_id: &str,
-) -> Option<String> {
-    let cat = catalog.read().expect("catalog read");
-    cat.get_table(table)?
-        .segments()
-        .iter()
-        .find(|s| s.id == segment_id)
-        .and_then(|s| s.bloom_filter_hash.clone())
 }
 
 fn catalog_parquet_location(
@@ -325,92 +278,6 @@ async fn head_size(store: &Arc<dyn ObjectStore>, key: &str) -> u64 {
         .size
 }
 
-/// Drive the real `BackgroundCompactionTask` until `predicate` holds.
-async fn run_compaction_until<F: FnMut() -> bool>(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    bitmaps: &BitmapRegistry,
-    config: &Arc<ObjectStorageConfig>,
-    mut predicate: F,
-) {
-    let mut task = BackgroundCompactionTask::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        Arc::clone(bitmaps),
-        new_pk_index_registry(),
-        new_table_provider_registry(),
-        Arc::new(ParquetMetadataCache::new(256)),
-    )
-    .with_object_store_config(Arc::clone(config));
-    task.start();
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut satisfied = false;
-    while Instant::now() < deadline {
-        if predicate() {
-            satisfied = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    task.shutdown().await;
-    assert!(
-        satisfied,
-        "compaction did not reach the expected state within 10s"
-    );
-}
-
-/// Drive the real `BackgroundIndexer` to rewrite the segment Parquet with a
-/// bloom filter on `country`, publishing a new versioned native object.
-/// Returns once the catalog records the bloom-filter hash.
-async fn run_bloom_rewrite(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    config: &Arc<ObjectStorageConfig>,
-    table: &str,
-    segment_id: &str,
-) {
-    let configs = vec![BloomFilterColumnConfig {
-        column: "country".to_owned(),
-        fpp: 0.001,
-        ndv: Some(256),
-    }];
-    let config_hash = compute_bloom_filter_hash(&configs);
-    {
-        let mut cat = catalog.write().expect("catalog write");
-        cat.set_bloom_filter_columns(table, configs.clone())
-            .expect("configure the desired bloom index before queuing its job");
-        cat.save().expect("save bloom configuration");
-    }
-
-    let mut indexer = BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
-        .with_object_store_config(Some(Arc::clone(config)));
-    indexer.submit(vec![IndexJob {
-        table_name: table.to_owned(),
-        segment_id: segment_id.to_owned(),
-        action: IndexAction::BloomFilter {
-            configs,
-            config_hash: config_hash.clone(),
-        },
-    }]);
-    indexer.start();
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut satisfied = false;
-    while Instant::now() < deadline {
-        if catalog_bloom_hash(catalog, table, segment_id).as_deref() == Some(config_hash.as_str()) {
-            satisfied = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    indexer.shutdown().await;
-    assert!(
-        satisfied,
-        "bloom-filter rewrite did not complete within 10s (catalog hash never set)"
-    );
-}
-
 // ─── Session wiring (mirrors recovery.rs / main.rs) ──────────────────────────
 
 fn build_session(
@@ -481,7 +348,7 @@ async fn scalar_sum(ctx: &SessionContext, sql: &str) -> Result<i64, String> {
         .value(0))
 }
 
-/// Expected `SUM(score)` over the LIVE rows. Compaction keeps the last
+/// Expected `SUM(score)` over the LIVE rows. The live rows are the last
 /// `LIVE` rows (doc ids `INVALID..TOTAL` in the original space), and `score`
 /// for `user_id = id` is `id % 100`.
 fn expected_live_score_sum(invalid: i64, total: i64) -> i64 {
@@ -491,7 +358,7 @@ fn expected_live_score_sum(invalid: i64, total: i64) -> i64 {
 // ─── The regression test ──────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_restart() {
+async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
     const TOTAL: i64 = 2_000;
     const INVALID: u32 = 1_500; // 75% ≥ 20% ratio, 1500 ≥ 1000 min_invalid_rows
     const LIVE: usize = 500; // TOTAL - INVALID
@@ -527,42 +394,14 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
 
     let initial_location = catalog_parquet_location(&catalog, "profiles", &segment_id);
 
-    // Real compaction publishes a smaller immutable object with truthful size.
-    backdate_segment(&catalog, "profiles", &segment_id);
+    // The flushed segment is a native object with a truthful catalog size.
     invalidate_rows(&bitmaps, "profiles", &segment_id, INVALID);
-    {
-        let probe = Arc::clone(&catalog);
-        let seg = segment_id.clone();
-        run_compaction_until(&catalog, &data_dir, &bitmaps, &config, move || {
-            catalog_row_count(&probe, "profiles", &seg) == Some(LIVE)
-        })
-        .await;
-    }
-
-    let compacted_location = catalog_parquet_location(&catalog, "profiles", &segment_id);
-    assert_ne!(compacted_location, initial_location);
-    let compacted_key = object_storage::key_from_s3_url(&compacted_location, &config.bucket)
-        .expect("compacted native key");
-    let size_before_bloom = catalog_size_bytes(&catalog, "profiles", &segment_id).expect("size");
-    assert_eq!(head_size(&store, compacted_key).await, size_before_bloom);
-
-    // Healthy native bloom publication changes identity and records real size.
-    run_bloom_rewrite(&catalog, &data_dir, &config, "profiles", &segment_id).await;
     let native_location = catalog_parquet_location(&catalog, "profiles", &segment_id);
-    assert_ne!(native_location, compacted_location);
+    assert_eq!(native_location, initial_location);
     let key = object_storage::key_from_s3_url(&native_location, &config.bucket)
         .expect("published native key");
     let catalog_size = catalog_size_bytes(&catalog, "profiles", &segment_id).expect("size");
     assert_eq!(head_size(&store, key).await, catalog_size);
-    assert_ne!(
-        catalog_size, size_before_bloom,
-        "real bloom data changes the object's size"
-    );
-    assert_eq!(
-        head_size(&store, compacted_key).await,
-        size_before_bloom,
-        "native publication must retain the immutable predecessor"
-    );
 
     // Model a legacy backend metadata update BEFORE any reader is admitted.
     // No modern managed policy, content hash, or frozen view is bypassed.
@@ -643,7 +482,7 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
     match scalar_sum(&ctx, "SELECT SUM(score) FROM profiles").await {
         Ok(sum) => assert_eq!(
             sum, expected,
-            "post-restart SUM(score) must read the compacted S3 segment correctly \
+            "post-restart SUM(score) must read the S3 segment correctly \
              despite catalog size_bytes drift"
         ),
         Err(e) => panic!(

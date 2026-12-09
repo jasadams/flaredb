@@ -379,7 +379,7 @@ impl TableProvider for SegmentTable {
 
         // Group surviving segments by their resolved ObjectStoreUrl. A table
         // mid-migration to object storage holds BOTH local segments and S3
-        // segments until compaction migrates them all — this is the normal
+        // segments until all are migrated — this is the normal
         // transition state, not a configuration error. DataFusion resolves
         // every PartitionedFile in a FileScanConfig against that config's
         // single store, so local and remote files cannot share one config.

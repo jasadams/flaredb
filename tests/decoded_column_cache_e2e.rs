@@ -1113,7 +1113,6 @@ fn retirement_catalog(
                 index_config_hash: None,
                 index_size_bytes: None,
                 indexed_at: None,
-                invalid_row_count: None,
                 inverted_index_hash: None,
                 bloom_filter_hash: None,
                 range_index_hash: None,
@@ -1132,24 +1131,7 @@ async fn apply_production_retirement(
     rows: usize,
     cache: Arc<DecodedColumnCache>,
 ) -> Arc<RwLock<rust_olap::catalog::Catalog>> {
-    let mut catalog = retirement_catalog(data_dir, directory, rows);
-    if mutation == "retention" {
-        catalog
-            .set_retention_period("events", chrono::Duration::seconds(1))
-            .unwrap();
-    } else if mutation == "compaction" {
-        catalog
-            .set_upsert_config(
-                "events",
-                rust_olap::upsert::UpsertConfig {
-                    mode: rust_olap::upsert::UpsertMode::Full,
-                    primary_key_columns: vec!["id".to_owned()],
-                    comparison_column: None,
-                    max_entries: None,
-                },
-            )
-            .unwrap();
-    }
+    let catalog = retirement_catalog(data_dir, directory, rows);
     catalog.save().unwrap();
     let catalog = Arc::new(RwLock::new(catalog));
     rust_olap::reader_retirement::install_writer_gate(
@@ -1164,7 +1146,6 @@ async fn apply_production_retirement(
         }),
     )
     .unwrap();
-    let metadata = Arc::new(ParquetMetadataCache::new(16));
     match mutation {
         "drop" => {
             production_table_commands::handle_drop(
@@ -1178,74 +1159,6 @@ async fn apply_production_retirement(
             .unwrap();
             assert!(catalog.read().unwrap().get_table("events").is_none());
             assert!(!directory.exists());
-        }
-        "retention" => {
-            let mut task = rust_olap::retention::BackgroundRetentionTask::new(
-                Arc::clone(&catalog),
-                data_dir.to_owned(),
-                metadata,
-            );
-            task.set_decoded_column_cache(cache);
-            task.start();
-            wait_for_retirement(&catalog, || {
-                catalog
-                    .read()
-                    .unwrap()
-                    .get_table("events")
-                    .unwrap()
-                    .segments()
-                    .is_empty()
-            })
-            .await;
-            assert!(
-                directory.join("data.parquet").exists(),
-                "logical retention must preserve admitted source until full H"
-            );
-            task.shutdown().await;
-            assert!(
-                catalog
-                    .read()
-                    .unwrap()
-                    .get_table("events")
-                    .unwrap()
-                    .segments()
-                    .is_empty()
-            );
-        }
-        "compaction" => {
-            let registry = rust_olap::bitmap_registry::new_bitmap_registry();
-            let live: RoaringBitmap = (0..u32::try_from(rows - 1).unwrap()).collect();
-            rust_olap::bitmap_registry::register_bitmap(&registry, "events", "segment", live)
-                .unwrap();
-            let mut task = rust_olap::compaction::BackgroundCompactionTask::new(
-                Arc::clone(&catalog),
-                data_dir.to_owned(),
-                registry,
-                rust_olap::upsert::new_pk_index_registry(),
-                rust_olap::ingestion::mutable_table_provider::new_table_provider_registry(),
-                metadata,
-            )
-            .with_policy(rust_olap::compaction::CompactionPolicy {
-                min_segment_age: std::time::Duration::ZERO,
-                min_invalid_rows: 1,
-                min_invalid_ratio: 0.0,
-                scan_interval: std::time::Duration::from_secs(3600),
-            });
-            task.set_decoded_column_cache(cache);
-            task.start();
-            wait_for_retirement(&catalog, || {
-                catalog
-                    .read()
-                    .unwrap()
-                    .get_table("events")
-                    .unwrap()
-                    .segments()[0]
-                    .row_count
-                    == rows - 1
-            })
-            .await;
-            task.shutdown().await;
-            assert!(directory.join("data.parquet").exists());
         }
         _ => panic!("unknown retirement"),
     }
@@ -1309,9 +1222,6 @@ async fn finish_production_retirement(
         deleted > 0,
         "production collector must reclaim eligible {mutation} roots"
     );
-    if mutation == "retention" {
-        assert!(!original.exists());
-    }
     let journal =
         rust_olap::reader_retirement::RetirementCatalog::open(data_dir, retirement_policy(), true)
             .unwrap();
@@ -1328,21 +1238,6 @@ async fn finish_production_retirement(
         0,
         "retired original decoded cache must be invalidated"
     );
-}
-
-async fn wait_for_retirement(
-    catalog: &Arc<RwLock<rust_olap::catalog::Catalog>>,
-    done: impl Fn() -> bool,
-) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !done() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "production retirement must finish: {:?}",
-            catalog.read().unwrap().list_tables()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
 }
 
 async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
@@ -1472,18 +1367,8 @@ async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
 }
 
 #[tokio::test]
-async fn warm_evicted_scan_resumes_after_retention_unlinks_source() {
-    resumed_warm_scan_survives_file_mutation("retention").await;
-}
-
-#[tokio::test]
 async fn warm_evicted_scan_resumes_after_drop_removes_table_directory() {
     resumed_warm_scan_survives_file_mutation("drop").await;
-}
-
-#[tokio::test]
-async fn warm_evicted_scan_resumes_after_compaction_replaces_source() {
-    resumed_warm_scan_survives_file_mutation("compaction").await;
 }
 
 fn assert_interleaved_hll_oracle(merged: &RecordBatch, request: &AggregationRequest) {
@@ -1836,18 +1721,8 @@ async fn admitted_segment_query_survives_production_mutation(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn paused_segment_query_admission_survives_retention_and_cache_eviction() {
-    admitted_segment_query_survives_production_mutation("retention", false, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paused_segment_query_admission_survives_drop_and_cache_eviction() {
     admitted_segment_query_survives_production_mutation("drop", false, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn paused_segment_query_admission_survives_compaction_and_cache_eviction() {
-    admitted_segment_query_survives_production_mutation("compaction", false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1893,7 +1768,5 @@ fn retirement_index_config() -> rust_olap::star_tree::config::StarTreeConfig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initially_indexed_plan_falls_back_to_admission_after_invalidation_and_production_mutation()
 {
-    for mutation in ["retention", "drop", "compaction"] {
-        admitted_segment_query_survives_production_mutation(mutation, false, true).await;
-    }
+    admitted_segment_query_survives_production_mutation("drop", false, true).await;
 }

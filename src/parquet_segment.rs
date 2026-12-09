@@ -1714,7 +1714,7 @@ fn index_metadata_generation(metadata: &std::fs::Metadata) -> Option<String> {
 impl ParquetSegment {
     fn footer_proves_no_match(&self, request: &AggregationRequest) -> bool {
         // Footer-derived metadata belongs to the immutable remote object even
-        // when a reader has no sidecar directory, or compaction replaced it.
+        // when a reader has no sidecar directory, or the object was replaced.
         if self.stats_prove_no_match(request) {
             return true;
         }

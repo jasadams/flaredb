@@ -583,12 +583,6 @@ impl OlapSchema {
             };
             if let Some(bitmap) = bitmap {
                 crate::bitmap_registry::register_bitmap(&bitmaps, name, &segment.id, bitmap)?;
-            } else {
-                anyhow::ensure!(
-                    segment.invalid_row_count.is_none_or(|count| count == 0),
-                    "committed native segment '{}' has missing validity",
-                    segment.id
-                );
             }
         }
         lifetime.check()?;
@@ -928,7 +922,6 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
-            invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,

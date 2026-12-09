@@ -10,7 +10,6 @@ use rust_olap::table_config::TableConfig;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
-use crate::repl::commands::retention::parse_duration;
 
 pub fn apply_table_config(
     ctx: &SessionContext,
@@ -133,13 +132,6 @@ fn register_table_config(config: &TableConfig, catalog: &Arc<RwLock<Catalog>>) -
             cat.set_sorted_column(table_name, col.clone())
                 .with_context(|| format!("failed to set sorted column on '{table_name}'"))?;
             println!("  Sorted column: {col}");
-        }
-
-        if let Some(ref rc) = config.retention_config {
-            let duration = parse_duration(&rc.period)?;
-            cat.set_retention_period(table_name, duration)
-                .with_context(|| format!("failed to set retention on '{table_name}'"))?;
-            println!("  Retention: {}", rc.period);
         }
 
         cat.save().context("failed to save catalog")?;

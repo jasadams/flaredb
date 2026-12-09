@@ -9,9 +9,8 @@ use chrono::Utc;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio::task::JoinHandle;
 
-use crate::catalog::{BloomFilterColumnConfig, Catalog};
+use crate::catalog::Catalog;
 use crate::inverted_index;
-use crate::segment::build_writer_properties;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
@@ -45,11 +44,6 @@ pub enum IndexAction {
         columns: Vec<String>,
         config_hash: String,
     },
-    /// Rewrite Parquet with bloom filter properties.
-    BloomFilter {
-        configs: Vec<BloomFilterColumnConfig>,
-        config_hash: String,
-    },
     /// Build or rebuild a range index for the given columns.
     RangeIndex {
         columns: Vec<String>,
@@ -81,7 +75,6 @@ pub struct IndexerStatus {
 pub struct BackgroundIndexer {
     catalog: Arc<RwLock<Catalog>>,
     provider_registry: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
-    deferred_deletes: crate::compaction::DeferredDeleteQueue,
     data_dir: PathBuf,
     pending: Arc<Mutex<VecDeque<IndexJob>>>,
     shutdown: Arc<AtomicBool>,
@@ -113,7 +106,6 @@ impl BackgroundIndexer {
         Self {
             catalog,
             provider_registry: None,
-            deferred_deletes: Arc::new(Mutex::new(Vec::new())),
             data_dir,
             pending: Arc::new(Mutex::new(VecDeque::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -173,7 +165,6 @@ impl BackgroundIndexer {
         let shutdown = Arc::clone(&self.shutdown);
         let completed = Arc::clone(&self.completed);
         let object_store_config = self.object_store_config.clone();
-        let deferred_deletes = Arc::clone(&self.deferred_deletes);
         let provider_registry = self.provider_registry.clone();
 
         let handle = tokio::spawn(async move {
@@ -185,27 +176,7 @@ impl BackgroundIndexer {
             if !matches!(cleanup, Ok(Ok(()))) {
                 tracing::error!("could not clean interrupted index builds: {cleanup:?}");
             }
-            let mut next_retirement = std::time::Instant::now();
             loop {
-                if std::time::Instant::now() >= next_retirement {
-                    let drain_queue = Arc::clone(&deferred_deletes);
-                    let drain_config = object_store_config.clone();
-                    if let Err(error) = tokio::task::spawn_blocking(move || {
-                        crate::compaction::drain_deferred_deletes(
-                            &drain_queue,
-                            drain_config.as_deref(),
-                            Utc::now(),
-                            None,
-                            crate::compaction::RetirementMode::Unmanaged,
-                        );
-                    })
-                    .await
-                    {
-                        tracing::error!("index retirement drain panicked: {error}");
-                    }
-                    next_retirement =
-                        std::time::Instant::now() + std::time::Duration::from_secs(60);
-                }
                 // Try to pop the next job.
                 let job = {
                     let mut queue = pending.lock().expect("indexer pending queue lock poisoned");
@@ -227,7 +198,6 @@ impl BackgroundIndexer {
                     &data_dir,
                     object_store_config.as_deref(),
                     &job,
-                    &deferred_deletes,
                     provider_registry.as_ref(),
                 )
                 .await;
@@ -430,13 +400,6 @@ fn action_matches(table: &crate::catalog::TableMetadata, action: &IndexAction) -
             table.range_index_columns() == Some(columns.as_slice())
                 && crate::catalog::compute_range_index_hash(columns) == *config_hash
         }
-        IndexAction::BloomFilter {
-            configs,
-            config_hash,
-        } => {
-            table.bloom_filter_columns() == Some(configs.as_slice())
-                && crate::catalog::compute_bloom_filter_hash(configs) == *config_hash
-        }
     }
 }
 
@@ -448,7 +411,7 @@ fn cleanup_interrupted_index_builds(data_dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Temporary build files are never visible to readers or compaction.
+/// Temporary build files are never visible to readers.
 struct IndexStaging(PathBuf);
 
 impl Drop for IndexStaging {
@@ -466,7 +429,6 @@ async fn process_job(
     data_dir: &Path,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     job: &IndexJob,
-    deferred_deletes: &crate::compaction::DeferredDeleteQueue,
     provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
 ) {
     if let Err(error) = run_index_job(
@@ -474,7 +436,6 @@ async fn process_job(
         data_dir,
         object_store_config,
         job,
-        deferred_deletes,
         provider_registry,
     )
     .await
@@ -492,7 +453,6 @@ async fn run_index_job(
     data_dir: &Path,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     job: &IndexJob,
-    deferred_deletes: &crate::compaction::DeferredDeleteQueue,
     provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
 ) -> anyhow::Result<()> {
     if matches!(job.action, IndexAction::DeleteStarTree) {
@@ -529,7 +489,6 @@ async fn run_index_job(
     if !action_matches(&source.table, &job.action) {
         return Ok(());
     }
-    validate_bloom_storage(&source, &directory, job, object_store_config)?;
     let staging = IndexStaging(
         data_dir
             .join(".index-builds")
@@ -550,22 +509,6 @@ async fn run_index_job(
     })
     .await
     .context("index build panicked")??;
-    let remote =
-        if matches!(job.action, IndexAction::BloomFilter { .. }) && source.lease.path().is_none() {
-            Some(
-                prepare_remote_bloom(
-                    data_dir,
-                    object_store_config.context("remote bloom config missing")?,
-                    &source,
-                    &staging.0,
-                    job,
-                    deferred_deletes,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
     let attach_catalog = Arc::clone(catalog);
     let attach_job = job.clone();
     let attach_directory = directory.clone();
@@ -582,7 +525,6 @@ async fn run_index_job(
             &source,
             IndexAttachOptions {
                 index_size,
-                remote: remote.as_ref(),
                 provider_registry: providers.as_ref(),
             },
         )
@@ -596,50 +538,6 @@ async fn run_index_job(
             "discarded stale index build; current generation is unchanged"
         );
     }
-    Ok(())
-}
-
-/// This maintenance path publishes native catalog pointers, not Iceberg commits.
-/// Factory round-tripping enforces the supported native layout; it does not
-/// claim universal ownership of arbitrary objects in the configured bucket.
-fn validate_bloom_storage(
-    source: &IndexSource,
-    directory: &Path,
-    job: &IndexJob,
-    storage: Option<&crate::object_storage::ObjectStorageConfig>,
-) -> anyhow::Result<()> {
-    if !matches!(job.action, IndexAction::BloomFilter { .. }) {
-        return Ok(());
-    }
-    if let Some(path) = source.segment.local_parquet_path(directory) {
-        anyhow::ensure!(
-            path == directory.join("data.parquet"),
-            "bloom rewrite requires canonical native segment storage; external local Parquet maintenance is unsupported"
-        );
-        return Ok(());
-    }
-    let config = storage.context("remote bloom requires native object storage config")?;
-    let location = source
-        .segment
-        .parquet_location
-        .as_deref()
-        .context("remote bloom identity missing")?;
-    let key = crate::object_storage::key_from_s3_url(location, &config.bucket)
-        .context("remote bloom source does not match the configured native bucket")?;
-    let unversioned = config.segment_key(&job.table_name, &job.segment_id);
-    let versioned = key
-        .rsplit('/')
-        .next()
-        .and_then(|name| name.strip_prefix("data-"))
-        .and_then(|name| name.strip_suffix(".parquet"))
-        .filter(|version| !version.is_empty())
-        .is_some_and(|version| {
-            key == config.segment_key_versioned(&job.table_name, &job.segment_id, version)
-        });
-    anyhow::ensure!(
-        key == unversioned || versioned,
-        "bloom rewrite requires the canonical native segment layout; Iceberg or external Parquet maintenance requires its owning catalog commit (FLA-150)"
-    );
     Ok(())
 }
 
@@ -784,95 +682,11 @@ fn build_staged_index(
             )?;
             Ok(None)
         }
-        IndexAction::BloomFilter { configs, .. } => {
-            let schema = batches
-                .first()
-                .context("bloom source has no batches")?
-                .schema();
-            let bytes = build_bloom_parquet_bytes(
-                &schema,
-                &batches,
-                configs,
-                table.sorted_column(),
-                table.no_dictionary_columns(),
-            )?;
-            write_local_parquet_atomic(directory, &bytes)?;
-            crate::compaction::validate_compacted_bloom(directory, Some(configs))?;
-            Ok(None)
-        }
         IndexAction::DeleteStarTree => Ok(None),
     }
 }
 
-struct RemoteBloom {
-    location: String,
-    // An in-progress upload cannot be collected as an unreferenced root.
-    _lease: Arc<crate::file_lifetime::FileLease>,
-    retirement: Option<(
-        crate::compaction::DeferredDeleteQueue,
-        Mutex<Option<String>>,
-    )>,
-}
-
-impl Drop for RemoteBloom {
-    fn drop(&mut self) {
-        if let Some((queue, retired)) = &self.retirement {
-            match retired.lock() {
-                Ok(retired) => crate::compaction::enqueue_deferred_delete(
-                    queue,
-                    retired.as_deref(),
-                    crate::compaction::ORPHAN_DIR_MIN_AGE,
-                ),
-                Err(error) => tracing::error!("index retirement decision poisoned: {error}"),
-            }
-        }
-    }
-}
-
-async fn prepare_remote_bloom(
-    data_dir: &Path,
-    config: &crate::object_storage::ObjectStorageConfig,
-    source: &IndexSource,
-    staging: &Path,
-    job: &IndexJob,
-    deferred_deletes: &crate::compaction::DeferredDeleteQueue,
-) -> anyhow::Result<RemoteBloom> {
-    let version = uuid::Uuid::new_v4().simple().to_string();
-    let location = config.segment_url_versioned(&job.table_name, &job.segment_id, &version);
-    let key = config.segment_key_versioned(&job.table_name, &job.segment_id, &version);
-    let bytes = tokio::fs::read(staging.join("data.parquet")).await?;
-    let authority = crate::file_lifetime::remote_store_config_authority(config)?;
-    let table = source.table.clone();
-    let root_directory = data_dir.to_owned();
-    let upload_location = location.clone();
-    let retained_bytes = u64::try_from(bytes.len())?;
-    let deferred_deletes = Arc::clone(deferred_deletes);
-    let prepared = tokio::task::spawn_blocking(move || {
-        let lease = crate::file_lifetime::acquire_remote(
-            &crate::file_lifetime::scoped_remote_key(&authority, &upload_location),
-        )?;
-        crate::compaction::journal_remote_object(
-            &root_directory,
-            &table,
-            &upload_location,
-            retained_bytes,
-        )?;
-        Ok::<_, anyhow::Error>(RemoteBloom {
-            retirement: table
-                .reader_policy()
-                .is_none()
-                .then(|| (deferred_deletes, Mutex::new(Some(upload_location.clone())))),
-            location: upload_location,
-            _lease: lease,
-        })
-    })
-    .await
-    .context("remote bloom preparation panicked")??;
-    crate::object_storage::put_object_bytes(config, &key, bytes).await?;
-    Ok(prepared)
-}
-
-fn staged_filenames(action: &IndexAction, remote: bool) -> Vec<String> {
+fn staged_filenames(action: &IndexAction) -> Vec<String> {
     match action {
         IndexAction::StarTree { .. } => vec![STAR_TREE_INDEX_FILENAME.to_owned()],
         IndexAction::InvertedIndex { .. } => {
@@ -882,8 +696,7 @@ fn staged_filenames(action: &IndexAction, remote: bool) -> Vec<String> {
             .iter()
             .map(|column| format!("range_{column}.idx"))
             .collect(),
-        IndexAction::BloomFilter { .. } if !remote => vec!["data.parquet".to_owned()],
-        IndexAction::BloomFilter { .. } | IndexAction::DeleteStarTree => Vec::new(),
+        IndexAction::DeleteStarTree => Vec::new(),
     }
 }
 
@@ -891,7 +704,6 @@ fn update_index_metadata(
     segment: &mut crate::catalog::SegmentMetadata,
     action: &IndexAction,
     index_size: Option<u64>,
-    remote: Option<&RemoteBloom>,
 ) {
     match action {
         IndexAction::StarTree { config_hash, .. } => {
@@ -909,12 +721,6 @@ fn update_index_metadata(
         }
         IndexAction::RangeIndex { config_hash, .. } => {
             segment.range_index_hash = Some(config_hash.clone());
-        }
-        IndexAction::BloomFilter { config_hash, .. } => {
-            segment.bloom_filter_hash = Some(config_hash.clone());
-            if let Some(remote) = remote {
-                segment.parquet_location = Some(remote.location.clone());
-            }
         }
     }
 }
@@ -995,40 +801,9 @@ fn promote_index_files(
     Ok(promoted)
 }
 
-fn journal_index_predecessor(
-    directory: &Path,
-    table: &crate::catalog::TableMetadata,
-    original: &crate::catalog::SegmentMetadata,
-    remote: Option<&RemoteBloom>,
-) -> anyhow::Result<()> {
-    if let Some(remote) = remote {
-        let data_dir = directory
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .context("index data directory missing")?;
-        let predecessor = original
-            .parquet_location
-            .as_deref()
-            .context("remote predecessor missing")?;
-        crate::compaction::journal_remote_object(
-            data_dir,
-            table,
-            predecessor,
-            original.size_bytes,
-        )?;
-        anyhow::ensure!(
-            remote.location != predecessor,
-            "bloom rewrite must have a new object identity"
-        );
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Default)]
 struct IndexAttachOptions<'a> {
     index_size: Option<u64>,
-    remote: Option<&'a RemoteBloom>,
     provider_registry: Option<&'a crate::ingestion::mutable_table_provider::TableProviderRegistry>,
 }
 
@@ -1042,7 +817,6 @@ fn attach_staged_index(
 ) -> anyhow::Result<bool> {
     let IndexAttachOptions {
         index_size,
-        remote,
         provider_registry,
     } = options;
     let provider = provider_registry.and_then(|registry| {
@@ -1073,18 +847,14 @@ fn attach_staged_index(
         .find(|segment| segment.id == job.segment_id)
         .context("index segment disappeared")?
         .clone();
-    journal_index_predecessor(directory, &table, &original, remote)?;
-    // Catalog-first storage-barrier order matches compaction and reader capture.
+    // Catalog-first storage-barrier order matches reader capture.
     let attached = crate::file_lifetime::with_local_mutation(|| {
         if !source.matches(&table, directory, job)? {
             return Ok(false);
         }
         let mut updated = original.clone();
-        update_index_metadata(&mut updated, &job.action, index_size, remote);
-        let filenames = staged_filenames(&job.action, remote.is_some());
-        if matches!(job.action, IndexAction::BloomFilter { .. }) {
-            updated.size_bytes = std::fs::metadata(staging.join("data.parquet"))?.len();
-        }
+        update_index_metadata(&mut updated, &job.action, index_size);
+        let filenames = staged_filenames(&job.action);
         let promoted = promote_index_files(directory, staging, &filenames)?;
         let publication = (|| {
             cat.remove_segment(&job.table_name, &job.segment_id)?;
@@ -1092,25 +862,12 @@ fn attach_staged_index(
             cat.save()
         })();
         if let Err(error) = publication {
-            if error.is::<crate::catalog::CatalogPublicationUncertain>() {
-                if let Some((_, retirement)) = remote.and_then(|remote| remote.retirement.as_ref())
-                {
-                    *retirement.lock().map_err(|error| {
-                        anyhow::anyhow!("retirement decision poisoned: {error}")
-                    })? = None;
-                }
-            } else {
+            if !error.is::<crate::catalog::CatalogPublicationUncertain>() {
                 cat.remove_segment(&job.table_name, &job.segment_id)?;
                 cat.add_segment(&job.table_name, original)?;
                 restore_index_files(directory, staging, &promoted)?;
             }
             return Err(error).context("publish index metadata");
-        }
-        if let Some((_, retirement)) = remote.and_then(|remote| remote.retirement.as_ref()) {
-            *retirement
-                .lock()
-                .map_err(|error| anyhow::anyhow!("retirement decision poisoned: {error}"))? =
-                original.parquet_location;
         }
         Ok(true)
     })?;
@@ -1119,65 +876,6 @@ fn attach_staged_index(
         provider.refresh_immutable_from_catalog_unfenced(catalog, &job.table_name)?;
     }
     Ok(attached)
-}
-
-/// Serialize record batches to a Parquet byte buffer with the given bloom
-/// filter / encoding writer properties. Produced once and then either uploaded
-/// to S3 or written to the local segment directory.
-fn build_bloom_parquet_bytes(
-    schema: &datafusion::arrow::datatypes::SchemaRef,
-    batches: &[datafusion::arrow::record_batch::RecordBatch],
-    configs: &[BloomFilterColumnConfig],
-    sorted_column: Option<&str>,
-    no_dictionary_columns: Option<&[String]>,
-) -> anyhow::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let sorting = crate::segment::resolve_sorting_columns(schema, sorted_column);
-    let props = build_writer_properties(
-        Some(configs),
-        sorting,
-        schema,
-        sorted_column,
-        no_dictionary_columns,
-    );
-    let mut writer =
-        datafusion::parquet::arrow::ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props))
-            .context("failed to create ArrowWriter for bloom filter rebuild")?;
-    for batch in batches {
-        writer
-            .write(batch)
-            .context("failed to write batch during bloom filter rebuild")?;
-    }
-    writer
-        .close()
-        .context("failed to close ArrowWriter for bloom filter rebuild")?;
-    Ok(buf)
-}
-
-/// Write the rewritten Parquet bytes into the segment dir via tmp + fsync +
-/// atomic rename (crash-safe), replacing the existing `data.parquet`.
-fn write_local_parquet_atomic(segment_dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let staging_path = segment_dir.join("data.parquet.rebuilding");
-    let mut file = std::fs::File::create(&staging_path).with_context(|| {
-        format!(
-            "failed to create staging Parquet: {}",
-            staging_path.display()
-        )
-    })?;
-    file.write_all(bytes)
-        .context("failed to write staging Parquet bytes")?;
-    file.sync_all()
-        .context("failed to fsync staging Parquet before rename")?;
-    drop(file);
-    let final_path = segment_dir.join("data.parquet");
-    std::fs::rename(&staging_path, &final_path).with_context(|| {
-        format!(
-            "failed to rename {} -> {}",
-            staging_path.display(),
-            final_path.display()
-        )
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,6 +920,7 @@ fn read_segment_batches_from_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::BloomFilterColumnConfig;
 
     /// Helper: create a `BackgroundIndexer` with a temporary catalog.
     fn create_test_indexer(data_dir: &std::path::Path) -> BackgroundIndexer {
@@ -1451,7 +1150,6 @@ mod tests {
                     index_config_hash: None,
                     index_size_bytes: None,
                     indexed_at: None,
-                    invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
@@ -1589,7 +1287,6 @@ mod tests {
                     index_config_hash: None,
                     index_size_bytes: None,
                     indexed_at: None,
-                    invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
@@ -1667,142 +1364,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bloom_filter_rebuild_rewrites_parquet() {
-        let tmp = tempfile::TempDir::new().expect("create temp dir");
-        let data_dir = tmp.path();
-
-        // Set up catalog with a table and segment.
-        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new(
-                "city",
-                datafusion::arrow::datatypes::DataType::Utf8,
-                false,
-            ),
-            datafusion::arrow::datatypes::Field::new(
-                "country",
-                datafusion::arrow::datatypes::DataType::Utf8,
-                false,
-            ),
-            datafusion::arrow::datatypes::Field::new(
-                "population",
-                datafusion::arrow::datatypes::DataType::Int64,
-                false,
-            ),
-        ]));
-
-        let catalog = Catalog::load(data_dir).expect("load catalog");
-        let catalog_arc = Arc::new(RwLock::new(catalog));
-        {
-            let mut cat = catalog_arc.write().expect("write lock");
-            cat.create_table("cities", schema).expect("create table");
-            cat.add_segment(
-                "cities",
-                crate::catalog::SegmentMetadata {
-                    id: "seg1".to_owned(),
-                    row_count: 3,
-                    size_bytes: 5000,
-                    created_at: Utc::now(),
-                    index_config_hash: None,
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    invalid_row_count: None,
-                    inverted_index_hash: None,
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
-                },
-            )
-            .expect("add segment");
-            cat.save().expect("save catalog");
-        }
-
-        // Write a Parquet file without bloom filters.
-        let seg_dir = data_dir.join("tables").join("cities").join("seg1");
-        write_test_parquet_with_strings(&seg_dir.join("data.parquet"));
-
-        // Record original file size for comparison.
-        let original_size = std::fs::metadata(seg_dir.join("data.parquet"))
-            .expect("parquet metadata")
-            .len();
-
-        // Submit a bloom filter rebuild job.
-        let configs = vec![BloomFilterColumnConfig {
-            column: "city".to_owned(),
-            fpp: 0.01,
-            ndv: None,
-        }];
-        let config_hash = crate::catalog::compute_bloom_filter_hash(&configs);
-        catalog_arc
-            .write()
-            .expect("catalog")
-            .set_bloom_filter_columns("cities", configs.clone())
-            .expect("configure bloom");
-
-        let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.to_path_buf());
-        indexer.submit(vec![IndexJob {
-            table_name: "cities".to_owned(),
-            segment_id: "seg1".to_owned(),
-            action: IndexAction::BloomFilter {
-                configs,
-                config_hash: config_hash.clone(),
-            },
-        }]);
-        indexer.start();
-
-        // Wait for the job to complete.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let status = indexer.status();
-            if status.completed >= 1 {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!("timed out waiting for bloom filter job");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        indexer.shutdown().await;
-
-        // Verify the Parquet file was rewritten (size should differ since
-        // bloom filters add per-column metadata).
-        let new_size = std::fs::metadata(seg_dir.join("data.parquet"))
-            .expect("parquet metadata")
-            .len();
-        assert_ne!(
-            original_size, new_size,
-            "Parquet file should be rewritten with different size after adding bloom filters"
-        );
-
-        // Verify the catalog was updated with the hash.
-        let cat = catalog_arc.read().expect("read lock");
-        let table = cat.get_table("cities").expect("table should exist");
-        let seg = table
-            .segments()
-            .iter()
-            .find(|s| s.id == "seg1")
-            .expect("segment should exist");
-        assert_eq!(
-            seg.bloom_filter_hash.as_deref(),
-            Some(config_hash.as_str()),
-            "catalog should have the bloom filter config hash"
-        );
-
-        // Verify the rewritten Parquet file is still readable.
-        let file = std::fs::File::open(seg_dir.join("data.parquet")).expect("open parquet");
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file).expect("create reader");
-        let batches: Vec<_> = reader
-            .build()
-            .expect("build reader")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("read batches");
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(
-            total_rows, 3,
-            "rewritten Parquet should have same row count"
-        );
-    }
-
-    #[tokio::test]
     async fn no_rebuild_when_hash_matches() {
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let data_dir = tmp.path();
@@ -1834,7 +1395,6 @@ mod tests {
                     index_config_hash: None,
                     index_size_bytes: None,
                     indexed_at: None,
-                    invalid_row_count: None,
                     inverted_index_hash: Some(config_hash.clone()),
                     bloom_filter_hash: None,
                     range_index_hash: None,
@@ -1946,7 +1506,6 @@ mod tests {
                     index_config_hash: None,
                     index_size_bytes: None,
                     indexed_at: None,
-                    invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
@@ -2136,363 +1695,5 @@ mod tests {
                 b"old artifact"
             );
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn local_bloom_rewrite_preserves_captured_generation_and_truthful_metadata() {
-        let (temp, catalog, directory, _) = staged_inverted_fixture();
-        let configs = vec![BloomFilterColumnConfig {
-            column: "city".to_owned(),
-            fpp: 0.01,
-            ndv: None,
-        }];
-        catalog
-            .write()
-            .expect("catalog")
-            .set_bloom_filter_columns("cities", configs.clone())
-            .expect("bloom config");
-        let config_hash = crate::catalog::compute_bloom_filter_hash(&configs);
-        let job = test_job(
-            "cities",
-            "seg1",
-            IndexAction::BloomFilter {
-                configs: configs.clone(),
-                config_hash: config_hash.clone(),
-            },
-        );
-        let captured = crate::file_lifetime::acquire_local(&directory.join("data.parquet"))
-            .expect("captured generation");
-        let captured_path = captured.path().expect("captured local path");
-        let original_bytes = std::fs::read(captured_path).expect("captured bytes");
-        let queue = Arc::new(Mutex::new(Vec::new()));
-        run_index_job(&catalog, temp.path(), None, &job, &queue, None)
-            .await
-            .expect("bloom rewrite");
-        assert_eq!(
-            std::fs::read(captured_path).expect("old reader bytes"),
-            original_bytes
-        );
-        assert_ne!(
-            captured.generation(),
-            Some(
-                crate::file_lifetime::local_generation(&directory.join("data.parquet"))
-                    .expect("new generation")
-                    .as_str()
-            )
-        );
-        crate::compaction::validate_compacted_bloom(&directory, Some(&configs))
-            .expect("physical bloom coverage");
-        let (_, rows) =
-            read_segment_batches_from_path(&directory.join("data.parquet")).expect("new rows");
-        assert_eq!(
-            rows.iter()
-                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
-                .sum::<usize>(),
-            3
-        );
-        assert_eq!(
-            catalog
-                .read()
-                .expect("catalog")
-                .get_table("cities")
-                .expect("table")
-                .segments()[0]
-                .bloom_filter_hash
-                .as_deref(),
-            Some(config_hash.as_str())
-        );
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bloom_restart_keeps_raw_data_at_both_atomic_publication_boundaries() {
-        use datafusion::arrow::array::{Int64Array, StringArray};
-        use datafusion::prelude::SessionContext;
-
-        for crash_stage in [1, 2] {
-            let (temp, catalog, directory, _) = staged_inverted_fixture();
-            let configs = vec![BloomFilterColumnConfig {
-                column: "city".to_owned(),
-                fpp: 0.01,
-                ndv: None,
-            }];
-            {
-                let mut cat = catalog.write().expect("catalog");
-                cat.set_bloom_filter_columns("cities", configs.clone())
-                    .expect("bloom config");
-                cat.save().expect("persist prepublication catalog");
-            }
-            let job = test_job(
-                "cities",
-                "seg1",
-                IndexAction::BloomFilter {
-                    config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
-                    configs: configs.clone(),
-                },
-            );
-            let source = IndexSource::capture(&catalog, &directory, &job, None).expect("source");
-            let (_, batches) =
-                read_segment_batches_from_path(source.lease.path().expect("local source"))
-                    .expect("rows");
-            let staging = temp.path().join(".index-builds/interrupted");
-            std::fs::create_dir_all(&staging).expect("staging");
-            build_staged_index(&staging, &job.action, &source.table, batches)
-                .expect("real staged bloom");
-            INDEX_PUBLICATION_CRASH.with(|point| point.set(crash_stage));
-            let interrupted = std::panic::catch_unwind(|| {
-                promote_index_files(&directory, &staging, &["data.parquet".to_owned()])
-            });
-            INDEX_PUBLICATION_CRASH.with(|point| point.set(0));
-            assert!(
-                interrupted.is_err(),
-                "crash checkpoint must interrupt actual promotion"
-            );
-            drop(source);
-            drop(catalog);
-            // Reproduce startup cleanup without running any rollback path.
-            cleanup_interrupted_index_builds(temp.path()).expect("startup cleanup");
-            let reopened = Arc::new(RwLock::new(
-                Catalog::load(temp.path()).expect("restart catalog"),
-            ));
-            assert!(
-                reopened
-                    .read()
-                    .expect("catalog")
-                    .get_table("cities")
-                    .expect("table")
-                    .segments()[0]
-                    .bloom_filter_hash
-                    .is_none(),
-                "an interrupted build must not falsely stamp completion"
-            );
-            let actual_bloom =
-                crate::compaction::validate_compacted_bloom(&directory, Some(&configs));
-            assert_eq!(actual_bloom.is_ok(), crash_stage == 2);
-            let schema = crate::schema_provider::OlapSchema::new(
-                reopened,
-                Arc::new(crate::index_cache::InvertedIndexCache::new(1024 * 1024)),
-                Arc::new(crate::index_cache::BloomFilterCache::new(1024 * 1024)),
-                None,
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            );
-            let context = SessionContext::new();
-            context
-                .catalog("datafusion")
-                .expect("default catalog")
-                .register_schema("public", Arc::new(schema))
-                .expect("register restarted schema");
-            let batches = context
-                .sql("SELECT city, population FROM cities ORDER BY city")
-                .await
-                .expect("restart query")
-                .collect()
-                .await
-                .expect("restart rows");
-            let mut actual = Vec::new();
-            for batch in batches {
-                let cities = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("typed city");
-                let populations = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("typed population");
-                for row in 0..batch.num_rows() {
-                    actual.push((cities.value(row).to_owned(), populations.value(row)));
-                }
-            }
-            assert_eq!(
-                actual,
-                vec![
-                    ("Berlin".to_owned(), 3_700_000),
-                    ("LA".to_owned(), 4_000_000),
-                    ("NYC".to_owned(), 8_000_000)
-                ]
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn bloom_job_rejects_external_local_pointer_without_stamping_coverage() {
-        let (temp, catalog, directory, _) = staged_inverted_fixture();
-        let external = temp.path().join("external.parquet");
-        let native = directory.join("data.parquet");
-        std::fs::rename(&native, &external).expect("external data placement");
-        let original = std::fs::read(&external).expect("external bytes");
-        let configs = vec![BloomFilterColumnConfig {
-            column: "city".to_owned(),
-            fpp: 0.01,
-            ndv: None,
-        }];
-        {
-            let mut cat = catalog.write().expect("catalog");
-            cat.set_bloom_filter_columns("cities", configs.clone())
-                .expect("bloom config");
-            let mut segment = cat.get_table("cities").expect("table").segments()[0].clone();
-            segment.parquet_location = Some(external.to_string_lossy().into_owned());
-            cat.remove_segment("cities", "seg1")
-                .expect("remove old pointer");
-            cat.add_segment("cities", segment)
-                .expect("external pointer");
-            cat.save().expect("save external pointer");
-        }
-        let job = test_job(
-            "cities",
-            "seg1",
-            IndexAction::BloomFilter {
-                config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
-                configs,
-            },
-        );
-        let queue = Arc::new(Mutex::new(Vec::new()));
-        assert!(
-            run_index_job(&catalog, temp.path(), None, &job, &queue, None)
-                .await
-                .is_err()
-        );
-        assert!(
-            !native.exists(),
-            "unsupported external rewrite cannot create a misleading native copy"
-        );
-        assert_eq!(
-            std::fs::read(external).expect("external data preserved"),
-            original
-        );
-        assert!(
-            catalog
-                .read()
-                .expect("catalog")
-                .get_table("cities")
-                .expect("table")
-                .segments()[0]
-                .bloom_filter_hash
-                .is_none()
-        );
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bloom_rejects_iceberg_and_noncanonical_remote_layouts_without_mutation() {
-        use futures::TryStreamExt as _;
-        use object_store::ObjectStoreExt as _;
-        for object_key in [
-            "warehouse/iceberg/data/file.parquet",
-            "tables/other/seg1/data.parquet",
-            "tables/cities/other/data-version.parquet",
-        ] {
-            let (temp, catalog, directory, _) = staged_inverted_fixture();
-            let config = crate::object_storage::ObjectStorageConfig {
-                endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
-                bucket: format!("indexer-boundary-{}", uuid::Uuid::new_v4()),
-                access_key_id: String::new(),
-                secret_access_key: String::new(),
-                region: "test".to_owned(),
-                allow_http: true,
-            };
-            let location = format!("s3://{}/{object_key}", config.bucket);
-            let original = std::fs::read(directory.join("data.parquet")).unwrap();
-            crate::object_storage::put_object_bytes(&config, object_key, original.clone())
-                .await
-                .unwrap();
-            let configs = vec![BloomFilterColumnConfig {
-                column: "city".to_owned(),
-                fpp: 0.01,
-                ndv: None,
-            }];
-            {
-                let mut cat = catalog.write().unwrap();
-                cat.set_bloom_filter_columns("cities", configs.clone())
-                    .unwrap();
-                let mut segment = cat.get_table("cities").unwrap().segments()[0].clone();
-                segment.parquet_location = Some(location.clone());
-                cat.remove_segment("cities", "seg1").unwrap();
-                cat.add_segment("cities", segment).unwrap();
-                cat.save().unwrap();
-            }
-            let persisted = std::fs::read(temp.path().join("catalog.json")).unwrap();
-            let job = test_job(
-                "cities",
-                "seg1",
-                IndexAction::BloomFilter {
-                    config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
-                    configs,
-                },
-            );
-            let queue = Arc::new(Mutex::new(Vec::new()));
-            assert!(
-                run_index_job(&catalog, temp.path(), Some(&config), &job, &queue, None)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                std::fs::read(temp.path().join("catalog.json")).unwrap(),
-                persisted
-            );
-            assert!(!temp.path().join(".index-builds").exists());
-            assert!(queue.lock().unwrap().is_empty());
-            let store = crate::object_storage::build_object_store(&config).unwrap();
-            let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
-            assert_eq!(
-                objects.len(),
-                1,
-                "refusal must never upload a native replacement"
-            );
-            assert_eq!(
-                store
-                    .get(&object_store::path::Path::from(object_key))
-                    .await
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap()
-                    .as_ref(),
-                original.as_slice()
-            );
-            let cat = catalog.read().unwrap();
-            let segment = &cat.get_table("cities").unwrap().segments()[0];
-            assert_eq!(segment.parquet_location.as_deref(), Some(location.as_str()));
-            assert!(segment.bloom_filter_hash.is_none());
-        }
-    }
-
-    #[test]
-    fn bloom_storage_guard_accepts_both_native_key_factories() {
-        let (temp, catalog, directory, _) = staged_inverted_fixture();
-        let config = crate::object_storage::ObjectStorageConfig {
-            endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
-            bucket: format!("indexer-layout-{}", uuid::Uuid::new_v4()),
-            access_key_id: String::new(),
-            secret_access_key: String::new(),
-            region: "test".to_owned(),
-            allow_http: true,
-        };
-        let configs = vec![BloomFilterColumnConfig {
-            column: "city".to_owned(),
-            fpp: 0.01,
-            ndv: None,
-        }];
-        let job = test_job(
-            "cities",
-            "seg1",
-            IndexAction::BloomFilter {
-                config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
-                configs,
-            },
-        );
-        let authority = crate::file_lifetime::remote_store_config_authority(&config).unwrap();
-        for location in [
-            config.segment_url("cities", "seg1"),
-            config.segment_url_versioned("cities", "seg1", "abc123"),
-        ] {
-            let mut cat = catalog.write().unwrap();
-            let mut segment = cat.get_table("cities").unwrap().segments()[0].clone();
-            segment.parquet_location = Some(location);
-            cat.remove_segment("cities", "seg1").unwrap();
-            cat.add_segment("cities", segment).unwrap();
-            drop(cat);
-            let source =
-                IndexSource::capture(&catalog, &directory, &job, Some(&authority)).unwrap();
-            validate_bloom_storage(&source, &directory, &job, Some(&config)).unwrap();
-        }
-        assert!(!temp.path().join(".index-builds").exists());
     }
 }

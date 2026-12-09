@@ -34,7 +34,7 @@ type ProjectedPublication = (Vec<Vec<RecordBatch>>, Arc<dyn TableProvider>);
 /// Shared registry mapping `table_name → live MutableTableProvider`.
 ///
 /// Ingestion registers each table's provider here when streaming starts so
-/// that background tasks (e.g. compaction) can refresh the provider's
+/// that background tasks (e.g. index builds) can refresh the provider's
 /// immutable segment snapshot after changing the segment set. Without this,
 /// a provider would keep serving a stale snapshot that references deleted
 /// segment files until the next flush rebuilds it.
@@ -647,7 +647,7 @@ impl MutableTableProvider {
         ))
     }
 
-    /// Coordinate admission with the same table manager used by ingestion and compaction.
+    /// Coordinate admission with the same table manager used by ingestion.
     #[must_use]
     pub fn with_upsert_registry(mut self, registry: crate::upsert::PkIndexRegistry) -> Self {
         self.upsert_registry = Some(registry);
@@ -786,7 +786,7 @@ impl MutableTableProvider {
     /// current segment list and swap it in.
     ///
     /// Called after any operation that changes a table's segment set outside
-    /// the flush path (e.g. compaction deleting a dead segment), so queries
+    /// the flush path (e.g. an index build replacing one), so queries
     /// through this provider stop referencing removed segment files.
     pub fn refresh_immutable_from_catalog(
         &self,
@@ -1461,7 +1461,6 @@ mod tests {
                     index_config_hash: None,
                     index_size_bytes: None,
                     indexed_at: None,
-                    invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
@@ -1527,7 +1526,7 @@ mod tests {
             catalog.add_segment("cities", meta).unwrap();
             catalog.save().unwrap();
         }
-        // This is the compaction publication refresh path while shared validity
+        // This is the publication refresh path while shared validity
         // persistence is still pending. The seal exists durably in the catalog.
         let refresh_provider = Arc::clone(&provider);
         let refresh_catalog = Arc::clone(&catalog);
