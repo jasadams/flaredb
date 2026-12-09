@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{
-    ArrayRef, BooleanBuilder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
-    Int32Builder, Int64Builder, LargeStringBuilder, ListBuilder, RecordBatch, StringBuilder,
-    TimestampMillisecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
-    new_empty_array,
+    ArrayRef, BooleanBuilder, Date32Builder, Date64Builder, Float32Builder, Float64Builder,
+    Int8Builder, Int16Builder, Int32Builder, Int64Builder, LargeStringBuilder, ListBuilder,
+    RecordBatch, StringBuilder, TimestampMillisecondBuilder, UInt8Builder, UInt16Builder,
+    UInt32Builder, UInt64Builder, new_empty_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef, TimeUnit};
 use serde_json::Value;
@@ -25,8 +25,10 @@ use serde_json::Value;
 ///
 /// Each message in `messages` is parsed as a JSON object. Values are coerced
 /// column-by-column to match the target `schema`. Rows that fail to parse as
-/// valid JSON, are not JSON objects, have unsupported column types, or are
-/// missing required (non-nullable) fields are skipped entirely. The returned
+/// valid JSON, are not JSON objects, have unsupported column types, hold a
+/// value that does not fit its column type (70000 into `Int16`, -1 into
+/// `UInt8`, a string into `Date32`), or are missing required (non-nullable)
+/// fields are skipped entirely; the rest of the batch is still built. The returned
 /// `usize` counts how many rows were skipped.
 ///
 /// For nullable fields, missing or `null` JSON values become Arrow nulls.
@@ -129,6 +131,8 @@ fn is_supported_type(dt: &DataType) -> bool {
                 | DataType::UInt64
                 | DataType::Float32
                 | DataType::Float64
+                | DataType::Date32
+                | DataType::Date64
                 | DataType::Utf8
                 | DataType::LargeUtf8
                 | DataType::Timestamp(TimeUnit::Millisecond, _)
@@ -140,16 +144,15 @@ fn is_supported_type(dt: &DataType) -> bool {
 fn can_coerce(val: &Value, dt: &DataType) -> bool {
     match dt {
         DataType::Boolean => val.is_boolean(),
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64
-        | DataType::Float32
-        | DataType::Float64 => val.is_number(),
+        DataType::Int8 => coerce_int::<i8>(val),
+        DataType::Int16 => coerce_int::<i16>(val),
+        DataType::Int32 | DataType::Date32 => coerce_int::<i32>(val),
+        DataType::Int64 | DataType::Date64 => coerce_int::<i64>(val),
+        DataType::UInt8 => coerce_int::<u8>(val),
+        DataType::UInt16 => coerce_int::<u16>(val),
+        DataType::UInt32 => coerce_int::<u32>(val),
+        DataType::UInt64 => coerce_int::<u64>(val),
+        DataType::Float32 | DataType::Float64 => val.is_number(),
         DataType::Timestamp(TimeUnit::Millisecond, _) => val.is_number() || val.is_string(),
         DataType::Utf8 | DataType::LargeUtf8 => val.is_string(),
         DataType::List(field) => {
@@ -193,6 +196,8 @@ fn build_column(
         DataType::UInt16 => build_uint16_column(field_name, parsed_rows, row_valid, capacity),
         DataType::UInt32 => build_uint32_column(field_name, parsed_rows, row_valid, capacity),
         DataType::UInt64 => build_uint64_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Date32 => build_date32_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Date64 => build_date64_column(field_name, parsed_rows, row_valid, capacity),
         DataType::Float32 => build_float32_column(field_name, parsed_rows, row_valid, capacity),
         DataType::Float64 => build_float64_column(field_name, parsed_rows, row_valid, capacity),
         DataType::Utf8 => Ok(build_utf8_column(
@@ -233,6 +238,42 @@ fn extract_json_value<'a>(
 // an Arrow null when the JSON field is missing/null.
 // ---------------------------------------------------------------------------
 
+/// The integer a JSON number denotes, if it fits `T`.
+///
+/// Integers must fit `T` exactly. A fractional number is truncated toward
+/// zero first (the established behaviour for floats sent to integer columns)
+/// and the truncated value must then fit `T`. Out-of-range values are
+/// `None`, never saturated.
+fn json_int<T: TryFrom<i128>>(val: &Value) -> Option<T> {
+    let Value::Number(n) = val else {
+        return None;
+    };
+    let wide = if let Some(i) = n.as_i64() {
+        i128::from(i)
+    } else if let Some(u) = n.as_u64() {
+        i128::from(u)
+    } else {
+        let f = n.as_f64().filter(|f| f.is_finite())?;
+        // Beyond 2^100 no 64-bit column can hold the value; reject before the
+        // saturating float-to-int cast could produce a wrong in-range number.
+        if f.abs() >= 2f64.powi(100) {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "spec requires truncating float to int; magnitude checked above"
+        )]
+        {
+            f.trunc() as i128
+        }
+    };
+    T::try_from(wide).ok()
+}
+
+fn coerce_int<T: TryFrom<i128>>(val: &Value) -> bool {
+    json_int::<T>(val).is_some()
+}
+
 macro_rules! build_int_column {
     ($fn_name:ident, $builder:ident, $int_ty:ty) => {
         fn $fn_name(
@@ -247,67 +288,11 @@ macro_rules! build_int_column {
                     continue;
                 }
                 match extract_json_value(row.as_ref(), field_name) {
-                    Some(Value::Number(n)) => {
-                        // Try integer first, then truncate from float.
-                        let val = n
-                            .as_i64()
-                            .and_then(|i| <$int_ty>::try_from(i).ok())
-                            .or_else(|| n.as_u64().and_then(|u| <$int_ty>::try_from(u).ok()))
-                            .or_else(|| {
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    reason = "spec requires truncating float to int"
-                                )]
-                                n.as_f64().map(|f| f as $int_ty)
-                            })
-                            .context(concat!(
-                                "failed to coerce JSON number to ",
-                                stringify!($int_ty)
-                            ))?;
-                        builder.append_value(val);
-                    }
-                    _ => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-    };
-}
-
-macro_rules! build_uint_column {
-    ($fn_name:ident, $builder:ident, $uint_ty:ty) => {
-        fn $fn_name(
-            field_name: &str,
-            parsed_rows: &[Option<serde_json::Map<String, Value>>],
-            row_valid: &[bool],
-            capacity: usize,
-        ) -> Result<ArrayRef> {
-            let mut builder = $builder::with_capacity(capacity);
-            for (row, valid) in parsed_rows.iter().zip(row_valid) {
-                if !valid {
-                    continue;
-                }
-                match extract_json_value(row.as_ref(), field_name) {
-                    Some(Value::Number(n)) => {
-                        let val = n
-                            .as_u64()
-                            .and_then(|u| <$uint_ty>::try_from(u).ok())
-                            .or_else(|| n.as_i64().and_then(|i| <$uint_ty>::try_from(i).ok()))
-                            .or_else(|| {
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    clippy::cast_sign_loss,
-                                    reason = "spec requires truncating float to uint"
-                                )]
-                                n.as_f64().map(|f| f as $uint_ty)
-                            })
-                            .context(concat!(
-                                "failed to coerce JSON number to ",
-                                stringify!($uint_ty)
-                            ))?;
-                        builder.append_value(val);
-                    }
-                    _ => builder.append_null(),
+                    Some(value) => builder.append_value(
+                        json_int::<$int_ty>(value)
+                            .context(concat!("JSON value does not fit ", stringify!($int_ty)))?,
+                    ),
+                    None => builder.append_null(),
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -319,11 +304,13 @@ build_int_column!(build_int8_column, Int8Builder, i8);
 build_int_column!(build_int16_column, Int16Builder, i16);
 build_int_column!(build_int32_column, Int32Builder, i32);
 build_int_column!(build_int64_column, Int64Builder, i64);
-
-build_uint_column!(build_uint8_column, UInt8Builder, u8);
-build_uint_column!(build_uint16_column, UInt16Builder, u16);
-build_uint_column!(build_uint32_column, UInt32Builder, u32);
-build_uint_column!(build_uint64_column, UInt64Builder, u64);
+build_int_column!(build_uint8_column, UInt8Builder, u8);
+build_int_column!(build_uint16_column, UInt16Builder, u16);
+build_int_column!(build_uint32_column, UInt32Builder, u32);
+build_int_column!(build_uint64_column, UInt64Builder, u64);
+// Date32 is days and Date64 is milliseconds since the epoch, as integers.
+build_int_column!(build_date32_column, Date32Builder, i32);
+build_int_column!(build_date64_column, Date64Builder, i64);
 
 /// Parse a timestamp string to epoch milliseconds.
 ///
@@ -1212,7 +1199,7 @@ mod tests {
     #[test]
     fn unsupported_data_type_skips_row() {
         let schema = make_schema(&[
-            ("ts", DataType::Date32, false), // Not in supported types list
+            ("ts", DataType::Binary, false), // Not in supported types list
         ]);
 
         let messages: Vec<&[u8]> = vec![br#"{"ts": 19000}"#];
@@ -1241,10 +1228,65 @@ mod tests {
         let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
         assert_eq!(errors, 2, "70000 into Int16 and -1 into UInt8 are errors");
         assert_eq!(batch.num_rows(), 2);
-        let i16s = batch.column(0).as_primitive::<datafusion::arrow::datatypes::Int16Type>();
+        let i16s = batch
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int16Type>();
         assert_eq!((i16s.value(0), i16s.value(1)), (1, i16::MIN));
-        let u8s = batch.column(1).as_primitive::<datafusion::arrow::datatypes::UInt8Type>();
+        let u8s = batch
+            .column(1)
+            .as_primitive::<datafusion::arrow::datatypes::UInt8Type>();
         assert_eq!((u8s.value(0), u8s.value(1)), (1, u8::MAX));
+    }
+
+    #[test]
+    fn date_columns_take_integers_and_reject_strings() {
+        use datafusion::arrow::datatypes::{Date32Type, Date64Type};
+        let schema = make_schema(&[
+            ("d32", DataType::Date32, true),
+            ("d64", DataType::Date64, true),
+        ]);
+        let messages: Vec<&[u8]> = vec![
+            br#"{"d32": 19000, "d64": 1641600000000}"#,
+            br#"{"d32": -25567, "d64": -2208988800000}"#,
+            br#"{"d32": null}"#,
+            br#"{"d32": "2022-01-01", "d64": 1}"#,
+            br#"{"d32": 1, "d64": "2022-01-01"}"#,
+            br#"{"d32": 3000000000, "d64": 1}"#,
+        ];
+        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
+        assert_eq!(
+            errors, 3,
+            "string into either date and an out-of-range Date32"
+        );
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.column(0).data_type(), &DataType::Date32);
+        assert_eq!(batch.column(1).data_type(), &DataType::Date64);
+        let d32 = batch.column(0).as_primitive::<Date32Type>();
+        assert_eq!((d32.value(0), d32.value(1)), (19_000, -25_567));
+        assert!(d32.is_null(2));
+        let d64 = batch.column(1).as_primitive::<Date64Type>();
+        assert_eq!(
+            (d64.value(0), d64.value(1)),
+            (1_641_600_000_000, -2_208_988_800_000)
+        );
+    }
+
+    #[test]
+    fn fractional_numbers_truncate_into_integers_but_must_then_fit() {
+        let schema = make_schema(&[("i8_col", DataType::Int8, true)]);
+        let messages: Vec<&[u8]> = vec![
+            br#"{"i8_col": 3.9}"#,
+            br#"{"i8_col": -3.9}"#,
+            br#"{"i8_col": 127.5}"#,
+            br#"{"i8_col": 128.0}"#,
+            br#"{"i8_col": 1e300}"#,
+        ];
+        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
+        assert_eq!(errors, 2);
+        let values = batch
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int8Type>();
+        assert_eq!(values.values().to_vec(), vec![3, -3, 127]);
     }
 
     #[test]
