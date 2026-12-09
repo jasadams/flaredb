@@ -1225,6 +1225,29 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_integer_skips_row_instead_of_saturating() {
+        // 70000 does not fit Int16 and -1 does not fit UInt8: each row is a
+        // per-row error (skipped and counted), never a saturated value.
+        let schema = make_schema(&[
+            ("i16_col", DataType::Int16, true),
+            ("u8_col", DataType::UInt8, true),
+        ]);
+        let messages: Vec<&[u8]> = vec![
+            br#"{"i16_col": 1, "u8_col": 1}"#,
+            br#"{"i16_col": 70000, "u8_col": 1}"#,
+            br#"{"i16_col": 1, "u8_col": -1}"#,
+            br#"{"i16_col": -32768, "u8_col": 255}"#,
+        ];
+        let (batch, errors) = deserialize_json_batch(&messages, &schema).expect("batch survives");
+        assert_eq!(errors, 2, "70000 into Int16 and -1 into UInt8 are errors");
+        assert_eq!(batch.num_rows(), 2);
+        let i16s = batch.column(0).as_primitive::<datafusion::arrow::datatypes::Int16Type>();
+        assert_eq!((i16s.value(0), i16s.value(1)), (1, i16::MIN));
+        let u8s = batch.column(1).as_primitive::<datafusion::arrow::datatypes::UInt8Type>();
+        assert_eq!((u8s.value(0), u8s.value(1)), (1, u8::MAX));
+    }
+
+    #[test]
     fn wrong_json_type_for_field_skips_row() {
         let schema = make_schema(&[
             ("id", DataType::Int64, false),
