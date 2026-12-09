@@ -225,14 +225,8 @@ impl IcebergScanProvider {
             .context("Iceberg scan snapshot is absent from loaded metadata")?;
         let iceberg_schema = snapshot.schema(table.metadata())?;
         let schema: ArrowSchema = iceberg_schema.as_ref().try_into()?;
-        let declared = match table
-            .metadata()
-            .properties()
-            .get(crate::iceberg_sink::PROP_TS_UNITS)
-        {
-            Some(units) => crate::iceberg_schema::denormalize_arrow_schema(&schema, units),
-            None => schema,
-        };
+        let declared =
+            crate::iceberg_schema::declared_schema(&schema, table.metadata().properties());
         Ok(Self {
             table: Arc::new(table),
             snapshot_id,

@@ -98,6 +98,9 @@ pub const PROP_UPSERT_CONFIG: &str = "flaredb.config.upsert";
 /// omitted (they pass through unchanged). See
 /// `docs/archive/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
 pub const PROP_TS_UNITS: &str = "flaredb.ts_units";
+/// Table property recording the declared Arrow type of each column Iceberg
+/// stores as another type (`col=Type` comma list); see [`crate::iceberg_schema`].
+pub const PROP_ARROW_TYPES: &str = "flaredb.arrow_types";
 
 /// One committed Iceberg data file backing a sealed segment — the inputs a read
 /// reader needs to register it as a native-scan segment (single-copy step 2).
@@ -633,6 +636,9 @@ impl IcebergSink {
         // property so every read reconstructs the declared (ms) precision.
         let (normalized, ts_overrides) =
             crate::iceberg_schema::normalize_arrow_schema_for_iceberg(arrow_schema);
+        // Likewise for the scalar types Iceberg stores as another type.
+        let (normalized, type_overrides) =
+            crate::iceberg_schema::normalize_scalar_types_for_iceberg(&normalized);
         let schema = arrow_schema_to_schema_auto_assign_ids(&normalized)
             .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
         let mut table_props = self.reader_policy.to_properties();
@@ -640,6 +646,12 @@ impl IcebergSink {
             table_props.insert(
                 PROP_TS_UNITS.to_owned(),
                 crate::iceberg_schema::encode_ts_units(&ts_overrides),
+            );
+        }
+        if !type_overrides.is_empty() {
+            table_props.insert(
+                PROP_ARROW_TYPES.to_owned(),
+                crate::iceberg_schema::encode_arrow_types(&type_overrides),
             );
         }
         let creation = TableCreation::builder()
@@ -1269,15 +1281,10 @@ async fn committed_files_in_table(
 
 fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
     let arrow: ArrowSchema = table.metadata().current_schema().as_ref().try_into()?;
-    let declared = table
-        .metadata()
-        .properties()
-        .get(PROP_TS_UNITS)
-        .map_or_else(
-            || arrow.clone(),
-            |units| crate::iceberg_schema::denormalize_arrow_schema(&arrow, units),
-        );
-    Ok(Arc::new(declared))
+    Ok(Arc::new(crate::iceberg_schema::declared_schema(
+        &arrow,
+        table.metadata().properties(),
+    )))
 }
 
 /// Read a committed Iceberg data file's primary-key columns (in physical row
@@ -1292,6 +1299,23 @@ pub(crate) async fn read_pk_columns_via_file_io(
     pk_cols: &[String],
 ) -> Result<Vec<RecordBatch>> {
     read_pk_columns_bounded(table, url, pk_cols, None).await
+}
+
+/// Cast `batch`'s columns to the types the table declares for them, so a read
+/// returns the declared Arrow type, not the type the Iceberg data file stores.
+fn align_to_declared(batch: &RecordBatch, declared: &ArrowSchema) -> Result<RecordBatch> {
+    let fields = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            let field = declared
+                .field_with_name(f.name())
+                .with_context(|| format!("column '{}' is not in the table schema", f.name()))?;
+            Ok(Arc::new(field.clone().with_nullable(f.is_nullable())))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::iceberg_schema::cast_batch_to_schema(batch, &Arc::new(ArrowSchema::new(fields)))
 }
 
 pub(crate) async fn read_pk_columns_bounded(
@@ -1350,6 +1374,7 @@ pub(crate) async fn stream_pk_columns_bounded(
         })
         .collect::<Result<Vec<usize>>>()?;
     let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
+    let declared = declared_arrow_schema(table)?;
     let mut reader = builder
         .with_projection(mask)
         .build()
@@ -1358,7 +1383,8 @@ pub(crate) async fn stream_pk_columns_bounded(
         if let Some(token) = &lifetime {
             token.check()?;
         }
-        consume(batch.with_context(|| format!("read PK batch from '{url}'"))?)?;
+        let batch = batch.with_context(|| format!("read PK batch from '{url}'"))?;
+        consume(align_to_declared(&batch, &declared)?)?;
     }
     if let Some(token) = &lifetime {
         token.check()?;
