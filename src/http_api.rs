@@ -1336,9 +1336,9 @@ mod tests {
         {
             let mut registry = state.task_health.write().expect("write lock");
             registry.insert(
-                "retention".to_owned(),
+                "indexer".to_owned(),
                 BackgroundTaskHealth {
-                    name: "retention".to_owned(),
+                    name: "indexer".to_owned(),
                     status: "running".to_owned(),
                     error: None,
                 },
@@ -1369,11 +1369,11 @@ mod tests {
             "status should be 'healthy' when all tasks are running"
         );
         assert_eq!(
-            health["background_tasks"]["retention"]["status"], "running",
-            "retention status should be 'running'"
+            health["background_tasks"]["indexer"]["status"], "running",
+            "indexer status should be 'running'"
         );
         assert!(
-            health["background_tasks"]["retention"]["error"].is_null(),
+            health["background_tasks"]["indexer"]["error"].is_null(),
             "error should be absent for running task"
         );
     }
