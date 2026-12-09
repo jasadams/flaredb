@@ -356,9 +356,18 @@ impl ParquetSegment {
             0
         };
 
-        let column_stats = SegmentIndexes::load_column_stats(&segment_dir);
+        // A segment sealed into a local warehouse has its data file there, not in
+        // the segment directory; its statistics and bloom filters come from it.
+        let local_data_file = parquet_location
+            .as_deref()
+            .filter(|location| !location.starts_with("s3://"))
+            .map(PathBuf::from);
+        let column_stats = local_data_file.as_deref().map_or_else(
+            || SegmentIndexes::load_column_stats(&segment_dir),
+            |path| SegmentIndexes::load_column_stats_from_file(path, schema.as_ref()),
+        );
 
-        let indexes = SegmentIndexes::new(
+        let mut indexes = SegmentIndexes::new(
             segment_dir.clone(),
             Some(star_tree_cache),
             inverted_cache,
@@ -366,6 +375,16 @@ impl ParquetSegment {
             range_cache,
             column_stats,
         );
+        if let Some(data_file) = local_data_file {
+            indexes = indexes.with_catalog(
+                Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
+                crate::index_catalog::DataBinding::local_file(
+                    Arc::from("__local__"),
+                    segment_dir.clone(),
+                    data_file,
+                ),
+            );
+        }
 
         Self {
             segment_dir,
@@ -488,11 +507,19 @@ impl ParquetSegment {
                 )
             },
             |url| {
-                crate::index_catalog::DataBinding::object(
-                    Arc::clone(&table),
-                    self.segment_dir.clone(),
-                    Arc::from(url.as_str()),
-                )
+                if url.starts_with("s3://") {
+                    crate::index_catalog::DataBinding::object(
+                        Arc::clone(&table),
+                        self.segment_dir.clone(),
+                        Arc::from(url.as_str()),
+                    )
+                } else {
+                    crate::index_catalog::DataBinding::local_file(
+                        Arc::clone(&table),
+                        self.segment_dir.clone(),
+                        PathBuf::from(url),
+                    )
+                }
             },
         );
         self.indexes = self.indexes.with_catalog(catalog, binding);
@@ -588,7 +615,7 @@ impl ParquetSegment {
                 parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
             (
                 Arc::clone(reader.schema()),
-                SegmentIndexes::column_stats_from_metadata(reader.metadata()),
+                SegmentIndexes::column_stats_for_declared(reader.metadata(), self.schema.as_ref()),
             )
         } else {
             // A snapshot-bound remote raw schema can prove required fields;
@@ -1405,7 +1432,10 @@ impl ParquetSegment {
         };
 
         let metadata = self.segment_footer_metadata(Some(s3)).await?;
-        let stats = crate::segment_indexes::SegmentIndexes::column_stats_from_metadata(&metadata);
+        let stats = crate::segment_indexes::SegmentIndexes::column_stats_for_declared(
+            &metadata,
+            self.schema.as_ref(),
+        );
         // Race-tolerant: an immutable segment yields identical stats, so if a
         // concurrent pre-pass set it first we keep theirs and drop ours.
         self.check_lifetime()?;

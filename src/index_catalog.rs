@@ -70,6 +70,22 @@ impl DataBinding {
         }
     }
 
+    /// Construct a binding for a segment whose data file is a local file other
+    /// than `{segment_dir}/data.parquet`: the Iceberg data file a seal committed
+    /// to a local warehouse. The index sidecars stay in `segment_dir`; the bloom
+    /// filters are read from `data_file`.
+    #[must_use]
+    pub const fn local_file(table: Arc<str>, segment_dir: PathBuf, data_file: PathBuf) -> Self {
+        Self {
+            table,
+            data_file: DataFileRef::LocalFile {
+                segment_dir,
+                data_file,
+            },
+            snapshot: None,
+        }
+    }
+
     /// Construct a binding for an object-store-backed (owned-but-remote) data
     /// file. The local sidecar directory is still carried because Phase-1
     /// index artifacts (`startree.idx`, …) live next to the local `segment_dir`
@@ -122,9 +138,9 @@ impl DataBinding {
     #[must_use]
     pub fn segment_dir(&self) -> Option<&Path> {
         match &self.data_file {
-            DataFileRef::Local { segment_dir } | DataFileRef::Object { segment_dir, .. } => {
-                Some(segment_dir)
-            }
+            DataFileRef::Local { segment_dir }
+            | DataFileRef::LocalFile { segment_dir, .. }
+            | DataFileRef::Object { segment_dir, .. } => Some(segment_dir),
             DataFileRef::IcebergSnapshot { .. } => None,
         }
     }
@@ -136,6 +152,12 @@ impl DataBinding {
 pub enum DataFileRef {
     /// Local segment directory containing `data.parquet` (+ today's sidecars).
     Local { segment_dir: PathBuf },
+    /// A local data file outside the segment directory (the Iceberg data file of
+    /// a segment sealed into a local warehouse); sidecars are in `segment_dir`.
+    LocalFile {
+        segment_dir: PathBuf,
+        data_file: PathBuf,
+    },
     /// Object-store-backed `data.parquet` (`s3://…`). The `segment_dir` still
     /// locates the local index sidecars (Phase 1 keeps them on disk).
     Object { segment_dir: PathBuf, url: Arc<str> },
@@ -398,7 +420,10 @@ impl ManifestIndexCatalog {
         Some(match kind {
             IndexKind::StarTree => dir.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
             IndexKind::Inverted => dir.join(crate::inverted_index::INVERTED_INDEX_FILENAME),
-            IndexKind::Bloom => dir.join("data.parquet"),
+            IndexKind::Bloom => match &binding.data_file {
+                DataFileRef::LocalFile { data_file, .. } => data_file.clone(),
+                _ => dir.join("data.parquet"),
+            },
             IndexKind::Range => dir.join(format!("range_{}.idx", column.unwrap_or_default())),
         })
     }
