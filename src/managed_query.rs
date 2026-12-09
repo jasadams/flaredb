@@ -67,25 +67,9 @@ impl ManagedQuery {
             .with_extension(Arc::clone(&tables))
             .with_extension(Arc::clone(&native));
         let catalogs = freeze_catalogs(&state, &lifetime, &tables, &native, timeout)?;
-        let mut builder = SessionStateBuilder::new_from_existing(state)
+        let builder = SessionStateBuilder::new_from_existing(state)
             .with_config(config)
             .with_catalog_list(catalogs);
-        if let Some(replica) = ctx
-            .state()
-            .config()
-            .get_extension::<crate::read_replica::ReplicaAdmission>()
-        {
-            lifetime.check()?;
-            let admitted = replica.admit(Arc::clone(&lifetime), timeout)?;
-            builder = builder.with_catalog_list(admitted.catalogs).with_config(
-                ctx.state()
-                    .config()
-                    .clone()
-                    .with_create_default_catalog_and_schema(false)
-                    .with_extension(Arc::clone(&lifetime))
-                    .with_extension(admitted.views),
-            );
-        }
         lifetime.check()?;
         Ok(Self {
             ctx: SessionContext::new_with_state(builder.build()),

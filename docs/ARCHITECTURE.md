@@ -22,7 +22,7 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   (`src/main.rs`). There are no workspace crates yet; the three-crate split is
   [Phase 5](plans/2026-12-05-back-to-basics-design.md#phase-5-maintenance-and-crates).
 - `src/main.rs` and `src/cli.rs`: flags (data dir, `--http`, `--flight`, memory and cache
-  sizes, S3, `--iceberg-sink-*`, `--read-replica`), startup wiring, recovery, and the
+  sizes, S3, `--iceberg-sink-*`), startup wiring, recovery, and the
   interactive REPL (`src/repl/`, dot-commands such as `.table`, `.load`, `.index`,
   `.ingest`, plus SQL). It also starts the HTTP and Flight listeners and the background tasks.
 - `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
@@ -32,8 +32,7 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
 
 ## 3. The query session
 
-`src/session.rs` is the one place a session is built. The server (`main.rs`), the read replica
-(`read_replica.rs`) and the tests call `build_session(SessionParts)`. It builds a DataFusion
+`src/session.rs` is the one place a session is built. The server (`main.rs`) and the tests call `build_session(SessionParts)`. It builds a DataFusion
 `SessionContext` with:
 
 - the session config from `default_session_config()` in `lib.rs` (Parquet filter pushdown,
@@ -175,7 +174,7 @@ Two mechanisms record sealed segments:
 - **Local catalog**, `catalog.json` in the data directory (`src/catalog.rs`): a single-writer
   JSON file, written atomically, holding every table's schema, ingestion config, index
   configs, upsert config and segment list (`TableMetadata`, `SegmentMetadata`). It is the
-  serving catalog in every writer mode (the read replica has none): queries, recovery and the optimizer read it. Segment data
+  serving catalog: queries, recovery and the optimizer read it. Segment data
   is local files or S3 objects (`src/object_storage.rs`, `parquet_location`).
 - **Iceberg sink** (`src/iceberg_sink.rs`, enabled by `--iceberg-sink-uri`,
   `--iceberg-sink-warehouse`, plus S3): each seal is a `fast_append` commit to an owned
@@ -255,11 +254,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
 
 ## 12. The read replica
 
-`--read-replica` (`src/read_replica.rs`, `ReadReplicaEngine`) starts a query-only node with no
-`catalog.json`, ingestion or mutable tier. It hydrates schema and star-tree config from the
-Iceberg catalog and the shared index store and serves aggregates from the committed Iceberg
-star-tree. It builds its session with the same `build_session`. Its query path covers committed
-data only.
+The read replica was removed in Phase 2 (FLA-225) and is to be restored after Phase 3.
 
 ## 13. Tests and benchmarks
 

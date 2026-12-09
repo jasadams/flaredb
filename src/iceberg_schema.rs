@@ -14,7 +14,7 @@
 //!   table property.
 //! - **read** (`µs → ms`): reconstruct the declared schema from that property and
 //!   cast cold batches back, so `SELECT *` / aggregation stay ms-visible on the
-//!   writer AND a stateless replica (which has no local config).
+//!   writer AND a reader with no local config.
 //!
 //! Design: `docs/archive/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
 

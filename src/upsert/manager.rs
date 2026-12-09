@@ -290,8 +290,8 @@ impl PartitionUpsertManager {
 
     /// Derive each immutable segment's valid (still-current) doc-id set from the
     /// rebuilt PK index: a `doc_id` is valid iff the index still points at it for
-    /// its primary key. This is the **ground-truth validity** a stateless read
-    /// replica reconstructs from committed data, independent of any published /
+    /// its primary key. This is the **ground-truth validity** a reader with no
+    /// local config reconstructs from committed data, independent of any published /
     /// shared validity bitmap (which can lag the writer's live state). Build the
     /// index over ALL physical rows (no input bitmap) oldest-first first, then
     /// call this — last-writer-wins leaves only current doc-ids in the index.
@@ -396,30 +396,6 @@ impl PartitionUpsertManager {
     /// This is the batch-based core shared by [`rebuild_from_segments`] (local
     /// file read) and startup recovery for S3-backed segments (Parquet streamed
     /// from object storage into memory — no local copy).
-    /// Consume one projected batch without retaining the historical file.
-    pub(crate) fn index_segment_batch_at(
-        &mut self,
-        segment_id: &str,
-        batch: &RecordBatch,
-        offset: u32,
-    ) -> Result<()> {
-        for row in 0..batch.num_rows() {
-            let doc_id = offset
-                .checked_add(u32::try_from(row)?)
-                .context("PK doc-id overflow")?;
-            let hash = self.hash_primary_key(batch, row)?;
-            self.pk_index.insert(
-                hash,
-                RecordLocation {
-                    segment_ref: SegmentRef::Immutable {
-                        segment_id: segment_id.to_owned(),
-                    },
-                    doc_id,
-                },
-            );
-        }
-        Ok(())
-    }
     pub fn index_segment_batches(
         &mut self,
         segment_id: &str,
@@ -729,10 +705,10 @@ mod tests {
         assert!(mgr.lookup(424_242).is_some(), "seg2 entry must survive");
     }
 
-    /// Ground-truth replica validity (fix B): after indexing all committed
+    /// Ground-truth validity (fix B): after indexing all committed
     /// segments oldest-first, `valid_doc_ids_by_segment` returns each segment's
     /// still-current doc-ids — a row superseded by a later segment is excluded
-    /// from the older segment's valid set. This is what a read replica
+    /// from the older segment's valid set. This is what a reader with no local config
     /// reconstructs from committed data, independent of any published bitmap.
     #[test]
     fn valid_doc_ids_by_segment_reflects_cross_segment_supersession() {

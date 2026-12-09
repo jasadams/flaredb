@@ -30,7 +30,7 @@ storage or decoding errors remain errors. Cancellation and failed fills release
 their reservations. Predicates, row selections and other selective scan paths
 continue to use their selective readers.
 
-The writer and read-replica engines install the same memory policy. Legacy local
+The writer engine installs the memory policy. Legacy local
 aggregation contexts inherit the worker runtime or the shared pool; they do not
 create an independent query-memory budget.
 

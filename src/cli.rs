@@ -150,15 +150,6 @@ pub struct Cli {
         default_value = "flaredb"
     )]
     pub iceberg_sink_namespace: String,
-
-    /// Run as a stateless cold READ replica (Phase 5a). The node serves owned
-    /// tables' committed cold data purely from the shared Iceberg catalog + the
-    /// shared index store — it hydrates its catalog from Iceberg (NO local
-    /// `catalog.json`), does NOT ingest, and has no mutable/hot tier. Requires
-    /// the Iceberg sink (`--iceberg-sink-uri`/`-warehouse`) + the S3 object store,
-    /// and `--http` and/or `--flight`. Incompatible with `--load-tables`.
-    #[arg(long, env = "FLAREDB_READ_REPLICA")]
-    pub read_replica: bool,
 }
 
 /// Resolve startup sources explicitly so CLI/environment provenance is retained.
@@ -194,11 +185,7 @@ pub fn resolve_ingestion_memory(cli: &Cli) -> Result<rust_olap::memory_config::R
             explicit: sources(&cli.memory_envelope, "FLAREDB_MEMORY_ENVELOPE")?,
         },
         sources(&cli.memory_headroom, "FLAREDB_MEMORY_HEADROOM")?,
-        if cli.read_replica {
-            RuntimeRole::Replica
-        } else {
-            RuntimeRole::Writer
-        },
+        RuntimeRole::Writer,
         sources(&cli.memory_ingestion, "FLAREDB_MEMORY_INGESTION")?,
     )?;
     tracing::info!(envelope = profile.envelope(), terms = ?profile.terms(), groups = ?profile.groups(), "Retained ingestion memory profile");

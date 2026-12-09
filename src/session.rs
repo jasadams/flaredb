@@ -1,6 +1,6 @@
 //! The one place a `FlareDB` query session is assembled.
 //!
-//! The server, the read replica, the HTTP API and the tests all call
+//! The server, the HTTP API and the tests all call
 //! [`build_session`], so a change to the session wiring (config, optimizer
 //! rule, query planner, HLL UDAF, S3 store) happens once and every test
 //! exercises what the server runs.

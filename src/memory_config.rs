@@ -124,7 +124,6 @@ fn decimal(input: &str) -> Result<u128, SizeError> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeRole {
     Writer,
-    Replica,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Coverage {
@@ -247,7 +246,6 @@ pub const fn ingestion_registration(role: RuntimeRole, envelope: usize) -> Regis
                 default: Some(DefaultCap::Fixed(envelope / 4)),
                 minimum: MIN_INGESTION_BYTES,
             },
-            RuntimeRole::Replica => RegistrationState::Disabled,
         },
     }
 }
@@ -579,14 +577,6 @@ mod tests {
         assert_eq!(profile.groups()[0].cap.as_ref().unwrap().bytes, 256 << 20);
         assert_eq!(profile.headroom().bytes, (1 << 30) / 10);
         assert_eq!(profile.unmanaged().count(), 5);
-        let profile = resolve_ingestion_profile(
-            envelope.clone(),
-            ValueSources::default(),
-            RuntimeRole::Replica,
-            ValueSources::default(),
-        )
-        .unwrap();
-        assert_eq!(profile.groups()[0].coverage, Coverage::Disabled);
         let override_cap = ValueSources {
             cli: Some("64M".to_owned()),
             ..ValueSources::default()
@@ -605,17 +595,6 @@ mod tests {
                 .unwrap()
                 .source,
             Provenance::Cli
-        );
-        assert_eq!(
-            resolve_ingestion_profile(
-                envelope.clone(),
-                ValueSources::default(),
-                RuntimeRole::Replica,
-                override_cap
-            )
-            .unwrap_err()
-            .kind,
-            ConfigErrorKind::UnsupportedOverride(Group::Ingestion)
         );
         for invalid in [
             "0",
@@ -808,11 +787,11 @@ mod tests {
         assert_eq!(error.attempted.unwrap().source, Provenance::Cli);
     }
     #[test]
-    fn defaults_run_once_even_when_overridden_and_roles_reresolve() {
+    fn defaults_run_once_even_when_overridden() {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        fn default(role: RuntimeRole, envelope: usize) -> Result<usize, ConfigError> {
+        fn default(_role: RuntimeRole, envelope: usize) -> Result<usize, ConfigError> {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(envelope / if role == RuntimeRole::Writer { 4 } else { 8 })
+            Ok(envelope / 4)
         }
         let mut input = context_fixture();
         input.registrations[0] = Some(Registration {
@@ -841,15 +820,6 @@ mod tests {
                 .bytes,
             64
         );
-        input.role = RuntimeRole::Replica;
-        assert_eq!(
-            resolve_profile(&input).unwrap().groups()[0]
-                .cap
-                .as_ref()
-                .unwrap()
-                .bytes,
-            32
-        );
-        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

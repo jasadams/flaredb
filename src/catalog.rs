@@ -650,17 +650,6 @@ impl Catalog {
         self.tables.insert(name, table);
         Ok(())
     }
-    pub(crate) fn set_table_storage_identity(
-        &mut self,
-        name: &str,
-        uuid: String,
-        policy: crate::read_lifetime::ReaderPolicy,
-    ) -> Result<()> {
-        let table = self.table_for_mutation(name)?;
-        table.table_uuid = uuid;
-        table.reader_policy = Some(policy);
-        Ok(())
-    }
     pub fn set_reader_policy(&mut self, policy: &crate::read_lifetime::ReaderPolicy) -> Result<()> {
         policy.validate()?;
         if let Some(previous) = &self.reader_policy {

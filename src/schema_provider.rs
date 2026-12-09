@@ -98,19 +98,6 @@ pub(crate) struct BoundNativeProvider {
     lifetime: Arc<crate::read_lifetime::ReadLifetime>,
 }
 impl BoundNativeProvider {
-    pub(crate) fn bind(
-        inner: Arc<dyn TableProvider>,
-        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
-        metadata: crate::catalog::TableMetadata,
-    ) -> Arc<dyn TableProvider> {
-        Arc::new(Self {
-            metadata,
-            inner,
-            lifetime,
-        })
-    }
-}
-impl BoundNativeProvider {
     pub(crate) const fn original_lifetime(&self) -> &Arc<crate::read_lifetime::ReadLifetime> {
         &self.lifetime
     }
@@ -194,16 +181,6 @@ impl OlapSchema {
             admission_leases: HashMap::new(),
             admission_lifetime: None,
         }
-    }
-
-    /// Bind replica storage providers to this admission's original deadline.
-    #[must_use]
-    pub(crate) fn with_admission_lifetime(
-        mut self,
-        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
-    ) -> Self {
-        self.admission_lifetime = Some(lifetime);
-        self
     }
 
     /// Capture native catalog generation and validity before any worker reads.

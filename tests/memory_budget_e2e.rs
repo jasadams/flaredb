@@ -450,9 +450,8 @@ fn resolver_precedence_minima_coverage_and_overflow() {
     );
 }
 #[test]
-fn disabled_replica_and_unknown_envelope() {
+fn disabled_registration_and_unknown_envelope() {
     let mut settings = input(Group::Ingestion, 64);
-    settings.role = RuntimeRole::Replica;
     settings.registrations[0] = Some(Registration {
         group: Group::Ingestion,
         state: RegistrationState::Disabled,

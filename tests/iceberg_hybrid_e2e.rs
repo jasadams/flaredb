@@ -19,7 +19,7 @@
 //!      `ParquetSegment`s (`SegmentQueryExec` with `scan_segments == 0`,
 //!      `indexed_segments > 0`), NOT a monolithic star-tree-less cold scan. A cold
 //!      scan would orphan the star-tree and full-scan S3 (the 32s→26ms fix).
-//!   2. **The stateless replica falls back to the cold scan** — a committed
+//!   2. **A reader with no local config falls back to the cold scan** — a committed
 //!      segment with NO local star-tree dir (`has_local_star_tree == false`) is
 //!      served by the Iceberg cold scan and still returns the ground truth.
 //!
@@ -191,8 +191,8 @@ async fn seal_single_copy(
 }
 
 /// Seal the committed segment into a **throwaway** `data_dir` (so its local
-/// star-tree never reaches the replica engine), returning the `SegmentMetadata`
-/// to register on the replica. The throwaway dir is leaked intentionally — the
+/// star-tree never reaches an engine with no local star-tree), returning the `SegmentMetadata`
+/// to register on the reader. The throwaway dir is leaked intentionally — the
 /// test process is short-lived and the local star-tree it holds must NOT be the
 /// engine's.
 async fn seal_committed_segment_to_iceberg(sink: &IcebergSink) -> SegmentMetadata {
@@ -279,14 +279,14 @@ async fn single_copy_committed_segment_uses_local_star_tree() {
     );
 }
 
-/// **Cold-scan fallback (stateless replica).** A committed append-only segment
+/// **Cold-scan fallback (reader with no local config).** A committed append-only segment
 /// with NO local star-tree dir (`has_local_star_tree == false`) is served by the
 /// Iceberg cold scan and still returns the ground truth.
 ///
-/// The replica has the catalog entry (S3 `parquet_location`, no local idx), so
+/// The reader has the catalog entry (S3 `parquet_location`, no local idx), so
 /// `owned_iceberg_scan_split` falls through to the `IcebergScanSegment` cold
 /// scan: `scan_segments > 0`, `indexed_segments == 0` — the scan never answers
-/// from an index. This pins the fix's gate (`only the replica cold-scans`).
+/// from an index. This pins the fix's gate (`only the reader cold-scans`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
             Run with --ignored."]
@@ -295,12 +295,12 @@ async fn cold_scan_serves_committed_without_local_star_tree() {
     let sink = connect_owned_sink(&env).await;
 
     // Seal the committed segment into Iceberg via a throwaway data_dir, then
-    // register ONLY its catalog entry (S3 location) on the replica engine — no
+    // register ONLY its catalog entry (S3 location) on an engine with no local star-tree — no
     // local star-tree dir is copied over.
     let meta = seal_committed_segment_to_iceberg(&sink).await;
 
     let engine = Engine::build(&env, &sink);
-    engine.add_replica_committed_segment(meta);
+    engine.add_committed_segment_without_local_dir(meta);
 
     let sql = "SELECT country, SUM(v) FROM events GROUP BY country";
 
@@ -314,7 +314,7 @@ async fn cold_scan_serves_committed_without_local_star_tree() {
     );
     assert_eq!(
         info.indexed_segments, 0,
-        "the replica has no local star-tree — nothing answers from an index: {info:?}"
+        "the reader has no local star-tree — nothing answers from an index: {info:?}"
     );
     assert!(
         info.scan_segments > 0,
@@ -453,11 +453,11 @@ impl Engine {
     }
 
     /// Register ONLY the committed segment's catalog entry (S3
-    /// `parquet_location`) on a stateless-replica engine — no local star-tree dir.
+    /// `parquet_location`) on an engine with no local segment dir.
     /// `has_local_star_tree` is therefore false and serving falls through to the
     /// Iceberg cold scan. The `meta` was produced by sealing into a *different*
     /// (throwaway) `data_dir`, so this engine's `data_dir` has no segment files.
-    fn add_replica_committed_segment(&self, meta: SegmentMetadata) {
+    fn add_committed_segment_without_local_dir(&self, meta: SegmentMetadata) {
         assert!(
             !self
                 .data_dir
@@ -465,7 +465,7 @@ impl Engine {
                 .join("events")
                 .join(&meta.id)
                 .exists(),
-            "replica engine must have NO local segment dir (cold-scan fallback)"
+            "engine must have NO local segment dir (cold-scan fallback)"
         );
         let mut cat = self.catalog.write().expect("catalog lock");
         cat.create_table("events", events_schema())
