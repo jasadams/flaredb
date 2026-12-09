@@ -300,11 +300,6 @@ impl TableProvider for SegmentTable {
             .into_iter()
             .flatten()
             .collect();
-        let leases = snapshots
-            .iter()
-            .map(|snapshot| Arc::clone(&snapshot.0))
-            .collect();
-
         // Prune via build_filter(): stats, bloom, and inverted index checks
         // are all handled inside each segment's build_filter() implementation.
         // Each surviving segment carries an optional bitmap of matching row
@@ -313,8 +308,11 @@ impl TableProvider for SegmentTable {
         let total_segments = self.segments.len();
         // (url_or_path, size_bytes, bitmap)
         let mut surviving = Vec::with_capacity(self.segments.len());
+        // Leases of the segments that survive pruning. A pruned segment's
+        // lease is dropped as soon as the loop moves past it.
+        let mut leases = Vec::with_capacity(self.segments.len());
         let mut total_rows = Some(0usize);
-        for (_, segment, validity, match_bitmap, url) in snapshots {
+        for (lease, segment, validity, match_bitmap, url) in snapshots {
             let size = segment.parquet_size_bytes().ok_or_else(|| {
                 datafusion::common::DataFusionError::Execution(
                     "native scan missing file size".to_owned(),
@@ -346,6 +344,7 @@ impl TableProvider for SegmentTable {
             } else {
                 segment.parquet_path().map(std::path::PathBuf::from)
             };
+            leases.push(lease);
             surviving.push((url, size, effective, original_source));
         }
         let prune_us = t_prune.elapsed().as_micros();
