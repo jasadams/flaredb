@@ -121,9 +121,8 @@ Four small interfaces carry the design. Names are provisional.
 
 - **Sealed data lives once, in Iceberg.** Sealing a segment is an Iceberg append. The
   local-Parquet and S3-without-Iceberg seal modes are deleted.
-- **`catalog.json` stops being a catalog.** Table configuration moves to Iceberg table
-  properties, where the sink already writes it. Anything left is a local cache that can be
-  rebuilt.
+- **`catalog.json` is deleted (Phase 2).** Table configuration lives in Iceberg table
+  properties.
 - **Indexes stay sidecar blobs**, local or in the index store, keyed by Iceberg snapshot
   and data file. They are rebuildable from ground truth.
 - **File lifetime** is Iceberg's snapshot model: a query pins a snapshot, and files become
@@ -192,8 +191,9 @@ Tickets run one at a time, in this order, because several touch the same files:
    `parquet_segment.rs`, the `Segment` trait and tests. No production path builds or
    reads a cube: every production flush passes `None` for its config.
 4. FLA-206: delete unused code: `OrFilter`, `extract_eq_predicates`,
-   `load_parquet_metadata`, `delete_prefix`, `local_tail_segments`, and the dead fields
-   behind `#[allow(dead_code)]` in `ingestion/task.rs`.
+   `load_parquet_metadata`, `delete_prefix`, and the dead fields behind
+   `#[allow(dead_code)]` in `ingestion/task.rs`. `local_tail_segments` was not deleted: it
+   is still used by `query_exec.rs` and goes with the hybrid planner in Phase 4.
 5. FLA-207: one session-builder function shared by `main.rs`, `read_replica.rs`,
    `http_api.rs` and tests.
 6. FLA-208: rewrite `docs/ARCHITECTURE.md` to describe what exists; archive superseded
@@ -201,9 +201,7 @@ Tickets run one at a time, in this order, because several touch the same files:
 
 Moved out of this phase after checking main at 9111a5a:
 
-- Dual-write is not a remnant. `maybe_commit_to_iceberg` (`ingestion/task.rs`) still runs
-  on every seal when an Iceberg sink is configured, so removing it changes behaviour. It
-  goes with the seal branches in Phase 2.
+- Dual-write: see Phase 2; it was already dead code.
 - The fail-points, barriers and test hooks in `ingestion/task.rs` and its neighbours are
   all `#[cfg(test)]`, so they are not in production builds. The `*_acceptance.rs` files
   are `#[path]` test modules (about 5.3k lines) that reach private items and guard
@@ -215,18 +213,63 @@ The line count removed is recorded in each PR rather than set as a target.
 
 ### Phase 2: One storage path
 
-- Delete the local and S3-only seal branches in `flush.rs`, `task.rs` and `recovery.rs`,
-  and the `LOAD` writer's separate path.
-- Delete the dual-write after the local catalog commit (`maybe_commit_to_iceberg` in
-  `ingestion/task.rs`), so a seal is exactly one Iceberg commit (moved here from Phase 1).
-- Reduce `catalog.rs` to table configuration and a rebuildable cache; drop the per-index
-  mutator families and startup disk repair.
-- Collapse the two validity stores into one.
-- Provide a catalog for laptop and test use (see open decisions) so Iceberg end-to-end
-  tests run by default instead of `#[ignore]`.
+Every sealed segment becomes exactly one Iceberg commit, and Iceberg is the only record of
+tables, their data and their configuration. Decisions taken 2026-12-09 (Jason): FlareDB
+gets its own file-backed Iceberg catalog (open decision 1); the read replica is removed and
+will be restored after Phase 3 on the snapshot model (open decision 3); table configuration
+moves to Iceberg table properties and `catalog.json` is deleted; `offsets.json` is deleted
+and ingestion resumes from the offsets in each commit; compaction, retention and the bloom
+rewrite are deleted until Phase 5; upsert validity is held only in memory and rebuilt from
+Iceberg at startup. Also decided 2026-12-09 (coordinator, on Jason's standing instruction):
+DROP TABLE becomes durable by dropping the Iceberg table (the catalog's `drop_table` is the
+permanent step), and deleting local files stays with the existing machinery until Phase 3;
+the file catalog may keep its data in S3, with metadata pointers and the lock on local disk
+and table data and metadata files in S3 through FlareDB's object-store adapter.
 
-Done when: there is one seal function, and the Iceberg path has default-run end-to-end
-coverage including restart.
+Correction to the earlier text: the "dual-write" was already dead. `maybe_commit_to_iceberg`
+(`ingestion/task.rs`) is reached only through `finalize_sealed_segment`, which runs only
+when no sink is configured, and it returns at once without a sink. Deleting it changes no
+behaviour. The live seal modes were local Parquet, S3 without Iceberg, and the single
+Iceberg write, plus a `.load` writer that never used the sink.
+
+Tickets:
+
+1. FLA-223: a scan leases only the files it reads; `LeaseExec files=N` stops
+   counting, and holding, segments that pruning dropped.
+2. FLA-224: a file-backed Iceberg catalog: pure Rust, in-process, one metadata
+   pointer per table swapped atomically, survives restart, and a lock file so a second
+   process on the same warehouse refuses to start.
+3. FLA-225: remove the read replica (code, CLI mode, tests, docs).
+4. FLA-226: Iceberg storage through FlareDB's own object store, so the file catalog
+   can keep table data and metadata files in S3 and the in-memory S3 tests keep running by
+   default with `s3://` coverage.
+5. FLA-227: one seal function. Every streaming seal is one Iceberg commit through
+   the file or REST catalog; `--iceberg-warehouse` takes a local directory or an `s3://`
+   URL. Delete the local and S3-only branches in `flush.rs`, the dead
+   finalization path in `task.rs`, and orphan reconciliation. Range indexes configured on a
+   table are built at seal (they were silently skipped).
+6. FLA-228: `.load` seals through the same function and records its index hashes,
+   so a restart queues no rebuild; the end-to-end tests build segments through the real
+   seal.
+7. FLA-229: the unit tests in `src/` build segments through the real seal;
+   `write_segment` is deleted.
+8. FLA-230: delete in-place Parquet rewrites (compaction, retention, the bloom
+   rewrite). Phase 5 rebuilds maintenance on Iceberg.
+9. FLA-231: segments and resume offsets come from Iceberg at startup for every
+   table; recovery has one path; `offsets.json` and startup disk repair go.
+10. FLA-232: one validity store, the in-memory registry rebuilt from Iceberg.
+11. FLA-233: table configuration lives in Iceberg table properties, written through
+    one validated update; tables are created in Iceberg when they are created.
+12. FLA-234: delete `catalog.json`. Per-segment index state lives in a small file
+    next to the index files; DROP TABLE's durable step is dropping the Iceberg table.
+13. FLA-235: the Iceberg end-to-end tests that need no external service run by
+    default.
+
+Order: FLA-223, FLA-224 and FLA-225 start together; FLA-226 after FLA-224; FLA-227 after FLA-224, FLA-225 and
+FLA-226; FLA-228 and FLA-230 together; then FLA-229 and FLA-231; then FLA-232, FLA-233 and FLA-235; FLA-234 last.
+
+Done when: there is one seal function, the Iceberg path has default-run end-to-end
+coverage including restart, and there is no `catalog.json`.
 
 ### Phase 3: Replace the October machinery
 
@@ -243,8 +286,9 @@ coverage including restart.
   (`storage_drop.rs:5`) and calls `file_lifetime::with_local_mutation` and
   `owned_retirement::journal_owned_drop`. `DROP TABLE` reaches it from
   `repl/commands/table.rs:63`, and `main.rs:306` calls its startup recovery
-  (`recover_pending_drops`), so DROP must be re-based in this same phase. The replacement
-  mechanism is not chosen here.
+  (`recover_pending_drops`). Phase 2 made dropping the Iceberg table (the catalog's
+  `drop_table`) DROP's durable step; Phase 3 replaces the remaining retirement and cleanup
+  machinery.
 - Re-evaluate the vendored `iceberg-rust` patch once its hooks have fewer callers.
 - Move or delete the `#[cfg(test)]` fail-points and the `*_acceptance.rs` test modules in
   `ingestion/` and `recovery.rs` as `task.rs` and `mutable_segment.rs` are rewritten
@@ -553,10 +597,18 @@ decision 7, and a bare replacement would ship them. Steps:
 
 These are flagged, not resolved here.
 
-1. **Local-mode catalog.** The pinned `iceberg-rust` has a memory catalog and a REST
-   catalog, and nothing durable that runs in-process. A single binary on a laptop needs
-   one. Options: a small file-backed catalog of our own (one metadata pointer per table),
-   or an upstream SQL catalog if it is pure Rust at a compatible revision.
+1. **Local-mode catalog. Decided 2026-12-09 (Jason):** FlareDB gets its own small
+   file-backed Iceberg catalog: pure Rust, in-process, one metadata pointer per table
+   swapped atomically, surviving restart, with a lock file so only one process uses a
+   warehouse. It implements the vendored `iceberg::Catalog` trait, modelled on the memory
+   catalog. Data and metadata go through Iceberg's `FileIO`: local disk by default, or
+   FlareDB's own object store through a small storage adapter. Decided 2026-12-09
+   (coordinator, on Jason's standing instruction): a user may point the file catalog at S3;
+   the metadata pointers and the lock stay on local disk, and table data and metadata files
+   go to S3 through that adapter. Production can still use
+   the REST catalog. Rejected: the `iceberg-rust` SQL catalog, because it uses SQLite through
+   `sqlx` (C code, against the pure-Rust policy); and REST only, because it breaks a single
+   binary on a laptop. Built in Phase 2 (FLA-224 and FLA-226).
 2. **Compaction mechanism.** The pinned revision has `fast_append` and `expire_snapshots`
    (the action is upstream, not part of our patch), and no rewrite or overwrite action.
    Phase 5 needs either an upstream release that has one or a narrow addition to the fork.
@@ -565,9 +617,8 @@ These are flagged, not resolved here.
    example orphan-file removal). The unmerged branch `feature/fla-150-iceberg-maintenance`
    holds a metadata-only rewrite action worth reviewing as input. See the vendored-patch
    answer above for what upstream has since shipped.
-3. **Read replica.** Built, and proven only by container tests that do not run by
-   default. Keep it through the reset, or remove it and restore it on the new snapshot
-   model.
+3. **Read replica. Decided 2026-12-09 (Jason):** removed in Phase 2 (FLA-225), with
+   its CLI mode, code and tests. It is restored after Phase 3, on the snapshot model.
 4. **Upsert primary-key and validity memory.** Phase 3 bounds ingestion buffers, but the
    upsert PK index and validity bitmaps still grow with history (the requirement behind
    cancelled FLA-170). In scope for the reset or not.
