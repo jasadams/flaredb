@@ -139,7 +139,7 @@ async fn flush_builds_the_range_index_the_table_configures() {
     catalog
         .write()
         .unwrap()
-        .set_range_index_columns("ranged", columns.clone())
+        .apply_config("ranged", |s| s.range_columns = Some(columns.clone()))
         .unwrap();
     let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
     let ctx = &contexts[0];

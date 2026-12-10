@@ -3312,10 +3312,12 @@ async fn fla189_controlled_same_fixture_raw_index_ab() {
             let mut catalog = h.catalog.write().unwrap();
             if indexed {
                 catalog
-                    .set_star_tree_config("events", config.clone())
+                    .apply_config("events", |s| s.star_tree = Some(config.clone()))
                     .unwrap();
             } else {
-                catalog.clear_star_tree_config("events").unwrap();
+                catalog
+                    .apply_config("events", |s| s.star_tree = None)
+                    .unwrap();
             }
         }
         let sample = QUERY_STATS.scope(QueryStatsSlot::default(), async {
@@ -3369,7 +3371,7 @@ async fn fla189_controlled_same_fixture_raw_index_ab() {
     h.catalog
         .write()
         .unwrap()
-        .set_star_tree_config("events", config)
+        .apply_config("events", |s| s.star_tree = Some(config))
         .unwrap();
     assert_eq!(source.num_rows(), 2);
     assert_eq!(fla189_rows(&source.snapshot().unwrap()), hot_before);

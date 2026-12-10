@@ -684,30 +684,21 @@ impl HarnessBuilder {
             let (base_schema, _) = rust_olap::segment::read_source_batches(&csv_path, None)
                 .await
                 .expect("read the source file schema");
-            let mut cat = catalog.write().unwrap();
-            cat.create_table(&self.table_name, base_schema)
-                .expect("create table");
-            if let Some(configs) = &self.transform_configs {
-                cat.set_transform_configs(&self.table_name, configs.clone())
-                    .expect("set transforms");
-            }
-            if let Some(columns) = &self.inverted_index_columns {
-                cat.set_inverted_index_columns(&self.table_name, columns.clone())
-                    .expect("set inverted index columns");
-            }
-            if let Some(configs) = &bloom_cfgs {
-                cat.set_bloom_filter_columns(&self.table_name, configs.clone())
-                    .expect("set bloom filter columns");
-            }
-            if let Some(columns) = &self.range_index_columns {
-                cat.set_range_index_columns(&self.table_name, columns.clone())
-                    .expect("set range index columns");
-            }
-            if let Some(config) = &self.star_tree_config {
-                cat.set_star_tree_config(&self.table_name, config.clone())
-                    .expect("set star-tree config");
-            }
-            cat.save().expect("save catalog");
+            sink.create_table(
+                &catalog,
+                &self.table_name,
+                &base_schema,
+                rust_olap::table_settings::TableSettings {
+                    star_tree: self.star_tree_config.clone(),
+                    inverted_columns: self.inverted_index_columns.clone(),
+                    bloom_columns: bloom_cfgs.clone(),
+                    range_columns: self.range_index_columns.clone(),
+                    transforms: self.transform_configs.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create table");
         }
 
         load_file(
@@ -721,10 +712,8 @@ impl HarnessBuilder {
         .await
         .expect("load the first segment");
         if !self.index_second_segment {
-            catalog
-                .write()
-                .unwrap()
-                .clear_star_tree_config(&self.table_name)
+            sink.update_table_config(&catalog, &self.table_name, |s| s.star_tree = None)
+                .await
                 .expect("clear star-tree config");
         }
         for (i, extra) in self.extra_csvs.iter().enumerate() {
@@ -743,10 +732,12 @@ impl HarnessBuilder {
         if !self.index_second_segment
             && let Some(config) = &self.star_tree_config
         {
-            let mut cat = catalog.write().unwrap();
-            cat.set_star_tree_config(&self.table_name, config.clone())
-                .expect("restore star-tree config");
-            cat.save().expect("save catalog");
+            sink.update_table_config(&catalog, &self.table_name, |s| {
+                s.star_tree = Some(config.clone());
+            })
+            .await
+            .expect("restore star-tree config");
+            catalog.read().unwrap().save().expect("save catalog");
         }
 
         // Register a live mutable segment when requested, mirroring a table
@@ -896,6 +887,7 @@ pub async fn seal_test_segment(
     let (schema, batches) = rust_olap::segment::read_source_batches(source, transforms)
         .await
         .expect("read the source file");
+    ensure_iceberg_table(sink, table_name, &schema).await;
     let metadata = rust_olap::file_load::seal_loaded(
         sink,
         rust_olap::file_load::LoadedSegment {
@@ -1314,11 +1306,38 @@ impl<'a> SealSpec<'a> {
     }
 }
 
+/// The Iceberg table a fixture seals into, created plain when the test has not
+/// created it with settings: a seal commits to an existing table only.
+///
+/// # Panics
+/// If the Iceberg catalog cannot be read or the table cannot be created.
+pub async fn ensure_iceberg_table(
+    sink: &rust_olap::iceberg_sink::IcebergSink,
+    table: &str,
+    schema: &datafusion::arrow::datatypes::Schema,
+) {
+    let held = sink
+        .list_owned_tables()
+        .await
+        .expect("list the owned Iceberg tables");
+    if !held.iter().any(|name| name == table) {
+        sink.create_iceberg_table(
+            table,
+            schema,
+            &rust_olap::table_settings::TableSettings::default(),
+            "fixture-native-uuid",
+        )
+        .await
+        .expect("create the fixture Iceberg table");
+    }
+}
+
 /// Seal `spec` through the production `seal_segment`.
 pub async fn seal_with(
     sink: &rust_olap::iceberg_sink::IcebergSink,
     spec: SealSpec<'_>,
 ) -> rust_olap::catalog::SegmentMetadata {
+    ensure_iceberg_table(sink, spec.table, &spec.schema).await;
     let watermark = rust_olap::iceberg_sink::OffsetWatermark::new(
         spec.table,
         vec![(spec.partition, spec.offset)],
@@ -1471,33 +1490,25 @@ pub async fn build_sealed_fixture(
     let tmp = TempDir::new().expect("create temp dir");
     let data_dir = tmp.path().join("data");
     let catalog = new_harness_catalog(&data_dir, false);
-    {
-        let mut cat = catalog.write().expect("catalog write");
-        cat.create_table(table, Arc::clone(&schema))
-            .expect("create table");
-        if let Some(config) = &indexes.star_tree {
-            cat.set_star_tree_config(table, config.clone())
-                .expect("set star tree config");
-        }
-        if let Some(columns) = &indexes.inverted {
-            cat.set_inverted_index_columns(table, columns.clone())
-                .expect("set inverted columns");
-        }
-        if let Some(configs) = &indexes.bloom {
-            cat.set_bloom_filter_columns(table, configs.clone())
-                .expect("set bloom columns");
-        }
-        if let Some(columns) = &indexes.range {
-            cat.set_range_index_columns(table, columns.clone())
-                .expect("set range columns");
-        }
-    }
-
     let s3 = bucket.map(in_memory_s3_config);
     let sink = match &s3 {
         Some(config) => s3_warehouse_sink(&data_dir, config, "warehouse").await,
         None => local_warehouse_sink(&data_dir).await,
     };
+    sink.create_table(
+        &catalog,
+        table,
+        &schema,
+        rust_olap::table_settings::TableSettings {
+            star_tree: indexes.star_tree.clone(),
+            inverted_columns: indexes.inverted.clone(),
+            bloom_columns: indexes.bloom.clone(),
+            range_columns: indexes.range.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create table");
     let mut segments = Vec::new();
     for (index, batches) in segment_batches.into_iter().enumerate() {
         let offset = i64::try_from(index + 1).expect("segment index") * 10;
@@ -1715,18 +1726,19 @@ pub async fn build_s3_plan_harness(
     let data_dir = tmp.path().join("data");
     let catalog = new_harness_catalog(&data_dir, false);
 
-    {
-        let mut cat = catalog.write().expect("catalog write");
-        cat.create_table(table, Arc::clone(&schema))
-            .expect("create table");
-        if let Some(star_tree) = star_tree_config.as_ref() {
-            cat.set_star_tree_config(table, star_tree.clone())
-                .expect("set star tree config");
-        }
-    }
-
     let config = in_memory_s3_config(bucket);
     let sink = s3_warehouse_sink(&data_dir, &config, &format!("{table}-warehouse")).await;
+    sink.create_table(
+        &catalog,
+        table,
+        &schema,
+        rust_olap::table_settings::TableSettings {
+            star_tree: star_tree_config.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create table");
     let meta = seal_with(
         &sink,
         SealSpec::new(&data_dir, table, schema, batches, 0, 0).indexes(

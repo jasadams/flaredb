@@ -915,6 +915,14 @@ mod tests {
             ],
         )
         .expect("batch");
+        sink.create_iceberg_table(
+            "events",
+            &schema,
+            &crate::table_settings::TableSettings::default(),
+            "native-uuid",
+        )
+        .await
+        .expect("create the table");
         sink.commit_segment(crate::iceberg_sink::SegmentCommit {
             table: "events",
             arrow_schema: &schema,

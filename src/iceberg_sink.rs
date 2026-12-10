@@ -796,7 +796,7 @@ impl IcebergSink {
         catalog
             .write()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-            .create_table_with_settings(name, base_schema, settings, &table_uuid)
+            .create_table_with_uuid(name, base_schema, settings, &table_uuid)
             .with_context(|| {
                 format!("table '{name}' was created in Iceberg but not registered in memory")
             })
@@ -864,7 +864,7 @@ impl IcebergSink {
         catalog
             .write()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-            .apply_config(table, settings)
+            .apply_config(table, |current| *current = settings)
             .with_context(|| {
                 format!("configuration of '{table}' was committed to Iceberg but not applied")
             })
@@ -1268,6 +1268,10 @@ impl IcebergSink {
     /// # Errors
     /// Catalog listing failure.
     pub async fn list_owned_tables(&self) -> Result<Vec<String>> {
+        // A warehouse nobody has written to has no namespace yet, and no tables.
+        if !self.catalog.namespace_exists(&self.namespace).await? {
+            return Ok(Vec::new());
+        }
         let idents = self
             .catalog
             .list_tables(&self.namespace)
@@ -1684,13 +1688,32 @@ mod tests {
         (directory, sink, schema)
     }
 
-    fn recovery_upsert_config() -> UpsertConfig {
-        UpsertConfig {
+    fn recovery_upsert_config() -> crate::upsert::UpsertConfig {
+        crate::upsert::UpsertConfig {
             mode: crate::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
             max_entries: None,
         }
+    }
+
+    /// The `events` table as a writer creates it, with `config` as its upsert rule.
+    async fn create_upsert_events(
+        sink: &IcebergSink,
+        schema: &SchemaRef,
+        config: &crate::upsert::UpsertConfig,
+    ) {
+        sink.create_iceberg_table(
+            "events",
+            schema,
+            &TableSettings {
+                upsert: Some(config.clone()),
+                ..TableSettings::default()
+            },
+            "native-uuid",
+        )
+        .await
+        .expect("create the events table");
     }
 
     async fn commit_recovery_rows(
@@ -1719,13 +1742,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_preparation_cannot_recreate_a_dropped_native_generation() {
+    async fn creation_cannot_recreate_a_dropped_native_generation() {
         let (_directory, sink, schema) = recovery_sink().await;
-        let config = recovery_upsert_config();
+        let settings = TableSettings {
+            upsert: Some(recovery_upsert_config()),
+            ..TableSettings::default()
+        };
         sink.fence_table_generation("events", "old-native-uuid")
             .unwrap();
         let error = sink
-            .prepare_upsert_table_with_generation("events", &schema, &config, "old-native-uuid")
+            .create_iceberg_table("events", &schema, &settings, "old-native-uuid")
             .await
             .unwrap_err();
         assert!(error.to_string().contains("generation has been dropped"));
@@ -1736,7 +1762,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        sink.prepare_upsert_table_with_generation("events", &schema, &config, "new-native-uuid")
+        sink.create_iceberg_table("events", &schema, &settings, "new-native-uuid")
             .await
             .unwrap();
         let table = sink.load_owned_table("events").await.unwrap();
@@ -1744,7 +1770,7 @@ mod tests {
             table
                 .metadata()
                 .properties()
-                .contains_key(PROP_UPSERT_CONFIG)
+                .contains_key(crate::table_settings::PROP_UPSERT_CONFIG)
         );
     }
 
@@ -1752,15 +1778,13 @@ mod tests {
     async fn upsert_configuration_is_durable_before_first_data_publication() {
         let (_directory, sink, schema) = recovery_sink().await;
         let config = recovery_upsert_config();
-        sink.prepare_upsert_table("events", &schema, &config)
-            .await
-            .expect("prepare required upsert property");
+        create_upsert_events(&sink, &schema, &config).await;
         let empty = sink
             .capture_committed_snapshot("events")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(empty.upsert_config, Some(config.clone()));
+        assert_eq!(empty.settings.upsert, Some(config.clone()));
         assert!(empty.snapshot_id.is_none());
         assert!(empty.data_files.is_empty());
         assert!(empty.watermark.is_none());
@@ -1770,35 +1794,65 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(committed.upsert_config, Some(config));
+        assert_eq!(committed.settings.upsert, Some(config));
         assert!(committed.snapshot_id.is_some());
     }
 
+    /// The `events` table of a writer, with no settings.
+    async fn create_events_table(sink: &IcebergSink, schema: &SchemaRef) {
+        sink.create_iceberg_table("events", schema, &TableSettings::default(), "native-uuid")
+            .await
+            .expect("create the events table");
+    }
+
     #[tokio::test]
-    async fn invalid_upsert_configuration_cannot_prepare_data_publication() {
+    async fn a_commit_never_creates_its_table() {
         let (_directory, sink, schema) = recovery_sink().await;
+        let batch = RecordBatch::new_empty(Arc::clone(&schema));
+        let error = sink
+            .commit_segment(SegmentCommit {
+                table: "events",
+                arrow_schema: &schema,
+                batches: &[batch],
+                segment_id: "events__p0__o1",
+                watermark: &OffsetWatermark::new("source", vec![(0, 1)]),
+                schema_id: 0,
+                write_config: SegmentWriteConfig::default(),
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
+        assert!(sink.list_owned_tables().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_upsert_configuration_cannot_create_the_table() {
+        let (directory, sink, schema) = recovery_sink().await;
         let mut config = recovery_upsert_config();
         config.primary_key_columns = vec!["missing".to_owned()];
+        let catalog = RwLock::new(OlapCatalog::empty(directory.path()));
         assert!(
-            sink.prepare_upsert_table("events", &schema, &config)
-                .await
-                .is_err()
+            sink.create_table(
+                &catalog,
+                "events",
+                &schema,
+                TableSettings {
+                    upsert: Some(config),
+                    ..TableSettings::default()
+                }
+            )
+            .await
+            .is_err()
         );
-        assert!(
-            sink.capture_committed_snapshot("events")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(catalog.read().unwrap().get_table("events").is_none());
+        assert!(sink.list_owned_tables().await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn captured_recovery_preserves_generation_and_all_partition_offsets() {
         let (_directory, sink, schema) = recovery_sink().await;
         let config = recovery_upsert_config();
-        sink.prepare_upsert_table("events", &schema, &config)
-            .await
-            .unwrap();
+        create_upsert_events(&sink, &schema, &config).await;
         commit_recovery_rows(&sink, &schema, 0, 10, vec![1]).await;
         commit_recovery_rows(&sink, &schema, 1, 7, vec![2]).await;
         let captured = sink
@@ -1859,9 +1913,7 @@ mod tests {
     async fn committed_validity_uses_physical_positions_and_read_failure_is_fatal() {
         let (_directory, sink, schema) = recovery_sink().await;
         let config = recovery_upsert_config();
-        sink.prepare_upsert_table("events", &schema, &config)
-            .await
-            .unwrap();
+        create_upsert_events(&sink, &schema, &config).await;
         commit_recovery_rows(&sink, &schema, 0, 10, vec![20, 10]).await;
         commit_recovery_rows(&sink, &schema, 0, 20, vec![20]).await;
         let captured = sink
@@ -2017,6 +2069,7 @@ mod tests {
             Field::new("country", DataType::Utf8, true),
             Field::new("v", DataType::Int64, true),
         ]));
+        create_events_table(&sink, &schema).await;
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -2094,6 +2147,7 @@ mod tests {
                 false,
             ),
         ]));
+        create_events_table(&sink, &schema).await;
         let ms_value = 1_700_000_000_123_i64;
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -2226,6 +2280,7 @@ mod tests {
             Field::new("country", DataType::Utf8, true),
             Field::new("v", DataType::Int64, true),
         ]));
+        create_events_table(&sink, &schema).await;
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -2367,6 +2422,7 @@ mod tests {
             Field::new("country", DataType::Utf8, true),
             Field::new("v", DataType::Int64, true),
         ]));
+        create_events_table(&sink, &schema).await;
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -2455,6 +2511,7 @@ mod tests {
             Field::new("country", DataType::Utf8, true),
             Field::new("v", DataType::Int64, true),
         ]));
+        create_events_table(&sink_a, &schema).await;
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -2531,7 +2588,10 @@ mod tests {
             DataType::Int64,
             false,
         )]));
-        let table = sink.ensure_table("events", &schema).await.unwrap();
+        let table = sink
+            .create_iceberg_table("events", &schema, &TableSettings::default(), "native-uuid")
+            .await
+            .unwrap();
         let batches: Vec<RecordBatch> = (0..4)
             .map(|chunk| {
                 RecordBatch::try_new(

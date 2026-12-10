@@ -2246,7 +2246,15 @@ mod tests {
         // Create catalog with the table and segment.
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
         catalog
-            .create_table_with_config("cities", schema.clone(), Some(config), None)
+            .create_table_with_settings(
+                "cities",
+                &schema.clone(),
+                crate::table_settings::TableSettings {
+                    star_tree: Some(config),
+                    upsert: None,
+                    ..Default::default()
+                },
+            )
             .expect("create table");
         catalog
             .add_segment("cities", seg_meta)
@@ -2730,7 +2738,15 @@ mod tests {
 
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
         catalog
-            .create_table_with_config(table_name, schema.clone(), Some(config), None)
+            .create_table_with_settings(
+                table_name,
+                &schema.clone(),
+                crate::table_settings::TableSettings {
+                    star_tree: Some(config),
+                    upsert: None,
+                    ..Default::default()
+                },
+            )
             .expect("create table");
         catalog
             .add_segment(table_name, seg_meta)

@@ -1517,7 +1517,7 @@ async fn optimized_retirement_context(
     catalog
         .write()
         .unwrap()
-        .set_star_tree_config("events", retirement_index_config())
+        .apply_config("events", |s| s.star_tree = Some(retirement_index_config()))
         .unwrap();
     let registry = rust_olap::bitmap_registry::new_bitmap_registry();
     rust_olap::bitmap_registry::register_bitmap(

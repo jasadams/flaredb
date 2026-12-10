@@ -564,8 +564,9 @@ pub fn runtime_schema(
 ) -> Result<SchemaRef> {
     if settings.star_tree.is_some() && settings.upsert.is_some() {
         bail!(
-            "table '{name}' cannot have both a star-tree index and an upsert config — \
-             star-tree pre-aggregation is incompatible with row-level upserts"
+            "table '{name}' cannot have both star-tree index and upsert config — \
+             star-tree and upsert configs are mutually exclusive: star-tree \
+             pre-aggregation is incompatible with row-level upserts"
         );
     }
     let schema = match settings.transforms.as_deref() {
@@ -974,7 +975,7 @@ impl Catalog {
     ///
     /// Returns an error if a table with the same name already exists.
     pub fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
-        self.create_table_with_settings(name, &schema, TableSettings::default(), &new_table_uuid())
+        self.create_table_with_settings(name, &schema, TableSettings::default())
     }
 
     /// Create a new table from its base schema and its settings.
@@ -984,6 +985,17 @@ impl Catalog {
     /// Returns an error if a table with the same name already exists or any
     /// setting is invalid.
     pub fn create_table_with_settings(
+        &mut self,
+        name: &str,
+        base_schema: &Schema,
+        settings: TableSettings,
+    ) -> Result<()> {
+        self.create_table_with_uuid(name, base_schema, settings, &new_table_uuid())
+    }
+
+    /// As [`Self::create_table_with_settings`], for a table whose native
+    /// generation was already allocated (its Iceberg table was created for it).
+    pub(crate) fn create_table_with_uuid(
         &mut self,
         name: &str,
         base_schema: &Schema,
@@ -1036,20 +1048,27 @@ impl Catalog {
         runtime_schema(table_name, &base_schema_for(table), settings)
     }
 
-    /// Replace all of a table's settings with `settings`, the one in-memory
-    /// way a table's configuration changes. Callers durable-publish the settings
-    /// to the table's Iceberg properties first (see
+    /// Change a table's settings with `change`, the one in-memory way a table's
+    /// configuration changes. Durable callers publish the settings to the table's
+    /// Iceberg properties first (see
     /// [`crate::iceberg_sink::IcebergSink::update_table_config`]).
     ///
-    /// Updates the runtime schema to include the columns the transforms derive.
+    /// Nothing changes unless every setting is valid. The runtime schema
+    /// includes the columns the transforms derive.
     ///
     /// # Errors
     /// The table does not exist or a setting is invalid.
-    pub fn apply_config(&mut self, table_name: &str, settings: TableSettings) -> Result<()> {
+    pub fn apply_config(
+        &mut self,
+        table_name: &str,
+        change: impl FnOnce(&mut TableSettings),
+    ) -> Result<()> {
         let table = self
             .tables
             .get(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
+        let mut settings = table.settings();
+        change(&mut settings);
         let schema = runtime_schema(table_name, &base_schema_for(table), &settings)?;
         let table = self.table_for_mutation(table_name)?;
         table.schema = schema;
@@ -1423,7 +1442,7 @@ mod tests {
         catalog.create_table("items", schema).unwrap();
         for column in ["name", "count"] {
             let error = catalog
-                .set_range_index_columns("items", vec![column.to_owned()])
+                .apply_config("items", |s| s.range_columns = Some(vec![column.to_owned()]))
                 .unwrap_err();
             assert!(
                 error.to_string().contains("must be Int64"),
@@ -1431,7 +1450,9 @@ mod tests {
             );
         }
         let error = catalog
-            .set_range_index_columns("items", vec!["absent".to_owned()])
+            .apply_config("items", |s| {
+                s.range_columns = Some(vec!["absent".to_owned()])
+            })
             .unwrap_err();
         assert!(error.to_string().contains("not found"));
         assert!(
@@ -1442,7 +1463,7 @@ mod tests {
                 .is_none()
         );
         catalog
-            .set_range_index_columns("items", vec!["id".to_owned()])
+            .apply_config("items", |s| s.range_columns = Some(vec!["id".to_owned()]))
             .unwrap();
     }
 
@@ -1459,7 +1480,8 @@ mod tests {
         live.create_table("profiles", schema).unwrap();
         let incoming = live.get_table("items").unwrap().clone();
         let item_revision = incoming.publication_revision();
-        live.clear_ingestion_config("profiles").unwrap();
+        live.apply_config("profiles", |s| s.ingestion = None)
+            .unwrap();
         assert_eq!(
             live.get_table("items").unwrap().publication_revision(),
             item_revision
@@ -1469,7 +1491,9 @@ mod tests {
         shadow
             .insert_table_snapshot("items".into(), incoming)
             .unwrap();
-        shadow.clear_ingestion_config("items").unwrap();
+        shadow
+            .apply_config("items", |s| s.ingestion = None)
+            .unwrap();
         assert!(shadow.get_table("items").unwrap().publication_revision() > item_revision);
         assert_eq!(
             live.get_table("items").unwrap().publication_revision(),
@@ -1485,7 +1509,9 @@ mod tests {
         let mut catalog = Catalog::load(directory.path()).unwrap();
         catalog.create_table("items", schema.clone()).unwrap();
         let stale = catalog.get_table("items").unwrap().clone();
-        catalog.clear_ingestion_config("items").unwrap();
+        catalog
+            .apply_config("items", |s| s.ingestion = None)
+            .unwrap();
         let removed_revision = catalog.get_table("items").unwrap().publication_revision();
         catalog.drop_table("items").unwrap();
         catalog.create_table("profiles", schema).unwrap();
@@ -1513,7 +1539,11 @@ mod tests {
             .unwrap();
         let before = catalog.get_table("items").unwrap().clone();
         catalog.publication_allocator = u64::MAX;
-        assert!(catalog.clear_ingestion_config("items").is_err());
+        assert!(
+            catalog
+                .apply_config("items", |s| s.ingestion = None)
+                .is_err()
+        );
         assert!(
             catalog
                 .insert_table_snapshot("other".into(), before.clone())
@@ -2313,7 +2343,15 @@ mod tests {
         let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
         let config = test_star_tree_config();
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(config.clone()), None)
+            .create_table_with_settings(
+                "analytics",
+                &olap_schema(),
+                TableSettings {
+                    star_tree: Some(config.clone()),
+                    upsert: None,
+                    ..Default::default()
+                },
+            )
             .expect("should create table with star-tree config");
         catalog.save().expect("should save catalog");
 
@@ -2416,11 +2454,14 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config(
+            .create_table_with_settings(
                 "analytics",
-                olap_schema(),
-                Some(test_star_tree_config()),
-                None,
+                &olap_schema(),
+                TableSettings {
+                    star_tree: Some(test_star_tree_config()),
+                    upsert: None,
+                    ..Default::default()
+                },
             )
             .expect("should create table");
         catalog.save().expect("should save");
@@ -2467,11 +2508,14 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result = catalog.create_table_with_config(
+        let result = catalog.create_table_with_settings(
             "analytics",
-            olap_schema(),
-            Some(invalid_config),
-            None,
+            &olap_schema(),
+            TableSettings {
+                star_tree: Some(invalid_config),
+                upsert: None,
+                ..Default::default()
+            },
         );
         assert!(result.is_err(), "should reject invalid star-tree config");
 
@@ -2503,11 +2547,14 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result = catalog.create_table_with_config(
+        let result = catalog.create_table_with_settings(
             "analytics",
-            olap_schema(),
-            Some(bad_metric_config),
-            None,
+            &olap_schema(),
+            TableSettings {
+                star_tree: Some(bad_metric_config),
+                upsert: None,
+                ..Default::default()
+            },
         );
         assert!(result.is_err(), "should reject non-numeric metric column");
 
@@ -2544,7 +2591,7 @@ mod tests {
         // Set config.
         let config = test_star_tree_config();
         catalog
-            .set_star_tree_config("analytics", config.clone())
+            .apply_config("analytics", |s| s.star_tree = Some(config.clone()))
             .expect("should set star-tree config");
 
         assert_eq!(
@@ -2569,7 +2616,7 @@ mod tests {
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
         let config = test_star_tree_config();
-        let result = catalog.set_star_tree_config("nonexistent", config);
+        let result = catalog.apply_config("nonexistent", |s| s.star_tree = Some(config));
         assert!(result.is_err(), "should fail for missing table");
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -2594,7 +2641,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result = catalog.set_star_tree_config("analytics", bad_config);
+        let result = catalog.apply_config("analytics", |s| s.star_tree = Some(bad_config));
         assert!(result.is_err(), "should reject invalid star-tree config");
 
         // Config should remain None.
@@ -2641,7 +2688,7 @@ mod tests {
         // Set config.
         let config = test_ingestion_config("events");
         catalog
-            .set_ingestion_config("events", config.clone())
+            .apply_config("events", |s| s.ingestion = Some(config.clone()))
             .expect("should set ingestion config");
 
         let stored = catalog
@@ -2664,7 +2711,9 @@ mod tests {
             .expect("should create table");
 
         catalog
-            .set_ingestion_config("events", test_ingestion_config("events"))
+            .apply_config("events", |s| {
+                s.ingestion = Some(test_ingestion_config("events"))
+            })
             .expect("should set");
         assert!(
             catalog
@@ -2676,7 +2725,7 @@ mod tests {
         );
 
         catalog
-            .clear_ingestion_config("events")
+            .apply_config("events", |s| s.ingestion = None)
             .expect("should clear");
         assert!(
             catalog
@@ -2693,7 +2742,9 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.set_ingestion_config("nonexistent", test_ingestion_config("x"));
+        let result = catalog.apply_config("nonexistent", |s| {
+            s.ingestion = Some(test_ingestion_config("x"))
+        });
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -2706,7 +2757,7 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.clear_ingestion_config("nonexistent");
+        let result = catalog.apply_config("nonexistent", |s| s.ingestion = None);
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -2728,7 +2779,7 @@ mod tests {
         config.max_rows_per_segment = 50_000;
         config.max_segment_duration = Some(std::time::Duration::from_secs(120));
         catalog
-            .set_ingestion_config("events", config)
+            .apply_config("events", |s| s.ingestion = Some(config))
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -2783,7 +2834,9 @@ mod tests {
             .create_table("events", test_schema())
             .expect("should create");
         catalog
-            .set_ingestion_config("events", test_ingestion_config("events"))
+            .apply_config("events", |s| {
+                s.ingestion = Some(test_ingestion_config("events"))
+            })
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -3208,11 +3261,14 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
-            .create_table_with_config(
+            .create_table_with_settings(
                 "analytics",
-                olap_schema(),
-                Some(test_star_tree_config()),
-                None,
+                &olap_schema(),
+                TableSettings {
+                    star_tree: Some(test_star_tree_config()),
+                    upsert: None,
+                    ..Default::default()
+                },
             )
             .expect("should create table with config");
 
@@ -3226,7 +3282,7 @@ mod tests {
         );
 
         catalog
-            .clear_star_tree_config("analytics")
+            .apply_config("analytics", |s| s.star_tree = None)
             .expect("should clear star-tree config");
 
         assert!(
@@ -3244,7 +3300,7 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.clear_star_tree_config("nonexistent");
+        let result = catalog.apply_config("nonexistent", |s| s.star_tree = None);
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -3262,7 +3318,7 @@ mod tests {
 
         // Clear on a table that never had a config — should succeed.
         catalog
-            .clear_star_tree_config("plain")
+            .apply_config("plain", |s| s.star_tree = None)
             .expect("should clear even when already None");
 
         assert!(
@@ -3282,15 +3338,18 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config(
+            .create_table_with_settings(
                 "analytics",
-                olap_schema(),
-                Some(test_star_tree_config()),
-                None,
+                &olap_schema(),
+                TableSettings {
+                    star_tree: Some(test_star_tree_config()),
+                    upsert: None,
+                    ..Default::default()
+                },
             )
             .expect("should create table with config");
         catalog
-            .clear_star_tree_config("analytics")
+            .apply_config("analytics", |s| s.star_tree = None)
             .expect("should clear config");
         catalog.save().expect("should save");
 
@@ -3372,7 +3431,7 @@ mod tests {
         // Set configs.
         let configs = test_transform_configs();
         catalog
-            .set_transform_configs("events", configs.clone())
+            .apply_config("events", |s| s.transforms = Some(configs.clone()))
             .expect("should set transform configs");
 
         let stored = catalog
@@ -3394,7 +3453,7 @@ mod tests {
             .expect("should create table");
 
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set");
         assert!(
             catalog
@@ -3406,7 +3465,7 @@ mod tests {
         );
 
         catalog
-            .clear_transform_configs("events")
+            .apply_config("events", |s| s.transforms = None)
             .expect("should clear");
         assert!(
             catalog
@@ -3429,7 +3488,7 @@ mod tests {
             .expect("should create table");
 
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -3478,7 +3537,7 @@ mod tests {
             .create_table("events", ts_schema())
             .expect("should create");
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -3534,7 +3593,9 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.set_transform_configs("nonexistent", test_transform_configs());
+        let result = catalog.apply_config("nonexistent", |s| {
+            s.transforms = Some(test_transform_configs())
+        });
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -3556,7 +3617,7 @@ mod tests {
             crate::ingestion::transform::TransformFunction::DateFromTimestamp,
         )];
 
-        let result = catalog.set_transform_configs("events", bad_configs);
+        let result = catalog.apply_config("events", |s| s.transforms = Some(bad_configs));
         assert!(result.is_err(), "should reject non-existent source column");
 
         // Config should NOT be set.
@@ -3588,7 +3649,7 @@ mod tests {
         );
 
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set transform configs");
 
         // After transforms: 5 fields (base 3 + event_date + event_hour).
@@ -3624,7 +3685,7 @@ mod tests {
         let original_schema = catalog.get_table("events").unwrap().schema().clone();
 
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set transforms");
         assert_eq!(
             catalog.get_table("events").unwrap().schema().fields().len(),
@@ -3633,7 +3694,7 @@ mod tests {
         );
 
         catalog
-            .clear_transform_configs("events")
+            .apply_config("events", |s| s.transforms = None)
             .expect("should clear transforms");
 
         let reverted_schema = catalog.get_table("events").unwrap().schema().clone();
@@ -3656,7 +3717,7 @@ mod tests {
             .create_table("events", ts_schema())
             .expect("should create table");
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set transforms");
 
         // Build a segment schema that includes the derived columns (as would be
@@ -3695,7 +3756,7 @@ mod tests {
             crate::ingestion::transform::TransformFunction::DateFromTimestamp,
         )];
         catalog
-            .set_transform_configs("analytics", transforms)
+            .apply_config("analytics", |s| s.transforms = Some(transforms))
             .expect("should set transforms");
 
         // Now set star-tree config using derived column 'event_date' as a dimension.
@@ -3711,7 +3772,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result = catalog.set_star_tree_config("analytics", star_tree);
+        let result = catalog.apply_config("analytics", |s| s.star_tree = Some(star_tree));
         assert!(
             result.is_ok(),
             "star-tree config should accept derived columns as dimensions, got: {:?}",
@@ -3729,7 +3790,7 @@ mod tests {
             .create_table("events", ts_schema())
             .expect("should create table");
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set transforms");
 
         // Runtime schema should include derived columns.
@@ -3860,7 +3921,9 @@ mod tests {
 
         // Set columns.
         catalog
-            .set_inverted_index_columns("events", vec!["name".to_owned()])
+            .apply_config("events", |s| {
+                s.inverted_columns = Some(vec!["name".to_owned()])
+            })
             .expect("should set inverted index columns");
 
         let stored = catalog
@@ -3880,7 +3943,9 @@ mod tests {
             .expect("should create table");
 
         catalog
-            .set_inverted_index_columns("events", vec!["name".to_owned()])
+            .apply_config("events", |s| {
+                s.inverted_columns = Some(vec!["name".to_owned()])
+            })
             .expect("should set");
         assert!(
             catalog
@@ -3892,7 +3957,7 @@ mod tests {
         );
 
         catalog
-            .clear_inverted_index_columns("events")
+            .apply_config("events", |s| s.inverted_columns = None)
             .expect("should clear");
         assert!(
             catalog
@@ -3912,7 +3977,9 @@ mod tests {
             .create_table("events", test_schema())
             .expect("should create table");
 
-        let result = catalog.set_inverted_index_columns("events", vec!["nonexistent".to_owned()]);
+        let result = catalog.apply_config("events", |s| {
+            s.inverted_columns = Some(vec!["nonexistent".to_owned()])
+        });
         assert!(result.is_err(), "should reject nonexistent column");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -3936,7 +4003,9 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.set_inverted_index_columns("nonexistent", vec!["col".to_owned()]);
+        let result = catalog.apply_config("nonexistent", |s| {
+            s.inverted_columns = Some(vec!["col".to_owned()])
+        });
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -3949,7 +4018,7 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.clear_inverted_index_columns("nonexistent");
+        let result = catalog.apply_config("nonexistent", |s| s.inverted_columns = None);
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -3968,7 +4037,9 @@ mod tests {
             .expect("should create table");
 
         catalog
-            .set_inverted_index_columns("events", vec!["name".to_owned(), "id".to_owned()])
+            .apply_config("events", |s| {
+                s.inverted_columns = Some(vec!["name".to_owned(), "id".to_owned()])
+            })
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -4015,7 +4086,9 @@ mod tests {
             .create_table("events", test_schema())
             .expect("should create");
         catalog
-            .set_inverted_index_columns("events", vec!["name".to_owned()])
+            .apply_config("events", |s| {
+                s.inverted_columns = Some(vec!["name".to_owned()])
+            })
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -4073,7 +4146,7 @@ mod tests {
 
         // Set initial transforms.
         catalog
-            .set_transform_configs("events", test_transform_configs())
+            .apply_config("events", |s| s.transforms = Some(test_transform_configs()))
             .expect("should set initial transforms");
         assert_eq!(
             catalog.get_table("events").unwrap().schema().fields().len(),
@@ -4088,7 +4161,7 @@ mod tests {
             crate::ingestion::transform::TransformFunction::DateFromTimestamp,
         )];
         catalog
-            .set_transform_configs("events", new_configs)
+            .apply_config("events", |s| s.transforms = Some(new_configs))
             .expect("should replace transforms");
 
         let schema = catalog.get_table("events").unwrap().schema().clone();
@@ -4149,7 +4222,7 @@ mod tests {
 
         // Set configs.
         catalog
-            .set_bloom_filter_columns("events", test_bloom_configs())
+            .apply_config("events", |s| s.bloom_columns = Some(test_bloom_configs()))
             .expect("should set bloom filter columns");
 
         let stored = catalog
@@ -4175,7 +4248,7 @@ mod tests {
             .expect("should create table");
 
         catalog
-            .set_bloom_filter_columns("events", test_bloom_configs())
+            .apply_config("events", |s| s.bloom_columns = Some(test_bloom_configs()))
             .expect("should set");
         assert!(
             catalog
@@ -4187,7 +4260,7 @@ mod tests {
         );
 
         catalog
-            .clear_bloom_filter_columns("events")
+            .apply_config("events", |s| s.bloom_columns = None)
             .expect("should clear");
         assert!(
             catalog
@@ -4213,7 +4286,7 @@ mod tests {
             ndv: None,
         }];
 
-        let result = catalog.set_bloom_filter_columns("events", bad_configs);
+        let result = catalog.apply_config("events", |s| s.bloom_columns = Some(bad_configs));
         assert!(result.is_err(), "should reject nonexistent column");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -4237,14 +4310,13 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.set_bloom_filter_columns(
-            "nonexistent",
-            vec![BloomFilterColumnConfig {
+        let result = catalog.apply_config("nonexistent", |s| {
+            s.bloom_columns = Some(vec![BloomFilterColumnConfig {
                 column: "col".to_owned(),
                 fpp: 0.01,
                 ndv: None,
-            }],
-        );
+            }])
+        });
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -4257,7 +4329,7 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.clear_bloom_filter_columns("nonexistent");
+        let result = catalog.apply_config("nonexistent", |s| s.bloom_columns = None);
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -4276,7 +4348,7 @@ mod tests {
             .expect("should create table");
 
         catalog
-            .set_bloom_filter_columns("events", test_bloom_configs())
+            .apply_config("events", |s| s.bloom_columns = Some(test_bloom_configs()))
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -4381,7 +4453,7 @@ mod tests {
             .create_table("events", test_schema())
             .expect("should create");
         catalog
-            .set_bloom_filter_columns("events", test_bloom_configs())
+            .apply_config("events", |s| s.bloom_columns = Some(test_bloom_configs()))
             .expect("should set");
         catalog.save().expect("should save");
 
@@ -4469,7 +4541,15 @@ mod tests {
 
         let config = test_upsert_config();
         catalog
-            .create_table_with_config("profiles", upsert_schema(), None, Some(config.clone()))
+            .create_table_with_settings(
+                "profiles",
+                &upsert_schema(),
+                TableSettings {
+                    star_tree: None,
+                    upsert: Some(config.clone()),
+                    ..Default::default()
+                },
+            )
             .expect("should create upsert table");
 
         let table = catalog.get_table("profiles").expect("table should exist");
@@ -4482,11 +4562,14 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
-        let result = catalog.create_table_with_config(
+        let result = catalog.create_table_with_settings(
             "bad",
-            olap_schema(),
-            Some(test_star_tree_config()),
-            Some(test_upsert_config()),
+            &olap_schema(),
+            TableSettings {
+                star_tree: Some(test_star_tree_config()),
+                upsert: Some(test_upsert_config()),
+                ..Default::default()
+            },
         );
         assert!(result.is_err(), "should reject star-tree + upsert");
 
@@ -4516,7 +4599,7 @@ mod tests {
 
         let config = test_upsert_config();
         catalog
-            .set_upsert_config("profiles", config.clone())
+            .apply_config("profiles", |s| s.upsert = Some(config.clone()))
             .expect("should set upsert config");
 
         assert_eq!(
@@ -4530,15 +4613,18 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
-            .create_table_with_config(
+            .create_table_with_settings(
                 "analytics",
-                olap_schema(),
-                Some(test_star_tree_config()),
-                None,
+                &olap_schema(),
+                TableSettings {
+                    star_tree: Some(test_star_tree_config()),
+                    upsert: None,
+                    ..Default::default()
+                },
             )
             .expect("should create table with star-tree");
 
-        let result = catalog.set_upsert_config("analytics", test_upsert_config());
+        let result = catalog.apply_config("analytics", |s| s.upsert = Some(test_upsert_config()));
         assert!(
             result.is_err(),
             "should reject upsert when star-tree exists"
@@ -4557,15 +4643,19 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
-            .create_table_with_config(
+            .create_table_with_settings(
                 "profiles",
-                upsert_schema(),
-                None,
-                Some(test_upsert_config()),
+                &upsert_schema(),
+                TableSettings {
+                    star_tree: None,
+                    upsert: Some(test_upsert_config()),
+                    ..Default::default()
+                },
             )
             .expect("should create upsert table");
 
-        let result = catalog.set_star_tree_config("profiles", test_star_tree_config());
+        let result =
+            catalog.apply_config("profiles", |s| s.star_tree = Some(test_star_tree_config()));
         assert!(
             result.is_err(),
             "should reject star-tree when upsert exists"
@@ -4584,16 +4674,19 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
-            .create_table_with_config(
+            .create_table_with_settings(
                 "profiles",
-                upsert_schema(),
-                None,
-                Some(test_upsert_config()),
+                &upsert_schema(),
+                TableSettings {
+                    star_tree: None,
+                    upsert: Some(test_upsert_config()),
+                    ..Default::default()
+                },
             )
             .expect("should create");
 
         catalog
-            .clear_upsert_config("profiles")
+            .apply_config("profiles", |s| s.upsert = None)
             .expect("should clear");
         assert!(
             catalog
@@ -4619,7 +4712,15 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config("profiles", upsert_schema(), None, Some(config.clone()))
+            .create_table_with_settings(
+                "profiles",
+                &upsert_schema(),
+                TableSettings {
+                    star_tree: None,
+                    upsert: Some(config.clone()),
+                    ..Default::default()
+                },
+            )
             .expect("should create");
         catalog.save().expect("should save");
 

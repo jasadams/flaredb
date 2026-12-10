@@ -60,6 +60,7 @@ async fn commit(sink: &IcebergSink, schema: &Schema, first: i64) -> Vec<String> 
 }
 
 async fn commit_table(sink: &IcebergSink, table: &str, schema: &Schema, first: i64) -> Vec<String> {
+    common::ensure_iceberg_table(sink, table, schema).await;
     let info = sink
         .commit_segment(SegmentCommit {
             table,

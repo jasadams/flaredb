@@ -411,7 +411,7 @@ impl Engine {
         let mut cat = self.catalog.write().expect("catalog lock");
         cat.create_table("events", events_schema())
             .expect("create local table");
-        cat.set_star_tree_config("events", cfg)
+        cat.apply_config("events", |s| s.star_tree = Some(cfg))
             .expect("set local star-tree config");
         cat.add_segment("events", meta)
             .expect("add committed segment");
@@ -436,7 +436,7 @@ impl Engine {
         let mut cat = self.catalog.write().expect("catalog lock");
         cat.create_table("events", events_schema())
             .expect("create local table");
-        cat.set_star_tree_config("events", star_tree_config())
+        cat.apply_config("events", |s| s.star_tree = Some(star_tree_config()))
             .expect("set star-tree config");
         cat.add_segment("events", meta)
             .expect("add committed segment");

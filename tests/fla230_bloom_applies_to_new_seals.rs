@@ -76,7 +76,7 @@ async fn a_bloom_config_set_after_a_seal_applies_to_the_next_seal_only() {
     {
         let mut catalog = harness.catalog.write().unwrap();
         catalog
-            .set_bloom_filter_columns("events", configs.clone())
+            .apply_config("events", |s| s.bloom_columns = Some(configs.clone()))
             .unwrap();
         catalog.save().unwrap();
     }

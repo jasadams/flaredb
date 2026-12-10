@@ -1035,8 +1035,6 @@ mod tests {
             false,
         )]));
         let (dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
-        let first = commit_segment(&sink, &schema, 10).await;
-        let second = commit_segment(&sink, &schema, 20).await;
         let star_tree = StarTreeConfig {
             dimensions_split_order: vec!["id".to_owned()],
             metric_aggregations: vec![MetricAggregation {
@@ -1045,9 +1043,19 @@ mod tests {
             }],
             max_leaf_records: 100,
         };
-        sink.set_table_star_tree_config("events", &star_tree)
-            .await
-            .unwrap();
+        sink.create_iceberg_table(
+            "events",
+            &schema,
+            &crate::table_settings::TableSettings {
+                star_tree: Some(star_tree.clone()),
+                ..Default::default()
+            },
+            "native-uuid",
+        )
+        .await
+        .unwrap();
+        let first = commit_segment(&sink, &schema, 10).await;
+        let second = commit_segment(&sink, &schema, 20).await;
         let expected_files: Vec<_> = first
             .data_files
             .iter()
@@ -1079,7 +1087,12 @@ mod tests {
             Some(OffsetWatermark::new("source", vec![(0, 20)]))
         );
         assert_eq!(
-            reopened.get_table_star_tree_config("events").await,
+            reopened
+                .table_definition("events")
+                .await
+                .unwrap()
+                .1
+                .star_tree,
             Some(star_tree)
         );
         assert_eq!(reopened.committed_segment_ids("events").await.len(), 2);

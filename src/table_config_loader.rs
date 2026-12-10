@@ -288,9 +288,16 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    #[test]
-    fn index_config_range_columns_are_applied_to_the_new_table() {
+    async fn sink(dir: &Path) -> IcebergSink {
+        IcebergSink::open_writer_warehouse(dir, None, "flaredb", None)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn index_config_range_columns_are_applied_to_the_new_table() {
         let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
         let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
         let config: TableConfig = serde_json::from_value(serde_json::json!({
             "tableName": "ranged",
@@ -298,18 +305,21 @@ mod tests {
             "indexConfig": {"rangeIndexColumns": ["id"]},
         }))
         .unwrap();
-        register_table_config(&config, &catalog).unwrap();
-        let restored = Catalog::load(dir.path()).unwrap();
+        register_table_config(&config, &catalog, &sink)
+            .await
+            .unwrap();
+        let (_, declared) = sink.table_definition("ranged").await.unwrap();
         assert_eq!(
-            restored.get_table("ranged").unwrap().range_index_columns(),
-            Some(["id".to_owned()].as_slice()),
-            "rangeIndexColumns of a table config must reach the catalog"
+            declared.range_columns,
+            Some(vec!["id".to_owned()]),
+            "rangeIndexColumns of a table config must reach the Iceberg table"
         );
     }
 
-    #[test]
-    fn a_non_int64_range_column_fails_the_config_load_with_a_clear_message() {
+    #[tokio::test]
+    async fn a_non_int64_range_column_fails_the_config_load_with_a_clear_message() {
         let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
         let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
         let config: TableConfig = serde_json::from_value(serde_json::json!({
             "tableName": "ranged",
@@ -317,51 +327,53 @@ mod tests {
             "indexConfig": {"rangeIndexColumns": ["label"]},
         }))
         .unwrap();
-        let error = register_table_config(&config, &catalog).unwrap_err();
+        let error = register_table_config(&config, &catalog, &sink)
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("must be Int64"), "{error:#}");
+        assert!(sink.list_owned_tables().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn configured_sources_register_and_restore_all_groups_before_intake() {
+    #[tokio::test]
+    async fn configured_sources_register_and_restore_all_groups_before_intake() {
         let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
         let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
         for (table, group) in [
             ("events", None),
             ("profiles", Some("test-profiles")),
             ("sessions", Some("test-sessions")),
         ] {
-            register_table_config(&config(table, group), &catalog).unwrap();
+            register_table_config(&config(table, group), &catalog, &sink)
+                .await
+                .unwrap();
         }
-        let restored = Catalog::load(dir.path()).unwrap();
-        assert_eq!(restored.list_tables().len(), 3);
+        assert_eq!(sink.list_owned_tables().await.unwrap().len(), 3);
         for (table, group) in [
             ("events", "rust-olap-events"),
             ("profiles", "test-profiles"),
             ("sessions", "test-sessions"),
         ] {
-            let actual = restored
-                .get_table(table)
-                .unwrap()
-                .ingestion_config()
-                .unwrap();
+            let (_, declared) = sink.table_definition(table).await.unwrap();
+            let actual = declared.ingestion.unwrap();
             assert_eq!(actual.group_id, group);
             assert_eq!(actual.topic, "shared-events");
         }
     }
 
-    #[test]
-    fn invalid_ingestion_config_does_not_persist_table() {
+    #[tokio::test]
+    async fn invalid_ingestion_config_does_not_persist_table() {
         let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
         let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
         let mut config = config("invalid", Some("valid-group"));
         config.ingestion_config.as_mut().unwrap().topic.clear();
-        assert!(register_table_config(&config, &catalog).is_err());
-        assert!(catalog.read().unwrap().get_table("invalid").is_none());
         assert!(
-            Catalog::load(dir.path())
-                .unwrap()
-                .get_table("invalid")
-                .is_none()
+            register_table_config(&config, &catalog, &sink)
+                .await
+                .is_err()
         );
+        assert!(catalog.read().unwrap().get_table("invalid").is_none());
+        assert!(sink.list_owned_tables().await.unwrap().is_empty());
     }
 }

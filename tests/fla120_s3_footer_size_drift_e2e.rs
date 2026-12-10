@@ -368,8 +368,16 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
     let bitmaps = bitmap_registry::new_bitmap_registry();
     {
         let mut cat = catalog.write().expect("catalog write");
-        cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
-            .expect("create profiles");
+        cat.create_table_with_settings(
+            "profiles",
+            &profiles_schema(),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                upsert: Some(upsert_config()),
+                ..Default::default()
+            },
+        )
+        .expect("create profiles");
         cat.save().expect("save");
     }
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![

@@ -199,7 +199,7 @@ mod tests {
     fn every_setting_round_trips_through_its_property() {
         let settings = full();
         let properties = settings.to_properties().unwrap();
-        assert_eq!(properties.len(), 8, "one property per configured setting");
+        assert_eq!(properties.len(), 7, "one property per configured setting");
         let decoded = TableSettings::from_properties("t", &properties).unwrap();
         assert_eq!(decoded.to_properties().unwrap(), properties);
         assert_eq!(decoded.inverted_columns, settings.inverted_columns);

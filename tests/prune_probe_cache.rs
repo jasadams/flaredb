@@ -183,14 +183,14 @@ impl Harness {
 
         {
             let mut cat = catalog.write().expect("catalog lock");
-            cat.set_inverted_index_columns("t", inverted_cols)
+            cat.apply_config("t", |s| s.inverted_columns = Some(inverted_cols))
                 .expect("set inverted index columns");
             if register_bloom_columns {
-                cat.set_bloom_filter_columns("t", bloom_cfgs)
+                cat.apply_config("t", |s| s.bloom_columns = Some(bloom_cfgs))
                     .expect("set bloom filter columns");
             }
             if register_star_tree {
-                cat.set_star_tree_config("t", star_tree)
+                cat.apply_config("t", |s| s.star_tree = Some(star_tree))
                     .expect("set star-tree config");
             }
             cat.save().expect("save catalog");

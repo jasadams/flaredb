@@ -167,7 +167,7 @@ impl Fixture {
         catalog
             .write()
             .unwrap()
-            .set_bloom_filter_columns("events", bloom_config())
+            .apply_config("events", |s| s.bloom_columns = Some(bloom_config()))
             .unwrap();
         let config = remote.then(|| {
             Arc::new(ObjectStorageConfig {

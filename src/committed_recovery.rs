@@ -66,7 +66,7 @@ struct TableInputs {
 /// # Errors
 /// Iceberg cannot be listed or the catalog lock is poisoned.
 pub async fn load_catalog_from_iceberg(
-    catalog: &Arc<RwLock<Catalog>>,
+    catalog: &RwLock<Catalog>,
     sink: &IcebergSink,
 ) -> Result<Vec<TableRecoveryFailure>> {
     let names = sink.list_owned_tables().await?;

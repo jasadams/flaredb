@@ -70,16 +70,19 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     writer.close()?;
     let initial: RoaringBitmap = (0..u32::try_from(ROWS)?).collect();
     let mut catalog = Catalog::load(root.path())?;
-    catalog.create_table_with_config(
+    catalog.create_table_with_settings(
         "events",
-        Arc::clone(&schema),
-        None,
-        Some(UpsertConfig {
-            mode: UpsertMode::Full,
-            primary_key_columns: vec!["id".into()],
-            comparison_column: None,
-            max_entries: None,
-        }),
+        &Arc::clone(&schema),
+        rust_olap::table_settings::TableSettings {
+            star_tree: None,
+            upsert: Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["id".into()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+            ..Default::default()
+        },
     )?;
     catalog.save()?;
     let uuid = catalog

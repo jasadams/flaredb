@@ -317,11 +317,14 @@ fn star_tree_and_upsert_mutual_exclusion() {
     let upsert = dual_purpose_upsert_config();
 
     // Case 1: Attempt to create a table with both configs at creation time.
-    let result = catalog.create_table_with_config(
+    let result = catalog.create_table_with_settings(
         "both",
-        Arc::clone(&schema),
-        Some(star_tree.clone()),
-        Some(upsert.clone()),
+        &Arc::clone(&schema),
+        rust_olap::table_settings::TableSettings {
+            star_tree: Some(star_tree.clone()),
+            upsert: Some(upsert.clone()),
+            ..Default::default()
+        },
     );
     assert!(
         result.is_err(),
@@ -335,15 +338,18 @@ fn star_tree_and_upsert_mutual_exclusion() {
 
     // Case 2: Create a table with upsert, then try to set star-tree.
     catalog
-        .create_table_with_config(
+        .create_table_with_settings(
             "upsert_table",
-            Arc::clone(&schema),
-            None,
-            Some(upsert.clone()),
+            &Arc::clone(&schema),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                upsert: Some(upsert.clone()),
+                ..Default::default()
+            },
         )
         .expect("should create upsert table");
 
-    let result = catalog.set_star_tree_config("upsert_table", star_tree.clone());
+    let result = catalog.apply_config("upsert_table", |s| s.star_tree = Some(star_tree.clone()));
     assert!(
         result.is_err(),
         "setting star-tree on an upsert table should fail"
@@ -356,15 +362,18 @@ fn star_tree_and_upsert_mutual_exclusion() {
 
     // Case 3: Create a table with star-tree, then try to set upsert.
     catalog
-        .create_table_with_config(
+        .create_table_with_settings(
             "star_tree_table",
-            Arc::clone(&schema),
-            Some(star_tree),
-            None,
+            &Arc::clone(&schema),
+            rust_olap::table_settings::TableSettings {
+                star_tree: Some(star_tree),
+                upsert: None,
+                ..Default::default()
+            },
         )
         .expect("should create star-tree table");
 
-    let result = catalog.set_upsert_config("star_tree_table", upsert);
+    let result = catalog.apply_config("star_tree_table", |s| s.upsert = Some(upsert));
     assert!(
         result.is_err(),
         "setting upsert on a star-tree table should fail"
@@ -646,7 +655,15 @@ fn upsert_config_persists_across_catalog_reload() {
     {
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config("profiles", Arc::clone(&schema), None, Some(config.clone()))
+            .create_table_with_settings(
+                "profiles",
+                &Arc::clone(&schema),
+                rust_olap::table_settings::TableSettings {
+                    star_tree: None,
+                    upsert: Some(config.clone()),
+                    ..Default::default()
+                },
+            )
             .expect("should create upsert table");
         catalog.save().expect("should save");
     }
@@ -700,16 +717,19 @@ async fn bitmap_registry_invalidation_across_segments() {
     ));
     {
         let mut cat = catalog.write().expect("catalog write lock");
-        cat.create_table_with_config(
+        cat.create_table_with_settings(
             table_name,
-            Arc::clone(&schema),
-            None,
-            Some(UpsertConfig {
-                mode: UpsertMode::Full,
-                primary_key_columns: vec!["id".to_owned()],
-                comparison_column: None,
-                max_entries: None,
-            }),
+            &Arc::clone(&schema),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                upsert: Some(UpsertConfig {
+                    mode: UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ..Default::default()
+            },
         )
         .expect("should create upsert table");
         cat.save().expect("should save catalog");
@@ -1006,16 +1026,19 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     ));
     {
         let mut cat = catalog.write().expect("catalog write lock");
-        cat.create_table_with_config(
+        cat.create_table_with_settings(
             table_name,
-            Arc::clone(&schema),
-            None,
-            Some(UpsertConfig {
-                mode: UpsertMode::Full,
-                primary_key_columns: vec!["id".to_owned()],
-                comparison_column: None,
-                max_entries: None,
-            }),
+            &Arc::clone(&schema),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                upsert: Some(UpsertConfig {
+                    mode: UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ..Default::default()
+            },
         )
         .expect("should create upsert table");
         cat.save().expect("should save catalog");

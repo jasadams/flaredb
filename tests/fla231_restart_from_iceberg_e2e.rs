@@ -15,11 +15,14 @@ use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use rust_olap::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
-use rust_olap::committed_recovery::{RecoveryTargets, recover_committed_tables};
+use rust_olap::committed_recovery::{
+    RecoveryTargets, load_catalog_from_iceberg, recover_committed_tables,
+};
 use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
@@ -122,18 +125,31 @@ async fn seal(recorded: usize) -> Sealed {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let sink = common::local_warehouse_sink(&data_dir).await;
-    let mut catalog = Catalog::load(&data_dir).unwrap();
-    catalog.create_table("sales", sales_schema()).unwrap();
-    catalog.set_star_tree_config("sales", star_tree()).unwrap();
-    catalog
-        .set_inverted_index_columns("sales", inverted())
-        .unwrap();
-    catalog.set_bloom_filter_columns("sales", bloom()).unwrap();
-    catalog.create_table("accounts", accounts_schema()).unwrap();
-    catalog.set_upsert_config("accounts", upsert()).unwrap();
-    sink.prepare_upsert_table("accounts", &accounts_schema(), &upsert())
-        .await
-        .unwrap();
+    let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+    sink.create_table(
+        &catalog,
+        "sales",
+        &sales_schema(),
+        TableSettings {
+            star_tree: Some(star_tree()),
+            inverted_columns: Some(inverted()),
+            bloom_columns: Some(bloom()),
+            ..TableSettings::default()
+        },
+    )
+    .await
+    .unwrap();
+    sink.create_table(
+        &catalog,
+        "accounts",
+        &accounts_schema(),
+        TableSettings {
+            upsert: Some(upsert()),
+            ..TableSettings::default()
+        },
+    )
+    .await
+    .unwrap();
 
     let star = star_tree();
     let inverted = inverted();
@@ -189,12 +205,14 @@ async fn seal(recorded: usize) -> Sealed {
             .await,
         );
     }
+    let mut catalog = catalog.write().unwrap();
     for (table, segments) in [("sales", &sales), ("accounts", &accounts)] {
         for segment in segments.iter().take(recorded) {
             catalog.add_segment(table, segment.clone()).unwrap();
         }
     }
     catalog.save().unwrap();
+    drop(catalog);
     Sealed { tmp, sales }
 }
 
@@ -235,6 +253,8 @@ async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
     let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).unwrap()));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
+    let definitions = load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
+    assert!(definitions.is_empty(), "{definitions:?}");
     let failures = recover_committed_tables(
         data_dir,
         &catalog,
@@ -550,18 +570,18 @@ async fn a_found_segment_records_only_the_bloom_filters_its_file_carries() {
     let data_dir = sealed.data_dir();
     {
         // The table is now configured for a column the sealed files have no filter on.
-        let mut catalog = Catalog::load(&data_dir).unwrap();
-        catalog
-            .set_bloom_filter_columns(
-                "sales",
-                vec![BloomFilterColumnConfig {
-                    column: "country".to_owned(),
-                    fpp: 0.01,
-                    ndv: None,
-                }],
-            )
-            .unwrap();
-        catalog.save().unwrap();
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+        load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
+        sink.update_table_config(&catalog, "sales", |s| {
+            s.bloom_columns = Some(vec![BloomFilterColumnConfig {
+                column: "country".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            }]);
+        })
+        .await
+        .unwrap();
     }
     let restarted = restart(&data_dir).await;
     let catalog = restarted.catalog.read().unwrap();
@@ -581,6 +601,21 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
     let source = tmp.path().join("accounts.csv");
     std::fs::write(&source, "id,name\n1,l1\n2,l2\n").unwrap();
     let sink = common::local_warehouse_sink(&data_dir).await;
+    let (schema, _) = rust_olap::segment::read_source_batches(&source, None)
+        .await
+        .unwrap();
+    let setup = RwLock::new(Catalog::load(&data_dir).unwrap());
+    sink.create_table(
+        &setup,
+        "accounts",
+        &schema,
+        TableSettings {
+            upsert: Some(upsert()),
+            ..TableSettings::default()
+        },
+    )
+    .await
+    .unwrap();
     let (schema, loaded) = common::seal_test_segment(
         &sink,
         &data_dir,
@@ -619,11 +654,7 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
         );
     }
     {
-        let mut catalog = Catalog::load(&data_dir).unwrap();
-        catalog
-            .create_table("accounts", Arc::clone(&schema))
-            .unwrap();
-        catalog.set_upsert_config("accounts", upsert()).unwrap();
+        let mut catalog = setup.write().unwrap();
         catalog.add_segment("accounts", loaded.clone()).unwrap();
         for segment in &streamed {
             catalog.add_segment("accounts", segment.clone()).unwrap();
