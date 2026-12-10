@@ -905,6 +905,9 @@ async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
     let star_tree = crate::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = crate::index_cache::InvertedIndexCache::new(1 << 20);
     let bloom = crate::index_cache::BloomFilterCache::new(1 << 20);
+    crate::committed_recovery::load_catalog_from_iceberg(&restarted_catalog, &live.sink)
+        .await
+        .unwrap();
     let failures = crate::committed_recovery::recover_committed_tables(
         dir.path(),
         &restarted_catalog,
@@ -1044,6 +1047,9 @@ async fn restarted_rows(
     let star_tree = crate::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = crate::index_cache::InvertedIndexCache::new(1 << 20);
     let bloom = crate::index_cache::BloomFilterCache::new(1 << 20);
+    crate::committed_recovery::load_catalog_from_iceberg(&catalog, sink)
+        .await
+        .unwrap();
     let failures = crate::committed_recovery::recover_committed_tables(
         dir,
         &catalog,
@@ -1217,7 +1223,9 @@ async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
             .capture_committed_snapshot("people")
             .await
             .unwrap()
-            .is_none(),
+            .expect("the table exists from its creation")
+            .data_files
+            .is_empty(),
         "nothing is committed while the flush is in flight and the load waits"
     );
     barrier.release.add_permits(1);

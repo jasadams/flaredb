@@ -1020,6 +1020,7 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
         mutable_provider: None,
         mutable_segment: None,
         inverted_cache,
+        bitmaps: Arc::clone(&restarted.bitmaps),
         tmp_dir: tmp,
     };
     harness
