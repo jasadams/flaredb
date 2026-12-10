@@ -4,6 +4,7 @@ mod http_api;
 mod recovery;
 mod repl;
 mod table_config_loader;
+mod table_source;
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -214,6 +215,8 @@ async fn main() -> Result<()> {
             range: Some(Arc::clone(&range_cache)),
         },
     );
+    repl_state.source_refresh_interval =
+        std::time::Duration::from_secs(cli.ingestion_metadata_refresh_secs);
 
     repl_state.ingestion_budget = memory_budgets.budget(rust_olap::memory_config::Group::Ingestion);
 
@@ -828,17 +831,11 @@ fn run_background_recovery(
 /// `repl_state`.
 async fn shutdown_repl_state(repl_state: &mut ReplState) {
     for ingestion in repl_state.active_ingestions.values() {
-        for task in &ingestion.tasks {
-            task.request_shutdown();
-        }
+        ingestion.source.request_shutdown();
     }
     for (table_name, mut ingestion) in repl_state.active_ingestions.drain() {
-        for (i, task) in ingestion.tasks.iter_mut().enumerate() {
-            if let Err(e) = task.shutdown().await {
-                eprintln!(
-                    "Warning: failed to flush ingestion for {table_name} partition {i}: {e:#}"
-                );
-            }
+        if let Err(e) = ingestion.stop().await {
+            eprintln!("Warning: failed to flush ingestion for {table_name}: {e:#}");
         }
     }
     if let Some(runtime) = &repl_state.ingestion_runtime

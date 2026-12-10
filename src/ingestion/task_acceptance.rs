@@ -206,6 +206,7 @@ pub(super) fn pipeline(
         .refresh_immutable_from_catalog(catalog, table)
         .unwrap();
     let health = Arc::new(RwLock::new(HashMap::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
     let tasks = partitions
         .iter()
         .zip(&segments)
@@ -230,6 +231,7 @@ pub(super) fn pipeline(
                 Arc::new(AtomicU8::new(0)),
                 Arc::clone(&bitmaps),
                 Arc::clone(&sink),
+                &shutdown,
                 runtime,
             )
             .unwrap()
@@ -348,18 +350,8 @@ pub(super) async fn broker_fixture() {
         .unwrap()
         .try_reserve(64 * 1024 * 1024)
         .unwrap();
-    let runtime = Arc::new(
-        IngestionRuntime::new(
-            budgets.budget(Group::Ingestion).unwrap(),
-            6,
-            MutableSegment::managed_baseline_bytes(&fixture_schema(false)).unwrap() * 5
-                + MutableSegment::managed_baseline_bytes(&fixture_schema(true)).unwrap(),
-            MutableSegment::minimum_managed_input_capture(&fixture_schema(false))
-                .unwrap()
-                .max(MutableSegment::minimum_managed_input_capture(&fixture_schema(true)).unwrap()),
-        )
-        .unwrap(),
-    );
+    let runtime =
+        Arc::new(IngestionRuntime::new(budgets.budget(Group::Ingestion).unwrap()).unwrap());
     let mut a = pipeline(
         &runtime,
         &catalog,
@@ -583,16 +575,7 @@ pub(super) async fn broker_fixture() {
 }
 
 pub(super) fn local_runtime(cap: usize) -> Arc<IngestionRuntime> {
-    let schema = fixture_schema(false);
-    Arc::new(
-        IngestionRuntime::new(
-            budgets(cap).budget(Group::Ingestion).unwrap(),
-            1,
-            MutableSegment::managed_baseline_bytes(&schema).unwrap(),
-            MutableSegment::minimum_managed_input_capture(&schema).unwrap(),
-        )
-        .unwrap(),
-    )
+    Arc::new(IngestionRuntime::new(budgets(cap).budget(Group::Ingestion).unwrap()).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -744,15 +727,8 @@ async fn seal_publication_stage_failures_remain_replayable() {
 async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-    let schema = fixture_schema(false);
     let runtime = Arc::new(
-        IngestionRuntime::new(
-            budgets(4 * 1024 * 1024).budget(Group::Ingestion).unwrap(),
-            2,
-            MutableSegment::managed_baseline_bytes(&schema).unwrap() * 2,
-            MutableSegment::minimum_managed_input_capture(&schema).unwrap(),
-        )
-        .unwrap(),
+        IngestionRuntime::new(budgets(4 * 1024 * 1024).budget(Group::Ingestion).unwrap()).unwrap(),
     );
     let _pipeline = pipeline(
         &runtime,
@@ -1548,16 +1524,16 @@ async fn emergency_pause_drains_without_new_record(
 #[test]
 fn startup_feasibility_and_queue_counts_use_checked_exact_terms() {
     let budget = budgets(1024 * 1024).budget(Group::Ingestion).unwrap();
-    assert!(IngestionRuntime::new(budget.clone(), usize::MAX, 0, 1).is_err());
-    assert!(IngestionRuntime::new(budget.clone(), 1, 0, 1024 * 1024).is_err());
-    assert_eq!(budget.try_snapshot().unwrap().used, 0);
-    assert_eq!(nominal_queue_kib(64 * 1024 * 1024, 4).unwrap(), 1024);
-    assert!(nominal_queue_kib(64 * 1024 * 1024, 32768).is_err());
-    assert!(nominal_queue_kib(64 * 1024 * 1024, usize::MAX).is_err());
-    let runtime = IngestionRuntime::new(budget.clone(), 1, 0, 1).unwrap();
+    // The node allowance left for native queues is shared among partitions.
+    assert_eq!(nominal_queue_kib(16 * 1024 * 1024, 4).unwrap(), 1024);
+    assert!(nominal_queue_kib(16 * 1024 * 1024, 32768).is_err());
+    assert!(nominal_queue_kib(16 * 1024 * 1024, usize::MAX).is_err());
+    assert!(nominal_queue_kib(0, 1).is_err());
+    let runtime = IngestionRuntime::new(budget.clone()).unwrap();
     assert_eq!(runtime.native_queue_counts(), (0, 0));
-    assert_eq!(runtime.minimum_input_capture, 1);
-    assert_eq!(runtime.partition_capacity, 1);
+    assert!(runtime.check_registration(1, 0, 1).is_ok());
+    assert!(runtime.check_registration(usize::MAX, 0, 1).is_err());
+    assert!(runtime.check_registration(1, 0, 64 * 1024 * 1024).is_err());
     assert!(runtime.diagnostics().is_ok());
     assert_eq!(
         budget
@@ -1867,4 +1843,72 @@ async fn query_count(session: &SessionContext, table: &str) -> i64 {
         .downcast_ref::<datafusion::arrow::array::Int64Array>()
         .unwrap()
         .value(0)
+}
+
+/// FLA-236: the pool is not finalized at start-up. A source registered after the
+/// dispatcher is running (a table whose topic appeared later, or partitions
+/// added to a topic) is served from the next sweep, and a stopped source gives
+/// its admission back. No broker is needed: a consumer connects lazily.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sources_join_a_running_pool_and_release_their_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(8 * 1024 * 1024);
+    // An empty pool starts and idles.
+    runtime.start().unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 0);
+
+    let first = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "late-topic",
+        "late",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    runtime.start().unwrap();
+    wait_until(|| runtime.native_queue_counts() == (1, 1)).await;
+
+    // A source joining later gets its own consumer; the first is undisturbed.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_catalog = Arc::new(RwLock::new(Catalog::load(other_dir.path()).unwrap()));
+    let second = pipeline(
+        &runtime,
+        &other_catalog,
+        other_dir.path(),
+        "unused:9092",
+        "late-topic",
+        "late",
+        &[1],
+        None,
+        false,
+        false,
+    );
+    runtime.start().unwrap();
+    wait_until(|| runtime.native_queue_counts() == (2, 2)).await;
+    assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 2);
+    let admitted = runtime.baseline_bytes();
+    assert_eq!(admitted, 2 * partition_entry_bytes());
+    assert!(runtime.native_queue_bytes.load(Ordering::Acquire) > 0);
+
+    // Stopping one source releases its consumer, queue allowance and slot.
+    first.tasks[0].shutdown().await.unwrap();
+    wait_until(|| runtime.native_queue_counts() == (1, 1)).await;
+    wait_until(|| runtime.registered_partitions.load(Ordering::Acquire) == 1).await;
+    assert_eq!(runtime.baseline_bytes(), partition_entry_bytes());
+
+    second.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 0);
+    assert_eq!(runtime.native_queue_bytes.load(Ordering::Acquire), 0);
+    assert!(
+        runtime.start().is_err(),
+        "a shut-down pool takes no further source"
+    );
 }

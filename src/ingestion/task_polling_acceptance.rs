@@ -150,11 +150,6 @@ impl CapacityFixture {
             budgets
                 .budget(Group::Ingestion)
                 .context("managed ingestion budget")?,
-            3,
-            MutableSegment::managed_baseline_bytes(&schema)?
-                .checked_mul(3)
-                .context("three-source baseline overflow")?,
-            MutableSegment::minimum_managed_input_capture(&schema)?,
         )?);
         let query_pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(
             2 * GIB,
@@ -266,6 +261,7 @@ impl CapacityFixture {
             config.max_segment_duration = Some(Duration::from_secs(30));
             config.max_segment_bytes = None;
             config.validate()?;
+            let shutdown = Arc::new(AtomicBool::new(false));
             let task = IngestionTask::start(
                 config,
                 Arc::clone(&schema),
@@ -281,6 +277,7 @@ impl CapacityFixture {
                 Arc::new(AtomicU8::new(0)),
                 bitmaps,
                 Arc::clone(&sink),
+                &shutdown,
                 &runtime,
             )?;
             query.register_table(table, provider.clone())?;
@@ -1493,17 +1490,11 @@ async fn native_topic(brokers: &str, topic: &str, partitions: i32) -> Result<()>
     Ok(())
 }
 
-fn small_runtime(partitions: usize) -> Result<Arc<IngestionRuntime>> {
-    let schema = fixture_schema(false);
+fn small_runtime() -> Result<Arc<IngestionRuntime>> {
     Ok(Arc::new(IngestionRuntime::new(
         budgets(64 * MIB)
             .budget(Group::Ingestion)
             .context("ingestion budget")?,
-        partitions,
-        MutableSegment::managed_baseline_bytes(&schema)?
-            .checked_mul(partitions)
-            .context("source baseline")?,
-        MutableSegment::minimum_managed_input_capture(&schema)?,
     )?))
 }
 
@@ -1525,8 +1516,8 @@ async fn polling_native_main_before_split() -> Result<()> {
     let offsets = publish(&producer, &topic, &old).await?;
     let dir = tempfile::tempdir()?;
     let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-    let runtime = small_runtime(1)?;
-    let mut source = pipeline(
+    let runtime = small_runtime()?;
+    let source = pipeline(
         &runtime,
         &catalog,
         dir.path(),
@@ -1604,13 +1595,18 @@ async fn polling_native_main_before_split() -> Result<()> {
     drop(split);
     let fresh = json!({"city":"one-key","country":"US","population":101}).to_string();
     let final_offset = publish(&producer, &topic, &[fresh]).await?[0];
-    let queues = vec![Some((Arc::clone(&consumer), queue))];
-    let consumers = vec![Some(consumer)];
-    runtime.started.store(true, Ordering::Release);
+    let group = NativeGroup {
+        contexts,
+        queues: vec![Some((Arc::clone(&consumer), queue))],
+        consumers: vec![consumer],
+        queue_kib: 1024,
+    };
     runtime.per_queue_kib.store(1024, Ordering::Release);
     let anchor = Arc::clone(&runtime);
+    let (_activation, incoming) = tokio::sync::mpsc::unbounded_channel();
     *runtime.handle.lock().unwrap() = Some(tokio::spawn(async move {
-        IngestionTask::dispatch(contexts, queues, consumers, &anchor).await;
+        let _activation = _activation;
+        IngestionTask::dispatch(group, incoming, &anchor).await;
     }));
     wait_until(|| source.tasks[0].stats().rows_ingested() == 101).await;
     anyhow::ensure!(
@@ -1671,7 +1667,7 @@ async fn polling_idle_flush_and_shared_shutdown() -> Result<()> {
     let producer = producer(&brokers)?;
     let dir = tempfile::tempdir()?;
     let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-    let runtime = small_runtime(3)?;
+    let runtime = small_runtime()?;
     let mut shared = pipeline(
         &runtime,
         &catalog,

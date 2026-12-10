@@ -148,6 +148,16 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   `start_ingestion_pipeline` in `src/recovery.rs`). `--load-tables` and `.table` create tables
   from a config file that carries schema, ingestion and indexes; the table, with every setting,
   is created in Iceberg at once (section 8).
+- **Topics that are not there yet.** A table is created and queryable whether or not its
+  topic exists. Each table has a `LiveSource` (`src/table_source.rs`) whose watcher asks the
+  brokers for the topic's partition count every `--ingestion-metadata-refresh-secs` (default
+  10, env `FLAREDB_INGESTION_METADATA_REFRESH_SECS`), the way a Kafka consumer refreshes its
+  metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
+  has no fixed registry: its dispatcher starts with the first table and takes sources as they
+  are activated, each partition admitting its registry slot and baseline from the ingestion
+  budget and returning them when it stops. A missing topic shows in `/health` and `.status`
+  as `waiting_for_topic`; a broker or capacity failure shows as `error` and is retried on the
+  next refresh. One table's state never affects another's. FlareDB never creates the topic.
 - **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
   memory per partition and serves query snapshots. Its buffers are the "managed" column
   storage (`managed_*.rs`) charged to the ingestion memory budget (section 10); a forward

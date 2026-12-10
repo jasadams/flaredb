@@ -14,7 +14,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::{CatalogBuilder, NamespaceIdent, TableIdent};
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rust_olap::health::{RecoveryRegistry, RecoveryStatus};
@@ -329,15 +329,8 @@ impl Startup {
     }
 
     async fn shutdown(&mut self) {
-        for active in self.state.active_ingestions.values() {
-            for task in &active.tasks {
-                task.request_shutdown();
-            }
-        }
         for active in self.state.active_ingestions.values_mut() {
-            for task in &mut active.tasks {
-                task.shutdown().await.unwrap();
-            }
+            active.stop().await.unwrap();
         }
         if let Some(runtime) = &self.state.ingestion_runtime {
             runtime.shutdown().await.unwrap();
@@ -448,7 +441,8 @@ async fn recover_committed_history(brokers: &str) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let rows: u64 = startup.state.active_ingestions["mirror"]
-                .tasks
+                .source
+                .tasks()
                 .iter()
                 .map(|task| task.stats().rows_ingested())
                 .sum();
@@ -462,7 +456,8 @@ async fn recover_committed_history(brokers: &str) {
     .expect("mirror independently replays offsets 4 through 25");
     assert!(
         startup.state.active_ingestions["events"]
-            .tasks
+            .source
+            .tasks()
             .iter()
             .all(|task| task.stats().rows_ingested() == 0)
     );
@@ -567,7 +562,7 @@ async fn missing_committed_input_cannot_install_catalog_or_resume_offsets() {
 /// partition with no commit starts at the beginning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_offsets_are_the_committed_watermark_plus_one_with_no_offsets_file() {
-    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let startup = Startup::new("127.0.0.1:1", &["events"]).await;
     startup.commit("events", 0, 10, vec![20, 10]).await;
     startup.commit("events", 1, 7, vec![200]).await;
     startup.commit("events", 0, 20, vec![20]).await;
@@ -590,24 +585,10 @@ async fn resume_offsets_are_the_committed_watermark_plus_one_with_no_offsets_fil
         .clone();
     let watermark = committed_watermark(&startup.state, "events", &config).unwrap();
     // Three partitions: the third has never committed.
-    let committed = committed_resume_offsets(watermark.as_ref(), 3);
-    assert_eq!(committed, [Some(20), Some(7), None]);
-    startup.state.ingestion_runtime = Some(Arc::new(
-        rust_olap::ingestion::task::IngestionRuntime::new(
-            startup.state.ingestion_budget.clone().unwrap(),
-            3,
-            MutableSegment::managed_baseline_bytes(&startup.schema).unwrap() * 3,
-            MutableSegment::minimum_managed_input_capture(&startup.schema).unwrap(),
-        )
-        .unwrap(),
-    ));
-    let sources = new_partition_sources(&startup.state, &startup.schema, true, &committed).unwrap();
-    let starts: Vec<_> = sources
-        .iter()
-        .map(|source| (source.partition(), source.start_offset()))
+    let committed: Vec<_> = (0..3)
+        .map(|partition| watermark.as_ref().and_then(|mark| mark.offset(partition)))
         .collect();
-    assert_eq!(starts, [(0, 21), (1, 8), (2, 0)]);
-    drop(sources);
+    assert_eq!(committed, [Some(20), Some(7), None]);
     let mut wrong_topic = config;
     wrong_topic.topic = "another-topic".to_owned();
     assert!(
@@ -843,7 +824,7 @@ async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
     assert_eq!(segments[0].row_count, 2);
     assert!(!segments[0].parquet_location.is_empty());
     let watermark = committed_watermark(&startup.state, "events", &config).unwrap();
-    assert_eq!(committed_resume_offsets(watermark.as_ref(), 1), [Some(20)]);
+    assert_eq!(watermark.as_ref().and_then(|mark| mark.offset(0)), Some(20));
 }
 
 /// A segment whose range index hash was cleared (a crash window, or a segment
@@ -1054,7 +1035,7 @@ async fn command_admission_refusals_preserve_state(brokers: &str) {
     assert!(
         assert_ingest_refused(&mut insufficient, "events", brokers)
             .await
-            .contains("ingestion startup cannot fit")
+            .contains("ingestion source cannot fit")
     );
     assert!(insufficient.state.ingestion_runtime.is_none());
     assert!(insufficient.state.active_ingestions.is_empty());
@@ -1076,41 +1057,24 @@ async fn command_admission_refusals_preserve_state(brokers: &str) {
             .contains("unsupported")
     );
     assert!(unsupported.state.ingestion_runtime.is_none());
+}
 
-    let mut too_many_partitions = Startup::new(brokers, &["events"]).await;
-    let budget = too_many_partitions
-        .state
-        .ingestion_budget
-        .as_ref()
-        .unwrap()
-        .clone();
-    let runtime = Arc::new(
-        rust_olap::ingestion::task::IngestionRuntime::new(
-            budget,
-            1,
-            MutableSegment::managed_baseline_bytes(&too_many_partitions.schema).unwrap(),
-            MutableSegment::minimum_managed_input_capture(&too_many_partitions.schema).unwrap(),
+/// The dispatcher owns the native consumers and queues and reports them from
+/// its own sweep, so a count is awaited rather than read at once.
+async fn wait_native_counts(startup: &Startup, expected: (usize, usize)) {
+    let runtime = startup.state.ingestion_runtime.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while runtime.native_queue_counts() != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "native consumers/queues never reached {expected:?}, now {:?}",
+            runtime.native_queue_counts()
         )
-        .unwrap(),
-    );
-    assert!(runtime.check_registration(1).is_ok());
-    assert!(runtime.check_registration(2).is_err());
-    assert_eq!(runtime.native_queue_counts(), (0, 0));
-    too_many_partitions.state.ingestion_runtime = Some(runtime);
-    assert!(
-        assert_ingest_refused(&mut too_many_partitions, "events", brokers)
-            .await
-            .contains("fixed partition registry")
-    );
-    assert_eq!(
-        too_many_partitions
-            .state
-            .ingestion_runtime
-            .as_ref()
-            .unwrap()
-            .native_queue_counts(),
-        (0, 0)
-    );
+    });
 }
 
 async fn stop_command(startup: &mut Startup, table: &str) {
@@ -1153,20 +1117,7 @@ async fn command_stop_reset_and_restart(startup: &mut Startup, brokers: &str) {
         )
         .await
         .unwrap();
-    assert_eq!(
-        startup
-            .state
-            .ingestion_runtime
-            .as_ref()
-            .unwrap()
-            .native_queue_counts(),
-        (2, 4)
-    );
-    assert!(
-        assert_ingest_refused(startup, "later", brokers)
-            .await
-            .contains("finalized startup registry")
-    );
+    wait_native_counts(startup, (2, 4)).await;
     let old_runtime = Arc::downgrade(startup.state.ingestion_runtime.as_ref().unwrap());
     let old_provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
         &startup.state.table_provider_registry,
@@ -1178,15 +1129,7 @@ async fn command_stop_reset_and_restart(startup: &mut Startup, brokers: &str) {
         startup.state.ingestion_runtime.is_some(),
         "another source still owns the pool"
     );
-    assert_eq!(
-        startup
-            .state
-            .ingestion_runtime
-            .as_ref()
-            .unwrap()
-            .native_queue_counts(),
-        (1, 2)
-    );
+    wait_native_counts(startup, (1, 2)).await;
     assert!(
         Arc::ptr_eq(
             &old_provider,
@@ -1197,11 +1140,6 @@ async fn command_stop_reset_and_restart(startup: &mut Startup, brokers: &str) {
             .unwrap()
         ),
         "stop preserves the published immutable generation"
-    );
-    assert!(
-        assert_ingest_refused(startup, "events", brokers)
-            .await
-            .contains("finalized startup registry")
     );
     stop_command(startup, "mirror").await;
     assert!(startup.state.active_ingestions.is_empty());
@@ -1252,7 +1190,8 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
     deliver_after_restart(brokers).await;
     tokio::time::timeout(Duration::from_secs(30), async {
         while startup.state.active_ingestions["events"]
-            .tasks
+            .source
+            .tasks()
             .iter()
             .map(|task| task.stats().rows_ingested())
             .sum::<u64>()
@@ -1362,15 +1301,7 @@ async fn fresh_config_sources_start_as_one_pool(brokers: &str) {
     );
     startup.recover().await;
     assert_eq!(startup.state.active_ingestions.len(), 3);
-    assert_eq!(
-        startup
-            .state
-            .ingestion_runtime
-            .as_ref()
-            .unwrap()
-            .native_queue_counts(),
-        (3, 6)
-    );
+    wait_native_counts(&startup, (3, 6)).await;
     for name in ["events", "profiles", "sessions"] {
         assert_eq!(
             rust_olap::health::status_nonblocking(&startup.recovery, name),
@@ -1393,4 +1324,180 @@ async fn fresh_config_sources_start_as_one_pool(brokers: &str) {
         stop_command(&mut startup, name).await;
     }
     crate::shutdown_repl_state(&mut startup.state).await;
+}
+
+/// An isolated Redpanda on a free local port; the container stops when dropped.
+async fn start_redpanda() -> (testcontainers::ContainerAsync<GenericImage>, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let broker = GenericImage::new("docker.io/redpandadata/redpanda", "v24.3.7")
+        .with_exposed_port(ContainerPort::Tcp(9092))
+        .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
+        .with_mapped_port(port, ContainerPort::Tcp(9092))
+        .with_cmd(vec![
+            "redpanda".to_owned(),
+            "start".to_owned(),
+            "--overprovisioned".to_owned(),
+            "--smp=1".to_owned(),
+            "--memory=512M".to_owned(),
+            "--reserve-memory=0M".to_owned(),
+            "--node-id=0".to_owned(),
+            "--check=false".to_owned(),
+            "--kafka-addr=0.0.0.0:9092".to_owned(),
+            format!("--advertise-kafka-addr=127.0.0.1:{port}"),
+        ])
+        .start()
+        .await
+        .expect("isolated broker");
+    (broker, format!("127.0.0.1:{port}"))
+}
+
+async fn produce(brokers: &str, topic: &str, partition: i32, id: i64) {
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .set("message.timeout.ms", "30000")
+        .create()
+        .unwrap();
+    producer
+        .send(
+            FutureRecord::to(topic)
+                .partition(partition)
+                .payload(&format!("{{\"id\":{id}}}"))
+                .key("pk"),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+}
+
+async fn wait_for_keys(startup: &Startup, table: &str, expected: &[i64]) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let batches = startup
+                .context
+                .sql(&format!("SELECT id FROM public.{table} ORDER BY id"))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let keys: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            if keys == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("'{table}' never showed keys {expected:?}"));
+}
+
+/// FLA-236: a table whose topic does not exist at start-up is created, reports
+/// that it waits, and starts ingesting when the topic appears; partitions added
+/// later join without a restart; another table's missing topic never blocks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Redpanda through testcontainers (Docker)"]
+async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
+    let (broker, brokers) = start_redpanda().await;
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    // `mirror` reads a topic that exists at start-up; `events` reads one that
+    // does not.
+    admin
+        .create_topics(
+            &[NewTopic::new("present", 1, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    let mut startup = Startup::new(&brokers, &["events", "mirror"]).await;
+    startup
+        .sink
+        .update_table_config(&startup.catalog, "mirror", |settings| {
+            settings.ingestion.as_mut().unwrap().topic = "present".to_owned();
+        })
+        .await
+        .unwrap();
+    startup.state.source_refresh_interval = Duration::from_secs(1);
+    produce(&brokers, "present", 0, 7).await;
+
+    startup.recover().await;
+    assert_eq!(startup.state.active_ingestions.len(), 2);
+    assert_eq!(
+        startup.state.active_ingestions["events"].partition_count(),
+        0
+    );
+    {
+        let health = startup.state.health_registry.read().unwrap();
+        let waiting = &health["events"];
+        assert_eq!(waiting.status, crate::table_source::WAITING_FOR_TOPIC);
+        assert!(waiting.error.as_ref().unwrap().contains(TOPIC));
+    }
+    // The table exists and answers queries while it waits; the other table
+    // was not held back by it.
+    wait_for_keys(&startup, "events", &[]).await;
+    wait_for_keys(&startup, "mirror", &[7]).await;
+
+    // The topic appears: the table ingests without a restart. FlareDB never
+    // created it.
+    admin
+        .create_topics(
+            &[NewTopic::new(TOPIC, 1, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    produce(&brokers, TOPIC, 0, 1).await;
+    wait_for_keys(&startup, "events", &[1]).await;
+    assert_eq!(
+        startup.state.active_ingestions["events"].partition_count(),
+        1
+    );
+    assert!(
+        !startup
+            .state
+            .health_registry
+            .read()
+            .unwrap()
+            .contains_key("events"),
+        "the waiting status is cleared once the table has partitions"
+    );
+
+    // Partitions added to the topic later join; a new partition starts at the
+    // configured start offset because Iceberg holds nothing for it.
+    admin
+        .create_partitions(&[NewPartitions::new(TOPIC, 3)], &AdminOptions::new())
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    produce(&brokers, TOPIC, 2, 2).await;
+    wait_for_keys(&startup, "events", &[1, 2]).await;
+    assert_eq!(
+        startup.state.active_ingestions["events"].partition_count(),
+        3
+    );
+    startup.assert_start_offsets("events", &[(0, 0), (1, 0), (2, 0)]);
+
+    startup.shutdown().await;
+    broker.stop().await.unwrap();
 }

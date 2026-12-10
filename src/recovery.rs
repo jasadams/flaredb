@@ -12,7 +12,6 @@ use rust_olap::indexer::{IndexAction, IndexJob};
 use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
-use rust_olap::ingestion::task::IngestionTask;
 use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use rust_olap::table_provider::SegmentTable;
@@ -331,39 +330,9 @@ pub fn recover_ingestions_tracked(
         .as_ref()
         .context("writer ingestion budget missing")?
         .clone();
-    let mut partition_capacity = 0usize;
-    let mut minimum_input_capture = 0usize;
-    let mut source_baseline_bytes = 0usize;
-    for (table, config) in &tables_to_recover {
-        let partitions =
-            usize::try_from(rust_olap::ingestion::task::fetch_partition_count(config)?)?;
-        let schema = {
-            let cat = catalog
-                .read()
-                .map_err(|e| anyhow::anyhow!("catalog sizing poisoned: {e}"))?;
-            Arc::clone(
-                cat.get_table(table)
-                    .context("configured table disappeared during startup")?
-                    .schema(),
-            )
-        };
-        partition_capacity = partition_capacity
-            .checked_add(partitions)
-            .context("startup partition count overflow")?;
-        minimum_input_capture =
-            minimum_input_capture.max(MutableSegment::minimum_managed_input_capture(&schema)?);
-        source_baseline_bytes = MutableSegment::managed_baseline_bytes(&schema)?
-            .checked_mul(partitions)
-            .and_then(|bytes| source_baseline_bytes.checked_add(bytes))
-            .context("source baseline overflow")?;
-    }
-    repl_state.ingestion_runtime =
-        Some(Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
-            budget,
-            partition_capacity,
-            source_baseline_bytes,
-            minimum_input_capture,
-        )?));
+    repl_state.ingestion_runtime = Some(Arc::new(
+        rust_olap::ingestion::task::IngestionRuntime::new(budget)?,
+    ));
 
     let total = tables_to_recover.len();
     println!("Recovering {total} ingestion(s)...");
@@ -492,9 +461,16 @@ pub fn preflight_ingestion_start(
                 .schema(),
         )
     };
-    let count = usize::try_from(rust_olap::ingestion::task::fetch_partition_count(config)?)?;
+    let count = match rust_olap::ingestion::task::TopicMetadata::new(config)?.partitions()? {
+        Some(count) => usize::try_from(count)?,
+        None => 0,
+    };
+    let baseline = MutableSegment::managed_baseline_bytes(&schema)?
+        .checked_mul(count)
+        .context("source baseline overflow")?;
+    let minimum_input_capture = MutableSegment::minimum_managed_input_capture(&schema)?;
     if let Some(runtime) = repl_state.ingestion_runtime.as_ref() {
-        runtime.check_registration(count)?;
+        runtime.check_registration(count, baseline, minimum_input_capture)?;
         return Ok(Arc::clone(runtime));
     }
     let budget = repl_state
@@ -502,15 +478,10 @@ pub fn preflight_ingestion_start(
         .as_ref()
         .context("writer ingestion budget missing")?
         .clone();
-    let baseline = MutableSegment::managed_baseline_bytes(&schema)?
-        .checked_mul(count)
-        .context("source baseline overflow")?;
     let runtime = Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
         budget.clone(),
-        count,
-        baseline,
-        MutableSegment::minimum_managed_input_capture(&schema)?,
     )?);
+    runtime.check_registration(count, baseline, minimum_input_capture)?;
     let probe_bytes = count
         .checked_mul(std::mem::size_of::<Arc<MutableSegment>>())
         .context("startup probe directory overflow")?;
@@ -559,17 +530,8 @@ pub fn start_ingestion_pipeline(
         transforms: transform_configs,
         upsert: upsert_config,
     } = table_pipeline_inputs(catalog, table_name)?;
-    let (partition_count, started_runtime) = ensure_runtime(repl_state, config, &schema)?;
-    let committed_offsets = committed_resume_offsets(watermark.as_ref(), partition_count);
-    let partition_segments = new_partition_sources(
-        repl_state,
-        &schema,
-        upsert_config.is_some(),
-        &committed_offsets,
-    )?;
-    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(
-        partition_segments.iter().map(Arc::clone).collect(),
-    ));
+    let runtime = ensure_runtime(repl_state)?;
+    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(Vec::new()));
     let mutable_provider =
         live_provider(catalog, repl_state, table_name, &schema, &mutable_segments)?;
 
@@ -602,60 +564,43 @@ pub fn start_ingestion_pipeline(
         table_name,
         Arc::clone(&mutable_provider),
     )?;
-
-    let mut tasks = Vec::with_capacity(partition_segments.len());
-    for ((idx, mutable_segment), committed) in partition_segments
-        .into_iter()
-        .enumerate()
-        .zip(committed_offsets)
-    {
-        let partition =
-            i32::try_from(idx).context("partition index exceeds i32 in task spawn loop")?;
-        let task = IngestionTask::start(
-            config.clone(),
-            Arc::clone(&schema),
-            Arc::clone(&mutable_segment),
-            Arc::clone(catalog),
-            data_dir.to_path_buf(),
-            committed,
-            partition,
-            Arc::clone(&mutable_provider),
-            transform_configs.clone(),
-            shared_upsert_manager.as_ref().map(Arc::clone),
-            Arc::clone(&repl_state.health_registry),
-            Arc::clone(&repl_state.memory_pressure_flag),
-            Arc::clone(&repl_state.bitmap_registry),
-            Arc::clone(&repl_state.iceberg_sink),
-            repl_state
-                .ingestion_runtime
-                .as_ref()
-                .context("ingestion runtime missing")?,
-        )
-        .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
-        tasks.push(task);
-    }
-
     repl_state
         .mutable_segments_registry
         .write()
         .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?
         .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
+
+    // The table exists and is queryable now. Its partitions join as the topic
+    // is found: at once if it exists, otherwise when it appears.
+    let source = crate::table_source::LiveSource::new(crate::table_source::TableSource {
+        config: config.clone(),
+        schema,
+        upsert: upsert_config.is_some(),
+        transforms: transform_configs,
+        catalog: Arc::clone(catalog),
+        data_dir: data_dir.to_path_buf(),
+        provider: mutable_provider,
+        upsert_manager: shared_upsert_manager,
+        health_registry: Arc::clone(&repl_state.health_registry),
+        memory_pressure: Arc::clone(&repl_state.memory_pressure_flag),
+        bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
+        iceberg_sink: Arc::clone(&repl_state.iceberg_sink),
+        runtime,
+        watermark,
+    });
+    let metadata = Arc::new(rust_olap::ingestion::task::TopicMetadata::new(config)?);
+    source.refresh_now(&metadata);
+    let watcher =
+        tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));
     repl_state.active_ingestions.insert(
         table_name.to_owned(),
         ActiveIngestion {
-            tasks,
+            source,
+            watcher: Some(watcher),
             mutable_segments,
             topic: config.topic.clone(),
-            partition_count,
         },
     );
-    if started_runtime {
-        repl_state
-            .ingestion_runtime
-            .as_ref()
-            .context("ingestion runtime missing")?
-            .start()?;
-    }
     Ok(())
 }
 
@@ -724,82 +669,25 @@ fn committed_watermark(
     Ok(watermark)
 }
 
-/// The offset each of `partition_count` source partitions last committed, in
-/// partition order. Ingestion resumes one past each.
-fn committed_resume_offsets(
-    watermark: Option<&OffsetWatermark>,
-    partition_count: i32,
-) -> Vec<Option<i64>> {
-    (0..partition_count)
-        .map(|partition| watermark.and_then(|mark| mark.offset(partition)))
-        .collect()
-}
-
-/// Make sure the shared ingestion runtime exists and admits this table's
-/// partitions. Returns the partition count and whether this call created the
-/// runtime, which the caller then starts once the table is registered.
+/// The shared ingestion runtime, created and started on first use.
 fn ensure_runtime(
     repl_state: &mut ReplState,
-    config: &IngestionConfig,
-    schema: &SchemaRef,
-) -> Result<(i32, bool)> {
-    let partition_count =
-        rust_olap::ingestion::task::fetch_partition_count(config).with_context(|| {
-            format!(
-                "failed to fetch partition count for topic '{}'",
-                config.topic
-            )
-        })?;
-    let created = repl_state.ingestion_runtime.is_none();
-    if created {
+) -> Result<Arc<rust_olap::ingestion::task::IngestionRuntime>> {
+    if repl_state.ingestion_runtime.is_none() {
         let budget = repl_state
             .ingestion_budget
             .as_ref()
             .context("writer ingestion budget missing")?
             .clone();
-        repl_state.ingestion_runtime =
-            Some(Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
-                budget,
-                usize::try_from(partition_count)?,
-                MutableSegment::managed_baseline_bytes(schema)?
-                    .checked_mul(usize::try_from(partition_count)?)
-                    .context("source baseline overflow")?,
-                MutableSegment::minimum_managed_input_capture(schema)?,
-            )?));
+        repl_state.ingestion_runtime = Some(Arc::new(
+            rust_olap::ingestion::task::IngestionRuntime::new(budget)?,
+        ));
     }
     repl_state
         .ingestion_runtime
         .as_ref()
-        .context("ingestion runtime missing")?
-        .check_registration(usize::try_from(partition_count)?)?;
-    Ok((partition_count, created))
-}
-
-/// One mutable segment per source partition, starting one past its committed
-/// offset.
-fn new_partition_sources(
-    repl_state: &ReplState,
-    schema: &SchemaRef,
-    upsert: bool,
-    committed_offsets: &[Option<i64>],
-) -> Result<Vec<Arc<MutableSegment>>> {
-    let runtime = repl_state
-        .ingestion_runtime
-        .as_ref()
-        .context("ingestion runtime not initialized")?;
-    committed_offsets
-        .iter()
-        .enumerate()
-        .map(|(partition, committed)| {
-            Ok(Arc::new(MutableSegment::new_managed(
-                Arc::clone(schema),
-                i32::try_from(partition).context("partition index exceeds i32")?,
-                committed.map_or(0, |offset| offset + 1),
-                runtime.budget(),
-                upsert,
-            )?))
-        })
-        .collect()
+        .map(Arc::clone)
+        .context("ingestion runtime missing")
 }
 
 /// The queryable provider of an ingestion table: the sealed segments the

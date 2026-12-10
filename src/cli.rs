@@ -26,6 +26,18 @@ pub struct Cli {
     #[arg(long)]
     pub load_tables: Option<PathBuf>,
 
+    /// How often, in seconds, each ingestion source asks the Kafka brokers
+    /// whether its topic now exists or has gained partitions. A table whose
+    /// topic is missing starts ingesting within this interval of the topic
+    /// appearing; `FlareDB` never creates the topic itself.
+    #[arg(
+        long,
+        default_value = "10",
+        env = "FLAREDB_INGESTION_METADATA_REFRESH_SECS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub ingestion_metadata_refresh_secs: u64,
+
     /// Query timeout in seconds for every managed execution (default: 30)
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     pub query_timeout_secs: u64,
