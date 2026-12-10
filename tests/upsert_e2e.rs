@@ -636,52 +636,6 @@ fn multiple_upserts_on_same_pk() {
 
 /// Create a table with upsert config, save the catalog, reload, and verify
 /// the upsert config persists correctly.
-#[test]
-fn upsert_config_persists_across_catalog_reload() {
-    let tmp = TempDir::new().expect("should create temp dir");
-    let data_dir = tmp.path();
-
-    let schema = upsert_test_schema();
-    let config = UpsertConfig {
-        mode: UpsertMode::Full,
-        primary_key_columns: vec!["id".to_owned()],
-        comparison_column: None,
-        max_entries: None,
-    };
-
-    // Create a catalog, add a table with upsert config, and save.
-    {
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table_with_settings(
-                "profiles",
-                &schema,
-                rust_olap::table_settings::TableSettings {
-                    upsert: Some(config.clone()),
-                    ..Default::default()
-                },
-            )
-            .expect("should create upsert table");
-        catalog.save().expect("should save");
-    }
-
-    // Reload the catalog from disk and verify.
-    let reloaded = Catalog::load(data_dir).expect("should reload");
-    let table = reloaded
-        .get_table("profiles")
-        .expect("table should exist after reload");
-
-    assert_eq!(
-        table.upsert_config(),
-        Some(&config),
-        "upsert config should persist across catalog save/reload"
-    );
-    assert!(
-        table.star_tree_config().is_none(),
-        "star-tree config should be None for an upsert table"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Test: BitmapRegistry invalidation across segments (full E2E)
 // ---------------------------------------------------------------------------

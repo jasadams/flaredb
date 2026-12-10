@@ -452,6 +452,14 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
         Catalog::load(&data_dir).expect("reload catalog"),
     ));
 
+    // The startup step installs the configuration Iceberg holds; `catalog.json`
+    // carries the segment list only.
+    catalog2
+        .write()
+        .unwrap()
+        .apply_config("profiles", |s| s.upsert = Some(upsert_config()))
+        .expect("install the upsert configuration");
+
     // The reloaded catalog still carries the drifted size_bytes and no local file.
     let reloaded_size = catalog_size_bytes(&catalog2, "profiles", &segment_id).expect("size");
     assert_eq!(

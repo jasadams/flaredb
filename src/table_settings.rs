@@ -211,7 +211,7 @@ mod tests {
             "group".to_owned(),
         );
         ingestion.max_rows_per_segment = 1234;
-        ingestion.max_segment_duration = Some(std::time::Duration::from_millis(1500));
+        ingestion.max_segment_duration = Some(std::time::Duration::from_millis(15_500));
         ingestion.max_segment_bytes = Some(1_500_000);
         TableSettings {
             star_tree: Some(
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(ingestion.max_rows_per_segment, 1234);
         assert_eq!(
             ingestion.max_segment_duration,
-            Some(std::time::Duration::from_millis(1500))
+            Some(std::time::Duration::from_millis(15_500))
         );
         assert_eq!(ingestion.max_segment_bytes, Some(1_500_000));
     }

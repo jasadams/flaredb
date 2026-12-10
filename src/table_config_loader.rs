@@ -691,9 +691,25 @@ mod tests {
     /// config files after it.
     #[tokio::test]
     async fn an_unreadable_table_skips_its_config_file_and_the_others_still_load() {
+        use iceberg::CatalogBuilder;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
         use iceberg::transaction::{ApplyTransactionAction, Transaction};
         let dir = tempfile::tempdir().unwrap();
-        let sink = sink(dir.path()).await;
+        // A catalog that accepts a direct property change: the file catalog of a
+        // writer refuses one, so a malformed property can only be planted here.
+        let memory = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+            .load(
+                "owned",
+                std::collections::HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    dir.path().join("warehouse").to_str().unwrap().to_owned(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let memory = Arc::new(memory);
+        let sink = IcebergSink::with_catalog(memory.clone(), "flaredb");
         let schema = datafusion::arrow::datatypes::Schema::new(vec![
             datafusion::arrow::datatypes::Field::new(
                 "id",
@@ -713,7 +729,7 @@ mod tests {
             )
             .apply(tx.clone())
             .unwrap()
-            .commit(sink.catalog().as_ref())
+            .commit(memory.as_ref())
             .await
             .unwrap();
 

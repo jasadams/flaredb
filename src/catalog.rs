@@ -2310,15 +2310,6 @@ mod tests {
             Some(&config),
             "star-tree config should be set"
         );
-
-        // Round-trip through save/load.
-        catalog.save().expect("should save");
-        let loaded = Catalog::load(data_dir).expect("should load");
-        assert_eq!(
-            loaded.get_table("analytics").unwrap().star_tree_config(),
-            Some(&config),
-            "star-tree config should survive round-trip"
-        );
     }
 
     #[test]
@@ -3822,42 +3813,6 @@ mod tests {
                 .contains_key("bloom_filter_columns"),
             "bloom_filter_columns key should be absent from JSON when None"
         );
-    }
-
-    #[test]
-    fn bloom_filter_columns_present_in_catalog_json_when_set() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create");
-        catalog
-            .apply_config("events", |s| s.bloom_columns = Some(test_bloom_configs()))
-            .expect("should set");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-
-        let bfc = &value["tables"]["events"]["bloom_filter_columns"];
-        assert!(
-            bfc.is_array(),
-            "bloom_filter_columns should be present in JSON when set"
-        );
-        let arr = bfc.as_array().expect("should be array");
-        assert_eq!(arr.len(), 2);
-        assert_eq!(arr[0]["column"], "name");
-        // Default FPP should be omitted.
-        assert!(
-            !arr[0].as_object().unwrap().contains_key("fpp"),
-            "default fpp should be omitted from JSON"
-        );
-        assert_eq!(arr[1]["column"], "id");
-        assert_eq!(arr[1]["fpp"], 0.05);
-        assert_eq!(arr[1]["ndv"], 100_000);
     }
 
     #[test]

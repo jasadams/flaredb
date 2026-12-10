@@ -121,7 +121,10 @@ pub fn encode_declared_schema(schema: &ArrowSchema) -> Result<String> {
 }
 
 fn decode_declared_schema(encoded: &str) -> Result<ArrowSchema> {
-    anyhow::ensure!(encoded.len().is_multiple_of(2), "declared schema has an odd length");
+    anyhow::ensure!(
+        encoded.len().is_multiple_of(2),
+        "declared schema has an odd length"
+    );
     let bytes = (0..encoded.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16))

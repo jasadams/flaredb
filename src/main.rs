@@ -1173,15 +1173,6 @@ mod tests {
             );
         }
 
-        {
-            let reloaded = Catalog::load(&data_dir).expect("reload catalog");
-            let table = reloaded.get_table("cities").expect("table should exist");
-            assert!(
-                table.star_tree_config().is_some(),
-                "star-tree config should survive catalog round-trip"
-            );
-        }
-
         let csv_b = write_csv(
             &csv_dir,
             "cities2.csv",
@@ -2194,8 +2185,13 @@ mod tests {
             .expect("commit inverted hash");
         cat.save().expect("save catalog");
 
-        // Reload from disk — this is the restart boundary.
-        let reloaded = Catalog::load(data_dir).expect("reload catalog");
+        // Reload from disk — this is the restart boundary. Only the segment list
+        // and its hashes come from `catalog.json`; the startup step installs the
+        // configuration from Iceberg, modelled here by setting it again.
+        let mut reloaded = Catalog::load(data_dir).expect("reload catalog");
+        reloaded
+            .apply_config(table, |s| s.inverted_columns = Some(columns.to_vec()))
+            .expect("install the configuration Iceberg holds");
         (Arc::new(RwLock::new(reloaded)), inverted_hash)
     }
 
