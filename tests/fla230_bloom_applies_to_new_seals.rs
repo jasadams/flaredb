@@ -14,7 +14,7 @@ use common::{SealSpec, SealedIndexes, build_sealed_fixture, seal_with};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::ExecutionPlan;
-use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, compute_bloom_filter_hash};
+use rust_olap::catalog::BloomFilterColumnConfig;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -56,7 +56,6 @@ async fn a_bloom_config_set_after_a_seal_applies_to_the_next_seal_only() {
     )
     .await;
     assert_eq!(fixture.segments.len(), 1);
-    assert!(fixture.segments[0].bloom_filter_hash.is_none());
 
     // 'bobby' lies inside the only segment's min/max, so without a bloom filter
     // nothing prunes it.
@@ -78,7 +77,6 @@ async fn a_bloom_config_set_after_a_seal_applies_to_the_next_seal_only() {
         catalog
             .apply_config("events", |s| s.bloom_columns = Some(configs.clone()))
             .unwrap();
-        catalog.save().unwrap();
     }
     let second = seal_with(
         &fixture.sink,
@@ -102,24 +100,18 @@ async fn a_bloom_config_set_after_a_seal_applies_to_the_next_seal_only() {
         .unwrap()
         .add_segment("events", second.clone())
         .unwrap();
-    harness.catalog.read().unwrap().save().unwrap();
 
-    // The new segment carries the config's hash; the old one is unchanged.
+    // The old segment keeps the filters it was written with: none.
     assert_eq!(
-        second.bloom_filter_hash.as_deref(),
-        Some(compute_bloom_filter_hash(&configs).as_str())
-    );
-    let reloaded = Catalog::load(&fixture.data_dir).unwrap();
-    let segments = reloaded.get_table("events").unwrap().segments();
-    assert_eq!(segments.len(), 2);
-    assert!(
-        segments
-            .iter()
-            .find(|segment| segment.id == fixture.segments[0].id)
+        harness
+            .catalog
+            .read()
             .unwrap()
-            .bloom_filter_hash
-            .is_none(),
-        "the already sealed segment keeps the filters it was written with"
+            .get_table("events")
+            .unwrap()
+            .segments()
+            .len(),
+        2
     );
 
     // 'ernie' is absent but inside the new segment's min/max ('dave'..'frank'),

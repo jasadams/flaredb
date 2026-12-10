@@ -78,7 +78,7 @@ async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegm
         None,
         None,
         None,
-        Some(location),
+        location,
         size,
     )
     .with_object_store_config(config);

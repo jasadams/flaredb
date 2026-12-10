@@ -127,7 +127,7 @@ async fn scan_ids(
                 None,
                 None,
                 None,
-                Some(file.url.clone()),
+                file.url.clone(),
                 file.size_bytes,
             ))
         })

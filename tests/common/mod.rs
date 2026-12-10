@@ -934,7 +934,7 @@ pub async fn build_star_tree_for_sealed_segment(
         .segments()
         .iter()
         .find(|segment| segment.id == segment_id)
-        .and_then(|segment| segment.parquet_location.clone())
+        .map(|segment| segment.parquet_location.clone())
         .expect("sealed segment with a data file in the catalog");
     let batches =
         datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
@@ -1411,14 +1411,8 @@ pub async fn put_native_s3_segment(
         id: segment_id.clone(),
         row_count: batch.num_rows(),
         size_bytes,
-        created_at: chrono::Utc::now(),
-        index_config_hash: None,
-        index_size_bytes: None,
-        indexed_at: None,
-        inverted_index_hash: None,
-        bloom_filter_hash: None,
-        range_index_hash: None,
-        parquet_location: Some(config.segment_url(table, &segment_id)),
+        parquet_location: config.segment_url(table, &segment_id),
+        indexes: Default::default(),
     }
 }
 

@@ -325,7 +325,7 @@ impl Fixture {
                     !path.exists(),
                     "remote fixture must use the shared object-store reader"
                 );
-                let location = metadata.parquet_location.as_ref().unwrap();
+                let location = &metadata.parquet_location;
                 let key = location
                     .strip_prefix(&format!("s3://{}/", config.bucket))
                     .unwrap();
@@ -347,7 +347,7 @@ impl Fixture {
                 .unwrap();
                 (bytes, filters)
             } else {
-                let path = PathBuf::from(metadata.parquet_location.as_ref().unwrap());
+                let path = PathBuf::from(&metadata.parquet_location);
                 (
                     bytes::Bytes::from(std::fs::read(&path).unwrap()),
                     BloomFilterSet::load_from_path(&path).unwrap(),
@@ -358,7 +358,7 @@ impl Fixture {
             // shared counting store can classify its reads as footer, bloom or
             // data. The fixture already reads this object; recording costs no IO.
             if let (Some(config), Some(io)) = (&self.remote, &self.io) {
-                let location = metadata.parquet_location.as_ref().unwrap();
+                let location = &metadata.parquet_location;
                 let key = location
                     .strip_prefix(&format!("s3://{}/", config.bucket))
                     .unwrap();

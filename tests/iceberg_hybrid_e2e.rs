@@ -182,7 +182,7 @@ async fn seal_committed_segment_to_iceberg(sink: &IcebergSink) -> SegmentMetadat
     let cfg = star_tree_config();
     let meta = seal_single_copy(&throwaway, sink, Some(&cfg)).await;
     assert!(
-        meta.parquet_location.is_some(),
+        !meta.parquet_location.is_empty(),
         "committed meta must record the Iceberg data-file URL"
     );
     meta
@@ -385,7 +385,7 @@ impl Engine {
         let meta = seal_single_copy(&self.data_dir, &self.sink, Some(&cfg)).await;
         assert_eq!(meta.id, SEGMENT_ID, "deterministic single-copy segment id");
         assert!(
-            meta.parquet_location.is_some(),
+            !meta.parquet_location.is_empty(),
             "single-copy meta must record the Iceberg data-file URL"
         );
         // The writer built the local star-tree even though the data is in Iceberg.

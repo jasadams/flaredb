@@ -77,7 +77,7 @@ async fn write_test_segment(
     .await;
 
     let seg_dir = data_dir.join("tables").join(table_name).join(&meta.id);
-    let data_file = meta.parquet_location.expect("the sealed data file");
+    let data_file = meta.parquet_location;
 
     (schema, seg_dir, meta.row_count, data_file)
 }
@@ -106,7 +106,7 @@ fn local_segment(
         Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
         Some(Arc::new(BloomFilterCache::new(usize::MAX))),
         Some(Arc::new(RangeIndexCache::new(usize::MAX))),
-        Some(data_file),
+        data_file,
         size,
     )
 }
@@ -736,7 +736,7 @@ async fn inverted_index_row_group_pruning_s3() {
         Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
         Some(Arc::new(BloomFilterCache::new(usize::MAX))),
         Some(Arc::new(RangeIndexCache::new(usize::MAX))),
-        Some(s3_url.clone()),
+        s3_url.clone(),
         parquet_size,
     )
     .with_object_store_config(Arc::clone(&config));
@@ -1353,7 +1353,7 @@ async fn build_s3_bloom_segment_overlapping_stats(
         Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
         Some(Arc::new(BloomFilterCache::new(usize::MAX))),
         Some(Arc::new(RangeIndexCache::new(usize::MAX))),
-        Some(s3_url),
+        s3_url,
         parquet_size,
     )
     .with_object_store_config(Arc::clone(config));
@@ -1444,7 +1444,7 @@ async fn build_s3_segment_without_local_parquet(
         Some(Arc::clone(shared_inverted)),
         Some(Arc::new(BloomFilterCache::new(usize::MAX))),
         Some(Arc::new(RangeIndexCache::new(usize::MAX))),
-        Some(s3_url),
+        s3_url,
         parquet_size,
     )
     .with_object_store_config(Arc::clone(config));
@@ -1736,7 +1736,7 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
         Some(Arc::clone(shared_inverted)),
         Some(Arc::new(BloomFilterCache::new(usize::MAX))),
         Some(Arc::new(RangeIndexCache::new(usize::MAX))),
-        Some(s3_url),
+        s3_url,
         parquet_size,
     )
     .with_object_store_config(Arc::clone(config))
@@ -1819,7 +1819,7 @@ async fn build_s3_segment_tenant_inverted_only(
         Some(Arc::clone(shared_inverted)),
         Some(Arc::new(BloomFilterCache::new(usize::MAX))),
         Some(Arc::new(RangeIndexCache::new(usize::MAX))),
-        Some(s3_url),
+        s3_url,
         parquet_size,
     )
     .with_object_store_config(Arc::clone(config))

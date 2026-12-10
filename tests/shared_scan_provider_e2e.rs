@@ -237,9 +237,7 @@ async fn add_csv_segment(
 
 /// The sealed data file of segment `id`, as the catalog records it.
 fn sealed_data_file(catalog: &Arc<RwLock<Catalog>>, id: &str) -> String {
-    sealed_metadata(catalog, id)
-        .parquet_location
-        .expect("sealed segment with a data file")
+    sealed_metadata(catalog, id).parquet_location
 }
 
 fn sealed_metadata(
@@ -270,7 +268,7 @@ fn sealed_segment(
     star_tree_cache: Arc<StarTreeIndexCache>,
 ) -> ParquetSegment {
     let metadata = sealed_metadata(catalog, id);
-    let location = metadata.parquet_location.expect("sealed data file");
+    let location = metadata.parquet_location;
     let size = std::fs::metadata(&location).unwrap().len();
     ParquetSegment::with_index_cache_and_location(
         root.join("tables/events").join(id),
@@ -282,7 +280,7 @@ fn sealed_segment(
         None,
         None,
         None,
-        Some(location),
+        location,
         size,
     )
 }
@@ -476,7 +474,7 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
         Some(Arc::clone(&inverted_cache)),
         None,
         None,
-        Some("s3://generation-test/original.parquet".to_owned()),
+        "s3://generation-test/original.parquet".to_owned(),
         size,
     ));
     let store = InMemory::new();
@@ -780,7 +778,7 @@ async fn publish_remote_fixture(
     {
         let mut catalog = catalog.write().unwrap();
         let mut metadata = catalog.get_table("events").unwrap().segments()[0].clone();
-        metadata.parquet_location = Some(location.clone());
+        metadata.parquet_location = location.clone();
         catalog.remove_segment("events", id).unwrap();
         catalog.add_segment("events", metadata).unwrap();
     }
@@ -844,7 +842,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
             None,
             None,
             None,
-            Some(location.clone()),
+            location.clone(),
             size,
         )
         .with_object_store_config(config),

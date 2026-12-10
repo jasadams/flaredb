@@ -67,7 +67,12 @@ struct Server {
 
 async fn start(data_dir: &Path) -> Server {
     let sink = common::local_warehouse_sink(data_dir).await;
-    let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).unwrap()));
+    // The startup policy, as the server installs it before loading any table.
+    let mut started = Catalog::new(data_dir);
+    started
+        .set_reader_policy(&common::harness_reader_policy())
+        .unwrap();
+    let catalog = Arc::new(RwLock::new(started));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
     let metadata = rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16);
@@ -263,7 +268,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     let data_dir = tmp.path().join("data");
     {
         let sink = common::local_warehouse_sink(&data_dir).await;
-        let mut local = Catalog::load(&data_dir).unwrap();
+        let mut local = Catalog::new(&data_dir);
         local
             .set_reader_policy(&common::harness_reader_policy())
             .unwrap();
@@ -301,7 +306,6 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
                 .add_segment("accounts", segment)
                 .unwrap();
         }
-        catalog.read().unwrap().save().unwrap();
     }
 
     // Streamed rows only, after the startup step.

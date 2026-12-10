@@ -2,8 +2,8 @@
 //! alone (FLA-231, FLA-233).
 //!
 //! Each test seals segments through the production seal function over a file
-//! catalog, drops every in-memory object, deletes what `catalog.json` says,
-//! reopens the data directory and runs the startup step. No Kafka and no
+//! catalog, drops every in-memory object, reopens the data directory and runs
+//! the startup step. No Kafka and no
 //! containers are involved.
 
 mod common;
@@ -20,6 +20,7 @@ use rust_olap::committed_recovery::{
     RecoveryTargets, load_catalog_from_iceberg, recover_committed_tables,
 };
 use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
+use rust_olap::index_state::{INDEXES_FILENAME, IndexRecord, SegmentIndexes};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -119,14 +120,12 @@ impl Sealed {
 
 /// Seal the two segments of `sales` (star-tree, inverted index and bloom filter
 /// on) and the two of `accounts` (an upsert table whose second segment
-/// overwrites keys 2 and 3), recording in `catalog.json` only the first
-/// `recorded` segments of each table. The sink and the catalog are dropped on
-/// return.
-async fn seal(recorded: usize) -> Sealed {
+/// overwrites keys 2 and 3). The sink and the catalog are dropped on return.
+async fn seal() -> Sealed {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let sink = common::local_warehouse_sink(&data_dir).await;
-    let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+    let catalog = RwLock::new(Catalog::new(&data_dir));
     sink.create_table(
         &catalog,
         "sales",
@@ -206,14 +205,7 @@ async fn seal(recorded: usize) -> Sealed {
             .await,
         );
     }
-    let mut catalog = catalog.write().unwrap();
-    for (table, segments) in [("sales", &sales), ("accounts", &accounts)] {
-        for segment in segments.iter().take(recorded) {
-            catalog.add_segment(table, segment.clone()).unwrap();
-        }
-    }
-    catalog.save().unwrap();
-    drop(catalog);
+    drop(accounts);
     Sealed { tmp, sales }
 }
 
@@ -251,7 +243,7 @@ async fn restart(data_dir: &Path) -> Restarted {
 
 async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
     let sink = common::local_warehouse_sink(data_dir).await;
-    let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
     let definitions = load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
@@ -281,24 +273,18 @@ async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
     }
 }
 
-/// Remove every segment entry `catalog.json` holds, as a lost or stale file.
-fn erase_catalog_segments(data_dir: &Path) {
-    let path = data_dir.join("catalog.json");
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for table in json["tables"].as_object_mut().unwrap().values_mut() {
-        table["segments"] = serde_json::json!([]);
-    }
-    std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
-}
-
 /// The queries a restarted server answers, behind the production session over the
 /// startup step's registries, with the indexes the restart queues rebuilt.
-async fn serve(restarted: &Restarted, data_dir: &Path, tmp: TempDir) -> OptimizationTestHarness {
+async fn serve(
+    restarted: &Restarted,
+    data_dir: &Path,
+    tmp: TempDir,
+    expected_index_jobs: usize,
+) -> OptimizationTestHarness {
     let indexed = index_recovery(&restarted.catalog, data_dir, "sales").await;
-    assert!(
-        indexed > 0,
-        "the restart queues the star-tree and inverted rebuilds"
+    assert_eq!(
+        indexed, expected_index_jobs,
+        "the index jobs the restart queues"
     );
     let (ctx, inverted_cache, _providers) = common::create_test_session_with_bitmaps(
         &restarted.catalog,
@@ -339,7 +325,7 @@ async fn index_recovery(
             .iter()
             .flat_map(|segment| {
                 let mut jobs = Vec::new();
-                if segment.index_config_hash.is_none() {
+                if segment.indexes.star_tree.is_none() {
                     jobs.push(IndexJob {
                         table_name: table_name.to_owned(),
                         segment_id: segment.id.clone(),
@@ -349,7 +335,7 @@ async fn index_recovery(
                         },
                     });
                 }
-                if segment.inverted_index_hash.is_none() {
+                if segment.indexes.inverted.is_none() {
                     jobs.push(IndexJob {
                         table_name: table_name.to_owned(),
                         segment_id: segment.id.clone(),
@@ -436,14 +422,14 @@ async fn rows(harness: &OptimizationTestHarness, sql: &str) -> Vec<String> {
     out
 }
 
-/// A restart with no segment list on disk answers the same queries, serves a
-/// covered `GROUP BY` from the star-tree, prunes an absent value by its bloom
-/// filter, and excludes the overwritten rows of the upsert table.
+/// A restart answers the same queries from Iceberg alone, with the indexes its
+/// segments already have: no index job is queued, a covered `GROUP BY` is served
+/// from the star-tree, an absent value is pruned by its bloom filter, and the
+/// overwritten rows of the upsert table are excluded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restart_without_a_segment_list_serves_the_same_data_with_the_same_indexes() {
-    let sealed = seal(2).await;
+async fn restart_serves_the_same_data_with_the_indexes_it_already_has() {
+    let sealed = seal().await;
     let data_dir = sealed.data_dir();
-    erase_catalog_segments(&data_dir);
     // Sidecars of a segment Iceberg does not hold are cache, not data.
     let ghost = data_dir.join("tables/sales/sales__p0__o99");
     std::fs::create_dir_all(&ghost).unwrap();
@@ -476,7 +462,21 @@ async fn restart_without_a_segment_list_serves_the_same_data_with_the_same_index
             .collect();
         assert_eq!(ids, expected, "committed segments in commit order");
     }
-    let harness = serve(&restarted, &data_dir, sealed.tmp).await;
+    for segment in restarted
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("sales")
+        .unwrap()
+        .segments()
+    {
+        let sealed_segment = sealed.sales.iter().find(|s| s.id == segment.id).unwrap();
+        assert_eq!(
+            segment, sealed_segment,
+            "the restart keeps the indexes the seal recorded"
+        );
+    }
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 0).await;
 
     harness
         .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
@@ -527,74 +527,6 @@ async fn restart_without_a_segment_list_serves_the_same_data_with_the_same_index
     );
 }
 
-/// A segment committed to Iceberg whose catalog entry was never written (the
-/// crash between the commit and the catalog save) is there after the restart.
-/// The index files its seal built are not trusted, but the bloom filters inside
-/// the committed file are recorded, so no bloom rebuild is queued and the filter
-/// still prunes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_committed_segment_missing_from_the_catalog_appears_with_its_bloom_filters() {
-    let sealed = seal(1).await;
-    let data_dir = sealed.data_dir();
-    let recorded = &sealed.sales[0];
-    let missing = &sealed.sales[1];
-    assert!(recorded.bloom_filter_hash.is_some());
-    let restarted = restart(&data_dir).await;
-    {
-        let catalog = restarted.catalog.read().unwrap();
-        let segments = catalog.get_table("sales").unwrap().segments();
-        assert_eq!(segments.len(), 2, "the crashed seal's segment appears");
-        assert_eq!(
-            segments[0], *recorded,
-            "a described entry is kept as it was"
-        );
-        let found = &segments[1];
-        assert_eq!(found.id, missing.id);
-        assert_eq!(found.parquet_location, missing.parquet_location);
-        assert_eq!(found.row_count, missing.row_count);
-        assert_eq!(
-            found.bloom_filter_hash, missing.bloom_filter_hash,
-            "the filters inside the committed file are recorded, not cleared"
-        );
-        assert!(found.bloom_filter_hash.is_some());
-        assert!(
-            found.index_config_hash.is_none() && found.inverted_index_hash.is_none(),
-            "sidecars with no recorded hash are rebuilt"
-        );
-    }
-    let harness = serve(&restarted, &data_dir, sealed.tmp).await;
-    assert_bloom_prunes(&harness).await;
-    assert_eq!(rows(&harness, "SELECT COUNT(*) FROM sales").await, ["5"]);
-}
-
-/// A table with no bloom config records no bloom hash for a found segment, and a
-/// bloom config whose columns the file does not carry records none either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_found_segment_records_only_the_bloom_filters_its_file_carries() {
-    let sealed = seal(0).await;
-    let data_dir = sealed.data_dir();
-    {
-        // The table is now configured for a column the sealed files have no filter on.
-        let sink = common::local_warehouse_sink(&data_dir).await;
-        let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
-        load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
-        sink.update_table_config(&catalog, "sales", |s| {
-            s.bloom_columns = Some(vec![BloomFilterColumnConfig {
-                column: "country".to_owned(),
-                fpp: 0.01,
-                ndv: None,
-            }]);
-        })
-        .await
-        .unwrap();
-    }
-    let restarted = restart(&data_dir).await;
-    let catalog = restarted.catalog.read().unwrap();
-    for segment in catalog.get_table("sales").unwrap().segments() {
-        assert_eq!(segment.bloom_filter_hash, None, "{}", segment.id);
-    }
-}
-
 /// A table that was loaded from a file and then streamed into recovers: the
 /// loaded segment has a ULID id and no source offsets, so recovery must not read a
 /// position out of segment ids. A key held by both is decided by commit order,
@@ -609,7 +541,7 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
     let (schema, _) = rust_olap::segment::read_source_batches(&source, None)
         .await
         .unwrap();
-    let setup = RwLock::new(Catalog::load(&data_dir).unwrap());
+    let setup = RwLock::new(Catalog::new(&data_dir));
     sink.create_table(
         &setup,
         "accounts",
@@ -658,16 +590,7 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
             .await,
         );
     }
-    {
-        let mut catalog = setup.write().unwrap();
-        catalog.add_segment("accounts", loaded.clone()).unwrap();
-        for segment in &streamed {
-            catalog.add_segment("accounts", segment.clone()).unwrap();
-        }
-        catalog.save().unwrap();
-    }
     drop(sink);
-    erase_catalog_segments(&data_dir);
 
     let restarted = restart(&data_dir).await;
     let ids: Vec<String> = restarted
@@ -735,29 +658,25 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
     );
 }
 
-/// A catalog entry that describes another file than the one Iceberg committed
-/// under that id loses every index hash, its stale index files are removed and
-/// their cache entries dropped before anything is served; the indexes are then
-/// rebuilt from the committed file. An entry that still describes its file is
-/// kept as it was.
+/// An index record that describes another file than the one Iceberg committed
+/// under that id is dropped with its stale index files, and their cache entries,
+/// before anything is served; the indexes are then rebuilt from the committed
+/// file. A record that still describes its file is kept as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_entry_for_another_file_is_reset_and_its_old_sidecars_retired() {
-    let sealed = seal(2).await;
+async fn a_record_for_another_file_is_reset_and_its_old_sidecars_retired() {
+    let sealed = seal().await;
     let data_dir = sealed.data_dir();
     let (stale, kept) = (&sealed.sales[0], &sealed.sales[1]);
     let stale_dir = data_dir.join("tables/sales").join(&stale.id);
     let startree = stale_dir.join("startree.idx");
     let inverted_file = stale_dir.join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME);
     assert!(startree.exists() && inverted_file.exists());
-    assert!(stale.index_config_hash.is_some() && stale.inverted_index_hash.is_some());
+    assert!(stale.indexes.star_tree.is_some() && stale.indexes.inverted.is_some());
 
-    // The file's entry now names another object, as after a replaced generation.
-    let path = data_dir.join("catalog.json");
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    json["tables"]["sales"]["segments"][0]["parquet_location"] =
-        serde_json::json!("/an/older/generation.parquet");
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    // The record now names another object, as after a replaced generation.
+    let mut record = IndexRecord::read(&stale_dir).unwrap().unwrap();
+    record.parquet_location = "/an/older/generation.parquet".to_owned();
+    record.write(&stale_dir).unwrap();
 
     let caches = Caches::new();
     caches.inverted.get_or_load(&inverted_file).unwrap();
@@ -773,6 +692,10 @@ async fn an_entry_for_another_file_is_reset_and_its_old_sidecars_retired() {
         !startree.exists() && !inverted_file.exists(),
         "old index files removed"
     );
+    assert!(
+        !stale_dir.join(INDEXES_FILENAME).exists(),
+        "the record that described another file is removed"
+    );
     {
         let catalog = restarted.catalog.read().unwrap();
         let segments = catalog.get_table("sales").unwrap().segments();
@@ -782,22 +705,87 @@ async fn an_entry_for_another_file_is_reset_and_its_old_sidecars_retired() {
             reset.parquet_location, stale.parquet_location,
             "the committed file"
         );
-        assert!(reset.index_config_hash.is_none());
-        assert!(reset.index_size_bytes.is_none() && reset.indexed_at.is_none());
-        assert!(reset.inverted_index_hash.is_none() && reset.range_index_hash.is_none());
-        assert_eq!(
-            reset.bloom_filter_hash, stale.bloom_filter_hash,
-            "bloom filters are recorded as the committed file carries them"
-        );
-        assert_eq!(segments[1], *kept, "a matching entry is kept as it was");
+        assert_eq!(reset.indexes, SegmentIndexes::default());
+        assert_eq!(segments[1], *kept, "a matching record is kept as it was");
     }
 
     // The restart rebuilds what was retired from the committed file.
-    let harness = serve(&restarted, &data_dir, sealed.tmp).await;
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 2).await;
     assert!(startree.exists() && inverted_file.exists());
     harness
         .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
         .await;
+}
+
+/// A table's reader policy lives in its Iceberg properties. A server started with
+/// another policy does not load the table: the policy cannot be hot edited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_policy_that_differs_from_a_tables_properties_refuses_the_table() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let other = rust_olap::read_lifetime::ReaderPolicy::new("another".into(), 1000, 4000).unwrap();
+    let sink = Arc::new(
+        IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
+            .await
+            .unwrap()
+            .with_reader_policy(other)
+            .unwrap(),
+    );
+    let catalog = RwLock::new(Catalog::new(&data_dir));
+    let failures = load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.error.to_string().contains("hot edited")),
+        "{failures:?}"
+    );
+    assert!(catalog.read().unwrap().list_tables().is_empty());
+}
+
+/// A segment whose `indexes.json` is gone has exactly its own indexes rebuilt at
+/// the next restart; the other segments' indexes are kept, and the rebuild
+/// records the state again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_index_record_rebuilds_exactly_that_segments_indexes() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let (lost, kept) = (&sealed.sales[0], &sealed.sales[1]);
+    let lost_dir = data_dir.join("tables/sales").join(&lost.id);
+    std::fs::remove_file(lost_dir.join(INDEXES_FILENAME)).unwrap();
+
+    let tmp_dir = {
+        let restarted = restart(&data_dir).await;
+        {
+            let catalog = restarted.catalog.read().unwrap();
+            let segments = catalog.get_table("sales").unwrap().segments();
+            assert_eq!(segments[0].indexes, SegmentIndexes::default());
+            assert_eq!(segments[1], *kept, "the other segment keeps its indexes");
+        }
+        // One star-tree job and one inverted-index job, for the one segment.
+        let harness = serve(&restarted, &data_dir, sealed.tmp, 2).await;
+        {
+            let catalog = restarted.catalog.read().unwrap();
+            let rebuilt = &catalog.get_table("sales").unwrap().segments()[0];
+            assert!(rebuilt.indexes.star_tree.is_some() && rebuilt.indexes.inverted.is_some());
+        }
+        assert!(
+            IndexRecord::read(&lost_dir).unwrap().is_some(),
+            "the rebuild records the segment's indexes again"
+        );
+        harness
+            .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
+            .await;
+        harness.tmp_dir
+    };
+    // A second restart finds everything recorded: no index job is queued.
+    let again = restart(&data_dir).await;
+    assert_eq!(
+        index_recovery(&again.catalog, &data_dir, "sales").await,
+        0,
+        "nothing left to rebuild after a restart that found every record"
+    );
+    drop(tmp_dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -880,7 +868,7 @@ fn metrics_batch(rows: &[(&str, &str, i64, i64)]) -> RecordBatch {
 }
 
 /// Every setting is written at creation, changed once through the one write
-/// API, and then a restart that has no `catalog.json` at all rebuilds the table,
+/// API, and then a restart rebuilds the table,
 /// its schema (derived column and millisecond timestamps included) and every
 /// setting from Iceberg, and serves a covered `GROUP BY` from the star-tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -888,7 +876,7 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let sink = common::local_warehouse_sink(&data_dir).await;
-    let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+    let catalog = RwLock::new(Catalog::new(&data_dir));
     sink.create_table(
         &catalog,
         "metrics",
@@ -985,12 +973,10 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
             .unwrap()
             .schema(),
     );
-    catalog.read().unwrap().save().unwrap();
     drop(catalog);
     drop(sink);
 
-    // The restart has no catalog file: Iceberg is all there is.
-    std::fs::remove_file(data_dir.join("catalog.json")).unwrap();
+    // The restart reads Iceberg alone.
     let restarted = restart(&data_dir).await;
     {
         let catalog = restarted.catalog.read().unwrap();
@@ -1004,7 +990,10 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
         assert_eq!(table.segments().len(), 2);
     }
     let indexed = index_recovery(&restarted.catalog, &data_dir, "metrics").await;
-    assert!(indexed > 0, "the indexes are rebuilt for the rebuilt table");
+    assert_eq!(
+        indexed, 0,
+        "the indexes the seals recorded survive the restart"
+    );
     let (ctx, inverted_cache, _providers) = common::create_test_session_with_bitmaps(
         &restarted.catalog,
         &data_dir,
@@ -1044,7 +1033,7 @@ async fn an_invalid_change_is_rejected_and_commits_nothing() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let sink = common::local_warehouse_sink(&data_dir).await;
-    let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+    let catalog = RwLock::new(Catalog::new(&data_dir));
     sink.create_table(
         &catalog,
         "accounts",
@@ -1177,7 +1166,7 @@ async fn a_table_that_was_created_and_never_loaded_exists_after_a_restart() {
     let data_dir = tmp.path().join("data");
     {
         let sink = common::local_warehouse_sink(&data_dir).await;
-        let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+        let catalog = RwLock::new(Catalog::new(&data_dir));
         sink.create_table(
             &catalog,
             "accounts",
@@ -1190,9 +1179,14 @@ async fn a_table_that_was_created_and_never_loaded_exists_after_a_restart() {
         .await
         .unwrap();
     }
+    let local_catalog_files: Vec<_> = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("catalog"))
+        .collect();
     assert!(
-        !data_dir.join("catalog.json").exists(),
-        "nothing local was written"
+        local_catalog_files.is_empty(),
+        "no local catalog file is written: {local_catalog_files:?}"
     );
     let restarted = restart(&data_dir).await;
     let catalog = restarted.catalog.read().unwrap();
@@ -1200,43 +1194,6 @@ async fn a_table_that_was_created_and_never_loaded_exists_after_a_restart() {
     assert!(table.segments().is_empty());
     assert_eq!(table.upsert_config(), Some(&upsert()));
     assert_eq!(table.schema().fields(), accounts_schema().fields());
-}
-
-/// What `catalog.json` says about a table's configuration is not read, and a
-/// table it holds that Iceberg does not is not loaded.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_catalog_file_neither_configures_a_table_nor_keeps_one_alive() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().join("data");
-    let sink = common::local_warehouse_sink(&data_dir).await;
-    let local = RwLock::new(Catalog::load(&data_dir).unwrap());
-    sink.create_table(&local, "sales", &sales_schema(), TableSettings::default())
-        .await
-        .unwrap();
-    {
-        // The file says the table has a star-tree, and holds a table of its own.
-        let mut file = local.write().unwrap();
-        file.apply_config("sales", |s| s.star_tree = Some(star_tree()))
-            .unwrap();
-        file.create_table("only_in_the_file", accounts_schema())
-            .unwrap();
-        file.save().unwrap();
-    }
-    drop(local);
-    drop(sink);
-
-    let restarted = restart(&data_dir).await;
-    let catalog = restarted.catalog.read().unwrap();
-    assert!(
-        catalog
-            .get_table("sales")
-            .unwrap()
-            .star_tree_config()
-            .is_none(),
-        "Iceberg says no star-tree"
-    );
-    assert!(catalog.get_table("only_in_the_file").is_none());
-    assert_eq!(catalog.list_tables(), ["sales"]);
 }
 
 fn write_parquet(path: &Path, rows: &[(&str, i64)]) {
@@ -1274,7 +1231,7 @@ async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
         .unwrap();
     {
         let sink = common::local_warehouse_sink(&data_dir).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         rust_olap::file_load::load_file(
             &catalog,
             &data_dir,

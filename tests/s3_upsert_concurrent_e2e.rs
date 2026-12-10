@@ -147,10 +147,7 @@ async fn flush_segment_to_s3(
     )
     .await;
 
-    let parquet_location = meta
-        .parquet_location
-        .clone()
-        .expect("S3-backed flush must record a parquet_location");
+    let parquet_location = meta.parquet_location.clone();
     let segment_id = meta.id.clone();
     let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
 

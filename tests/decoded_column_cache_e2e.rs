@@ -921,7 +921,7 @@ async fn warm_remote_scan_reads_no_parquet_bytes_and_isolates_bucket_identity() 
             None,
             None,
             None,
-            Some(format!("s3://{bucket}/same/data.parquet")),
+            format!("s3://{bucket}/same/data.parquet"),
             len,
         )));
         stores.push((bucket, store));
@@ -981,7 +981,7 @@ async fn same_remote_key_replacement_refreshes_decoded_data_and_footer_together(
         None,
         None,
         None,
-        Some("s3://replace-bucket/same/data.parquet".to_owned()),
+        "s3://replace-bucket/same/data.parquet".to_owned(),
         size,
     ));
     let cache = Arc::new(DecodedColumnCache::new(1 << 20));
@@ -1094,7 +1094,7 @@ fn retirement_catalog(
     rows: usize,
 ) -> rust_olap::catalog::Catalog {
     use rust_olap::catalog::{Catalog, SegmentMetadata};
-    let mut catalog = Catalog::load(data_dir).unwrap();
+    let mut catalog = Catalog::new(data_dir);
     catalog.set_reader_policy(&retirement_policy()).unwrap();
     if catalog.get_table("events").is_some() {
         return catalog;
@@ -1109,18 +1109,14 @@ fn retirement_catalog(
                 size_bytes: std::fs::metadata(directory.join("data.parquet"))
                     .unwrap()
                     .len(),
-                created_at: chrono::Utc::now() - chrono::Duration::hours(2),
-                index_config_hash: None,
-                index_size_bytes: None,
-                indexed_at: None,
-                inverted_index_hash: None,
-                bloom_filter_hash: None,
-                range_index_hash: None,
-                parquet_location: None,
+                parquet_location: directory
+                    .join("data.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
+                indexes: Default::default(),
             },
         )
         .unwrap();
-    catalog.save().unwrap();
     catalog
 }
 
@@ -1132,7 +1128,6 @@ async fn apply_production_retirement(
     cache: Arc<DecodedColumnCache>,
 ) -> Arc<RwLock<rust_olap::catalog::Catalog>> {
     let catalog = retirement_catalog(data_dir, directory, rows);
-    catalog.save().unwrap();
     let catalog = Arc::new(RwLock::new(catalog));
     let sink = common::local_warehouse_sink(data_dir).await;
     rust_olap::reader_retirement::install_writer_gate(

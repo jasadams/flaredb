@@ -108,7 +108,7 @@ fn hash_int64_pk(batch: &RecordBatch, pk_column: &str, row: usize) -> u64 {
 /// Read all `RecordBatch`es from a Parquet file at the given path.
 /// The Iceberg data file a seal committed.
 fn sealed_file(meta: &rust_olap::catalog::SegmentMetadata) -> std::path::PathBuf {
-    std::path::PathBuf::from(meta.parquet_location.as_deref().expect("sealed data file"))
+    std::path::PathBuf::from(meta.parquet_location.as_str())
 }
 
 fn read_parquet_batches(parquet_path: &std::path::Path) -> Vec<RecordBatch> {
