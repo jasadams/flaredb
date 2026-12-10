@@ -1599,9 +1599,7 @@ async fn polling_native_main_before_split() -> Result<()> {
         contexts,
         queues: vec![Some((Arc::clone(&consumer), queue))],
         consumers: vec![consumer],
-        queue_kib: 1024,
     };
-    runtime.per_queue_kib.store(1024, Ordering::Release);
     let anchor = Arc::clone(&runtime);
     let (_activation, incoming) = tokio::sync::mpsc::unbounded_channel();
     *runtime.handle.lock().unwrap() = Some(tokio::spawn(async move {

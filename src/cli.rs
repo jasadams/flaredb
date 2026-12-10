@@ -79,7 +79,10 @@ pub struct Cli {
 
     /// Retained ingestion backing cap; writer default 25% of node envelope.
     /// Environment: `FLAREDB_MEMORY_INGESTION`.
-    /// Minimum 64 MiB. Native Kafka/decoder workspace remains unmanaged.
+    /// Minimum 64 MiB. Native Kafka/decoder workspace remains unmanaged, except
+    /// that each ingested partition admits a fixed 256 KiB native receive queue
+    /// against min(64 MiB, a quarter of this cap): 64 partitions per node at the
+    /// 64 MiB minimum, rising with the cap to 256 at 256 MiB or more.
     #[arg(long)]
     pub memory_ingestion: Option<String>,
 

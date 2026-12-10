@@ -180,6 +180,14 @@ impl LiveSource {
         result.and(activated)
     }
 
+    /// Register partitions with the runtime without activating them, as when an
+    /// activation keeps failing.
+    #[cfg(test)]
+    pub(crate) fn register_without_activating(&self, count: i32) -> Result<()> {
+        let _registration = self.spec.runtime.registration_guard()?;
+        self.register_new_partitions(count)
+    }
+
     fn activate(&self) -> Result<()> {
         let _registration = self.spec.runtime.registration_guard()?;
         self.spec.runtime.start_source(&self.spec.config)

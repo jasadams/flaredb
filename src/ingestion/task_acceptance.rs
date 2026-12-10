@@ -1524,12 +1524,17 @@ async fn emergency_pause_drains_without_new_record(
 #[test]
 fn startup_feasibility_and_queue_counts_use_checked_exact_terms() {
     let budget = budgets(1024 * 1024).budget(Group::Ingestion).unwrap();
-    // Every queue gets the same share of the native allowance, whenever its
-    // source joins: a sixteenth of min(64 MiB, cap / 4), at most 1 MiB.
-    assert_eq!(queue_kib(64 * 1024 * 1024).unwrap(), 1024);
-    assert_eq!(queue_kib(1024 * 1024 * 1024).unwrap(), 1024);
-    assert_eq!(queue_kib(8 * 1024 * 1024).unwrap(), 128);
-    assert!(queue_kib(0).is_err());
+    // The native queue allowance is min(64 MiB, cap / 4); each partition admits
+    // a fixed 256 KiB of it: 256 partitions at the default budget, 64 at the
+    // 64 MiB minimum.
+    assert_eq!(
+        native_queue_allowance(64 * 1024 * 1024) / (NATIVE_QUEUE_KIB * 1024),
+        64
+    );
+    assert_eq!(
+        native_queue_allowance(1024 * 1024 * 1024) / (NATIVE_QUEUE_KIB * 1024),
+        256
+    );
     let runtime = IngestionRuntime::new(budget.clone()).unwrap();
     assert_eq!(runtime.native_queue_counts(), (0, 0));
     assert!(runtime.check_registration(1, 0, 1).is_ok());
@@ -1916,11 +1921,12 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
     );
 }
 
-/// A later source gets the same queue share as an earlier one: many partitions
-/// in the first group do not starve the next table, however many join.
+/// Native queue memory is bounded by the node allowance whatever order sources
+/// join in: a source that would exceed it is refused (and reported by its
+/// table), and joins once capacity frees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn later_sources_fit_however_many_partitions_joined_before() {
-    // nominal native allowance 16 MiB, 1 MiB per queue: 20 queues exceed it.
+async fn native_queues_are_admitted_against_the_allowance_and_free_with_their_sources() {
+    // 64 MiB cap: allowance 16 MiB, 256 KiB per queue, 64 partitions.
     let runtime = local_runtime(64 * 1024 * 1024);
     let first_dir = tempfile::tempdir().unwrap();
     let first_catalog = Arc::new(RwLock::new(Catalog::new(first_dir.path())));
@@ -1931,14 +1937,15 @@ async fn later_sources_fit_however_many_partitions_joined_before() {
         "unused:9092",
         "first-topic",
         "first",
-        &(0..10).collect::<Vec<_>>(),
+        &(0..40).collect::<Vec<_>>(),
         None,
         false,
         false,
     );
     runtime.start().unwrap();
-    wait_until(|| runtime.native_queue_counts() == (1, 10)).await;
+    wait_until(|| runtime.native_queue_counts() == (1, 40)).await;
 
+    // 24 more fit exactly, whatever joined before.
     let later_dir = tempfile::tempdir().unwrap();
     let later_catalog = Arc::new(RwLock::new(Catalog::new(later_dir.path())));
     let later = pipeline(
@@ -1948,22 +1955,77 @@ async fn later_sources_fit_however_many_partitions_joined_before() {
         "unused:9092",
         "later-topic",
         "later",
-        &(0..10).collect::<Vec<_>>(),
+        &(0..24).collect::<Vec<_>>(),
         None,
         false,
         false,
     );
     runtime.start().unwrap();
-    wait_until(|| runtime.native_queue_counts() == (2, 20)).await;
-    assert_eq!(runtime.per_queue_kib.load(Ordering::Acquire), 1024);
+    wait_until(|| runtime.native_queue_counts() == (2, 64)).await;
     assert_eq!(
         runtime.native_queue_bytes.load(Ordering::Acquire),
-        20 * 1024 * 1024
+        16 * 1024 * 1024
     );
-    for task in first.tasks.iter().chain(&later.tasks) {
+
+    // One more does not: it is refused with the allowance named.
+    let refused = runtime.check_registration(1, 0, 1).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("ingestion source cannot fit")
+            && format!("{refused:#}").contains("native partition queues"),
+        "{refused:#}"
+    );
+
+    // Stopping a source gives its queues back and the refused source fits.
+    for task in &first.tasks {
+        task.shutdown().await.unwrap();
+    }
+    wait_until(|| runtime.check_registration(1, 0, 1).is_ok()).await;
+    assert_eq!(
+        runtime.native_queue_bytes.load(Ordering::Acquire),
+        24 * 256 * 1024
+    );
+    for task in &later.tasks {
         task.shutdown().await.unwrap();
     }
     runtime.shutdown().await.unwrap();
+}
+
+/// A partition has at most one source: registering an active partition again is
+/// refused, not served by a second consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "duplicate source partition assignment")]
+async fn an_active_partition_cannot_be_registered_again() {
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let _first = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "dup-topic",
+        "dup",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    runtime.start().unwrap();
+    wait_until(|| runtime.native_queue_counts() == (1, 1)).await;
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_catalog = Arc::new(RwLock::new(Catalog::new(other_dir.path())));
+    let _again = pipeline(
+        &runtime,
+        &other_catalog,
+        other_dir.path(),
+        "unused:9092",
+        "dup-topic",
+        "dup",
+        &[0],
+        None,
+        false,
+        false,
+    );
 }
 
 /// A table's own sources are activated and given back on their own: another

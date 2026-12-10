@@ -1512,6 +1512,13 @@ async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
     broker.stop().await.unwrap();
 }
 
+/// Sources that ask nothing of the (unreachable) brokers but what a test hands
+/// them: a short request timeout and a refresh interval no test reaches.
+fn quiet_sources(startup: &mut Startup) {
+    startup.state.source_metadata_timeout = Duration::from_millis(200);
+    startup.state.source_refresh_interval = Duration::from_secs(3600);
+}
+
 fn table_ingestion_config(startup: &Startup, table: &str) -> IngestionConfig {
     startup
         .catalog
@@ -1550,12 +1557,14 @@ fn source_status(startup: &Startup, table: &str) -> Option<(String, Option<Strin
 
 /// A source the ingestion budget cannot hold reports why on its table, keeps
 /// the partitions it already has, and activates on a later refresh once another
-/// table gives capacity back. No broker is needed: the metadata answers are
-/// handed to the source directly.
+/// table gives capacity back. The metadata answers are handed to the sources
+/// directly: the brokers are unreachable, the request timeout is short and the
+/// watchers never refresh on their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_refused_for_capacity_reports_it_and_activates_when_capacity_frees() {
     let mut startup = Startup::new("127.0.0.1:1", &["events", "mirror"]).await;
-    startup.state.ingestion_budget = Some(ingestion_budget_at(320 * 1024));
+    startup.state.ingestion_budget = Some(ingestion_budget_at(4 * 1024 * 1024));
+    quiet_sources(&mut startup);
     let events = start_source(&mut startup, "events");
     let mirror = start_source(&mut startup, "mirror");
 
@@ -1602,5 +1611,68 @@ async fn a_source_refused_for_capacity_reports_it_and_activates_when_capacity_fr
         )
     });
     assert!(source_status(&startup, "mirror").is_none());
+    startup.shutdown().await;
+}
+
+/// Stopping a table whose sources were registered but never activated returns
+/// and gives their admission back, instead of waiting for a dispatcher that never
+/// saw them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_table_with_sources_that_never_activated_does_not_hang() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    quiet_sources(&mut startup);
+    let events = start_source(&mut startup, "events");
+    events.register_without_activating(2).unwrap();
+    assert_eq!(events.partition_count(), 2);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        startup
+            .state
+            .active_ingestions
+            .get_mut("events")
+            .unwrap()
+            .stop(),
+    )
+    .await
+    .expect("stop must not wait for sources the dispatcher never saw")
+    .unwrap();
+}
+
+/// A partition the provider refuses is taken back from the runtime, so the next
+/// refresh rebuilds it instead of finding a hidden duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_the_provider_refuses_is_unregistered_and_retried() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    quiet_sources(&mut startup);
+    let events = start_source(&mut startup, "events");
+    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+        &startup.state.table_provider_registry,
+        "events",
+    )
+    .unwrap();
+    // The provider already has a source for partition 0, so it refuses another.
+    let occupant = Arc::new(
+        MutableSegment::new_managed(
+            Arc::clone(&startup.schema),
+            0,
+            0,
+            startup.state.ingestion_budget.clone().unwrap(),
+            false,
+        )
+        .unwrap(),
+    );
+    provider.add_partition(&occupant).unwrap();
+
+    for _ in 0..2 {
+        events.apply_probe(Ok(Some(1)));
+        assert_eq!(events.partition_count(), 0);
+        let (status, error) = source_status(&startup, "events").unwrap();
+        assert_eq!(status, "error");
+        // Refused by the provider each time; never a hidden duplicate in the
+        // runtime from the attempt before.
+        let error = error.unwrap();
+        assert!(error.contains("already has a source"), "{error}");
+        assert!(!error.contains("duplicate"), "{error}");
+    }
     startup.shutdown().await;
 }

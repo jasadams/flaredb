@@ -100,6 +100,8 @@ pub struct ReplState {
     /// How often each ingestion source asks the brokers whether its topic or
     /// partition count changed.
     pub source_refresh_interval: std::time::Duration,
+    /// How long one topic metadata request may take before it fails.
+    pub source_metadata_timeout: std::time::Duration,
     pub indexer: BackgroundIndexer,
     pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
@@ -214,6 +216,7 @@ impl ReplState {
             source_refresh_interval: std::time::Duration::from_secs(
                 crate::cli::DEFAULT_INGESTION_METADATA_REFRESH_SECS,
             ),
+            source_metadata_timeout: rust_olap::ingestion::task::TopicMetadata::DEFAULT_TIMEOUT,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone()),

@@ -518,7 +518,10 @@ pub fn start_ingestion_pipeline(
         runtime,
         watermark,
     });
-    let metadata = Arc::new(rust_olap::ingestion::task::TopicMetadata::new(config)?);
+    let metadata = Arc::new(rust_olap::ingestion::task::TopicMetadata::new(
+        config,
+        repl_state.source_metadata_timeout,
+    )?);
     source.refresh_now(&metadata);
     let watcher =
         tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));
@@ -599,7 +602,8 @@ fn committed_watermark(
     Ok(watermark)
 }
 
-/// The shared ingestion runtime, created and started on first use.
+/// The shared ingestion runtime, created on first use. Its dispatcher starts
+/// when the first table's partitions are activated.
 fn ensure_runtime(
     repl_state: &mut ReplState,
 ) -> Result<Arc<rust_olap::ingestion::task::IngestionRuntime>> {

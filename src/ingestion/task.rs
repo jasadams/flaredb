@@ -199,8 +199,6 @@ struct LoopContext {
     admitted_source_baseline: usize,
     /// Index of this partition's consumer in the dispatcher's consumer list.
     consumer_slot: usize,
-    /// Native queue allowance (KiB) this partition's split queue was given.
-    native_queue_kib: usize,
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
     native_uuid: String,
@@ -256,6 +254,7 @@ impl std::error::Error for MalformedInput {}
 pub struct TopicMetadata {
     consumer: rdkafka::consumer::BaseConsumer,
     topic: String,
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for TopicMetadata {
@@ -268,11 +267,11 @@ impl std::fmt::Debug for TopicMetadata {
 
 impl TopicMetadata {
     /// How long one metadata request may take before it is reported as a failure.
-    const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// # Errors
     /// The Kafka client could not be created from the configuration.
-    pub fn new(config: &IngestionConfig) -> Result<Self> {
+    pub fn new(config: &IngestionConfig, timeout: Duration) -> Result<Self> {
         let consumer: rdkafka::consumer::BaseConsumer = ClientConfig::new()
             .set("bootstrap.servers", &config.kafka_brokers)
             .set("group.id", format!("{}-metadata", config.group_id))
@@ -283,11 +282,12 @@ impl TopicMetadata {
         Ok(Self {
             consumer,
             topic: config.topic.clone(),
+            timeout,
         })
     }
 
     /// The topic's partition count, or `None` while the topic does not exist.
-    /// Blocks for up to [`Self::REQUEST_TIMEOUT`]: call it off the async threads.
+    /// Blocks for up to the request timeout: call it off the async threads.
     ///
     /// # Errors
     /// The brokers could not be reached or reported a failure other than a
@@ -296,7 +296,7 @@ impl TopicMetadata {
         use rdkafka::types::RDKafkaErrorCode;
         let metadata = self
             .consumer
-            .fetch_metadata(Some(&self.topic), Self::REQUEST_TIMEOUT)
+            .fetch_metadata(Some(&self.topic), self.timeout)
             .context("failed to fetch topic metadata")?;
         let Some(topic) = metadata.topics().iter().find(|t| t.name() == self.topic) else {
             return Ok(None);
@@ -346,9 +346,19 @@ pub struct IngestionRuntime {
     minimum_input_capture: AtomicUsize,
     active_consumers: AtomicUsize,
     active_partition_queues: AtomicUsize,
-    per_queue_kib: AtomicUsize,
+    /// Native queue bytes admitted by the registered partitions.
     native_queue_bytes: AtomicUsize,
     completion: OwnedMutableBytes,
+}
+
+/// Native receive queue given to every partition, whenever its source joins.
+const NATIVE_QUEUE_KIB: usize = 256;
+
+/// The node's native queue allowance: `min(64 MiB, cap / 4)`. Each partition
+/// admits [`NATIVE_QUEUE_KIB`] against it, so 256 partitions fit an
+/// ingestion budget of 256 MiB or more and 64 fit the 64 MiB minimum.
+fn native_queue_allowance(cap: usize) -> usize {
+    (64 * 1024 * 1024_usize).min(cap / 4)
 }
 
 /// Directory bytes one registered partition occupies in the runtime.
@@ -409,7 +419,6 @@ impl IngestionRuntime {
             minimum_input_capture: AtomicUsize::new(0),
             active_consumers: AtomicUsize::new(0),
             active_partition_queues: AtomicUsize::new(0),
-            per_queue_kib: AtomicUsize::new(0),
             native_queue_bytes: AtomicUsize::new(0),
             completion,
         })
@@ -451,7 +460,7 @@ impl IngestionRuntime {
         let snapshot = sample.group;
         let components = sample.components;
         Ok(format!(
-            "Ingestion cap={} used={} peak={} registry={} source_baseline={} completion={} minimum_input_capture={} partition_slots={} consumers={} partition_queues={} native_queue_allowance={} per_queue_kib={} native_queue_nominal_sum={} processing_lanes=1 components={components:?}; native decoding, storage/sealing, PK/validity and runtime control metadata are unmanaged",
+            "Ingestion cap={} used={} peak={} registry={} source_baseline={} completion={} minimum_input_capture={} partition_slots={} consumers={} partition_queues={} native_queue_allowance={} native_queue_admitted={} per_queue_kib={} processing_lanes=1 components={components:?}; native decoding, storage/sealing, PK/validity and runtime control metadata are unmanaged",
             self.budget.limit(),
             snapshot.used,
             snapshot.peak,
@@ -462,9 +471,9 @@ impl IngestionRuntime {
             self.registered_partitions.load(Ordering::Acquire),
             self.active_consumers.load(Ordering::Acquire),
             self.active_partition_queues.load(Ordering::Acquire),
-            (64 * 1024 * 1024_usize).min(self.budget.limit() / 4),
-            self.per_queue_kib.load(Ordering::Acquire),
+            native_queue_allowance(self.budget.limit()),
             self.native_queue_bytes.load(Ordering::Acquire),
+            NATIVE_QUEUE_KIB,
         ))
     }
 
@@ -510,6 +519,15 @@ impl IngestionRuntime {
             "ingestion source cannot fit: registered_partitions={registered} adding={partitions} required={required} cap={}",
             self.budget.limit()
         );
+        let queues = partitions
+            .checked_mul(NATIVE_QUEUE_KIB * 1024)
+            .and_then(|bytes| bytes.checked_add(self.native_queue_bytes.load(Ordering::Acquire)))
+            .context("native queue requirement overflow")?;
+        anyhow::ensure!(
+            queues <= native_queue_allowance(self.budget.limit()),
+            "ingestion source cannot fit: native partition queues need {queues} bytes of the {} byte allowance (registered_partitions={registered} adding={partitions})",
+            native_queue_allowance(self.budget.limit())
+        );
         Ok(())
     }
 
@@ -541,6 +559,8 @@ impl IngestionRuntime {
         self.minimum_input_capture
             .fetch_max(minimum_capture, Ordering::AcqRel);
         self.registered_partitions.fetch_add(1, Ordering::AcqRel);
+        self.native_queue_bytes
+            .fetch_add(NATIVE_QUEUE_KIB * 1024, Ordering::AcqRel);
         self.source_baseline_bytes
             .fetch_add(source_baseline, Ordering::AcqRel);
         Ok((baseline.bytes(), source_baseline))
@@ -550,6 +570,8 @@ impl IngestionRuntime {
     /// as it was admitted.
     fn release_partition(&self, ctx: &LoopContext) {
         self.registered_partitions.fetch_sub(1, Ordering::AcqRel);
+        self.native_queue_bytes
+            .fetch_sub(NATIVE_QUEUE_KIB * 1024, Ordering::AcqRel);
         self.source_baseline_bytes
             .fetch_sub(ctx.admitted_source_baseline, Ordering::AcqRel);
         match self.baseline.lock() {
@@ -655,6 +677,7 @@ impl IngestionRuntime {
     /// # Errors
     /// The runtime is shut down, or the native consumers could not be created;
     /// the sources stay registered and the next call retries them.
+    #[cfg(test)]
     pub fn start(self: &Arc<Self>) -> Result<()> {
         self.activate(|_| true)
     }
@@ -691,13 +714,11 @@ impl IngestionRuntime {
             return Ok(());
         }
         let mut contexts = contexts;
-        let group = match build_native_group(&mut contexts, &self.budget, &self.native_queue_bytes)
-        {
-            Ok((queues, consumers, queue_kib)) => NativeGroup {
+        let group = match build_native_group(&mut contexts) {
+            Ok((queues, consumers)) => NativeGroup {
                 contexts,
                 queues,
                 consumers,
-                queue_kib,
             },
             Err(error) => {
                 self.pending
@@ -711,11 +732,10 @@ impl IngestionRuntime {
                 return Err(error);
             }
         };
-        self.per_queue_kib.store(group.queue_kib, Ordering::Release);
         tracing::info!(
             consumer_count = group.consumers.len(),
             partition_queue_count = group.queues.len(),
-            per_queue_kib = group.queue_kib,
+            per_queue_kib = NATIVE_QUEUE_KIB,
             baseline = self.baseline_bytes()?,
             completion = self.completion.as_slice().len(),
             processing_lanes = 1,
@@ -750,7 +770,6 @@ struct NativeGroup {
     contexts: Vec<LoopContext>,
     queues: NativeQueues,
     consumers: Vec<Arc<StreamConsumer>>,
-    queue_kib: usize,
 }
 
 type NativeQueues = Vec<
@@ -762,14 +781,11 @@ type NativeQueues = Vec<
 type NativeConsumers = Vec<Option<Arc<StreamConsumer>>>;
 
 /// Create one consumer per replay source among `contexts` and split one
-/// partition queue per context. Every queue has the same fixed size, whenever
-/// its source joins.
+/// partition queue per context. Every queue has the same fixed size, admitted
+/// when its partition registered.
 fn build_native_group(
     contexts: &mut [LoopContext],
-    budget: &Budget,
-    native_queue_bytes: &AtomicUsize,
-) -> Result<(NativeQueues, Vec<Arc<StreamConsumer>>, usize)> {
-    let queue_kib = queue_kib(budget.limit())?;
+) -> Result<(NativeQueues, Vec<Arc<StreamConsumer>>)> {
     let mut consumers: Vec<Arc<StreamConsumer>> = Vec::new();
     let mut queues = Vec::new();
     consumers.try_reserve_exact(contexts.len())?;
@@ -791,7 +807,7 @@ fn build_native_group(
             .set("auto.offset.reset", "earliest")
             .set("allow.auto.create.topics", "false")
             .set("queued.min.messages", "1")
-            .set("queued.max.messages.kbytes", queue_kib.to_string())
+            .set("queued.max.messages.kbytes", NATIVE_QUEUE_KIB.to_string())
             .set("fetch.message.max.bytes", "1048576")
             .set("fetch.max.bytes", "1048576")
             .set("fetch.wait.max.ms", "100")
@@ -821,12 +837,10 @@ fn build_native_group(
                 .context("failed to split Kafka partition queue")?;
             queues[position] = Some((Arc::clone(&consumer), queue));
             partition.consumer_slot = consumers.len();
-            partition.native_queue_kib = queue_kib;
         }
         consumers.push(consumer);
     }
-    native_queue_bytes.fetch_add(queue_kib * 1024 * contexts.len(), Ordering::AcqRel);
-    Ok((queues, consumers, queue_kib))
+    Ok((queues, consumers))
 }
 
 /// Drop every split queue of a stopped source and, once all queues of a
@@ -840,11 +854,10 @@ fn release_stopped_sources(
         StreamPartitionQueue<DefaultConsumerContext>,
     )>],
     consumers: &mut [Option<Arc<StreamConsumer>>],
-) -> usize {
-    let mut released = 0;
+) {
     for (index, stopped) in stopped.iter().enumerate() {
-        if *stopped && queues[index].take().is_some() {
-            released += contexts[index].native_queue_kib * 1024;
+        if *stopped {
+            queues[index].take();
         }
     }
     for (slot, consumer) in consumers.iter_mut().enumerate() {
@@ -855,16 +868,14 @@ fn release_stopped_sources(
             .iter()
             .zip(stopped)
             .filter(|(ctx, _)| ctx.consumer_slot == slot);
-        if members.all(|(_, stopped)| *stopped) {
-            if let Some(consumer) = consumer.take() {
-                tokio::task::block_in_place(|| drop(consumer));
-            }
-            for ctx in contexts.iter().filter(|ctx| ctx.consumer_slot == slot) {
-                ctx.completed.store(true, Ordering::Release);
-            }
+        // The sources are marked completed when they are retired, after their
+        // admission is returned.
+        if members.all(|(_, stopped)| *stopped)
+            && let Some(consumer) = consumer.take()
+        {
+            tokio::task::block_in_place(|| drop(consumer));
         }
     }
-    released
 }
 
 /// Remove sources whose consumer was released and that are stopped, returning
@@ -935,21 +946,6 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
         && a.topic == b.topic
         && a.kafka_brokers == b.kafka_brokers
         && a.group_id == b.group_id
-}
-
-/// Native queue size (KiB) of every partition: a sixteenth of the node's native
-/// queue allowance (`min(64 MiB, cap / 4)`), at most 1 MiB. It does not depend on
-/// how many partitions joined before, so a later source always gets the same
-/// share. Native queue memory therefore grows with the partition count and stays
-/// outside retained backing accounting, like the rest of the native buffers.
-fn queue_kib(cap: usize) -> Result<usize> {
-    let nominal = (64 * 1024 * 1024_usize).min(cap / 4);
-    let per_queue = (nominal / (16 * 1024)).min(1024);
-    anyhow::ensure!(
-        per_queue > 0,
-        "ingestion cap {cap} leaves no native partition queue allowance"
-    );
-    Ok(per_queue)
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -1042,7 +1038,6 @@ impl IngestionTask {
             fixed_bytes_at_admission: 0,
             admitted_source_baseline: 0,
             consumer_slot: 0,
-            native_queue_kib: 0,
             stats: Arc::clone(&stats),
             config,
             native_uuid,
@@ -1169,11 +1164,7 @@ impl IngestionTask {
                 )
                 .await;
             }
-            let released =
-                release_stopped_sources(&contexts, &stopped, &mut queues, &mut consumers);
-            runtime
-                .native_queue_bytes
-                .fetch_sub(released, Ordering::AcqRel);
+            release_stopped_sources(&contexts, &stopped, &mut queues, &mut consumers);
             retire_released_sources(
                 runtime,
                 &mut contexts,
@@ -1311,7 +1302,6 @@ impl IngestionTask {
             contexts: new_contexts,
             queues: new_queues,
             consumers: new_consumers,
-            queue_kib: _,
         } = group;
         // Each new consumer takes a free slot, or a new one.
         let slots: Vec<usize> = new_consumers

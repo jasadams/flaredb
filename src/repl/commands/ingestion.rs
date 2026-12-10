@@ -82,7 +82,30 @@ pub async fn handle_ingest(
         .active_ingestions
         .get(table_name)
         .map_or(0, super::super::ActiveIngestion::partition_count);
-    println!("Ingestion started: {topic} ({partition_count} partitions) -> {table_name}");
+    if partition_count > 0 {
+        println!("Ingestion started: {topic} ({partition_count} partitions) -> {table_name}");
+    } else {
+        // Registered, but nothing is consuming yet: say why.
+        let reason = repl_state
+            .health_registry
+            .read()
+            .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
+            .get(table_name)
+            .map_or_else(
+                || "no status reported yet".to_owned(),
+                |health| {
+                    format!(
+                        "{}{}",
+                        health.status,
+                        health
+                            .error
+                            .as_deref()
+                            .map_or_else(String::new, |error| format!(": {error}"))
+                    )
+                },
+            );
+        println!("Ingestion registered: {topic} -> {table_name}; not consuming yet ({reason})");
+    }
 
     Ok(())
 }

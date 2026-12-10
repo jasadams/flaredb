@@ -155,7 +155,11 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
   has no fixed registry: its dispatcher starts with the first table and takes sources as they
   are activated, each partition admitting its registry slot and baseline from the ingestion
-  budget and returning them when it stops. A missing topic shows in `/health` and `.status`
+  budget and returning them when it stops. Each partition also admits a fixed 256 KiB native
+  receive queue against the node's native queue allowance, `min(64 MiB, ingestion cap / 4)`:
+  64 partitions per node at the 64 MiB minimum budget, rising with `--memory-ingestion` to
+  256 at 256 MiB or more. A source that does not fit is
+  refused with "ingestion source cannot fit" and retried. A missing topic shows in `/health` and `.status`
   as `waiting_for_topic`; a broker or capacity failure shows as `error` and is retried on the
   next refresh. One table's state never affects another's. FlareDB never creates the topic.
 - **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
