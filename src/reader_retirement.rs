@@ -1221,7 +1221,7 @@ mod installed_tests {
     fn installed_native_gate_disables_then_replays_and_reclaims_orphan() {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
-        let catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let catalog = crate::catalog::Catalog::new(data_dir);
         let source = data_dir.join("tables/t/immutable-generation");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("data.parquet"), b"immutable data").unwrap();
@@ -1348,7 +1348,7 @@ mod installed_tests {
             },
         )
         .unwrap();
-        let catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let catalog = crate::catalog::Catalog::new(data_dir);
         assert_eq!(
             collect_writer_roots(data_dir, &catalog, 64, |_| bail!(
                 "waiting snapshot cannot delete"
@@ -1387,7 +1387,7 @@ mod installed_tests {
     fn legacy_native_table_without_advertised_policy_keeps_physical_orphan() {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
-        let mut catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let mut catalog = crate::catalog::Catalog::new(data_dir);
         catalog
             .create_table(
                 "legacy",
@@ -1607,7 +1607,7 @@ mod inventory_tests {
         let temporary = tempfile::tempdir().unwrap();
         let data_dir = temporary.path();
         let policy = ReaderPolicy::new("inventory-test".into(), 10, 1030).unwrap();
-        let mut catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let mut catalog = crate::catalog::Catalog::new(data_dir);
         catalog
             .create_table(
                 "t",

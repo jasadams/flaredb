@@ -310,7 +310,7 @@ fn upsert_dedup_across_freeze_boundary() {
 #[test]
 fn star_tree_and_upsert_mutual_exclusion() {
     let tmp = TempDir::new().expect("should create temp dir");
-    let mut catalog = Catalog::load(tmp.path()).expect("should load catalog");
+    let mut catalog = Catalog::new(tmp.path());
 
     let schema = dual_purpose_schema();
     let star_tree = dual_purpose_star_tree_config();
@@ -663,9 +663,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     let table_name = "bm_upsert";
 
     // ── Step 1: Create catalog with an upsert-enabled table ──────────
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(data_dir).expect("should load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.create_table_with_settings(
@@ -683,7 +681,6 @@ async fn bitmap_registry_invalidation_across_segments() {
             },
         )
         .expect("should create upsert table");
-        cat.save().expect("should save catalog");
     }
 
     // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
@@ -720,7 +717,6 @@ async fn bitmap_registry_invalidation_across_segments() {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.add_segment(table_name, meta1)
             .expect("should add segment 1");
-        cat.save().expect("should save catalog");
     }
 
     // ── Step 5: Register an all-valid bitmap in the BitmapRegistry ───
@@ -823,7 +819,6 @@ async fn bitmap_registry_invalidation_across_segments() {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.add_segment(table_name, meta2)
             .expect("should add segment 2");
-        cat.save().expect("should save catalog");
     }
 
     // Register an all-valid bitmap for segment 2 (single row: bob_updated).
@@ -972,9 +967,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let table_name = "group_by_upsert";
 
     // ── Step 1: Create catalog with an upsert-enabled table ──────────
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(data_dir).expect("should load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.create_table_with_settings(
@@ -992,7 +985,6 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
             },
         )
         .expect("should create upsert table");
-        cat.save().expect("should save catalog");
     }
 
     // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
@@ -1028,7 +1020,6 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.add_segment(table_name, meta1)
             .expect("should add segment 1");
-        cat.save().expect("should save catalog");
     }
 
     // Register all-valid bitmap for segment 1.
@@ -1067,7 +1058,6 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.add_segment(table_name, meta2)
             .expect("should add segment 2");
-        cat.save().expect("should save catalog");
     }
 
     // Register all-valid bitmap for segment 2 (single row).

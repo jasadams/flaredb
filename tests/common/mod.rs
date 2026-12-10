@@ -737,7 +737,6 @@ impl HarnessBuilder {
             })
             .await
             .expect("restore star-tree config");
-            catalog.read().unwrap().save().expect("save catalog");
         }
 
         // Register a live mutable segment when requested, mirroring a table
@@ -1190,7 +1189,7 @@ pub fn harness_reader_policy() -> rust_olap::read_lifetime::ReaderPolicy {
 /// queries carries the sink's reader policy on its tables, as the server's
 /// catalog does; the others plan through the plain session, which has none.
 pub fn new_harness_catalog(data_dir: &Path, managed: bool) -> Arc<RwLock<Catalog>> {
-    let mut catalog = Catalog::load(data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(data_dir);
     if managed {
         catalog
             .set_reader_policy(&harness_reader_policy())
@@ -1533,11 +1532,6 @@ pub async fn build_sealed_fixture(
             .expect("add segment");
         segments.push(meta);
     }
-    catalog
-        .read()
-        .expect("catalog read")
-        .save()
-        .expect("save catalog");
     let mut mutable_segment = None;
     let mut mutable_list = None;
     let mutable_registry = hot_rows.map(|rows| {
@@ -1753,7 +1747,6 @@ pub async fn build_s3_plan_harness(
     {
         let mut cat = catalog.write().expect("catalog write");
         cat.add_segment(table, meta).expect("add segment");
-        cat.save().expect("save catalog");
     }
 
     let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();

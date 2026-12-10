@@ -143,7 +143,7 @@ impl CapacityFixture {
             );
         }
         std::fs::create_dir_all(&state)?;
-        let catalog = Arc::new(RwLock::new(Catalog::load(&state)?));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&state)));
         let schema = schema();
         let budgets = capacity_budgets()?;
         let runtime = Arc::new(IngestionRuntime::new(
@@ -289,10 +289,6 @@ impl CapacityFixture {
                 _provider: provider,
             });
         }
-        catalog
-            .write()
-            .map_err(|_| anyhow::anyhow!("catalog lock"))?
-            .save()?;
         Ok(Self {
             sources,
             runtime,
@@ -1528,7 +1524,7 @@ async fn polling_native_main_before_split() -> Result<()> {
         .collect();
     let offsets = publish(&producer, &topic, &old).await?;
     let dir = tempfile::tempdir()?;
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path())?));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = small_runtime(1)?;
     let mut source = pipeline(
         &runtime,
@@ -1674,7 +1670,7 @@ async fn polling_idle_flush_and_shared_shutdown() -> Result<()> {
     native_topic(&brokers, &idle_topic, 1).await?;
     let producer = producer(&brokers)?;
     let dir = tempfile::tempdir()?;
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path())?));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = small_runtime(3)?;
     let mut shared = pipeline(
         &runtime,

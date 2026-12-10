@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn failed_native_drop_restoration_advances_runtime_publication_revision() {
         let directory = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog
             .create_table(
                 "items",

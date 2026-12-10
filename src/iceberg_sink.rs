@@ -1824,7 +1824,7 @@ mod tests {
         let (directory, sink, schema) = recovery_sink().await;
         let mut config = recovery_upsert_config();
         config.primary_key_columns = vec!["missing".to_owned()];
-        let catalog = RwLock::new(OlapCatalog::empty(directory.path()));
+        let catalog = RwLock::new(OlapCatalog::new(directory.path()));
         assert!(
             sink.create_table(
                 &catalog,

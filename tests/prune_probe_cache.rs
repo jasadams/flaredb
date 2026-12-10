@@ -138,7 +138,7 @@ impl Harness {
             ndv: None,
         }];
 
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
         let sink = common::local_warehouse_sink(&data_dir).await;
         let star_tree = star_tree_config();
@@ -177,7 +177,6 @@ impl Harness {
                 cat.create_table("t", schema).expect("create table");
             }
             cat.add_segment("t", meta).expect("add segment");
-            cat.save().expect("save catalog");
             drop(cat);
         }
 
@@ -193,7 +192,6 @@ impl Harness {
                 cat.apply_config("t", |s| s.star_tree = Some(star_tree))
                     .expect("set star-tree config");
             }
-            cat.save().expect("save catalog");
         }
 
         let caches = Caches {

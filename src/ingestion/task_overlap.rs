@@ -36,7 +36,7 @@ async fn values(session: &SessionContext) -> Vec<i64> {
 async fn immutable_winner_survives_each_unpublished_upsert_fault_and_old_reader() {
     for point in 1..=3 {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let runtime = local_runtime(4 * 1024 * 1024);
         let source = pipeline(
             &runtime,
@@ -121,7 +121,7 @@ async fn immutable_winner_survives_each_unpublished_upsert_fault_and_old_reader(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_builds_the_range_index_the_table_configures() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(4 * 1024 * 1024);
     let source = pipeline(
         &runtime,

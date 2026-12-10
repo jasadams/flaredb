@@ -126,7 +126,7 @@ fn build_catalog(
     segment_id: &str,
     size_bytes: u64,
 ) -> Arc<RwLock<Catalog>> {
-    let mut cat = Catalog::load(data_dir).expect("catalog load");
+    let mut cat = Catalog::new(data_dir);
     cat.create_table(TABLE, Arc::clone(schema))
         .expect("create_table");
     cat.add_segment(
@@ -146,7 +146,6 @@ fn build_catalog(
         },
     )
     .expect("add_segment");
-    cat.save().expect("catalog save");
     Arc::new(RwLock::new(cat))
 }
 

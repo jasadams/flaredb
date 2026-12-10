@@ -2481,7 +2481,6 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         provider.stage_flush_unfenced(source, &metadata.id).unwrap();
         let mut catalog = h.catalog.write().unwrap();
         catalog.add_segment("events", metadata).unwrap();
-        catalog.save().unwrap();
     }
     provider.finish_flush(&h.catalog, "events", source).unwrap();
     assert_eq!(source.num_rows(), 0);

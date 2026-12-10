@@ -89,7 +89,7 @@ fn injected_query(clock: Arc<Clock>, duration: Duration) -> ManagedQuery {
 async fn native_context(
     directory: &std::path::Path,
 ) -> Result<(SessionContext, Arc<rust_olap::schema_provider::OlapSchema>)> {
-    let mut catalog = rust_olap::catalog::Catalog::load(directory)?;
+    let mut catalog = rust_olap::catalog::Catalog::new(directory);
     catalog.create_table("items", schema())?;
     catalog.set_reader_policy(
         &rust_olap::read_lifetime::ReaderPolicy::production_defaults(
@@ -360,9 +360,9 @@ async fn http_catalog_admission_timeout_returns_408() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let state = http_api::AppState {
         ctx,
-        catalog: Arc::new(RwLock::new(rust_olap::catalog::Catalog::load(
+        catalog: Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(
             directory.path(),
-        )?)),
+        ))),
         start_time: Instant::now(),
         ingestion_health: Arc::new(RwLock::new(HashMap::new())),
         task_health: Arc::new(RwLock::new(HashMap::new())),

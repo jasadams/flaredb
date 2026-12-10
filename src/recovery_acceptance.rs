@@ -104,7 +104,7 @@ impl Startup {
             .unwrap();
         let sink = Arc::new(IcebergSink::with_catalog(Arc::new(memory), "recovery"));
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let catalog = Arc::new(RwLock::new(Catalog::load(data.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(data.path())));
         for table in tables {
             let ingestion = IngestionConfig::new(
                 brokers.to_owned(),
@@ -190,7 +190,7 @@ impl Startup {
     /// Production restart: the catalog is read from disk, every table's committed
     /// state is rebuilt from Iceberg, then ingestion resumes.
     async fn recover(&mut self) {
-        *self.catalog.write().unwrap() = Catalog::load(self.data.path()).unwrap();
+        *self.catalog.write().unwrap() = Catalog::new(self.data.path());
         rust_olap::committed_recovery::load_catalog_from_iceberg(&self.catalog, &self.sink)
             .await
             .unwrap();
@@ -818,7 +818,7 @@ async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
 
     // The restart: nothing in memory, and no catalog file.
     std::fs::remove_file(startup.data.path().join("catalog.json")).unwrap();
-    *startup.catalog.write().unwrap() = Catalog::load(startup.data.path()).unwrap();
+    *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
     assert!(
         startup
             .catalog

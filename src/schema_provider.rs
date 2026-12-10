@@ -419,7 +419,7 @@ impl OlapSchema {
         if let (Some(mutable), Some((sources, prepared))) = (mutable, prepared) {
             let published =
                 mutable.validate_native_publication_unfenced(&sources, &prepared, table)?;
-            let mut filtered = Catalog::empty(data_dir);
+            let mut filtered = Catalog::new(data_dir);
             filtered.insert_table_snapshot(name.to_owned(), table.clone())?;
             for segment in table.segments() {
                 if !published.contains(&segment.id) {
@@ -454,7 +454,7 @@ impl OlapSchema {
             hot_batches,
         } = capture;
         let bitmaps = self.capture_bitmaps(name, table, lifetime)?;
-        let mut snapshot = Catalog::empty(data_dir);
+        let mut snapshot = Catalog::new(data_dir);
         snapshot.insert_table_snapshot(name.to_owned(), table.clone())?;
         let snapshot = Arc::new(RwLock::new(snapshot));
         let admitted_storage = Self {
@@ -908,7 +908,7 @@ mod tests {
         )
         .await;
         let source = crate::test_utils::sealed_data_file(&metadata);
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", arrow_schema).unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
         let policy =
@@ -1017,7 +1017,7 @@ mod tests {
             Default::default(),
         )
         .await;
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", Arc::clone(&schema)).unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
         let native = OlapSchema::new(
@@ -1118,7 +1118,7 @@ mod tests {
             2,
         )
         .unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", Arc::clone(&schema)).unwrap();
         // Durable staging is not provider publication. Its offset must not hide hot rows.
         catalog
@@ -1211,7 +1211,7 @@ mod tests {
             Default::default(),
         )
         .await;
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog
             .create_table("items", Arc::clone(&arrow_schema))
             .unwrap();
@@ -1329,7 +1329,7 @@ mod tests {
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
         let sink = Arc::new(sink);
         let directory = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", test_schema()).unwrap();
         catalog
             .set_reader_policy(
@@ -1377,7 +1377,7 @@ mod tests {
     #[test]
     fn table_names_empty_catalog() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load empty catalog");
+        let catalog = Catalog::new(tmp.path());
         let schema = OlapSchema::new(
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
@@ -1395,7 +1395,7 @@ mod tests {
     #[test]
     fn table_names_returns_all_tables() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("alpha", test_schema())
             .expect("should create table");
@@ -1418,7 +1418,7 @@ mod tests {
     #[test]
     fn table_exist_returns_true_for_existing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -1440,7 +1440,7 @@ mod tests {
     #[tokio::test]
     async fn table_returns_none_for_missing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog = Catalog::new(tmp.path());
         let schema = OlapSchema::new(
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
@@ -1459,7 +1459,7 @@ mod tests {
     #[tokio::test]
     async fn table_returns_segment_table_for_existing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1498,7 +1498,7 @@ mod tests {
     #[tokio::test]
     async fn an_unavailable_table_refuses_queries_with_its_cause() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1546,7 +1546,7 @@ mod tests {
     #[tokio::test]
     async fn table_error_when_recovering() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1580,7 +1580,7 @@ mod tests {
     #[test]
     fn capture_bitmaps_rejects_an_upsert_segment_without_validity() {
         let tmp = TempDir::new().expect("temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table_with_settings(
                 "upserts",
@@ -1630,7 +1630,7 @@ mod tests {
     #[tokio::test]
     async fn table_passes_through_when_failed_or_absent() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("failed_table", test_schema())
             .expect("should create table");
@@ -1716,7 +1716,7 @@ mod tests {
         .await;
 
         // Build a catalog with the table and both segments.
-        let mut catalog = Catalog::load(&data_dir).expect("should load catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table("cities", schema)
             .expect("should create table");

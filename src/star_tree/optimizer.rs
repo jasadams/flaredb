@@ -2244,7 +2244,7 @@ mod tests {
         .await;
 
         // Create catalog with the table and segment.
-        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table_with_settings(
                 "cities",
@@ -2258,7 +2258,6 @@ mod tests {
         catalog
             .add_segment("cities", seg_meta)
             .expect("add segment");
-        catalog.save().expect("save catalog");
 
         let catalog = Arc::new(RwLock::new(catalog));
 
@@ -2735,7 +2734,7 @@ mod tests {
             parquet_location: None,
         };
 
-        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table_with_settings(
                 table_name,
@@ -2749,7 +2748,6 @@ mod tests {
         catalog
             .add_segment(table_name, seg_meta)
             .expect("add segment");
-        catalog.save().expect("save catalog");
         let catalog = Arc::new(RwLock::new(catalog));
 
         // Build SessionContext with optimizer and planner.
@@ -3408,9 +3406,9 @@ mod tests {
     }
 
     fn empty_owned_catalog() -> Arc<RwLock<Catalog>> {
-        Arc::new(RwLock::new(
-            Catalog::load(TempDir::new().expect("tmp").path()).expect("catalog"),
-        ))
+        Arc::new(RwLock::new(Catalog::new(
+            TempDir::new().expect("tmp").path(),
+        )))
     }
 
     #[tokio::test]

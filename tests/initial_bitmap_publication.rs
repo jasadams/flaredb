@@ -69,7 +69,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     writer.write(&batch)?;
     writer.close()?;
     let initial: RoaringBitmap = (0..u32::try_from(ROWS)?).collect();
-    let mut catalog = Catalog::load(root.path())?;
+    let mut catalog = Catalog::new(root.path());
     catalog.create_table_with_settings(
         "events",
         &schema,
@@ -84,7 +84,6 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
             ..Default::default()
         },
     )?;
-    catalog.save()?;
     let uuid = catalog
         .get_table("events")
         .context("table")?

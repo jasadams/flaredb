@@ -1985,7 +1985,7 @@ mod tests {
     #[test]
     fn initial_validity_replay_preserves_live_registry_invalidations() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut catalog = Catalog::load(root.path())?;
+        let mut catalog = Catalog::new(root.path());
         catalog.create_table(
             "events",
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),

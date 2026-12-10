@@ -124,7 +124,7 @@ async fn information_schema_tables_lists_registered_table() {
     )
     .await;
 
-    let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(&data_dir);
     catalog
         .create_table("orders", schema)
         .expect("create table");
@@ -177,7 +177,7 @@ async fn information_schema_columns_shows_schema() {
     )
     .await;
 
-    let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(&data_dir);
     catalog
         .create_table("products", schema)
         .expect("create table");
@@ -243,7 +243,7 @@ async fn information_schema_schemata_includes_public() {
     let tmp = TempDir::new().expect("create temp dir");
     let data_dir = tmp.path().join("data");
 
-    let catalog = Catalog::load(&data_dir).expect("load catalog");
+    let catalog = Catalog::new(&data_dir);
     let catalog_arc = Arc::new(RwLock::new(catalog));
     let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
@@ -278,7 +278,7 @@ async fn information_schema_tables_includes_empty_table() {
         Field::new("amount", DataType::Float64, false),
     ]));
 
-    let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(&data_dir);
     catalog
         .create_table("empty_table", schema)
         .expect("create table");
@@ -315,7 +315,7 @@ async fn information_schema_columns_for_empty_table() {
         Field::new("amount", DataType::Float64, false),
     ]));
 
-    let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(&data_dir);
     catalog
         .create_table("empty_cols", schema)
         .expect("create table");
@@ -373,7 +373,7 @@ async fn information_schema_tables_multiple_tables() {
     )
     .await;
 
-    let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(&data_dir);
     catalog
         .create_table("alpha", schema_a)
         .expect("create alpha");
@@ -414,7 +414,7 @@ async fn information_schema_tables_count() {
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
 
-    let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(&data_dir);
     catalog.create_table("t1", schema.clone()).expect("t1");
     catalog.create_table("t2", schema).expect("t2");
 

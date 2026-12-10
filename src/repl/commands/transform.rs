@@ -116,7 +116,7 @@ mod tests {
         let sink = IcebergSink::open_writer_warehouse(dir.path(), None, "flaredb", None)
             .await
             .unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         handle_transform(&catalog, &sink, "t clear").await.unwrap();
         assert!(sink.list_owned_tables().await.unwrap().is_empty());
     }

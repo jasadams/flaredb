@@ -153,7 +153,7 @@ impl Fixture {
     async fn new(remote: bool, hot: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let catalog = {
-            let mut catalog = Catalog::load(tmp.path()).unwrap();
+            let mut catalog = Catalog::new(tmp.path());
             catalog
                 .set_reader_policy(&common::harness_reader_policy())
                 .unwrap();
@@ -229,7 +229,6 @@ impl Fixture {
                 .unwrap();
             cold.push(metadata);
         }
-        catalog.write().unwrap().save().unwrap();
         let bloom = Arc::new(BloomFilterCache::new(8 * 1024 * 1024));
         let inverted = Arc::new(InvertedIndexCache::new(0));
         let pq = Arc::new(ParquetMetadataCache::new(0));
@@ -700,7 +699,6 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         .unwrap();
         let mut catalog = h.catalog.write().unwrap();
         catalog.add_segment("events", metadata).unwrap();
-        catalog.save().unwrap();
     }
     h.provider
         .finish_flush(&h.catalog, "events", &h.source)

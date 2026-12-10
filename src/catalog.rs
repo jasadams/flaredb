@@ -540,7 +540,7 @@ pub(crate) fn new_table_uuid() -> String {
 }
 
 impl Catalog {
-    pub(crate) fn empty(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path) -> Self {
         Self {
             publication_allocator: 0,
             publication_uncertain: std::sync::atomic::AtomicBool::new(false),
@@ -1297,7 +1297,7 @@ mod tests {
             item_revision
         );
         let allocator = live.publication_allocator;
-        let mut shadow = Catalog::empty(directory.path());
+        let mut shadow = Catalog::new(directory.path());
         shadow
             .insert_table_snapshot("items".into(), incoming)
             .unwrap();

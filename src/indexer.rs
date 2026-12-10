@@ -924,7 +924,7 @@ mod tests {
 
     /// Helper: create a `BackgroundIndexer` with a temporary catalog.
     fn create_test_indexer(data_dir: &std::path::Path) -> BackgroundIndexer {
-        let catalog = Catalog::load(data_dir).expect("should load empty catalog");
+        let catalog = Catalog::new(data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         BackgroundIndexer::new(catalog_arc, data_dir.to_path_buf())
     }
@@ -1134,7 +1134,7 @@ mod tests {
                 false,
             ),
         ]));
-        let catalog = Catalog::load(data_dir).expect("load catalog");
+        let catalog = Catalog::new(data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         {
             let mut cat = catalog_arc.write().expect("write lock");
@@ -1157,7 +1157,6 @@ mod tests {
                 },
             )
             .expect("add segment");
-            cat.save().expect("save catalog");
         }
 
         // Create the segment directory (delete job needs it to exist).
@@ -1272,7 +1271,7 @@ mod tests {
             ),
         ]));
 
-        let catalog = Catalog::load(data_dir).expect("load catalog");
+        let catalog = Catalog::new(data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         {
             let mut cat = catalog_arc.write().expect("write lock");
@@ -1294,7 +1293,6 @@ mod tests {
                 },
             )
             .expect("add segment");
-            cat.save().expect("save catalog");
         }
 
         // Write a Parquet file in the segment directory.
@@ -1379,7 +1377,7 @@ mod tests {
         let columns = vec!["city".to_owned()];
         let config_hash = crate::catalog::compute_inverted_index_hash(&columns);
 
-        let catalog = Catalog::load(data_dir).expect("load catalog");
+        let catalog = Catalog::new(data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         {
             let mut cat = catalog_arc.write().expect("write lock");
@@ -1402,7 +1400,6 @@ mod tests {
                 },
             )
             .expect("add segment");
-            cat.save().expect("save catalog");
         }
 
         // The segment already has a matching hash — no job should be needed.
@@ -1489,7 +1486,7 @@ mod tests {
         write_test_parquet_with_strings(&directory.join("data.parquet"));
         let (schema, _) = read_segment_batches_from_path(&directory.join("data.parquet"))
             .expect("fixture schema");
-        let mut catalog = Catalog::load(temp.path()).expect("catalog");
+        let mut catalog = Catalog::new(temp.path());
         catalog.create_table("cities", schema).expect("table");
         let columns = vec!["city".to_owned(), "country".to_owned()];
         catalog
@@ -1513,7 +1510,6 @@ mod tests {
                 },
             )
             .expect("segment");
-        catalog.save().expect("save");
         let config_hash = crate::catalog::compute_inverted_index_hash(&columns);
         let job = test_job(
             "cities",

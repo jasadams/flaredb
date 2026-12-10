@@ -311,7 +311,7 @@ async fn mixed_index_fixture() -> (
     let cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
         4 * 1024 * 1024,
     ));
-    let catalog = Arc::new(RwLock::new(Catalog::load(root).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(root)));
     let indexed = add_csv_segment(&catalog, root, "indexed", "id,v\na,10\nb,20\n").await;
     let fallback = add_csv_segment(&catalog, root, "fallback", "id,v\nc,30\nd,40\n").await;
     let config = indexed_config();
@@ -534,7 +534,7 @@ async fn catalog_constructor_binds_bitmap_before_generation_publication_can_adva
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let catalog = Arc::new(RwLock::new(Catalog::load(root).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(root)));
     let id = add_csv_segment(&catalog, root, "original", "id,v\na,10\nb,20\n").await;
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &id, std::iter::once(1).collect()).unwrap();
@@ -790,7 +790,7 @@ async fn publish_remote_fixture(
 async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    let catalog = Arc::new(RwLock::new(Catalog::load(root).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(root)));
     let id = add_csv_segment(&catalog, root, "remote", "id,v\na,10\nb,20\n").await;
     let directory = root.join("tables/events").join(&id);
     let index = indexed_config();
@@ -1102,7 +1102,7 @@ async fn mutable_sealed_upsert_fixture() -> (
     use std::collections::HashMap;
 
     let temporary = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(temporary.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(temporary.path())));
     let sealed = add_csv_segment(&catalog, temporary.path(), "sealed", "id,v\nkey,10\n").await;
     catalog
         .write()

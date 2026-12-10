@@ -416,7 +416,6 @@ impl Engine {
             .expect("set local star-tree config");
         cat.add_segment("events", meta)
             .expect("add committed segment");
-        cat.save().expect("save catalog");
     }
 
     /// Register ONLY the committed segment's catalog entry (S3
@@ -441,7 +440,6 @@ impl Engine {
             .expect("set star-tree config");
         cat.add_segment("events", meta)
             .expect("add committed segment");
-        cat.save().expect("save catalog");
     }
 
     /// Plan `sql` the way the server does: through an admitted [`ManagedQuery`], whose
