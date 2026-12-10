@@ -23,8 +23,11 @@
 //!
 //! ## Why `#[ignore]`
 //!
-//! Needs a container runtime (podman/docker) and pulls `MinIO` + iceberg-rest
-//! images. Run it explicitly (podman socket example):
+//! Every case here attaches a **foreign** Iceberg REST catalog (`lake.bench.events`), so
+//! the real service is the thing under test. It needs a container runtime
+//! (podman/docker) and pulls `MinIO` + iceberg-rest images; the owned-sink cases that need
+//! no service live in `iceberg_sink_e2e` and `iceberg_hybrid_e2e`. Run it explicitly
+//! (podman socket example):
 //!
 //! ```sh
 //! systemctl --user start podman.socket
@@ -111,7 +114,7 @@ fn expected_country_sums() -> Vec<(String, i64)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a container runtime (podman/docker); pulls `MinIO` + iceberg-rest images. \
+#[ignore = "requires a foreign Iceberg REST catalog + MinIO (container runtime: podman/docker). \
             See module docs for DOCKER_HOST/Ryuk setup. Run with --ignored."]
 async fn startree_serves_foreign_iceberg_aggregation() {
     let env = IcebergTestEnv::start("serves").await;
@@ -245,7 +248,8 @@ async fn startree_refuses_deletion_vector_table() {
 /// Queryable-before-indexed: an aggregation issued before the build completes
 /// returns correct results via the Iceberg scan (no rewrite).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
+#[ignore = "requires a foreign Iceberg REST catalog + MinIO (container runtime: podman/docker). \
+            Run with --ignored."]
 async fn startree_not_yet_built_falls_back() {
     let env = IcebergTestEnv::start("not-built").await;
     env.seed_events().await;

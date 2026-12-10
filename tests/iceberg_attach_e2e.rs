@@ -13,9 +13,9 @@
 //!
 //! ## Why `#[ignore]`
 //!
-//! This test needs a container runtime and pulls two images, so it is gated
-//! behind `#[ignore]` to keep plain `cargo test` fast and to respect the `-j 2`
-//! link-parallelism constraint on this machine. Run it explicitly:
+//! The thing under test is attaching a **foreign** Iceberg REST catalog, so it needs a
+//! real one: a container runtime and two pulled images (`MinIO` + iceberg-rest). Run it
+//! explicitly:
 //!
 //! ```sh
 //! # This project uses podman, not docker. Point testcontainers at the podman

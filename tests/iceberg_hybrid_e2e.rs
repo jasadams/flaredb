@@ -28,16 +28,11 @@
 //! [`rust_olap::ingestion::flush::IcebergSegmentWrite`] — one seal that commits to
 //! Iceberg, builds the local star-tree, and records the S3 `parquet_location`.
 //!
-//! ## Why `#[ignore]`
-//!
-//! Needs a container runtime (podman/docker), pulling `MinIO` + iceberg-rest:
-//!
-//! ```sh
-//! systemctl --user start podman.socket
-//! export DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/podman/podman.sock"
-//! export TESTCONTAINERS_RYUK_DISABLED=true
-//! cargo test --test iceberg_hybrid_e2e -- --ignored --nocapture
-//! ```
+//! The writer's own file catalog serves both tests, with an `s3://` warehouse in
+//! the in-memory object store, so they run on every `cargo test` with nothing
+//! external.
+
+mod common;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -45,20 +40,18 @@ use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use testcontainers::core::{ContainerPort, WaitFor};
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{GenericImage, ImageExt};
-
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::iceberg_sink::{
-    IcebergSink, IcebergSinkConfig, OWNED_CATALOG_NAME, OffsetWatermark, SegmentWriteConfig,
+    IcebergSink, OWNED_CATALOG_NAME, OffsetWatermark, SegmentWriteConfig,
 };
 use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
+use rust_olap::managed_query::ManagedQuery;
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
@@ -66,15 +59,6 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
-const MINIO_IMAGE: &str = "minio/minio";
-const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
-const REST_IMAGE: &str = "apache/iceberg-rest-fixture";
-const REST_TAG: &str = "1.10.1";
-const ACCESS_KEY: &str = "admin";
-const SECRET_KEY: &str = "password";
-const REGION: &str = "us-east-1";
-const BUCKET: &str = "warehouse";
-const NAMESPACE: &str = "bench";
 const SEGMENT_ID: &str = "events__p0__o100";
 
 /// The single-copy committed rows: `(country, v)`. There is exactly ONE copy of
@@ -203,21 +187,10 @@ async fn seal_committed_segment_to_iceberg(sink: &IcebergSink) -> SegmentMetadat
     meta
 }
 
-fn connect_owned_sink(env: &IcebergTestEnv) -> impl std::future::Future<Output = Arc<IcebergSink>> {
-    let cfg = IcebergSinkConfig {
-        catalog_name: OWNED_CATALOG_NAME.to_owned(),
-        uri: env.rest_uri.clone(),
-        warehouse: format!("s3://{BUCKET}/wh"),
-        namespace: NAMESPACE.to_owned(),
-        object_store: env.object_store_config.clone(),
-    };
-    async move {
-        Arc::new(
-            IcebergSink::connect(&cfg)
-                .await
-                .expect("connect owned sink"),
-        )
-    }
+/// The writer's sink: a file catalog under its own directory whose warehouse is in
+/// the test's bucket of the in-memory object store.
+async fn open_owned_sink(env: &TestEnv) -> Arc<IcebergSink> {
+    common::s3_warehouse_sink(env.catalog_dir.path(), &env.object_store_config, "wh").await
 }
 
 /// **The fix (positive query-path contract).** A single-copy committed,
@@ -233,11 +206,9 @@ fn connect_owned_sink(env: &IcebergTestEnv) -> impl std::future::Future<Output =
 /// cold scan would surface as a non-indexable `IcebergScanSegment`
 /// (`indexed_segments == 0`, full-scan S3). This is the 32s→26ms / 40s→89ms fix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
-            Run with --ignored."]
 async fn single_copy_committed_segment_uses_local_star_tree() {
-    let env = IcebergTestEnv::start("singlecopy").await;
-    let sink = connect_owned_sink(&env).await;
+    let env = TestEnv::new("singlecopy");
+    let sink = open_owned_sink(&env).await;
 
     // Build the engine (local catalog + OlapSchema + optimizer + planner wired
     // with the sink, the segment source, and the owned catalog registered).
@@ -285,11 +256,9 @@ async fn single_copy_committed_segment_uses_local_star_tree() {
 /// scan: `scan_segments > 0`, `indexed_segments == 0` — the scan never answers
 /// from an index. This pins the fix's gate (`only the reader cold-scans`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
-            Run with --ignored."]
 async fn cold_scan_serves_committed_without_local_star_tree() {
-    let env = IcebergTestEnv::start("coldscan").await;
-    let sink = connect_owned_sink(&env).await;
+    let env = TestEnv::new("coldscan");
+    let sink = open_owned_sink(&env).await;
 
     // Seal the committed segment into Iceberg via a throwaway data_dir, then
     // register ONLY its catalog entry (S3 location) on an engine with no local star-tree — no
@@ -336,12 +305,11 @@ struct Engine {
 }
 
 impl Engine {
-    fn build(env: &IcebergTestEnv, sink: &Arc<IcebergSink>) -> Self {
+    fn build(env: &TestEnv, sink: &Arc<IcebergSink>) -> Self {
         let data_dir = tempfile::tempdir().expect("tmp").keep();
-        let catalog = Arc::new(RwLock::new(
-            Catalog::load(&data_dir).expect("owned local catalog"),
-        ));
-        let s3 = Arc::new(env.object_store_config.clone());
+        // Managed: the table carries the sink's reader policy, as the server's catalog does.
+        let catalog = common::new_harness_catalog(&data_dir, true);
+        let s3 = Arc::clone(&env.object_store_config);
 
         let registry = Arc::new(IcebergStarTreeRegistry::new());
         registry
@@ -389,7 +357,7 @@ impl Engine {
         };
         let mut parts =
             rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(sink));
-        parts.object_store = Some(Arc::new(env.object_store_config.clone()));
+        parts.object_store = Some(Arc::clone(&env.object_store_config));
         let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
         ctx.catalog("datafusion")
             .expect("default catalog")
@@ -475,119 +443,50 @@ impl Engine {
         cat.save().expect("save catalog");
     }
 
+    /// Plan `sql` the way the server does: through an admitted [`ManagedQuery`], whose
+    /// reader lifetime the Iceberg-backed segments need.
+    async fn plan(&self, query: &ManagedQuery, sql: &str) -> Arc<dyn ExecutionPlan> {
+        query
+            .plan(query.sql(sql).await.expect("sql"))
+            .await
+            .expect("managed physical plan")
+    }
+
     async fn query_path(&self, sql: &str) -> QueryPathInfo {
-        let df = self.ctx.sql(sql).await.expect("sql");
-        let plan = df.create_physical_plan().await.expect("physical plan");
-        extract_query_path(&plan)
+        let query = ManagedQuery::begin(&self.ctx, None).await.expect("admit");
+        extract_query_path(&self.plan(&query, sql).await)
     }
 
     async fn query_sums(&self, sql: &str) -> Vec<(String, i64)> {
-        let batches = self
-            .ctx
-            .sql(sql)
+        let query = ManagedQuery::begin(&self.ctx, None).await.expect("admit");
+        let plan = self.plan(&query, sql).await;
+        let batches = query
+            .lifetime
+            .run(datafusion::physical_plan::collect(
+                plan,
+                query.ctx.task_ctx(),
+            ))
             .await
-            .expect("sql")
-            .collect()
-            .await
+            .expect("query lifetime")
             .expect("collect");
         collect_sums(&batches)
     }
 }
 
-// ───────────────────────── container harness ────────────────────────────────
+// ───────────────────────── harness ──────────────────────────────────────────
 
-struct IcebergTestEnv {
-    _minio: testcontainers::ContainerAsync<GenericImage>,
-    _mc: testcontainers::ContainerAsync<GenericImage>,
-    _rest: testcontainers::ContainerAsync<GenericImage>,
-    rest_uri: String,
-    object_store_config: ObjectStorageConfig,
+/// A catalog directory and a bucket of the in-memory object store (process-global,
+/// so every test uses its own bucket).
+struct TestEnv {
+    catalog_dir: tempfile::TempDir,
+    object_store_config: Arc<ObjectStorageConfig>,
 }
 
-impl IcebergTestEnv {
-    async fn start(token: &str) -> Self {
-        let uid = format!("{}-{token}", std::process::id());
-        let network = format!("flaredb_iceberg_hybrid_test_{uid}");
-        let minio_alias = format!("minio-{uid}");
-
-        let minio = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
-            .with_exposed_port(ContainerPort::Tcp(9000))
-            .with_wait_for(WaitFor::message_on_stderr("API:"))
-            .with_env_var("MINIO_ROOT_USER", ACCESS_KEY)
-            .with_env_var("MINIO_ROOT_PASSWORD", SECRET_KEY)
-            .with_env_var("MINIO_DOMAIN", &minio_alias)
-            .with_network(&network)
-            .with_container_name(&minio_alias)
-            .with_cmd(["server", "/data"])
-            .start()
-            .await
-            .expect("MinIO container should start (is DOCKER_HOST pointed at podman?)");
-
-        let minio_host_port = minio
-            .get_host_port_ipv4(9000)
-            .await
-            .expect("MinIO host port");
-        let minio_host = minio.get_host().await.expect("MinIO host");
-        let minio_host_endpoint = format!("http://{minio_host}:{minio_host_port}");
-
-        let mc = GenericImage::new("minio/mc", "latest")
-            .with_entrypoint("/bin/sh")
-            .with_wait_for(WaitFor::message_on_stdout("MC_BUCKET_READY"))
-            .with_network(&network)
-            .with_cmd([
-                "-c".to_owned(),
-                format!(
-                    "until mc alias set m http://{minio_alias}:9000 {ACCESS_KEY} {SECRET_KEY}; \
-                     do sleep 1; done; mc mb --ignore-existing m/{BUCKET} && \
-                     echo MC_BUCKET_READY && sleep infinity"
-                ),
-            ])
-            .start()
-            .await
-            .expect("mc bucket-init should create the warehouse bucket");
-
-        let rest = GenericImage::new(REST_IMAGE, REST_TAG)
-            .with_exposed_port(ContainerPort::Tcp(8181))
-            .with_wait_for(WaitFor::message_on_stderr("Started ServerConnector"))
-            .with_env_var("AWS_ACCESS_KEY_ID", ACCESS_KEY)
-            .with_env_var("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
-            .with_env_var("AWS_REGION", REGION)
-            .with_env_var(
-                "CATALOG_CATALOG__IMPL",
-                "org.apache.iceberg.jdbc.JdbcCatalog",
-            )
-            .with_env_var(
-                "CATALOG_URI",
-                "jdbc:sqlite:file:/tmp/iceberg_rest_mode=memory",
-            )
-            .with_env_var("CATALOG_WAREHOUSE", format!("s3://{BUCKET}/wh"))
-            .with_env_var("CATALOG_IO__IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
-            .with_env_var("CATALOG_S3_ENDPOINT", format!("http://{minio_alias}:9000"))
-            .with_env_var("CATALOG_S3_PATH__STYLE__ACCESS", "true")
-            .with_network(&network)
-            .start()
-            .await
-            .expect("iceberg-rest fixture should start");
-
-        let rest_host_port = rest.get_host_port_ipv4(8181).await.expect("REST host port");
-        let rest_host = rest.get_host().await.expect("REST host");
-        let rest_uri = format!("http://{rest_host}:{rest_host_port}");
-
-        let object_store_config = ObjectStorageConfig {
-            endpoint: minio_host_endpoint,
-            bucket: BUCKET.to_owned(),
-            access_key_id: ACCESS_KEY.to_owned(),
-            secret_access_key: SECRET_KEY.to_owned(),
-            region: REGION.to_owned(),
-            allow_http: true,
-        };
-
+impl TestEnv {
+    fn new(token: &str) -> Self {
         Self {
-            _minio: minio,
-            _mc: mc,
-            _rest: rest,
-            rest_uri,
-            object_store_config,
+            catalog_dir: tempfile::tempdir().expect("tmp"),
+            object_store_config: common::in_memory_s3_config(&format!("iceberg-hybrid-{token}")),
         }
     }
 }

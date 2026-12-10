@@ -75,11 +75,14 @@ strict lint and test gates; it does not establish compatibility with newer Rust.
 
 Tests use the default profile and features. Strict clippy covers production
 library/binary targets; the separate test/example lint backlog remains FLA-140.
-The regular suite leaves `#[ignore]` external-storage/backend cases unexecuted.
-Those require separate integration gates against real MinIO/Iceberg services,
-including the required container runtime and backend setup; green regular CI
-does not establish that these ignored cases passed. Honor each test's documented
-prerequisites and blockers when selecting cases for those gates.
+The Iceberg end-to-end tests that use the writer's own file catalog (a local or
+in-memory `s3://` warehouse) run in the regular suite with no container runtime.
+The regular suite leaves `#[ignore]` cases unexecuted: the ones that need a real
+external service (a foreign REST catalog with MinIO, real MinIO, a Kafka broker)
+and one blocked upstream. Each carries a one-line reason and, in its module docs,
+the setup it needs; green regular CI does not establish that these ignored cases
+passed. Honor each test's documented prerequisites and blockers when selecting
+cases for a separate integration gate. `docs/TESTING.md` lists them.
 Cargo dependency caching is keyed by the Rust toolchain and dependency/config
 inputs; cache hits never skip validation commands.
 `.github/workflows/warm-rust-dependencies.yml` seeds this cache on trusted `main`

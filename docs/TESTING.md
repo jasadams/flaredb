@@ -17,6 +17,27 @@ Test suites:
 | `tests/star_tree_e2e.rs` | Query correctness: indexed vs unindexed segments, partial coverage, config change, drop fallback, multi-segment re-aggregation |
 | `tests/index_lifecycle_e2e.rs` | Background indexer (build/delete/rebuild), cancel jobs, config hash, catalog metadata persistence, atomic writes, inline flush indexing, startup recovery |
 
+### Iceberg end-to-end tests
+
+`tests/iceberg_sink_e2e.rs` and `tests/iceberg_hybrid_e2e.rs` seal through the writer's file
+catalog with an `s3://` warehouse in the in-memory object store, so they run in plain
+`cargo test` with no container runtime. `iceberg_sink_e2e` includes a restart (a sink reopened
+over the same directory).
+
+### Ignored tests (need an external service)
+
+These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service exists.
+
+| Test | What it needs |
+|------|---------------|
+| `tests/iceberg_attach_e2e.rs` | Container runtime: MinIO + a foreign Iceberg REST catalog |
+| `tests/iceberg_startree_e2e.rs` (`startree_serves_foreign_iceberg_aggregation`, `startree_not_yet_built_falls_back`) | Container runtime: MinIO + a foreign Iceberg REST catalog |
+| `tests/iceberg_startree_e2e.rs` (`startree_refuses_deletion_vector_table`) | Blocked upstream: iceberg-rust cannot commit a deletion vector |
+| `tests/reader_lifetime_e2e.rs` | Container runtime: isolated MinIO + shared REST catalog |
+| `tests/s3_upsert_concurrent_e2e.rs` (`real_minio_streaming_overlaps_latency_and_is_correct`) | A real MinIO endpoint and credentials |
+| `src/recovery_acceptance.rs`, `src/ingestion/task.rs` | Container runtime: isolated Redpanda |
+| `src/ingestion/task_polling_acceptance.rs` | An external, owned Kafka broker |
+
 ## Manual REPL Testing
 
 Manual testing uses the debug query log to verify which code path each query takes. This is the only way to confirm the star-tree optimizer is actually rewriting queries (automated tests verify correctness, not path selection).
