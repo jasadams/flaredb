@@ -975,7 +975,7 @@ impl Catalog {
     ///
     /// Returns an error if a table with the same name already exists.
     pub fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
-        self.create_table_with_settings(name, &schema, TableSettings::default())
+        self.insert_new_table(name, schema, TableSettings::default(), &new_table_uuid())
     }
 
     /// Create a new table from its base schema and its settings.
@@ -1002,10 +1002,21 @@ impl Catalog {
         settings: TableSettings,
         table_uuid: &str,
     ) -> Result<()> {
+        let schema = runtime_schema(name, base_schema, &settings)?;
+        self.insert_new_table(name, schema, settings, table_uuid)
+    }
+
+    /// Insert a table that has no segments yet, with its runtime `schema`.
+    fn insert_new_table(
+        &mut self,
+        name: &str,
+        schema: SchemaRef,
+        settings: TableSettings,
+        table_uuid: &str,
+    ) -> Result<()> {
         if self.tables.contains_key(name) {
             bail!("table '{name}' already exists");
         }
-        let schema = runtime_schema(name, base_schema, &settings)?;
         let publication_revision = self.allocate_publication_revision(0)?;
         let mut table = TableMetadata {
             publication_revision,
@@ -1105,26 +1116,7 @@ impl Catalog {
             table.set_settings(settings);
             return Ok(());
         }
-        let publication_revision = self.allocate_publication_revision(0)?;
-        let mut table = TableMetadata {
-            publication_revision,
-            table_uuid: new_table_uuid(),
-            reader_policy: self.reader_policy.clone(),
-            schema: declared_schema,
-            segments: Vec::new(),
-            star_tree_config: None,
-            ingestion_config: None,
-            transform_configs: None,
-            inverted_index_columns: None,
-            bloom_filter_columns: None,
-            upsert_config: None,
-            sorted_column: None,
-            no_dictionary_columns: None,
-            range_index_columns: None,
-        };
-        table.set_settings(settings);
-        self.tables.insert(name.to_owned(), table);
-        Ok(())
+        self.insert_new_table(name, declared_schema, settings, &new_table_uuid())
     }
 
     /// Remove every table whose name is not in `kept`; returns the removed names.
@@ -2569,7 +2561,7 @@ mod tests {
     // -- set_star_tree_config tests --
 
     #[test]
-    fn set_star_tree_config_on_existing_table() {
+    fn applying_star_tree_config_on_existing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path();
 
@@ -2611,7 +2603,7 @@ mod tests {
     }
 
     #[test]
-    fn set_star_tree_config_missing_table_errors() {
+    fn applying_star_tree_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -2625,7 +2617,7 @@ mod tests {
     }
 
     #[test]
-    fn set_star_tree_config_rejects_invalid_config() {
+    fn applying_star_tree_config_rejects_invalid_config() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -2668,7 +2660,7 @@ mod tests {
     }
 
     #[test]
-    fn set_and_get_ingestion_config() {
+    fn applying_and_get_ingestion_config() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -2703,7 +2695,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_ingestion_config() {
+    fn clearing_ingestion_config() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -2738,7 +2730,7 @@ mod tests {
     }
 
     #[test]
-    fn set_ingestion_config_missing_table_errors() {
+    fn applying_ingestion_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -2753,7 +2745,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_ingestion_config_missing_table_errors() {
+    fn clearing_ingestion_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -3257,7 +3249,7 @@ mod tests {
     // -- clear_star_tree_config tests --
 
     #[test]
-    fn clear_star_tree_config_success() {
+    fn clearing_star_tree_config_success() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3296,7 +3288,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_star_tree_config_missing_table_errors() {
+    fn clearing_star_tree_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -3309,7 +3301,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_star_tree_config_is_idempotent() {
+    fn clearing_star_tree_config_is_idempotent() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3332,7 +3324,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_star_tree_config_round_trip() {
+    fn clearing_star_tree_config_round_trip() {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path();
 
@@ -3411,7 +3403,7 @@ mod tests {
     }
 
     #[test]
-    fn set_and_get_transform_configs() {
+    fn applying_and_get_transform_configs() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3445,7 +3437,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_transform_configs() {
+    fn clearing_transform_configs() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3589,7 +3581,7 @@ mod tests {
     }
 
     #[test]
-    fn set_transform_configs_missing_table_errors() {
+    fn applying_transform_configs_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -3604,7 +3596,7 @@ mod tests {
     }
 
     #[test]
-    fn set_transform_configs_rejects_invalid_source_column() {
+    fn applying_transform_configs_rejects_invalid_source_column() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3634,7 +3626,7 @@ mod tests {
     // -- Derived column schema projection tests (FLA-4 fix) --
 
     #[test]
-    fn set_transform_configs_updates_runtime_schema_with_derived_columns() {
+    fn applying_transform_configs_updates_runtime_schema_with_derived_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3675,7 +3667,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_transform_configs_reverts_schema_to_base() {
+    fn clearing_transform_configs_reverts_schema_to_base() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3902,7 +3894,7 @@ mod tests {
     // -- Inverted index columns tests --
 
     #[test]
-    fn set_and_get_inverted_index_columns() {
+    fn applying_and_get_inverted_index_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3935,7 +3927,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_inverted_index_columns() {
+    fn clearing_inverted_index_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3970,7 +3962,7 @@ mod tests {
     }
 
     #[test]
-    fn set_inverted_index_columns_validates_column_exists() {
+    fn applying_inverted_index_columns_validates_column_exists() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -3999,7 +3991,7 @@ mod tests {
     }
 
     #[test]
-    fn set_inverted_index_columns_missing_table_errors() {
+    fn applying_inverted_index_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -4014,7 +4006,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_inverted_index_columns_missing_table_errors() {
+    fn clearing_inverted_index_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -4137,7 +4129,7 @@ mod tests {
     }
 
     #[test]
-    fn set_transform_configs_replaces_previous_derived_columns() {
+    fn applying_transform_configs_replaces_previous_derived_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -4203,7 +4195,7 @@ mod tests {
     }
 
     #[test]
-    fn set_and_get_bloom_filter_columns() {
+    fn applying_and_get_bloom_filter_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -4240,7 +4232,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_bloom_filter_columns() {
+    fn clearing_bloom_filter_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -4273,7 +4265,7 @@ mod tests {
     }
 
     #[test]
-    fn set_bloom_filter_columns_validates_column_exists() {
+    fn applying_bloom_filter_columns_validates_column_exists() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -4306,7 +4298,7 @@ mod tests {
     }
 
     #[test]
-    fn set_bloom_filter_columns_missing_table_errors() {
+    fn applying_bloom_filter_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -4325,7 +4317,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_bloom_filter_columns_missing_table_errors() {
+    fn clearing_bloom_filter_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
@@ -4581,7 +4573,7 @@ mod tests {
     }
 
     #[test]
-    fn set_upsert_config_on_existing_table() {
+    fn applying_upsert_config_on_existing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -4609,7 +4601,7 @@ mod tests {
     }
 
     #[test]
-    fn set_upsert_config_rejects_when_star_tree_exists() {
+    fn applying_upsert_config_rejects_when_star_tree_exists() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -4670,7 +4662,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_upsert_config() {
+    fn clearing_upsert_config() {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
@@ -4782,5 +4774,97 @@ mod tests {
             table.upsert_config().is_none(),
             "upsert_config should be None for old catalog format"
         );
+    }
+
+    #[test]
+    fn apply_config_changes_nothing_unless_every_setting_is_valid() {
+        let tmp = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        catalog.create_table("events", olap_schema()).unwrap();
+        catalog
+            .apply_config("events", |s| {
+                s.inverted_columns = Some(vec!["country".to_owned()])
+            })
+            .unwrap();
+        let before = catalog.get_table("events").unwrap().publication_revision();
+
+        let error = catalog
+            .apply_config("events", |s| {
+                s.sorted_column = Some("country".to_owned());
+                s.inverted_columns = Some(vec!["absent".to_owned()]);
+            })
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("column 'absent' not found"),
+            "{error:#}"
+        );
+        let table = catalog.get_table("events").unwrap();
+        assert_eq!(
+            table.inverted_index_columns(),
+            Some(["country".to_owned()].as_slice())
+        );
+        assert_eq!(table.sorted_column(), None, "the valid half did not apply");
+        assert_eq!(table.publication_revision(), before, "no publication");
+    }
+
+    #[test]
+    fn install_iceberg_table_keeps_the_segments_and_identity_of_a_known_table() {
+        let tmp = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        catalog.create_table("events", olap_schema()).unwrap();
+        catalog.add_segment("events", test_segment("s1")).unwrap();
+        let uuid = catalog.get_table("events").unwrap().table_uuid().to_owned();
+
+        catalog
+            .install_iceberg_table(
+                "events",
+                olap_schema(),
+                TableSettings {
+                    sorted_column: Some("country".to_owned()),
+                    ..TableSettings::default()
+                },
+            )
+            .unwrap();
+        let table = catalog.get_table("events").unwrap();
+        assert_eq!(table.sorted_column(), Some("country"));
+        assert_eq!(table.segments().len(), 1);
+        assert_eq!(table.table_uuid(), uuid);
+
+        catalog
+            .install_iceberg_table("fresh", olap_schema(), TableSettings::default())
+            .unwrap();
+        assert!(catalog.get_table("fresh").unwrap().segments().is_empty());
+    }
+
+    #[test]
+    fn install_iceberg_table_refuses_settings_its_schema_cannot_hold() {
+        let tmp = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        let error = catalog
+            .install_iceberg_table(
+                "events",
+                olap_schema(),
+                TableSettings {
+                    inverted_columns: Some(vec!["absent".to_owned()]),
+                    ..TableSettings::default()
+                },
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not found"), "{error:#}");
+        assert!(catalog.get_table("events").is_none());
+    }
+
+    #[test]
+    fn retain_tables_removes_the_unlisted_and_names_them() {
+        let tmp = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        for name in ["keep", "gone_b", "gone_a"] {
+            catalog.create_table(name, olap_schema()).unwrap();
+        }
+        let removed = catalog
+            .retain_tables(&HashSet::from(["keep".to_owned()]))
+            .unwrap();
+        assert_eq!(removed, ["gone_a", "gone_b"]);
+        assert_eq!(catalog.list_tables(), ["keep"]);
     }
 }

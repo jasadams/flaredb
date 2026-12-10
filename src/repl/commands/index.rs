@@ -166,12 +166,14 @@ async fn handle_index_drop(
             anyhow::bail!("no star-tree index configured for '{table_name}'");
         }
 
-        table_meta
+        let ids = table_meta
             .segments()
             .iter()
             .filter(|seg| seg.index_config_hash.is_some())
             .map(|seg| seg.id.clone())
-            .collect::<Vec<String>>()
+            .collect::<Vec<String>>();
+        drop(cat);
+        ids
     };
 
     sink.update_table_config(catalog, table_name, |settings| {

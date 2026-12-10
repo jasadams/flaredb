@@ -376,4 +376,301 @@ mod tests {
         assert!(catalog.read().unwrap().get_table("invalid").is_none());
         assert!(sink.list_owned_tables().await.unwrap().is_empty());
     }
+
+    fn cities_config() -> TableConfig {
+        serde_json::from_value(serde_json::json!({
+            "tableName": "cities",
+            "schema": [
+                {"name": "city", "type": "Utf8", "nullable": false},
+                {"name": "country", "type": "Utf8", "nullable": false},
+                {"name": "pop", "type": "Int64", "nullable": false}
+            ],
+            "transformConfigs": [
+                {"columnName": "initial", "transformFunction": "substr(city, 0, 1)"}
+            ],
+            "indexConfig": {
+                "invertedIndexColumns": ["city"],
+                "bloomFilterColumns": ["city"],
+                "rangeIndexColumns": ["pop"],
+                "sortedColumn": "pop",
+                "starTreeConfig": {
+                    "dimensions_split_order": ["country"],
+                    "metric_aggregations": [{"column": "pop", "functions": ["SUM"]}]
+                }
+            },
+            "ingestionConfig": {"topic": "cities", "brokers": "broker:9092", "groupId": "g"}
+        }))
+        .unwrap()
+    }
+
+    /// Everything a restart knows of a table with no catalog file: the tables and
+    /// settings Iceberg holds.
+    async fn restart(dir: &Path) -> (Arc<RwLock<Catalog>>, IcebergSink) {
+        if dir.join("catalog.json").exists() {
+            std::fs::remove_file(dir.join("catalog.json")).unwrap();
+        }
+        let sink = sink(dir).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir).unwrap()));
+        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        (catalog, sink)
+    }
+
+    #[tokio::test]
+    async fn repl_commands_write_iceberg_properties_that_a_restart_rebuilds() {
+        use crate::repl::commands::{
+            bloom::handle_bloom, index::handle_index, inverted::handle_inverted,
+            transform::handle_transform,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        register_table_config(&cities_config(), &catalog, &sink)
+            .await
+            .unwrap();
+        let indexer = rust_olap::indexer::BackgroundIndexer::new(
+            Arc::clone(&catalog),
+            dir.path().to_path_buf(),
+        );
+
+        handle_inverted(&catalog, &sink, "cities set city,country")
+            .await
+            .unwrap();
+        handle_bloom(&catalog, &sink, "cities set country")
+            .await
+            .unwrap();
+        handle_index(
+            &catalog,
+            &sink,
+            dir.path(),
+            r#"cities set '{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"pop","functions":["SUM","COUNT"]}],"max_leaf_records":5}'"#,
+            &indexer,
+        )
+        .await
+        .unwrap();
+        handle_transform(
+            &catalog,
+            &sink,
+            r#"cities set '[{"columnName":"initial","transformFunction":"substr(city, 0, 2)"}]'"#,
+        )
+        .await
+        .unwrap();
+        let expected = catalog
+            .read()
+            .unwrap()
+            .get_table("cities")
+            .unwrap()
+            .settings();
+        assert_eq!(
+            expected.inverted_columns,
+            Some(vec!["city".to_owned(), "country".to_owned()])
+        );
+        drop(sink);
+
+        let (restored, sink) = restart(dir.path()).await;
+        let rebuilt = restored.read().unwrap();
+        let table = rebuilt.get_table("cities").expect("the table is rebuilt");
+        assert_eq!(
+            table.settings().to_properties().unwrap(),
+            expected.to_properties().unwrap()
+        );
+        assert_eq!(table.star_tree_config().unwrap().max_leaf_records, 5);
+        assert!(table.schema().field_with_name("initial").is_ok());
+        assert_eq!(
+            sink.table_definition("cities")
+                .await
+                .unwrap()
+                .1
+                .to_properties()
+                .unwrap(),
+            expected.to_properties().unwrap(),
+            "Iceberg holds what memory holds"
+        );
+        drop(rebuilt);
+
+        // Clearing is a change too.
+        handle_inverted(&restored, &sink, "cities clear")
+            .await
+            .unwrap();
+        handle_bloom(&restored, &sink, "cities clear")
+            .await
+            .unwrap();
+        let (cleared, _) = {
+            drop(sink);
+            restart(dir.path()).await
+        };
+        let cleared = cleared.read().unwrap();
+        let table = cleared.get_table("cities").unwrap();
+        assert!(table.inverted_index_columns().is_none());
+        assert!(table.bloom_filter_columns().is_none());
+        assert!(table.star_tree_config().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_created_table_exists_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        crate::repl::commands::table::handle_create(
+            &catalog,
+            &sink,
+            r#"accounts '[{"name":"id","type":"Int64","nullable":false}]' --upsert '{"mode":"FULL","primary_key_columns":["id"]}'"#,
+        )
+        .await
+        .unwrap();
+        drop(sink);
+        let (restored, _sink) = restart(dir.path()).await;
+        let restored = restored.read().unwrap();
+        let table = restored
+            .get_table("accounts")
+            .expect("created, never loaded");
+        assert!(table.segments().is_empty());
+        assert_eq!(
+            table.upsert_config().unwrap().primary_key_columns,
+            ["id".to_owned()]
+        );
+    }
+
+    /// Iceberg holds commits for `t`, the catalog lacks it, and a runtime
+    /// `.table`/`.create` names it: refused, with nothing changed. Only the startup
+    /// step rebuilds a table's committed state, and it then serves the rows.
+    #[tokio::test]
+    async fn a_name_iceberg_already_holds_is_refused_at_runtime_and_rebuilt_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let config = cities_config();
+        register_table_config(&config, &catalog, &sink)
+            .await
+            .unwrap();
+        let schema = datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "pop",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "initial",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                true,
+            ),
+        ]);
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(datafusion::arrow::array::StringArray::from(vec!["Oslo"])),
+                Arc::new(datafusion::arrow::array::StringArray::from(vec!["NO"])),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![7])),
+                Arc::new(datafusion::arrow::array::StringArray::from(vec!["O"])),
+            ],
+        )
+        .unwrap();
+        sink.commit_segment(rust_olap::iceberg_sink::SegmentCommit {
+            table: "cities",
+            arrow_schema: &schema,
+            batches: &[batch],
+            segment_id: "cities__p0__o41",
+            watermark: &rust_olap::iceberg_sink::OffsetWatermark::new("cities", vec![(0, 41)]),
+            schema_id: 0,
+            write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+        })
+        .await
+        .unwrap();
+        let properties = sink
+            .table_definition("cities")
+            .await
+            .unwrap()
+            .1
+            .to_properties()
+            .unwrap();
+
+        // The catalog lacks the table, as if it had never been loaded.
+        let empty = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let error = register_table_config(&config, &empty, &sink)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already exists in Iceberg"),
+            "{error:#}"
+        );
+        assert!(empty.read().unwrap().get_table("cities").is_none());
+        assert_eq!(
+            sink.table_definition("cities")
+                .await
+                .unwrap()
+                .1
+                .to_properties()
+                .unwrap(),
+            properties,
+            "the refused table changed nothing in Iceberg"
+        );
+        assert_eq!(sink.committed_data_files("cities").await.unwrap().len(), 1);
+        let error = crate::repl::commands::table::handle_create(
+            &empty,
+            &sink,
+            r#"cities '[{"name":"id","type":"Int64","nullable":false}]'"#,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already exists in Iceberg"),
+            "{error:#}"
+        );
+
+        // The startup step is the way back: the committed rows are there and
+        // ingestion resumes one past the committed offset.
+        drop(sink);
+        let (restored, sink) = restart(dir.path()).await;
+        let failures = {
+            let targets = (
+                rust_olap::bitmap_registry::new_bitmap_registry(),
+                rust_olap::upsert::new_pk_index_registry(),
+                rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
+                rust_olap::index_cache::StarTreeIndexCache::new(0),
+                rust_olap::index_cache::InvertedIndexCache::new(0),
+                rust_olap::index_cache::BloomFilterCache::new(0),
+            );
+            rust_olap::committed_recovery::recover_committed_tables(
+                dir.path(),
+                &restored,
+                rust_olap::committed_recovery::RecoveryTargets {
+                    sink: &sink,
+                    bitmap_registry: &targets.0,
+                    pk_index_registry: &targets.1,
+                    parquet_metadata_cache: &targets.2,
+                    star_tree_cache: &targets.3,
+                    inverted_cache: &targets.4,
+                    bloom_cache: &targets.5,
+                    range_cache: None,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        assert!(failures.is_empty(), "{failures:?}");
+        let catalog = restored.read().unwrap();
+        let table = catalog.get_table("cities").unwrap();
+        assert_eq!(table.segments().len(), 1);
+        assert_eq!(table.segments()[0].row_count, 1);
+        assert_eq!(
+            sink.committed_watermark("cities")
+                .await
+                .unwrap()
+                .unwrap()
+                .offset(0),
+            Some(41)
+        );
+    }
 }

@@ -57,9 +57,10 @@ struct TableInputs {
     bloom: Option<Vec<BloomFilterColumnConfig>>,
 }
 
-/// Make the in-memory catalog hold exactly the tables the sink's Iceberg
-/// namespace holds, each with the schema and settings its Iceberg table
-/// declares. A table the catalog file holds that Iceberg does not is dropped
+/// Make the in-memory catalog hold exactly the tables Iceberg holds.
+///
+/// Each table gets the schema and settings its Iceberg table declares. A table
+/// the catalog file holds that Iceberg does not is dropped
 /// from memory, one line each naming it. A table whose definition cannot be read
 /// is not installed and is returned in the failures.
 ///

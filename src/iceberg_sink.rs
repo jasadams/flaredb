@@ -782,15 +782,12 @@ impl IcebergSink {
         let _maintenance = self.maintenance.lock().await;
         let table_uuid = crate::catalog::new_table_uuid();
         let full_schema = crate::catalog::runtime_schema(name, base_schema, &settings)?;
-        {
-            let catalog = catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-            anyhow::ensure!(
-                catalog.get_table(name).is_none(),
-                "table '{name}' already exists"
-            );
-        }
+        let known = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+            .get_table(name)
+            .is_some();
+        anyhow::ensure!(!known, "table '{name}' already exists");
         self.create_iceberg_table_unlocked(name, &full_schema, &settings, &table_uuid)
             .await?;
         catalog
@@ -800,6 +797,31 @@ impl IcebergSink {
             .with_context(|| {
                 format!("table '{name}' was created in Iceberg but not registered in memory")
             })
+    }
+
+    /// The settings of `table` with `change` applied, if the result is valid and
+    /// keeps the table's columns.
+    fn planned_settings(
+        catalog: &RwLock<OlapCatalog>,
+        table: &str,
+        change: impl FnOnce(&mut TableSettings),
+    ) -> Result<TableSettings> {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        let table_metadata = catalog
+            .get_table(table)
+            .with_context(|| format!("table '{table}' not found"))?;
+        let mut settings = table_metadata.settings();
+        change(&mut settings);
+        let schema = catalog.validate_settings(table, &settings)?;
+        anyhow::ensure!(
+            schema.fields() == table_metadata.schema().fields(),
+            "the change would alter the columns of table '{table}'; \
+             changing a table's columns is not supported"
+        );
+        drop(catalog);
+        Ok(settings)
     }
 
     /// Change a table's settings: validate the result, commit it as one
@@ -816,26 +838,7 @@ impl IcebergSink {
         change: impl FnOnce(&mut TableSettings),
     ) -> Result<()> {
         let _maintenance = self.maintenance.lock().await;
-        let settings = {
-            let catalog = catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-            let mut settings = catalog
-                .get_table(table)
-                .with_context(|| format!("table '{table}' not found"))?
-                .settings();
-            change(&mut settings);
-            let table_metadata = catalog
-                .get_table(table)
-                .with_context(|| format!("table '{table}' not found"))?;
-            let schema = catalog.validate_settings(table, &settings)?;
-            anyhow::ensure!(
-                schema.fields() == table_metadata.schema().fields(),
-                "the change would alter the columns of table '{table}'; \
-                 changing a table's columns is not supported"
-            );
-            settings
-        };
+        let settings = Self::planned_settings(catalog, table, change)?;
         let tbl = self.load_required_table(table).await?;
         let properties = tbl.metadata().properties();
         let mut update = None;
@@ -887,8 +890,16 @@ impl IcebergSink {
     /// The table does not exist or its metadata cannot be decoded.
     pub async fn table_definition(&self, table: &str) -> Result<(SchemaRef, TableSettings)> {
         let loaded = self.load_required_table(table).await?;
+        // The Iceberg field ids are Iceberg's bookkeeping, not part of the
+        // table's runtime schema.
+        let declared = declared_arrow_schema(&loaded)?;
+        let fields: Vec<_> = declared
+            .fields()
+            .iter()
+            .map(|field| Arc::new(field.as_ref().clone().with_metadata(HashMap::new())))
+            .collect();
         Ok((
-            declared_arrow_schema(&loaded)?,
+            Arc::new(ArrowSchema::new(fields)),
             TableSettings::from_properties(table, loaded.metadata().properties())?,
         ))
     }
