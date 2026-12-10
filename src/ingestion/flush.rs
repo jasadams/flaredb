@@ -111,7 +111,12 @@ pub async fn seal_segment(
     drop(batches);
     // Sorted so Parquet row-group statistics enable pruning.
     let merged = match write_config.sorted_column {
-        Some(column) => sort_batch_by_column(&merged, column)?,
+        Some(column) => {
+            let sorted = sort_batch_by_column(&merged, column)?;
+            // The unsorted copy is not needed past the sort: keep one in memory.
+            drop(merged);
+            sorted
+        }
         None => merged,
     };
 

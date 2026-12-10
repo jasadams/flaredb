@@ -208,55 +208,108 @@ pub async fn load_file(
     Ok(row_count)
 }
 
-/// The files a `.load` path names, in name order.
+/// The files a `.load` path names, in name order (byte-wise: `hits_10` sorts
+/// before `hits_2`).
 ///
 /// That is the file itself, every `.parquet` and `.csv` file directly in a
 /// directory (no recursion; Hive-style `key=value/` directories are not read as
-/// columns), or every file a glob pattern matches.
+/// columns), or every file a glob pattern matches. A leading `~` or `~/` is the
+/// home directory. Names starting with `.` (such as macOS `._` files) are skipped
+/// in a directory and by a glob wildcard.
 ///
 /// # Errors
 /// The path does not exist, the directory holds no `.parquet` or `.csv` file,
-/// the glob pattern is invalid or matches no file, or a directory entry cannot
-/// be read.
+/// the glob pattern is invalid or matches no file, `~` is used with no home
+/// directory, or a directory entry cannot be read.
 pub fn resolve_load_sources(path: &str) -> Result<Vec<PathBuf>> {
-    let literal = Path::new(path);
+    Ok(resolve_sources(path, home_dir().as_deref())?.files)
+}
+
+/// The home directory, from `HOME`.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// The files a path resolved to, and whether the path named one file itself.
+#[derive(Debug)]
+struct ResolvedSources {
+    files: Vec<PathBuf>,
+    named_file: bool,
+}
+
+/// `path` with a leading `~` or `~/` replaced by `home`.
+fn expand_home(path: &str, home: Option<&Path>) -> Result<PathBuf> {
+    let rest = if path == "~" {
+        Some("")
+    } else {
+        path.strip_prefix("~/")
+    };
+    match rest {
+        Some(rest) => {
+            let home = home.context("the path starts with ~ but HOME is not set")?;
+            Ok(home.join(rest))
+        }
+        None => Ok(PathBuf::from(path)),
+    }
+}
+
+fn resolve_sources(path: &str, home: Option<&Path>) -> Result<ResolvedSources> {
+    let expanded = expand_home(path, home)?;
+    let literal = expanded.as_path();
+    let shown = literal.display();
     let mut files = if literal.is_dir() {
         let mut files = Vec::new();
         for entry in
-            std::fs::read_dir(literal).with_context(|| format!("cannot read directory {path}"))?
+            std::fs::read_dir(literal).with_context(|| format!("cannot read directory {shown}"))?
         {
             let entry_path = entry
-                .with_context(|| format!("cannot read directory {path}"))?
+                .with_context(|| format!("cannot read directory {shown}"))?
                 .path();
+            let hidden = entry_path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
             let supported = entry_path
                 .extension()
                 .is_some_and(|ext| ext == "parquet" || ext == "csv");
-            if supported && entry_path.is_file() {
+            if supported && !hidden && entry_path.is_file() {
                 files.push(entry_path);
             }
         }
         anyhow::ensure!(
             !files.is_empty(),
-            "directory {path} has no .parquet or .csv files"
+            "directory {shown} has no .parquet or .csv files"
         );
         files
     } else if literal.exists() {
-        return Ok(vec![literal.to_path_buf()]);
+        return Ok(ResolvedSources {
+            files: vec![expanded],
+            named_file: true,
+        });
     } else if path.contains(['*', '?', '[']) {
+        let pattern = literal.to_str().context("the path is not valid UTF-8")?;
+        let options = glob::MatchOptions {
+            require_literal_leading_dot: true,
+            ..glob::MatchOptions::new()
+        };
         let mut files = Vec::new();
-        for entry in glob::glob(path).with_context(|| format!("invalid glob pattern {path}"))? {
-            let entry_path = entry.with_context(|| format!("cannot read a match of {path}"))?;
+        for entry in glob::glob_with(pattern, options)
+            .with_context(|| format!("invalid glob pattern {pattern}"))?
+        {
+            let entry_path = entry.with_context(|| format!("cannot read a match of {pattern}"))?;
             if entry_path.is_file() {
                 files.push(entry_path);
             }
         }
-        anyhow::ensure!(!files.is_empty(), "no files match {path}");
+        anyhow::ensure!(!files.is_empty(), "no files match {pattern}");
         files
     } else {
-        bail!("File not found: {path}");
+        bail!("File not found: {shown}");
     };
     files.sort();
-    Ok(files)
+    Ok(ResolvedSources {
+        files,
+        named_file: false,
+    })
 }
 
 /// One loaded file, reported to the progress callback of [`load_files`].
@@ -295,13 +348,14 @@ pub async fn load_files(
     registries: &LoadRegistries,
     mut progress: impl FnMut(&LoadedFile<'_>),
 ) -> Result<usize> {
-    let files = resolve_load_sources(path)?;
+    let ResolvedSources { files, named_file } = resolve_sources(path, home_dir().as_deref())?;
     let total = files.len();
     let mut rows_total = 0_usize;
     for (index, file) in files.iter().enumerate() {
         let loaded = load_file(catalog, data_dir, file, table_name, sink, registries).await;
-        // One file keeps `load_file`'s own error; a folder's error names the file.
-        let rows = if total == 1 {
+        // A file the user named keeps `load_file`'s own error; a directory's or a
+        // glob's error names the file, even when it matched only one.
+        let rows = if named_file {
             loaded?
         } else {
             loaded.with_context(|| {
@@ -538,4 +592,63 @@ fn save_loaded_membership(
         catalog.insert_table_snapshot(table_name.to_owned(), previous)?;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+    }
+
+    fn names(sources: &ResolvedSources) -> Vec<String> {
+        sources
+            .files
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_leading_tilde_is_the_home_directory_for_files_directories_and_globs() {
+        let home = tempfile::tempdir().unwrap();
+        touch(&home.path().join("data/a.parquet"));
+        touch(&home.path().join("data/b.csv"));
+        let home = Some(home.path());
+
+        let file = resolve_sources("~/data/a.parquet", home).unwrap();
+        assert!(file.named_file);
+        assert_eq!(names(&file), ["a.parquet"]);
+        let dir = resolve_sources("~/data", home).unwrap();
+        assert!(!dir.named_file);
+        assert_eq!(names(&dir), ["a.parquet", "b.csv"]);
+        let glob = resolve_sources("~/data/*.parquet", home).unwrap();
+        assert_eq!(names(&glob), ["a.parquet"]);
+        assert!(
+            resolve_sources("~/data", None)
+                .unwrap_err()
+                .to_string()
+                .contains("HOME")
+        );
+    }
+
+    #[test]
+    fn hidden_files_are_skipped_by_a_directory_and_a_wildcard_and_names_sort_bytewise() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "hits_2.parquet",
+            "hits_10.parquet",
+            ".hidden.parquet",
+            "._hits_0.parquet",
+        ] {
+            touch(&dir.path().join(name));
+        }
+        let path = dir.path().to_str().unwrap();
+        let listed = resolve_sources(path, None).unwrap();
+        assert_eq!(names(&listed), ["hits_10.parquet", "hits_2.parquet"]);
+        let globbed = resolve_sources(&format!("{path}/*.parquet"), None).unwrap();
+        assert_eq!(names(&globbed), ["hits_10.parquet", "hits_2.parquet"]);
+    }
 }

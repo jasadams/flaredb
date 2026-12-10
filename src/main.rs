@@ -482,10 +482,10 @@ async fn main() -> Result<()> {
             "  .load <path> <table_name>                    — load a CSV or Parquet file, a directory of them or a glob (a/*.parquet) into a table"
         );
         println!(
-            "                                                 one segment per file, in name order; every file must match the table's schema;"
+            "                                                 one segment per file in byte-wise name order (hits_10 before hits_2); every file must match the table's schema;"
         );
         println!(
-            "                                                 directories are not searched and key=value/ partition directories are not read as columns;"
+            "                                                 ~ is your home directory; hidden files and subdirectories are skipped, and key=value/ partition directories are not read as columns;"
         );
         println!(
             "                                                 an upsert table sees later files win for a repeated key"

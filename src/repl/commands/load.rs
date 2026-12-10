@@ -294,7 +294,7 @@ mod tests {
         writer.close().unwrap();
     }
 
-    /// Segments of `table`: (row count, parquet file name) in catalog order.
+    /// The row count of each segment of `table`, in catalog order.
     fn segment_rows(catalog: &Arc<RwLock<Catalog>>, table: &str) -> Vec<usize> {
         catalog
             .read()
@@ -493,5 +493,40 @@ mod tests {
             "key 2 was overwritten by the later file"
         );
         assert_eq!(valid(&ids[3]), [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_glob_matching_one_file_still_names_it_in_a_mismatch_error() {
+        let f = folder_of_three().await;
+        let loaded = handle_load(
+            &f.catalog,
+            &f.data_dir,
+            f.folder.join("part-0.parquet").to_str().unwrap(),
+            "parts",
+            &f.sink,
+            &LoadRegistries::default(),
+        )
+        .await;
+        loaded.unwrap();
+        std::fs::write(f.folder.join("other.csv"), "id,other\n1,x\n").unwrap();
+        for (path, named) in [
+            (f.folder.join("other.csv"), true),
+            (f.folder.join("oth*.csv"), false),
+        ] {
+            let error = handle_load(
+                &f.catalog,
+                &f.data_dir,
+                path.to_str().unwrap(),
+                "parts",
+                &f.sink,
+                &LoadRegistries::default(),
+            )
+            .await
+            .unwrap_err();
+            // A named file keeps the bare error; a glob's names the file.
+            assert_eq!(error.to_string().contains("schema mismatch"), named);
+            assert!(format!("{error:#}").contains("schema mismatch"));
+            assert_eq!(format!("{error:#}").contains("other.csv"), !named);
+        }
     }
 }
