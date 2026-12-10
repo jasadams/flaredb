@@ -93,6 +93,32 @@ pub(super) async fn committed_offset(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The file-catalog sink under `dir`, which every task of that data directory
+/// seals through, as a writer started without `--iceberg-warehouse` has one sink
+/// for all of its tasks. The warehouse admits one opener at a time, so pipelines
+/// over one directory share the sink while any of them is alive; once all are
+/// gone the next pipeline opens it again.
+fn shared_sink(dir: &std::path::Path) -> Arc<crate::iceberg_sink::IcebergSink> {
+    static SINKS: std::sync::Mutex<
+        Option<HashMap<std::path::PathBuf, std::sync::Weak<crate::iceberg_sink::IcebergSink>>>,
+    > = std::sync::Mutex::new(None);
+    let mut sinks = SINKS.lock().unwrap();
+    let sinks = sinks.get_or_insert_with(HashMap::new);
+    if let Some(sink) = sinks.get(dir).and_then(std::sync::Weak::upgrade) {
+        return sink;
+    }
+    let sink = Arc::new(
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                crate::iceberg_sink::IcebergSink::open_writer_warehouse(dir, None, "flaredb", None),
+            )
+        })
+        .expect("open the file-catalog sink"),
+    );
+    sinks.insert(dir.to_path_buf(), Arc::downgrade(&sink));
+    sink
+}
+
 pub(super) fn pipeline(
     runtime: &Arc<IngestionRuntime>,
     catalog: &Arc<RwLock<Catalog>>,
@@ -106,16 +132,7 @@ pub(super) fn pipeline(
     upsert: bool,
 ) -> Pipeline {
     let schema = fixture_schema(derived);
-    // Every task seals through the file-catalog sink under `dir`, as a writer
-    // started without `--iceberg-warehouse` does.
-    let sink = Arc::new(
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(
-                crate::iceberg_sink::IcebergSink::open_writer_warehouse(dir, None, "flaredb", None),
-            )
-        })
-        .expect("open the file-catalog sink"),
-    );
+    let sink = shared_sink(dir);
     let transforms = derived.then(|| {
         vec![TransformConfig {
             derived_column: "initial".to_owned(),
