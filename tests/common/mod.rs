@@ -710,9 +710,16 @@ impl HarnessBuilder {
             cat.save().expect("save catalog");
         }
 
-        load_file(&catalog, &data_dir, &csv_path, &self.table_name, &sink)
-            .await
-            .expect("load the first segment");
+        load_file(
+            &catalog,
+            &data_dir,
+            &csv_path,
+            &self.table_name,
+            &sink,
+            &rust_olap::file_load::LoadRegistries::default(),
+        )
+        .await
+        .expect("load the first segment");
         if !self.index_second_segment {
             catalog
                 .write()
@@ -722,9 +729,16 @@ impl HarnessBuilder {
         }
         for (i, extra) in self.extra_csvs.iter().enumerate() {
             let extra_path = write_csv(&csv_dir, &format!("data{}.csv", i + 2), extra);
-            load_file(&catalog, &data_dir, &extra_path, &self.table_name, &sink)
-                .await
-                .expect("load an extra segment");
+            load_file(
+                &catalog,
+                &data_dir,
+                &extra_path,
+                &self.table_name,
+                &sink,
+                &rust_olap::file_load::LoadRegistries::default(),
+            )
+            .await
+            .expect("load an extra segment");
         }
         if !self.index_second_segment
             && let Some(config) = &self.star_tree_config

@@ -668,17 +668,11 @@ fn shared_upsert_manager(
     let Some(upsert) = upsert else {
         return Ok(None);
     };
-    let mut registry = repl_state
-        .pk_index_registry
-        .write()
-        .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?;
-    Ok(Some(Arc::clone(
-        registry.entry(table_name.to_owned()).or_insert_with(|| {
-            Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(
-                upsert.primary_key_columns.clone(),
-            )))
-        }),
-    )))
+    Ok(Some(rust_olap::upsert::shared_manager(
+        &repl_state.pk_index_registry,
+        table_name,
+        upsert,
+    )?))
 }
 
 /// The offsets the table's Iceberg commits have recorded, checked against the

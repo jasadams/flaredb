@@ -2177,11 +2177,10 @@ impl SegmentQueryPlanner {
         self
     }
 
-    /// Attach an in-memory bitmap registry so bitmap lookups avoid disk I/O.
+    /// Attach the in-memory bitmap registry, the one validity store.
     ///
     /// When set, `build_cached_segments` reads validity bitmaps from the
-    /// registry (as shared `Arc<RwLock<RoaringBitmap>>` references) instead
-    /// as the one validity store.
+    /// registry as shared `Arc<RwLock<RoaringBitmap>>` references.
     #[must_use]
     pub fn with_bitmap_registry(
         mut self,

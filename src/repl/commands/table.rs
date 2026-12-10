@@ -306,7 +306,10 @@ mod lifetime_drop_tests {
         let (sink, _fault, _) = owned_fixture(root.path(), &catalog).await?;
         let csv = root.path().join("hot.csv");
         std::fs::write(&csv, "id\n7\n")?;
-        let load = || rust_olap::file_load::load_file(&catalog, root.path(), &csv, "hot", &sink);
+        let registries = rust_olap::file_load::LoadRegistries::default();
+        let load = || {
+            rust_olap::file_load::load_file(&catalog, root.path(), &csv, "hot", &sink, &registries)
+        };
 
         handle_drop(
             &catalog,

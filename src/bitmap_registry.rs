@@ -5,9 +5,10 @@
 
 //! In-memory bitmap registry for upsert invalidation.
 //!
-//! Stores validity bitmaps for immutable segments in memory so that upsert
-//! invalidations can flip bits without per-row disk I/O. Bitmaps are flushed
-//! to disk atomically during segment flush for crash consistency.
+//! The one validity store: bitmaps for immutable segments live in memory only, so
+//! upsert invalidations flip bits without per-row I/O. Nothing is persisted; the
+//! registry is rebuilt from the committed Iceberg rows at startup by
+//! `committed_recovery` and updated live as segments seal or load.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -20,8 +21,7 @@ use crate::catalog::Catalog;
 /// Shared registry mapping `table_name → segment_id → live bitmap`.
 ///
 /// Used by the ingestion path to perform in-memory bit flips during upsert
-/// invalidation instead of per-row disk I/O. Bitmaps are periodically
-/// flushed to disk alongside offset checkpoints.
+/// invalidation. In memory only; rebuilt from Iceberg at startup.
 pub type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, Arc<RwLock<RoaringBitmap>>>>>>;
 
 /// Create a new empty bitmap registry.
@@ -32,7 +32,7 @@ pub fn new_bitmap_registry() -> BitmapRegistry {
 /// Insert a bitmap for a `(table_name, segment_id)` pair.
 ///
 /// Used when a new segment is flushed (to register the initial all-valid
-/// bitmap) and when loading existing bitmaps from disk at startup.
+/// bitmap) and when the startup rebuild registers a segment's validity.
 pub fn register_bitmap(
     registry: &BitmapRegistry,
     table_name: &str,
@@ -51,10 +51,34 @@ pub fn register_bitmap(
     Ok(())
 }
 
+/// Invalidate one row of an immutable segment by clearing its bit in the registry.
+///
+/// # Errors
+/// The segment has no bitmap in the registry (every upsert segment registers one
+/// when it is sealed, loaded or rebuilt at startup), or the bitmap lock is poisoned.
+pub fn invalidate_row(
+    registry: &BitmapRegistry,
+    table_name: &str,
+    segment_id: &str,
+    doc_id: u32,
+) -> Result<()> {
+    let bitmap_lock = get_bitmap(registry, table_name, segment_id).with_context(|| {
+        format!(
+            "no bitmap in registry for segment '{segment_id}' in table '{table_name}' — \
+             bitmap should have been registered when the segment was sealed, loaded or rebuilt"
+        )
+    })?;
+    bitmap_lock
+        .write()
+        .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?
+        .remove(doc_id);
+    Ok(())
+}
+
 /// Publish initial validity and catalog membership as one storage transaction.
 ///
 /// Upsert ingestion must retain its publication-manager guard around this call.
-/// Initial bitmap disk preparation precedes this transaction. Admission takes
+/// Admission takes
 /// catalog before registry, so it cannot observe membership without the
 /// corresponding live bitmap. The immutable UUID fences DROP/recreate.
 pub fn publish_segment(

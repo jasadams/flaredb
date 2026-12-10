@@ -954,25 +954,44 @@ async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
     assert_no_validity_files(dir.path());
 }
 
-/// Nothing under the data directory stores validity: every file is a data file,
-/// an index file or catalog and journal bookkeeping.
+/// Nothing stores validity: each segment directory of the table holds exactly the
+/// files the seal wrote (none: the table has no sidecar index), and no file under
+/// the data directory is a validity file.
 fn assert_no_validity_files(root: &std::path::Path) {
-    fn walk(directory: &std::path::Path, found: &mut Vec<String>) {
+    fn walk(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, found);
             } else {
-                found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                found.push(path);
             }
         }
     }
-    let mut names = Vec::new();
-    walk(root, &mut names);
-    assert!(
-        names.iter().all(|name| !name.contains("valid")),
-        "a validity file exists on disk: {names:?}"
-    );
+    let table = root.join("tables/people");
+    if table.exists() {
+        for segment in std::fs::read_dir(&table).unwrap() {
+            let mut files = Vec::new();
+            walk(&segment.unwrap().path(), &mut files);
+            assert!(
+                files.is_empty(),
+                "a segment directory holds unexpected files: {files:?}"
+            );
+        }
+    }
+    let mut all = Vec::new();
+    walk(root, &mut all);
+    let stray: Vec<_> = all
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("valid")
+        })
+        .collect();
+    assert!(stray.is_empty(), "validity stored on disk: {stray:?}");
 }
 
 async fn reader_pin_cancel_restart(

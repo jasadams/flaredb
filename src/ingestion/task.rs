@@ -216,9 +216,9 @@ struct LoopContext {
     /// [`PressureLevel::Critical`], the ingestion loop triggers an emergency
     /// flush and pauses consumption. Ordinary control uses managed admission.
     memory_pressure: Arc<AtomicU8>,
-    /// In-memory bitmap registry for upsert invalidation. Bitmaps are flipped
-    /// in memory during upsert processing and flushed to disk alongside
-    /// offset checkpoints.
+    /// In-memory bitmap registry for upsert invalidation: the one validity store.
+    /// Bitmaps are flipped in memory during upsert processing; nothing is
+    /// persisted, and startup rebuilds them from Iceberg.
     bitmap_registry: crate::bitmap_registry::BitmapRegistry,
     /// The Iceberg sink every seal commits through: the one durable copy of a
     /// sealed segment.
@@ -1516,12 +1516,14 @@ impl IngestionTask {
                         SegmentRef::Mutable(segment) => {
                             segment.invalidate_row_unfenced(previous.doc_id)
                         }
-                        SegmentRef::Immutable { segment_id } => Self::invalidate_immutable_row(
-                            &ctx.bitmap_registry,
-                            &ctx.config.table_name,
-                            segment_id,
-                            previous.doc_id,
-                        ),
+                        SegmentRef::Immutable { segment_id } => {
+                            crate::bitmap_registry::invalidate_row(
+                                &ctx.bitmap_registry,
+                                &ctx.config.table_name,
+                                segment_id,
+                                previous.doc_id,
+                            )
+                        }
                     },
                 )
             });
@@ -1555,35 +1557,6 @@ impl IngestionTask {
             }
             undo.push((hash, previous));
         }
-        Ok(())
-    }
-
-    /// Invalidate a single row in an immutable (Parquet) segment by flipping
-    /// a bit in the in-memory bitmap registry.
-    ///
-    /// This is a single in-memory operation — no disk I/O. The registry is the
-    /// one validity store; it is rebuilt from Iceberg at startup.
-    fn invalidate_immutable_row(
-        bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
-        table_name: &str,
-        segment_id: &str,
-        doc_id: u32,
-    ) -> Result<()> {
-        let bitmap_lock =
-            crate::bitmap_registry::get_bitmap(bitmap_registry, table_name, segment_id)
-                .with_context(|| {
-                    format!(
-                        "no bitmap in registry for segment '{segment_id}' \
-                         in table '{table_name}' — bitmap should have been \
-                         registered when the segment was flushed or loaded"
-                    )
-                })?;
-
-        bitmap_lock
-            .write()
-            .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?
-            .remove(doc_id);
-
         Ok(())
     }
 

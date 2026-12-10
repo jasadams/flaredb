@@ -969,6 +969,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("first load should succeed");
@@ -989,6 +990,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await;
         assert!(
@@ -1114,6 +1116,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("first load should succeed");
@@ -1182,6 +1185,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("second load should succeed");
@@ -1293,6 +1297,7 @@ mod tests {
             csv.to_str().unwrap(),
             "t",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("load should succeed");
@@ -1366,6 +1371,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("load seg1");
@@ -1386,6 +1392,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("load seg2");
@@ -1538,6 +1545,7 @@ mod tests {
             ready_csv.to_str().unwrap(),
             "ready_table",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("load ready_table");
@@ -1549,6 +1557,7 @@ mod tests {
             recovering_csv.to_str().unwrap(),
             "recovering_table",
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await
         .expect("load recovering_table");

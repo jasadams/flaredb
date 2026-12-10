@@ -23,6 +23,18 @@ use crate::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
 use crate::ingestion::transform::TransformConfig;
 use crate::segment::read_source_batches;
 use crate::star_tree::StarTreeConfig;
+use crate::upsert::manager::SegmentRef;
+use crate::upsert::{PkIndexRegistry, UpsertConfig};
+
+/// The in-memory state a load into an upsert table updates: the primary-key
+/// index and the validity registry, the same ones the streaming seal updates.
+#[derive(Clone, Debug, Default)]
+pub struct LoadRegistries {
+    /// Primary-key index of every upsert table.
+    pub pk_index: PkIndexRegistry,
+    /// Validity bitmaps, the one validity store.
+    pub bitmaps: crate::bitmap_registry::BitmapRegistry,
+}
 
 /// What `.load` reads from the table's configuration, owned so the catalog lock
 /// is not held across the read and the seal.
@@ -40,6 +52,11 @@ struct TableIndexConfig {
 /// creating the table from the file's schema when it does not exist. Returns the
 /// number of rows loaded.
 ///
+/// Loading into an upsert table behaves like a streaming seal: the loaded rows
+/// enter the primary-key index, a validity bitmap is registered for the segment
+/// and the rows they overwrite (in earlier segments, the mutable tier, or earlier
+/// in the same file) are invalidated.
+///
 /// The segment id is a ULID and its commit records no Kafka offsets.
 ///
 /// # Errors
@@ -52,6 +69,7 @@ pub async fn load_file(
     source_path: &Path,
     table_name: &str,
     sink: &IcebergSink,
+    registries: &LoadRegistries,
 ) -> Result<usize> {
     if !source_path.exists() {
         bail!("File not found: {}", source_path.display());
@@ -143,7 +161,32 @@ pub async fn load_file(
     };
     let row_count = segment.row_count;
 
-    {
+    let upsert = previous
+        .as_ref()
+        .and_then(|table| table.upsert_config().cloned());
+    if let Some(upsert) = upsert {
+        let view = sink
+            .capture_committed_snapshot(table_name)
+            .await?
+            .context("committed table missing after load")?;
+        let file = view
+            .data_files
+            .iter()
+            .find(|file| file.segment_id == segment.id)
+            .context("loaded segment missing from the committed generation")?;
+        let pk_batches = view
+            .read_pk_batches(file, &upsert.primary_key_columns)
+            .await?;
+        publish_loaded_upsert(
+            catalog,
+            registries,
+            table_name,
+            &native_uuid,
+            &upsert,
+            segment,
+            &pk_batches,
+        )?;
+    } else {
         let mut cat = catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -151,6 +194,82 @@ pub async fn load_file(
     }
 
     Ok(row_count)
+}
+
+/// Publish a loaded segment of an upsert table: membership and an initial validity
+/// bitmap together, then the primary-key index entries and the invalidation of
+/// every row a loaded row overwrites. Holds the table's manager throughout, as the
+/// streaming seal does, so a concurrent upsert cannot interleave.
+fn publish_loaded_upsert(
+    catalog: &Arc<RwLock<Catalog>>,
+    registries: &LoadRegistries,
+    table_name: &str,
+    native_uuid: &str,
+    upsert: &UpsertConfig,
+    segment: SegmentMetadata,
+    pk_batches: &[RecordBatch],
+) -> Result<()> {
+    let manager = crate::upsert::shared_manager(&registries.pk_index, table_name, upsert)?;
+    let mut manager = manager
+        .lock()
+        .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
+    let segment_id = segment.id.clone();
+    // The last row of a key in the file wins; earlier ones are invalid at birth.
+    let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut initial = roaring::RoaringBitmap::new();
+    let mut doc_id = 0_u32;
+    for batch in pk_batches {
+        for row in 0..batch.num_rows() {
+            let hash = manager.hash_primary_key(batch, row)?;
+            initial.insert(doc_id);
+            if let Some(earlier) = winners.insert(hash, doc_id) {
+                initial.remove(earlier);
+            }
+            doc_id = doc_id
+                .checked_add(1)
+                .context("loaded segment row count exceeds u32::MAX")?;
+        }
+    }
+    // Every prior immutable row to be invalidated needs a bitmap; find out before
+    // anything is published.
+    for hash in winners.keys() {
+        if let Some(previous) = manager.lookup(*hash)
+            && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
+        {
+            crate::bitmap_registry::get_bitmap(&registries.bitmaps, table_name, segment_id)
+                .with_context(|| format!("prior row bitmap missing for segment '{segment_id}'"))?;
+        }
+    }
+    crate::bitmap_registry::publish_segment(
+        catalog,
+        &registries.bitmaps,
+        table_name,
+        native_uuid,
+        segment,
+        Some(initial),
+    )?;
+    for (hash, doc_id) in winners {
+        let previous = manager.add_record(
+            hash,
+            SegmentRef::Immutable {
+                segment_id: segment_id.clone(),
+            },
+            doc_id,
+        );
+        match previous.map(|previous| (previous.segment_ref, previous.doc_id)) {
+            Some((SegmentRef::Mutable(mutable), doc)) => mutable.invalidate_row_unfenced(doc)?,
+            Some((SegmentRef::Immutable { segment_id }, doc)) => {
+                crate::bitmap_registry::invalidate_row(
+                    &registries.bitmaps,
+                    table_name,
+                    &segment_id,
+                    doc,
+                )?;
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 /// Rows read from a file, ready to seal as one segment that has no source

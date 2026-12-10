@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::Result;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::file_load::load_file;
+use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_sink::IcebergSink;
 
 pub async fn handle_load(
@@ -13,8 +13,17 @@ pub async fn handle_load(
     path: &str,
     table_name: &str,
     sink: &IcebergSink,
+    registries: &LoadRegistries,
 ) -> Result<()> {
-    let row_count = load_file(catalog, data_dir, Path::new(path), table_name, sink).await?;
+    let row_count = load_file(
+        catalog,
+        data_dir,
+        Path::new(path),
+        table_name,
+        sink,
+        registries,
+    )
+    .await?;
     println!("Loaded {row_count} rows into '{table_name}' from {path}");
     Ok(())
 }
@@ -101,9 +110,16 @@ mod tests {
         let sink = local_sink(&data_dir).await;
         let catalog = indexed_catalog(&data_dir);
 
-        handle_load(&catalog, &data_dir, csv.to_str().unwrap(), "events", &sink)
-            .await
-            .unwrap();
+        handle_load(
+            &catalog,
+            &data_dir,
+            csv.to_str().unwrap(),
+            "events",
+            &sink,
+            &LoadRegistries::default(),
+        )
+        .await
+        .unwrap();
         let location = catalog
             .read()
             .unwrap()
@@ -137,9 +153,16 @@ mod tests {
         let sink = local_sink(&data_dir).await;
         let catalog = indexed_catalog(&data_dir);
 
-        handle_load(&catalog, &data_dir, csv.to_str().unwrap(), "events", &sink)
-            .await
-            .unwrap();
+        handle_load(
+            &catalog,
+            &data_dir,
+            csv.to_str().unwrap(),
+            "events",
+            &sink,
+            &LoadRegistries::default(),
+        )
+        .await
+        .unwrap();
 
         let segment = catalog
             .read()
@@ -177,9 +200,16 @@ mod tests {
         let catalog = indexed_catalog(&data_dir);
 
         assert!(
-            handle_load(&catalog, &data_dir, csv.to_str().unwrap(), "events", &sink)
-                .await
-                .is_err()
+            handle_load(
+                &catalog,
+                &data_dir,
+                csv.to_str().unwrap(),
+                "events",
+                &sink,
+                &LoadRegistries::default()
+            )
+            .await
+            .is_err()
         );
         assert!(
             sink.committed_data_files("events")
@@ -209,9 +239,16 @@ mod tests {
         let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
 
         assert!(
-            handle_load(&catalog, &data_dir, csv.to_str().unwrap(), "events", &sink)
-                .await
-                .is_err()
+            handle_load(
+                &catalog,
+                &data_dir,
+                csv.to_str().unwrap(),
+                "events",
+                &sink,
+                &LoadRegistries::default()
+            )
+            .await
+            .is_err()
         );
         assert!(catalog.read().unwrap().get_table("events").is_none());
     }
