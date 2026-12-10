@@ -307,7 +307,6 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
             "profiles",
             &profiles_schema(),
             rust_olap::table_settings::TableSettings {
-                star_tree: None,
                 upsert: Some(upsert_config()),
                 ..Default::default()
             },

@@ -198,15 +198,17 @@ Two mechanisms record sealed segments:
   every property, and then the in-memory table; `IcebergSink::update_table_config` validates a
   change, commits it as one `update_table_properties` transaction and only then applies it with
   `Catalog::apply_config`. A change that would alter the table's columns is refused (no schema
-  evolution), and a name Iceberg already holds is refused at runtime: only the startup step
+  evolution; `.transform set` changes how an existing derived column is computed, and there is
+  no `.transform clear`), and a name Iceberg already holds is refused at runtime: only the startup step
   rebuilds a table's committed state. At start the catalog is built from Iceberg alone
   (`load_catalog_from_iceberg`): each table's declared schema and settings, then its segments
   (section 7, Recovery).
-- **`catalog.json`** in the data directory: a single-writer JSON file, written atomically, that
-  still holds each segment's index hashes (`SegmentMetadata`), which the startup step keeps for
-  an entry that still describes the same committed file. Nothing in it configures a table or
-  keeps one alive: a table it holds that Iceberg does not is dropped from memory at start, with
-  one line naming it. Segment data is the Iceberg data file named by `parquet_location`.
+- **`catalog.json`** in the data directory: a single-writer JSON file, written atomically,
+  that holds each table's name, schema, native generation and segment list (`SegmentMetadata`,
+  with its index hashes), which the startup step keeps for an entry that still describes the
+  same committed file. It holds no configuration (an old file's configuration fields are
+  ignored), and it keeps no table alive: a table it holds that Iceberg does not is dropped from
+  memory at start, with one line naming it. Segment data is the Iceberg data file named by `parquet_location`.
 - **Iceberg sink** (`src/iceberg_sink.rs`, always present in a writer): each seal is a
   `fast_append` commit to an owned Iceberg table, stamped with the Kafka offset watermark and
   the segment id (idempotency key). By default the catalog is a `FileCatalog`
@@ -217,8 +219,9 @@ Two mechanisms record sealed segments:
   Iceberg REST catalog named `flaredb-owned`. Types Iceberg lacks are bridged by
   `src/iceberg_schema.rs`: millisecond timestamps are stored as microseconds and
   `Int8/Int16/UInt8/UInt16/UInt32/UInt64/Date64` as the nearest lossless Iceberg type; the
-  declared Arrow types are kept in the `flaredb.ts_units` and `flaredb.arrow_types` table
-  properties, and every read returns them.
+  whole declared Arrow schema (every column and nested type, so `Utf8View`, timezones and
+  list item names survive) is kept in the `flaredb.declared_schema` table property, and every
+  read, and every restart, returns it exactly.
 
 When an Iceberg star-tree is bound to the table's current snapshot,
 aggregate queries use a **hybrid** plan (otherwise everything is read locally): committed

@@ -5,42 +5,45 @@ use anyhow::{Context, Result};
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::IcebergSink;
 
+/// What `.transform` offers. A transform changes how an existing derived column is
+/// computed; the table's columns cannot be added or removed.
+pub const USAGE: &str = "Usage: .transform <table> set '<json_array>' | show\n\
+     A transform changes how an existing derived column is computed; it cannot add or remove columns.";
+
 pub async fn handle_transform(
     catalog: &Arc<RwLock<Catalog>>,
     sink: &IcebergSink,
     rest: &str,
 ) -> Result<()> {
     if rest.is_empty() {
-        println!("Usage: .transform <table> set '<json>' | show | clear");
+        println!("{USAGE}");
         return Ok(());
     }
 
     let Some(space_idx) = rest.find(char::is_whitespace) else {
-        println!("Usage: .transform <table> set '<json>' | show | clear");
+        println!("{USAGE}");
         return Ok(());
     };
     let table_name = rest[..space_idx].trim();
     let subcmd = rest[space_idx..].trim();
 
     if table_name.is_empty() || subcmd.is_empty() {
-        println!("Usage: .transform <table> set '<json>' | show | clear");
+        println!("{USAGE}");
         return Ok(());
     }
 
     if let Some(set_args) = subcmd.strip_prefix("set") {
         let json_config = set_args.trim();
         if json_config.is_empty() {
-            println!("Usage: .transform <table> set '<json_array>'");
+            println!("{USAGE}");
             return Ok(());
         }
         handle_transform_set(catalog, sink, table_name, json_config).await?;
     } else if subcmd == "show" {
         handle_transform_show(catalog, table_name)?;
-    } else if subcmd == "clear" {
-        handle_transform_clear(catalog, sink, table_name).await?;
     } else {
         println!("Unknown .transform subcommand: {subcmd}");
-        println!("Usage: .transform <table> set '<json>' | show | clear");
+        println!("{USAGE}");
     }
 
     Ok(())
@@ -97,16 +100,24 @@ fn handle_transform_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Re
     Ok(())
 }
 
-async fn handle_transform_clear(
-    catalog: &Arc<RwLock<Catalog>>,
-    sink: &IcebergSink,
-    table_name: &str,
-) -> Result<()> {
-    sink.update_table_config(catalog, table_name, |settings| {
-        settings.transforms = None;
-    })
-    .await?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    println!("Transform configs cleared for '{table_name}'");
-    Ok(())
+    #[test]
+    fn the_usage_offers_no_clear_and_says_columns_cannot_change() {
+        assert!(!USAGE.contains("clear"));
+        assert!(USAGE.contains("cannot add or remove columns"));
+    }
+
+    #[tokio::test]
+    async fn clear_is_an_unknown_subcommand() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = IcebergSink::open_writer_warehouse(dir.path(), None, "flaredb", None)
+            .await
+            .unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        handle_transform(&catalog, &sink, "t clear").await.unwrap();
+        assert!(sink.list_owned_tables().await.unwrap().is_empty());
+    }
 }

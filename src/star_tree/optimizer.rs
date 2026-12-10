@@ -1023,7 +1023,7 @@ impl StarTreeOptimizer {
                 provider.downcast_ref::<crate::schema_provider::BoundNativeProvider>()
         {
             let table = &bound.metadata;
-            return Ok(table.star_tree_config.as_ref().map_or_else(
+            return Ok(table.star_tree_config().map_or_else(
                 || ConfigLookup::NonStarTree {
                     is_upsert: table.upsert_config().is_some(),
                 },
@@ -1042,7 +1042,7 @@ impl StarTreeOptimizer {
             if table_meta.reader_policy().is_some() {
                 return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
             }
-            if let Some(config) = table_meta.star_tree_config.clone() {
+            if let Some(config) = table_meta.star_tree_config().cloned() {
                 let transforms = table_meta
                     .transform_configs()
                     .map(<[TransformConfig]>::to_vec);
@@ -2251,7 +2251,6 @@ mod tests {
                 &schema.clone(),
                 crate::table_settings::TableSettings {
                     star_tree: Some(config),
-                    upsert: None,
                     ..Default::default()
                 },
             )
@@ -2743,7 +2742,6 @@ mod tests {
                 &schema.clone(),
                 crate::table_settings::TableSettings {
                     star_tree: Some(config),
-                    upsert: None,
                     ..Default::default()
                 },
             )

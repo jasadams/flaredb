@@ -956,7 +956,7 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
         Box::new(|s| s.sorted_column = Some("country".to_owned())),
         Box::new(|s| s.no_dictionary_columns = Some(vec!["country".to_owned()])),
         Box::new(move |s| s.star_tree = Some(changed_star)),
-        Box::new(|s| s.transforms = Some(initial_transform(1))),
+        Box::new(|s| s.transforms = Some(initial_transform(2))),
         Box::new(|s| s.ingestion = Some(metrics_ingestion("events-v2", 2000))),
     ];
     let mut expected = metrics_settings();
@@ -969,7 +969,8 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
             .unwrap()
             .get_table("metrics")
             .unwrap()
-            .settings();
+            .settings()
+            .clone();
     }
     assert_eq!(
         expected.ingestion.as_ref().map(|i| i.topic.as_str()),
@@ -1236,4 +1237,77 @@ async fn the_catalog_file_neither_configures_a_table_nor_keeps_one_alive() {
     );
     assert!(catalog.get_table("only_in_the_file").is_none());
     assert_eq!(catalog.list_tables(), ["sales"]);
+}
+
+fn write_parquet(path: &Path, rows: &[(&str, i64)]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+        ],
+    )
+    .unwrap();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None)
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// DataFusion reads Parquet strings as `Utf8View`. A table created by the first
+/// `.load` keeps exactly that schema across a restart, so the next `.load` of the
+/// same kind of file is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (first, second) = (tmp.path().join("a.parquet"), tmp.path().join("b.parquet"));
+    write_parquet(&first, &[("a", 1), ("b", 2)]);
+    write_parquet(&second, &[("c", 3)]);
+    let (loaded_schema, _) = rust_olap::segment::read_source_batches(&first, None)
+        .await
+        .unwrap();
+    {
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+        rust_olap::file_load::load_file(
+            &catalog,
+            &data_dir,
+            &first,
+            "t",
+            &sink,
+            &rust_olap::file_load::LoadRegistries::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let restarted = restart(&data_dir).await;
+    assert_eq!(
+        restarted
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("t")
+            .unwrap()
+            .schema()
+            .fields(),
+        loaded_schema.fields(),
+        "the schema the first load declared is the schema after the restart"
+    );
+    let loaded = rust_olap::file_load::load_file(
+        &restarted.catalog,
+        &data_dir,
+        &second,
+        "t",
+        &restarted.sink,
+        &rust_olap::file_load::LoadRegistries::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded, 1);
 }

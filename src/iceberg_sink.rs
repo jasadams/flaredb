@@ -74,21 +74,15 @@ pub const PROP_KAFKA_OFFSETS: &str = "flaredb.kafka.offsets";
 pub const PROP_SEGMENT_ID: &str = "flaredb.segment_id";
 /// Snapshot-summary property carrying the schema id the segment was written with.
 pub const PROP_SCHEMA_ID: &str = "flaredb.schema_id";
-/// Iceberg **table** property recording original timestamp precision.
+/// Iceberg **table** property recording the table's declared Arrow schema, every
+/// column and nested type, as an Arrow IPC schema message in hex.
 ///
-/// Records the `FlareDB`-declared `TimeUnit` of any timestamp column whose
-/// precision Iceberg cannot store natively (millisecond or second — Iceberg has
-/// only µs/ns). Format: comma-separated `col=unit` (e.g.
-/// `event_time=ms,start_time=ms`). The Iceberg copy stores such columns as µs;
-/// every read path reconstructs the declared precision from this property and
-/// casts µs→declared so queries/`SELECT *` stay ms-visible (Pinot parity) on the
-/// writer AND a reader with no local config. µs/ns columns are
-/// omitted (they pass through unchanged). See
-/// `docs/archive/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
-pub const PROP_TS_UNITS: &str = "flaredb.ts_units";
-/// Table property recording the declared Arrow type of each column Iceberg
-/// stores as another type (`col=Type` comma list); see [`crate::iceberg_schema`].
-pub const PROP_ARROW_TYPES: &str = "flaredb.arrow_types";
+/// Iceberg stores a declared type as another (millisecond timestamps as µs, `Int16`
+/// as `int`) or hands it back changed (`Utf8View` as `Utf8`, a timestamp's `UTC`
+/// as `+00:00`, list item names); every read reconstructs the declared schema from
+/// this property, on the writer and on a reader with no local state. See
+/// [`crate::iceberg_schema`].
+pub const PROP_DECLARED_SCHEMA: &str = "flaredb.declared_schema";
 
 /// One committed Iceberg data file backing a sealed segment — the inputs a read
 /// reader needs to register it as a native-scan segment (single-copy step 2).
@@ -727,29 +721,19 @@ impl IcebergSink {
             "table '{table}' already exists in Iceberg"
         );
 
-        // Iceberg has no millisecond/second timestamp; normalize those columns to
-        // µs for the Iceberg copy and record their original units in a table
-        // property so every read reconstructs the declared (ms) precision.
-        let (normalized, ts_overrides) =
-            crate::iceberg_schema::normalize_arrow_schema_for_iceberg(arrow_schema);
-        // Likewise for the scalar types Iceberg stores as another type.
-        let (normalized, type_overrides) =
-            crate::iceberg_schema::normalize_scalar_types_for_iceberg(&normalized);
+        // Iceberg has no millisecond/second timestamp and stores some scalar types
+        // as another: write the nearest type it has and record the declared schema,
+        // so every read reconstructs it exactly.
+        let normalized = crate::iceberg_schema::normalize_scalar_types_for_iceberg(
+            &crate::iceberg_schema::normalize_arrow_schema_for_iceberg(arrow_schema),
+        );
         let schema = arrow_schema_to_schema_auto_assign_ids(&normalized)
             .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
         let mut table_props = self.reader_policy.to_properties();
-        if !ts_overrides.is_empty() {
-            table_props.insert(
-                PROP_TS_UNITS.to_owned(),
-                crate::iceberg_schema::encode_ts_units(&ts_overrides),
-            );
-        }
-        if !type_overrides.is_empty() {
-            table_props.insert(
-                PROP_ARROW_TYPES.to_owned(),
-                crate::iceberg_schema::encode_arrow_types(&type_overrides),
-            );
-        }
+        table_props.insert(
+            PROP_DECLARED_SCHEMA.to_owned(),
+            crate::iceberg_schema::encode_declared_schema(arrow_schema)?,
+        );
         table_props.extend(settings.to_properties()?);
         let creation = TableCreation::builder()
             .name(table.to_owned())
@@ -812,7 +796,7 @@ impl IcebergSink {
         let table_metadata = catalog
             .get_table(table)
             .with_context(|| format!("table '{table}' not found"))?;
-        let mut settings = table_metadata.settings();
+        let mut settings = table_metadata.settings().clone();
         change(&mut settings);
         let schema = catalog.validate_settings(table, &settings)?;
         anyhow::ensure!(
@@ -1420,7 +1404,7 @@ fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
     Ok(Arc::new(crate::iceberg_schema::declared_schema(
         &arrow,
         table.metadata().properties(),
-    )))
+    )?))
 }
 
 /// Read a committed Iceberg data file's primary-key columns (in physical row
@@ -2123,7 +2107,7 @@ mod tests {
 
     /// Iceberg timestamp precision: a table with a `Timestamp(Millisecond)` column
     /// must commit (iceberg-rust accepts only µs/ns), the Iceberg copy must store
-    /// µs, the original ms precision must be recorded in the `flaredb.ts_units`
+    /// µs, the original ms precision must be recorded in the `flaredb.declared_schema`
     /// table property, `table_arrow_schema` must reconstruct the declared **ms**
     /// schema, and the stored instant must be the ms value scaled losslessly to µs.
     /// Pre-fix this FAILS at the commit (the exact real-world bug).
@@ -2204,15 +2188,12 @@ mod tests {
             "the Iceberg copy must store µs",
         );
 
-        // The original ms precision is recorded as a table property.
-        let units = tbl
-            .metadata()
-            .properties()
-            .get(PROP_TS_UNITS)
-            .expect("ts_units property present");
+        // The declared schema, with its ms precision, is recorded as a table property.
         assert!(
-            units.contains("event_time=ms"),
-            "ts_units must record event_time=ms, got: {units}",
+            tbl.metadata()
+                .properties()
+                .contains_key(PROP_DECLARED_SCHEMA),
+            "the declared schema is recorded"
         );
 
         // `table_arrow_schema` reconstructs the declared ms schema.

@@ -1070,15 +1070,16 @@ async fn command_admission_refusals_preserve_state(brokers: &str) {
     assert!(insufficient.state.active_ingestions.is_empty());
 
     let mut unsupported = Startup::new(brokers, &[]).await;
-    {
-        let mut cat = unsupported.catalog.write().unwrap();
-        cat.create_table(
+    unsupported
+        .sink
+        .create_table(
+            &unsupported.catalog,
             "unsupported",
-            Arc::new(Schema::new(vec![Field::new("id", DataType::Binary, false)])),
+            &Schema::new(vec![Field::new("id", DataType::Binary, false)]),
+            rust_olap::table_settings::TableSettings::default(),
         )
+        .await
         .unwrap();
-        cat.save().unwrap();
-    }
     assert!(
         assert_ingest_refused(&mut unsupported, "unsupported", brokers)
             .await
@@ -1131,15 +1132,37 @@ async fn stop_command(startup: &mut Startup, table: &str) {
     )
     .await
     .unwrap();
+    assert!(
+        published_ingestion(startup, table).await.is_none(),
+        "`.stop` clears the ingestion property of '{table}' in Iceberg"
+    );
+}
+
+/// The ingestion source Iceberg holds for `table`.
+async fn published_ingestion(
+    startup: &Startup,
+    table: &str,
+) -> Option<rust_olap::ingestion::config::IngestionConfig> {
+    startup
+        .sink
+        .table_definition(table)
+        .await
+        .unwrap()
+        .1
+        .ingestion
 }
 
 async fn command_stop_reset_and_restart(startup: &mut Startup, brokers: &str) {
-    {
-        let mut cat = startup.catalog.write().unwrap();
-        cat.create_table("later", Arc::clone(&startup.schema))
-            .unwrap();
-        cat.save().unwrap();
-    }
+    startup
+        .sink
+        .create_table(
+            &startup.catalog,
+            "later",
+            &startup.schema,
+            rust_olap::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         startup
             .state
@@ -1218,6 +1241,13 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
     )
     .await
     .expect("all-source stop permits a new pool under the same allowance");
+    assert_eq!(
+        published_ingestion(startup, "events")
+            .await
+            .expect("`.ingest` writes the ingestion property to Iceberg")
+            .topic,
+        TOPIC
+    );
     assert_eq!(
         startup
             .state
@@ -1328,6 +1358,7 @@ async fn fresh_config_sources_start_as_one_pool(brokers: &str) {
         &startup.catalog,
         None,
         &startup.sink,
+        &std::collections::HashSet::new(),
     )
     .await
     .unwrap();

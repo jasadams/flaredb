@@ -372,7 +372,6 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
             "profiles",
             &profiles_schema(),
             rust_olap::table_settings::TableSettings {
-                star_tree: None,
                 upsert: Some(upsert_config()),
                 ..Default::default()
             },

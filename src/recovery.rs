@@ -219,6 +219,10 @@ pub async fn prepare_committed_state(
             catalog,
             brokers,
             &repl_state.iceberg_sink,
+            &definition_failures
+                .iter()
+                .map(|failure| failure.table.clone())
+                .collect(),
         )
         .await
     {

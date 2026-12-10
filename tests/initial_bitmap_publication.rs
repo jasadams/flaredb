@@ -72,7 +72,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     let mut catalog = Catalog::load(root.path())?;
     catalog.create_table_with_settings(
         "events",
-        &Arc::clone(&schema),
+        &schema,
         rust_olap::table_settings::TableSettings {
             star_tree: None,
             upsert: Some(UpsertConfig {

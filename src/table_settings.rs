@@ -8,12 +8,12 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::catalog::{BloomFilterColumnConfig, IngestionConfigDef};
-use crate::ingestion::config::IngestionConfig;
+use crate::catalog::BloomFilterColumnConfig;
+use crate::ingestion::config::{IngestionConfig, MessageFormat};
 use crate::ingestion::transform::TransformConfig;
 use crate::star_tree::StarTreeConfig;
 use crate::upsert::UpsertConfig;
@@ -53,6 +53,66 @@ pub struct TableSettings {
     pub ingestion: Option<IngestionConfig>,
 }
 
+/// The JSON form of a table's ingestion source in its property. Sizes and
+/// durations are stored exactly (bytes, milliseconds).
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+struct IngestionConfigDef {
+    kafka_brokers: String,
+    topic: String,
+    group_id: String,
+    max_rows_per_segment: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_segment_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_segment_bytes: Option<u64>,
+    format: String,
+}
+
+impl IngestionConfigDef {
+    fn from_config(config: &IngestionConfig) -> Result<Self> {
+        let format = match config.format {
+            MessageFormat::Json => "json".to_owned(),
+        };
+        Ok(Self {
+            kafka_brokers: config.kafka_brokers.clone(),
+            topic: config.topic.clone(),
+            group_id: config.group_id.clone(),
+            max_rows_per_segment: config.max_rows_per_segment,
+            max_segment_duration_ms: config
+                .max_segment_duration
+                .map(|d| u64::try_from(d.as_millis()))
+                .transpose()
+                .context("segment duration is too long")?,
+            max_segment_bytes: config.max_segment_bytes,
+            format,
+        })
+    }
+
+    /// `table_name` is the table the property belongs to, not stored in it.
+    fn to_config(&self, table_name: &str) -> Result<IngestionConfig> {
+        let format = match self.format.as_str() {
+            "json" => MessageFormat::Json,
+            other => bail!("unsupported ingestion format: '{other}'"),
+        };
+        let mut config = IngestionConfig::new(
+            self.kafka_brokers.clone(),
+            self.topic.clone(),
+            table_name.to_owned(),
+            self.group_id.clone(),
+        );
+        config.max_rows_per_segment = self.max_rows_per_segment;
+        config.max_segment_duration = self
+            .max_segment_duration_ms
+            .map(std::time::Duration::from_millis);
+        config.max_segment_bytes = self.max_segment_bytes;
+        config.format = format;
+        config
+            .validate()
+            .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
+        Ok(config)
+    }
+}
+
 fn encode<T: Serialize>(
     name: &'static str,
     value: Option<&T>,
@@ -77,19 +137,6 @@ fn decode<T: DeserializeOwned>(
         .transpose()
 }
 
-/// The property names, in the order they are written.
-pub const ALL_PROPERTIES: [&str; 9] = [
-    PROP_STAR_TREE_CONFIG,
-    PROP_UPSERT_CONFIG,
-    PROP_INVERTED_COLUMNS,
-    PROP_BLOOM_COLUMNS,
-    PROP_RANGE_COLUMNS,
-    PROP_SORTED_COLUMN,
-    PROP_NO_DICTIONARY_COLUMNS,
-    PROP_TRANSFORMS,
-    PROP_INGESTION,
-];
-
 impl TableSettings {
     /// Every setting's property: its JSON when configured, `None` when not.
     ///
@@ -113,6 +160,7 @@ impl TableSettings {
                 self.ingestion
                     .as_ref()
                     .map(IngestionConfigDef::from_config)
+                    .transpose()?
                     .as_ref(),
             )?,
         ])
@@ -163,8 +211,8 @@ mod tests {
             "group".to_owned(),
         );
         ingestion.max_rows_per_segment = 1234;
-        ingestion.max_segment_duration = Some(std::time::Duration::from_secs(60));
-        ingestion.max_segment_bytes = Some(8 * 1024 * 1024);
+        ingestion.max_segment_duration = Some(std::time::Duration::from_millis(1500));
+        ingestion.max_segment_bytes = Some(1_500_000);
         TableSettings {
             star_tree: Some(
                 serde_json::from_value(serde_json::json!({
@@ -216,9 +264,9 @@ mod tests {
         assert_eq!(ingestion.max_rows_per_segment, 1234);
         assert_eq!(
             ingestion.max_segment_duration,
-            Some(std::time::Duration::from_secs(60))
+            Some(std::time::Duration::from_millis(1500))
         );
-        assert_eq!(ingestion.max_segment_bytes, Some(8 * 1024 * 1024));
+        assert_eq!(ingestion.max_segment_bytes, Some(1_500_000));
     }
 
     #[test]

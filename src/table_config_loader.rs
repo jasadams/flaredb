@@ -141,6 +141,7 @@ pub async fn load_table_configs(
     catalog: &Arc<RwLock<Catalog>>,
     broker_override: Option<&str>,
     sink: &IcebergSink,
+    unreadable: &std::collections::HashSet<String>,
 ) -> Result<()> {
     let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
         .with_context(|| {
@@ -187,6 +188,16 @@ pub async fn load_table_configs(
         }
 
         let table_name = &config.table_name;
+
+        if unreadable.contains(table_name) {
+            eprintln!(
+                "Table '{table_name}' is in Iceberg but its definition cannot be read, \
+                 so its config file {} is skipped",
+                config_path.display()
+            );
+            skipped += 1;
+            continue;
+        }
 
         let exists = {
             let cat = catalog
@@ -244,7 +255,8 @@ pub async fn sync_index_config_from_file(
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
         .get_table(table_name)
         .with_context(|| format!("table '{table_name}' not found"))?
-        .settings();
+        .settings()
+        .clone();
 
     let describe = |label: &str, set: bool| {
         println!("  {} {label}", if set { "Updating" } else { "Clearing" });
@@ -462,7 +474,8 @@ mod tests {
             .unwrap()
             .get_table("cities")
             .unwrap()
-            .settings();
+            .settings()
+            .clone();
         assert_eq!(
             expected.inverted_columns,
             Some(vec!["city".to_owned(), "country".to_owned()])
@@ -671,6 +684,66 @@ mod tests {
                 .unwrap()
                 .offset(0),
             Some(41)
+        );
+    }
+
+    /// One table whose stored configuration cannot be decoded does not stop the
+    /// config files after it.
+    #[tokio::test]
+    async fn an_unreadable_table_skips_its_config_file_and_the_others_still_load() {
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        let dir = tempfile::tempdir().unwrap();
+        let sink = sink(dir.path()).await;
+        let schema = datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]);
+        sink.create_iceberg_table("a", &schema, &TableSettings::default(), "native-uuid")
+            .await
+            .unwrap();
+        let table = sink.load_owned_table("a").await.unwrap();
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set(
+                rust_olap::table_settings::PROP_INVERTED_COLUMNS.to_owned(),
+                "not json".to_owned(),
+            )
+            .apply(tx.clone())
+            .unwrap()
+            .commit(sink.catalog().as_ref())
+            .await
+            .unwrap();
+
+        let configs = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(
+                configs.path().join(format!("{name}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "tableName": name,
+                    "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].table, "a");
+        let unreadable = failures.iter().map(|f| f.table.clone()).collect();
+        load_table_configs(configs.path(), &catalog, None, &sink, &unreadable)
+            .await
+            .unwrap();
+        let held = catalog.read().unwrap();
+        assert!(held.get_table("b").is_some(), "the later file was loaded");
+        assert!(
+            held.get_table("a").is_none(),
+            "the unreadable table is not invented"
         );
     }
 }

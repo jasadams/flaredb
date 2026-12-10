@@ -2164,8 +2164,6 @@ mod tests {
             table,
             &schema,
             rust_olap::table_settings::TableSettings {
-                star_tree: None,
-                upsert: None,
                 ..Default::default()
             },
         )
@@ -2333,8 +2331,6 @@ mod tests {
                 "events",
                 &schema,
                 rust_olap::table_settings::TableSettings {
-                    star_tree: None,
-                    upsert: None,
                     ..Default::default()
                 },
             )

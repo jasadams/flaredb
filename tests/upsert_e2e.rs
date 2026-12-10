@@ -319,7 +319,7 @@ fn star_tree_and_upsert_mutual_exclusion() {
     // Case 1: Attempt to create a table with both configs at creation time.
     let result = catalog.create_table_with_settings(
         "both",
-        &Arc::clone(&schema),
+        &schema,
         rust_olap::table_settings::TableSettings {
             star_tree: Some(star_tree.clone()),
             upsert: Some(upsert.clone()),
@@ -340,9 +340,8 @@ fn star_tree_and_upsert_mutual_exclusion() {
     catalog
         .create_table_with_settings(
             "upsert_table",
-            &Arc::clone(&schema),
+            &schema,
             rust_olap::table_settings::TableSettings {
-                star_tree: None,
                 upsert: Some(upsert.clone()),
                 ..Default::default()
             },
@@ -364,10 +363,9 @@ fn star_tree_and_upsert_mutual_exclusion() {
     catalog
         .create_table_with_settings(
             "star_tree_table",
-            &Arc::clone(&schema),
+            &schema,
             rust_olap::table_settings::TableSettings {
                 star_tree: Some(star_tree),
-                upsert: None,
                 ..Default::default()
             },
         )
@@ -657,9 +655,8 @@ fn upsert_config_persists_across_catalog_reload() {
         catalog
             .create_table_with_settings(
                 "profiles",
-                &Arc::clone(&schema),
+                &schema,
                 rust_olap::table_settings::TableSettings {
-                    star_tree: None,
                     upsert: Some(config.clone()),
                     ..Default::default()
                 },
@@ -719,7 +716,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.create_table_with_settings(
             table_name,
-            &Arc::clone(&schema),
+            &schema,
             rust_olap::table_settings::TableSettings {
                 star_tree: None,
                 upsert: Some(UpsertConfig {
@@ -1028,7 +1025,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         let mut cat = catalog.write().expect("catalog write lock");
         cat.create_table_with_settings(
             table_name,
-            &Arc::clone(&schema),
+            &schema,
             rust_olap::table_settings::TableSettings {
                 star_tree: None,
                 upsert: Some(UpsertConfig {
