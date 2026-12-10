@@ -297,7 +297,6 @@ impl Startup {
             self.data.path(),
             &self.catalog,
             &self.state,
-            &self.recovery,
         )
         .await
         .unwrap();
@@ -684,6 +683,105 @@ async fn the_repl_entry_points_keep_an_unavailable_table_refused() {
     startup.assert_refused_without_consumption();
 }
 
+/// Dropping an Unavailable table forgets the mark: the name can be created
+/// again, queried, and have ingestion started, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_unavailable_table_can_be_created_again() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 20, vec![20]).await;
+    startup.delete_committed_file("events").await;
+    startup.recover_committed().await;
+    startup.assert_refused_without_consumption();
+
+    // A server's catalog and writer gate carry the sink's reader policy; a drop
+    // needs both.
+    let policy = rust_olap::read_lifetime::ReaderPolicy::production_defaults(
+        "reader-v1-30000-3600000".to_owned(),
+    )
+    .unwrap();
+    startup
+        .catalog
+        .write()
+        .unwrap()
+        .set_reader_policy(&policy)
+        .unwrap();
+    rust_olap::reader_retirement::install_writer_gate(
+        startup.data.path(),
+        policy.clone(),
+        true,
+        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
+            data_dir: startup.data.path().to_owned(),
+            policy: policy.clone(),
+            owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
+                sink: Arc::clone(&startup.sink),
+                policy,
+            }),
+        }),
+    )
+    .unwrap();
+    crate::repl::commands::table::handle_drop(
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        None,
+        &startup.sink,
+        &startup.state.recovery,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        None
+    );
+    startup
+        .catalog
+        .write()
+        .unwrap()
+        .create_table("events", Arc::clone(&startup.schema))
+        .unwrap();
+
+    let schema = rust_olap::schema_provider::OlapSchema::new(
+        Arc::clone(&startup.catalog),
+        Arc::new(InvertedIndexCache::new(0)),
+        Arc::new(BloomFilterCache::new(0)),
+        None,
+        Arc::new(ParquetMetadataCache::new(0)),
+    )
+    .with_recovery_registry(Arc::clone(&startup.recovery));
+    let ctx = SessionContext::new_with_config(
+        rust_olap::default_session_config().with_extension(Arc::clone(&startup.sink)),
+    );
+    ctx.catalog("datafusion")
+        .unwrap()
+        .register_schema("public", Arc::new(schema))
+        .unwrap();
+    let query = rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
+        .await
+        .unwrap();
+    let rows = query.collect("SELECT * FROM events").await.unwrap();
+    assert!(rows.iter().all(|batch| batch.num_rows() == 0));
+
+    let config = IngestionConfig::new(
+        "127.0.0.1:1".to_owned(),
+        TOPIC.to_owned(),
+        "events".to_owned(),
+        "recreated".to_owned(),
+    );
+    let error = start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap_err();
+    assert!(
+        !format!("{error:#}").contains("unavailable"),
+        "not refused as unavailable: {error:#}"
+    );
+}
+
 /// A table that `--load-tables` registers, whose commits Iceberg already holds
 /// (the catalog file never heard of it), is rebuilt from them before anything is
 /// served, and its ingestion resumes one past the committed offset.
@@ -717,7 +815,6 @@ async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
         startup.data.path(),
         &startup.catalog,
         &startup.state,
-        &startup.recovery,
     )
     .await
     .unwrap();

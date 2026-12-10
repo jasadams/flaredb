@@ -1157,6 +1157,7 @@ async fn apply_production_retirement(
                 "events",
                 Some(&cache),
                 &sink,
+                &rust_olap::health::new_recovery_registry(),
             )
             .await
             .unwrap();

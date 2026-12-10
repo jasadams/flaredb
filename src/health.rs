@@ -121,6 +121,18 @@ pub fn mark(
     Ok(())
 }
 
+/// Forget everything recorded about a table (it was dropped).
+///
+/// # Errors
+/// Returns an error if the registry `RwLock` is poisoned.
+pub fn remove(registry: &RecoveryRegistry, table: &str) -> anyhow::Result<()> {
+    registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("recovery registry lock poisoned: {e}"))?
+        .remove(table);
+    Ok(())
+}
+
 /// Mark a table's recovery status only when the registry has none for it,
 /// preserving an explicit earlier status.
 ///

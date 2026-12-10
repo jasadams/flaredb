@@ -207,14 +207,13 @@ pub async fn prepare_committed_state(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
-    recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
     if let Some(dir) = config_dir
         && let Err(e) = crate::table_config_loader::load_table_configs(dir, catalog, brokers)
     {
         crate::record_startup_error(&repl_state.task_health, "table-config-loader", &e);
     }
-    recover_committed_tables(data_dir, catalog, repl_state, recovery).await
+    recover_committed_tables(data_dir, catalog, repl_state).await
 }
 
 /// Rebuild every table's committed state from Iceberg before any query is served
@@ -228,8 +227,8 @@ pub async fn recover_committed_tables(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
-    recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
+    let recovery = &repl_state.recovery;
     let failures = rust_olap::committed_recovery::recover_committed_tables(
         data_dir,
         catalog,

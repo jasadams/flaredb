@@ -284,7 +284,6 @@ async fn main() -> Result<()> {
         &data_dir,
         &catalog_arc,
         &repl_state,
-        &recovery_registry,
     )
     .await?;
 

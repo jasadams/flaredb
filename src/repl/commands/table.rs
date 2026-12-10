@@ -59,6 +59,7 @@ pub async fn handle_drop(
     table_name: &str,
     decoded_column_cache: Option<&rust_olap::column_cache::DecodedColumnCache>,
     sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
+    recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
     let locations = rust_olap::storage_drop::drop_table(
         Arc::clone(catalog),
@@ -73,6 +74,9 @@ pub async fn handle_drop(
         }
     }
 
+    // The name may be created again: nothing recorded about the dropped table
+    // (an Unavailable mark and its cause) applies to the new one.
+    rust_olap::health::remove(recovery, table_name)?;
     println!("Dropped table '{table_name}'");
     Ok(())
 }
@@ -211,7 +215,15 @@ mod lifetime_drop_tests {
             )
             .await?,
         );
-        handle_drop(&catalog, root.path(), "legacy", None, &sink).await?;
+        handle_drop(
+            &catalog,
+            root.path(),
+            "legacy",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert!(catalog.read().unwrap().get_table("legacy").is_none());
         assert!(!root.path().join("tables/legacy").exists());
         let restarted = Arc::new(RwLock::new(Catalog::load(root.path())?));
@@ -251,7 +263,15 @@ mod lifetime_drop_tests {
             .unwrap()
             .table_uuid()
             .to_owned();
-        handle_drop(&catalog, root.path(), "hot", None, &sink).await?;
+        handle_drop(
+            &catalog,
+            root.path(),
+            "hot",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert!(catalog.read().unwrap().get_table("hot").is_none());
         assert!(
             root.path()
@@ -288,9 +308,25 @@ mod lifetime_drop_tests {
         std::fs::write(&csv, "id\n7\n")?;
         let load = || rust_olap::file_load::load_file(&catalog, root.path(), &csv, "hot", &sink);
 
-        handle_drop(&catalog, root.path(), "hot", None, &sink).await?;
+        handle_drop(
+            &catalog,
+            root.path(),
+            "hot",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert_eq!(load().await?, 1);
-        handle_drop(&catalog, root.path(), "hot", None, &sink).await?;
+        handle_drop(
+            &catalog,
+            root.path(),
+            "hot",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert_eq!(load().await?, 1, "the same name loads again after a drop");
         assert_eq!(
             catalog
@@ -319,9 +355,16 @@ mod lifetime_drop_tests {
         std::fs::remove_file(root.path().join("catalog.json"))?;
         std::fs::create_dir(root.path().join("catalog.json"))?;
         assert!(
-            handle_drop(&catalog, root.path(), "hot", None, &sink)
-                .await
-                .is_err()
+            handle_drop(
+                &catalog,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             catalog
@@ -607,7 +650,15 @@ mod lifetime_drop_tests {
         let dropped_sink = sink.clone();
         let dropped_root = root.path().to_owned();
         let dropping = tokio::spawn(async move {
-            handle_drop(&dropped_native, &dropped_root, "hot", None, &dropped_sink).await
+            handle_drop(
+                &dropped_native,
+                &dropped_root,
+                "hot",
+                None,
+                &dropped_sink,
+                &rust_olap::health::new_recovery_registry(),
+            )
+            .await
         });
         fault.entered.notified().await;
         let sealing_sink = sink.clone();
@@ -681,9 +732,16 @@ mod lifetime_drop_tests {
             .lose_response
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
-            handle_drop(&native, root.path(), "hot", None, &sink)
-                .await
-                .is_err()
+            handle_drop(
+                &native,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
         );
         assert!(native.read().unwrap().get_table("hot").is_none());
         assert_eq!(
@@ -710,9 +768,16 @@ mod lifetime_drop_tests {
         std::fs::remove_file(root.path().join("catalog.json"))?;
         std::fs::create_dir(root.path().join("catalog.json"))?;
         assert!(
-            handle_drop(&native, root.path(), "hot", None, &sink)
-                .await
-                .is_err()
+            handle_drop(
+                &native,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(fault.drops.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(

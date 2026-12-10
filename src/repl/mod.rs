@@ -340,6 +340,7 @@ async fn handle_input(
             table_name,
             repl_state.decoded_column_cache.as_deref(),
             &repl_state.iceberg_sink,
+            &repl_state.recovery,
         )
         .await?;
         return Ok(false);

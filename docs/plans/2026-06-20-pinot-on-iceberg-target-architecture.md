@@ -140,7 +140,7 @@ in manifests; heavy derived blobs go to Puffin-style sidecars.
 | Segment data in S3 | `tables/{t}/{ulid}/data.parquet`, versioned on compaction (FLA-117) | Iceberg-managed data files + manifests |
 | Indexes | local-only sidecars (`startree.idx`/`inverted.idx`/`range_*.idx`/`valid_docs.bitmap`); bloom embedded in Parquet | typed Puffin-style blobs in a separate index store, snapshot-bound via `IndexCatalog` |
 | Index→data binding | implicit (same local dir) | explicit, snapshot-id + data-file-path |
-| Mutable tier | native, Kafka offsets in the Iceberg snapshot summary (resume = watermark + 1) | unchanged, but offset watermark also stamped into Iceberg snapshot summary |
+| Mutable tier | native, Kafka offsets in the Iceberg snapshot summary (resume = watermark + 1) | unchanged |
 | Multi-binary | unsupported (local catalog clobbers) | stateless compute over shared Iceberg + index store; local disk = cache |
 | Foreign Parquet/Iceberg | not supported | first-class: point at a catalog, query, index in place |
 | Provenance | implicit owned-only | collapsed; owned = subset of foreign |
