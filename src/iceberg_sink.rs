@@ -1401,10 +1401,9 @@ async fn committed_files_in_table(
 
 fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
     let arrow: ArrowSchema = table.metadata().current_schema().as_ref().try_into()?;
-    Ok(Arc::new(crate::iceberg_schema::declared_schema(
-        &arrow,
-        table.metadata().properties(),
-    )?))
+    let declared = crate::iceberg_schema::declared_schema(&arrow, table.metadata().properties())
+        .with_context(|| format!("owned table '{}'", table.identifier().name()))?;
+    Ok(Arc::new(declared))
 }
 
 /// Read a committed Iceberg data file's primary-key columns (in physical row

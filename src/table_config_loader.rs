@@ -762,4 +762,62 @@ mod tests {
             "the unreadable table is not invented"
         );
     }
+
+    /// A table created before `flaredb.declared_schema` existed is a load
+    /// failure naming it, and is not installed.
+    #[tokio::test]
+    async fn a_flaredb_table_without_a_declared_schema_is_a_load_failure() {
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog as _, CatalogBuilder, NamespaceIdent, TableCreation};
+        let dir = tempfile::tempdir().unwrap();
+        let memory = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+            .load(
+                "owned",
+                std::collections::HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    dir.path().join("warehouse").to_str().unwrap().to_owned(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::new("flaredb".to_owned());
+        memory
+            .create_namespace(&namespace, std::collections::HashMap::new())
+            .await
+            .unwrap();
+        let schema = iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(
+            &datafusion::arrow::datatypes::Schema::new(vec![
+                datafusion::arrow::datatypes::Field::new(
+                    "id",
+                    datafusion::arrow::datatypes::DataType::Int64,
+                    false,
+                ),
+            ]),
+        )
+        .unwrap();
+        memory
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("old".to_owned())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let sink = IcebergSink::with_catalog(Arc::new(memory), "flaredb");
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].table, "old");
+        let message = format!("{:#}", failures[0].error);
+        assert!(
+            message.contains("'old'") && message.contains("recreate it"),
+            "{message}"
+        );
+        assert!(catalog.read().unwrap().get_table("old").is_none());
+    }
 }

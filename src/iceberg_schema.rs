@@ -141,17 +141,21 @@ fn decode_declared_schema(encoded: &str) -> Result<ArrowSchema> {
 /// A table `FlareDB` created records its declared schema in the
 /// `flaredb.declared_schema` property; every column then has exactly the declared
 /// type, nested types included, with the field metadata (Iceberg field ids) of the
-/// Iceberg-derived field. A table without the property (a foreign table) is
-/// returned as Iceberg declares it.
+/// Iceberg-derived field.
 ///
 /// # Errors
-/// The property does not decode, or describes other columns than the table has.
+/// The property is missing (a table created before it existed must be recreated:
+/// Iceberg alone would hand back other types), does not decode, or describes
+/// other columns than the table has.
 pub fn declared_schema<S: std::hash::BuildHasher>(
     schema: &ArrowSchema,
     properties: &HashMap<String, String, S>,
 ) -> Result<ArrowSchema> {
     let Some(encoded) = properties.get(crate::iceberg_sink::PROP_DECLARED_SCHEMA) else {
-        return Ok(schema.clone());
+        anyhow::bail!(
+            "the table was created before {}; recreate it",
+            crate::iceberg_sink::PROP_DECLARED_SCHEMA
+        );
     };
     let declared = decode_declared_schema(encoded)?;
     anyhow::ensure!(
@@ -180,6 +184,22 @@ pub fn declared_schema<S: std::hash::BuildHasher>(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(ArrowSchema::new(fields).with_metadata(schema.metadata().clone()))
+}
+
+/// [`declared_schema`] for a table that may not be `FlareDB`'s own: a foreign
+/// Iceberg table has no recorded schema and is returned as Iceberg declares it.
+///
+/// # Errors
+/// As [`declared_schema`], when the property is present.
+pub fn declared_schema_if_recorded<S: std::hash::BuildHasher>(
+    schema: &ArrowSchema,
+    properties: &HashMap<String, String, S>,
+) -> Result<ArrowSchema> {
+    if properties.contains_key(crate::iceberg_sink::PROP_DECLARED_SCHEMA) {
+        declared_schema(schema, properties)
+    } else {
+        Ok(schema.clone())
+    }
 }
 
 /// Cast a batch column-wise to `target`, preserving `target` exactly.
@@ -306,9 +326,14 @@ mod tests {
     }
 
     #[test]
-    fn a_table_without_the_property_is_returned_as_iceberg_declares_it() {
+    fn a_flaredb_table_without_the_property_is_an_error_a_foreign_one_passes_through() {
         let schema = ArrowSchema::new(vec![tsfield("t", TimeUnit::Microsecond)]);
-        assert_eq!(declared_schema(&schema, &HashMap::new()).unwrap(), schema);
+        let error = declared_schema(&schema, &HashMap::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("recreate it"), "{error:#}");
+        assert_eq!(
+            declared_schema_if_recorded(&schema, &HashMap::new()).unwrap(),
+            schema
+        );
     }
 
     #[test]
