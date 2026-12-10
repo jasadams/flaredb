@@ -72,6 +72,11 @@ async fn native_cached_source_rejects_expired_original_token_before_io() -> Resu
         Arc::clone(&schema),
         vec![Arc::new(ParquetSegment::new(
             directory.path().to_path_buf(),
+            directory
+                .path()
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             schema,
             None,
             None,

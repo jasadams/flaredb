@@ -147,10 +147,7 @@ async fn flush_segment_to_s3(
     )
     .await;
 
-    let parquet_location = meta
-        .parquet_location
-        .clone()
-        .expect("S3-backed flush must record a parquet_location");
+    let parquet_location = meta.parquet_location.clone();
     let segment_id = meta.id.clone();
     let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
 
@@ -341,9 +338,7 @@ async fn http_startup_reports_occupied_listener() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve HTTP address");
     let address = occupied.local_addr().expect("occupied address");
     let tmp = TempDir::new().expect("HTTP catalog directory");
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(tmp.path()).expect("HTTP catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
     let state = health_state(SessionContext::new(), catalog);
     let error = http_api::start_http_server(address, state)
         .await
@@ -411,7 +406,7 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
     // other tests running in the same process.
     let config = s3_config("fla108-concurrent-bucket");
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps = bitmap_registry::new_bitmap_registry();
 
     // ── Create the two tables ──
@@ -434,7 +429,6 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
         .expect("create profiles");
         cat.create_table("events", events_schema())
             .expect("create events");
-        cat.save().expect("save");
     }
 
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
@@ -607,9 +601,8 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
         handles.push(tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 {
-                    let cat = catalog.write().expect("catalog write");
-                    // A cheap save touches the same write lock flush takes.
-                    cat.save().expect("save");
+                    let _write_lock = catalog.write().expect("catalog write");
+                    // Holding the write lock contends with the lock flush takes.
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -771,7 +764,7 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
     // segment keys live under tables/<table>/... and are deleted at the end.
     let table = format!("fla108_real_{}", unique_suffix());
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps = bitmap_registry::new_bitmap_registry();
     {
         let mut cat = catalog.write().expect("catalog write");
@@ -790,7 +783,6 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
             },
         )
         .expect("create table");
-        cat.save().expect("save");
     }
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
         "user_id".to_owned(),
@@ -880,7 +872,6 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
             },
         )
         .expect("create single-seg table");
-        cat.save().expect("save");
     }
     let single_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
         "user_id".to_owned(),

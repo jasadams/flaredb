@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::index_state::SidecarKind;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::star_tree::StarTreeConfig;
 pub async fn handle_index(
@@ -109,10 +110,7 @@ pub async fn handle_index_set(
             .iter()
             .filter_map(|seg| {
                 if !is_rebuild
-                    && seg
-                        .index_config_hash
-                        .as_ref()
-                        .is_some_and(|h| h == &config_hash)
+                    && seg.indexes.config_hash(SidecarKind::StarTree) == Some(config_hash.as_str())
                 {
                     return None;
                 }
@@ -169,7 +167,7 @@ async fn handle_index_drop(
         let ids = table_meta
             .segments()
             .iter()
-            .filter(|seg| seg.index_config_hash.is_some())
+            .filter(|seg| seg.indexes.star_tree.is_some())
             .map(|seg| seg.id.clone())
             .collect::<Vec<String>>();
         drop(cat);
@@ -225,7 +223,7 @@ fn handle_index_status(
     let indexed_segments = table_meta
         .segments()
         .iter()
-        .filter(|seg| seg.index_config_hash.as_deref() == Some(config_hash.as_str()))
+        .filter(|seg| seg.indexes.config_hash(SidecarKind::StarTree) == Some(config_hash.as_str()))
         .count();
 
     drop(cat);

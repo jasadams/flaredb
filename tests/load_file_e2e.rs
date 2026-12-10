@@ -22,7 +22,7 @@ async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree()
         assert_eq!(segments.len(), 1);
         segments[0].clone()
     };
-    let location = segment.parquet_location.as_deref().expect("a data file");
+    let location = segment.parquet_location.as_str();
     assert!(
         std::path::Path::new(location).is_file(),
         "the segment's data file is the Iceberg data file: {location}"
@@ -47,7 +47,13 @@ async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree()
     assert!(!segment_dir.join("data.parquet").exists());
     assert!(!data_dir.join("tables/t/data.parquet").exists());
     assert!(segment_dir.join("startree.idx").exists());
-    assert!(segment.index_config_hash.is_some() && segment.index_size_bytes.is_some());
+    assert!(
+        segment
+            .indexes
+            .star_tree
+            .as_ref()
+            .is_some_and(|state| state.size_bytes.is_some())
+    );
 
     // A covered GROUP BY uses the index; no indexer ran in this test.
     harness

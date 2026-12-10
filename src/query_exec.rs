@@ -1687,9 +1687,6 @@ impl SegmentQueryPlanner {
             .catalog
             .read()
             .map_err(|error| DataFusionError::Execution(format!("catalog poisoned: {error}")))?;
-        catalog
-            .ensure_publication_ready()
-            .map_err(|error| DataFusionError::External(error.into()))?;
         let table = catalog
             .get_table(name)
             .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
@@ -2497,7 +2494,7 @@ impl SegmentQueryPlanner {
                         cached.matches_catalog_file(
                             segment.row_count,
                             segment.size_bytes,
-                            segment.parquet_location.as_deref(),
+                            segment.parquet_location.as_str(),
                         )
                     })
             })
@@ -2540,7 +2537,7 @@ impl SegmentQueryPlanner {
                 cached.matches_catalog_file(
                     seg.row_count,
                     seg.size_bytes,
-                    seg.parquet_location.as_deref(),
+                    seg.parquet_location.as_str(),
                 )
             }) {
                 continue;
@@ -2552,13 +2549,7 @@ impl SegmentQueryPlanner {
                 "segment cache miss — creating lazy-loaded segment"
             );
             let mut ps = self.create_cached_segment(table_name, seg, table_schema, index_inputs)?;
-            let local_path = seg.local_parquet_path(
-                &catalog
-                    .data_dir()
-                    .join("tables")
-                    .join(table_name)
-                    .join(&seg.id),
-            );
+            let local_path = seg.local_parquet_path();
             if let Some(lease) = local_path
                 .as_ref()
                 .and_then(|path| self.admission_leases.get(path))
@@ -2638,11 +2629,7 @@ impl SegmentQueryPlanner {
         // so query_via_scan_async can register the object store on its
         // ephemeral SessionContext. Fail early if the config is missing —
         // a late failure at query time produces a confusing error message.
-        let ps = if seg
-            .parquet_location
-            .as_deref()
-            .is_some_and(|location| location.starts_with("s3://"))
-        {
+        let ps = if seg.parquet_location.starts_with("s3://") {
             let osc = self.object_store_config.as_ref().ok_or_else(|| {
                 DataFusionError::Plan(format!(
                     "segment '{}' in table '{table_name}' has a remote parquet_location \
@@ -3674,7 +3661,7 @@ mod tests {
 
         // Create a catalog with one table and one segment.
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-        let mut catalog = Catalog::load(&data_dir).expect("should load empty catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table("test_table", Arc::clone(&schema))
             .expect("should create table");
@@ -3685,33 +3672,34 @@ mod tests {
                     id: "seg_001".to_owned(),
                     row_count: 3,
                     size_bytes: 100,
-                    created_at: chrono::Utc::now(),
-                    index_config_hash: None,
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    inverted_index_hash: None,
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
+                    parquet_location: data_dir
+                        .join("tables/test_table/seg_001/data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    indexes: Default::default(),
                 },
             )
             .expect("should add segment");
-        catalog.save().expect("should save catalog");
 
         // Write a valid parquet file in the segment directory.
         let seg_dir = data_dir.join("tables").join("test_table").join("seg_001");
         crate::test_utils::write_valid_parquet(&seg_dir.join("data.parquet"));
 
-        // Create the planner with a fresh catalog load.
-        let catalog = Arc::new(std::sync::RwLock::new(
-            Catalog::load(&data_dir).expect("should reload catalog"),
-        ));
+        // Create the planner over the catalog.
+        let catalog = Arc::new(std::sync::RwLock::new(catalog));
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        let planner =
-            SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None, sink);
+        let planner = SegmentQueryPlanner::new(
+            catalog,
+            data_dir.clone(),
+            index_cache,
+            None,
+            None,
+            None,
+            sink,
+        );
 
         // Verify cache starts empty.
         assert!(
@@ -3724,14 +3712,11 @@ mod tests {
             id: "seg_001".to_owned(),
             row_count: 3,
             size_bytes: 100,
-            created_at: chrono::Utc::now(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: data_dir
+                .join("tables/test_table/seg_001/data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            indexes: Default::default(),
         }];
         let test_index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> =
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty());
@@ -3780,9 +3765,9 @@ mod tests {
     /// probing. The helper only reads `self.data_dir`, so the caches/catalog are
     /// inert here — an empty catalog and zero-byte caches suffice.
     fn planner_at(data_dir: std::path::PathBuf) -> (tempfile::TempDir, SegmentQueryPlanner) {
-        let catalog = Arc::new(std::sync::RwLock::new(
-            crate::catalog::Catalog::load(&data_dir).expect("load empty catalog"),
-        ));
+        let catalog = Arc::new(std::sync::RwLock::new(crate::catalog::Catalog::new(
+            &data_dir,
+        )));
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(1024));
         let (sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
         (
@@ -3796,15 +3781,9 @@ mod tests {
             id: id.to_owned(),
             row_count: 1,
             size_bytes: 1,
-            created_at: chrono::Utc::now(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
             // Single-copy committed segment: data lives in Iceberg (S3 URL).
-            parquet_location: Some("s3://warehouse/wh/events/data-0.parquet".to_owned()),
+            parquet_location: "s3://warehouse/wh/events/data-0.parquet".to_owned(),
+            indexes: Default::default(),
         }
     }
 
@@ -3823,7 +3802,7 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let mut metadata = seg_meta("committed");
-        metadata.parquet_location = Some(physical.to_string_lossy().into_owned());
+        metadata.parquet_location = physical.to_string_lossy().into_owned();
         metadata.row_count = 2;
         metadata.size_bytes = std::fs::metadata(&physical).unwrap().len();
         let (_sink_dir, mut planner) = planner_at(directory.path().to_path_buf());
@@ -4299,7 +4278,7 @@ mod tests {
         write_inverted_count_fixture(&directory, Arc::clone(&schema), vec!["b", "a", "b", "a"]);
         let inverted = Arc::new(crate::index_cache::InvertedIndexCache::new(1 << 20));
         let make = |rows, validity| {
-            Arc::new(ParquetSegment::with_index_cache(
+            Arc::new(ParquetSegment::with_index_cache_and_location(
                 directory.clone(),
                 Arc::clone(&schema),
                 None,
@@ -4309,6 +4288,11 @@ mod tests {
                 Some(Arc::clone(&inverted)),
                 None,
                 None,
+                directory
+                    .join("data.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
+                std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
             ))
         };
         let request = AggregationRequest {
@@ -4411,6 +4395,12 @@ mod tests {
         let sealed = Arc::new(
             crate::parquet_segment::ParquetSegment::new(
                 temporary.path().join("sealed"),
+                temporary
+                    .path()
+                    .join("sealed")
+                    .join("data.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
                 raw_table_schema(),
                 None,
                 None,

@@ -92,7 +92,6 @@ pub fn publish_segment(
     let mut catalog = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-    catalog.ensure_publication_ready()?;
     anyhow::ensure!(
         catalog
             .get_table(table_name)
@@ -113,11 +112,7 @@ pub fn publish_segment(
                 && existing.size_bytes == meta.size_bytes,
             "segment publication replay conflicts with committed physical identity"
         );
-        let result = catalog
-            .save()
-            .context("failed to save replayed segment catalog");
-        drop(catalog);
-        return result;
+        return Ok(());
     }
     let mut registry = initial_bitmap
         .as_ref()
@@ -131,19 +126,6 @@ pub fn publish_segment(
     catalog
         .add_segment(table_name, meta)
         .context("failed to add segment to catalog")?;
-    if let Err(error) = catalog.save() {
-        if error.is::<crate::catalog::CatalogPublicationUncertain>() {
-            if let (Some(registry), Some(bitmap)) = (&mut registry, initial_bitmap) {
-                registry
-                    .entry(table_name.to_owned())
-                    .or_default()
-                    .insert(segment_id, Arc::new(RwLock::new(bitmap)));
-            }
-            return Err(error);
-        }
-        catalog.remove_segment(table_name, &segment_id)?;
-        return Err(error).context("failed to publish segment catalog");
-    }
     if let (Some(registry), Some(bitmap)) = (&mut registry, initial_bitmap) {
         registry
             .entry(table_name.to_owned())

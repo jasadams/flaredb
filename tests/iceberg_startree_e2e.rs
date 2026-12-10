@@ -582,10 +582,9 @@ struct Engine {
 
 impl Engine {
     fn build(env: &IcebergTestEnv) -> Self {
-        let catalog = Arc::new(RwLock::new(
-            rust_olap::catalog::Catalog::load(Path::new(tempfile::tempdir().expect("tmp").path()))
-                .expect("owned catalog"),
-        ));
+        let catalog = Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(Path::new(
+            tempfile::tempdir().expect("tmp").path(),
+        ))));
         let registry = Arc::new(IcebergStarTreeRegistry::new());
         let s3 = Arc::new(env.object_store_config.clone());
         // Index store = FlareDB's own bucket/prefix. For the test we reuse the

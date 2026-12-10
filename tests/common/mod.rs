@@ -737,7 +737,6 @@ impl HarnessBuilder {
             })
             .await
             .expect("restore star-tree config");
-            catalog.read().unwrap().save().expect("save catalog");
         }
 
         // Register a live mutable segment when requested, mirroring a table
@@ -935,7 +934,7 @@ pub async fn build_star_tree_for_sealed_segment(
         .segments()
         .iter()
         .find(|segment| segment.id == segment_id)
-        .and_then(|segment| segment.parquet_location.clone())
+        .map(|segment| segment.parquet_location.clone())
         .expect("sealed segment with a data file in the catalog");
     let batches =
         datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
@@ -1190,7 +1189,7 @@ pub fn harness_reader_policy() -> rust_olap::read_lifetime::ReaderPolicy {
 /// queries carries the sink's reader policy on its tables, as the server's
 /// catalog does; the others plan through the plain session, which has none.
 pub fn new_harness_catalog(data_dir: &Path, managed: bool) -> Arc<RwLock<Catalog>> {
-    let mut catalog = Catalog::load(data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(data_dir);
     if managed {
         catalog
             .set_reader_policy(&harness_reader_policy())
@@ -1412,14 +1411,8 @@ pub async fn put_native_s3_segment(
         id: segment_id.clone(),
         row_count: batch.num_rows(),
         size_bytes,
-        created_at: chrono::Utc::now(),
-        index_config_hash: None,
-        index_size_bytes: None,
-        indexed_at: None,
-        inverted_index_hash: None,
-        bloom_filter_hash: None,
-        range_index_hash: None,
-        parquet_location: Some(config.segment_url(table, &segment_id)),
+        parquet_location: config.segment_url(table, &segment_id),
+        indexes: Default::default(),
     }
 }
 
@@ -1533,11 +1526,6 @@ pub async fn build_sealed_fixture(
             .expect("add segment");
         segments.push(meta);
     }
-    catalog
-        .read()
-        .expect("catalog read")
-        .save()
-        .expect("save catalog");
     let mut mutable_segment = None;
     let mut mutable_list = None;
     let mutable_registry = hot_rows.map(|rows| {
@@ -1753,7 +1741,6 @@ pub async fn build_s3_plan_harness(
     {
         let mut cat = catalog.write().expect("catalog write");
         cat.add_segment(table, meta).expect("add segment");
-        cat.save().expect("save catalog");
     }
 
     let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();

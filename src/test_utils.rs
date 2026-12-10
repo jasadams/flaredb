@@ -360,12 +360,7 @@ pub fn segment_dir(
 /// # Panics
 /// If the segment records no data file.
 pub fn sealed_data_file(metadata: &crate::catalog::SegmentMetadata) -> std::path::PathBuf {
-    std::path::PathBuf::from(
-        metadata
-            .parquet_location
-            .as_deref()
-            .expect("a sealed segment records its data file"),
-    )
+    std::path::PathBuf::from(metadata.parquet_location.as_str())
 }
 
 /// A [`ParquetSegment`](crate::parquet_segment::ParquetSegment) over a sealed

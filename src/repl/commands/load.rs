@@ -62,7 +62,7 @@ mod tests {
     /// A table with every index kind configured, as `.create`, `.index`,
     /// `.inverted` and `.bloom` leave it.
     async fn indexed_catalog(data_dir: &Path, sink: &IcebergSink) -> Arc<RwLock<Catalog>> {
-        let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).expect("load catalog")));
+        let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int64, true),
             Field::new("name", DataType::Utf8, true),
@@ -136,16 +136,13 @@ mod tests {
             .unwrap()
             .segments()[0]
             .parquet_location
-            .clone()
-            .expect("the data file");
+            .clone();
         let before = std::fs::read(&location).unwrap();
         drop(catalog);
         drop(sink);
 
         // Restart: reopen the data directory and look for index recovery work.
-        let reopened = Arc::new(RwLock::new(
-            Catalog::load(&data_dir).expect("reopen catalog"),
-        ));
+        let reopened = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         let restarted_sink = local_sink(&data_dir).await;
         rust_olap::committed_recovery::load_catalog_from_iceberg(&reopened, &restarted_sink)
             .await
@@ -196,7 +193,7 @@ mod tests {
         );
         let files = sink.committed_data_files("events").await.unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(Some(&files[0].url), segment.parquet_location.as_ref());
+        assert_eq!(files[0].url, segment.parquet_location);
         let table = sink.load_owned_table("events").await.unwrap();
         assert_eq!(table.metadata().snapshots().count(), 1, "one commit");
         let segment_dir = data_dir.join("tables/events").join(&segment.id);
@@ -253,7 +250,7 @@ mod tests {
         let csv = dir.path().join("empty.csv");
         std::fs::write(&csv, "id,name\n").unwrap();
         let sink = local_sink(&data_dir).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
         assert!(
             handle_load(
@@ -329,7 +326,7 @@ mod tests {
         std::fs::create_dir_all(folder.join("day=1")).unwrap();
         write_parquet(&folder.join("day=1/part-9.parquet"), &[99], "z");
         let sink = local_sink(&data_dir).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         Folder {
             _dir: dir,
             data_dir,

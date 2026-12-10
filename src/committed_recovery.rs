@@ -6,9 +6,10 @@
 //! Before any query is served, each table's in-memory segment list is rebuilt
 //! from the Iceberg snapshot the writer's sink holds: one entry per committed
 //! data file, in commit order. For an upsert table the primary-key index and the
-//! validity bitmaps are rebuilt from the same files. Nothing is read from the
-//! segment list on disk except the index hashes of an entry that still describes
-//! the same committed file.
+//! validity bitmaps are rebuilt from the same files. The only local state read is
+//! each segment's `indexes.json`, and only while it still describes the same
+//! committed file; the startup index plan (`recovery.rs`) rebuilds any recorded index
+//! whose file is gone.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -16,11 +17,12 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 
-use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+use crate::catalog::{Catalog, SegmentMetadata};
 use crate::iceberg_sink::{CommittedDataFile, CommittedSnapshot, IcebergSink};
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
+use crate::index_state::{INDEXES_FILENAME, IndexRecord, SegmentIndexes};
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
@@ -52,16 +54,14 @@ pub struct TableRecoveryFailure {
 /// What the catalog holds for one table that the committed state is checked
 /// against.
 struct TableInputs {
-    existing: Vec<SegmentMetadata>,
     upsert: Option<UpsertConfig>,
-    bloom: Option<Vec<BloomFilterColumnConfig>>,
 }
 
 /// Make the in-memory catalog hold exactly the tables Iceberg holds.
 ///
 /// Each table gets the schema and settings its Iceberg table declares. A table
-/// the catalog file holds that Iceberg does not is dropped
-/// from memory, one line each naming it. A table whose definition cannot be read
+/// the catalog holds that Iceberg does not is dropped from memory, one line each
+/// naming it. A table whose definition cannot be read
 /// is not installed and is returned in the failures.
 ///
 /// # Errors
@@ -75,11 +75,11 @@ pub async fn load_catalog_from_iceberg(
     let mut installed = HashSet::new();
     for name in &names {
         let loaded = async {
-            let (schema, settings) = sink.table_definition(name).await?;
+            let (schema, settings, uuid) = sink.table_definition_with_uuid(name).await?;
             catalog
                 .write()
                 .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-                .install_iceberg_table(name, schema, settings)
+                .install_iceberg_table(name, schema, settings, &uuid)
         }
         .await;
         match loaded {
@@ -98,7 +98,9 @@ pub async fn load_catalog_from_iceberg(
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
         .retain_tables(&installed)?;
     for name in removed.iter().filter(|name| !held.contains(*name)) {
-        eprintln!("Table '{name}' is in the catalog file but not in Iceberg, so it is not loaded");
+        eprintln!(
+            "Table '{name}' is in the catalog but not in Iceberg, so it is dropped from memory"
+        );
     }
     Ok(failures)
 }
@@ -109,7 +111,7 @@ pub async fn load_catalog_from_iceberg(
 /// returned in the failures; the other tables are unaffected.
 ///
 /// # Errors
-/// The catalog cannot be read or saved.
+/// The catalog cannot be read.
 pub async fn recover_committed_tables(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -125,8 +127,7 @@ pub async fn recover_committed_tables(
     let mut failures = Vec::new();
     for name in names {
         if let Err(error) = recover_table(data_dir, catalog, targets, &name).await {
-            // What the catalog file says about this table's segments is not
-            // known to be true, so it serves none.
+            // What this table's segments are is not known, so it serves none.
             catalog
                 .write()
                 .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
@@ -134,11 +135,6 @@ pub async fn recover_committed_tables(
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }
-    catalog
-        .write()
-        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-        .save()
-        .context("failed to persist the committed catalog")?;
     Ok(failures)
 }
 
@@ -155,23 +151,26 @@ async fn recover_table(
     let table_dir = data_dir.join("tables").join(table);
     let mut segments = Vec::with_capacity(files.len());
     for file in files {
-        let existing = inputs
-            .existing
-            .iter()
-            .find(|segment| segment.id == file.segment_id);
-        segments.push(match existing {
-            Some(existing) if describes(existing, file)? => {
-                let mut kept = existing.clone();
-                kept.size_bytes = file.size_bytes;
-                kept
+        let segment_dir = table_dir.join(&file.segment_id);
+        let indexes = match IndexRecord::read(&segment_dir)? {
+            Some(record)
+                if record.parquet_location == file.url
+                    && u64::try_from(record.row_count)? == file.record_count =>
+            {
+                record.indexes
             }
             _ => {
-                retire_sidecars(targets, &table_dir.join(&file.segment_id))?;
-                let view = committed
-                    .as_ref()
-                    .context("committed data files without a committed snapshot")?;
-                bind_new_file(view, file, inputs.bloom.as_deref()).await?
+                retire_sidecars(targets, &segment_dir)?;
+                SegmentIndexes::default()
             }
+        };
+        segments.push(SegmentMetadata {
+            id: file.segment_id.clone(),
+            row_count: usize::try_from(file.record_count)
+                .context("committed row count exceeds usize")?,
+            size_bytes: file.size_bytes,
+            parquet_location: file.url.clone(),
+            indexes,
         });
     }
     remove_uncommitted_segment_dirs(&table_dir, files)?;
@@ -196,55 +195,10 @@ fn table_inputs(catalog: &Arc<RwLock<Catalog>>, table: &str) -> Result<TableInpu
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
     let metadata = catalog.get_table(table).context("recovery table missing")?;
     let inputs = TableInputs {
-        existing: metadata.segments().to_vec(),
         upsert: metadata.upsert_config().cloned(),
-        bloom: metadata.bloom_filter_columns().map(<[_]>::to_vec),
     };
     drop(catalog);
     Ok(inputs)
-}
-
-/// Whether a catalog entry still describes `file`, so its index hashes are valid.
-fn describes(segment: &SegmentMetadata, file: &CommittedDataFile) -> Result<bool> {
-    Ok(
-        segment.parquet_location.as_deref() == Some(file.url.as_str())
-            && u64::try_from(segment.row_count)? == file.record_count,
-    )
-}
-
-/// An entry for a committed file the catalog does not describe (it crashed
-/// between the commit and the catalog write, or describes another file). The
-/// sidecar indexes are rebuilt from the file; the bloom filters are inside it
-/// and are recorded as the file carries them.
-async fn bind_new_file(
-    view: &CommittedSnapshot,
-    file: &CommittedDataFile,
-    bloom: Option<&[BloomFilterColumnConfig]>,
-) -> Result<SegmentMetadata> {
-    let bloom_filter_hash = match bloom {
-        Some(configs) if !configs.is_empty() => {
-            let carried = view.bloom_filter_columns(file).await?;
-            configs
-                .iter()
-                .all(|config| carried.contains(&config.column))
-                .then(|| crate::catalog::compute_bloom_filter_hash(configs))
-        }
-        _ => None,
-    };
-    Ok(SegmentMetadata {
-        id: file.segment_id.clone(),
-        row_count: usize::try_from(file.record_count)
-            .context("committed row count exceeds usize")?,
-        size_bytes: file.size_bytes,
-        created_at: chrono::Utc::now(),
-        index_config_hash: None,
-        index_size_bytes: None,
-        indexed_at: None,
-        inverted_index_hash: None,
-        bloom_filter_hash,
-        range_index_hash: None,
-        parquet_location: Some(file.url.clone()),
-    })
 }
 
 /// Remove the index files of a segment directory that belonged to another
@@ -256,7 +210,9 @@ fn retire_sidecars(targets: RecoveryTargets<'_>, segment_dir: &Path) -> Result<(
     for entry in std::fs::read_dir(segment_dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|extension| extension == "idx")
-            || path.file_name().is_some_and(|name| name == "data.parquet")
+            || path
+                .file_name()
+                .is_some_and(|name| name == "data.parquet" || name == INDEXES_FILENAME)
         {
             targets.parquet_metadata_cache.invalidate(&path);
             targets.star_tree_cache.invalidate(&path);

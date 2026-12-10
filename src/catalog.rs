@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::index_state::{IndexRecord, IndexState, SegmentIndexes, SidecarKind};
 use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::transform::{TransformConfig, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
@@ -61,29 +61,6 @@ pub fn compute_inverted_index_hash(columns: &[String]) -> String {
     sha256_hex(canonical.as_bytes())
 }
 
-/// Compute a deterministic SHA-256 hash of bloom filter column configs.
-///
-/// Sorts configs by column name, then serializes each to a stable string
-/// representation. Returns the full 64-char hex digest.
-pub fn compute_bloom_filter_hash(configs: &[BloomFilterColumnConfig]) -> String {
-    let mut sorted: Vec<&BloomFilterColumnConfig> = configs.iter().collect();
-    sorted.sort_by(|a, b| a.column.cmp(&b.column));
-
-    // Build a canonical string: "col=fpp=ndv;col=fpp=ndv;..."
-    let canonical = sorted
-        .iter()
-        .map(|c| {
-            c.ndv.map_or_else(
-                || format!("{}={:.10}", c.column, c.fpp),
-                |ndv| format!("{}={:.10}={ndv}", c.column, c.fpp),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-
-    sha256_hex(canonical.as_bytes())
-}
-
 /// Compute a deterministic SHA-256 hash of a range index column list.
 ///
 /// Sorts the column names to produce a stable hash regardless of the order
@@ -111,8 +88,8 @@ fn sha256_hex(data: &[u8]) -> String {
 
 /// Serializable representation of a single Arrow field.
 ///
-/// Arrow's `Field` / `DataType` don't implement serde traits, so we use this
-/// intermediate struct for JSON persistence. `data_type` is stored as a custom
+/// Arrow's `Field` / `DataType` don't implement serde traits, so the table config
+/// files use this intermediate struct. `data_type` is stored as a custom
 /// string representation that handles both simple types (via `DataType::Display`)
 /// and compound types like `List(name:inner_type:nullable)`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,24 +98,6 @@ pub struct FieldDef {
     #[serde(alias = "type")]
     pub data_type: String,
     pub nullable: bool,
-}
-
-/// Convert an Arrow `DataType` to a string representation that round-trips.
-///
-/// Simple types use Arrow's `Display` (e.g. `"Int64"`, `"Utf8"`).
-/// `List` types use a custom format: `List(field_name:inner_type:nullable)`
-/// since Arrow's `Display` for List produces a debug-like format that cannot
-/// be parsed back via `FromStr`.
-fn data_type_to_string(dt: &DataType) -> String {
-    match dt {
-        DataType::List(field) => format!(
-            "List({}:{}:{})",
-            field.name(),
-            data_type_to_string(field.data_type()),
-            field.is_nullable()
-        ),
-        _ => dt.to_string(),
-    }
 }
 
 /// Parse a data type string back into an Arrow `DataType`.
@@ -168,60 +127,10 @@ pub fn data_type_from_string(s: &str) -> Result<DataType> {
 }
 
 impl FieldDef {
-    fn from_arrow_field(field: &Field) -> Self {
-        Self {
-            name: field.name().clone(),
-            data_type: data_type_to_string(field.data_type()),
-            nullable: field.is_nullable(),
-        }
-    }
-
     pub fn to_arrow_field(&self) -> Result<Field> {
         let dt = data_type_from_string(&self.data_type)?;
         Ok(Field::new(&self.name, dt, self.nullable))
     }
-}
-
-/// Serializable representation of an Arrow schema (ordered list of fields).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct SchemaDef {
-    fields: Vec<FieldDef>,
-}
-
-impl SchemaDef {
-    fn from_arrow_schema(schema: &Schema) -> Self {
-        Self {
-            fields: schema
-                .fields()
-                .iter()
-                .map(|f| FieldDef::from_arrow_field(f))
-                .collect(),
-        }
-    }
-
-    fn to_arrow_schema(&self) -> Result<SchemaRef> {
-        let fields: Vec<Field> = self
-            .fields
-            .iter()
-            .map(FieldDef::to_arrow_field)
-            .collect::<Result<_>>()?;
-        Ok(Arc::new(Schema::new(fields)))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Serde-friendly table metadata (what gets persisted in catalog.json)
-// ---------------------------------------------------------------------------
-
-/// Serializable representation of table metadata for JSON persistence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TableMetadataDef {
-    #[serde(default = "new_table_uuid")]
-    table_uuid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
-    schema: SchemaDef,
-    segments: Vec<SegmentMetadata>,
 }
 
 // ---------------------------------------------------------------------------
@@ -229,56 +138,29 @@ struct TableMetadataDef {
 // ---------------------------------------------------------------------------
 
 /// Metadata for a single immutable segment within a table.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentMetadata {
-    /// Segment identifier. Deterministic IDs use the format
-    /// `{table_name}__p{partition}__o{latest_offset}` (from the ingestion
-    /// pipeline). Legacy segments may still carry ULID-based IDs.
+    /// Segment identifier. Streaming segments use
+    /// `{table_name}__p{partition}__o{latest_offset}`; `.load` segments a ULID.
     pub id: String,
     /// Number of rows in this segment's Parquet file.
     pub row_count: usize,
     /// Size of the Parquet file in bytes.
     pub size_bytes: u64,
-    /// When this segment was created.
-    pub created_at: DateTime<Utc>,
-    /// Hash of the star-tree index config used to build this segment's index.
-    /// Used to detect when the config has changed and re-indexing is needed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_config_hash: Option<String>,
-    /// Size of the star-tree index file for this segment, in bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_size_bytes: Option<u64>,
-    /// When the star-tree index was last built for this segment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub indexed_at: Option<DateTime<Utc>>,
-    /// Hash of the inverted index column config used to build this segment's
-    /// inverted index. Used to detect config changes that require a rebuild.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inverted_index_hash: Option<String>,
-    /// Hash of the bloom filter column config used to write this segment's
-    /// Parquet with bloom filters. Used to detect config changes that require
-    /// a Parquet rewrite.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bloom_filter_hash: Option<String>,
-    /// Hash of the range index column config used to build this segment's
-    /// range index. Used to detect config changes that require a rebuild.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub range_index_hash: Option<String>,
-    /// Object-store URL for the Parquet file (e.g. `s3://bucket/tables/…`).
-    ///
-    /// `None` means the file lives at the canonical local path
-    /// `{data_dir}/tables/{table}/{segment_id}/data.parquet` (backward
-    /// compatible with all existing segments).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parquet_location: Option<String>,
+    /// Where the committed Parquet file lives: an `s3://` URL or a local path.
+    pub parquet_location: String,
+    /// The sidecar indexes built for this segment. Kept beside the index files in
+    /// `indexes.json`; see [`crate::index_state`].
+    pub indexes: SegmentIndexes,
 }
 
 impl SegmentMetadata {
-    pub(crate) fn local_parquet_path(&self, segment_dir: &Path) -> Option<PathBuf> {
-        match self.parquet_location.as_deref() {
-            Some(location) if location.starts_with("s3://") => None,
-            Some(location) => Some(PathBuf::from(location)),
-            None => Some(segment_dir.join("data.parquet")),
+    /// The local Parquet file, or `None` when the file lives in object storage.
+    pub(crate) fn local_parquet_path(&self) -> Option<PathBuf> {
+        if self.parquet_location.starts_with("s3://") {
+            None
+        } else {
+            Some(PathBuf::from(&self.parquet_location))
         }
     }
 }
@@ -286,7 +168,7 @@ impl SegmentMetadata {
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
-    // Runtime publication identity; intentionally absent from TableMetadataDef.
+    // Runtime publication identity: in memory only, never stored.
     publication_revision: u64,
     table_uuid: String,
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
@@ -388,15 +270,6 @@ impl TableMetadata {
     pub fn no_dictionary_columns(&self) -> Option<&[String]> {
         self.settings.no_dictionary_columns.as_deref()
     }
-}
-
-/// On-disk catalog format: version marker plus tables map.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CatalogFile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
-    version: u32,
-    tables: HashMap<String, TableMetadataDef>,
 }
 
 /// `schema` without the columns `transforms` derive.
@@ -507,29 +380,16 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
     base_schema_without(&table.schema, table.settings.transforms.as_deref())
 }
 
-/// Publication may have reached disk; callers must retain physical generations.
-#[derive(Debug)]
-pub struct CatalogPublicationUncertain(String);
-impl std::fmt::Display for CatalogPublicationUncertain {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "catalog publication quarantined: {}; inspect catalog.publication-intent before reconciliation",
-            self.0
-        )
-    }
-}
-impl std::error::Error for CatalogPublicationUncertain {}
-
 /// In-memory catalog that tracks all tables and their segments.
 ///
-/// Persisted as `catalog.json` in the data directory. All mutations must be
-/// followed by a `save()` call to persist changes.
+/// Nothing in it is persisted by the catalog itself. Startup fills it from Iceberg
+/// (the tables, their settings and their committed segments); the only local
+/// state is each segment's `indexes.json`, written by [`Self::set_segment_index`]
+/// and by the seal.
 #[derive(Debug)]
 pub struct Catalog {
     // Independent scalar in read-view Catalogs; readers compare their table stamp only.
     publication_allocator: u64,
-    publication_uncertain: std::sync::atomic::AtomicBool,
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     tables: HashMap<String, TableMetadata>,
     data_dir: PathBuf,
@@ -540,10 +400,9 @@ pub(crate) fn new_table_uuid() -> String {
 }
 
 impl Catalog {
-    pub(crate) fn empty(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path) -> Self {
         Self {
             publication_allocator: 0,
-            publication_uncertain: std::sync::atomic::AtomicBool::new(false),
             reader_policy: None,
             tables: HashMap::new(),
             data_dir: data_dir.to_path_buf(),
@@ -585,19 +444,12 @@ impl Catalog {
         self.tables.insert(name, table);
         Ok(())
     }
+    /// Install the reader policy the server started with, and stamp it on every
+    /// table. Startup does this before any table is loaded; each table's own policy
+    /// is checked against its Iceberg properties when it loads
+    /// ([`crate::iceberg_sink::IcebergSink::table_definition`]).
     pub fn set_reader_policy(&mut self, policy: &crate::read_lifetime::ReaderPolicy) -> Result<()> {
         policy.validate()?;
-        if let Some(previous) = &self.reader_policy {
-            anyhow::ensure!(previous == policy, "reader policy cannot be hot edited");
-        }
-        for table in self.tables.values() {
-            if let Some(previous) = &table.reader_policy {
-                anyhow::ensure!(
-                    previous == policy,
-                    "reader policy cannot be hot edited; use coordinated rollout"
-                );
-            }
-        }
         let base = self
             .tables
             .values()
@@ -617,187 +469,6 @@ impl Catalog {
         self.reader_policy = Some(policy.clone());
         Ok(())
     }
-    /// Load the catalog from `{data_dir}/catalog.json`.
-    ///
-    /// If the file does not exist, returns an empty catalog.
-    /// If the file exists but is malformed, returns an error.
-    pub fn load(data_dir: &Path) -> Result<Self> {
-        anyhow::ensure!(
-            !data_dir.join("catalog.publication-intent").try_exists()?,
-            "catalog publication quarantined; inspect catalog.publication-intent before reconciliation"
-        );
-        let catalog_path = data_dir.join("catalog.json");
-
-        if !catalog_path.exists() {
-            return Ok(Self {
-                publication_allocator: 0,
-                publication_uncertain: std::sync::atomic::AtomicBool::new(false),
-                reader_policy: None,
-                tables: HashMap::new(),
-                data_dir: data_dir.to_path_buf(),
-            });
-        }
-
-        let contents = std::fs::read_to_string(&catalog_path)
-            .with_context(|| format!("failed to read catalog file: {}", catalog_path.display()))?;
-
-        let catalog_file: CatalogFile = serde_json::from_str(&contents)
-            .with_context(|| format!("failed to parse catalog file: {}", catalog_path.display()))?;
-
-        let mut tables = HashMap::with_capacity(catalog_file.tables.len());
-        for (name, def) in catalog_file.tables {
-            let schema = def
-                .schema
-                .to_arrow_schema()
-                .with_context(|| format!("failed to deserialize schema for table '{name}'"))?;
-            tables.insert(
-                name,
-                TableMetadata {
-                    publication_revision: 0,
-                    table_uuid: def.table_uuid,
-                    reader_policy: def.reader_policy,
-                    schema,
-                    segments: def.segments,
-                    settings: TableSettings::default(),
-                },
-            );
-        }
-
-        let catalog = Self {
-            publication_allocator: 0,
-            publication_uncertain: std::sync::atomic::AtomicBool::new(false),
-            reader_policy: catalog_file.reader_policy,
-            tables,
-            data_dir: data_dir.to_path_buf(),
-        };
-
-        Ok(catalog)
-    }
-
-    /// Save the catalog to `{data_dir}/catalog.json` atomically.
-    ///
-    /// Writes to a temporary file in the same directory, then renames it into
-    /// place. This ensures readers always see a complete file.
-    pub fn ensure_publication_ready(&self) -> Result<()> {
-        anyhow::ensure!(
-            !self
-                .publication_uncertain
-                .load(std::sync::atomic::Ordering::Acquire)
-                && !self
-                    .data_dir
-                    .join("catalog.publication-intent")
-                    .try_exists()?,
-            "catalog publication quarantined; inspect catalog.publication-intent before reconciliation"
-        );
-        Ok(())
-    }
-
-    pub fn save(&self) -> Result<()> {
-        self.save_with_directory_sync(|| std::fs::File::open(&self.data_dir)?.sync_all())
-    }
-
-    fn serialize_catalog(&self) -> Result<String> {
-        let mut table_defs = HashMap::with_capacity(self.tables.len());
-        for (name, meta) in &self.tables {
-            // Persist the base schema (without derived columns) so that the
-            // on-disk format is always backward-compatible.  The full schema is
-            // recomputed from base + transform_configs at load time.
-            let schema_to_save = base_schema_for(meta);
-
-            table_defs.insert(
-                name.clone(),
-                TableMetadataDef {
-                    table_uuid: meta.table_uuid.clone(),
-                    reader_policy: meta.reader_policy.clone(),
-                    schema: SchemaDef::from_arrow_schema(&schema_to_save),
-                    segments: meta.segments.clone(),
-                },
-            );
-        }
-
-        let catalog_file = CatalogFile {
-            reader_policy: self.reader_policy.clone(),
-            version: 1,
-            tables: table_defs,
-        };
-
-        serde_json::to_string_pretty(&catalog_file).context("failed to serialize catalog")
-    }
-
-    fn save_with_directory_sync(
-        &self,
-        mut sync: impl FnMut() -> std::io::Result<()>,
-    ) -> Result<()> {
-        self.ensure_publication_ready()?;
-        let catalog_path = self.data_dir.join("catalog.json");
-        let temp_path = self.data_dir.join("catalog.json.tmp");
-
-        let json = self.serialize_catalog()?;
-
-        std::fs::write(&temp_path, &json).with_context(|| {
-            format!("failed to write temp catalog file: {}", temp_path.display())
-        })?;
-
-        std::fs::File::open(&temp_path)?
-            .sync_all()
-            .context("failed to sync catalog before publication")?;
-
-        let prior = match std::fs::read(&catalog_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("capture prior durable catalog"),
-        };
-        let intent = self.data_dir.join("catalog.publication-intent");
-        let intent_bytes = serde_json::to_vec(&prior)?;
-        let intent_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&intent)?;
-        std::io::Write::write_all(&mut &intent_file, &intent_bytes)?;
-        intent_file.sync_all()?;
-        std::fs::File::open(&self.data_dir)?.sync_all()?;
-        let publication = std::fs::rename(&temp_path, &catalog_path).and_then(|()| sync());
-        if let Err(publication_error) = publication {
-            let restoration = (|| -> std::io::Result<()> {
-                if let Some(prior) = &prior {
-                    std::fs::write(&temp_path, prior)?;
-                    std::fs::File::open(&temp_path)?.sync_all()?;
-                    std::fs::rename(&temp_path, &catalog_path)?;
-                } else {
-                    match std::fs::remove_file(&catalog_path) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                sync()
-            })();
-            if let Err(restoration_error) = restoration {
-                self.publication_uncertain
-                    .store(true, std::sync::atomic::Ordering::Release);
-                return Err(CatalogPublicationUncertain(format!(
-                    "publish: {publication_error}; restore: {restoration_error}"
-                ))
-                .into());
-            }
-            if let Err(error) = std::fs::remove_file(&intent).and_then(|()| sync()) {
-                tracing::warn!(%error, "prior catalog restored; publication intent cleanup requires reconciliation");
-            }
-            return Err(publication_error)
-                .context("catalog publication failed; prior durable state restored");
-        }
-        if let Err(error) = std::fs::remove_file(&intent).and_then(|()| sync()) {
-            self.publication_uncertain
-                .store(true, std::sync::atomic::Ordering::Release);
-            return Err(CatalogPublicationUncertain(format!(
-                "published catalog intent cleanup: {error}"
-            ))
-            .into());
-        }
-
-        Ok(())
-    }
-
     /// Create a new table with the given name and schema.
     ///
     /// Returns an error if a table with the same name already exists.
@@ -906,8 +577,9 @@ impl Catalog {
     }
 
     /// Install a table as Iceberg describes it: its declared schema (derived
-    /// columns included) and its settings. A table the catalog already holds keeps
-    /// its segments and identity; a table it does not hold starts with none.
+    /// columns included), its settings and its identity, the Iceberg table's own
+    /// UUID, which is the same after every restart. A table the catalog already
+    /// holds keeps its segments; a table it does not hold starts with none.
     ///
     /// # Errors
     /// A setting is invalid for the declared schema.
@@ -916,6 +588,7 @@ impl Catalog {
         name: &str,
         declared_schema: SchemaRef,
         settings: TableSettings,
+        table_uuid: &str,
     ) -> Result<()> {
         let base = base_schema_without(&declared_schema, settings.transforms.as_deref());
         let validated = runtime_schema(name, &base, &settings)?;
@@ -932,9 +605,10 @@ impl Catalog {
             let table = self.table_for_mutation(name)?;
             table.schema = declared_schema;
             table.settings = settings;
+            table_uuid.clone_into(&mut table.table_uuid);
             return Ok(());
         }
-        self.insert_new_table(name, declared_schema, settings, &new_table_uuid())
+        self.insert_new_table(name, declared_schema, settings, table_uuid)
     }
 
     /// Remove every table whose name is not in `kept`; returns the removed names.
@@ -1092,117 +766,40 @@ impl Catalog {
         }
     }
 
-    /// Update the index metadata for a specific segment after building its
-    /// star-tree index.
+    /// Record that `segment_id` has (`Some`) or no longer has (`None`) the index
+    /// of `kind`, in the segment's `indexes.json` and in memory.
     ///
-    /// Sets the `index_config_hash`, `index_size_bytes`, and `indexed_at`
-    /// fields on the segment. Returns an error if the table or segment does
-    /// not exist.
-    pub fn update_segment_index(
+    /// The file is written first; nothing changes in memory if that fails.
+    ///
+    /// # Errors
+    /// The table or segment does not exist, or `indexes.json` cannot be written.
+    pub fn set_segment_index(
         &mut self,
         table_name: &str,
         segment_id: &str,
-        config_hash: &str,
-        size_bytes: u64,
-        indexed_at: DateTime<Utc>,
+        kind: SidecarKind,
+        state: Option<IndexState>,
     ) -> Result<()> {
+        let segment_dir = self
+            .data_dir
+            .join("tables")
+            .join(table_name)
+            .join(segment_id);
         let table = self.table_for_mutation(table_name)?;
-
         let segment = table
             .segments
             .iter_mut()
             .find(|s| s.id == segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
-
-        segment.index_config_hash = Some(config_hash.to_owned());
-        segment.index_size_bytes = Some(size_bytes);
-        segment.indexed_at = Some(indexed_at);
-        Ok(())
-    }
-
-    /// Clear the index metadata for a specific segment (e.g. when the index is
-    /// deleted or needs to be rebuilt).
-    ///
-    /// Resets `index_config_hash`, `index_size_bytes`, and `indexed_at` to
-    /// `None`. Returns an error if the table or segment does not exist.
-    pub fn clear_segment_index(&mut self, table_name: &str, segment_id: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-
-        let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
-            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
-
-        segment.index_config_hash = None;
-        segment.index_size_bytes = None;
-        segment.indexed_at = None;
-        Ok(())
-    }
-
-    /// Update the inverted index hash for a specific segment after building
-    /// its inverted index in the background.
-    ///
-    /// Returns an error if the table or segment does not exist.
-    pub fn update_segment_inverted_index(
-        &mut self,
-        table_name: &str,
-        segment_id: &str,
-        hash: &str,
-    ) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-
-        let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
-            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
-
-        segment.inverted_index_hash = Some(hash.to_owned());
-        Ok(())
-    }
-
-    /// Update the bloom filter hash for a specific segment after rewriting
-    /// its Parquet with bloom filter properties in the background.
-    ///
-    /// Returns an error if the table or segment does not exist.
-    pub fn update_segment_bloom_filter(
-        &mut self,
-        table_name: &str,
-        segment_id: &str,
-        hash: &str,
-    ) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-
-        let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
-            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
-
-        segment.bloom_filter_hash = Some(hash.to_owned());
-        Ok(())
-    }
-
-    /// Update the range index hash for a specific segment after building
-    /// its range index in the background.
-    ///
-    /// Returns an error if the table or segment does not exist.
-    pub fn update_segment_range_index(
-        &mut self,
-        table_name: &str,
-        segment_id: &str,
-        hash: &str,
-    ) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-
-        let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
-            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
-
-        segment.range_index_hash = Some(hash.to_owned());
+        let mut indexes = segment.indexes.clone();
+        indexes.set(kind, state);
+        IndexRecord {
+            parquet_location: segment.parquet_location.clone(),
+            row_count: segment.row_count,
+            indexes: indexes.clone(),
+        }
+        .write(&segment_dir)?;
+        segment.indexes = indexes;
         Ok(())
     }
 
@@ -1235,8 +832,6 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation};
-    use crate::test_utils::write_valid_parquet;
-    use chrono::TimeZone;
     use tempfile::TempDir;
 
     #[test]
@@ -1248,7 +843,7 @@ mod tests {
             Field::new("name", DataType::Utf8, false),
             Field::new("count", DataType::Int32, false),
         ]));
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", schema).unwrap();
         for column in ["name", "count"] {
             let error = catalog
@@ -1285,7 +880,7 @@ mod tests {
             datafusion::arrow::datatypes::DataType::Int64,
             false,
         )]));
-        let mut live = Catalog::load(directory.path()).unwrap();
+        let mut live = Catalog::new(directory.path());
         live.create_table("items", schema.clone()).unwrap();
         live.create_table("profiles", schema).unwrap();
         let incoming = live.get_table("items").unwrap().clone();
@@ -1297,7 +892,7 @@ mod tests {
             item_revision
         );
         let allocator = live.publication_allocator;
-        let mut shadow = Catalog::empty(directory.path());
+        let mut shadow = Catalog::new(directory.path());
         shadow
             .insert_table_snapshot("items".into(), incoming)
             .unwrap();
@@ -1316,7 +911,7 @@ mod tests {
     fn publication_revision_stale_empty_restore_cannot_reuse_removed_stamp() {
         let directory = tempfile::tempdir().unwrap();
         let schema = Arc::new(Schema::empty());
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", schema.clone()).unwrap();
         let stale = catalog.get_table("items").unwrap().clone();
         catalog
@@ -1343,7 +938,7 @@ mod tests {
     #[test]
     fn publication_revision_overflow_leaves_allocator_and_tables_unchanged() {
         let directory = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog
             .create_table("items", Arc::new(Schema::empty()))
             .unwrap();
@@ -1371,7 +966,7 @@ mod tests {
     #[test]
     fn publication_revision_reader_policy_range_failure_is_atomic() {
         let directory = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog
             .create_table("items", Arc::new(Schema::empty()))
             .unwrap();
@@ -1395,82 +990,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn directory_sync_failure_restores_prior_durable_catalog() {
-        let directory = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
-        catalog.create_table("old", test_schema()).unwrap();
-        catalog.save().unwrap();
-        let prior = std::fs::read(directory.path().join("catalog.json")).unwrap();
-        catalog.create_table("new", test_schema()).unwrap();
-        let mut calls = 0;
-        let error = catalog
-            .save_with_directory_sync(|| {
-                calls += 1;
-                if calls == 1 {
-                    Err(std::io::Error::other("injected post-rename sync failure"))
-                } else {
-                    std::fs::File::open(directory.path())?.sync_all()
-                }
-            })
-            .unwrap_err();
-        assert!(!error.is::<CatalogPublicationUncertain>());
-        assert_eq!(
-            std::fs::read(directory.path().join("catalog.json")).unwrap(),
-            prior
-        );
-        let restored = Catalog::load(directory.path()).unwrap();
-        assert!(restored.get_table("old").is_some());
-        assert!(restored.get_table("new").is_none());
-    }
-
-    #[test]
-    fn failed_restoration_quarantines_publication_and_restart() {
-        let directory = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
-        catalog.create_table("old", test_schema()).unwrap();
-        catalog.save().unwrap();
-        catalog.create_table("new", test_schema()).unwrap();
-        let error = catalog
-            .save_with_directory_sync(|| Err(std::io::Error::other("injected sync failure")))
-            .unwrap_err();
-        assert!(
-            error
-                .context("caller context")
-                .is::<CatalogPublicationUncertain>()
-        );
-        assert!(directory.path().join("catalog.publication-intent").exists());
-        assert!(catalog.ensure_publication_ready().is_err());
-        assert!(catalog.save().is_err());
-        assert!(Catalog::load(directory.path()).is_err());
-    }
-
-    #[test]
-    fn failed_first_publication_restores_durable_absence() {
-        let directory = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
-        catalog.create_table("new", test_schema()).unwrap();
-        let mut calls = 0;
-        let error = catalog
-            .save_with_directory_sync(|| {
-                calls += 1;
-                if calls == 1 {
-                    Err(std::io::Error::other("injected first-save sync failure"))
-                } else {
-                    std::fs::File::open(directory.path())?.sync_all()
-                }
-            })
-            .unwrap_err();
-        assert!(!error.is::<CatalogPublicationUncertain>());
-        assert!(!directory.path().join("catalog.json").exists());
-        assert!(
-            Catalog::load(directory.path())
-                .unwrap()
-                .list_tables()
-                .is_empty()
-        );
-    }
-
     /// Helper: create a simple Arrow schema for testing.
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -1486,215 +1005,9 @@ mod tests {
             id: id.to_owned(),
             row_count: 1000,
             size_bytes: 50_000,
-            created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: format!("/data/tables/t/{id}/data.parquet"),
+            indexes: SegmentIndexes::default(),
         }
-    }
-
-    // -- FieldDef / SchemaDef round-trip tests --
-
-    #[test]
-    fn field_def_round_trips_simple_types() {
-        let types = vec![
-            DataType::Boolean,
-            DataType::Int8,
-            DataType::Int16,
-            DataType::Int32,
-            DataType::Int64,
-            DataType::UInt8,
-            DataType::UInt16,
-            DataType::UInt32,
-            DataType::UInt64,
-            DataType::Float32,
-            DataType::Float64,
-            DataType::Utf8,
-            DataType::LargeUtf8,
-            DataType::Binary,
-            DataType::LargeBinary,
-            DataType::Date32,
-            DataType::Date64,
-        ];
-
-        for dt in types {
-            let field = Field::new("test_field", dt.clone(), true);
-            let def = FieldDef::from_arrow_field(&field);
-            let restored = def.to_arrow_field().expect("should round-trip");
-            assert_eq!(
-                restored.data_type(),
-                &dt,
-                "data type should round-trip for {dt}"
-            );
-            assert_eq!(restored.name(), "test_field");
-            assert!(restored.is_nullable());
-        }
-    }
-
-    #[test]
-    fn field_def_round_trip_list_utf8() {
-        let inner = Arc::new(Field::new("item", DataType::Utf8, true));
-        let field = Field::new("tags", DataType::List(inner), true);
-        let def = FieldDef::from_arrow_field(&field);
-
-        assert_eq!(
-            def.data_type, "List(item:Utf8:true)",
-            "List type should serialize to custom format"
-        );
-
-        let restored = def.to_arrow_field().expect("should round-trip");
-        assert_eq!(
-            restored.data_type(),
-            field.data_type(),
-            "List(Utf8) data type should round-trip"
-        );
-        assert_eq!(restored.name(), "tags");
-        assert!(restored.is_nullable());
-    }
-
-    #[test]
-    fn field_def_round_trip_list_int64() {
-        let inner = Arc::new(Field::new("item", DataType::Int64, false));
-        let field = Field::new("scores", DataType::List(inner), false);
-        let def = FieldDef::from_arrow_field(&field);
-        let restored = def.to_arrow_field().expect("should round-trip");
-        assert_eq!(
-            restored.data_type(),
-            field.data_type(),
-            "List(Int64) data type should round-trip"
-        );
-        assert_eq!(restored.name(), "scores");
-        assert!(!restored.is_nullable());
-    }
-
-    #[test]
-    fn field_def_round_trip_list_float64() {
-        let inner = Arc::new(Field::new("val", DataType::Float64, true));
-        let field = Field::new("measurements", DataType::List(inner), true);
-        let def = FieldDef::from_arrow_field(&field);
-        let restored = def.to_arrow_field().expect("should round-trip");
-        assert_eq!(
-            restored.data_type(),
-            field.data_type(),
-            "List(Float64) data type should round-trip"
-        );
-    }
-
-    #[test]
-    fn schema_def_round_trip_with_list_columns() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("name", DataType::Utf8, true),
-            Field::new(
-                "tags",
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
-                true,
-            ),
-            Field::new("amount", DataType::Float64, false),
-        ]));
-
-        let def = SchemaDef::from_arrow_schema(&schema);
-        let restored = def.to_arrow_schema().expect("should round-trip");
-        assert_eq!(
-            schema, restored,
-            "schema with List columns should round-trip through SchemaDef"
-        );
-    }
-
-    #[test]
-    fn catalog_round_trip_with_list_column() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new(
-                "tags",
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
-                true,
-            ),
-        ]));
-
-        let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
-        catalog
-            .create_table("events", schema.clone())
-            .expect("should create table");
-        catalog.save().expect("should save catalog");
-
-        // Reload and verify the List column survives.
-        let loaded = Catalog::load(data_dir).expect("should load catalog");
-        let table = loaded.get_table("events").expect("table should exist");
-        assert_eq!(
-            table.schema(),
-            &schema,
-            "schema with List column should survive catalog round-trip"
-        );
-
-        let tags_field = table
-            .schema()
-            .field_with_name("tags")
-            .expect("tags field should exist");
-        assert!(
-            matches!(tags_field.data_type(), DataType::List(_)),
-            "tags field should be List type after round-trip"
-        );
-    }
-
-    #[test]
-    fn schema_def_round_trip() {
-        let schema = test_schema();
-        let def = SchemaDef::from_arrow_schema(&schema);
-        let restored = def.to_arrow_schema().expect("should round-trip");
-        assert_eq!(
-            schema, restored,
-            "schema should round-trip through SchemaDef"
-        );
-    }
-
-    // -- Catalog JSON serialization round-trip --
-
-    #[test]
-    fn catalog_save_and_load_round_trip() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Create a catalog with one table and one segment
-        let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-        catalog
-            .add_segment("events", test_segment("01ABC"))
-            .expect("should add segment");
-        catalog.save().expect("should save catalog");
-
-        // Create a valid parquet file so segment passes startup validation.
-        let parquet_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("01ABC")
-            .join("data.parquet");
-        write_valid_parquet(&parquet_path);
-
-        // Reload and verify
-        let loaded = Catalog::load(data_dir).expect("should load catalog");
-        let table = loaded.get_table("events").expect("table should exist");
-        assert_eq!(table.schema(), &test_schema());
-        assert_eq!(table.segments().len(), 1);
-        assert_eq!(table.segments()[0].id, "01ABC");
-        assert_eq!(table.segments()[0].row_count, 1000);
-        assert_eq!(table.segments()[0].size_bytes, 50_000);
-    }
-
-    #[test]
-    fn catalog_load_missing_file_returns_empty() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load empty catalog");
-        assert!(catalog.list_tables().is_empty());
     }
 
     // -- create_table tests --
@@ -1702,7 +1015,7 @@ mod tests {
     #[test]
     fn create_table_success() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1715,7 +1028,7 @@ mod tests {
     #[test]
     fn create_table_duplicate_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1733,7 +1046,7 @@ mod tests {
     #[test]
     fn add_segment_success() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -1754,7 +1067,7 @@ mod tests {
     #[test]
     fn add_segment_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.add_segment("nonexistent", test_segment("seg1"));
         assert!(result.is_err());
@@ -1769,7 +1082,7 @@ mod tests {
     #[test]
     fn drop_table_success() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -1782,7 +1095,7 @@ mod tests {
     #[test]
     fn drop_table_missing_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.drop_table("nonexistent");
         assert!(result.is_err());
@@ -1797,14 +1110,14 @@ mod tests {
     #[test]
     fn list_tables_empty() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog = Catalog::new(tmp.path());
         assert!(catalog.list_tables().is_empty());
     }
 
     #[test]
     fn list_tables_multiple() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("alpha", test_schema())
             .expect("should create");
@@ -1820,66 +1133,12 @@ mod tests {
         assert_eq!(names, vec!["alpha", "beta", "gamma"]);
     }
 
-    // -- Atomic save tests --
-
-    #[test]
-    fn atomic_save_no_temp_file_remains() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("test", test_schema())
-            .expect("should create table");
-        catalog.save().expect("should save");
-
-        // The temp file should not exist after save completes
-        let temp_path = data_dir.join("catalog.json.tmp");
-        assert!(
-            !temp_path.exists(),
-            "temp file should be cleaned up after atomic save"
-        );
-
-        // The catalog file should exist
-        let catalog_path = data_dir.join("catalog.json");
-        assert!(
-            catalog_path.exists(),
-            "catalog.json should exist after save"
-        );
-    }
-
-    #[test]
-    fn save_overwrites_previous_catalog() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Save with one table
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("first", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        // Save with a different table
-        let mut catalog = Catalog::load(data_dir).expect("should reload");
-        catalog
-            .create_table("second", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        // Verify both tables are present
-        let loaded = Catalog::load(data_dir).expect("should load final");
-        let mut names = loaded.list_tables();
-        names.sort();
-        assert_eq!(names, vec!["first", "second"]);
-    }
-
     // -- data_dir accessor test --
 
     #[test]
     fn data_dir_accessor() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog = Catalog::new(tmp.path());
         assert_eq!(catalog.data_dir(), tmp.path());
     }
 
@@ -1888,7 +1147,7 @@ mod tests {
     #[test]
     fn validate_schema_new_table_always_passes() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog = Catalog::new(tmp.path());
 
         let schema = Schema::new(vec![
             Field::new("x", DataType::Int32, false),
@@ -1904,7 +1163,7 @@ mod tests {
     #[test]
     fn validate_schema_matching_schemas_pass() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -1920,7 +1179,7 @@ mod tests {
     #[test]
     fn validate_schema_different_field_names_fails() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -1957,7 +1216,7 @@ mod tests {
     #[test]
     fn validate_schema_different_data_types_fails() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -1986,7 +1245,7 @@ mod tests {
     #[test]
     fn validate_schema_different_field_count_fails() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -2010,7 +1269,7 @@ mod tests {
     #[test]
     fn validate_schema_nullability_mismatch_fails() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -2035,7 +1294,7 @@ mod tests {
     #[test]
     fn validate_schema_extra_fields_fails() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -2060,59 +1319,6 @@ mod tests {
             err_msg.contains("unexpected field 'extra_col'"),
             "error should mention unexpected extra_col, got: {err_msg}"
         );
-    }
-
-    // -- Segment metadata serialization --
-
-    #[test]
-    fn segment_metadata_serde_round_trip() {
-        let segment = test_segment("01J5K9XYZABC");
-        let json = serde_json::to_string(&segment).expect("should serialize");
-        let restored: SegmentMetadata = serde_json::from_str(&json).expect("should deserialize");
-        assert_eq!(segment, restored);
-    }
-
-    // -- Catalog JSON format verification --
-
-    #[test]
-    fn catalog_json_contains_expected_structure() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create");
-        catalog
-            .add_segment("events", test_segment("01ABC"))
-            .expect("should add segment");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-
-        // Verify top-level structure
-        assert_eq!(value["version"], 1);
-        assert!(value["tables"]["events"].is_object());
-
-        // Verify schema fields
-        let fields = &value["tables"]["events"]["schema"]["fields"];
-        assert!(fields.is_array());
-        assert_eq!(fields.as_array().expect("should be array").len(), 3);
-
-        // Verify first field
-        assert_eq!(fields[0]["name"], "id");
-        assert_eq!(fields[0]["data_type"], "Int64");
-        assert_eq!(fields[0]["nullable"], false);
-
-        // Verify segments
-        let segments = &value["tables"]["events"]["segments"];
-        assert!(segments.is_array());
-        assert_eq!(segments.as_array().expect("should be array").len(), 1);
-        assert_eq!(segments[0]["id"], "01ABC");
-        assert_eq!(segments[0]["row_count"], 1000);
-        assert_eq!(segments[0]["size_bytes"], 50_000);
     }
 
     // -- Star-tree config in catalog tests --
@@ -2146,71 +1352,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_backward_compat_loads_old_format_without_star_tree_field() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Write a catalog JSON that does NOT include the star_tree_config field,
-        // simulating a catalog file created before star-tree support was added.
-        let old_format_json = r#"{
-            "version": 1,
-            "tables": {
-                "legacy_table": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false},
-                            {"name": "value", "data_type": "Float64", "nullable": true}
-                        ]
-                    },
-                    "segments": []
-                }
-            }
-        }"#;
-
-        std::fs::write(data_dir.join("catalog.json"), old_format_json)
-            .expect("should write old format catalog");
-
-        let loaded = Catalog::load(data_dir).expect("should load old format catalog");
-        let table = loaded
-            .get_table("legacy_table")
-            .expect("legacy table should exist");
-        assert!(
-            table.star_tree_config().is_none(),
-            "star-tree config should be None for old catalog without the field"
-        );
-        assert_eq!(table.schema().fields().len(), 2);
-    }
-
-    #[test]
-    fn catalog_json_omits_star_tree_config_when_none() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("plain", test_schema())
-            .expect("should create table");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-
-        // The star_tree_config field should not be present in the JSON
-        // (skip_serializing_if = "Option::is_none").
-        assert!(
-            !value["tables"]["plain"]
-                .as_object()
-                .expect("table should be an object")
-                .contains_key("star_tree_config"),
-            "star_tree_config key should be absent from JSON when None"
-        );
-    }
-
-    #[test]
     fn create_table_with_config_rejects_invalid_star_tree_config() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let invalid_config = StarTreeConfig {
             dimensions_split_order: vec!["nonexistent_dim".to_owned()],
@@ -2248,7 +1392,7 @@ mod tests {
     #[test]
     fn create_table_with_config_rejects_non_numeric_metric() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let bad_metric_config = StarTreeConfig {
             dimensions_split_order: vec!["country".to_owned()],
@@ -2284,7 +1428,7 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path();
 
-        let mut catalog = Catalog::load(data_dir).expect("should load");
+        let mut catalog = Catalog::new(data_dir);
         catalog
             .create_table("analytics", olap_schema())
             .expect("should create table");
@@ -2315,7 +1459,7 @@ mod tests {
     #[test]
     fn applying_star_tree_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let config = test_star_tree_config();
         let result = catalog.apply_config("nonexistent", |s| s.star_tree = Some(config));
@@ -2329,7 +1473,7 @@ mod tests {
     #[test]
     fn applying_star_tree_config_rejects_invalid_config() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("analytics", olap_schema())
             .expect("should create table");
@@ -2372,7 +1516,7 @@ mod tests {
     #[test]
     fn applying_and_get_ingestion_config() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -2407,7 +1551,7 @@ mod tests {
     #[test]
     fn clearing_ingestion_config() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -2442,7 +1586,7 @@ mod tests {
     #[test]
     fn applying_ingestion_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| {
             s.ingestion = Some(test_ingestion_config("x"))
@@ -2457,7 +1601,7 @@ mod tests {
     #[test]
     fn clearing_ingestion_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| s.ingestion = None);
         assert!(result.is_err());
@@ -2467,417 +1611,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ingestion_config_none_omitted_from_json() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("plain", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-        assert!(
-            !value["tables"]["plain"]
-                .as_object()
-                .expect("table should be an object")
-                .contains_key("ingestion_config"),
-            "ingestion_config key should be absent from JSON when None"
-        );
-    }
-
-    #[test]
-    fn catalog_backward_compat_loads_old_format_without_ingestion_config() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Simulate an old-format catalog without `ingestion_config`.
-        let old_json = r#"{
-            "version": 1,
-            "tables": {
-                "legacy": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false}
-                        ]
-                    },
-                    "segments": []
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), old_json)
-            .expect("should write old format catalog");
-
-        let loaded = Catalog::load(data_dir).expect("should load old format");
-        let table = loaded.get_table("legacy").expect("table should exist");
-        assert!(
-            table.ingestion_config().is_none(),
-            "ingestion_config should be None for old catalog format"
-        );
-    }
-
-    // -- Segment index metadata tests --
-
-    #[test]
-    fn segment_metadata_with_index_fields_round_trip() {
-        let indexed_at = Utc.with_ymd_and_hms(2026, 5, 29, 12, 0, 0).unwrap();
-        let segment = SegmentMetadata {
-            id: "seg-indexed".to_owned(),
-            row_count: 5000,
-            size_bytes: 100_000,
-            created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
-            index_config_hash: Some("abc123def456".to_owned()),
-            index_size_bytes: Some(8_192),
-            indexed_at: Some(indexed_at),
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
-        };
-
-        let json = serde_json::to_string(&segment).expect("should serialize");
-        let restored: SegmentMetadata = serde_json::from_str(&json).expect("should deserialize");
-        assert_eq!(
-            segment, restored,
-            "segment with index fields should round-trip"
-        );
-    }
-
-    #[test]
-    fn segment_metadata_without_index_fields_deserializes_as_none() {
-        // Simulate a segment JSON from before index tracking was added.
-        let old_json = r#"{
-            "id": "seg-old",
-            "row_count": 1000,
-            "size_bytes": 50000,
-            "created_at": "2026-05-28T10:30:00Z"
-        }"#;
-
-        let segment: SegmentMetadata =
-            serde_json::from_str(old_json).expect("should deserialize old format");
-        assert_eq!(segment.id, "seg-old");
-        assert_eq!(segment.row_count, 1000);
-        assert!(
-            segment.index_config_hash.is_none(),
-            "index_config_hash should default to None"
-        );
-        assert!(
-            segment.index_size_bytes.is_none(),
-            "index_size_bytes should default to None"
-        );
-        assert!(
-            segment.indexed_at.is_none(),
-            "indexed_at should default to None"
-        );
-    }
-
-    #[test]
-    fn segment_metadata_none_index_fields_omitted_from_json() {
-        let segment = test_segment("seg-plain");
-        let json = serde_json::to_string(&segment).expect("should serialize");
-        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse JSON");
-        let obj = value.as_object().expect("should be an object");
-
-        assert!(
-            !obj.contains_key("index_config_hash"),
-            "index_config_hash should be absent when None"
-        );
-        assert!(
-            !obj.contains_key("index_size_bytes"),
-            "index_size_bytes should be absent when None"
-        );
-        assert!(
-            !obj.contains_key("indexed_at"),
-            "indexed_at should be absent when None"
-        );
-    }
-
-    #[test]
-    fn catalog_backward_compat_loads_old_segments_without_index_fields() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Simulate an old catalog where segments lack index tracking fields.
-        let old_json = r#"{
-            "version": 1,
-            "tables": {
-                "events": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false}
-                        ]
-                    },
-                    "segments": [
-                        {
-                            "id": "seg-legacy",
-                            "row_count": 2000,
-                            "size_bytes": 80000,
-                            "created_at": "2026-05-28T10:30:00Z"
-                        }
-                    ]
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), old_json)
-            .expect("should write old format catalog");
-
-        // Create a valid parquet file so segment passes startup validation.
-        let parquet_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-legacy")
-            .join("data.parquet");
-        write_valid_parquet(&parquet_path);
-
-        let loaded = Catalog::load(data_dir).expect("should load old format catalog");
-        let table = loaded.get_table("events").expect("table should exist");
-        assert_eq!(table.segments().len(), 1);
-
-        let seg = &table.segments()[0];
-        assert_eq!(seg.id, "seg-legacy");
-        assert!(
-            seg.index_config_hash.is_none(),
-            "index_config_hash should be None for old segment"
-        );
-        assert!(
-            seg.index_size_bytes.is_none(),
-            "index_size_bytes should be None for old segment"
-        );
-        assert!(
-            seg.indexed_at.is_none(),
-            "indexed_at should be None for old segment"
-        );
-    }
-
-    #[test]
-    fn catalog_round_trip_with_index_fields() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let indexed_at = Utc.with_ymd_and_hms(2026, 5, 29, 14, 0, 0).unwrap();
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-        catalog
-            .add_segment("events", test_segment("seg1"))
-            .expect("should add segment");
-        catalog
-            .update_segment_index("events", "seg1", "hash42", 4096, indexed_at)
-            .expect("should update segment index");
-        catalog.save().expect("should save");
-
-        // Create a valid parquet file so segment passes startup validation.
-        let parquet_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg1")
-            .join("data.parquet");
-        write_valid_parquet(&parquet_path);
-
-        // Reload and verify index fields survived.
-        let loaded = Catalog::load(data_dir).expect("should load catalog");
-        let seg = &loaded
-            .get_table("events")
-            .expect("table should exist")
-            .segments()[0];
-        assert_eq!(seg.index_config_hash.as_deref(), Some("hash42"));
-        assert_eq!(seg.index_size_bytes, Some(4096));
-        assert_eq!(seg.indexed_at, Some(indexed_at));
-    }
-
-    // -- update_segment_index tests --
-
-    #[test]
-    fn update_segment_index_success() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-        catalog
-            .add_segment("events", test_segment("seg1"))
-            .expect("should add segment");
-
-        let ts = Utc.with_ymd_and_hms(2026, 5, 29, 15, 0, 0).unwrap();
-        catalog
-            .update_segment_index("events", "seg1", "cfg_hash", 16_384, ts)
-            .expect("should update segment index");
-
-        let seg = &catalog.get_table("events").unwrap().segments()[0];
-        assert_eq!(seg.index_config_hash.as_deref(), Some("cfg_hash"));
-        assert_eq!(seg.index_size_bytes, Some(16_384));
-        assert_eq!(seg.indexed_at, Some(ts));
-    }
-
-    #[test]
-    fn update_segment_index_missing_table_errors() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-
-        let ts = Utc::now();
-        let result = catalog.update_segment_index("nonexistent", "seg1", "h", 0, ts);
-        assert!(result.is_err());
-        assert!(
-            result.unwrap_err().to_string().contains("not found"),
-            "error should mention 'not found'"
-        );
-    }
-
-    #[test]
-    fn update_segment_index_missing_segment_errors() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-
-        let ts = Utc::now();
-        let result = catalog.update_segment_index("events", "nonexistent", "h", 0, ts);
-        assert!(result.is_err());
-
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("segment 'nonexistent' not found"),
-            "error should mention missing segment, got: {err_msg}"
-        );
-    }
-
-    #[test]
-    fn update_segment_index_overwrites_previous_values() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-        catalog
-            .add_segment("events", test_segment("seg1"))
-            .expect("should add segment");
-
-        let ts1 = Utc.with_ymd_and_hms(2026, 5, 29, 10, 0, 0).unwrap();
-        catalog
-            .update_segment_index("events", "seg1", "hash_v1", 1000, ts1)
-            .expect("should set first index");
-
-        let ts2 = Utc.with_ymd_and_hms(2026, 5, 29, 12, 0, 0).unwrap();
-        catalog
-            .update_segment_index("events", "seg1", "hash_v2", 2000, ts2)
-            .expect("should overwrite with second index");
-
-        let seg = &catalog.get_table("events").unwrap().segments()[0];
-        assert_eq!(seg.index_config_hash.as_deref(), Some("hash_v2"));
-        assert_eq!(seg.index_size_bytes, Some(2000));
-        assert_eq!(seg.indexed_at, Some(ts2));
-    }
-
-    // -- clear_segment_index tests --
-
-    #[test]
-    fn clear_segment_index_success() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-        catalog
-            .add_segment("events", test_segment("seg1"))
-            .expect("should add segment");
-
-        let ts = Utc.with_ymd_and_hms(2026, 5, 29, 15, 0, 0).unwrap();
-        catalog
-            .update_segment_index("events", "seg1", "hash", 4096, ts)
-            .expect("should set index");
-
-        // Verify it's set.
-        let seg = &catalog.get_table("events").unwrap().segments()[0];
-        assert!(
-            seg.index_config_hash.is_some(),
-            "should be set before clear"
-        );
-
-        // Clear it.
-        catalog
-            .clear_segment_index("events", "seg1")
-            .expect("should clear segment index");
-
-        let seg = &catalog.get_table("events").unwrap().segments()[0];
-        assert!(
-            seg.index_config_hash.is_none(),
-            "index_config_hash should be None after clear"
-        );
-        assert!(
-            seg.index_size_bytes.is_none(),
-            "index_size_bytes should be None after clear"
-        );
-        assert!(
-            seg.indexed_at.is_none(),
-            "indexed_at should be None after clear"
-        );
-    }
-
-    #[test]
-    fn clear_segment_index_missing_table_errors() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-
-        let result = catalog.clear_segment_index("nonexistent", "seg1");
-        assert!(result.is_err());
-        assert!(
-            result.unwrap_err().to_string().contains("not found"),
-            "error should mention 'not found'"
-        );
-    }
-
-    #[test]
-    fn clear_segment_index_missing_segment_errors() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-
-        let result = catalog.clear_segment_index("events", "nonexistent");
-        assert!(result.is_err());
-
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("segment 'nonexistent' not found"),
-            "error should mention missing segment, got: {err_msg}"
-        );
-    }
-
-    #[test]
-    fn clear_segment_index_is_idempotent() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
-        catalog
-            .create_table("events", test_schema())
-            .expect("should create table");
-        catalog
-            .add_segment("events", test_segment("seg1"))
-            .expect("should add segment");
-
-        // Clear on a segment that was never indexed — should succeed.
-        catalog
-            .clear_segment_index("events", "seg1")
-            .expect("should clear even when already None");
-
-        let seg = &catalog.get_table("events").unwrap().segments()[0];
-        assert!(seg.index_config_hash.is_none());
-        assert!(seg.index_size_bytes.is_none());
-        assert!(seg.indexed_at.is_none());
-    }
-
     // -- clear_star_tree_config tests --
 
     #[test]
     fn clearing_star_tree_config_success() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table_with_settings(
                 "analytics",
@@ -2915,7 +1654,7 @@ mod tests {
     #[test]
     fn clearing_star_tree_config_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| s.star_tree = None);
         assert!(result.is_err());
@@ -2928,7 +1667,7 @@ mod tests {
     #[test]
     fn clearing_star_tree_config_is_idempotent() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("plain", test_schema())
             .expect("should create table without config");
@@ -2984,7 +1723,7 @@ mod tests {
     #[test]
     fn applying_and_get_transform_configs() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", ts_schema())
             .expect("should create table");
@@ -3018,7 +1757,7 @@ mod tests {
     #[test]
     fn clearing_transform_configs() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", ts_schema())
             .expect("should create table");
@@ -3049,62 +1788,9 @@ mod tests {
     }
 
     #[test]
-    fn transform_configs_none_omitted_from_json() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("plain", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-        assert!(
-            !value["tables"]["plain"]
-                .as_object()
-                .expect("table should be an object")
-                .contains_key("transform_configs"),
-            "transform_configs key should be absent from JSON when None"
-        );
-    }
-
-    #[test]
-    fn catalog_backward_compat_loads_old_format_without_transform_configs() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Simulate an old-format catalog without `transform_configs`.
-        let old_json = r#"{
-            "version": 1,
-            "tables": {
-                "legacy": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false}
-                        ]
-                    },
-                    "segments": []
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), old_json)
-            .expect("should write old format catalog");
-
-        let loaded = Catalog::load(data_dir).expect("should load old format");
-        let table = loaded.get_table("legacy").expect("table should exist");
-        assert!(
-            table.transform_configs().is_none(),
-            "transform_configs should be None for old catalog format"
-        );
-    }
-
-    #[test]
     fn applying_transform_configs_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| {
             s.transforms = Some(test_transform_configs())
@@ -3119,7 +1805,7 @@ mod tests {
     #[test]
     fn applying_transform_configs_rejects_invalid_source_column() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", ts_schema())
             .expect("should create table");
@@ -3149,7 +1835,7 @@ mod tests {
     #[test]
     fn applying_transform_configs_updates_runtime_schema_with_derived_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", ts_schema())
             .expect("should create table");
@@ -3190,7 +1876,7 @@ mod tests {
     #[test]
     fn clearing_transform_configs_reverts_schema_to_base() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", ts_schema())
             .expect("should create table");
@@ -3225,7 +1911,7 @@ mod tests {
     #[test]
     fn validate_schema_passes_with_derived_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", ts_schema())
             .expect("should create table");
@@ -3246,7 +1932,7 @@ mod tests {
     #[test]
     fn star_tree_config_accepts_derived_columns_as_dimensions() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         // Create a table with a timestamp + metric columns.
         let schema = Arc::new(Schema::new(vec![
@@ -3298,7 +1984,7 @@ mod tests {
     #[test]
     fn remove_segment_success() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3327,7 +2013,7 @@ mod tests {
     #[test]
     fn remove_segment_nonexistent_segment_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3349,7 +2035,7 @@ mod tests {
     #[test]
     fn remove_segment_nonexistent_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.remove_segment("nonexistent", "seg1");
         assert!(result.is_err(), "should fail for nonexistent table");
@@ -3364,7 +2050,7 @@ mod tests {
     #[test]
     fn applying_and_get_inverted_index_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3397,7 +2083,7 @@ mod tests {
     #[test]
     fn clearing_inverted_index_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3432,7 +2118,7 @@ mod tests {
     #[test]
     fn applying_inverted_index_columns_validates_column_exists() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3461,7 +2147,7 @@ mod tests {
     #[test]
     fn applying_inverted_index_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| {
             s.inverted_columns = Some(vec!["col".to_owned()])
@@ -3476,7 +2162,7 @@ mod tests {
     #[test]
     fn clearing_inverted_index_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| s.inverted_columns = None);
         assert!(result.is_err());
@@ -3487,62 +2173,9 @@ mod tests {
     }
 
     #[test]
-    fn inverted_index_columns_none_omitted_from_json() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("plain", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-        assert!(
-            !value["tables"]["plain"]
-                .as_object()
-                .expect("table should be an object")
-                .contains_key("inverted_index_columns"),
-            "inverted_index_columns key should be absent from JSON when None"
-        );
-    }
-
-    #[test]
-    fn catalog_backward_compat_loads_old_format_without_inverted_index_columns() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Simulate an old-format catalog without `inverted_index_columns`.
-        let old_json = r#"{
-            "version": 1,
-            "tables": {
-                "legacy": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false}
-                        ]
-                    },
-                    "segments": []
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), old_json)
-            .expect("should write old format catalog");
-
-        let loaded = Catalog::load(data_dir).expect("should load old format");
-        let table = loaded.get_table("legacy").expect("table should exist");
-        assert!(
-            table.inverted_index_columns().is_none(),
-            "inverted_index_columns should be None for old catalog format"
-        );
-    }
-
-    #[test]
     fn applying_transform_configs_replaces_previous_derived_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", ts_schema())
             .expect("should create table");
@@ -3608,7 +2241,7 @@ mod tests {
     #[test]
     fn applying_and_get_bloom_filter_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3645,7 +2278,7 @@ mod tests {
     #[test]
     fn clearing_bloom_filter_columns() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3678,7 +2311,7 @@ mod tests {
     #[test]
     fn applying_bloom_filter_columns_validates_column_exists() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -3711,7 +2344,7 @@ mod tests {
     #[test]
     fn applying_bloom_filter_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| {
             s.bloom_columns = Some(vec![BloomFilterColumnConfig {
@@ -3730,7 +2363,7 @@ mod tests {
     #[test]
     fn clearing_bloom_filter_columns_missing_table_errors() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.apply_config("nonexistent", |s| s.bloom_columns = None);
         assert!(result.is_err());
@@ -3792,59 +2425,6 @@ mod tests {
         assert_eq!(value["ndv"], 50_000);
     }
 
-    #[test]
-    fn bloom_filter_columns_none_omitted_from_catalog_json() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("plain", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        let contents =
-            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
-        assert!(
-            !value["tables"]["plain"]
-                .as_object()
-                .expect("table should be an object")
-                .contains_key("bloom_filter_columns"),
-            "bloom_filter_columns key should be absent from JSON when None"
-        );
-    }
-
-    #[test]
-    fn catalog_backward_compat_loads_old_format_without_bloom_filter_columns() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        // Simulate an old-format catalog without `bloom_filter_columns`.
-        let old_json = r#"{
-            "version": 1,
-            "tables": {
-                "legacy": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false}
-                        ]
-                    },
-                    "segments": []
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), old_json)
-            .expect("should write old format catalog");
-
-        let loaded = Catalog::load(data_dir).expect("should load old format");
-        let table = loaded.get_table("legacy").expect("table should exist");
-        assert!(
-            table.bloom_filter_columns().is_none(),
-            "bloom_filter_columns should be None for old catalog format"
-        );
-    }
-
     // -- Upsert config tests --
 
     fn test_upsert_config() -> UpsertConfig {
@@ -3873,7 +2453,7 @@ mod tests {
     #[test]
     fn create_table_with_upsert_config() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let config = test_upsert_config();
         catalog
@@ -3895,7 +2475,7 @@ mod tests {
     #[test]
     fn create_table_rejects_star_tree_and_upsert_together() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
 
         let result = catalog.create_table_with_settings(
             "bad",
@@ -3918,7 +2498,7 @@ mod tests {
     #[test]
     fn applying_upsert_config_on_existing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("profiles", upsert_schema())
             .expect("should create table");
@@ -3946,7 +2526,7 @@ mod tests {
     #[test]
     fn applying_upsert_config_rejects_when_star_tree_exists() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table_with_settings(
                 "analytics",
@@ -3975,7 +2555,7 @@ mod tests {
     #[test]
     fn set_star_tree_rejects_when_upsert_exists() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table_with_settings(
                 "profiles",
@@ -4005,7 +2585,7 @@ mod tests {
     #[test]
     fn clearing_upsert_config() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table_with_settings(
                 "profiles",
@@ -4031,60 +2611,9 @@ mod tests {
     }
 
     #[test]
-    fn upsert_config_none_omitted_from_json() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let mut catalog = Catalog::load(data_dir).expect("should load");
-        catalog
-            .create_table("plain", test_schema())
-            .expect("should create");
-        catalog.save().expect("should save");
-
-        let contents = std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read");
-        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse");
-        assert!(
-            !value["tables"]["plain"]
-                .as_object()
-                .expect("table should be object")
-                .contains_key("upsert_config"),
-            "upsert_config should be absent from JSON when None"
-        );
-    }
-
-    #[test]
-    fn catalog_backward_compat_loads_old_format_without_upsert_config() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path();
-
-        let old_json = r#"{
-            "version": 1,
-            "tables": {
-                "legacy": {
-                    "schema": {
-                        "fields": [
-                            {"name": "id", "data_type": "Int64", "nullable": false}
-                        ]
-                    },
-                    "segments": []
-                }
-            }
-        }"#;
-        std::fs::write(data_dir.join("catalog.json"), old_json)
-            .expect("should write old format catalog");
-
-        let loaded = Catalog::load(data_dir).expect("should load old format");
-        let table = loaded.get_table("legacy").expect("table should exist");
-        assert!(
-            table.upsert_config().is_none(),
-            "upsert_config should be None for old catalog format"
-        );
-    }
-
-    #[test]
     fn apply_config_changes_nothing_unless_every_setting_is_valid() {
         let tmp = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        let mut catalog = Catalog::new(tmp.path());
         catalog.create_table("events", olap_schema()).unwrap();
         catalog
             .apply_config("events", |s| {
@@ -4113,9 +2642,9 @@ mod tests {
     }
 
     #[test]
-    fn install_iceberg_table_keeps_the_segments_and_identity_of_a_known_table() {
+    fn install_iceberg_table_keeps_the_segments_of_a_known_table_and_takes_icebergs_identity() {
         let tmp = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        let mut catalog = Catalog::new(tmp.path());
         catalog.create_table("events", olap_schema()).unwrap();
         catalog.add_segment("events", test_segment("s1")).unwrap();
         let uuid = catalog.get_table("events").unwrap().table_uuid().to_owned();
@@ -4128,23 +2657,26 @@ mod tests {
                     sorted_column: Some("country".to_owned()),
                     ..TableSettings::default()
                 },
+                "iceberg-uuid",
             )
             .unwrap();
         let table = catalog.get_table("events").unwrap();
         assert_eq!(table.sorted_column(), Some("country"));
         assert_eq!(table.segments().len(), 1);
-        assert_eq!(table.table_uuid(), uuid);
+        assert_ne!(uuid, "iceberg-uuid");
+        assert_eq!(table.table_uuid(), "iceberg-uuid");
 
         catalog
-            .install_iceberg_table("fresh", olap_schema(), TableSettings::default())
+            .install_iceberg_table("fresh", olap_schema(), TableSettings::default(), "u-fresh")
             .unwrap();
+        assert_eq!(catalog.get_table("fresh").unwrap().table_uuid(), "u-fresh");
         assert!(catalog.get_table("fresh").unwrap().segments().is_empty());
     }
 
     #[test]
     fn install_iceberg_table_refuses_settings_its_schema_cannot_hold() {
         let tmp = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        let mut catalog = Catalog::new(tmp.path());
         let error = catalog
             .install_iceberg_table(
                 "events",
@@ -4153,6 +2685,7 @@ mod tests {
                     inverted_columns: Some(vec!["absent".to_owned()]),
                     ..TableSettings::default()
                 },
+                "u",
             )
             .unwrap_err();
         assert!(format!("{error:#}").contains("not found"), "{error:#}");
@@ -4162,7 +2695,7 @@ mod tests {
     #[test]
     fn retain_tables_removes_the_unlisted_and_names_them() {
         let tmp = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        let mut catalog = Catalog::new(tmp.path());
         for name in ["keep", "gone_b", "gone_a"] {
             catalog.create_table(name, olap_schema()).unwrap();
         }
@@ -4171,5 +2704,118 @@ mod tests {
             .unwrap();
         assert_eq!(removed, ["gone_a", "gone_b"]);
         assert_eq!(catalog.list_tables(), ["keep"]);
+    }
+
+    fn catalog_with_segment(directory: &TempDir) -> Catalog {
+        let mut catalog = Catalog::new(directory.path());
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog
+            .add_segment("events", test_segment("seg-1"))
+            .unwrap();
+        std::fs::create_dir_all(directory.path().join("tables/events/seg-1")).unwrap();
+        catalog
+    }
+
+    #[test]
+    fn set_segment_index_updates_memory_and_the_segment_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = catalog_with_segment(&directory);
+        let state = IndexState::built_now("hash-a".to_owned(), Some(64));
+        catalog
+            .set_segment_index(
+                "events",
+                "seg-1",
+                SidecarKind::StarTree,
+                Some(state.clone()),
+            )
+            .unwrap();
+
+        let indexes = &catalog.get_table("events").unwrap().segments()[0].indexes;
+        assert_eq!(indexes.star_tree, Some(state));
+        assert_eq!(indexes.inverted, None);
+        let record = IndexRecord::read(&directory.path().join("tables/events/seg-1"))
+            .unwrap()
+            .expect("the record is written beside the index files");
+        assert_eq!(&record.indexes, indexes);
+        assert_eq!(record.parquet_location, "/data/tables/t/seg-1/data.parquet");
+        assert_eq!(record.row_count, 1000);
+    }
+
+    #[test]
+    fn set_segment_index_keeps_the_other_kinds_and_none_clears_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = catalog_with_segment(&directory);
+        for (kind, hash) in [
+            (SidecarKind::StarTree, "s"),
+            (SidecarKind::Inverted, "i"),
+            (SidecarKind::Range, "r"),
+        ] {
+            catalog
+                .set_segment_index(
+                    "events",
+                    "seg-1",
+                    kind,
+                    Some(IndexState::built_now(hash.to_owned(), None)),
+                )
+                .unwrap();
+        }
+        catalog
+            .set_segment_index("events", "seg-1", SidecarKind::Inverted, None)
+            .unwrap();
+
+        let indexes = &catalog.get_table("events").unwrap().segments()[0].indexes;
+        assert_eq!(indexes.config_hash(SidecarKind::StarTree), Some("s"));
+        assert_eq!(indexes.config_hash(SidecarKind::Inverted), None);
+        assert_eq!(indexes.config_hash(SidecarKind::Range), Some("r"));
+        let record = IndexRecord::read(&directory.path().join("tables/events/seg-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&record.indexes, indexes);
+    }
+
+    #[test]
+    fn set_segment_index_for_a_missing_table_or_segment_errors_and_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = catalog_with_segment(&directory);
+        let state = Some(IndexState::built_now("h".to_owned(), None));
+        assert!(
+            catalog
+                .set_segment_index("nope", "seg-1", SidecarKind::Range, state.clone())
+                .is_err()
+        );
+        assert!(
+            catalog
+                .set_segment_index("events", "nope", SidecarKind::Range, state)
+                .is_err()
+        );
+        assert!(!directory.path().join("tables/events/nope").exists());
+        assert!(
+            IndexRecord::read(&directory.path().join("tables/events/seg-1"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_failed_record_write_leaves_the_segment_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = catalog_with_segment(&directory);
+        // The segment directory is a file, so the record cannot be written.
+        let segment_dir = directory.path().join("tables/events/seg-1");
+        std::fs::remove_dir(&segment_dir).unwrap();
+        std::fs::write(&segment_dir, b"not a directory").unwrap();
+        let error = catalog
+            .set_segment_index(
+                "events",
+                "seg-1",
+                SidecarKind::Range,
+                Some(IndexState::built_now("h".to_owned(), None)),
+            )
+            .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(
+            catalog.get_table("events").unwrap().segments()[0].indexes,
+            SegmentIndexes::default()
+        );
     }
 }

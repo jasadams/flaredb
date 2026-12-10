@@ -68,7 +68,6 @@ fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
     let cat = catalog
         .read()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-    cat.ensure_publication_ready()?;
     let table = cat.get_table(table_name);
     let config = TableIndexConfig {
         transforms: table.and_then(|t| t.transform_configs().map(<[_]>::to_vec)),
@@ -144,7 +143,6 @@ pub async fn load_file(
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.ensure_publication_ready()?;
         cat.get_table(table_name).is_some()
     };
     if !exists {
@@ -416,7 +414,7 @@ async fn publish_loaded(
                 .catalog
                 .write()
                 .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            save_loaded_membership(&mut cat, table_name, previous, segment)?;
+            cat.add_segment(table_name, segment)?;
         }
         if let Some(provider) = target.provider {
             provider.refresh_immutable_from_catalog_unfenced(target.catalog, table_name)?;
@@ -575,23 +573,6 @@ pub async fn seal_loaded(
         },
     )
     .await
-}
-
-fn save_loaded_membership(
-    catalog: &mut Catalog,
-    table_name: &str,
-    previous: crate::catalog::TableMetadata,
-    metadata: SegmentMetadata,
-) -> Result<()> {
-    catalog.add_segment(table_name, metadata)?;
-    let result = catalog.save().context("failed to save catalog after load");
-    if result
-        .as_ref()
-        .is_err_and(|error| !error.is::<crate::catalog::CatalogPublicationUncertain>())
-    {
-        catalog.insert_table_snapshot(table_name.to_owned(), previous)?;
-    }
-    result
 }
 
 #[cfg(test)]

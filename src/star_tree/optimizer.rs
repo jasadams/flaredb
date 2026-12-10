@@ -2244,7 +2244,7 @@ mod tests {
         .await;
 
         // Create catalog with the table and segment.
-        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table_with_settings(
                 "cities",
@@ -2258,7 +2258,6 @@ mod tests {
         catalog
             .add_segment("cities", seg_meta)
             .expect("add segment");
-        catalog.save().expect("save catalog");
 
         let catalog = Arc::new(RwLock::new(catalog));
 
@@ -2725,17 +2724,11 @@ mod tests {
             id: segment_id,
             row_count,
             size_bytes: std::fs::metadata(&parquet_path).expect("meta").len(),
-            created_at: chrono::Utc::now(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: parquet_path.to_string_lossy().into_owned(),
+            indexes: Default::default(),
         };
 
-        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table_with_settings(
                 table_name,
@@ -2749,7 +2742,6 @@ mod tests {
         catalog
             .add_segment(table_name, seg_meta)
             .expect("add segment");
-        catalog.save().expect("save catalog");
         let catalog = Arc::new(RwLock::new(catalog));
 
         // Build SessionContext with optimizer and planner.
@@ -2782,7 +2774,8 @@ mod tests {
             .map(|s| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(&s.id);
                 Arc::new(crate::parquet_segment::ParquetSegment::new(
-                    seg_dir,
+                    seg_dir.clone(),
+                    seg_dir.join("data.parquet").to_string_lossy().into_owned(),
                     Arc::clone(&schema),
                     None,
                     None,
@@ -3408,9 +3401,9 @@ mod tests {
     }
 
     fn empty_owned_catalog() -> Arc<RwLock<Catalog>> {
-        Arc::new(RwLock::new(
-            Catalog::load(TempDir::new().expect("tmp").path()).expect("catalog"),
-        ))
+        Arc::new(RwLock::new(Catalog::new(
+            TempDir::new().expect("tmp").path(),
+        )))
     }
 
     #[tokio::test]

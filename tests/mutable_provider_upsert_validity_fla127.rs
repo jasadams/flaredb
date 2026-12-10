@@ -32,7 +32,6 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use chrono::Utc;
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::TableProvider;
@@ -126,7 +125,7 @@ fn build_catalog(
     segment_id: &str,
     size_bytes: u64,
 ) -> Arc<RwLock<Catalog>> {
-    let mut cat = Catalog::load(data_dir).expect("catalog load");
+    let mut cat = Catalog::new(data_dir);
     cat.create_table(TABLE, Arc::clone(schema))
         .expect("create_table");
     cat.add_segment(
@@ -135,18 +134,17 @@ fn build_catalog(
             id: segment_id.to_owned(),
             row_count: PHYSICAL_ROWS,
             size_bytes,
-            created_at: Utc::now(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: data_dir
+                .join("tables")
+                .join(TABLE)
+                .join(segment_id)
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            indexes: Default::default(),
         },
     )
     .expect("add_segment");
-    cat.save().expect("catalog save");
     Arc::new(RwLock::new(cat))
 }
 

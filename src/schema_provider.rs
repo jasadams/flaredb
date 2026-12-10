@@ -335,7 +335,6 @@ impl OlapSchema {
             .catalog
             .read()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-        catalog.ensure_publication_ready()?;
         let Some(mut table) = catalog.get_table(name).cloned() else {
             return Ok(None);
         };
@@ -387,15 +386,7 @@ impl OlapSchema {
             .table
             .segments()
             .iter()
-            .filter_map(|segment| {
-                segment.local_parquet_path(
-                    &capture
-                        .data_dir
-                        .join("tables")
-                        .join(capture.name)
-                        .join(&segment.id),
-                )
-            })
+            .filter_map(crate::catalog::SegmentMetadata::local_parquet_path)
             .collect();
         let (_, view) = crate::file_lifetime::acquire_local_snapshots(&paths, |leases| {
             capture.lifetime.check()?;
@@ -419,7 +410,7 @@ impl OlapSchema {
         if let (Some(mutable), Some((sources, prepared))) = (mutable, prepared) {
             let published =
                 mutable.validate_native_publication_unfenced(&sources, &prepared, table)?;
-            let mut filtered = Catalog::empty(data_dir);
+            let mut filtered = Catalog::new(data_dir);
             filtered.insert_table_snapshot(name.to_owned(), table.clone())?;
             for segment in table.segments() {
                 if !published.contains(&segment.id) {
@@ -454,7 +445,7 @@ impl OlapSchema {
             hot_batches,
         } = capture;
         let bitmaps = self.capture_bitmaps(name, table, lifetime)?;
-        let mut snapshot = Catalog::empty(data_dir);
+        let mut snapshot = Catalog::new(data_dir);
         snapshot.insert_table_snapshot(name.to_owned(), table.clone())?;
         let snapshot = Arc::new(RwLock::new(snapshot));
         let admitted_storage = Self {
@@ -732,10 +723,6 @@ impl OlapSchema {
             .catalog
             .read()
             .map_err(|e| DataFusionError::Internal(format!("catalog lock poisoned: {e}")))?;
-
-        catalog
-            .ensure_publication_ready()
-            .map_err(|error| DataFusionError::External(error.into()))?;
         let Some(table_meta) = catalog.get_table(name) else {
             return Ok(None);
         };
@@ -769,7 +756,7 @@ impl OlapSchema {
                 // scan excludes dead rows even for a bare `SELECT *`.
                 let valid_doc_ids = self.validity_bitmap(name, &seg.id);
                 let ps = ParquetSegment::with_index_cache_and_location(
-                    seg_dir.clone(),
+                    seg_dir,
                     Arc::clone(&schema),
                     None,
                     valid_doc_ids,
@@ -783,11 +770,7 @@ impl OlapSchema {
                 );
                 // S3-backed segments need the store config so the scan path can
                 // fetch the Parquet into the read-through cache.
-                let ps = if seg
-                    .parquet_location
-                    .as_deref()
-                    .is_some_and(|location| location.starts_with("s3://"))
-                {
+                let ps = if seg.parquet_location.starts_with("s3://") {
                     if let Some(ref osc) = self.object_store_config {
                         ps.with_object_store_config(Arc::clone(osc))
                     } else {
@@ -797,7 +780,7 @@ impl OlapSchema {
                     ps
                 };
                 let ps = if let Some(lease) = seg
-                    .local_parquet_path(&seg_dir)
+                    .local_parquet_path()
                     .as_ref()
                     .and_then(|path| self.admission_leases.get(path))
                 {
@@ -840,7 +823,6 @@ mod tests {
     use crate::health::RecoveryStatus;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
     use crate::parquet_metadata_cache::ParquetMetadataCache;
-    use chrono::{TimeZone, Utc};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::prelude::SessionContext;
     use std::path::PathBuf;
@@ -875,14 +857,8 @@ mod tests {
             id: id.to_owned(),
             row_count: 1000,
             size_bytes: 50_000,
-            created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: format!("/data/tables/t/{id}/data.parquet"),
+            indexes: Default::default(),
         }
     }
 
@@ -908,7 +884,7 @@ mod tests {
         )
         .await;
         let source = crate::test_utils::sealed_data_file(&metadata);
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", arrow_schema).unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
         let policy =
@@ -1017,7 +993,7 @@ mod tests {
             Default::default(),
         )
         .await;
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", Arc::clone(&schema)).unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
         let native = OlapSchema::new(
@@ -1055,7 +1031,7 @@ mod tests {
         let bound = view.provider.downcast_ref::<BoundNativeProvider>().unwrap();
         assert!(Arc::ptr_eq(&bound.lifetime, &token));
         let mut replacement = metadata.clone();
-        replacement.parquet_location = Some("s3://new-generation/items/data.parquet".into());
+        replacement.parquet_location = "s3://new-generation/items/data.parquet".into();
         {
             let mut catalog = native.catalog.write().unwrap();
             catalog.remove_segment("items", &metadata.id).unwrap();
@@ -1118,7 +1094,7 @@ mod tests {
             2,
         )
         .unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", Arc::clone(&schema)).unwrap();
         // Durable staging is not provider publication. Its offset must not hide hot rows.
         catalog
@@ -1211,7 +1187,7 @@ mod tests {
             Default::default(),
         )
         .await;
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog
             .create_table("items", Arc::clone(&arrow_schema))
             .unwrap();
@@ -1329,7 +1305,7 @@ mod tests {
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
         let sink = Arc::new(sink);
         let directory = TempDir::new().unwrap();
-        let mut catalog = Catalog::load(directory.path()).unwrap();
+        let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", test_schema()).unwrap();
         catalog
             .set_reader_policy(
@@ -1377,7 +1353,7 @@ mod tests {
     #[test]
     fn table_names_empty_catalog() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load empty catalog");
+        let catalog = Catalog::new(tmp.path());
         let schema = OlapSchema::new(
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
@@ -1395,7 +1371,7 @@ mod tests {
     #[test]
     fn table_names_returns_all_tables() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("alpha", test_schema())
             .expect("should create table");
@@ -1418,7 +1394,7 @@ mod tests {
     #[test]
     fn table_exist_returns_true_for_existing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("events", test_schema())
             .expect("should create table");
@@ -1440,7 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn table_returns_none_for_missing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog = Catalog::new(tmp.path());
         let schema = OlapSchema::new(
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
@@ -1459,7 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn table_returns_segment_table_for_existing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1498,7 +1474,7 @@ mod tests {
     #[tokio::test]
     async fn an_unavailable_table_refuses_queries_with_its_cause() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1546,7 +1522,7 @@ mod tests {
     #[tokio::test]
     async fn table_error_when_recovering() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("orders", test_schema())
             .expect("should create table");
@@ -1580,7 +1556,7 @@ mod tests {
     #[test]
     fn capture_bitmaps_rejects_an_upsert_segment_without_validity() {
         let tmp = TempDir::new().expect("temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table_with_settings(
                 "upserts",
@@ -1630,7 +1606,7 @@ mod tests {
     #[tokio::test]
     async fn table_passes_through_when_failed_or_absent() {
         let tmp = TempDir::new().expect("should create temp dir");
-        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        let mut catalog = Catalog::new(tmp.path());
         catalog
             .create_table("failed_table", test_schema())
             .expect("should create table");
@@ -1716,7 +1692,7 @@ mod tests {
         .await;
 
         // Build a catalog with the table and both segments.
-        let mut catalog = Catalog::load(&data_dir).expect("should load catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table("cities", schema)
             .expect("should create table");

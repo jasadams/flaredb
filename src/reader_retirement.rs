@@ -1053,7 +1053,6 @@ pub fn collect_writer_roots<F>(
 where
     F: FnMut(&str) -> Result<()>,
 {
-    catalog.ensure_publication_ready()?;
     let observer = {
         let gates = GATES
             .get_or_init(Default::default)
@@ -1132,7 +1131,6 @@ impl RetirementAuthority for NativeRetirementAuthority {
         root: &RetirementRoot,
         catalog: &crate::catalog::Catalog,
     ) -> Result<AuthorityObservation> {
-        catalog.ensure_publication_ready()?;
         let mut observation = AuthorityObservation {
             table_uuid: root.table_uuid.clone(),
             authority: self.data_dir.to_string_lossy().into_owned(),
@@ -1151,7 +1149,7 @@ impl RetirementAuthority for NativeRetirementAuthority {
                 let current_directory = self.data_dir.join("tables").join(name).join(&segment.id);
                 if root.objects.iter().any(|object| {
                     if object.starts_with("s3://") {
-                        segment.parquet_location.as_deref() == Some(object.as_str())
+                        segment.parquet_location == *object
                     } else {
                         current_directory.starts_with(Path::new(object))
                     }
@@ -1171,7 +1169,7 @@ impl RetirementAuthority for NativeRetirementAuthority {
                 observation.current = true;
             }
             for segment in table.segments() {
-                if segment.parquet_location.as_deref() == Some(root.identity.as_str()) {
+                if segment.parquet_location == root.identity {
                     observation.current = true;
                 }
                 let segment_dir = self.data_dir.join("tables").join(name).join(&segment.id);
@@ -1221,7 +1219,7 @@ mod installed_tests {
     fn installed_native_gate_disables_then_replays_and_reclaims_orphan() {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
-        let catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let catalog = crate::catalog::Catalog::new(data_dir);
         let source = data_dir.join("tables/t/immutable-generation");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("data.parquet"), b"immutable data").unwrap();
@@ -1348,7 +1346,7 @@ mod installed_tests {
             },
         )
         .unwrap();
-        let catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let catalog = crate::catalog::Catalog::new(data_dir);
         assert_eq!(
             collect_writer_roots(data_dir, &catalog, 64, |_| bail!(
                 "waiting snapshot cannot delete"
@@ -1387,7 +1385,7 @@ mod installed_tests {
     fn legacy_native_table_without_advertised_policy_keeps_physical_orphan() {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path();
-        let mut catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let mut catalog = crate::catalog::Catalog::new(data_dir);
         catalog
             .create_table(
                 "legacy",
@@ -1607,7 +1605,7 @@ mod inventory_tests {
         let temporary = tempfile::tempdir().unwrap();
         let data_dir = temporary.path();
         let policy = ReaderPolicy::new("inventory-test".into(), 10, 1030).unwrap();
-        let mut catalog = crate::catalog::Catalog::load(data_dir).unwrap();
+        let mut catalog = crate::catalog::Catalog::new(data_dir);
         catalog
             .create_table(
                 "t",

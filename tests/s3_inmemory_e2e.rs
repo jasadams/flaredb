@@ -1,14 +1,8 @@
-//! FLA-110 acceptance test: S3-backed catalog reload against an in-process
-//! shared in-memory object store
-//! ([`rust_olap::object_storage::IN_MEMORY_ENDPOINT`]).
+//! FLA-110 acceptance tests: S3-backed segments against an in-process shared
+//! in-memory object store ([`rust_olap::object_storage::IN_MEMORY_ENDPOINT`]).
 //!
-//! This covers a FLA-108 acceptance criterion not exercised elsewhere:
-//!
-//!   AC5 — Reloading the catalog ([`Catalog::load`]) restores remote segments
-//!         (their `parquet_location` survives) with NO local `data.parquet`, and
-//!         a fresh session built from the reloaded catalog returns the SAME
-//!         correct query results — which proves the S3 read path after restart,
-//!         since there is no local file to read from.
+//! Includes the restart test: remote segments are rebuilt from the Iceberg tables
+//! in the S3 warehouse and queried through the SQL path.
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -20,12 +14,11 @@ use tempfile::TempDir;
 
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::catalog::Catalog;
-use rust_olap::object_storage::{self, ObjectStorageConfig};
+use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::upsert::manager::PartitionUpsertManager;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 mod common;
@@ -60,163 +53,6 @@ fn profiles_batch(base: i64, rows: i64) -> RecordBatch {
         ],
     )
     .expect("build profiles batch")
-}
-
-// ─── Ingestion helper (mirrors the production flush → post-flush sequence) ────
-
-/// The table, stores and registries a segment is published into.
-struct S3Fixture<'a> {
-    table: &'a str,
-    data_dir: &'a Path,
-    schema: &'a SchemaRef,
-    catalog: &'a Arc<RwLock<Catalog>>,
-    bitmaps: &'a BitmapRegistry,
-    upsert_mgr: Option<&'a Arc<std::sync::Mutex<PartitionUpsertManager>>>,
-    config: &'a ObjectStorageConfig,
-}
-
-impl S3Fixture<'_> {
-    /// Seal a batch into an S3-warehouse segment, reproducing the production
-    /// ordering from `IngestionTask::post_flush_updates`:
-    ///   1. `seal_segment` commits the rows to Iceberg in the S3 warehouse — NO
-    ///      local data.parquet (FLA-125),
-    ///   2. register the segment in the catalog,
-    ///   3. register an all-valid bitmap (upsert only),
-    ///   4. rebuild the PK index by STREAMING the PK columns from S3 (no local
-    ///      file to scan).
-    ///
-    /// Returns the new segment id.
-    async fn seal(&self, batch: RecordBatch, partition: i32, offset: i64) -> String {
-        let row_count = batch.num_rows();
-        let sink = common::s3_warehouse_sink(self.data_dir, self.config, "warehouse").await;
-        let meta = common::seal_plain(
-            &sink,
-            self.data_dir,
-            self.table,
-            Arc::clone(self.schema),
-            vec![batch],
-            partition,
-            offset,
-        )
-        .await;
-        self.publish(meta, row_count).await
-    }
-
-    async fn publish(&self, meta: rust_olap::catalog::SegmentMetadata, row_count: usize) -> String {
-        let Self {
-            table,
-            data_dir,
-            catalog,
-            bitmaps,
-            upsert_mgr,
-            config,
-            ..
-        } = *self;
-        let parquet_location = meta
-            .parquet_location
-            .clone()
-            .expect("S3-backed flush must record a parquet_location");
-        let segment_id = meta.id.clone();
-        let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
-        // FLA-125: the M2 seal writes the Parquet directly to S3 — there is NO local
-        // data.parquet (nor .tmp) at any point.
-        assert!(
-            !segment_dir.join("data.parquet").exists(),
-            "M2 seal must NOT write a local data.parquet (FLA-125)"
-        );
-        assert!(
-            !segment_dir.join("data.parquet.tmp").exists(),
-            "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
-        );
-
-        {
-            let mut cat = catalog.write().expect("catalog write");
-            cat.add_segment(table, meta).expect("add segment");
-            cat.save().expect("save catalog");
-        }
-
-        if let Some(mgr) = upsert_mgr {
-            let mut bitmap = roaring::RoaringBitmap::new();
-            bitmap.insert_range(0..u32::try_from(row_count).expect("row count fits u32"));
-            bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap)
-                .expect("register bitmap");
-
-            // No local file: stream the PK columns from S3, exactly as
-            // `post_flush_updates` does for object-store-backed segments. Read the PK
-            // columns under a short lock, then release it before the await so the
-            // guard is never held across an await point.
-            let pk_cols = {
-                let guard = mgr.lock().expect("upsert manager lock");
-                guard.primary_key_columns().to_vec()
-            };
-            let (_, batches) =
-                object_storage::read_record_batches(config, &parquet_location, Some(&pk_cols))
-                    .await
-                    .expect("stream S3 segment for PK rebuild");
-            let mut guard = mgr.lock().expect("upsert manager lock");
-            guard
-                .rebuild_segment_index_from_batches(&segment_id, &batches, None)
-                .expect("PK index rebuild must succeed");
-        }
-
-        segment_id
-    }
-}
-
-// ─── Session wiring (mirrors recovery.rs / main.rs) ──────────────────────────
-
-fn build_session(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    bitmaps: &BitmapRegistry,
-    config: &Arc<ObjectStorageConfig>,
-) -> SessionContext {
-    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
-        64 * 1024 * 1024,
-    ));
-    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
-        32 * 1024 * 1024,
-    ));
-    let pq_cache = Arc::new(ParquetMetadataCache::new(256));
-
-    let olap_schema = OlapSchema::new(
-        Arc::clone(catalog),
-        Arc::clone(&inverted_cache),
-        Arc::clone(&bloom_cache),
-        None,
-        Arc::clone(&pq_cache),
-    )
-    .with_object_store_config(Some(Arc::clone(config)));
-
-    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-        64 * 1024 * 1024,
-    ));
-    let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        index_cache,
-        Some(inverted_cache),
-        Some(bloom_cache),
-        None,
-        Arc::clone(&planner_sink),
-    )
-    .with_bitmap_registry(Arc::clone(bitmaps))
-    .with_object_store_config(Arc::clone(config));
-
-    let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(segment_query_planner)],
-    };
-    let mut parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
-    parts.object_store = Some(config.clone());
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
-    ctx.catalog("datafusion")
-        .expect("default catalog")
-        .register_schema("public", Arc::new(olap_schema))
-        .expect("register schema");
-    ctx
 }
 
 // ─── Query helpers ───────────────────────────────────────────────────────────
@@ -279,14 +115,71 @@ fn upsert_config() -> UpsertConfig {
     }
 }
 
-// ─── AC5: restart (reload catalog) with remote segments ───────────────────────
+// ─── Session wiring (mirrors recovery.rs / main.rs) ──────────────────────────
 
-/// After a simulated restart (drop session + bitmap registry, then
-/// `Catalog::load`), remote segments survive with their `parquet_location` and
-/// no local `data.parquet`, and a fresh session returns identical correct
-/// results — proving the S3 read path after reload.
+fn build_session(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    bitmaps: &BitmapRegistry,
+    config: &Arc<ObjectStorageConfig>,
+) -> SessionContext {
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        64 * 1024 * 1024,
+    ));
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        32 * 1024 * 1024,
+    ));
+    let pq_cache = Arc::new(ParquetMetadataCache::new(256));
+
+    let olap_schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+        None,
+        Arc::clone(&pq_cache),
+    )
+    .with_object_store_config(Some(Arc::clone(config)));
+
+    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        64 * 1024 * 1024,
+    ));
+    let planner_sink = common::planner_sink(&data_dir);
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        index_cache,
+        Some(inverted_cache),
+        Some(bloom_cache),
+        None,
+        Arc::clone(&planner_sink),
+    )
+    .with_bitmap_registry(Arc::clone(bitmaps))
+    .with_object_store_config(Arc::clone(config));
+
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+    let mut parts =
+        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&planner_sink));
+    parts.object_store = Some(config.clone());
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
+    ctx.catalog("datafusion")
+        .expect("default catalog")
+        .register_schema("public", Arc::new(olap_schema))
+        .expect("register schema");
+    ctx
+}
+
+// ─── Restart: remote segments are rebuilt from Iceberg ──────────────────────
+
+/// After a simulated restart (every in-memory object dropped, the catalog and the
+/// validity bitmaps rebuilt from the Iceberg tables in the S3 warehouse alone),
+/// remote segments come back with their `s3://` locations and no local data file,
+/// and a fresh session returns the same results through the SQL path: for an
+/// append table and for an upsert table (whose bitmaps are rebuilt too).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restart_reloads_remote_segments_and_queries_correctly() {
+async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
     const SEGMENTS: i64 = 3;
 
     let tmp = TempDir::new().expect("temp dir");
@@ -295,190 +188,197 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
     let config = in_memory_s3_config("fla110-restart");
 
     // ── Pre-restart process state ──
-    let catalog1 = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let sink = common::s3_warehouse_sink(&data_dir, &config, "warehouse").await;
+    let catalog1 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+    sink.create_table(
+        &catalog1,
+        "events",
+        &s3_events_schema(),
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create events");
+    sink.create_table(
+        &catalog1,
+        "profiles",
+        &profiles_schema(),
+        rust_olap::table_settings::TableSettings {
+            upsert: Some(upsert_config()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create profiles");
     let bitmaps1 = bitmap_registry::new_bitmap_registry();
-    {
-        let mut cat = catalog1.write().expect("catalog write");
-        // Append table (no upsert) — the simplest remote-segment read path.
-        cat.create_table("events", s3_events_schema())
-            .expect("create events");
-        // One upsert table too, to cover the bitmap-carrying reload path.
-        cat.create_table_with_settings(
-            "profiles",
-            &profiles_schema(),
-            rust_olap::table_settings::TableSettings {
-                upsert: Some(upsert_config()),
-                ..Default::default()
-            },
-        )
-        .expect("create profiles");
-        cat.save().expect("save");
-    }
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
-
-    let mut event_segment_ids = Vec::new();
-    let mut profile_segment_ids = Vec::new();
     for s in 0..SEGMENTS {
         let base = s * ROWS_PER_SEGMENT;
-        event_segment_ids.push(
-            S3Fixture {
-                table: "events",
-                data_dir: &data_dir,
-                schema: &s3_events_schema(),
-                catalog: &catalog1,
-                bitmaps: &bitmaps1,
-                upsert_mgr: None,
-                config: &config,
-            }
-            .seal(
-                s3_events_batch(base, ROWS_PER_SEGMENT),
-                0,
-                base + ROWS_PER_SEGMENT - 1,
-            )
-            .await,
-        );
-        profile_segment_ids.push(
-            S3Fixture {
-                table: "profiles",
-                data_dir: &data_dir,
-                schema: &profiles_schema(),
-                catalog: &catalog1,
-                bitmaps: &bitmaps1,
-                upsert_mgr: Some(&upsert_mgr),
-                config: &config,
-            }
-            .seal(
-                profiles_batch(base, ROWS_PER_SEGMENT),
-                0,
-                base + ROWS_PER_SEGMENT - 1,
-            )
-            .await,
-        );
+        let offset = base + ROWS_PER_SEGMENT - 1;
+        let events = common::seal_plain(
+            &sink,
+            &data_dir,
+            "events",
+            s3_events_schema(),
+            vec![s3_events_batch(base, ROWS_PER_SEGMENT)],
+            0,
+            offset,
+        )
+        .await;
+        catalog1
+            .write()
+            .unwrap()
+            .add_segment("events", events)
+            .unwrap();
+        let profiles = common::seal_plain(
+            &sink,
+            &data_dir,
+            "profiles",
+            profiles_schema(),
+            vec![profiles_batch(base, ROWS_PER_SEGMENT)],
+            0,
+            offset,
+        )
+        .await;
+        let mut valid = roaring::RoaringBitmap::new();
+        valid.insert_range(0..u32::try_from(ROWS_PER_SEGMENT).expect("fits u32"));
+        bitmap_registry::register_bitmap(&bitmaps1, "profiles", &profiles.id, valid)
+            .expect("register bitmap");
+        catalog1
+            .write()
+            .unwrap()
+            .add_segment("profiles", profiles)
+            .unwrap();
     }
-    {
-        let cat = catalog1.read().expect("catalog read");
-        cat.save().expect("save catalog");
-    }
-
     let expected_total = SEGMENTS * ROWS_PER_SEGMENT;
 
-    // Session #1: capture correct baseline results.
+    // Session #1: the baseline.
     let ctx1 = build_session(&catalog1, &data_dir, &bitmaps1, &config);
     let events_count_1 = scalar_count(&ctx1, "SELECT COUNT(*) FROM events").await;
     let profiles_count_1 = scalar_count(&ctx1, "SELECT COUNT(*) FROM profiles").await;
     let events_group_1 = group_by_country(&ctx1, "events").await;
-    assert_eq!(
-        events_count_1, expected_total,
-        "pre-restart events COUNT(*) must read all S3 segments"
-    );
-    assert_eq!(
-        profiles_count_1, expected_total,
-        "pre-restart profiles COUNT(*) must read all S3 segments"
-    );
+    let profiles_group_1 = group_by_country(&ctx1, "profiles").await;
+    assert_eq!(events_count_1, expected_total);
+    assert_eq!(profiles_count_1, expected_total);
+    let sealed_locations: std::collections::HashMap<(String, String), String> =
+        ["events", "profiles"]
+            .into_iter()
+            .flat_map(|table| {
+                catalog1
+                    .read()
+                    .unwrap()
+                    .get_table(table)
+                    .unwrap()
+                    .segments()
+                    .iter()
+                    .map(|segment| {
+                        (
+                            (table.to_owned(), segment.id.clone()),
+                            segment.parquet_location.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
 
-    // The S3 location each event segment was sealed at, to compare after reload.
-    let sealed_locations: std::collections::HashMap<String, Option<String>> = catalog1
-        .read()
-        .expect("catalog read")
-        .get_table("events")
-        .expect("events table")
-        .segments()
-        .iter()
-        .map(|segment| (segment.id.clone(), segment.parquet_location.clone()))
-        .collect();
-
-    // ── Simulate a process restart: drop session #1 and the bitmap registry. ──
+    // ── Restart: drop every in-memory object, then rebuild from Iceberg alone. ──
     drop(ctx1);
     drop(catalog1);
     drop(bitmaps1);
+    drop(sink);
 
-    // ── Reload the catalog from disk into fresh process state. ──
-    let catalog2 = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("reload catalog"),
-    ));
+    let sink2 = common::s3_warehouse_sink(&data_dir, &config, "warehouse").await;
+    let catalog2 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+    let bitmaps2 = bitmap_registry::new_bitmap_registry();
+    let pk = rust_olap::upsert::new_pk_index_registry();
+    let metadata = ParquetMetadataCache::new(16);
+    let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
+    let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
+    let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
+    let definitions = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog2, &sink2)
+        .await
+        .expect("load the tables Iceberg holds");
+    assert!(definitions.is_empty(), "{definitions:?}");
+    let failures = rust_olap::committed_recovery::recover_committed_tables(
+        &data_dir,
+        &catalog2,
+        rust_olap::committed_recovery::RecoveryTargets {
+            sink: &sink2,
+            bitmap_registry: &bitmaps2,
+            pk_index_registry: &pk,
+            parquet_metadata_cache: &metadata,
+            star_tree_cache: &star_tree,
+            inverted_cache: &inverted,
+            bloom_cache: &bloom,
+            range_cache: None,
+        },
+    )
+    .await
+    .expect("rebuild the committed state");
+    assert!(failures.is_empty(), "{failures:?}");
 
-    // Every reloaded segment must still be remote (parquet_location persisted)
-    // and have NO local data.parquet — so the queries below MUST hit S3.
+    // Every rebuilt segment is remote at the location it was sealed at, with NO
+    // local data.parquet, so the queries below MUST hit S3.
     {
         let cat = catalog2.read().expect("catalog read");
         for table in ["events", "profiles"] {
-            let segs = cat.get_table(table).expect("table reloaded").segments();
+            let segments = cat.get_table(table).expect("table rebuilt").segments();
             assert_eq!(
-                i64::try_from(segs.len()).expect("segment count fits i64"),
+                i64::try_from(segments.len()).expect("segment count fits i64"),
                 SEGMENTS,
-                "all {SEGMENTS} {table} segments must survive reload"
+                "all {SEGMENTS} {table} segments are rebuilt"
             );
-            for seg in segs {
+            for segment in segments {
                 assert!(
-                    seg.parquet_location.is_some(),
-                    "reloaded {table} segment {} must keep its remote parquet_location",
-                    seg.id
+                    segment.parquet_location.starts_with("s3://"),
+                    "{table} segment {} is remote: {}",
+                    segment.id,
+                    segment.parquet_location
                 );
-                let local = data_dir
-                    .join("tables")
-                    .join(table)
-                    .join(&seg.id)
-                    .join("data.parquet");
+                assert_eq!(
+                    segment.parquet_location,
+                    sealed_locations[&(table.to_owned(), segment.id.clone())],
+                    "{table} segment {} keeps the location it was sealed at",
+                    segment.id
+                );
                 assert!(
-                    !local.exists(),
-                    "reloaded {table} segment {} must have no local data.parquet \
-                     (query must hit S3)",
-                    seg.id
+                    !data_dir
+                        .join("tables")
+                        .join(table)
+                        .join(&segment.id)
+                        .join("data.parquet")
+                        .exists(),
+                    "{table} segment {} has no local data.parquet",
+                    segment.id
                 );
             }
         }
     }
-
-    // Fresh bitmap registry; re-register all-valid bitmaps for the upsert
-    // table's reloaded segments (append tables need none).
-    let bitmaps2 = bitmap_registry::new_bitmap_registry();
-    for seg_id in &profile_segment_ids {
-        let mut bitmap = roaring::RoaringBitmap::new();
-        bitmap.insert_range(0..u32::try_from(ROWS_PER_SEGMENT).expect("fits u32"));
-        bitmap_registry::register_bitmap(&bitmaps2, "profiles", seg_id, bitmap)
-            .expect("register reloaded bitmap");
-    }
-
-    // AC5 per-segment: every collected event segment id must survive the reload
-    // with its exact S3 parquet_location intact.
-    for seg_id in &event_segment_ids {
-        let cat = catalog2.read().expect("catalog read");
-        let seg = cat
-            .get_table("events")
-            .expect("events table reloaded")
-            .segments()
-            .iter()
-            .find(|s| s.id == *seg_id)
-            .unwrap_or_else(|| panic!("event segment {seg_id} missing from reloaded catalog"));
-        assert_eq!(
-            seg.parquet_location.as_deref(),
-            sealed_locations[seg_id].as_deref(),
-            "reloaded event segment {seg_id} must keep its S3 parquet_location"
+    // The upsert table's validity was rebuilt for every segment.
+    for segment in catalog2
+        .read()
+        .unwrap()
+        .get_table("profiles")
+        .unwrap()
+        .segments()
+    {
+        assert!(
+            bitmap_registry::get_bitmap(&bitmaps2, "profiles", &segment.id).is_some(),
+            "validity of {} is rebuilt",
+            segment.id
         );
     }
 
-    // Session #2 from the reloaded catalog.
+    // Session #2 from the rebuilt state returns the baseline results.
     let ctx2 = build_session(&catalog2, &data_dir, &bitmaps2, &config);
-    let events_count_2 = scalar_count(&ctx2, "SELECT COUNT(*) FROM events").await;
-    let profiles_count_2 = scalar_count(&ctx2, "SELECT COUNT(*) FROM profiles").await;
-    let events_group_2 = group_by_country(&ctx2, "events").await;
-
-    // Results after reload must match the pre-restart baseline. Since the
-    // segments have no local file, correctness PROVES the S3 read path.
     assert_eq!(
-        events_count_2, events_count_1,
-        "post-restart events COUNT(*) must match pre-restart (read from S3)"
+        scalar_count(&ctx2, "SELECT COUNT(*) FROM events").await,
+        events_count_1
     );
     assert_eq!(
-        profiles_count_2, profiles_count_1,
-        "post-restart profiles COUNT(*) must match pre-restart (read from S3)"
+        scalar_count(&ctx2, "SELECT COUNT(*) FROM profiles").await,
+        profiles_count_1
     );
-    assert_eq!(
-        events_group_2, events_group_1,
-        "post-restart events GROUP BY must match pre-restart (read from S3)"
-    );
+    assert_eq!(group_by_country(&ctx2, "events").await, events_group_1);
+    assert_eq!(group_by_country(&ctx2, "profiles").await, profiles_group_1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -489,7 +389,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     use rust_olap::query_path::{QueryPath, extract_query_path};
     use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     let tmp = TempDir::new().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(tmp.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
     let schema = s3_events_schema();
     let config = in_memory_s3_config("fla189-managed-indexed-hot");
     let index = StarTreeConfig {
@@ -523,7 +423,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
         }),
     )
     .await;
-    assert!(metadata.parquet_location.is_some());
+    assert!(!metadata.parquet_location.is_empty());
     assert!(
         !tmp.path()
             .join("tables/events")
@@ -535,7 +435,6 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     {
         let mut cat = catalog.write().unwrap();
         cat.add_segment("events", metadata).unwrap();
-        cat.save().unwrap();
     }
     let bitmaps = bitmap_registry::new_bitmap_registry();
     let ctx = build_session(&catalog, tmp.path(), &bitmaps, &config);
@@ -642,7 +541,7 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
         serde_json::from_slice(&std::fs::read(fixtures.join("config.json")).unwrap()).unwrap();
     for legacy in [true, false] {
         let tmp = TempDir::new().unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::load(tmp.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
         let schema = batch.schema();
         let config = in_memory_s3_config(if legacy {
             "fla191-legacy-nullable-count"
@@ -673,7 +572,7 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
         )
         .await;
         let directory = tmp.path().join("tables/events").join(&metadata.id);
-        assert!(metadata.parquet_location.is_some());
+        assert!(!metadata.parquet_location.is_empty());
         assert!(
             !directory.join("data.parquet").exists(),
             "COUNT fallback must use shared S3 raw reader, no local copy"
@@ -688,7 +587,6 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
         {
             let mut cat = catalog.write().unwrap();
             cat.add_segment("events", metadata).unwrap();
-            cat.save().unwrap();
         }
         let bitmaps = bitmap_registry::new_bitmap_registry();
         let ctx = build_session(&catalog, tmp.path(), &bitmaps, &config);

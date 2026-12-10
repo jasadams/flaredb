@@ -91,9 +91,8 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let mut catalog = Catalog::load(&data_dir).context("failed to load catalog")?;
+    let mut catalog = Catalog::new(&data_dir);
     catalog.set_reader_policy(&reader_policy)?;
-    catalog.save()?;
     let catalog_arc = Arc::new(RwLock::new(catalog));
     let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
     let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
@@ -267,12 +266,7 @@ async fn main() -> Result<()> {
         }),
     )?;
 
-    rust_olap::storage_drop::recover_pending_drops(
-        &data_dir,
-        &catalog_arc,
-        &repl_state.iceberg_sink,
-    )
-    .await?;
+    rust_olap::storage_drop::recover_pending_drops(&data_dir, &repl_state.iceberg_sink).await?;
 
     repl_state.recovery = Arc::clone(&recovery_registry);
 
@@ -969,7 +963,7 @@ mod tests {
             "location,temperature,humidity\nTokyo,25,60\n",
         );
 
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
@@ -1116,7 +1110,7 @@ mod tests {
             "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
         );
 
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
@@ -1296,7 +1290,7 @@ mod tests {
             "city,country,population\nNYC,US,8000000\n",
         );
 
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
         handle_load(
@@ -1348,7 +1342,7 @@ mod tests {
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
 
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
@@ -1385,7 +1379,7 @@ mod tests {
             "country,city,population\nUS,Chicago,2700000\nDE,Munich,1500000\nJP,Tokyo,14000000\n",
         );
 
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
@@ -1480,7 +1474,8 @@ mod tests {
             .map(|seg| {
                 let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
                 Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
-                    seg_dir,
+                    seg_dir.clone(),
+                    seg_dir.join("data.parquet").to_string_lossy().into_owned(),
                     Arc::clone(table_meta.schema()),
                     None,
                     None,
@@ -1565,7 +1560,7 @@ mod tests {
         std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
         // Load two real, queryable tables into the catalog.
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let mut repl_state = test_repl_state(&catalog_arc, &data_dir).await;
 
@@ -1792,7 +1787,7 @@ mod tests {
         let addr = listener.local_addr().expect("should have local addr");
         let ctx = SessionContext::new();
         let tmp = tempfile::TempDir::new().expect("create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("load empty catalog");
+        let catalog = Catalog::new(tmp.path());
         let state = http_api::AppState {
             ctx,
             catalog: Arc::new(RwLock::new(catalog)),
@@ -1840,7 +1835,7 @@ mod tests {
             "error"
         );
         let dir = tempfile::tempdir().unwrap();
-        let mut cat = Catalog::load(dir.path()).unwrap();
+        let mut cat = Catalog::new(dir.path());
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
             datafusion::arrow::datatypes::Field::new(
                 "id",
@@ -1872,7 +1867,7 @@ mod tests {
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
 
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
@@ -1979,7 +1974,7 @@ mod tests {
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
 
-        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog = Catalog::new(&data_dir);
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
@@ -2034,14 +2029,14 @@ mod tests {
                     id: "seg_001".to_owned(),
                     row_count: 100,
                     size_bytes: 1024,
-                    created_at: chrono::Utc::now(),
-                    index_config_hash: Some(old_hash.clone()),
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    inverted_index_hash: None,
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
+                    parquet_location: seg_dir.join("data.parquet").to_string_lossy().into_owned(),
+                    indexes: rust_olap::index_state::SegmentIndexes {
+                        star_tree: Some(rust_olap::index_state::IndexState::built_now(
+                            old_hash.clone(),
+                            None,
+                        )),
+                        ..Default::default()
+                    },
                 },
             )
             .expect("add segment");
@@ -2109,10 +2104,10 @@ mod tests {
     }
 
     /// Build a real Parquet segment on disk plus its `inverted.idx`, then build
-    /// a `Catalog` whose segment carries the committed `inverted_index_hash`,
-    /// save it, and return the *reloaded* catalog. This models the exact state
-    /// at process restart: index files on local disk, hash persisted in
-    /// `catalog.json`.
+    /// a `Catalog` whose segment carries the committed inverted index state,
+    /// and return the catalog as a restart rebuilds it. This models the exact state
+    /// at process restart: index files on local disk, state persisted in
+    /// `indexes.json`.
     fn build_persisted_inverted_segment(
         data_dir: &Path,
         table: &str,
@@ -2159,7 +2154,8 @@ mod tests {
 
         let inverted_hash = rust_olap::catalog::compute_inverted_index_hash(columns);
 
-        let mut cat = Catalog::load(data_dir).expect("load empty catalog");
+        let segment_location = parquet_path.to_string_lossy().into_owned();
+        let mut cat = Catalog::new(data_dir);
         cat.create_table_with_settings(
             table,
             &schema,
@@ -2176,31 +2172,53 @@ mod tests {
                 id: seg_id.to_owned(),
                 row_count: 3,
                 size_bytes: 1024,
-                created_at: chrono::Utc::now(),
-                index_config_hash: None,
-                index_size_bytes: None,
-                indexed_at: None,
-                inverted_index_hash: None,
-                bloom_filter_hash: None,
-                range_index_hash: None,
-                parquet_location: None,
+                parquet_location: segment_location.clone(),
+                indexes: Default::default(),
             },
         )
         .expect("add segment");
-        // Commit the inverted-index hash exactly as the background indexer does
-        // after it finishes building (indexer.rs update_segment_inverted_index +
-        // save).
-        cat.update_segment_inverted_index(table, seg_id, &inverted_hash)
-            .expect("commit inverted hash");
-        cat.save().expect("save catalog");
+        // Commit the inverted-index state exactly as the background indexer does
+        // after it finishes building: into the segment's `indexes.json`.
+        cat.set_segment_index(
+            table,
+            seg_id,
+            rust_olap::index_state::SidecarKind::Inverted,
+            Some(rust_olap::index_state::IndexState::built_now(
+                inverted_hash.clone(),
+                None,
+            )),
+        )
+        .expect("commit inverted index state");
 
-        // Reload from disk — this is the restart boundary. Only the segment list
-        // and its hashes come from `catalog.json`; the startup step installs the
-        // configuration from Iceberg, modelled here by setting it again.
-        let mut reloaded = Catalog::load(data_dir).expect("reload catalog");
+        // Restart boundary: the segment list is rebuilt from Iceberg, the
+        // configuration comes from Iceberg, and the only local state is the
+        // segment's `indexes.json`.
+        let record = rust_olap::index_state::IndexRecord::read(&seg_dir)
+            .expect("read index record")
+            .expect("the record is written beside the index file");
+        let mut reloaded = Catalog::new(data_dir);
+        reloaded
+            .create_table_with_settings(
+                table,
+                &schema,
+                rust_olap::table_settings::TableSettings::default(),
+            )
+            .expect("create table");
         reloaded
             .apply_config(table, |s| s.inverted_columns = Some(columns.to_vec()))
             .expect("install the configuration Iceberg holds");
+        reloaded
+            .add_segment(
+                table,
+                rust_olap::catalog::SegmentMetadata {
+                    id: seg_id.to_owned(),
+                    row_count: record.row_count,
+                    size_bytes: 1024,
+                    parquet_location: record.parquet_location,
+                    indexes: record.indexes,
+                },
+            )
+            .expect("add segment");
         (Arc::new(RwLock::new(reloaded)), inverted_hash)
     }
 
@@ -2217,7 +2235,7 @@ mod tests {
     }
 
     /// FLA-122: after a restart, a segment whose inverted index file is present
-    /// on disk AND whose `inverted_index_hash` survived a catalog save+reload
+    /// on disk AND whose `indexes.json` state survived the restart
     /// must NOT be queued for a rebuild.
     #[test]
     fn inverted_index_skips_rebuild_when_persisted_and_valid() {
@@ -2229,14 +2247,15 @@ mod tests {
         let (catalog_arc, inverted_hash) =
             build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
 
-        // Sanity: the hash actually round-tripped through catalog.json.
+        // Sanity: the state actually round-tripped through indexes.json.
         {
             let cat = catalog_arc.read().unwrap();
             let seg = &cat.get_table("events").unwrap().segments()[0];
             assert_eq!(
-                seg.inverted_index_hash.as_deref(),
+                seg.indexes
+                    .config_hash(rust_olap::index_state::SidecarKind::Inverted),
                 Some(inverted_hash.as_str()),
-                "inverted_index_hash must survive save+reload"
+                "the inverted index state must survive a restart"
             );
         }
 
@@ -2330,8 +2349,8 @@ mod tests {
                 false,
             ),
         ]));
-        {
-            let mut cat = Catalog::load(&data_dir).expect("load catalog");
+        let sealed = {
+            let mut cat = Catalog::new(&data_dir);
             cat.create_table_with_settings(
                 "events",
                 &schema,
@@ -2346,14 +2365,11 @@ mod tests {
                     id: "seg_001".to_owned(),
                     row_count: 2,
                     size_bytes: 1024,
-                    created_at: chrono::Utc::now(),
-                    index_config_hash: None,
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    inverted_index_hash: None,
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
+                    parquet_location: data_dir
+                        .join("tables/events/seg_001/data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    indexes: Default::default(),
                 },
             )
             .expect("add sealed segment");
@@ -2365,11 +2381,12 @@ mod tests {
                 }])
             })
             .expect("set bloom columns");
-            cat.save().expect("save catalog");
-        }
+            cat
+        };
 
-        // Restart: reload the catalog and run startup index recovery.
-        let reloaded = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("reload")));
+        // Restart: the sealed segment list comes from Iceberg; run startup index
+        // recovery over it.
+        let reloaded = Arc::new(RwLock::new(sealed));
         let mut repl_state = test_repl_state(&reloaded, &data_dir).await;
         recover_indexes(&reloaded, &data_dir, &repl_state).expect("recover indexes");
         let status = repl_state.indexer.status();
@@ -2474,7 +2491,7 @@ mod tests {
         // The data file and the table's metadata files are objects in the store.
         let store_config = build_object_store_config(&cli).unwrap().unwrap();
         let store = rust_olap::object_storage::build_object_store(&store_config).unwrap();
-        let location = meta.parquet_location.clone().expect("data file URL");
+        let location = meta.parquet_location.clone();
         assert!(
             location.starts_with(&format!("s3://{bucket}/lake/")),
             "{location}"
@@ -2503,7 +2520,7 @@ mod tests {
         assert_eq!(pointers, 1, "one pointer for the one table");
 
         // A query returns the rows: the sealed segment served from the store.
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("catalog")));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         {
             let mut cat = catalog.write().expect("catalog lock");
             cat.create_table("events", events_batch().schema())

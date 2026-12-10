@@ -27,6 +27,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
+use rust_olap::index_state::{IndexRecord, IndexState, SidecarKind};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::inverted_index::INVERTED_INDEX_FILENAME;
@@ -38,32 +39,6 @@ use rust_olap::table_provider::SegmentTable;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Write a minimal valid Parquet file at the given path.
-///
-/// Creates parent directories if they don't exist. Useful for tests that
-/// set up catalog JSON manually and need a real Parquet file on disk so
-/// that segment validation during `Catalog::load` doesn't quarantine it.
-fn write_valid_parquet(path: &Path) {
-    use datafusion::parquet::arrow::ArrowWriter;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("should create segment dir");
-    }
-
-    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-    )
-    .expect("should create record batch");
-
-    let file = std::fs::File::create(path).expect("should create parquet file");
-    let mut writer =
-        ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("should create writer");
-    writer.write(&batch).expect("should write batch");
-    writer.close().expect("should close writer");
-}
 
 fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     let path = dir.join(name);
@@ -146,14 +121,17 @@ async fn load_csv_segment_with(
     )
     .await;
     let segment_id = metadata.id.clone();
-    let index_size = metadata.index_size_bytes;
+    let index_size = metadata
+        .indexes
+        .star_tree
+        .as_ref()
+        .and_then(|state| state.size_bytes);
 
     let mut cat = catalog.write().expect("catalog lock");
     if cat.get_table(table_name).is_none() {
         cat.create_table(table_name, schema).expect("create table");
     }
     cat.add_segment(table_name, metadata).expect("add segment");
-    cat.save().expect("save catalog");
 
     (segment_id, index_size)
 }
@@ -263,7 +241,7 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "b2.csv", BATCH_2);
@@ -276,7 +254,6 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
@@ -322,19 +299,17 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
     let table = cat.get_table("cities").unwrap();
     for seg in table.segments() {
         assert_eq!(
-            seg.index_config_hash.as_deref(),
+            seg.indexes.config_hash(SidecarKind::StarTree),
             Some(config_hash.as_str()),
             "segment {} should have the config hash in catalog",
             seg.id
         );
         assert!(
-            seg.index_size_bytes.is_some(),
-            "segment {} should have index_size_bytes set",
-            seg.id
-        );
-        assert!(
-            seg.indexed_at.is_some(),
-            "segment {} should have indexed_at set",
+            seg.indexes
+                .star_tree
+                .as_ref()
+                .is_some_and(|state| state.size_bytes.is_some()),
+            "segment {} should have its index size recorded",
             seg.id
         );
     }
@@ -353,7 +328,7 @@ async fn background_indexer_deletes_index_files() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let config = cities_config();
@@ -369,9 +344,16 @@ async fn background_indexer_deletes_index_files() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.update_segment_index("cities", &seg1_id, &config_hash, idx_size, Utc::now())
-            .unwrap();
-        cat.save().unwrap();
+        cat.set_segment_index(
+            "cities",
+            &seg1_id,
+            SidecarKind::StarTree,
+            Some(IndexState::built_now(
+                (config_hash).to_owned(),
+                Some(idx_size),
+            )),
+        )
+        .unwrap();
     }
 
     // Verify index exists before delete.
@@ -385,7 +367,6 @@ async fn background_indexer_deletes_index_files() {
     {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = None).unwrap();
-        cat.save().unwrap();
     }
 
     // Submit a Delete job via the background indexer.
@@ -430,16 +411,8 @@ async fn background_indexer_deletes_index_files() {
     let table = cat.get_table("cities").unwrap();
     let seg = table.segments().iter().find(|s| s.id == seg1_id).unwrap();
     assert!(
-        seg.index_config_hash.is_none(),
-        "index_config_hash should be cleared after Delete"
-    );
-    assert!(
-        seg.index_size_bytes.is_none(),
-        "index_size_bytes should be cleared after Delete"
-    );
-    assert!(
-        seg.indexed_at.is_none(),
-        "indexed_at should be cleared after Delete"
+        seg.indexes.star_tree.is_none(),
+        "the star-tree state should be cleared after Delete"
     );
 }
 
@@ -449,7 +422,7 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let csv = write_csv(&csv_dir, "cities.csv", BATCH_1);
     let config = cities_config();
     let hash = config.config_hash();
@@ -460,13 +433,17 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.update_segment_index("cities", &segment, &hash, size, Utc::now())
-            .unwrap();
+        cat.set_segment_index(
+            "cities",
+            &segment,
+            SidecarKind::StarTree,
+            Some(IndexState::built_now((hash).to_owned(), Some(size))),
+        )
+        .unwrap();
         cat.apply_config("cities", |s| s.star_tree = None).unwrap();
         // A queued delete must not undo a later desired configuration.
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
-        cat.save().unwrap();
     }
     let original = std::fs::read(directory.join(STAR_TREE_INDEX_FILENAME)).unwrap();
     let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
@@ -488,8 +465,8 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
             .get_table("cities")
             .unwrap()
             .segments()[0]
-            .index_config_hash
-            .as_deref(),
+            .indexes
+            .config_hash(SidecarKind::StarTree),
         Some(hash.as_str())
     );
     let (context, plan) = indexed_population_sum_plan(&catalog, &data_dir).await;
@@ -520,7 +497,7 @@ async fn background_indexer_rebuilds_with_new_config() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let config_a = cities_config();
@@ -534,9 +511,13 @@ async fn background_indexer_rebuilds_with_new_config() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_a.clone()))
             .unwrap();
-        cat.update_segment_index("cities", &seg1_id, &hash_a, idx_size, Utc::now())
-            .unwrap();
-        cat.save().unwrap();
+        cat.set_segment_index(
+            "cities",
+            &seg1_id,
+            SidecarKind::StarTree,
+            Some(IndexState::built_now((hash_a).to_owned(), Some(idx_size))),
+        )
+        .unwrap();
     }
 
     let old_size = std::fs::metadata(seg_dir.join(STAR_TREE_INDEX_FILENAME))
@@ -551,7 +532,6 @@ async fn background_indexer_rebuilds_with_new_config() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
@@ -577,12 +557,12 @@ async fn background_indexer_rebuilds_with_new_config() {
     let table = cat.get_table("cities").unwrap();
     let seg = table.segments().iter().find(|s| s.id == seg1_id).unwrap();
     assert_eq!(
-        seg.index_config_hash.as_deref(),
+        seg.indexes.config_hash(SidecarKind::StarTree),
         Some(hash_b.as_str()),
         "catalog should have config B's hash after rebuild"
     );
     assert_ne!(
-        seg.index_config_hash.as_deref(),
+        seg.indexes.config_hash(SidecarKind::StarTree),
         Some(hash_a.as_str()),
         "catalog should NOT have config A's hash after rebuild"
     );
@@ -608,7 +588,7 @@ async fn cancel_jobs_removes_only_target_table() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
 
     let config = cities_config();
@@ -685,40 +665,48 @@ fn config_hash_is_deterministic_and_distinguishes_configs() {
 // Catalog — segment index metadata round-trip
 // ---------------------------------------------------------------------------
 
-/// Update segment index metadata, save catalog, reload, verify persistence.
+/// Setting a segment's index state records it beside the segment's index files,
+/// where a restart reads it back.
 #[tokio::test]
-async fn catalog_segment_index_metadata_persists_across_reload() {
+async fn catalog_segment_index_metadata_persists_across_restart() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
 
     let config = cities_config();
     let hash = config.config_hash();
-    let indexed_at = Utc::now();
+    let built_at = Utc::now();
 
     {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
-        cat.update_segment_index("cities", &seg1_id, &hash, 12345, indexed_at)
-            .unwrap();
-        cat.save().unwrap();
+        cat.set_segment_index(
+            "cities",
+            &seg1_id,
+            SidecarKind::StarTree,
+            Some(IndexState {
+                config_hash: hash.clone(),
+                size_bytes: Some(12345),
+                built_at,
+            }),
+        )
+        .unwrap();
     }
 
-    // Reload catalog from disk.
-    let reloaded = Catalog::load(&data_dir).unwrap();
-    let table = reloaded.get_table("cities").unwrap();
-    let seg = table.segments().iter().find(|s| s.id == seg1_id).unwrap();
-
-    assert_eq!(seg.index_config_hash.as_deref(), Some(hash.as_str()));
-    assert_eq!(seg.index_size_bytes, Some(12345));
-    assert!(seg.indexed_at.is_some());
+    let record = IndexRecord::read(&data_dir.join("tables").join("cities").join(&seg1_id))
+        .unwrap()
+        .expect("the record is written beside the index files");
+    let state = record.indexes.star_tree.expect("star-tree state");
+    assert_eq!(state.config_hash, hash);
+    assert_eq!(state.size_bytes, Some(12345));
+    assert_eq!(state.built_at, built_at);
 }
 
 // ---------------------------------------------------------------------------
@@ -733,7 +721,7 @@ async fn catalog_clear_segment_index_resets_fields() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -745,19 +733,32 @@ async fn catalog_clear_segment_index_resets_fields() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
-        cat.update_segment_index("cities", &seg1_id, &hash, 9999, Utc::now())
+        cat.set_segment_index(
+            "cities",
+            &seg1_id,
+            SidecarKind::StarTree,
+            Some(IndexState::built_now(hash.clone(), Some(9999))),
+        )
+        .unwrap();
+        cat.set_segment_index("cities", &seg1_id, SidecarKind::StarTree, None)
             .unwrap();
-        cat.clear_segment_index("cities", &seg1_id).unwrap();
-        cat.save().unwrap();
     }
 
     let cat = catalog.read().unwrap();
     let table = cat.get_table("cities").unwrap();
     let seg = table.segments().iter().find(|s| s.id == seg1_id).unwrap();
 
-    assert!(seg.index_config_hash.is_none(), "hash should be cleared");
-    assert!(seg.index_size_bytes.is_none(), "size should be cleared");
-    assert!(seg.indexed_at.is_none(), "indexed_at should be cleared");
+    assert!(
+        seg.indexes.star_tree.is_none(),
+        "star-tree state should be cleared"
+    );
+    let record = IndexRecord::read(&data_dir.join("tables").join("cities").join(&seg1_id))
+        .unwrap()
+        .expect("record");
+    assert!(
+        record.indexes.star_tree.is_none(),
+        "and so should its record"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -772,7 +773,7 @@ async fn atomic_write_leaves_no_tmp_file() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let config = cities_config();
@@ -845,9 +846,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
     // The data file is the committed Iceberg file; the segment directory holds
     // only the sidecar indexes.
     let seg_dir = data_dir.join("tables").join("cities").join(&metadata.id);
-    assert!(
-        std::path::Path::new(metadata.parquet_location.as_deref().expect("data file")).exists()
-    );
+    assert!(std::path::Path::new(metadata.parquet_location.as_str()).exists());
     assert!(!seg_dir.join("data.parquet").exists());
 
     // Verify startree.idx exists alongside it.
@@ -866,17 +865,18 @@ async fn flush_with_star_tree_config_builds_index_inline() {
 
     // Verify catalog metadata is populated.
     assert_eq!(
-        metadata.index_config_hash.as_deref(),
+        metadata.indexes.config_hash(SidecarKind::StarTree),
         Some(config_hash.as_str()),
         "metadata should have config hash"
     );
     assert!(
-        metadata.index_size_bytes.is_some() && metadata.index_size_bytes.unwrap() > 0,
+        metadata
+            .indexes
+            .star_tree
+            .as_ref()
+            .and_then(|state| state.size_bytes)
+            .is_some_and(|size| size > 0),
         "metadata should have non-zero index size"
-    );
-    assert!(
-        metadata.indexed_at.is_some(),
-        "metadata should have indexed_at timestamp"
     );
 }
 
@@ -915,9 +915,7 @@ async fn flush_without_star_tree_config_skips_index() {
     let seg_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
     // The committed data file exists.
-    assert!(
-        std::path::Path::new(metadata.parquet_location.as_deref().expect("data file")).exists()
-    );
+    assert!(std::path::Path::new(metadata.parquet_location.as_str()).exists());
 
     // startree.idx should NOT exist.
     assert!(
@@ -926,9 +924,7 @@ async fn flush_without_star_tree_config_skips_index() {
     );
 
     // Index metadata should be None.
-    assert!(metadata.index_config_hash.is_none());
-    assert!(metadata.index_size_bytes.is_none());
-    assert!(metadata.indexed_at.is_none());
+    assert!(metadata.indexes.star_tree.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -944,7 +940,7 @@ async fn orphaned_tmp_files_are_detected() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -976,7 +972,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -989,15 +985,16 @@ async fn stale_index_is_detected_by_hash_mismatch() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
-        cat.update_segment_index(
+        cat.set_segment_index(
             "cities",
             &seg1_id,
-            &config_a.config_hash(),
-            5000,
-            Utc::now(),
+            SidecarKind::StarTree,
+            Some(IndexState::built_now(
+                (config_a.config_hash()).to_owned(),
+                Some(5000),
+            )),
         )
         .unwrap();
-        cat.save().unwrap();
     }
 
     // Current config is B — the segment's hash is from A, so it's stale.
@@ -1007,7 +1004,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
     let current_hash = config_b.config_hash();
 
     assert_ne!(
-        seg.index_config_hash.as_deref(),
+        seg.indexes.config_hash(SidecarKind::StarTree),
         Some(current_hash.as_str()),
         "segment hash should NOT match current config — it's stale"
     );
@@ -1021,7 +1018,7 @@ async fn missing_index_hash_detected_as_needing_build() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -1031,7 +1028,6 @@ async fn missing_index_hash_detected_as_needing_build() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
-        cat.save().unwrap();
     }
 
     // Segment has no index metadata — should need building.
@@ -1040,7 +1036,7 @@ async fn missing_index_hash_detected_as_needing_build() {
     let seg = table.segments().iter().find(|s| s.id == seg1_id).unwrap();
 
     assert!(
-        seg.index_config_hash.is_none(),
+        seg.indexes.star_tree.is_none(),
         "new segment should have no index hash"
     );
 }
@@ -1048,52 +1044,6 @@ async fn missing_index_hash_detected_as_needing_build() {
 // ---------------------------------------------------------------------------
 // Catalog backward compatibility
 // ---------------------------------------------------------------------------
-
-/// Old catalog format without index fields loads cleanly (fields default to None).
-#[test]
-fn old_catalog_without_index_fields_loads_cleanly() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path();
-
-    let old_json = r#"{
-        "version": 1,
-        "tables": {
-            "legacy": {
-                "schema": {
-                    "fields": [
-                        {"name": "id", "data_type": "Int64", "nullable": false}
-                    ]
-                },
-                "segments": [
-                    {
-                        "id": "seg_old",
-                        "row_count": 100,
-                        "size_bytes": 5000,
-                        "created_at": "2026-01-01T00:00:00Z"
-                    }
-                ]
-            }
-        }
-    }"#;
-    std::fs::write(data_dir.join("catalog.json"), old_json).unwrap();
-
-    // Create a valid parquet file so the segment passes startup validation.
-    let parquet_path = data_dir
-        .join("tables")
-        .join("legacy")
-        .join("seg_old")
-        .join("data.parquet");
-    write_valid_parquet(&parquet_path);
-
-    let catalog = Catalog::load(data_dir).unwrap();
-    let table = catalog.get_table("legacy").unwrap();
-    let seg = &table.segments()[0];
-
-    assert!(seg.index_config_hash.is_none());
-    assert!(seg.index_size_bytes.is_none());
-    assert!(seg.indexed_at.is_none());
-    assert!(table.star_tree_config().is_none());
-}
 
 // ---------------------------------------------------------------------------
 // Inverted index — query path integration

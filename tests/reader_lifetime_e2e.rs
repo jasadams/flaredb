@@ -411,7 +411,7 @@ async fn internal_reference_and_remote_collection_serialize_both_orderings() -> 
         assert!(prepare_writer_root(directory.path(), descriptor)?);
         let path = directory.path().to_owned();
         tokio::task::spawn_blocking(move || {
-            let catalog = rust_olap::catalog::Catalog::load(&path)?;
+            let catalog = rust_olap::catalog::Catalog::new(&path);
             collect_writer_roots(&path, &catalog, 64, |_| {
                 anyhow::bail!("deleted before full hold")
             })
@@ -425,7 +425,7 @@ async fn internal_reference_and_remote_collection_serialize_both_orderings() -> 
         let store = build_object_store(&env.object_store_config)?;
         let deletion_store = Arc::clone(&store);
         let collector = tokio::task::spawn_blocking(move || {
-            let catalog = rust_olap::catalog::Catalog::load(&path)?;
+            let catalog = rust_olap::catalog::Catalog::new(&path);
             collect_writer_roots(&path, &catalog, 64, |url| {
                 let key = url
                     .strip_prefix("s3://warehouse/")

@@ -12,8 +12,8 @@
 //! scan uses ([`crate::query_exec::execute_scan_query_public`]). It is the cold
 //! tier's fallback when no Ready owned star-tree is bound to the current
 //! snapshot, so the committed set is **always** servable from Iceberg by any
-//! node — the structural step that lets `catalog.json` stop being the source of
-//! truth for committed data (Decision E5: indexed-local → Iceberg-scan on the
+//! node — the structural step that lets Iceberg be the source of truth for
+//! committed data (Decision E5: indexed-local → Iceberg-scan on the
 //! cold tier, a perf-for-correctness trade).
 //!
 //! Iceberg position/equality deletes and the admitted upsert validity bitmap

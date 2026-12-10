@@ -80,7 +80,7 @@ async fn setup_indexed_catalog() -> (
         "inverted index file should exist on disk"
     );
 
-    let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+    let mut catalog = Catalog::new(&data_dir);
     catalog
         .create_table("cities", Arc::clone(&schema))
         .expect("create table");

@@ -125,7 +125,6 @@ async fn load_csv_segment(
         cat.create_table(table_name, schema).expect("create table");
     }
     cat.add_segment(table_name, metadata).expect("add segment");
-    cat.save().expect("save catalog");
 
     segment_id
 }
@@ -197,7 +196,7 @@ async fn baseline_query_without_star_tree() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -236,7 +235,7 @@ async fn query_uses_star_tree_after_index_build() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -249,7 +248,6 @@ async fn query_uses_star_tree_after_index_build() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     // Build star-tree indexes for both segments (simulating what the
@@ -270,9 +268,16 @@ async fn query_uses_star_tree_after_index_build() {
             .unwrap()
             .len();
         let mut cat = catalog.write().unwrap();
-        cat.update_segment_index("cities", seg_id, &config_hash, idx_size, chrono::Utc::now())
-            .unwrap();
-        cat.save().unwrap();
+        cat.set_segment_index(
+            "cities",
+            seg_id,
+            rust_olap::index_state::SidecarKind::StarTree,
+            Some(rust_olap::index_state::IndexState::built_now(
+                config_hash,
+                Some(idx_size),
+            )),
+        )
+        .unwrap();
     }
 
     // Now query — the optimizer should detect the star-tree indexes and
@@ -309,7 +314,7 @@ async fn partial_index_coverage_returns_correct_results() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -321,7 +326,6 @@ async fn partial_index_coverage_returns_correct_results() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     // Build star-tree only for segment 1 — segment 2 has no index.
@@ -358,7 +362,7 @@ async fn missing_index_file_falls_back_to_parquet() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -368,7 +372,6 @@ async fn missing_index_file_falls_back_to_parquet() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
@@ -405,7 +408,7 @@ async fn config_change_rebuilds_index_correctly() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -416,7 +419,6 @@ async fn config_change_rebuilds_index_correctly() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_a.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
@@ -446,7 +448,6 @@ async fn config_change_rebuilds_index_correctly() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     // Rebuild with config B.
@@ -497,7 +498,7 @@ async fn drop_config_falls_back_to_parquet_scan() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -507,7 +508,6 @@ async fn drop_config_falls_back_to_parquet_scan() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
@@ -517,7 +517,6 @@ async fn drop_config_falls_back_to_parquet_scan() {
     {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = None).unwrap();
-        cat.save().unwrap();
     }
     assert!(
         seg1_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
@@ -551,7 +550,7 @@ async fn multi_segment_group_by_re_aggregates_correctly() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     // Both segments have US cities — the star-tree per-segment results must
     // be re-aggregated to produce one row for US.
@@ -565,7 +564,6 @@ async fn multi_segment_group_by_re_aggregates_correctly() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     for seg_id in [&seg1_id, &seg2_id] {
@@ -607,7 +605,7 @@ async fn multi_segment_total_aggregation() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -619,7 +617,6 @@ async fn multi_segment_total_aggregation() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     for seg_id in [&seg1_id, &seg2_id] {
@@ -656,7 +653,7 @@ async fn hll_query_through_star_tree() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -682,7 +679,6 @@ async fn hll_query_through_star_tree() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     for seg_id in [&seg1_id, &seg2_id] {
@@ -754,7 +750,7 @@ async fn where_filter_on_star_tree_dimension() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -789,7 +785,6 @@ async fn where_filter_on_star_tree_dimension() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
@@ -822,7 +817,7 @@ async fn where_filter_value_missing_from_one_segment() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     // Segment 1 has FR, segment 2 does not.
     let csv1 = write_csv(
@@ -843,7 +838,6 @@ async fn where_filter_value_missing_from_one_segment() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
@@ -940,7 +934,7 @@ async fn setup_events_env(tmp: &TempDir) -> (Arc<RwLock<Catalog>>, PathBuf, Sess
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "ev1.csv", EVENTS_1);
     let csv2 = write_csv(&csv_dir, "ev2.csv", EVENTS_2);
@@ -952,7 +946,6 @@ async fn setup_events_env(tmp: &TempDir) -> (Arc<RwLock<Catalog>>, PathBuf, Sess
         let mut cat = catalog.write().unwrap();
         cat.apply_config("events", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("events").join(seg_id);
@@ -973,13 +966,23 @@ async fn assert_matches_scan(
     sql: &str,
 ) {
     // Baseline: remove star-tree config, query via scan.
-    let scan_catalog = Arc::new(RwLock::new(
-        Catalog::load(data_dir).expect("reload catalog for scan baseline"),
-    ));
+    let scan_catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     {
+        let source = catalog.read().unwrap();
+        let table = source.get_table("events").unwrap();
         let mut cat = scan_catalog.write().unwrap();
-        cat.apply_config("events", |s| s.star_tree = None).unwrap();
-        cat.save().unwrap();
+        cat.create_table_with_settings(
+            "events",
+            &table.base_schema(),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                ..table.settings().clone()
+            },
+        )
+        .unwrap();
+        for segment in table.segments() {
+            cat.add_segment("events", segment.clone()).unwrap();
+        }
     }
     let scan_ctx = create_session(&scan_catalog, data_dir);
     let scan_results = scan_ctx.sql(sql).await.unwrap().collect().await.unwrap();
@@ -990,7 +993,6 @@ async fn assert_matches_scan(
         let mut cat = catalog.write().unwrap();
         cat.apply_config("events", |s| s.star_tree = Some(events_star_tree_config()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     let idx_results = ctx.sql(sql).await.unwrap().collect().await.unwrap();
@@ -1213,7 +1215,7 @@ async fn hll_partial_index_coverage() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -1238,7 +1240,6 @@ async fn hll_partial_index_coverage() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     // Build star-tree only for segment 1 — segment 2 has no index.
@@ -1301,7 +1302,7 @@ async fn range_predicate_lower_bound_matches_scan() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -1333,7 +1334,6 @@ async fn range_predicate_lower_bound_matches_scan() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
@@ -1364,7 +1364,7 @@ async fn range_predicate_both_bounds_matches_scan() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -1396,7 +1396,6 @@ async fn range_predicate_both_bounds_matches_scan() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
@@ -1569,7 +1568,7 @@ async fn setup_clickstream_env(tmp: &TempDir) -> SessionContext {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "click.csv", CLICKSTREAM_CSV);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "clicks").await;
@@ -1579,7 +1578,6 @@ async fn setup_clickstream_env(tmp: &TempDir) -> SessionContext {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("clicks", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     let seg_dir = data_dir.join("tables").join("clicks").join(&seg1_id);
     common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
@@ -1632,7 +1630,7 @@ async fn not_eq_sentinel_value_filter() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     // Custom CSV: some rows have browser = "unknown" (a sentinel value).
     let csv_with_sentinel = "\
@@ -1651,7 +1649,6 @@ JP,mobile,Safari,/home,500
         let mut cat = catalog.write().unwrap();
         cat.apply_config("clicks_sentinel", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     let seg_dir = data_dir
         .join("tables")
@@ -1758,7 +1755,7 @@ async fn star_tree_results_match_parquet_scan_results() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -1785,7 +1782,6 @@ async fn star_tree_results_match_parquet_scan_results() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
@@ -1853,7 +1849,6 @@ async fn load_csv_segment_with_transforms(
             .expect("set transforms");
     }
     cat.add_segment(table_name, metadata).expect("add segment");
-    cat.save().expect("save catalog");
     segment_id
 }
 
@@ -1917,7 +1912,7 @@ event_time,event_type,value
         ),
     ];
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
     let seg_id =
         load_csv_segment_with_transforms(&catalog, &data_dir, &csv_path, "events", &transforms)
@@ -1947,7 +1942,6 @@ event_time,event_type,value
         let mut cat = catalog.write().unwrap();
         cat.apply_config("events", |s| s.star_tree = Some(star_config.clone()))
             .unwrap();
-        cat.save().unwrap();
     }
 
     let seg_dir = data_dir.join("tables").join("events").join(&seg_id);

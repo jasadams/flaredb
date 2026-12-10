@@ -292,9 +292,7 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
     .expect("non-empty batch returns Some");
 
     // The single copy lives in the Iceberg warehouse, NOT in `tables/…`.
-    let loc = meta
-        .parquet_location
-        .expect("M3 records the Iceberg data-file URL");
+    let loc = meta.parquet_location;
     assert!(
         loc.contains(&format!("/{WAREHOUSE_PREFIX}/")) && !loc.contains("/tables/"),
         "single copy must live in the Iceberg warehouse, not tables/…: {loc}"

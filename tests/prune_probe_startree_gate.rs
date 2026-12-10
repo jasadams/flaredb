@@ -145,7 +145,7 @@ impl Harness {
             .collect();
         let config = split_dims.map(star_tree_config);
 
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
         let sink = common::local_warehouse_sink(&data_dir).await;
         for (i, csv) in [SEG1_CSV, SEG2_CSV].iter().enumerate() {
@@ -183,7 +183,6 @@ impl Harness {
                 cat.create_table("t", schema).expect("create table");
             }
             cat.add_segment("t", meta).expect("add segment");
-            cat.save().expect("save catalog");
             drop(cat);
         }
 
@@ -199,7 +198,6 @@ impl Harness {
                 cat.apply_config("t", |s| s.star_tree = Some(config.clone()))
                     .expect("set star-tree config");
             }
-            cat.save().expect("save catalog");
         }
 
         let caches = Caches {

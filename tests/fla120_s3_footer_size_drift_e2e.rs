@@ -119,12 +119,11 @@ async fn flush_segment_to_s3(
     )
     .await;
     let segment_id = meta.id.clone();
-    let parquet_location = meta.parquet_location.clone().expect("remote location");
+    let parquet_location = meta.parquet_location.clone();
 
     {
         let mut cat = catalog.write().expect("catalog write");
         cat.add_segment(table, meta).expect("add segment");
-        cat.save().expect("save catalog");
     }
 
     let mut bitmap = roaring::RoaringBitmap::new();
@@ -193,7 +192,6 @@ fn catalog_parquet_location(
         .expect("segment exists")
         .parquet_location
         .clone()
-        .expect("remote Parquet location")
 }
 
 /// Add valid footer metadata without changing any data or index bytes.
@@ -364,7 +362,7 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
     let config = s3_config("fla120-footer-drift");
     let store = object_storage::build_object_store(&config).expect("build store");
 
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps = bitmap_registry::new_bitmap_registry();
     {
         let mut cat = catalog.write().expect("catalog write");
@@ -377,7 +375,6 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
             },
         )
         .expect("create profiles");
-        cat.save().expect("save");
     }
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
         "user_id".to_owned(),
@@ -416,8 +413,6 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
             .reader_policy()
             .is_none()
     );
-    let catalog_path = data_dir.join("catalog.json");
-    let persisted_catalog = std::fs::read(&catalog_path).expect("persisted native catalog");
     let before = store
         .get(&ObjPath::from(key))
         .await
@@ -438,33 +433,47 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
         catalog_size_bytes(&catalog, "profiles", &segment_id),
         Some(catalog_size)
     );
-    assert_eq!(
-        std::fs::read(&catalog_path).expect("unchanged catalog"),
-        persisted_catalog
-    );
 
-    // ── Step 4: simulate a restart — reload the catalog and build a fresh session
+    // ── Step 4: simulate a restart — rebuild the catalog and build a fresh session
     //    so neither the per-segment footer OnceLock nor the shared
     //    ParquetMetadataCache holds a warm footer. ──
+    let published = catalog
+        .read()
+        .expect("catalog")
+        .get_table("profiles")
+        .expect("table")
+        .segments()
+        .to_vec();
     drop(catalog);
     drop(bitmaps);
-    let catalog2 = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("reload catalog"),
-    ));
+    let catalog2 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
 
-    // The startup step installs the configuration Iceberg holds; `catalog.json`
-    // carries the segment list only.
-    catalog2
-        .write()
-        .unwrap()
-        .apply_config("profiles", |s| s.upsert = Some(upsert_config()))
-        .expect("install the upsert configuration");
+    // The startup step installs the table and configuration Iceberg holds and
+    // its committed segment, whose recorded size is the one the seal committed.
+    {
+        let mut restarted = catalog2.write().unwrap();
+        restarted
+            .create_table_with_settings(
+                "profiles",
+                &profiles_schema(),
+                rust_olap::table_settings::TableSettings {
+                    upsert: Some(upsert_config()),
+                    ..Default::default()
+                },
+            )
+            .expect("install the table Iceberg holds");
+        for segment in published {
+            restarted
+                .add_segment("profiles", segment)
+                .expect("install the committed segment");
+        }
+    }
 
     // The reloaded catalog still carries the drifted size_bytes and no local file.
     let reloaded_size = catalog_size_bytes(&catalog2, "profiles", &segment_id).expect("size");
     assert_eq!(
         reloaded_size, catalog_size,
-        "drifted size_bytes must persist across the restart"
+        "the drifted size_bytes is the one the restart installs"
     );
     let local_parquet = data_dir
         .join("tables")

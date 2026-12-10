@@ -662,7 +662,7 @@ mod tests {
     fn catalog_with_cities() -> (TempDir, crate::catalog::Catalog) {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         let tmp = TempDir::new().expect("temp dir");
-        let mut catalog = crate::catalog::Catalog::load(tmp.path()).expect("load catalog");
+        let mut catalog = crate::catalog::Catalog::new(tmp.path());
         let schema = Arc::new(Schema::new(vec![
             Field::new("city", DataType::Utf8, true),
             Field::new("country", DataType::Utf8, true),

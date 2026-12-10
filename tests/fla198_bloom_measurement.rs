@@ -412,7 +412,7 @@ fn provider_table(
             Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
             Some(Arc::clone(bloom_cache)),
             Some(Arc::new(RangeIndexCache::new(usize::MAX))),
-            Some(url),
+            url,
             *size,
         )
         .with_object_store_config(Arc::clone(config));

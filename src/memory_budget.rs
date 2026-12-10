@@ -937,7 +937,7 @@ mod tests {
             )
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let mut catalog = crate::catalog::Catalog::load(directory.path()).unwrap();
+        let mut catalog = crate::catalog::Catalog::new(directory.path());
         catalog.create_table("items", Arc::clone(&schema)).unwrap();
         let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let native = Arc::new(crate::schema_provider::OlapSchema::new(

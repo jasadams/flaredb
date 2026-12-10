@@ -310,7 +310,7 @@ mod tests {
     async fn index_config_range_columns_are_applied_to_the_new_table() {
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let config: TableConfig = serde_json::from_value(serde_json::json!({
             "tableName": "ranged",
             "schema": [{"name": "id", "type": "Int64", "nullable": false}],
@@ -332,7 +332,7 @@ mod tests {
     async fn a_non_int64_range_column_fails_the_config_load_with_a_clear_message() {
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let config: TableConfig = serde_json::from_value(serde_json::json!({
             "tableName": "ranged",
             "schema": [{"name": "label", "type": "Utf8", "nullable": false}],
@@ -350,7 +350,7 @@ mod tests {
     async fn configured_sources_register_and_restore_all_groups_before_intake() {
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         for (table, group) in [
             ("events", None),
             ("profiles", Some("test-profiles")),
@@ -377,7 +377,7 @@ mod tests {
     async fn invalid_ingestion_config_does_not_persist_table() {
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let mut config = config("invalid", Some("valid-group"));
         config.ingestion_config.as_mut().unwrap().topic.clear();
         assert!(
@@ -415,14 +415,10 @@ mod tests {
         .unwrap()
     }
 
-    /// Everything a restart knows of a table with no catalog file: the tables and
-    /// settings Iceberg holds.
+    /// Everything a restart knows of a table: the tables and settings Iceberg holds.
     async fn restart(dir: &Path) -> (Arc<RwLock<Catalog>>, IcebergSink) {
-        if dir.join("catalog.json").exists() {
-            std::fs::remove_file(dir.join("catalog.json")).unwrap();
-        }
         let sink = sink(dir).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir)));
         let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
             .await
             .unwrap();
@@ -438,7 +434,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         register_table_config(&cities_config(), &catalog, &sink)
             .await
             .unwrap();
@@ -525,7 +521,7 @@ mod tests {
     async fn a_created_table_exists_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         crate::repl::commands::table::handle_create(
             &catalog,
             &sink,
@@ -553,7 +549,7 @@ mod tests {
     async fn a_name_iceberg_already_holds_is_refused_at_runtime_and_rebuilt_at_startup() {
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let config = cities_config();
         register_table_config(&config, &catalog, &sink)
             .await
@@ -610,7 +606,7 @@ mod tests {
             .unwrap();
 
         // The catalog lacks the table, as if it had never been loaded.
-        let empty = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let empty = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let error = register_table_config(&config, &empty, &sink)
             .await
             .unwrap_err();
@@ -745,7 +741,7 @@ mod tests {
             )
             .unwrap();
         }
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
             .await
             .unwrap();
@@ -807,7 +803,7 @@ mod tests {
             .await
             .unwrap();
         let sink = IcebergSink::with_catalog(Arc::new(memory), "flaredb");
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
             .await
             .unwrap();

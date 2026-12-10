@@ -342,7 +342,7 @@ impl MutableTableProvider {
                     segment.matches_published_catalog_file(
                         candidate.row_count,
                         candidate.size_bytes,
-                        candidate.parquet_location.as_deref(),
+                        candidate.parquet_location.as_str(),
                     )
                 });
             if !valid {
@@ -654,10 +654,7 @@ impl MutableTableProvider {
                 );
                 // S3-backed segments need the store config so the scan path can
                 // stream them (otherwise they resolve to a removed local file).
-                let ps = if parquet_location
-                    .as_deref()
-                    .is_some_and(|location| location.starts_with("s3://"))
-                {
+                let ps = if parquet_location.starts_with("s3://") {
                     if let Some(ref osc) = self.object_store_config {
                         ps.with_object_store_config(Arc::clone(osc))
                     } else {
@@ -974,7 +971,7 @@ mod tests {
     async fn staged_seal_stays_hidden_during_concurrent_refresh() {
         let tmp = TempDir::new().unwrap();
         let schema = test_schema();
-        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        let mut catalog = Catalog::new(tmp.path());
         catalog.create_table("cities", Arc::clone(&schema)).unwrap();
         let catalog = Arc::new(RwLock::new(catalog));
         let source = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -1011,7 +1008,6 @@ mod tests {
             provider.stage_flush_unfenced(&source, &meta.id).unwrap();
             let mut catalog = catalog.write().unwrap();
             catalog.add_segment("cities", meta).unwrap();
-            catalog.save().unwrap();
         }
         // This is the publication refresh path while shared validity
         // persistence is still pending. The seal exists durably in the catalog.
@@ -1326,13 +1322,11 @@ mod tests {
         // Build a catalog that knows about the committed segment so
         // refresh_immutable_from_catalog can rebuild the SegmentTable from it.
         let catalog = {
-            let mut cat =
-                crate::catalog::Catalog::load(&data_dir).expect("catalog load should succeed");
+            let mut cat = crate::catalog::Catalog::new(&data_dir);
             cat.create_table(table_name, Arc::clone(&schema))
                 .expect("create_table should succeed");
             cat.add_segment(table_name, meta.clone())
                 .expect("add_segment should succeed");
-            cat.save().expect("catalog save should succeed");
             Arc::new(RwLock::new(cat))
         };
 
@@ -1418,7 +1412,6 @@ mod tests {
             let mut cat = catalog.write().expect("catalog lock");
             cat.add_segment(table_name, new_meta)
                 .expect("add_segment should succeed");
-            cat.save().expect("catalog save should succeed");
         }
 
         let at_commit = count_via_scan(&provider, table_name).await;

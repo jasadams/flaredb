@@ -92,6 +92,32 @@ pub(super) async fn committed_offset(
         .and_then(|watermark| watermark.offset(partition))
 }
 
+/// The file-catalog sink under `dir`, which every task of that data directory
+/// seals through, as a writer started without `--iceberg-warehouse` has one sink
+/// for all of its tasks. The warehouse admits one opener at a time, so pipelines
+/// over one directory share the sink while any of them is alive; once all are
+/// gone the next pipeline opens it again.
+fn shared_sink(dir: &std::path::Path) -> Arc<crate::iceberg_sink::IcebergSink> {
+    static SINKS: std::sync::Mutex<
+        Option<HashMap<std::path::PathBuf, std::sync::Weak<crate::iceberg_sink::IcebergSink>>>,
+    > = std::sync::Mutex::new(None);
+    let mut sinks = SINKS.lock().unwrap();
+    let sinks = sinks.get_or_insert_with(HashMap::new);
+    if let Some(sink) = sinks.get(dir).and_then(std::sync::Weak::upgrade) {
+        return sink;
+    }
+    let sink = Arc::new(
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                crate::iceberg_sink::IcebergSink::open_writer_warehouse(dir, None, "flaredb", None),
+            )
+        })
+        .expect("open the file-catalog sink"),
+    );
+    sinks.insert(dir.to_path_buf(), Arc::downgrade(&sink));
+    sink
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pipeline(
     runtime: &Arc<IngestionRuntime>,
@@ -106,16 +132,7 @@ pub(super) fn pipeline(
     upsert: bool,
 ) -> Pipeline {
     let schema = fixture_schema(derived);
-    // Every task seals through the file-catalog sink under `dir`, as a writer
-    // started without `--iceberg-warehouse` does.
-    let sink = Arc::new(
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(
-                crate::iceberg_sink::IcebergSink::open_writer_warehouse(dir, None, "flaredb", None),
-            )
-        })
-        .expect("open the file-catalog sink"),
-    );
+    let sink = shared_sink(dir);
     let transforms = derived.then(|| {
         vec![TransformConfig {
             derived_column: "initial".to_owned(),
@@ -153,7 +170,6 @@ pub(super) fn pipeline(
             "city".to_owned(),
         ])))
     });
-    catalog.write().unwrap().save().unwrap();
     let segments: Vec<_> = partitions
         .iter()
         .map(|p| {
@@ -325,7 +341,7 @@ pub(super) async fn broker_fixture() {
         .await
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let budgets = budgets_with_query(64 * 1024 * 1024, true);
     let query_saturated = budgets
         .budget(Group::Query)
@@ -582,7 +598,7 @@ pub(super) fn local_runtime(cap: usize) -> Arc<IngestionRuntime> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permanent_oversize_preserves_offset_and_backing_then_smaller_record_seals() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(1024 * 1024);
     let _pipeline = pipeline(
         &runtime,
@@ -621,7 +637,7 @@ async fn permanent_oversize_preserves_offset_and_backing_then_smaller_record_sea
 async fn unpublished_append_and_pk_failures_restore_prior_winner() {
     for point in 1..=3 {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let runtime = local_runtime(2 * 1024 * 1024);
         let _pipeline = pipeline(
             &runtime,
@@ -678,7 +694,7 @@ async fn unpublished_append_and_pk_failures_restore_prior_winner() {
 async fn seal_publication_stage_failures_remain_replayable() {
     for point in 4..=6 {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let runtime = local_runtime(2 * 1024 * 1024);
         let pipeline = pipeline(
             &runtime,
@@ -727,7 +743,7 @@ async fn seal_publication_stage_failures_remain_replayable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let schema = fixture_schema(false);
     let runtime = Arc::new(
         IngestionRuntime::new(
@@ -841,7 +857,7 @@ async fn city_rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(4 * 1024 * 1024);
     let live = pipeline(
         &runtime,
@@ -898,7 +914,7 @@ async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
     assert_no_validity_files(dir.path());
 
     // Restart: fresh registries, rebuilt from Iceberg alone.
-    let restarted_catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let restarted_catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let bitmaps = crate::bitmap_registry::new_bitmap_registry();
     let pk = crate::upsert::new_pk_index_registry();
     let metadata = crate::parquet_metadata_cache::ParquetMetadataCache::new(16);
@@ -1040,7 +1056,7 @@ async fn restarted_rows(
     sink: &crate::iceberg_sink::IcebergSink,
     table: &str,
 ) -> Vec<String> {
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir)));
     let bitmaps = crate::bitmap_registry::new_bitmap_registry();
     let pk = crate::upsert::new_pk_index_registry();
     let metadata = crate::parquet_metadata_cache::ParquetMetadataCache::new(16);
@@ -1098,7 +1114,7 @@ async fn restarted_rows(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn load_and_streaming_supersede_each_other_live_and_after_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(4 * 1024 * 1024);
     let source = pipeline(
         &runtime,
@@ -1166,7 +1182,7 @@ async fn load_and_streaming_supersede_each_other_live_and_after_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(4 * 1024 * 1024);
     let source = pipeline(
         &runtime,
@@ -1253,7 +1269,7 @@ async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(4 * 1024 * 1024);
     let source = pipeline(
         &runtime,
@@ -1291,7 +1307,7 @@ async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_append_only_load_is_visible_through_the_live_provider() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(4 * 1024 * 1024);
     let source = pipeline(
         &runtime,
@@ -1564,7 +1580,7 @@ fn partition_rows(catalog: &Arc<RwLock<Catalog>>, table: &str, partition: i32) -
         .segments()
         .iter()
         .filter(|meta| meta.id.starts_with(&format!("{table}__p{partition}__o")))
-        .map(|meta| meta.parquet_location.clone().expect("sealed data file"))
+        .map(|meta| meta.parquet_location.clone())
         .collect::<Vec<_>>();
     let mut values = Vec::new();
     for location in ids {
@@ -1604,7 +1620,7 @@ fn partition_rows(catalog: &Arc<RwLock<Catalog>>, table: &str, partition: i32) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failure_after_checkpoint_retains_one_durable_published_winner() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(2 * 1024 * 1024);
     let pipeline = pipeline(
         &runtime,

@@ -153,7 +153,7 @@ impl Fixture {
     async fn new(remote: bool, hot: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let catalog = {
-            let mut catalog = Catalog::load(tmp.path()).unwrap();
+            let mut catalog = Catalog::new(tmp.path());
             catalog
                 .set_reader_policy(&common::harness_reader_policy())
                 .unwrap();
@@ -229,7 +229,6 @@ impl Fixture {
                 .unwrap();
             cold.push(metadata);
         }
-        catalog.write().unwrap().save().unwrap();
         let bloom = Arc::new(BloomFilterCache::new(8 * 1024 * 1024));
         let inverted = Arc::new(InvertedIndexCache::new(0));
         let pq = Arc::new(ParquetMetadataCache::new(0));
@@ -326,7 +325,7 @@ impl Fixture {
                     !path.exists(),
                     "remote fixture must use the shared object-store reader"
                 );
-                let location = metadata.parquet_location.as_ref().unwrap();
+                let location = &metadata.parquet_location;
                 let key = location
                     .strip_prefix(&format!("s3://{}/", config.bucket))
                     .unwrap();
@@ -348,7 +347,7 @@ impl Fixture {
                 .unwrap();
                 (bytes, filters)
             } else {
-                let path = PathBuf::from(metadata.parquet_location.as_ref().unwrap());
+                let path = PathBuf::from(&metadata.parquet_location);
                 (
                     bytes::Bytes::from(std::fs::read(&path).unwrap()),
                     BloomFilterSet::load_from_path(&path).unwrap(),
@@ -359,7 +358,7 @@ impl Fixture {
             // shared counting store can classify its reads as footer, bloom or
             // data. The fixture already reads this object; recording costs no IO.
             if let (Some(config), Some(io)) = (&self.remote, &self.io) {
-                let location = metadata.parquet_location.as_ref().unwrap();
+                let location = &metadata.parquet_location;
                 let key = location
                     .strip_prefix(&format!("s3://{}/", config.bucket))
                     .unwrap();
@@ -700,7 +699,6 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         .unwrap();
         let mut catalog = h.catalog.write().unwrap();
         catalog.add_segment("events", metadata).unwrap();
-        catalog.save().unwrap();
     }
     h.provider
         .finish_flush(&h.catalog, "events", &h.source)

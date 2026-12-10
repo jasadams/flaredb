@@ -104,7 +104,7 @@ impl Startup {
             .unwrap();
         let sink = Arc::new(IcebergSink::with_catalog(Arc::new(memory), "recovery"));
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let catalog = Arc::new(RwLock::new(Catalog::load(data.path()).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(data.path())));
         for table in tables {
             let ingestion = IngestionConfig::new(
                 brokers.to_owned(),
@@ -190,7 +190,7 @@ impl Startup {
     /// Production restart: the catalog is read from disk, every table's committed
     /// state is rebuilt from Iceberg, then ingestion resumes.
     async fn recover(&mut self) {
-        *self.catalog.write().unwrap() = Catalog::load(self.data.path()).unwrap();
+        *self.catalog.write().unwrap() = Catalog::new(self.data.path());
         rust_olap::committed_recovery::load_catalog_from_iceberg(&self.catalog, &self.sink)
             .await
             .unwrap();
@@ -230,7 +230,7 @@ impl Startup {
 
     /// A table whose committed input is gone is `Unavailable`: it installs no
     /// provider or primary-key index, starts no ingestion, and serves no segments
-    /// from the catalog file.
+    /// from memory.
     fn assert_refused_without_consumption(&self) {
         assert_eq!(
             rust_olap::health::status_nonblocking(&self.recovery, "events"),
@@ -500,7 +500,7 @@ async fn assert_authoritative_catalog(startup: &Startup) {
             .iter()
             .find(|s| s.id == file.segment_id)
             .unwrap();
-        assert_eq!(segment.parquet_location.as_deref(), Some(file.url.as_str()));
+        assert_eq!(segment.parquet_location, file.url);
         assert_eq!(u64::try_from(segment.row_count).unwrap(), file.record_count);
     }
 }
@@ -623,7 +623,7 @@ async fn resume_offsets_are_the_committed_watermark_plus_one_with_no_offsets_fil
 async fn the_repl_entry_points_keep_an_unavailable_table_refused() {
     let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
     startup.commit("events", 0, 20, vec![20]).await;
-    // The catalog file still lists a segment; it is not trusted.
+    // The in-memory catalog still lists a segment; it is not trusted.
     startup
         .catalog
         .write()
@@ -634,14 +634,8 @@ async fn the_repl_entry_points_keep_an_unavailable_table_refused() {
                 id: "events__p0__o20".to_owned(),
                 row_count: 1,
                 size_bytes: 1,
-                created_at: chrono::Utc::now(),
-                index_config_hash: None,
-                index_size_bytes: None,
-                indexed_at: None,
-                inverted_index_hash: None,
-                bloom_filter_hash: None,
-                range_index_hash: None,
-                parquet_location: Some("file:///gone.parquet".to_owned()),
+                parquet_location: "file:///gone.parquet".to_owned(),
+                indexes: Default::default(),
             },
         )
         .unwrap();
@@ -787,7 +781,7 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
 }
 
 /// A table that `--load-tables` registered on an earlier start and whose commits
-/// Iceberg holds (the catalog file never heard of it) is rebuilt from Iceberg
+/// Iceberg holds (the in-memory catalog never heard of it) is rebuilt from Iceberg
 /// before anything is served, with the ingestion source its Iceberg table
 /// declares, and its ingestion resumes one past the committed offset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -816,9 +810,8 @@ async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
     .unwrap();
     startup.commit("events", 0, 20, vec![20, 10]).await;
 
-    // The restart: nothing in memory, and no catalog file.
-    std::fs::remove_file(startup.data.path().join("catalog.json")).unwrap();
-    *startup.catalog.write().unwrap() = Catalog::load(startup.data.path()).unwrap();
+    // The restart: nothing in memory.
+    *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
     assert!(
         startup
             .catalog
@@ -848,7 +841,7 @@ async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
     };
     assert_eq!(segments.len(), 1, "the committed segment is there");
     assert_eq!(segments[0].row_count, 2);
-    assert!(segments[0].parquet_location.is_some());
+    assert!(!segments[0].parquet_location.is_empty());
     let watermark = committed_watermark(&startup.state, "events", &config).unwrap();
     assert_eq!(committed_resume_offsets(watermark.as_ref(), 1), [Some(20)]);
 }
@@ -863,14 +856,11 @@ fn startup_index_recovery_queues_range_index_rebuilds() {
         id: id.to_owned(),
         row_count: 1,
         size_bytes: 1,
-        created_at: chrono::Utc::now(),
-        index_config_hash: None,
-        index_size_bytes: None,
-        indexed_at: None,
-        inverted_index_hash: None,
-        bloom_filter_hash: None,
-        range_index_hash: hash,
-        parquet_location: None,
+        parquet_location: format!("/data/events/{id}/data.parquet"),
+        indexes: rust_olap::index_state::SegmentIndexes {
+            range: hash.map(|hash| rust_olap::index_state::IndexState::built_now(hash, None)),
+            ..Default::default()
+        },
     };
     let columns = vec!["id".to_owned()];
     let hash = rust_olap::catalog::compute_range_index_hash(&columns);

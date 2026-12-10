@@ -18,6 +18,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::ExecutionPlan;
 use rust_olap::catalog::{BloomFilterColumnConfig, SegmentMetadata};
 use rust_olap::iceberg_sink::{PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID};
+use rust_olap::index_state::{IndexRecord, SidecarKind};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 fn schema() -> SchemaRef {
@@ -170,33 +171,35 @@ async fn assert_sealed_segments(fixture: &SealedFixture) {
             assert!(dir.join(file).exists(), "{} must have {file}", meta.id);
         }
         assert_eq!(
-            meta.index_config_hash.as_deref(),
+            meta.indexes.config_hash(SidecarKind::StarTree),
             Some(indexes.star_tree.as_ref().unwrap().config_hash().as_str())
         );
-        assert!(meta.index_size_bytes.is_some_and(|size| size > 0));
-        assert!(meta.indexed_at.is_some());
+        assert!(
+            meta.indexes
+                .star_tree
+                .as_ref()
+                .and_then(|state| state.size_bytes)
+                .is_some_and(|size| size > 0)
+        );
         assert_eq!(
-            meta.inverted_index_hash.as_deref(),
+            meta.indexes.config_hash(SidecarKind::Inverted),
             Some(
                 rust_olap::catalog::compute_inverted_index_hash(indexes.inverted.as_ref().unwrap())
                     .as_str()
             )
         );
         assert_eq!(
-            meta.bloom_filter_hash.as_deref(),
-            Some(
-                rust_olap::catalog::compute_bloom_filter_hash(indexes.bloom.as_ref().unwrap())
-                    .as_str()
-            )
-        );
-        assert_eq!(
-            meta.range_index_hash.as_deref(),
+            meta.indexes.config_hash(SidecarKind::Range),
             Some(
                 rust_olap::catalog::compute_range_index_hash(indexes.range.as_ref().unwrap())
                     .as_str()
             )
         );
-        assert!(meta.parquet_location.is_some());
+        assert!(!meta.parquet_location.is_empty());
+        // The same state is recorded beside the index files, where a restart finds it.
+        let record = IndexRecord::read(&dir).unwrap().expect("index record");
+        assert_eq!(record.indexes, meta.indexes);
+        assert_eq!(record.parquet_location, meta.parquet_location);
     }
 
     // The covered GROUP BY is answered from the star-tree, not a scan.
@@ -250,7 +253,7 @@ async fn two_segments_seal_into_a_local_file_catalog_warehouse() {
     assert_sealed_segments(&fixture).await;
     // The data files are in the local warehouse.
     for meta in &fixture.segments {
-        let location = meta.parquet_location.as_deref().unwrap();
+        let location = meta.parquet_location.as_str();
         assert!(
             Path::new(location).starts_with(fixture.data_dir.join("warehouse")),
             "{location} must be in the local warehouse"
@@ -274,7 +277,7 @@ async fn two_segments_seal_into_an_s3_warehouse() {
     assert_sealed_segments(&fixture).await;
     let prefix = format!("s3://{bucket}/warehouse/");
     for meta in &fixture.segments {
-        let location = meta.parquet_location.as_deref().unwrap();
+        let location = meta.parquet_location.as_str();
         assert!(location.starts_with(&prefix), "{location} must be in S3");
     }
     // The table's Iceberg metadata files are objects in the store too.

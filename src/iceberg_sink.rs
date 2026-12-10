@@ -13,8 +13,8 @@
 //! catalog-driven, plus the deterministic segment id (the **idempotency key**)
 //! and the schema id.
 //!
-//! This is **additive** (Phase 3): the local `catalog.json` remains the source of
-//! truth for reads; Iceberg is a parallel, interoperable record. The sink never
+//! Iceberg is the record of every seal: the in-memory catalog is rebuilt from it at
+//! start. The sink never
 //! gates ingestion liveness — a commit failure is the caller's to retry /
 //! reconcile, never a seal blocker.
 //!
@@ -580,6 +580,21 @@ impl IcebergSink {
             .insert(native_uuid.to_owned());
         Ok(())
     }
+    /// Reopen a generation whose DROP was refused before anything was removed.
+    pub fn reopen_table_generation(&self, table: &str, native_uuid: &str) -> Result<()> {
+        let mut closed = self
+            .closed_generations
+            .lock()
+            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?;
+        if let Some(generations) = closed.get_mut(table) {
+            generations.remove(native_uuid);
+            if generations.is_empty() {
+                closed.remove(table);
+            }
+        }
+        drop(closed);
+        Ok(())
+    }
     pub fn maintenance_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.maintenance)
     }
@@ -677,7 +692,7 @@ impl IcebergSink {
         native_uuid: &str,
     ) -> Result<Table> {
         let _maintenance = self.maintenance.lock().await;
-        self.create_iceberg_table_unlocked(table, schema, settings, native_uuid)
+        self.create_iceberg_table_unlocked(table, schema, settings, Some(native_uuid))
             .await
     }
 
@@ -686,14 +701,15 @@ impl IcebergSink {
         table: &str,
         arrow_schema: &ArrowSchema,
         settings: &TableSettings,
-        native_uuid: &str,
+        native_uuid: Option<&str>,
     ) -> Result<Table> {
-        if let Some(closed) = self
-            .closed_generations
-            .lock()
-            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
-            .get(table)
-        {
+        if let (Some(native_uuid), Some(closed)) = (
+            native_uuid,
+            self.closed_generations
+                .lock()
+                .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
+                .get(table),
+        ) {
             anyhow::ensure!(
                 !closed.contains(native_uuid),
                 "sealed table generation has been dropped; reopen ingestion for the new table UUID"
@@ -764,7 +780,6 @@ impl IcebergSink {
         settings: TableSettings,
     ) -> Result<()> {
         let _maintenance = self.maintenance.lock().await;
-        let table_uuid = crate::catalog::new_table_uuid();
         let full_schema = crate::catalog::runtime_schema(name, base_schema, &settings)?;
         let known = catalog
             .read()
@@ -772,8 +787,11 @@ impl IcebergSink {
             .get_table(name)
             .is_some();
         anyhow::ensure!(!known, "table '{name}' already exists");
-        self.create_iceberg_table_unlocked(name, &full_schema, &settings, &table_uuid)
+        // The table's identity is its Iceberg UUID, the same after every restart.
+        let created = self
+            .create_iceberg_table_unlocked(name, &full_schema, &settings, None)
             .await?;
+        let table_uuid = created.metadata().uuid().to_string();
         catalog
             .write()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
@@ -871,9 +889,24 @@ impl IcebergSink {
     /// A table's declared schema and its settings, as its Iceberg table holds them.
     ///
     /// # Errors
-    /// The table does not exist or its metadata cannot be decoded.
+    /// The table does not exist, its metadata cannot be decoded, or the reader
+    /// policy it advertises is not the one this server started with (a policy
+    /// cannot be hot edited; roll it out in coordination).
     pub async fn table_definition(&self, table: &str) -> Result<(SchemaRef, TableSettings)> {
+        let (schema, settings, _) = self.table_definition_with_uuid(table).await?;
+        Ok((schema, settings))
+    }
+
+    /// [`Self::table_definition`] and the table's identity: its Iceberg UUID.
+    ///
+    /// # Errors
+    /// As [`Self::table_definition`].
+    pub async fn table_definition_with_uuid(
+        &self,
+        table: &str,
+    ) -> Result<(SchemaRef, TableSettings, String)> {
         let loaded = self.load_required_table(table).await?;
+
         // The Iceberg field ids are Iceberg's bookkeeping, not part of the
         // table's runtime schema.
         let declared = declared_arrow_schema(&loaded)?;
@@ -882,9 +915,16 @@ impl IcebergSink {
             .iter()
             .map(|field| Arc::new(field.as_ref().clone().with_metadata(HashMap::new())))
             .collect();
+        anyhow::ensure!(
+            crate::read_lifetime::ReaderPolicy::from_properties(loaded.metadata().properties())?
+                == self.reader_policy,
+            "reader policy of table '{table}' differs from the startup policy; \
+             it cannot be hot edited, use coordinated rollout"
+        );
         Ok((
             Arc::new(ArrowSchema::new(fields)),
             TableSettings::from_properties(table, loaded.metadata().properties())?,
+            loaded.metadata().uuid().to_string(),
         ))
     }
 
@@ -1248,7 +1288,7 @@ impl IcebergSink {
     }
 
     /// The table's Arrow schema, derived from its current Iceberg schema — what a
-    /// reader registers the table with (no local `catalog.json` needed).
+    /// reader registers the table with (no local state needed).
     pub async fn table_arrow_schema(&self, table: &str) -> Option<SchemaRef> {
         let tbl = self
             .catalog
@@ -1824,7 +1864,7 @@ mod tests {
         let (directory, sink, schema) = recovery_sink().await;
         let mut config = recovery_upsert_config();
         config.primary_key_columns = vec!["missing".to_owned()];
-        let catalog = RwLock::new(OlapCatalog::empty(directory.path()));
+        let catalog = RwLock::new(OlapCatalog::new(directory.path()));
         assert!(
             sink.create_table(
                 &catalog,
@@ -1974,19 +2014,12 @@ mod tests {
     }
 
     fn seg(id: &str) -> crate::catalog::SegmentMetadata {
-        use chrono::{TimeZone as _, Utc};
         crate::catalog::SegmentMetadata {
             id: id.to_owned(),
             row_count: 100,
             size_bytes: 1000,
-            created_at: Utc.with_ymd_and_hms(2026, 6, 22, 0, 0, 0).unwrap(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: format!("file:///warehouse/{id}.parquet"),
+            indexes: Default::default(),
         }
     }
 

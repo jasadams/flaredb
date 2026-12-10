@@ -123,8 +123,8 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
     std::fs::create_dir_all(&directory).unwrap();
     let schema = write_wide_mixed_fixture(&directory);
     let bitmap = Arc::new(RwLock::new((0u32..2).collect::<RoaringBitmap>()));
-    let segment = Arc::new(ParquetSegment::with_index_cache(
-        directory,
+    let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
+        directory.clone(),
         Arc::clone(&schema),
         None,
         Some(Arc::clone(&bitmap)),
@@ -133,6 +133,11 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
         None,
         None,
         None,
+        directory
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
     ));
     let provider = Arc::new(InvalidateAfterScan {
         inner: SegmentTable::new(
@@ -237,9 +242,7 @@ async fn add_csv_segment(
 
 /// The sealed data file of segment `id`, as the catalog records it.
 fn sealed_data_file(catalog: &Arc<RwLock<Catalog>>, id: &str) -> String {
-    sealed_metadata(catalog, id)
-        .parquet_location
-        .expect("sealed segment with a data file")
+    sealed_metadata(catalog, id).parquet_location
 }
 
 fn sealed_metadata(
@@ -270,7 +273,7 @@ fn sealed_segment(
     star_tree_cache: Arc<StarTreeIndexCache>,
 ) -> ParquetSegment {
     let metadata = sealed_metadata(catalog, id);
-    let location = metadata.parquet_location.expect("sealed data file");
+    let location = metadata.parquet_location;
     let size = std::fs::metadata(&location).unwrap().len();
     ParquetSegment::with_index_cache_and_location(
         root.join("tables/events").join(id),
@@ -282,7 +285,7 @@ fn sealed_segment(
         None,
         None,
         None,
-        Some(location),
+        location,
         size,
     )
 }
@@ -311,7 +314,7 @@ async fn mixed_index_fixture() -> (
     let cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
         4 * 1024 * 1024,
     ));
-    let catalog = Arc::new(RwLock::new(Catalog::load(root).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(root)));
     let indexed = add_csv_segment(&catalog, root, "indexed", "id,v\na,10\nb,20\n").await;
     let fallback = add_csv_segment(&catalog, root, "fallback", "id,v\nc,30\nd,40\n").await;
     let config = indexed_config();
@@ -476,7 +479,7 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
         Some(Arc::clone(&inverted_cache)),
         None,
         None,
-        Some("s3://generation-test/original.parquet".to_owned()),
+        "s3://generation-test/original.parquet".to_owned(),
         size,
     ));
     let store = InMemory::new();
@@ -534,7 +537,7 @@ async fn catalog_constructor_binds_bitmap_before_generation_publication_can_adva
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let catalog = Arc::new(RwLock::new(Catalog::load(root).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(root)));
     let id = add_csv_segment(&catalog, root, "original", "id,v\na,10\nb,20\n").await;
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &id, std::iter::once(1).collect()).unwrap();
@@ -780,7 +783,7 @@ async fn publish_remote_fixture(
     {
         let mut catalog = catalog.write().unwrap();
         let mut metadata = catalog.get_table("events").unwrap().segments()[0].clone();
-        metadata.parquet_location = Some(location.clone());
+        metadata.parquet_location = location.clone();
         catalog.remove_segment("events", id).unwrap();
         catalog.add_segment("events", metadata).unwrap();
     }
@@ -790,7 +793,7 @@ async fn publish_remote_fixture(
 async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
-    let catalog = Arc::new(RwLock::new(Catalog::load(root).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(root)));
     let id = add_csv_segment(&catalog, root, "remote", "id,v\na,10\nb,20\n").await;
     let directory = root.join("tables/events").join(&id);
     let index = indexed_config();
@@ -844,7 +847,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
             None,
             None,
             None,
-            Some(location.clone()),
+            location.clone(),
             size,
         )
         .with_object_store_config(config),
@@ -1102,7 +1105,7 @@ async fn mutable_sealed_upsert_fixture() -> (
     use std::collections::HashMap;
 
     let temporary = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(temporary.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(temporary.path())));
     let sealed = add_csv_segment(&catalog, temporary.path(), "sealed", "id,v\nkey,10\n").await;
     catalog
         .write()

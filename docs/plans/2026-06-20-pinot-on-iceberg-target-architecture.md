@@ -6,8 +6,9 @@
 **Related:** the split index/data model in `CLAUDE.md`; FLA-117 (versioned S3 keys), FLA-119 (prune-probe gating), FLA-120 (live footer size)
 
 > **For future agents:** This is the direction FlareDB is moving toward. It is a *target*, not the
-> current state. Today's catalog is a local `catalog.json` (single-writer, no concurrency control)
-> and all indexes are local-only sidecars. Do not assume any of the Iceberg integration below
+> current state. Today the serving catalog is in memory and rebuilt from Iceberg at start (the only
+> local state is each segment's `indexes.json`, a cache of its index files), and all
+> indexes are local-only sidecars. Do not assume any of the Iceberg integration below
 > exists yet. When working on catalog, segment-sealing, index-binding, or multi-node code, design
 > *toward* this target so we don't dig the hand-rolled hole deeper. Decisions explicitly deferred
 > are listed in "Open decisions" — do not silently resolve them; flag and ask.
@@ -135,7 +136,7 @@ in manifests; heavy derived blobs go to Puffin-style sidecars.
 
 | Concern | Today (hand-rolled) | Target |
 |---|---|---|
-| Catalog | local `catalog.json`, single-writer, no concurrency control, source of truth | Iceberg catalog (REST/Glue/SQL/…) via `iceberg-rust`; OCC commits |
+| Catalog | in-memory serving catalog rebuilt from the owned Iceberg tables at start (single writer, file or REST Iceberg catalog) | Iceberg catalog (REST/Glue/SQL/…) via `iceberg-rust`; OCC commits |
 | Sealed segment | ULID dir, Parquet→S3, recorded in local catalog | Iceberg data file + snapshot append; offset watermark in snapshot summary |
 | Segment data in S3 | `tables/{t}/{ulid}/data.parquet`, versioned on compaction (FLA-117) | Iceberg-managed data files + manifests |
 | Indexes | local-only sidecars (`startree.idx`/`inverted.idx`/`range_*.idx`/`valid_docs.bitmap`); bloom embedded in Parquet | typed Puffin-style blobs in a separate index store, snapshot-bound via `IndexCatalog` |

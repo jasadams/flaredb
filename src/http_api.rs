@@ -742,7 +742,7 @@ mod tests {
     /// need a `SessionContext` (e.g. SQL query tests).
     fn test_state_with_ctx(ctx: SessionContext) -> AppState {
         let tmp = tempfile::TempDir::new().expect("create temp dir");
-        let catalog = Catalog::load(tmp.path()).expect("load empty catalog");
+        let catalog = Catalog::new(tmp.path());
         AppState {
             ctx,
             catalog: Arc::new(RwLock::new(catalog)),
@@ -996,7 +996,7 @@ mod tests {
             Field::new("name", DataType::Utf8, true),
         ]));
 
-        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        let mut catalog = Catalog::new(&data_dir);
         catalog
             .create_table("http_test_table", schema)
             .expect("create table");
