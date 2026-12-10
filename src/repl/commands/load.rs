@@ -82,10 +82,13 @@ mod tests {
             name: "events".to_owned(),
             star_tree_config: table.star_tree_config().cloned(),
             inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+            range_columns: table.range_index_columns().map(<[String]>::to_vec),
             segments: table.segments().to_vec(),
         };
         let dir = data_dir.join("tables/events");
-        collect_star_tree_jobs(&info, &dir).len() + collect_inverted_index_jobs(&info, &dir).len()
+        collect_star_tree_jobs(&info, &dir).len()
+            + collect_inverted_index_jobs(&info, &dir).len()
+            + crate::recovery::collect_range_index_jobs(&info, &dir).len()
     }
 
     #[tokio::test]

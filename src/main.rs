@@ -27,7 +27,6 @@ use cli::{
 };
 use recovery::{recover_indexes, recover_ingestions};
 use repl::{ReplState, repl_loop, spawn_task_monitor};
-use table_config_loader::load_table_configs;
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
@@ -274,10 +273,20 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    // Every table's sealed state, and for an upsert table its primary-key index
-    // and validity, comes from Iceberg before any query is served.
-    recovery::recover_committed_tables(&data_dir, &catalog_arc, &repl_state, &recovery_registry)
-        .await?;
+    repl_state.recovery = Arc::clone(&recovery_registry);
+
+    // The config files' tables, then every table's sealed state (and, for an
+    // upsert table, its key index and validity) from Iceberg, before any query
+    // is served.
+    recovery::prepare_committed_state(
+        cli.load_tables.as_deref(),
+        cli.brokers.as_deref(),
+        &data_dir,
+        &catalog_arc,
+        &repl_state,
+        &recovery_registry,
+    )
+    .await?;
 
     // Phase 2a: share the foreign-Iceberg star-tree registry from ReplState with
     // the optimizer (SEAM 1) and the segment source (SEAM 2). Configure the
@@ -455,11 +464,6 @@ async fn main() -> Result<()> {
         // Seed every table `Ready` so the local REPL itself is never gated; the
         // production serve-during-recovery target is the server branch below.
         mark_all_ready(&recovery_registry, &catalog_arc);
-        if let Some(ref tables_dir) = cli.load_tables
-            && let Err(e) = load_table_configs(tables_dir, &catalog_arc, cli.brokers.as_deref())
-        {
-            record_startup_error(&repl_state.task_health, "table-config-loader", &e);
-        }
         if let Err(e) = recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state) {
             record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
         }
@@ -565,8 +569,6 @@ async fn main() -> Result<()> {
         let recovery_catalog = Arc::clone(&catalog_arc);
         let recovery_data_dir = data_dir.clone();
         let recovery_reg = Arc::clone(&recovery_registry);
-        let load_tables = cli.load_tables.clone();
-        let brokers = cli.brokers.clone();
         let recovery_handle = tokio::spawn(async move {
             run_background_recovery(
                 &recovery_ctx,
@@ -574,8 +576,6 @@ async fn main() -> Result<()> {
                 &recovery_catalog,
                 &mut repl_state,
                 &recovery_reg,
-                load_tables.as_deref(),
-                brokers.as_deref(),
             );
 
             if let Err(e) = tokio::signal::ctrl_c().await {
@@ -735,6 +735,12 @@ fn mark_all_ready(registry: &rust_olap::health::RecoveryRegistry, catalog: &Arc<
         cat.list_tables().into_iter().map(str::to_owned).collect()
     };
     for name in names {
+        // A table whose committed state could not be rebuilt stays refused.
+        if rust_olap::health::status_nonblocking(registry, &name)
+            == Some(rust_olap::health::RecoveryStatus::Unavailable)
+        {
+            continue;
+        }
         if let Err(e) =
             rust_olap::health::mark(registry, &name, rust_olap::health::RecoveryStatus::Ready)
         {
@@ -800,15 +806,7 @@ fn run_background_recovery(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
     recovery_registry: &rust_olap::health::RecoveryRegistry,
-    load_tables: Option<&std::path::Path>,
-    brokers: Option<&str>,
 ) {
-    // All new and persisted sources must be known before sizing/finalizing intake.
-    if let Some(tables_dir) = load_tables
-        && let Err(e) = load_table_configs(tables_dir, catalog, brokers)
-    {
-        record_startup_error(&repl_state.task_health, "table-config-loader", &e);
-    }
     if let Err(e) =
         recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, recovery_registry)
     {
@@ -2016,6 +2014,7 @@ mod tests {
                 name: "test_table".to_owned(),
                 star_tree_config: table.star_tree_config().cloned(),
                 inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+                range_columns: table.range_index_columns().map(<[String]>::to_vec),
                 segments: table.segments().to_vec(),
             }
         };
@@ -2131,6 +2130,7 @@ mod tests {
             name: table.to_owned(),
             star_tree_config: meta.star_tree_config().cloned(),
             inverted_columns: meta.inverted_index_columns().map(<[String]>::to_vec),
+            range_columns: meta.range_index_columns().map(<[String]>::to_vec),
             segments: meta.segments().to_vec(),
         }
     }

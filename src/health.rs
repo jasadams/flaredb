@@ -183,6 +183,42 @@ pub fn status_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<Re
         .and_then(|g| g.get(table).map(|entry| entry.status))
 }
 
+/// What the query path may do with a table, decided without ever blocking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryGate {
+    /// Queries proceed.
+    Open,
+    /// The table's key index is being rebuilt; retry shortly.
+    Recovering,
+    /// The table's committed state could not be rebuilt; the cause.
+    Unavailable(String),
+    /// The registry could not be read right now. The answer is unknown, so the
+    /// query is refused rather than served from a table that might be gated.
+    Unknown,
+}
+
+/// The query gate for `table`. Never blocks and never fails open: contention or
+/// poisoning yields [`QueryGate::Unknown`].
+#[must_use]
+pub fn query_gate_nonblocking(registry: &RecoveryRegistry, table: &str) -> QueryGate {
+    let Ok(guard) = registry.try_read() else {
+        return QueryGate::Unknown;
+    };
+    guard
+        .get(table)
+        .map_or(QueryGate::Open, |entry| match entry.status {
+            RecoveryStatus::Recovering => QueryGate::Recovering,
+            RecoveryStatus::Unavailable => QueryGate::Unavailable(
+                entry
+                    .cause
+                    .as_deref()
+                    .unwrap_or("its committed state could not be rebuilt")
+                    .to_owned(),
+            ),
+            RecoveryStatus::Ready | RecoveryStatus::Failed => QueryGate::Open,
+        })
+}
+
 /// Why `table` is [`RecoveryStatus::Unavailable`], without blocking on the lock.
 #[must_use]
 pub fn unavailable_cause_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<String> {
@@ -207,4 +243,28 @@ pub fn snapshot_nonblocking(
             .map(|(table, entry)| (table.clone(), entry.status))
             .collect()
     })
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn the_query_gate_never_fails_open_when_the_registry_cannot_be_read() {
+        let registry = new_recovery_registry();
+        mark_unavailable(&registry, "events", "data file missing").unwrap();
+        mark(&registry, "orders", RecoveryStatus::Ready).unwrap();
+        assert_eq!(
+            query_gate_nonblocking(&registry, "events"),
+            QueryGate::Unavailable("data file missing".to_owned())
+        );
+        assert_eq!(query_gate_nonblocking(&registry, "orders"), QueryGate::Open);
+        let writer = registry.write().unwrap();
+        assert_eq!(
+            query_gate_nonblocking(&registry, "events"),
+            QueryGate::Unknown,
+            "a contended registry is unknown, not open"
+        );
+        drop(writer);
+    }
 }

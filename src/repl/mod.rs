@@ -73,6 +73,9 @@ pub struct ReplState {
     pub indexer: BackgroundIndexer,
     pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
+    /// Per-table recovery status. A server replaces it with the registry its
+    /// query path reads; an `Unavailable` table starts no ingestion.
+    pub recovery: rust_olap::health::RecoveryRegistry,
     /// Shared startup and background-task failures exposed by `AppState`.
     pub task_health: TaskHealthRegistry,
     /// Optional memory pressure monitor (only active when `--memory-limit` is
@@ -174,6 +177,7 @@ impl ReplState {
                 .with_object_store_config(object_store_config.clone()),
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
+            recovery: rust_olap::health::new_recovery_registry(),
             task_health,
             memory_pressure_monitor: None,
             memory_pressure_flag: Arc::new(std::sync::atomic::AtomicU8::new(0)),

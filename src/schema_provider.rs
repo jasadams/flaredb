@@ -7,7 +7,7 @@ use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
 
 use crate::catalog::Catalog;
-use crate::health::{RecoveryRegistry, RecoveryStatus};
+use crate::health::RecoveryRegistry;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
@@ -157,14 +157,20 @@ struct NativeCapture<'a> {
     hot_batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
 }
 
-/// The refusal a query against an [`RecoveryStatus::Unavailable`] table gets: the
-/// table and why its committed state could not be rebuilt.
-fn unavailable_message(registry: &RecoveryRegistry, name: &str) -> String {
-    let cause = crate::health::unavailable_cause_nonblocking(registry, name)
-        .unwrap_or_else(|| "its committed state could not be rebuilt".to_owned());
-    format!(
-        "table '{name}' is unavailable: it could not be rebuilt from Iceberg at startup: {cause}"
-    )
+/// The refusal a query against a gated table gets, or `None` when it may proceed.
+/// One decision for the plain and the managed path alike.
+fn query_gate_refusal(registry: &RecoveryRegistry, name: &str) -> Option<String> {
+    use crate::health::QueryGate;
+    match crate::health::query_gate_nonblocking(registry, name) {
+        QueryGate::Open => None,
+        QueryGate::Recovering => Some(format!("table '{name}' is recovering; retry shortly")),
+        QueryGate::Unavailable(cause) => Some(format!(
+            "table '{name}' is unavailable: it could not be rebuilt from Iceberg at startup: {cause}"
+        )),
+        QueryGate::Unknown => Some(format!(
+            "the recovery status of table '{name}' could not be read; retry shortly"
+        )),
+    }
 }
 
 impl OlapSchema {
@@ -203,16 +209,10 @@ impl OlapSchema {
         sink: Arc<crate::iceberg_sink::IcebergSink>,
     ) -> anyhow::Result<Option<NativeAdmittedTable>> {
         lifetime.check()?;
-        if let Some(registry) = &self.recovery_registry {
-            match crate::health::status_nonblocking(registry, name) {
-                Some(RecoveryStatus::Recovering) => {
-                    anyhow::bail!("table '{name}' is recovering; retry shortly");
-                }
-                Some(RecoveryStatus::Unavailable) => {
-                    anyhow::bail!("{}", unavailable_message(registry, name));
-                }
-                _ => {}
-            }
+        if let Some(registry) = &self.recovery_registry
+            && let Some(refusal) = query_gate_refusal(registry, name)
+        {
+            anyhow::bail!("{refusal}");
         }
         let override_provider = self
             .overrides
@@ -663,18 +663,10 @@ impl SchemaProvider for OlapSchema {
         // holds the lock only long enough to copy one entry, so a query can
         // never wedge behind the recovery writer. Absent / Ready / Failed tables
         // proceed as normal (append/config-less tables are seeded Ready).
-        if let Some(ref registry) = self.recovery_registry {
-            match crate::health::status_nonblocking(registry, name) {
-                Some(RecoveryStatus::Recovering) => {
-                    return Err(DataFusionError::Plan(format!(
-                        "table '{name}' is recovering; retry shortly"
-                    )));
-                }
-                Some(RecoveryStatus::Unavailable) => {
-                    return Err(DataFusionError::Plan(unavailable_message(registry, name)));
-                }
-                _ => {}
-            }
+        if let Some(ref registry) = self.recovery_registry
+            && let Some(refusal) = query_gate_refusal(registry, name)
+        {
+            return Err(DataFusionError::Plan(refusal));
         }
 
         // Check overrides first — an explicitly registered provider (e.g. a
@@ -867,6 +859,7 @@ impl OlapSchema {
 mod tests {
     use super::*;
     use crate::catalog::SegmentMetadata;
+    use crate::health::RecoveryStatus;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
     use crate::parquet_metadata_cache::ParquetMetadataCache;
     use chrono::{TimeZone, Utc};

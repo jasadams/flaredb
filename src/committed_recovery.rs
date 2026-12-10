@@ -55,8 +55,8 @@ struct TableInputs {
 
 /// Rebuild every table's committed state from Iceberg.
 ///
-/// A table whose committed state cannot be read keeps its catalog entry as it was
-/// and is returned in the failures; the other tables are unaffected.
+/// A table whose committed state cannot be read serves no segments and is
+/// returned in the failures; the other tables are unaffected.
 ///
 /// # Errors
 /// The catalog cannot be read or saved.
@@ -75,6 +75,12 @@ pub async fn recover_committed_tables(
     let mut failures = Vec::new();
     for name in names {
         if let Err(error) = recover_table(data_dir, catalog, targets, &name).await {
+            // What the catalog file says about this table's segments is not
+            // known to be true, so it serves none.
+            catalog
+                .write()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+                .replace_segments(&name, Vec::new())?;
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }
@@ -111,7 +117,10 @@ async fn recover_table(
             }
             _ => {
                 retire_sidecars(targets, &table_dir.join(&file.segment_id))?;
-                bind_new_file(committed.as_ref(), file, inputs.bloom.as_deref()).await?
+                let view = committed
+                    .as_ref()
+                    .context("committed data files without a committed snapshot")?;
+                bind_new_file(view, file, inputs.bloom.as_deref()).await?
             }
         });
     }
@@ -168,12 +177,12 @@ fn describes(segment: &SegmentMetadata, file: &CommittedDataFile) -> Result<bool
 /// sidecar indexes are rebuilt from the file; the bloom filters are inside it
 /// and are recorded as the file carries them.
 async fn bind_new_file(
-    committed: Option<&CommittedSnapshot>,
+    view: &CommittedSnapshot,
     file: &CommittedDataFile,
     bloom: Option<&[BloomFilterColumnConfig]>,
 ) -> Result<SegmentMetadata> {
-    let bloom_filter_hash = match (committed, bloom) {
-        (Some(view), Some(configs)) if !configs.is_empty() => {
+    let bloom_filter_hash = match bloom {
+        Some(configs) if !configs.is_empty() => {
             let carried = view.bloom_filter_columns(file).await?;
             configs
                 .iter()

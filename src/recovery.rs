@@ -23,6 +23,7 @@ pub struct TableIndexInfo {
     pub name: String,
     pub star_tree_config: Option<StarTreeConfig>,
     pub inverted_columns: Option<Vec<String>>,
+    pub range_columns: Option<Vec<String>>,
     pub segments: Vec<rust_olap::catalog::SegmentMetadata>,
 }
 
@@ -97,6 +98,35 @@ pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> 
     jobs
 }
 
+pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
+    let Some(ref columns) = table.range_columns else {
+        return Vec::new();
+    };
+    let config_hash = rust_olap::catalog::compute_range_index_hash(columns);
+    table
+        .segments
+        .iter()
+        .filter(|seg| {
+            let seg_dir = table_dir.join(&seg.id);
+            match &seg.range_index_hash {
+                None => true,
+                Some(existing) if existing != &config_hash => true,
+                Some(_) => columns
+                    .iter()
+                    .any(|column| !seg_dir.join(format!("range_{column}.idx")).exists()),
+            }
+        })
+        .map(|seg| IndexJob {
+            table_name: table.name.clone(),
+            segment_id: seg.id.clone(),
+            action: IndexAction::RangeIndex {
+                columns: columns.clone(),
+                config_hash: config_hash.clone(),
+            },
+        })
+        .collect()
+}
+
 pub fn recover_indexes(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -109,9 +139,17 @@ pub fn recover_indexes(
         cat.list_tables()
             .into_iter()
             .filter_map(|name| {
+                // A table whose committed state could not be rebuilt has no
+                // segments to index.
+                if rust_olap::health::status_nonblocking(&repl_state.recovery, name)
+                    == Some(rust_olap::health::RecoveryStatus::Unavailable)
+                {
+                    return None;
+                }
                 let table = cat.get_table(name)?;
-                let has_any_index =
-                    table.star_tree_config().is_some() || table.inverted_index_columns().is_some();
+                let has_any_index = table.star_tree_config().is_some()
+                    || table.inverted_index_columns().is_some()
+                    || table.range_index_columns().is_some();
                 if !has_any_index {
                     return None;
                 }
@@ -119,6 +157,7 @@ pub fn recover_indexes(
                     name: name.to_owned(),
                     star_tree_config: table.star_tree_config().cloned(),
                     inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+                    range_columns: table.range_index_columns().map(<[String]>::to_vec),
                     segments: table.segments().to_vec(),
                 })
             })
@@ -134,6 +173,7 @@ pub fn recover_indexes(
         let table_dir = data_dir.join("tables").join(&table.name);
         all_jobs.extend(collect_star_tree_jobs(table, &table_dir));
         all_jobs.extend(collect_inverted_index_jobs(table, &table_dir));
+        all_jobs.extend(collect_range_index_jobs(table, &table_dir));
     }
 
     if all_jobs.is_empty() {
@@ -153,6 +193,28 @@ pub fn recover_indexes(
     );
 
     Ok(())
+}
+
+/// The startup order: the tables the config files register exist first, so the
+/// step that follows rebuilds them from whatever Iceberg already holds for them
+/// too, and only then may a query be served or an ingestion started.
+///
+/// # Errors
+/// The catalog cannot be read or saved.
+pub async fn prepare_committed_state(
+    config_dir: Option<&Path>,
+    brokers: Option<&str>,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &ReplState,
+    recovery: &rust_olap::health::RecoveryRegistry,
+) -> Result<()> {
+    if let Some(dir) = config_dir
+        && let Err(e) = crate::table_config_loader::load_table_configs(dir, catalog, brokers)
+    {
+        crate::record_startup_error(&repl_state.task_health, "table-config-loader", &e);
+    }
+    recover_committed_tables(data_dir, catalog, repl_state, recovery).await
 }
 
 /// Rebuild every table's committed state from Iceberg before any query is served
@@ -213,7 +275,7 @@ pub fn recover_ingestions_tracked(
     repl_state: &mut ReplState,
     recovery_registry: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
-    let tables_to_recover: Vec<(String, IngestionConfig)> = {
+    let mut tables_to_recover: Vec<(String, IngestionConfig)> = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -226,6 +288,11 @@ pub fn recover_ingestions_tracked(
             })
             .collect()
     };
+    // A table whose committed state could not be rebuilt starts no ingestion.
+    tables_to_recover.retain(|(name, _)| {
+        rust_olap::health::status_nonblocking(recovery_registry, name)
+            != Some(rust_olap::health::RecoveryStatus::Unavailable)
+    });
 
     if tables_to_recover.is_empty() {
         return Ok(());
@@ -275,12 +342,6 @@ pub fn recover_ingestions_tracked(
 
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
-        if rust_olap::health::status_nonblocking(recovery_registry, &table_name)
-            == Some(rust_olap::health::RecoveryStatus::Unavailable)
-        {
-            failures += 1;
-            continue;
-        }
         match resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, &config) {
             Ok(()) => {
                 if let Err(e) = rust_olap::health::mark(
@@ -339,17 +400,17 @@ pub fn record_ingestion_failure(
     Ok(())
 }
 
-/// Recover ingestions without tracking per-table recovery status (REPL / no-gate
-/// callers). Delegates to [`recover_ingestions_tracked`] with a throwaway no-op
-/// registry so the two paths stay structurally identical.
+/// Recover ingestions for callers that have no listener to gate (the REPL),
+/// against the recovery registry the state carries so an `Unavailable` table is
+/// still skipped.
 pub fn recover_ingestions(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
-    let noop = rust_olap::health::new_recovery_registry();
-    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, &noop)
+    let registry = Arc::clone(&repl_state.recovery);
+    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, &registry)
 }
 
 fn resume_ingestion(
@@ -459,6 +520,11 @@ pub fn start_ingestion_pipeline(
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
+    anyhow::ensure!(
+        rust_olap::health::status_nonblocking(&repl_state.recovery, table_name)
+            != Some(rust_olap::health::RecoveryStatus::Unavailable),
+        "table '{table_name}' is unavailable: its committed state could not be rebuilt from Iceberg, so ingestion will not start"
+    );
     let watermark = committed_watermark(repl_state, table_name, config)?;
     let PipelineInputs {
         schema,

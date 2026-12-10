@@ -146,6 +146,8 @@ impl Startup {
         );
         state.ingestion_budget = Some(ingestion_budget());
         let recovery = crate::seed_recovery_registry(&catalog).unwrap();
+        // As `main` does: the state's query-side registry is the server's.
+        state.recovery = Arc::clone(&recovery);
         Self {
             data,
             _warehouse: warehouse,
@@ -223,8 +225,8 @@ impl Startup {
     }
 
     /// A table whose committed input is gone is `Unavailable`: it installs no
-    /// provider or primary-key index, starts no ingestion, and keeps the catalog
-    /// as it was.
+    /// provider or primary-key index, starts no ingestion, and serves no segments
+    /// from the catalog file.
     fn assert_refused_without_consumption(&self) {
         assert_eq!(
             rust_olap::health::status_nonblocking(&self.recovery, "events"),
@@ -289,7 +291,9 @@ impl Startup {
     }
 
     async fn recover_committed(&self) {
-        crate::recovery::recover_committed_tables(
+        crate::recovery::prepare_committed_state(
+            None,
+            None,
             self.data.path(),
             &self.catalog,
             &self.state,
@@ -607,6 +611,176 @@ async fn resume_offsets_are_the_committed_watermark_plus_one_with_no_offsets_fil
         committed_watermark(&startup.state, "events", &wrong_topic).is_err(),
         "a watermark of another source cannot set the resume point"
     );
+}
+
+/// The REPL entry points keep a table whose committed state could not be rebuilt
+/// refused: the blanket "mark everything ready" step leaves it, the recovery of
+/// ingestions starts nothing for it, and a command to start its ingestion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_repl_entry_points_keep_an_unavailable_table_refused() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 20, vec![20]).await;
+    // The catalog file still lists a segment; it is not trusted.
+    startup
+        .catalog
+        .write()
+        .unwrap()
+        .add_segment(
+            "events",
+            rust_olap::catalog::SegmentMetadata {
+                id: "events__p0__o20".to_owned(),
+                row_count: 1,
+                size_bytes: 1,
+                created_at: chrono::Utc::now(),
+                index_config_hash: None,
+                index_size_bytes: None,
+                indexed_at: None,
+                inverted_index_hash: None,
+                bloom_filter_hash: None,
+                range_index_hash: None,
+                parquet_location: Some("file:///gone.parquet".to_owned()),
+            },
+        )
+        .unwrap();
+    startup.delete_committed_file("events").await;
+    startup.recover_committed().await;
+
+    crate::mark_all_ready(&startup.recovery, &startup.catalog);
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        Some(RecoveryStatus::Unavailable),
+        "marking the REPL's tables ready does not clear it"
+    );
+    recover_ingestions(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+    )
+    .unwrap();
+    assert!(startup.state.active_ingestions.is_empty());
+    assert!(startup.state.ingestion_runtime.is_none());
+
+    let config = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone();
+    let error = start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("unavailable"), "{error:#}");
+    assert!(startup.state.active_ingestions.is_empty());
+    startup.assert_refused_without_consumption();
+}
+
+/// A table that `--load-tables` registers, whose commits Iceberg already holds
+/// (the catalog file never heard of it), is rebuilt from them before anything is
+/// served, and its ingestion resumes one past the committed offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
+    let startup = Startup::new("127.0.0.1:1", &[]).await;
+    startup.commit("events", 0, 20, vec![20, 10]).await;
+    let configs = tempfile::tempdir().unwrap();
+    std::fs::write(
+        configs.path().join("events.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "tableName": "events",
+            "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+            "ingestionConfig": {"topic": TOPIC, "brokers": "127.0.0.1:1", "groupId": "g"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_none()
+    );
+
+    crate::recovery::prepare_committed_state(
+        Some(configs.path()),
+        None,
+        startup.data.path(),
+        &startup.catalog,
+        &startup.state,
+        &startup.recovery,
+    )
+    .await
+    .unwrap();
+
+    let (segments, config) = {
+        let catalog = startup.catalog.read().unwrap();
+        let table = catalog.get_table("events").unwrap();
+        (
+            table.segments().to_vec(),
+            table.ingestion_config().unwrap().clone(),
+        )
+    };
+    assert_eq!(segments.len(), 1, "the committed segment is there");
+    assert_eq!(segments[0].row_count, 2);
+    assert!(segments[0].parquet_location.is_some());
+    let watermark = committed_watermark(&startup.state, "events", &config).unwrap();
+    assert_eq!(committed_resume_offsets(watermark.as_ref(), 1), [Some(20)]);
+}
+
+/// A segment whose range index hash was cleared (a crash window, or a segment
+/// list rebuilt from Iceberg) gets its range index back, like the other indexes;
+/// one that still carries the configured hash and its files does not.
+#[test]
+fn startup_index_recovery_queues_range_index_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = |id: &str, hash: Option<String>| rust_olap::catalog::SegmentMetadata {
+        id: id.to_owned(),
+        row_count: 1,
+        size_bytes: 1,
+        created_at: chrono::Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
+        inverted_index_hash: None,
+        bloom_filter_hash: None,
+        range_index_hash: hash,
+        parquet_location: None,
+    };
+    let columns = vec!["id".to_owned()];
+    let hash = rust_olap::catalog::compute_range_index_hash(&columns);
+    std::fs::create_dir_all(dir.path().join("current")).unwrap();
+    std::fs::write(dir.path().join("current/range_id.idx"), b"index").unwrap();
+    std::fs::create_dir_all(dir.path().join("lost")).unwrap();
+    let info = TableIndexInfo {
+        name: "events".to_owned(),
+        star_tree_config: None,
+        inverted_columns: None,
+        range_columns: Some(columns.clone()),
+        segments: vec![
+            segment("cleared", None),
+            segment("current", Some(hash.clone())),
+            segment("lost", Some(hash.clone())),
+            segment("other", Some("another-config".to_owned())),
+        ],
+    };
+    let jobs = collect_range_index_jobs(&info, dir.path());
+    let queued: Vec<_> = jobs.iter().map(|job| job.segment_id.as_str()).collect();
+    assert_eq!(queued, ["cleared", "lost", "other"]);
+    assert!(jobs.iter().all(|job| matches!(
+        &job.action,
+        rust_olap::indexer::IndexAction::RangeIndex { columns: c, config_hash }
+            if *c == columns && *config_hash == hash
+    )));
 }
 
 /// Exercise the command, not only its preflight helper. Each refusal compares

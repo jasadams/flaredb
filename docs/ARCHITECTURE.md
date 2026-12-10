@@ -175,7 +175,9 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   catalog entry are kept while the entry still describes the same file; for a file the catalog
   does not describe, the bloom filters inside the data file are recorded and the other indexes
   are rebuilt. Tables are marked `Recovering` until ingestion resumes (`src/health.rs`); a table
-  whose committed state cannot be read is `Failed` and starts no ingestion.
+  whose committed state cannot be read is `Unavailable`: it serves no segments, queries and
+  managed admission are refused with the table and the cause, `/health` is degraded, and no
+  ingestion starts.
 - **Files.** `.load` and the REPL load CSV or Parquet through the one seal function
   (`seal_loaded` in `src/file_load.rs`).
 

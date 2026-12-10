@@ -206,18 +206,35 @@ struct Restarted {
     pk: rust_olap::upsert::PkIndexRegistry,
 }
 
+/// The caches a restarted server's startup step invalidates.
+struct Caches {
+    metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache,
+    star_tree: rust_olap::index_cache::StarTreeIndexCache,
+    inverted: rust_olap::index_cache::InvertedIndexCache,
+    bloom: rust_olap::index_cache::BloomFilterCache,
+}
+
+impl Caches {
+    fn new() -> Self {
+        Self {
+            metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
+            star_tree: rust_olap::index_cache::StarTreeIndexCache::new(1 << 20),
+            inverted: rust_olap::index_cache::InvertedIndexCache::new(1 << 20),
+            bloom: rust_olap::index_cache::BloomFilterCache::new(1 << 20),
+        }
+    }
+}
+
 /// Reopen `data_dir` and run the startup step with fresh in-memory state.
 async fn restart(data_dir: &Path) -> Restarted {
+    restart_with(data_dir, &Caches::new()).await
+}
+
+async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
     let sink = common::local_warehouse_sink(data_dir).await;
     let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).unwrap()));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
-    let caches = (
-        rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
-        rust_olap::index_cache::StarTreeIndexCache::new(0),
-        rust_olap::index_cache::InvertedIndexCache::new(0),
-        rust_olap::index_cache::BloomFilterCache::new(0),
-    );
     let failures = recover_committed_tables(
         data_dir,
         &catalog,
@@ -225,10 +242,10 @@ async fn restart(data_dir: &Path) -> Restarted {
             sink: &sink,
             bitmap_registry: &bitmaps,
             pk_index_registry: &pk,
-            parquet_metadata_cache: &caches.0,
-            star_tree_cache: &caches.1,
-            inverted_cache: &caches.2,
-            bloom_cache: &caches.3,
+            parquet_metadata_cache: &caches.metadata,
+            star_tree_cache: &caches.star_tree,
+            inverted_cache: &caches.inverted,
+            bloom_cache: &caches.bloom,
             range_cache: None,
         },
     )
@@ -352,13 +369,17 @@ fn contains_empty_exec(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> b
 /// The plan of a lookup that no sealed segment's bloom filter admits is empty:
 /// every segment was pruned before any row was read. A present value is not.
 async fn assert_bloom_prunes(harness: &OptimizationTestHarness) {
-    let absent = harness
-        .plan_unrecorded("SELECT * FROM sales WHERE code = 'absent'")
-        .await;
-    assert!(
-        contains_empty_exec(absent.as_ref()),
-        "an absent value is pruned by the bloom filters"
-    );
+    // Each absent value lies inside one segment's min/max, so only that
+    // segment's bloom filter can prune it (the other falls to its statistics).
+    for absent in ["absent", "dzz"] {
+        let plan = harness
+            .plan_unrecorded(&format!("SELECT * FROM sales WHERE code = '{absent}'"))
+            .await;
+        assert!(
+            contains_empty_exec(plan.as_ref()),
+            "{absent} is pruned by the bloom filters"
+        );
+    }
     let present = harness
         .plan_unrecorded("SELECT * FROM sales WHERE code = 'ccc'")
         .await;
@@ -674,4 +695,69 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
         rows(&harness, "SELECT * FROM accounts ORDER BY id").await,
         ["1,l1", "2,s2", "3,s3", "7,t7"]
     );
+}
+
+/// A catalog entry that describes another file than the one Iceberg committed
+/// under that id loses every index hash, its stale index files are removed and
+/// their cache entries dropped before anything is served; the indexes are then
+/// rebuilt from the committed file. An entry that still describes its file is
+/// kept as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_for_another_file_is_reset_and_its_old_sidecars_retired() {
+    let sealed = seal(2).await;
+    let data_dir = sealed.data_dir();
+    let (stale, kept) = (&sealed.sales[0], &sealed.sales[1]);
+    let stale_dir = data_dir.join("tables/sales").join(&stale.id);
+    let startree = stale_dir.join("startree.idx");
+    let inverted_file = stale_dir.join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME);
+    assert!(startree.exists() && inverted_file.exists());
+    assert!(stale.index_config_hash.is_some() && stale.inverted_index_hash.is_some());
+
+    // The file's entry now names another object, as after a replaced generation.
+    let path = data_dir.join("catalog.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    json["tables"]["sales"]["segments"][0]["parquet_location"] =
+        serde_json::json!("/an/older/generation.parquet");
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let caches = Caches::new();
+    caches.inverted.get_or_load(&inverted_file).unwrap();
+    assert_eq!(caches.inverted.entry_count(), 1);
+
+    let restarted = restart_with(&data_dir, &caches).await;
+    assert_eq!(
+        caches.inverted.entry_count(),
+        0,
+        "old index cache entry retired"
+    );
+    assert!(
+        !startree.exists() && !inverted_file.exists(),
+        "old index files removed"
+    );
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let segments = catalog.get_table("sales").unwrap().segments();
+        let reset = &segments[0];
+        assert_eq!(reset.id, stale.id);
+        assert_eq!(
+            reset.parquet_location, stale.parquet_location,
+            "the committed file"
+        );
+        assert!(reset.index_config_hash.is_none());
+        assert!(reset.index_size_bytes.is_none() && reset.indexed_at.is_none());
+        assert!(reset.inverted_index_hash.is_none() && reset.range_index_hash.is_none());
+        assert_eq!(
+            reset.bloom_filter_hash, stale.bloom_filter_hash,
+            "bloom filters are recorded as the committed file carries them"
+        );
+        assert_eq!(segments[1], *kept, "a matching entry is kept as it was");
+    }
+
+    // The restart rebuilds what was retired from the committed file.
+    let harness = serve(&restarted, &data_dir, sealed.tmp).await;
+    assert!(startree.exists() && inverted_file.exists());
+    harness
+        .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
+        .await;
 }
