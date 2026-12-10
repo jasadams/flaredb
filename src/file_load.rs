@@ -208,10 +208,11 @@ pub async fn load_file(
     Ok(row_count)
 }
 
-/// The files a `.load` path names, in name order: the file itself, every
-/// `.parquet` and `.csv` file directly in a directory (no recursion; Hive-style
-/// `key=value/` directories are not read as columns), or every file a glob
-/// pattern matches.
+/// The files a `.load` path names, in name order.
+///
+/// That is the file itself, every `.parquet` and `.csv` file directly in a
+/// directory (no recursion; Hive-style `key=value/` directories are not read as
+/// columns), or every file a glob pattern matches.
 ///
 /// # Errors
 /// The path does not exist, the directory holds no `.parquet` or `.csv` file,
@@ -271,10 +272,12 @@ pub struct LoadedFile<'a> {
     pub rows: usize,
 }
 
-/// Load every file `path` names (see [`resolve_load_sources`]) into `table_name`,
-/// one file at a time and in name order: each file is read, sealed and published
-/// before the next is read, so the memory held is one file's, not the folder's.
-/// `progress` is called after each file. Returns the total rows loaded.
+/// Load every file `path` names into `table_name`, in name order. Returns the
+/// total rows loaded.
+///
+/// Files are loaded one at a time (see [`resolve_load_sources`]): each is read,
+/// sealed and published before the next is read, so the memory held is one file's,
+/// not the folder's. `progress` is called after each file.
 ///
 /// Each file is a segment published as [`load_file`] publishes it, so for an
 /// upsert table a later file's rows win over an earlier file's for the same key.
