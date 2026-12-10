@@ -657,7 +657,7 @@ impl HarnessBuilder {
         let csv_dir = tmp.path().join("csv");
         std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+        let catalog = new_harness_catalog(&data_dir, self.managed);
 
         let bloom_cfgs: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>> =
             self.bloom_columns.as_ref().map(|cols| {
@@ -783,8 +783,14 @@ impl HarnessBuilder {
             ))
         });
 
-        let (ctx, inverted_cache, table_providers) =
-            create_test_session(&catalog, &data_dir, range_cache, mutable_registry, None);
+        let (ctx, inverted_cache, table_providers) = create_test_session(
+            &catalog,
+            &data_dir,
+            range_cache,
+            mutable_registry,
+            None,
+            Arc::clone(&sink),
+        );
 
         // Mirror production (recovery.rs): register a MutableTableProvider
         // override for the table so optimizer-BYPASSED queries
@@ -1045,6 +1051,33 @@ pub fn create_test_session(
     range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
     mutable_registry: Option<MutableSegmentsRegistry>,
     s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+) -> (
+    SessionContext,
+    Arc<rust_olap::index_cache::InvertedIndexCache>,
+    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+) {
+    create_test_session_with_bitmaps(
+        catalog,
+        data_dir,
+        range_cache,
+        mutable_registry,
+        s3_config,
+        sink,
+        rust_olap::bitmap_registry::new_bitmap_registry(),
+    )
+}
+
+/// [`create_test_session`] over a validity registry the caller already filled,
+/// as the startup step does before a restarted server serves queries.
+pub fn create_test_session_with_bitmaps(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    mutable_registry: Option<MutableSegmentsRegistry>,
+    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
@@ -1067,7 +1100,6 @@ pub fn create_test_session(
     let column_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
         256 * 1024 * 1024,
     ));
-    let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
     let table_providers =
         rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
 
@@ -1094,6 +1126,7 @@ pub fn create_test_session(
         Some(Arc::clone(&inverted_cache)),
         Some(bloom_cache),
         Some(range_cache),
+        Arc::clone(&sink),
     )
     .with_column_cache(Arc::clone(&column_cache))
     .with_metadata_cache(Arc::clone(&metadata_cache))
@@ -1114,8 +1147,10 @@ pub fn create_test_session(
     let config = rust_olap::default_session_config()
         // Pinned for cross-machine plan determinism (FLA-194 finding 1);
         // `main.rs` leaves the machine default.
-        .with_target_partitions(TEST_TARGET_PARTITIONS);
-    let mut parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        .with_target_partitions(TEST_TARGET_PARTITIONS)
+        .with_extension(Arc::clone(&sink));
+    let mut parts =
+        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&sink));
     parts.config = config;
     parts.object_store = s3_config;
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
@@ -1130,13 +1165,63 @@ pub fn create_test_session(
 // Sealing: every fixture seals through the production `seal_segment`.
 // ---------------------------------------------------------------------------
 
+/// The reader policy the writer's sink advertises by default. A server sets the
+/// same one on its catalog, so every table of a harness that serves through the
+/// sink carries it.
+pub fn harness_reader_policy() -> rust_olap::read_lifetime::ReaderPolicy {
+    rust_olap::read_lifetime::ReaderPolicy::production_defaults(
+        "reader-v1-30000-3600000".to_owned(),
+    )
+    .expect("production reader policy")
+}
+
+/// An empty catalog under `data_dir`. A harness that serves through managed
+/// queries carries the sink's reader policy on its tables, as the server's
+/// catalog does; the others plan through the plain session, which has none.
+pub fn new_harness_catalog(data_dir: &Path, managed: bool) -> Arc<RwLock<Catalog>> {
+    let mut catalog = Catalog::load(data_dir).expect("load catalog");
+    if managed {
+        catalog
+            .set_reader_policy(&harness_reader_policy())
+            .expect("set reader policy");
+    }
+    Arc::new(RwLock::new(catalog))
+}
+
 /// A writer sink over a file catalog with a local warehouse, both under
 /// `data_dir` — what the server opens without `--iceberg-warehouse`.
-pub async fn local_warehouse_sink(data_dir: &Path) -> rust_olap::iceberg_sink::IcebergSink {
+pub async fn local_warehouse_sink(data_dir: &Path) -> Arc<rust_olap::iceberg_sink::IcebergSink> {
     std::fs::create_dir_all(data_dir).expect("create data dir");
-    rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(data_dir, None, "flaredb", None)
+    Arc::new(
+        rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            data_dir, None, "flaredb", None,
+        )
         .await
-        .expect("open local warehouse sink")
+        .expect("open local warehouse sink"),
+    )
+}
+
+/// A real sink over its own empty warehouse under `data_dir`, for a hand-built
+/// session whose planner needs the writer's sink but whose segments were sealed
+/// through another one (the catalog lock admits one sink per directory).
+pub fn planner_sink(data_dir: impl AsRef<Path>) -> Arc<rust_olap::iceberg_sink::IcebergSink> {
+    // One directory per call: a session of the same test may already hold one.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = data_dir.as_ref().join(format!(
+        "planner-sink-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    // Its own thread and runtime: callers may already be inside a runtime.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Runtime::new()
+                    .expect("runtime")
+                    .block_on(local_warehouse_sink(&dir))
+            })
+            .join()
+            .expect("sink thread")
+    })
 }
 
 /// A writer sink whose warehouse is `s3://{bucket}/{prefix}` in the in-memory
@@ -1145,17 +1230,19 @@ pub async fn s3_warehouse_sink(
     data_dir: &Path,
     config: &rust_olap::object_storage::ObjectStorageConfig,
     prefix: &str,
-) -> rust_olap::iceberg_sink::IcebergSink {
+) -> Arc<rust_olap::iceberg_sink::IcebergSink> {
     std::fs::create_dir_all(data_dir).expect("create data dir");
     let warehouse = format!("s3://{}/{prefix}", config.bucket);
-    rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
-        data_dir,
-        Some(&warehouse),
-        "flaredb",
-        Some(config),
+    Arc::new(
+        rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            data_dir,
+            Some(&warehouse),
+            "flaredb",
+            Some(config),
+        )
+        .await
+        .expect("open s3 warehouse sink"),
     )
-    .await
-    .expect("open s3 warehouse sink")
 }
 
 /// One segment to seal through [`seal_with`]: where it goes, its rows, and
@@ -1342,7 +1429,7 @@ pub struct SealedIndexes {
 /// sink kept so a test can read the Iceberg commits back.
 pub struct SealedFixture {
     pub harness: OptimizationTestHarness,
-    pub sink: rust_olap::iceberg_sink::IcebergSink,
+    pub sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
     pub segments: Vec<rust_olap::catalog::SegmentMetadata>,
     pub data_dir: PathBuf,
     pub schema: datafusion::arrow::datatypes::SchemaRef,
@@ -1364,7 +1451,7 @@ pub async fn build_sealed_fixture(
 ) -> SealedFixture {
     let tmp = TempDir::new().expect("create temp dir");
     let data_dir = tmp.path().join("data");
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = new_harness_catalog(&data_dir, false);
     {
         let mut cat = catalog.write().expect("catalog write");
         cat.create_table(table, Arc::clone(&schema))
@@ -1434,8 +1521,14 @@ pub async fn build_sealed_fixture(
         ));
         registry
     });
-    let (ctx, inverted_cache, table_providers) =
-        create_test_session(&catalog, &data_dir, None, mutable_registry, s3);
+    let (ctx, inverted_cache, table_providers) = create_test_session(
+        &catalog,
+        &data_dir,
+        None,
+        mutable_registry,
+        s3,
+        Arc::clone(&sink),
+    );
     let mut mutable_provider = None;
     if let Some(list) = mutable_list {
         use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
@@ -1598,7 +1691,7 @@ pub async fn build_s3_plan_harness(
 ) -> OptimizationTestHarness {
     let tmp = TempDir::new().expect("create temp dir");
     let data_dir = tmp.path().join("data");
-    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let catalog = new_harness_catalog(&data_dir, false);
 
     {
         let mut cat = catalog.write().expect("catalog write");
@@ -1629,8 +1722,14 @@ pub async fn build_s3_plan_harness(
         cat.save().expect("save catalog");
     }
 
-    let (ctx, inverted_cache, _table_providers) =
-        create_test_session(&catalog, &data_dir, None, None, Some(Arc::clone(&config)));
+    let (ctx, inverted_cache, _table_providers) = create_test_session(
+        &catalog,
+        &data_dir,
+        None,
+        None,
+        Some(Arc::clone(&config)),
+        Arc::clone(&sink),
+    );
 
     OptimizationTestHarness {
         ctx,

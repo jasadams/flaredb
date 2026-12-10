@@ -44,7 +44,6 @@ use tokio::task::JoinHandle;
 mod polling;
 use polling::{Probe, ReceiverProbe};
 
-use super::checkpoint::OffsetCheckpoint;
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
 use super::mutable_segment::MutableSegment;
@@ -760,7 +759,7 @@ impl IngestionTask {
         mutable_segment: Arc<MutableSegment>,
         catalog: Arc<std::sync::RwLock<Catalog>>,
         data_dir: PathBuf,
-        checkpoint: &OffsetCheckpoint,
+        committed_offset: Option<i64>,
         partition: i32,
         table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
         transforms: Option<Vec<TransformConfig>>,
@@ -775,10 +774,6 @@ impl IngestionTask {
         )>,
         runtime: &Arc<IngestionRuntime>,
     ) -> Result<Self> {
-        let start_offset = checkpoint
-            .get(partition)
-            .map_or(Offset::Beginning, |offset| Offset::Offset(offset + 1));
-
         // Retain the generation selected when this task was created. A queued
         // seal cannot adopt a later DROP/recreate generation at publication.
         let native_uuid = catalog
@@ -789,13 +784,11 @@ impl IngestionTask {
             .table_uuid()
             .to_owned();
 
-        let _ = start_offset;
-
         let shutdown = runtime.source_shutdown(&config)?;
         let stats = Arc::new(IngestionStats::new());
         stats
             .durable_offset
-            .store(checkpoint.get(partition).unwrap_or(-1), Ordering::Relaxed);
+            .store(committed_offset.unwrap_or(-1), Ordering::Relaxed);
         let completed = Arc::new(AtomicBool::new(false));
         let manual_flush_requested = Arc::new(AtomicU64::new(0));
 
@@ -1850,25 +1843,14 @@ impl IngestionTask {
         Ok(())
     }
 
-    /// Durable offset publication is last: local catalog, all required validity
-    /// stores, and atomic immutable/mutable visibility precede the checkpoint.
+    /// Publication is last: local catalog and all required validity stores
+    /// precede the atomic immutable/mutable visibility change. The durable
+    /// offset is the one the seal's Iceberg commit recorded.
     fn complete_flush(ctx: &LoopContext, latest_offset: i64) -> Result<()> {
         ctx.table_provider.finish_flush(
             &ctx.catalog,
             &ctx.config.table_name,
             &ctx.mutable_segment,
-            || {
-                let path = ctx
-                    .data_dir
-                    .join("tables")
-                    .join(&ctx.config.table_name)
-                    .join("offsets.json");
-                let mut checkpoint = OffsetCheckpoint::load(&path, &ctx.config.topic)?;
-                checkpoint.update(ctx.partition, latest_offset);
-                checkpoint
-                    .save(&path)
-                    .context("failed to publish durable offset checkpoint")
-            },
         )?;
         ctx.stats
             .durable_offset

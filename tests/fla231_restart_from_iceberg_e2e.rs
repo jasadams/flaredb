@@ -1,0 +1,763 @@
+//! A restart builds every table's segments from Iceberg alone (FLA-231).
+//!
+//! Each test seals segments through the production seal function over a file
+//! catalog, drops every in-memory object, deletes what `catalog.json` says about
+//! segments, reopens the data directory and runs the startup step. No Kafka and
+//! no containers are involved.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use rust_olap::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
+use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+use rust_olap::committed_recovery::{RecoveryTargets, recover_committed_tables};
+use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
+use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use rust_olap::ingestion::flush::SealIndexConfig;
+use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use tempfile::TempDir;
+
+use common::{OptimizationTestHarness, SealSpec, seal_with};
+
+fn sales_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("country", DataType::Utf8, false),
+        Field::new("code", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+    ]))
+}
+
+fn sales_batch(rows: &[(&str, &str, i64)]) -> RecordBatch {
+    RecordBatch::try_new(
+        sales_schema(),
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+        ],
+    )
+    .unwrap()
+}
+
+fn star_tree() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["country".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "amount".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+fn bloom() -> Vec<BloomFilterColumnConfig> {
+    vec![BloomFilterColumnConfig {
+        column: "code".to_owned(),
+        fpp: 0.01,
+        ndv: None,
+    }]
+}
+
+fn inverted() -> Vec<String> {
+    vec!["country".to_owned()]
+}
+
+fn accounts_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]))
+}
+
+fn accounts_batch(rows: &[(i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        accounts_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+        ],
+    )
+    .unwrap()
+}
+
+fn upsert() -> UpsertConfig {
+    UpsertConfig {
+        mode: UpsertMode::Full,
+        primary_key_columns: vec!["id".to_owned()],
+        comparison_column: None,
+        max_entries: None,
+    }
+}
+
+/// A data directory whose tables are configured and sealed, then closed.
+struct Sealed {
+    tmp: TempDir,
+    sales: Vec<SegmentMetadata>,
+}
+
+impl Sealed {
+    fn data_dir(&self) -> PathBuf {
+        self.tmp.path().join("data")
+    }
+}
+
+/// Seal the two segments of `sales` (star-tree, inverted index and bloom filter
+/// on) and the two of `accounts` (an upsert table whose second segment
+/// overwrites keys 2 and 3), recording in `catalog.json` only the first
+/// `recorded` segments of each table. The sink and the catalog are dropped on
+/// return.
+async fn seal(recorded: usize) -> Sealed {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let mut catalog = Catalog::load(&data_dir).unwrap();
+    catalog.create_table("sales", sales_schema()).unwrap();
+    catalog.set_star_tree_config("sales", star_tree()).unwrap();
+    catalog
+        .set_inverted_index_columns("sales", inverted())
+        .unwrap();
+    catalog.set_bloom_filter_columns("sales", bloom()).unwrap();
+    catalog.create_table("accounts", accounts_schema()).unwrap();
+    catalog.set_upsert_config("accounts", upsert()).unwrap();
+    sink.prepare_upsert_table("accounts", &accounts_schema(), &upsert())
+        .await
+        .unwrap();
+
+    let star = star_tree();
+    let inverted = inverted();
+    let bloom = bloom();
+    let mut sales = Vec::new();
+    for (offset, rows) in [
+        (
+            10,
+            vec![("US", "aaa", 10), ("US", "bbb", 20), ("DE", "ccc", 30)],
+        ),
+        (20, vec![("DE", "ddd", 40), ("FR", "eee", 50)]),
+    ] {
+        let metadata = seal_with(
+            &sink,
+            SealSpec::new(
+                &data_dir,
+                "sales",
+                sales_schema(),
+                vec![sales_batch(&rows)],
+                0,
+                offset,
+            )
+            .indexes(SealIndexConfig {
+                star_tree: Some(&star),
+                inverted_index_columns: Some(&inverted),
+                range_index_columns: None,
+            })
+            .write_config(SegmentWriteConfig {
+                bloom_filter_columns: Some(&bloom),
+                ..Default::default()
+            }),
+        )
+        .await;
+        sales.push(metadata);
+    }
+    let mut accounts = Vec::new();
+    for (offset, rows) in [
+        (10, vec![(1, "a1"), (2, "a2"), (3, "a3")]),
+        (20, vec![(2, "b2"), (3, "b3"), (4, "a4")]),
+    ] {
+        accounts.push(
+            seal_with(
+                &sink,
+                SealSpec::new(
+                    &data_dir,
+                    "accounts",
+                    accounts_schema(),
+                    vec![accounts_batch(&rows)],
+                    0,
+                    offset,
+                ),
+            )
+            .await,
+        );
+    }
+    for (table, segments) in [("sales", &sales), ("accounts", &accounts)] {
+        for segment in segments.iter().take(recorded) {
+            catalog.add_segment(table, segment.clone()).unwrap();
+        }
+    }
+    catalog.save().unwrap();
+    Sealed { tmp, sales }
+}
+
+/// What a restarted server holds after the startup step.
+struct Restarted {
+    catalog: Arc<RwLock<Catalog>>,
+    sink: Arc<IcebergSink>,
+    bitmaps: BitmapRegistry,
+    pk: rust_olap::upsert::PkIndexRegistry,
+}
+
+/// The caches a restarted server's startup step invalidates.
+struct Caches {
+    metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache,
+    star_tree: rust_olap::index_cache::StarTreeIndexCache,
+    inverted: rust_olap::index_cache::InvertedIndexCache,
+    bloom: rust_olap::index_cache::BloomFilterCache,
+}
+
+impl Caches {
+    fn new() -> Self {
+        Self {
+            metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
+            star_tree: rust_olap::index_cache::StarTreeIndexCache::new(1 << 20),
+            inverted: rust_olap::index_cache::InvertedIndexCache::new(1 << 20),
+            bloom: rust_olap::index_cache::BloomFilterCache::new(1 << 20),
+        }
+    }
+}
+
+/// Reopen `data_dir` and run the startup step with fresh in-memory state.
+async fn restart(data_dir: &Path) -> Restarted {
+    restart_with(data_dir, &Caches::new()).await
+}
+
+async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
+    let sink = common::local_warehouse_sink(data_dir).await;
+    let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).unwrap()));
+    let bitmaps = new_bitmap_registry();
+    let pk = rust_olap::upsert::new_pk_index_registry();
+    let failures = recover_committed_tables(
+        data_dir,
+        &catalog,
+        RecoveryTargets {
+            sink: &sink,
+            bitmap_registry: &bitmaps,
+            pk_index_registry: &pk,
+            parquet_metadata_cache: &caches.metadata,
+            star_tree_cache: &caches.star_tree,
+            inverted_cache: &caches.inverted,
+            bloom_cache: &caches.bloom,
+            range_cache: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    Restarted {
+        catalog,
+        sink,
+        bitmaps,
+        pk,
+    }
+}
+
+/// Remove every segment entry `catalog.json` holds, as a lost or stale file.
+fn erase_catalog_segments(data_dir: &Path) {
+    let path = data_dir.join("catalog.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for table in json["tables"].as_object_mut().unwrap().values_mut() {
+        table["segments"] = serde_json::json!([]);
+    }
+    std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+}
+
+/// The queries a restarted server answers, behind the production session over the
+/// startup step's registries, with the indexes the restart queues rebuilt.
+async fn serve(restarted: &Restarted, data_dir: &Path, tmp: TempDir) -> OptimizationTestHarness {
+    let indexed = index_recovery(&restarted.catalog, data_dir).await;
+    assert!(
+        indexed > 0,
+        "the restart queues the star-tree and inverted rebuilds"
+    );
+    let (ctx, inverted_cache, _providers) = common::create_test_session_with_bitmaps(
+        &restarted.catalog,
+        data_dir,
+        None,
+        None,
+        None,
+        Arc::clone(&restarted.sink),
+        Arc::clone(&restarted.bitmaps),
+    );
+    OptimizationTestHarness {
+        ctx,
+        managed: false,
+        catalog: Arc::clone(&restarted.catalog),
+        mutable_provider: None,
+        mutable_segment: None,
+        inverted_cache,
+        tmp_dir: tmp,
+    }
+}
+
+/// What `recover_indexes` does after the startup step: queue a star-tree and an
+/// inverted-index build for each segment of an indexed table that lacks one, and
+/// wait for them. Returns how many jobs ran.
+async fn index_recovery(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> usize {
+    let jobs: Vec<IndexJob> = {
+        let cat = catalog.read().unwrap();
+        let table = cat.get_table("sales").unwrap();
+        let star = table.star_tree_config().unwrap().clone();
+        let columns = table.inverted_index_columns().unwrap().to_vec();
+        table
+            .segments()
+            .iter()
+            .flat_map(|segment| {
+                let mut jobs = Vec::new();
+                if segment.index_config_hash.is_none() {
+                    jobs.push(IndexJob {
+                        table_name: "sales".to_owned(),
+                        segment_id: segment.id.clone(),
+                        action: IndexAction::StarTree {
+                            config: star.clone(),
+                            config_hash: star.config_hash(),
+                        },
+                    });
+                }
+                if segment.inverted_index_hash.is_none() {
+                    jobs.push(IndexJob {
+                        table_name: "sales".to_owned(),
+                        segment_id: segment.id.clone(),
+                        action: IndexAction::InvertedIndex {
+                            config_hash: rust_olap::catalog::compute_inverted_index_hash(&columns),
+                            columns: columns.clone(),
+                        },
+                    });
+                }
+                jobs
+            })
+            .collect()
+    };
+    let count = jobs.len();
+    let mut indexer = BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf());
+    indexer.start();
+    indexer.submit(jobs);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = indexer.status();
+        if status.pending == 0 && status.completed == status.total {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the indexer did not drain: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    indexer.shutdown().await;
+    count
+}
+
+fn contains_empty_exec(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> bool {
+    plan.downcast_ref::<datafusion::physical_plan::empty::EmptyExec>()
+        .is_some()
+        || plan
+            .children()
+            .iter()
+            .any(|child| contains_empty_exec(child.as_ref()))
+}
+
+/// The plan of a lookup that no sealed segment's bloom filter admits is empty:
+/// every segment was pruned before any row was read. A present value is not.
+async fn assert_bloom_prunes(harness: &OptimizationTestHarness) {
+    // Each absent value lies inside one segment's min/max, so only that
+    // segment's bloom filter can prune it (the other falls to its statistics).
+    for absent in ["absent", "dzz"] {
+        let plan = harness
+            .plan_unrecorded(&format!("SELECT * FROM sales WHERE code = '{absent}'"))
+            .await;
+        assert!(
+            contains_empty_exec(plan.as_ref()),
+            "{absent} is pruned by the bloom filters"
+        );
+    }
+    let present = harness
+        .plan_unrecorded("SELECT * FROM sales WHERE code = 'ccc'")
+        .await;
+    assert!(
+        !contains_empty_exec(present.as_ref()),
+        "a present value is not pruned"
+    );
+}
+
+async fn rows(harness: &OptimizationTestHarness, sql: &str) -> Vec<String> {
+    let batches = harness.ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut out = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            out.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        datafusion::arrow::util::display::array_value_to_string(column, row)
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+    out
+}
+
+/// A restart with no segment list on disk answers the same queries, serves a
+/// covered `GROUP BY` from the star-tree, prunes an absent value by its bloom
+/// filter, and excludes the overwritten rows of the upsert table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_without_a_segment_list_serves_the_same_data_with_the_same_indexes() {
+    let sealed = seal(2).await;
+    let data_dir = sealed.data_dir();
+    erase_catalog_segments(&data_dir);
+    // Sidecars of a segment Iceberg does not hold are cache, not data.
+    let ghost = data_dir.join("tables/sales/sales__p0__o99");
+    std::fs::create_dir_all(&ghost).unwrap();
+    std::fs::write(ghost.join("startree.idx"), b"left by a lost generation").unwrap();
+    let restarted = restart(&data_dir).await;
+    assert!(
+        !ghost.exists(),
+        "the sidecars of an uncommitted segment are removed"
+    );
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        for table in ["sales", "accounts"] {
+            assert_eq!(
+                catalog.get_table(table).unwrap().segments().len(),
+                2,
+                "{table}: one entry per committed data file"
+            );
+        }
+        let ids: Vec<_> = catalog
+            .get_table("sales")
+            .unwrap()
+            .segments()
+            .iter()
+            .map(|segment| segment.id.clone())
+            .collect();
+        let expected: Vec<_> = sealed
+            .sales
+            .iter()
+            .map(|segment| segment.id.clone())
+            .collect();
+        assert_eq!(ids, expected, "committed segments in commit order");
+    }
+    let harness = serve(&restarted, &data_dir, sealed.tmp).await;
+
+    harness
+        .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
+        .await;
+    assert_eq!(
+        rows(
+            &harness,
+            "SELECT country, SUM(amount) FROM sales GROUP BY country ORDER BY country"
+        )
+        .await,
+        ["DE,70", "FR,50", "US,30"]
+    );
+    assert_bloom_prunes(&harness).await;
+    assert!(
+        rows(&harness, "SELECT * FROM sales WHERE code = 'absent'")
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        rows(&harness, "SELECT * FROM sales WHERE code = 'ccc'").await,
+        ["DE,ccc,30"]
+    );
+
+    assert_eq!(
+        rows(&harness, "SELECT * FROM accounts ORDER BY id").await,
+        ["1,a1", "2,b2", "3,b3", "4,a4"],
+        "overwritten rows are excluded"
+    );
+    assert_eq!(rows(&harness, "SELECT COUNT(*) FROM accounts").await, ["4"]);
+    let catalog = restarted.catalog.read().unwrap();
+    let segments = catalog.get_table("accounts").unwrap().segments();
+    let valid = |segment: &SegmentMetadata| -> Vec<u32> {
+        get_bitmap(&restarted.bitmaps, "accounts", &segment.id)
+            .unwrap()
+            .read()
+            .unwrap()
+            .iter()
+            .collect()
+    };
+    assert_eq!(valid(&segments[0]), [0]);
+    assert_eq!(valid(&segments[1]), [0, 1, 2]);
+    assert_eq!(
+        restarted.pk.read().unwrap()["accounts"]
+            .lock()
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+/// A segment committed to Iceberg whose catalog entry was never written (the
+/// crash between the commit and the catalog save) is there after the restart.
+/// The index files its seal built are not trusted, but the bloom filters inside
+/// the committed file are recorded, so no bloom rebuild is queued and the filter
+/// still prunes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_segment_missing_from_the_catalog_appears_with_its_bloom_filters() {
+    let sealed = seal(1).await;
+    let data_dir = sealed.data_dir();
+    let recorded = &sealed.sales[0];
+    let missing = &sealed.sales[1];
+    assert!(recorded.bloom_filter_hash.is_some());
+    let restarted = restart(&data_dir).await;
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let segments = catalog.get_table("sales").unwrap().segments();
+        assert_eq!(segments.len(), 2, "the crashed seal's segment appears");
+        assert_eq!(
+            segments[0], *recorded,
+            "a described entry is kept as it was"
+        );
+        let found = &segments[1];
+        assert_eq!(found.id, missing.id);
+        assert_eq!(found.parquet_location, missing.parquet_location);
+        assert_eq!(found.row_count, missing.row_count);
+        assert_eq!(
+            found.bloom_filter_hash, missing.bloom_filter_hash,
+            "the filters inside the committed file are recorded, not cleared"
+        );
+        assert!(found.bloom_filter_hash.is_some());
+        assert!(
+            found.index_config_hash.is_none() && found.inverted_index_hash.is_none(),
+            "sidecars with no recorded hash are rebuilt"
+        );
+    }
+    let harness = serve(&restarted, &data_dir, sealed.tmp).await;
+    assert_bloom_prunes(&harness).await;
+    assert_eq!(rows(&harness, "SELECT COUNT(*) FROM sales").await, ["5"]);
+}
+
+/// A table with no bloom config records no bloom hash for a found segment, and a
+/// bloom config whose columns the file does not carry records none either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_found_segment_records_only_the_bloom_filters_its_file_carries() {
+    let sealed = seal(0).await;
+    let data_dir = sealed.data_dir();
+    {
+        // The table is now configured for a column the sealed files have no filter on.
+        let mut catalog = Catalog::load(&data_dir).unwrap();
+        catalog
+            .set_bloom_filter_columns(
+                "sales",
+                vec![BloomFilterColumnConfig {
+                    column: "country".to_owned(),
+                    fpp: 0.01,
+                    ndv: None,
+                }],
+            )
+            .unwrap();
+        catalog.save().unwrap();
+    }
+    let restarted = restart(&data_dir).await;
+    let catalog = restarted.catalog.read().unwrap();
+    for segment in catalog.get_table("sales").unwrap().segments() {
+        assert_eq!(segment.bloom_filter_hash, None, "{}", segment.id);
+    }
+}
+
+/// A table that was loaded from a file and then streamed into recovers: the
+/// loaded segment has a ULID id and no source offsets, so recovery must not read a
+/// position out of segment ids. A key held by both is decided by commit order,
+/// the order ingestion applied; the committed offsets are the streamed ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_winners() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let source = tmp.path().join("accounts.csv");
+    std::fs::write(&source, "id,name\n1,l1\n2,l2\n").unwrap();
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let (schema, loaded) = common::seal_test_segment(
+        &sink,
+        &data_dir,
+        "accounts",
+        &source,
+        None,
+        SealIndexConfig::default(),
+        SegmentWriteConfig::default(),
+    )
+    .await;
+    let batch = |rows: &[(i64, &str)]| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            ],
+        )
+        .unwrap()
+    };
+    let mut streamed = Vec::new();
+    for (partition, offset, rows) in [(0, 5, vec![(2, "s2"), (3, "s3")]), (1, 9, vec![(7, "t7")])] {
+        streamed.push(
+            seal_with(
+                &sink,
+                SealSpec::new(
+                    &data_dir,
+                    "accounts",
+                    Arc::clone(&schema),
+                    vec![batch(&rows)],
+                    partition,
+                    offset,
+                ),
+            )
+            .await,
+        );
+    }
+    {
+        let mut catalog = Catalog::load(&data_dir).unwrap();
+        catalog
+            .create_table("accounts", Arc::clone(&schema))
+            .unwrap();
+        catalog.set_upsert_config("accounts", upsert()).unwrap();
+        catalog.add_segment("accounts", loaded.clone()).unwrap();
+        for segment in &streamed {
+            catalog.add_segment("accounts", segment.clone()).unwrap();
+        }
+        catalog.save().unwrap();
+    }
+    drop(sink);
+    erase_catalog_segments(&data_dir);
+
+    let restarted = restart(&data_dir).await;
+    let ids: Vec<String> = restarted
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("accounts")
+        .unwrap()
+        .segments()
+        .iter()
+        .map(|segment| segment.id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            loaded.id.clone(),
+            streamed[0].id.clone(),
+            streamed[1].id.clone()
+        ],
+        "commit order, whatever the ids look like"
+    );
+    let valid = |segment: &SegmentMetadata| -> Vec<u32> {
+        get_bitmap(&restarted.bitmaps, "accounts", &segment.id)
+            .unwrap()
+            .read()
+            .unwrap()
+            .iter()
+            .collect()
+    };
+    assert_eq!(valid(&loaded), [0], "key 2 was overwritten by the stream");
+    assert_eq!(valid(&streamed[0]), [0, 1]);
+    assert_eq!(valid(&streamed[1]), [0]);
+    let watermark = restarted
+        .sink
+        .committed_watermark("accounts")
+        .await
+        .unwrap()
+        .expect("the streamed commits carry offsets");
+    assert_eq!(watermark.offset(0), Some(5));
+    assert_eq!(watermark.offset(1), Some(9));
+    assert_eq!(watermark.offset(2), None);
+
+    let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
+        &restarted.catalog,
+        &data_dir,
+        None,
+        None,
+        None,
+        Arc::clone(&restarted.sink),
+        Arc::clone(&restarted.bitmaps),
+    );
+    let harness = OptimizationTestHarness {
+        ctx,
+        managed: false,
+        catalog: Arc::clone(&restarted.catalog),
+        mutable_provider: None,
+        mutable_segment: None,
+        inverted_cache: Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+        tmp_dir: tmp,
+    };
+    assert_eq!(
+        rows(&harness, "SELECT * FROM accounts ORDER BY id").await,
+        ["1,l1", "2,s2", "3,s3", "7,t7"]
+    );
+}
+
+/// A catalog entry that describes another file than the one Iceberg committed
+/// under that id loses every index hash, its stale index files are removed and
+/// their cache entries dropped before anything is served; the indexes are then
+/// rebuilt from the committed file. An entry that still describes its file is
+/// kept as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_for_another_file_is_reset_and_its_old_sidecars_retired() {
+    let sealed = seal(2).await;
+    let data_dir = sealed.data_dir();
+    let (stale, kept) = (&sealed.sales[0], &sealed.sales[1]);
+    let stale_dir = data_dir.join("tables/sales").join(&stale.id);
+    let startree = stale_dir.join("startree.idx");
+    let inverted_file = stale_dir.join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME);
+    assert!(startree.exists() && inverted_file.exists());
+    assert!(stale.index_config_hash.is_some() && stale.inverted_index_hash.is_some());
+
+    // The file's entry now names another object, as after a replaced generation.
+    let path = data_dir.join("catalog.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    json["tables"]["sales"]["segments"][0]["parquet_location"] =
+        serde_json::json!("/an/older/generation.parquet");
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let caches = Caches::new();
+    caches.inverted.get_or_load(&inverted_file).unwrap();
+    assert_eq!(caches.inverted.entry_count(), 1);
+
+    let restarted = restart_with(&data_dir, &caches).await;
+    assert_eq!(
+        caches.inverted.entry_count(),
+        0,
+        "old index cache entry retired"
+    );
+    assert!(
+        !startree.exists() && !inverted_file.exists(),
+        "old index files removed"
+    );
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let segments = catalog.get_table("sales").unwrap().segments();
+        let reset = &segments[0];
+        assert_eq!(reset.id, stale.id);
+        assert_eq!(
+            reset.parquet_location, stale.parquet_location,
+            "the committed file"
+        );
+        assert!(reset.index_config_hash.is_none());
+        assert!(reset.index_size_bytes.is_none() && reset.indexed_at.is_none());
+        assert!(reset.inverted_index_hash.is_none() && reset.range_index_hash.is_none());
+        assert_eq!(
+            reset.bloom_filter_hash, stale.bloom_filter_hash,
+            "bloom filters are recorded as the committed file carries them"
+        );
+        assert_eq!(segments[1], *kept, "a matching entry is kept as it was");
+    }
+
+    // The restart rebuilds what was retired from the committed file.
+    let harness = serve(&restarted, &data_dir, sealed.tmp).await;
+    assert!(startree.exists() && inverted_file.exists());
+    harness
+        .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
+        .await;
+}

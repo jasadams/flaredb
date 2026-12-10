@@ -1147,39 +1147,6 @@ impl std::fmt::Debug for OwnedRecoveryCursor {
     }
 }
 
-pub(crate) fn reconstruct_registered_native_validity(
-    data_dir: &Path,
-    policy: &ReaderPolicy,
-    budget: usize,
-) -> Result<usize> {
-    let mut cursor = RECOVERY
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|error| anyhow::anyhow!("recovery registry poisoned: {error}"))?
-        .remove(data_dir)
-        .unwrap_or_default();
-    let result = if budget == 0 || cursor.index_store.is_none() {
-        Ok(0)
-    } else {
-        tokio::runtime::Handle::try_current()
-            .context("native validity reconstruction requires a Tokio blocking-worker runtime")
-            .map(|runtime| {
-                runtime.block_on(quarantine_validity_inventory(
-                    data_dir,
-                    policy,
-                    &mut cursor,
-                    budget,
-                ))
-            })
-            .and_then(std::convert::identity)
-    };
-    RECOVERY
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|error| anyhow::anyhow!("recovery registry poisoned: {error}"))?
-        .insert(data_dir.to_owned(), cursor);
-    result
-}
 /// Reconstruct every durable UUID-qualified validity inventory, including dropped
 /// owned tables. Each budget step reads one binding or heads one immutable version.
 pub async fn quarantine_validity_inventory(
@@ -1286,105 +1253,6 @@ pub async fn quarantine_validity_inventory(
 mod validity_tests {
     use super::*;
     #[tokio::test]
-    async fn native_installed_gate_reconstructs_versions_and_preserves_pointer() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = Arc::new(ObjectStorageConfig {
-            endpoint: "memory://".into(),
-            bucket: format!("native-validity-{}", uuid::Uuid::new_v4()),
-            access_key_id: "x".into(),
-            secret_access_key: "x".into(),
-            region: "us-east-1".into(),
-            allow_http: true,
-        });
-        let qualified = persist_validity_binding(
-            directory.path(),
-            &config,
-            "idx",
-            "events",
-            "segment",
-            "native-id",
-            "native-id",
-        )
-        .unwrap();
-        for _ in 0..2 {
-            crate::shared_validity::publish_next(
-                &config,
-                "idx",
-                &qualified,
-                "segment",
-                &roaring::RoaringBitmap::new(),
-            )
-            .await
-            .unwrap();
-        }
-        let data_dir = directory.path().to_owned();
-        let policy = ReaderPolicy::new("native-validity".into(), 1, 1003).unwrap();
-        let authority = Arc::new(crate::reader_retirement::NativeRetirementAuthority {
-            data_dir: data_dir.clone(),
-            policy: policy.clone(),
-            owned: None,
-            native_remote: true,
-        });
-        crate::reader_retirement::install_writer_gate(&data_dir, policy.clone(), true, authority)
-            .unwrap();
-        register_owned_recovery_index_store(&data_dir, config.clone(), "idx".into()).unwrap();
-        let worker_config = config.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut catalog = Catalog::load(&data_dir).unwrap();
-            catalog
-                .create_table(
-                    "events",
-                    Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-                )
-                .unwrap();
-            // A new same-name UUID owns a distinct prefix and must not veto the old one.
-            assert_ne!(
-                catalog.get_table("events").unwrap().table_uuid(),
-                "native-id"
-            );
-            for _ in 0..4 {
-                reconstruct_registered_native_validity(&data_dir, &policy, 1).unwrap();
-            }
-            let journal =
-                crate::reader_retirement::RetirementCatalog::open(&data_dir, policy, true).unwrap();
-            assert_eq!(
-                journal.roots().collect::<Result<Vec<_>>>().unwrap().len(),
-                2
-            );
-            let collect = || {
-                crate::reader_retirement::collect_writer_roots(&data_dir, &catalog, 4, |object| {
-                    let key = crate::object_storage::key_from_s3_url(object, &worker_config.bucket)
-                        .context("native validity deletion key")?;
-                    tokio::runtime::Handle::current().block_on(
-                        crate::object_storage::build_object_store(&worker_config)?
-                            .delete(&object_store::path::Path::from(key)),
-                    )?;
-                    Ok(())
-                })
-                .unwrap()
-            };
-            assert_eq!(collect(), 0);
-            std::thread::sleep(std::time::Duration::from_millis(1010));
-            assert_eq!(collect(), 2);
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            crate::shared_validity::current_version(&config, "idx", &qualified, "segment")
-                .await
-                .unwrap(),
-            Some(1)
-        );
-        let key = crate::shared_validity::version_key("idx", &qualified, "segment", 0);
-        assert!(matches!(
-            crate::object_storage::build_object_store(&config)
-                .unwrap()
-                .head(&object_store::path::Path::from(key))
-                .await,
-            Err(object_store::Error::NotFound { .. })
-        ));
-    }
-    #[tokio::test]
     async fn dropped_owned_binding_reconstructs_after_journal_loss_without_live_tables() {
         let directory = tempfile::tempdir().unwrap();
         let config = Arc::new(ObjectStorageConfig {
@@ -1415,11 +1283,11 @@ mod validity_tests {
         .await
         .unwrap();
         let policy = ReaderPolicy::new("owned-recovery".into(), 1, 1003).unwrap();
+        let (_owned_dir, owned) = crate::test_utils::owned_retirement_authority(&policy).await;
         let authority = Arc::new(crate::reader_retirement::NativeRetirementAuthority {
             data_dir: directory.path().to_owned(),
             policy: policy.clone(),
-            owned: None,
-            native_remote: true,
+            owned,
         });
         std::fs::create_dir_all(directory.path().join("reader-retirement")).unwrap();
         std::fs::remove_dir_all(directory.path().join("reader-retirement")).unwrap();

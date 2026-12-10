@@ -1597,7 +1597,7 @@ pub struct SegmentQueryPlanner {
     /// the owned Iceberg star-tree (cold tier) and only the uncommitted tail +
     /// mutable segments are served locally (hot tier). `None` → today's all-local
     /// path.
-    iceberg_sink: Option<Arc<crate::iceberg_sink::IcebergSink>>,
+    iceberg_sink: Arc<crate::iceberg_sink::IcebergSink>,
 }
 
 /// Per-table index inputs threaded into [`SegmentQueryPlanner::build_cached_segments`].
@@ -1640,6 +1640,7 @@ impl SegmentQueryPlanner {
         inverted_cache: Option<Arc<InvertedIndexCache>>,
         bloom_cache: Option<Arc<BloomFilterCache>>,
         range_cache: Option<Arc<RangeIndexCache>>,
+        iceberg_sink: Arc<crate::iceberg_sink::IcebergSink>,
     ) -> Self {
         Self {
             catalog,
@@ -1662,7 +1663,7 @@ impl SegmentQueryPlanner {
                 1024,
             )),
             iceberg_segment_source: None,
-            iceberg_sink: None,
+            iceberg_sink,
         }
     }
 
@@ -1680,15 +1681,6 @@ impl SegmentQueryPlanner {
         cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     ) -> Self {
         self.metadata_cache = cache;
-        self
-    }
-
-    /// Attach the owned-table Iceberg sink (Phase 4 hybrid read). Owned tables
-    /// whose committed sealed segments live in Iceberg are served from the owned
-    /// Iceberg star-tree (cold) + the uncommitted local tail + mutable (hot).
-    #[must_use]
-    pub fn with_iceberg_sink(mut self, sink: Arc<crate::iceberg_sink::IcebergSink>) -> Self {
-        self.iceberg_sink = Some(sink);
         self
     }
 
@@ -1763,8 +1755,8 @@ impl SegmentQueryPlanner {
             None => metas,
         };
         let before = self.hybrid_read_stamp(name).await;
-        if let (Some(published), Some((_, committed))) = (&published, &before)
-            && !committed.is_subset(published)
+        if let Some(published) = &published
+            && !before.1.is_subset(published)
         {
             return Err(publication_conflict(
                 "cold input is not yet locally published; retry query",
@@ -1917,12 +1909,11 @@ impl SegmentQueryPlanner {
         })?
     }
 
-    async fn hybrid_read_stamp(&self, table: &str) -> Option<(Option<i64>, HashSet<String>)> {
-        let sink = self.iceberg_sink.as_ref()?;
-        Some((
-            sink.current_snapshot_id(table).await,
-            sink.committed_segment_ids(table).await,
-        ))
+    async fn hybrid_read_stamp(&self, table: &str) -> (Option<i64>, HashSet<String>) {
+        (
+            self.iceberg_sink.current_snapshot_id(table).await,
+            self.iceberg_sink.committed_segment_ids(table).await,
+        )
     }
 
     fn recheck_catalog_generation(
@@ -1951,7 +1942,7 @@ impl SegmentQueryPlanner {
 
     /// Phase 4 hybrid split for an owned table's sealed segments.
     ///
-    /// If the table has a sink AND a Ready owned Iceberg star-tree for its
+    /// If the table has a Ready owned Iceberg star-tree for its
     /// CURRENT snapshot (so `committed == covered`), returns `(cold_iceberg,
     /// local_tail)`: the Iceberg star-tree segment(s) for the committed data plus
     /// only the uncommitted local-tail metas. Otherwise returns
@@ -1963,10 +1954,8 @@ impl SegmentQueryPlanner {
         table_name: &str,
         segment_metas: Vec<crate::catalog::SegmentMetadata>,
     ) -> (Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>) {
-        let (Some(sink), Some(source)) = (
-            self.iceberg_sink.as_ref(),
-            self.iceberg_segment_source.as_ref(),
-        ) else {
+        let sink = &self.iceberg_sink;
+        let Some(source) = self.iceberg_segment_source.as_ref() else {
             return (Vec::new(), segment_metas);
         };
         let owned_ref = crate::iceberg_startree::source::IcebergTableRef {
@@ -2070,11 +2059,7 @@ impl SegmentQueryPlanner {
         let Some(snapshot) = loaded.metadata().current_snapshot_id() else {
             return Ok((Vec::new(), metas));
         };
-        let sink = self
-            .iceberg_sink
-            .as_ref()
-            .context("owned sink missing")
-            .map_err(|error| DataFusionError::External(error.into()))?;
+        let sink = &self.iceberg_sink;
         let reference = crate::iceberg_startree::source::IcebergTableRef {
             catalog: crate::iceberg_sink::OWNED_CATALOG_NAME.to_owned(),
             namespace: sink.namespace().to_url_string(),
@@ -3047,7 +3032,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_catalog_capture_recovers_a_real_generation_conflict() {
         let dir = tempfile::tempdir().unwrap();
-        let planner = planner_at(dir.path().to_path_buf());
+        let (_sink_dir, planner) = planner_at(dir.path().to_path_buf());
         planner
             .catalog
             .write()
@@ -3758,7 +3743,9 @@ mod tests {
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let planner = SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None);
+        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
+        let planner =
+            SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None, sink);
 
         // Verify cache starts empty.
         assert!(
@@ -3826,12 +3813,16 @@ mod tests {
     /// Build a minimal planner rooted at `data_dir` for `has_local_star_tree`
     /// probing. The helper only reads `self.data_dir`, so the caches/catalog are
     /// inert here — an empty catalog and zero-byte caches suffice.
-    fn planner_at(data_dir: std::path::PathBuf) -> SegmentQueryPlanner {
+    fn planner_at(data_dir: std::path::PathBuf) -> (tempfile::TempDir, SegmentQueryPlanner) {
         let catalog = Arc::new(std::sync::RwLock::new(
             crate::catalog::Catalog::load(&data_dir).expect("load empty catalog"),
         ));
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(1024));
-        SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None)
+        let (sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
+        (
+            sink_dir,
+            SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None, sink),
+        )
     }
 
     fn seg_meta(id: &str) -> crate::catalog::SegmentMetadata {
@@ -3869,7 +3860,7 @@ mod tests {
         metadata.parquet_location = Some(physical.to_string_lossy().into_owned());
         metadata.row_count = 2;
         metadata.size_bytes = std::fs::metadata(&physical).unwrap().len();
-        let mut planner = planner_at(directory.path().to_path_buf());
+        let (_sink_dir, mut planner) = planner_at(directory.path().to_path_buf());
         {
             let mut catalog = planner.catalog.write().unwrap();
             catalog.create_table("events", Arc::clone(&schema)).unwrap();
@@ -3927,7 +3918,7 @@ mod tests {
     #[tokio::test]
     async fn hybrid_generation_recheck_rejects_concurrent_cold_catalog_publication() {
         let tmp = tempfile::tempdir().unwrap();
-        let planner = planner_at(tmp.path().to_path_buf());
+        let (_sink_dir, planner) = planner_at(tmp.path().to_path_buf());
         let old = seg_meta("cold_old");
         {
             let mut catalog = planner.catalog.write().unwrap();
@@ -3999,7 +3990,7 @@ mod tests {
         )
         .expect("write startree.idx");
 
-        let planner = planner_at(data_dir);
+        let (_sink_dir, planner) = planner_at(data_dir);
         assert!(
             planner.has_local_star_tree("events", &[seg_meta("events__p0__o100")]),
             "a present per-segment startree.idx must be detected (route to star-tree path)"
@@ -4013,7 +4004,7 @@ mod tests {
     fn has_local_star_tree_false_when_index_file_absent() {
         let tmp = tempfile::tempdir().expect("tmp");
         let data_dir = tmp.path().to_path_buf();
-        let planner = planner_at(data_dir);
+        let (_sink_dir, planner) = planner_at(data_dir);
 
         // No tables/events/<seg>/startree.idx on disk (no local segment dirs).
         assert!(
@@ -4041,7 +4032,7 @@ mod tests {
         )
         .expect("write startree.idx");
 
-        let planner = planner_at(data_dir);
+        let (_sink_dir, planner) = planner_at(data_dir);
         assert!(
             planner.has_local_star_tree(
                 "events",

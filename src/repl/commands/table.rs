@@ -58,13 +58,14 @@ pub async fn handle_drop(
     data_dir: &Path,
     table_name: &str,
     decoded_column_cache: Option<&rust_olap::column_cache::DecodedColumnCache>,
-    sink: Option<&Arc<rust_olap::iceberg_sink::IcebergSink>>,
+    sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
+    recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
     let locations = rust_olap::storage_drop::drop_table(
         Arc::clone(catalog),
         data_dir.to_owned(),
         table_name.to_owned(),
-        sink.cloned(),
+        Arc::clone(sink),
     )
     .await?;
     if let Some(cache) = decoded_column_cache {
@@ -73,6 +74,9 @@ pub async fn handle_drop(
         }
     }
 
+    // The name may be created again: nothing recorded about the dropped table
+    // (an Unavailable mark and its cause) applies to the new one.
+    rust_olap::health::remove(recovery, table_name)?;
     println!("Dropped table '{table_name}'");
     Ok(())
 }
@@ -149,7 +153,14 @@ mod lifetime_drop_tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use rust_olap::reader_retirement::{NativeRetirementAuthority, install_writer_gate};
 
-    fn fixture(root: &Path) -> Result<Arc<RwLock<Catalog>>> {
+    /// A catalog with table `hot` and a writer gate over the writer's default sink
+    /// (file catalog, local warehouse), which it returns for the test to drop through.
+    async fn fixture(
+        root: &Path,
+    ) -> Result<(
+        Arc<RwLock<Catalog>>,
+        Arc<rust_olap::iceberg_sink::IcebergSink>,
+    )> {
         let mut catalog = Catalog::load(root)?;
         let policy = rust_olap::read_lifetime::ReaderPolicy::new("drop-test".into(), 1000, 4000)?;
         catalog.set_reader_policy(&policy)?;
@@ -160,18 +171,26 @@ mod lifetime_drop_tests {
         catalog.save()?;
         std::fs::create_dir_all(root.join("tables/hot"))?;
         std::fs::write(root.join("tables/hot/hot-marker"), b"live")?;
+        let sink = Arc::new(
+            rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+                root, None, "flaredb", None,
+            )
+            .await?,
+        );
         install_writer_gate(
             root,
             policy.clone(),
             true,
             Arc::new(NativeRetirementAuthority {
                 data_dir: root.to_owned(),
-                policy,
-                owned: None,
-                native_remote: true,
+                policy: policy.clone(),
+                owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
+                    sink: Arc::clone(&sink),
+                    policy,
+                }),
             }),
         )?;
-        Ok(Arc::new(RwLock::new(catalog)))
+        Ok((Arc::new(RwLock::new(catalog)), sink))
     }
 
     #[tokio::test]
@@ -187,13 +206,30 @@ mod lifetime_drop_tests {
         std::fs::create_dir_all(root.path().join("tables/legacy"))?;
         std::fs::write(root.path().join("tables/legacy/data.parquet"), b"retained")?;
         let catalog = Arc::new(RwLock::new(native));
-        handle_drop(&catalog, root.path(), "legacy", None, None).await?;
+        let sink = Arc::new(
+            rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+                root.path(),
+                None,
+                "flaredb",
+                None,
+            )
+            .await?,
+        );
+        handle_drop(
+            &catalog,
+            root.path(),
+            "legacy",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert!(catalog.read().unwrap().get_table("legacy").is_none());
         assert!(!root.path().join("tables/legacy").exists());
         let restarted = Arc::new(RwLock::new(Catalog::load(root.path())?));
         assert!(restarted.read().unwrap().get_table("legacy").is_none());
         assert_eq!(
-            rust_olap::storage_drop::recover_pending_drops(root.path(), &restarted, None).await?,
+            rust_olap::storage_drop::recover_pending_drops(root.path(), &restarted, &sink).await?,
             0
         );
         assert_eq!(
@@ -218,30 +254,8 @@ mod lifetime_drop_tests {
 
     #[tokio::test]
     async fn hot_only_drop_with_configured_sink_and_recreate_uses_distinct_uuid() -> Result<()> {
-        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-        use iceberg::{CatalogBuilder, NamespaceIdent};
         let root = tempfile::tempdir()?;
-        let catalog = fixture(root.path())?;
-        let memory = MemoryCatalogBuilder::default()
-            .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
-            .load(
-                "owned",
-                std::collections::HashMap::from([(
-                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
-                    root.path().join("warehouse").to_string_lossy().into_owned(),
-                )]),
-            )
-            .await?;
-        iceberg::Catalog::create_namespace(
-            &memory,
-            &NamespaceIdent::new("owned".to_owned()),
-            std::collections::HashMap::new(),
-        )
-        .await?;
-        let sink = Arc::new(rust_olap::iceberg_sink::IcebergSink::with_catalog(
-            Arc::new(memory),
-            "owned",
-        ));
+        let (catalog, sink) = fixture(root.path()).await?;
         let old = catalog
             .read()
             .unwrap()
@@ -249,7 +263,15 @@ mod lifetime_drop_tests {
             .unwrap()
             .table_uuid()
             .to_owned();
-        handle_drop(&catalog, root.path(), "hot", None, Some(&sink)).await?;
+        handle_drop(
+            &catalog,
+            root.path(),
+            "hot",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert!(catalog.read().unwrap().get_table("hot").is_none());
         assert!(
             root.path()
@@ -280,15 +302,31 @@ mod lifetime_drop_tests {
     #[tokio::test]
     async fn a_table_loads_after_a_drop_of_the_same_name_in_one_session() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let catalog = fixture(root.path())?;
+        let (catalog, _plain_sink) = fixture(root.path()).await?;
         let (sink, _fault, _) = owned_fixture(root.path(), &catalog).await?;
         let csv = root.path().join("hot.csv");
         std::fs::write(&csv, "id\n7\n")?;
         let load = || rust_olap::file_load::load_file(&catalog, root.path(), &csv, "hot", &sink);
 
-        handle_drop(&catalog, root.path(), "hot", None, Some(&sink)).await?;
+        handle_drop(
+            &catalog,
+            root.path(),
+            "hot",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert_eq!(load().await?, 1);
-        handle_drop(&catalog, root.path(), "hot", None, Some(&sink)).await?;
+        handle_drop(
+            &catalog,
+            root.path(),
+            "hot",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
         assert_eq!(load().await?, 1, "the same name loads again after a drop");
         assert_eq!(
             catalog
@@ -306,7 +344,7 @@ mod lifetime_drop_tests {
     #[tokio::test]
     async fn failed_native_drop_publication_restores_catalog_and_storage() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let catalog = fixture(root.path())?;
+        let (catalog, sink) = fixture(root.path()).await?;
         let uuid = catalog
             .read()
             .unwrap()
@@ -317,9 +355,16 @@ mod lifetime_drop_tests {
         std::fs::remove_file(root.path().join("catalog.json"))?;
         std::fs::create_dir(root.path().join("catalog.json"))?;
         assert!(
-            handle_drop(&catalog, root.path(), "hot", None, None)
-                .await
-                .is_err()
+            handle_drop(
+                &catalog,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             catalog
@@ -532,13 +577,10 @@ mod lifetime_drop_tests {
             Arc::new(NativeRetirementAuthority {
                 data_dir: root.into(),
                 policy: policy.clone(),
-                owned: Some(Arc::new(
-                    rust_olap::owned_retirement::OwnedRetirementAuthority {
-                        sink: Arc::clone(&sink),
-                        policy: policy.clone(),
-                    },
-                )),
-                native_remote: true,
+                owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
+                    sink: Arc::clone(&sink),
+                    policy: policy.clone(),
+                }),
             }),
         )?;
         Ok((sink, fault, uuid))
@@ -548,7 +590,7 @@ mod lifetime_drop_tests {
     async fn owned_drop_boundary_rejects_queued_original_generation_seal_and_preserves_admitted_read()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let native = fixture(root.path())?;
+        let (native, _plain_sink) = fixture(root.path()).await?;
         let (sink, fault, uuid) = owned_fixture(root.path(), &native).await?;
         let csv = root.path().join("cold.csv");
         std::fs::write(&csv, "id\n7\n")?;
@@ -595,11 +637,11 @@ mod lifetime_drop_tests {
             Arc::new(FixedReaderClock),
         )?;
         let admitted = schema
-            .admit_native_with_owned(
+            .admit_native(
                 "hot",
                 token.clone(),
                 std::time::Duration::from_secs(1),
-                Some(sink.clone()),
+                sink.clone(),
             )
             .await?
             .unwrap();
@@ -613,7 +655,8 @@ mod lifetime_drop_tests {
                 &dropped_root,
                 "hot",
                 None,
-                Some(&dropped_sink),
+                &dropped_sink,
+                &rust_olap::health::new_recovery_registry(),
             )
             .await
         });
@@ -683,15 +726,22 @@ mod lifetime_drop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn owned_drop_response_lost_replays_durable_pending_without_redeleting() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let native = fixture(root.path())?;
+        let (native, _plain_sink) = fixture(root.path()).await?;
         let (sink, fault, _) = owned_fixture(root.path(), &native).await?;
         fault
             .lose_response
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
-            handle_drop(&native, root.path(), "hot", None, Some(&sink))
-                .await
-                .is_err()
+            handle_drop(
+                &native,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
         );
         assert!(native.read().unwrap().get_table("hot").is_none());
         assert_eq!(
@@ -699,8 +749,7 @@ mod lifetime_drop_tests {
             1
         );
         assert_eq!(
-            rust_olap::storage_drop::recover_pending_drops(root.path(), &native, Some(&sink))
-                .await?,
+            rust_olap::storage_drop::recover_pending_drops(root.path(), &native, &sink).await?,
             1
         );
         assert_eq!(
@@ -714,14 +763,21 @@ mod lifetime_drop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn native_save_failure_precedes_owned_drop_mutation() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let native = fixture(root.path())?;
+        let (native, _plain_sink) = fixture(root.path()).await?;
         let (sink, fault, uuid) = owned_fixture(root.path(), &native).await?;
         std::fs::remove_file(root.path().join("catalog.json"))?;
         std::fs::create_dir(root.path().join("catalog.json"))?;
         assert!(
-            handle_drop(&native, root.path(), "hot", None, Some(&sink))
-                .await
-                .is_err()
+            handle_drop(
+                &native,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(fault.drops.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(

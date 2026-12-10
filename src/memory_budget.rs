@@ -974,9 +974,11 @@ mod tests {
         let token =
             crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(5)).unwrap();
         let query_token = Arc::clone(&token);
+        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let sink = Arc::new(sink);
         let mut capture = tokio::spawn(async move {
             native
-                .admit_native("items", token, std::time::Duration::from_secs(5))
+                .admit_native("items", token, std::time::Duration::from_secs(5), sink)
                 .await
         });
         let observed = tokio::time::timeout(std::time::Duration::from_secs(1), async {

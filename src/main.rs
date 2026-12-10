@@ -27,7 +27,6 @@ use cli::{
 };
 use recovery::{recover_indexes, recover_ingestions};
 use repl::{ReplState, repl_loop, spawn_task_monitor};
-use table_config_loader::load_table_configs;
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
@@ -260,20 +259,31 @@ async fn main() -> Result<()> {
         Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
             data_dir: data_dir.clone(),
             policy: reader_policy.clone(),
-            native_remote: false,
-            owned: Some(
-                Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
-                    sink: Arc::clone(&repl_state.iceberg_sink),
-                    policy: reader_policy.clone(),
-                }) as Arc<dyn rust_olap::reader_retirement::RetirementAuthority>,
-            ),
+            owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
+                sink: Arc::clone(&repl_state.iceberg_sink),
+                policy: reader_policy.clone(),
+            }) as Arc<dyn rust_olap::reader_retirement::RetirementAuthority>,
         }),
     )?;
 
     rust_olap::storage_drop::recover_pending_drops(
         &data_dir,
         &catalog_arc,
-        Some(&repl_state.iceberg_sink),
+        &repl_state.iceberg_sink,
+    )
+    .await?;
+
+    repl_state.recovery = Arc::clone(&recovery_registry);
+
+    // The config files' tables, then every table's sealed state (and, for an
+    // upsert table, its key index and validity) from Iceberg, before any query
+    // is served.
+    recovery::prepare_committed_state(
+        cli.load_tables.as_deref(),
+        cli.brokers.as_deref(),
+        &data_dir,
+        &catalog_arc,
+        &repl_state,
     )
     .await?;
 
@@ -309,6 +319,7 @@ async fn main() -> Result<()> {
         Some(Arc::clone(&inverted_cache)),
         Some(Arc::clone(&bloom_cache)),
         Some(Arc::clone(&range_cache)),
+        Arc::clone(&repl_state.iceberg_sink),
     )
     .with_column_cache(Arc::clone(&column_cache))
     .with_metadata_cache(Arc::clone(&parquet_metadata_cache))
@@ -320,10 +331,6 @@ async fn main() -> Result<()> {
         segment_query_planner =
             segment_query_planner.with_object_store_config(std::sync::Arc::clone(s3_config));
     }
-    // Phase 4: thread the owned Iceberg sink so the planner serves an owned
-    // table's committed sealed data from its Iceberg star-tree (cold tier).
-    segment_query_planner =
-        segment_query_planner.with_iceberg_sink(Arc::clone(&repl_state.iceberg_sink));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -456,11 +463,6 @@ async fn main() -> Result<()> {
         // Seed every table `Ready` so the local REPL itself is never gated; the
         // production serve-during-recovery target is the server branch below.
         mark_all_ready(&recovery_registry, &catalog_arc);
-        if let Some(ref tables_dir) = cli.load_tables
-            && let Err(e) = load_table_configs(tables_dir, &catalog_arc, cli.brokers.as_deref())
-        {
-            record_startup_error(&repl_state.task_health, "table-config-loader", &e);
-        }
         if let Err(e) = recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state) {
             record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
         }
@@ -566,8 +568,6 @@ async fn main() -> Result<()> {
         let recovery_catalog = Arc::clone(&catalog_arc);
         let recovery_data_dir = data_dir.clone();
         let recovery_reg = Arc::clone(&recovery_registry);
-        let load_tables = cli.load_tables.clone();
-        let brokers = cli.brokers.clone();
         let recovery_handle = tokio::spawn(async move {
             run_background_recovery(
                 &recovery_ctx,
@@ -575,8 +575,6 @@ async fn main() -> Result<()> {
                 &recovery_catalog,
                 &mut repl_state,
                 &recovery_reg,
-                load_tables.as_deref(),
-                brokers.as_deref(),
             );
 
             if let Err(e) = tokio::signal::ctrl_c().await {
@@ -736,6 +734,12 @@ fn mark_all_ready(registry: &rust_olap::health::RecoveryRegistry, catalog: &Arc<
         cat.list_tables().into_iter().map(str::to_owned).collect()
     };
     for name in names {
+        // A table whose committed state could not be rebuilt stays refused.
+        if rust_olap::health::status_nonblocking(registry, &name)
+            == Some(rust_olap::health::RecoveryStatus::Unavailable)
+        {
+            continue;
+        }
         if let Err(e) =
             rust_olap::health::mark(registry, &name, rust_olap::health::RecoveryStatus::Ready)
         {
@@ -785,14 +789,9 @@ fn seed_unstarted_tables(
             })
             .collect::<Result<Vec<_>>>()?
     };
-    {
-        let mut statuses = registry
-            .write()
-            .map_err(|error| anyhow::anyhow!("recovery statuses poisoned: {error}"))?;
-        for (name, status) in pending {
-            // Preserve explicit successful and failed source-start statuses.
-            statuses.entry(name).or_insert(status);
-        }
+    for (name, status) in pending {
+        // Preserve explicit successful and failed source-start statuses.
+        rust_olap::health::mark_if_absent(registry, &name, status)?;
     }
     Ok(())
 }
@@ -806,15 +805,7 @@ fn run_background_recovery(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
     recovery_registry: &rust_olap::health::RecoveryRegistry,
-    load_tables: Option<&std::path::Path>,
-    brokers: Option<&str>,
 ) {
-    // All new and persisted sources must be known before sizing/finalizing intake.
-    if let Some(tables_dir) = load_tables
-        && let Err(e) = load_table_configs(tables_dir, catalog, brokers)
-    {
-        record_startup_error(&repl_state.task_health, "table-config-loader", &e);
-    }
     if let Err(e) =
         recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, recovery_registry)
     {
@@ -1036,6 +1027,26 @@ mod tests {
         repl_state.indexer.shutdown().await;
     }
 
+    /// A real sink over its own empty warehouse under `dir`, for a hand-built
+    /// session whose planner needs the writer's sink.
+    fn planner_sink(dir: &Path) -> Arc<rust_olap::iceberg_sink::IcebergSink> {
+        let dir = dir.join("planner-sink");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Runtime::new()
+                        .expect("runtime")
+                        .block_on(rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+                            &dir, None, "flaredb", None,
+                        ))
+                        .expect("open planner sink")
+                })
+                .join()
+                .expect("sink thread")
+        })
+        .into()
+    }
+
     fn create_star_tree_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
         let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
             256 * 1024 * 1024,
@@ -1055,6 +1066,7 @@ mod tests {
         let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
+        let sink = planner_sink(data_dir);
         let segment_query_planner = SegmentQueryPlanner::new(
             Arc::clone(catalog),
             data_dir.to_path_buf(),
@@ -1062,11 +1074,12 @@ mod tests {
             Some(inverted_cache),
             Some(bloom_cache),
             None,
+            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
-        let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        let parts = rust_olap::session::SessionParts::new(optimizer, query_planner, sink);
         let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 
         ctx.catalog("datafusion")
@@ -1405,6 +1418,7 @@ mod tests {
         let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
+        let sink = planner_sink(&data_dir);
         let segment_query_planner = SegmentQueryPlanner::new(
             Arc::clone(&catalog_arc),
             data_dir.clone(),
@@ -1412,11 +1426,12 @@ mod tests {
             None,
             None,
             None,
+            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
-        let parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        let parts = rust_olap::session::SessionParts::new(optimizer, query_planner, sink);
         let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 
         let cat = catalog_arc.read().unwrap();
@@ -1573,6 +1588,7 @@ mod tests {
         .with_recovery_registry(Arc::clone(&recovery));
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let sink = planner_sink(&data_dir);
         let planner = SegmentQueryPlanner::new(
             Arc::clone(&catalog_arc),
             data_dir.clone(),
@@ -1582,6 +1598,7 @@ mod tests {
             Some(Arc::clone(&inverted_cache)),
             Some(Arc::clone(&bloom_cache)),
             None,
+            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
@@ -1589,6 +1606,7 @@ mod tests {
         let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
             optimizer,
             query_planner,
+            sink,
         ))
         .expect("build FlareDB session");
         ctx.catalog("datafusion")
@@ -1995,6 +2013,7 @@ mod tests {
                 name: "test_table".to_owned(),
                 star_tree_config: table.star_tree_config().cloned(),
                 inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+                range_columns: table.range_index_columns().map(<[String]>::to_vec),
                 segments: table.segments().to_vec(),
             }
         };
@@ -2041,7 +2060,7 @@ mod tests {
         let seg_dir = data_dir.join("tables").join(table).join(seg_id);
         std::fs::create_dir_all(&seg_dir).expect("create segment dir");
 
-        // Write a real, readable Parquet so validate_segments keeps the segment.
+        // Write a real, readable Parquet segment.
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -2110,6 +2129,7 @@ mod tests {
             name: table.to_owned(),
             star_tree_config: meta.star_tree_config().cloned(),
             inverted_columns: meta.inverted_index_columns().map(<[String]>::to_vec),
+            range_columns: meta.range_index_columns().map(<[String]>::to_vec),
             segments: meta.segments().to_vec(),
         }
     }
@@ -2407,6 +2427,7 @@ mod tests {
             StarTreeQueryPlanner {
                 extension_planners: vec![],
             },
+            planner_sink(&data_dir),
         );
         parts.object_store = Some(Arc::clone(&store_config));
         let ctx = rust_olap::session::build_session(parts).expect("session");

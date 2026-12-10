@@ -1,6 +1,5 @@
 // Streaming ingestion layer — Kafka consumer and real-time segment writer.
 
-pub mod checkpoint;
 pub mod config;
 pub mod deserialize;
 pub mod flush;

@@ -116,25 +116,6 @@ pub async fn fetch_version(
         .with_context(|| format!("failed to deserialize validity blob '{key}'"))
 }
 
-/// Fetch the current validity bitmap for a segment, or `None` when no version has
-/// ever been published (all rows valid).
-///
-/// # Errors
-/// Store reachability, pointer-parse, download, or deserialization failure.
-pub async fn fetch_current(
-    config: &ObjectStorageConfig,
-    prefix: &str,
-    table: &str,
-    segment_id: &str,
-) -> Result<Option<RoaringBitmap>> {
-    let Some(version) = current_version(config, prefix, table, segment_id).await? else {
-        return Ok(None);
-    };
-    fetch_version(config, prefix, table, segment_id, version)
-        .await
-        .map(Some)
-}
-
 /// Publish the next immutable validity version for a segment and return the new
 /// version number.
 ///
@@ -231,6 +212,21 @@ mod tests {
     }
 
     const PREFIX: &str = "flaredb-index";
+    /// The segment's current bitmap, resolved through the pointer.
+    async fn current_bitmap(
+        cfg: &ObjectStorageConfig,
+        prefix: &str,
+        table: &str,
+        segment_id: &str,
+    ) -> Result<Option<RoaringBitmap>> {
+        match current_version(cfg, prefix, table, segment_id).await? {
+            None => Ok(None),
+            Some(version) => fetch_version(cfg, prefix, table, segment_id, version)
+                .await
+                .map(Some),
+        }
+    }
+
     const TABLE: &str = "events";
     const SEG: &str = "events__p0__o100";
 
@@ -243,11 +239,11 @@ mod tests {
             "a segment with no published validity must resolve to None (all rows valid)"
         );
         assert!(
-            fetch_current(&cfg, PREFIX, TABLE, SEG)
+            current_bitmap(&cfg, PREFIX, TABLE, SEG)
                 .await
                 .unwrap()
                 .is_none(),
-            "fetch_current must be None when nothing was ever published"
+            "no bitmap when nothing was ever published"
         );
     }
 
@@ -262,7 +258,7 @@ mod tests {
             current_version(&cfg, PREFIX, TABLE, SEG).await.unwrap(),
             Some(0)
         );
-        let got = fetch_current(&cfg, PREFIX, TABLE, SEG)
+        let got = current_bitmap(&cfg, PREFIX, TABLE, SEG)
             .await
             .unwrap()
             .expect("a version exists");
@@ -301,7 +297,7 @@ mod tests {
         assert!(v0_readback.contains(5) && v0_readback.contains(42));
 
         // A fresh reader resolves current (v1) and sees the dead rows dropped.
-        let current = fetch_current(&cfg, PREFIX, TABLE, SEG)
+        let current = current_bitmap(&cfg, PREFIX, TABLE, SEG)
             .await
             .unwrap()
             .expect("current exists");
@@ -356,12 +352,12 @@ mod tests {
             .await
             .unwrap();
 
-        let seg0 = fetch_current(&cfg, PREFIX, TABLE, "events__p0__o0")
+        let seg0 = current_bitmap(&cfg, PREFIX, TABLE, "events__p0__o0")
             .await
             .unwrap()
             .expect("seg0 published");
         assert_eq!(seg0.len(), 30);
-        let seg1 = fetch_current(&cfg, PREFIX, TABLE, "events__p0__o30")
+        let seg1 = current_bitmap(&cfg, PREFIX, TABLE, "events__p0__o30")
             .await
             .unwrap()
             .expect("seg1 published");

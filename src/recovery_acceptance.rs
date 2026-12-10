@@ -13,12 +13,10 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::{CatalogBuilder, NamespaceIdent, TableIdent};
-use parquet::arrow::ArrowWriter;
 use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use rust_olap::catalog::SegmentMetadata;
 use rust_olap::health::{RecoveryRegistry, RecoveryStatus};
 use rust_olap::iceberg_sink::{IcebergSink, SegmentCommit, SegmentWriteConfig};
 use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
@@ -148,6 +146,8 @@ impl Startup {
         );
         state.ingestion_budget = Some(ingestion_budget());
         let recovery = crate::seed_recovery_registry(&catalog).unwrap();
+        // As `main` does: the state's query-side registry is the server's.
+        state.recovery = Arc::clone(&recovery);
         Self {
             data,
             _warehouse: warehouse,
@@ -175,7 +175,10 @@ impl Startup {
                 arrow_schema: &self.schema,
                 batches: &[self.batch(keys)],
                 segment_id: &format!("{table}__p{partition}__o{offset}"),
-                watermark: &OffsetWatermark::new(TOPIC, vec![(partition, offset)]),
+                watermark: &rust_olap::iceberg_sink::OffsetWatermark::new(
+                    TOPIC,
+                    vec![(partition, offset)],
+                ),
                 schema_id: 0,
                 write_config: SegmentWriteConfig::default(),
             })
@@ -183,95 +186,11 @@ impl Startup {
             .unwrap();
     }
 
-    fn segment_dir(&self, table: &str, id: &str) -> PathBuf {
-        self.data.path().join("tables").join(table).join(id)
-    }
-
-    fn add_local_segment(&self, table: &str, id: &str, keys: Vec<i64>) {
-        let dir = self.segment_dir(table, id);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("data.parquet");
-        let row_count = keys.len();
-        let file = std::fs::File::create(&path).unwrap();
-        let mut writer = ArrowWriter::try_new(file, Arc::clone(&self.schema), None).unwrap();
-        writer.write(&self.batch(keys)).unwrap();
-        writer.close().unwrap();
-        let mut bitmap = RoaringBitmap::new();
-        bitmap.insert_range(0..u32::try_from(row_count).unwrap());
-        self.write_bitmap(table, id, &bitmap);
-        let mut cat = self.catalog.write().unwrap();
-        cat.add_segment(
-            table,
-            SegmentMetadata {
-                id: id.to_owned(),
-                row_count,
-                size_bytes: std::fs::metadata(path).unwrap().len(),
-                created_at: chrono::Utc::now(),
-                index_config_hash: None,
-                index_size_bytes: None,
-                indexed_at: None,
-                inverted_index_hash: None,
-                bloom_filter_hash: None,
-                range_index_hash: None,
-                parquet_location: None,
-            },
-        )
-        .unwrap();
-        cat.save().unwrap();
-    }
-
-    fn seed_old_index_binding(&self) {
-        use rust_olap::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
-
-        let id = "events__p0__o10";
-        let index = InvertedIndex::build(&[self.batch(vec![10, 20])], &["id".to_owned()]).unwrap();
-        let path = self.segment_dir("events", id).join(INVERTED_INDEX_FILENAME);
-        index
-            .write_to(&mut std::fs::File::create(&path).unwrap())
-            .unwrap();
-        let mut cat = self.catalog.write().unwrap();
-        cat.set_inverted_index_columns("events", vec!["id".to_owned()])
-            .unwrap();
-        cat.update_segment_index("events", id, "old-physical-layout", 100, chrono::Utc::now())
-            .unwrap();
-        cat.update_segment_inverted_index("events", id, "old-physical-layout")
-            .unwrap();
-        cat.update_segment_bloom_filter("events", id, "old-physical-layout")
-            .unwrap();
-        cat.update_segment_range_index("events", id, "old-physical-layout")
-            .unwrap();
-        cat.save().unwrap();
-        drop(cat);
-        self.state.inverted_cache.get_or_load(&path).unwrap();
-        assert_eq!(self.state.inverted_cache.entry_count(), 1);
-    }
-
-    fn write_bitmap(&self, table: &str, id: &str, bitmap: &RoaringBitmap) {
-        let dir = self.segment_dir(table, id);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut bytes = Vec::new();
-        bitmap.serialize_into(&mut bytes).unwrap();
-        std::fs::write(dir.join("valid_docs.bitmap"), bytes).unwrap();
-    }
-
-    fn save_checkpoint(&self, table: &str, offset: i64) {
-        let path = self.checkpoint_path(table);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
-        checkpoint.update(0, offset);
-        checkpoint.save(&path).unwrap();
-    }
-
-    fn checkpoint_path(&self, table: &str) -> PathBuf {
-        self.data
-            .path()
-            .join("tables")
-            .join(table)
-            .join("offsets.json")
-    }
-
-    fn recover(&mut self) {
+    /// Production restart: the catalog is read from disk, every table's committed
+    /// state is rebuilt from Iceberg, then ingestion resumes.
+    async fn recover(&mut self) {
         *self.catalog.write().unwrap() = Catalog::load(self.data.path()).unwrap();
+        self.recover_committed().await;
         recover_ingestions_tracked(
             &self.context,
             self.data.path(),
@@ -279,6 +198,107 @@ impl Startup {
             &mut self.state,
             &self.recovery,
         )
+        .unwrap();
+    }
+
+    async fn delete_committed_file(&self, table: &str) {
+        let view = self
+            .sink
+            .capture_committed_snapshot(table)
+            .await
+            .unwrap()
+            .unwrap();
+        let loaded = self
+            .sink
+            .catalog()
+            .load_table(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                table.to_owned(),
+            ))
+            .await
+            .unwrap();
+        loaded
+            .file_io()
+            .delete(&view.data_files[0].url)
+            .await
+            .unwrap();
+    }
+
+    /// A table whose committed input is gone is `Unavailable`: it installs no
+    /// provider or primary-key index, starts no ingestion, and serves no segments
+    /// from the catalog file.
+    fn assert_refused_without_consumption(&self) {
+        assert_eq!(
+            rust_olap::health::status_nonblocking(&self.recovery, "events"),
+            Some(RecoveryStatus::Unavailable)
+        );
+        assert!(self.state.active_ingestions.is_empty());
+        assert!(
+            self.state.ingestion_runtime.is_none()
+                || self
+                    .state
+                    .ingestion_runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.native_queue_counts() == (0, 0))
+        );
+        assert!(
+            self.state
+                .table_provider_registry
+                .read()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(self.state.pk_index_registry.read().unwrap().is_empty());
+        assert_eq!(
+            self.catalog
+                .read()
+                .unwrap()
+                .get_table("events")
+                .unwrap()
+                .segments()
+                .len(),
+            0,
+            "failed reconstruction cannot install the unverified committed segment"
+        );
+    }
+
+    /// Queries through the production schema refuse the table, naming it and the
+    /// failure, instead of reading an empty or stale table.
+    async fn assert_queries_name_the_table_and_cause(&self) {
+        let schema = rust_olap::schema_provider::OlapSchema::new(
+            Arc::clone(&self.catalog),
+            Arc::new(InvertedIndexCache::new(0)),
+            Arc::new(BloomFilterCache::new(0)),
+            None,
+            Arc::new(ParquetMetadataCache::new(0)),
+        )
+        .with_recovery_registry(Arc::clone(&self.recovery));
+        let ctx = SessionContext::new();
+        ctx.catalog("datafusion")
+            .unwrap()
+            .register_schema("public", Arc::new(schema))
+            .unwrap();
+        let error = ctx
+            .sql("SELECT * FROM events")
+            .await
+            .expect_err("the unavailable table cannot be queried")
+            .to_string();
+        assert!(
+            error.contains("table 'events' is unavailable")
+                && error.contains("could not be rebuilt from Iceberg at startup"),
+            "got: {error}"
+        );
+    }
+
+    async fn recover_committed(&self) {
+        crate::recovery::prepare_committed_state(
+            None,
+            None,
+            self.data.path(),
+            &self.catalog,
+            &self.state,
+        )
+        .await
         .unwrap();
     }
 
@@ -384,32 +404,15 @@ async fn seed_kafka(brokers: &str) {
     }
 }
 
-async fn recover_crash_and_tail_history(brokers: &str) {
+async fn recover_committed_history(brokers: &str) {
     let mut startup = Startup::new(brokers, &["events", "mirror"]).await;
     startup.commit("events", 0, 10, vec![20, 10]).await;
     startup.commit("events", 1, 7, vec![200]).await;
-    startup.commit("events", 0, 20, vec![20]).await;
+    // A later commit supersedes committed key 10.
+    startup.commit("events", 0, 25, vec![40, 10]).await;
     startup.commit("mirror", 0, 3, vec![30, 20]).await;
     startup.commit("mirror", 1, 7, vec![200]).await;
-    // Two tail generations straddle committed history. The older hole retains
-    // key 30 but loses key 20; the newer tail supersedes committed key 10.
-    startup.add_local_segment("events", "events__p0__o5", vec![30, 20]);
-    startup.add_local_segment("events", "events__p0__o25", vec![10, 40]);
-    startup.save_checkpoint("events", 25);
-    // Simulate an old dual-write cache with a different physical layout. Other
-    // committed files have no local catalog entry at all (post-commit crash).
-    startup.add_local_segment("events", "events__p0__o10", vec![10, 20]);
-    startup.seed_old_index_binding();
-    std::fs::write(
-        startup
-            .segment_dir("events", "events__p0__o10")
-            .join("valid_docs.bitmap"),
-        b"corrupt bitmap cache",
-    )
-    .unwrap();
-    startup.write_bitmap("events", "events__p0__o20", &RoaringBitmap::new());
-    startup.write_bitmap("events", "events__p1__o7", &RoaringBitmap::new());
-    startup.recover();
+    startup.recover().await;
     for table in ["events", "mirror"] {
         assert_eq!(
             rust_olap::health::status_nonblocking(&startup.recovery, table),
@@ -426,20 +429,18 @@ async fn recover_crash_and_tail_history(brokers: &str) {
     }
     startup.assert_start_offsets("events", &[(0, 26), (1, 8)]);
     startup.assert_start_offsets("mirror", &[(0, 4), (1, 8)]);
-    startup.assert_validity("events", "events__p0__o5", &[0]);
-    startup.assert_validity("events", "events__p0__o10", &[]);
-    startup.assert_validity("events", "events__p0__o20", &[0]);
-    startup.assert_validity("events", "events__p0__o25", &[0, 1]);
+    startup.assert_validity("events", "events__p0__o10", &[0]);
     startup.assert_validity("events", "events__p1__o7", &[0]);
+    startup.assert_validity("events", "events__p0__o25", &[0, 1]);
     assert_eq!(
         startup.state.pk_index_registry.read().unwrap()["events"]
             .lock()
             .unwrap()
             .len(),
-        5
+        4
     );
     assert_authoritative_catalog(&startup).await;
-    assert_sql_keys(&startup, "events", &[10, 20, 30, 40, 200]).await;
+    assert_sql_keys(&startup, "events", &[10, 20, 40, 200]).await;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let rows: u64 = startup.state.active_ingestions["mirror"]
@@ -463,12 +464,20 @@ async fn recover_crash_and_tail_history(brokers: &str) {
     );
     assert_sql_keys(&startup, "mirror", &[10, 20, 30, 40, 200]).await;
     command_stop_reset_and_restart(&mut startup, brokers).await;
-    let checkpoint = OffsetCheckpoint::load(&startup.checkpoint_path("mirror"), TOPIC).unwrap();
     assert_eq!(
-        checkpoint.get(0),
+        committed_offset(&startup, "mirror", 0).await,
         Some(25),
         "replayed table advances only after actual shutdown seal"
     );
+}
+
+async fn committed_offset(startup: &Startup, table: &str, partition: i32) -> Option<i64> {
+    startup
+        .sink
+        .committed_watermark(table)
+        .await
+        .unwrap()
+        .and_then(|watermark| watermark.offset(partition))
 }
 
 async fn assert_authoritative_catalog(startup: &Startup) {
@@ -480,44 +489,7 @@ async fn assert_authoritative_catalog(startup: &Startup) {
         .unwrap();
     let cat = startup.catalog.read().unwrap();
     let table = cat.get_table("events").unwrap();
-    assert_eq!(
-        table.segments().len(),
-        5,
-        "uncommitted holes remain in local catalog"
-    );
-    let rebound = table
-        .segments()
-        .iter()
-        .find(|s| s.id == "events__p0__o10")
-        .unwrap();
-    assert!(rebound.index_config_hash.is_none());
-    assert!(rebound.index_size_bytes.is_none());
-    assert!(rebound.indexed_at.is_none());
-    assert!(rebound.inverted_index_hash.is_none());
-    assert!(rebound.bloom_filter_hash.is_none());
-    assert!(rebound.range_index_hash.is_none());
-    assert_eq!(
-        startup.state.inverted_cache.entry_count(),
-        0,
-        "old positional index cache retired before Ready"
-    );
-    let overlay = rust_olap::index_catalog::ManifestIndexCatalog::from_table("events", table);
-    let binding = rust_olap::index_catalog::DataBinding::object(
-        Arc::from("events"),
-        startup.segment_dir("events", "events__p0__o10"),
-        Arc::from(rebound.parquet_location.as_deref().unwrap()),
-    );
-    for kind in [
-        rust_olap::index_catalog::IndexKind::Inverted,
-        rust_olap::index_catalog::IndexKind::Bloom,
-    ] {
-        assert!(
-            rust_olap::index_catalog::IndexCatalog::resolve(&overlay, &binding, kind, Some("id"))
-                .unwrap()
-                .is_none(),
-            "old physical sidecars must not resolve on new backing identity"
-        );
-    }
+    assert_eq!(table.segments().len(), 3);
     for file in captured.data_files {
         let segment = table
             .segments()
@@ -532,55 +504,9 @@ async fn assert_authoritative_catalog(startup: &Startup) {
 async fn missing_committed_file_prevents_ready_and_consumption(brokers: &str) {
     let mut startup = Startup::new(brokers, &["events"]).await;
     startup.commit("events", 0, 20, vec![20]).await;
-    startup.add_local_segment("events", "events__p0__o5", vec![30, 20]);
-    startup.save_checkpoint("events", 5);
-    let before = std::fs::read(startup.checkpoint_path("events")).unwrap();
-    let view = startup
-        .sink
-        .capture_committed_snapshot("events")
-        .await
-        .unwrap()
-        .unwrap();
-    let table = startup
-        .sink
-        .catalog()
-        .load_table(&TableIdent::new(
-            NamespaceIdent::new("recovery".to_owned()),
-            "events".to_owned(),
-        ))
-        .await
-        .unwrap();
-    table
-        .file_io()
-        .delete(&view.data_files[0].url)
-        .await
-        .unwrap();
-    startup.recover();
-    assert_eq!(
-        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
-        Some(RecoveryStatus::Failed)
-    );
-    assert!(!startup.state.active_ingestions.contains_key("events"));
-    assert!(
-        !startup
-            .state
-            .table_provider_registry
-            .read()
-            .unwrap()
-            .contains_key("events")
-    );
-    assert!(
-        !startup
-            .state
-            .pk_index_registry
-            .read()
-            .unwrap()
-            .contains_key("events")
-    );
-    assert_eq!(
-        std::fs::read(startup.checkpoint_path("events")).unwrap(),
-        before
-    );
+    startup.delete_committed_file("events").await;
+    startup.recover().await;
+    startup.assert_refused_without_consumption();
     startup.shutdown().await;
 }
 
@@ -613,60 +539,42 @@ async fn iceberg_crash_recovery_installs_winners_before_ready_and_replay() {
     seed_kafka(&brokers).await;
     fresh_config_sources_start_as_one_pool(&brokers).await;
     command_admission_refusals_preserve_state(&brokers).await;
-    command_partial_install_failure_restores_registrations(&brokers).await;
-    recover_crash_and_tail_history(&brokers).await;
-    local_crash_recovery_installs_durable_winners(&brokers).await;
-    local_partial_publication_repairs_validity_before_ready(&brokers).await;
-    mixed_partition_history_refuses_ambiguous_winners(&brokers).await;
+    recover_committed_history(&brokers).await;
     committed_partition_history_preserves_commit_order(&brokers).await;
     missing_committed_file_prevents_ready_and_consumption(&brokers).await;
     broker.stop().await.unwrap();
 }
 
-/// The production installation entry point rejects missing physical input before
-/// even creating an intake runtime. This default test supplements the tracked
-/// Ready/Failed and actual broker replay fixture above.
+/// The startup step rejects missing physical input before any intake runtime
+/// exists. This default test supplements the tracked Ready/Failed and actual
+/// broker replay fixture above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_committed_input_cannot_install_catalog_or_resume_offsets() {
-    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let startup = Startup::new("127.0.0.1:1", &["events"]).await;
     startup.commit("events", 0, 20, vec![20]).await;
-    startup.add_local_segment("events", "events__p0__o5", vec![30, 20]);
-    startup.save_checkpoint("events", 5);
-    let before = std::fs::read(startup.checkpoint_path("events")).unwrap();
-    let view = startup
-        .sink
-        .capture_committed_snapshot("events")
-        .await
-        .unwrap()
-        .unwrap();
-    let table = startup
-        .sink
-        .catalog()
-        .load_table(&TableIdent::new(
-            NamespaceIdent::new("recovery".to_owned()),
-            "events".to_owned(),
-        ))
-        .await
-        .unwrap();
-    table
-        .file_io()
-        .delete(&view.data_files[0].url)
-        .await
-        .unwrap();
-    assert_installation_fails_without_consumption(&mut startup, &before);
+    startup.delete_committed_file("events").await;
+    startup.recover_committed().await;
+    startup.assert_refused_without_consumption();
+    startup.assert_queries_name_the_table_and_cause().await;
 }
 
+/// Ingestion resumes one past the offset each partition last committed to
+/// Iceberg. Nothing else records an offset: no offsets file exists, and a
+/// partition with no commit starts at the beginning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ambiguous_legacy_tail_cannot_advance_shared_checkpoint() {
+async fn resume_offsets_are_the_committed_watermark_plus_one_with_no_offsets_file() {
     let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 10, vec![20, 10]).await;
+    startup.commit("events", 1, 7, vec![200]).await;
     startup.commit("events", 0, 20, vec![20]).await;
-    startup.add_local_segment("events", "legacy-segment-without-offset", vec![20]);
-    startup.save_checkpoint("events", 5);
-    let before = std::fs::read(startup.checkpoint_path("events")).unwrap();
-    assert_installation_fails_without_consumption(&mut startup, &before);
-}
-
-fn assert_installation_fails_without_consumption(startup: &mut Startup, checkpoint: &[u8]) {
+    assert!(
+        std::fs::read_dir(startup.data.path().join("tables"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().contains("offsets")),
+        "no offsets file is kept"
+    );
     let config = startup
         .catalog
         .read()
@@ -676,45 +584,300 @@ fn assert_installation_fails_without_consumption(startup: &mut Startup, checkpoi
         .ingestion_config()
         .unwrap()
         .clone();
-    assert!(
-        start_ingestion_pipeline(
-            &startup.context,
-            startup.data.path(),
-            &startup.catalog,
-            &mut startup.state,
-            "events",
-            &config,
+    let watermark = committed_watermark(&startup.state, "events", &config).unwrap();
+    // Three partitions: the third has never committed.
+    let committed = committed_resume_offsets(watermark.as_ref(), 3);
+    assert_eq!(committed, [Some(20), Some(7), None]);
+    startup.state.ingestion_runtime = Some(Arc::new(
+        rust_olap::ingestion::task::IngestionRuntime::new(
+            startup.state.ingestion_budget.clone().unwrap(),
+            3,
+            MutableSegment::managed_baseline_bytes(&startup.schema).unwrap() * 3,
+            MutableSegment::minimum_managed_input_capture(&startup.schema).unwrap(),
         )
-        .is_err()
-    );
+        .unwrap(),
+    ));
+    let sources = new_partition_sources(&startup.state, &startup.schema, true, &committed).unwrap();
+    let starts: Vec<_> = sources
+        .iter()
+        .map(|source| (source.partition(), source.start_offset()))
+        .collect();
+    assert_eq!(starts, [(0, 21), (1, 8), (2, 0)]);
+    drop(sources);
+    let mut wrong_topic = config;
+    wrong_topic.topic = "another-topic".to_owned();
     assert!(
-        startup.state.ingestion_runtime.is_none(),
-        "failure must precede Kafka admission"
+        committed_watermark(&startup.state, "events", &wrong_topic).is_err(),
+        "a watermark of another source cannot set the resume point"
     );
-    assert!(startup.state.active_ingestions.is_empty());
-    assert!(
-        startup
-            .state
-            .table_provider_registry
-            .read()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(startup.state.pk_index_registry.read().unwrap().is_empty());
-    assert_eq!(
-        std::fs::read(startup.checkpoint_path("events")).unwrap(),
-        checkpoint
-    );
-    let cat = startup.catalog.read().unwrap();
-    assert_eq!(
-        cat.get_table("events").unwrap().segments().len(),
-        1,
-        "failed reconstruction cannot install the unverified committed segment"
-    );
+}
+
+/// The REPL entry points keep a table whose committed state could not be rebuilt
+/// refused: the blanket "mark everything ready" step leaves it, the recovery of
+/// ingestions starts nothing for it, and a command to start its ingestion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_repl_entry_points_keep_an_unavailable_table_refused() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 20, vec![20]).await;
+    // The catalog file still lists a segment; it is not trusted.
+    startup
+        .catalog
+        .write()
+        .unwrap()
+        .add_segment(
+            "events",
+            rust_olap::catalog::SegmentMetadata {
+                id: "events__p0__o20".to_owned(),
+                row_count: 1,
+                size_bytes: 1,
+                created_at: chrono::Utc::now(),
+                index_config_hash: None,
+                index_size_bytes: None,
+                indexed_at: None,
+                inverted_index_hash: None,
+                bloom_filter_hash: None,
+                range_index_hash: None,
+                parquet_location: Some("file:///gone.parquet".to_owned()),
+            },
+        )
+        .unwrap();
+    startup.delete_committed_file("events").await;
+    startup.recover_committed().await;
+
+    crate::mark_all_ready(&startup.recovery, &startup.catalog);
     assert_eq!(
         rust_olap::health::status_nonblocking(&startup.recovery, "events"),
-        Some(RecoveryStatus::Recovering)
+        Some(RecoveryStatus::Unavailable),
+        "marking the REPL's tables ready does not clear it"
     );
+    recover_ingestions(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+    )
+    .unwrap();
+    assert!(startup.state.active_ingestions.is_empty());
+    assert!(startup.state.ingestion_runtime.is_none());
+
+    let config = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone();
+    let error = start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("unavailable"), "{error:#}");
+    assert!(startup.state.active_ingestions.is_empty());
+    startup.assert_refused_without_consumption();
+}
+
+/// Dropping an Unavailable table forgets the mark: the name can be created
+/// again, queried, and have ingestion started, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_unavailable_table_can_be_created_again() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 20, vec![20]).await;
+    startup.delete_committed_file("events").await;
+    startup.recover_committed().await;
+    startup.assert_refused_without_consumption();
+
+    // A server's catalog and writer gate carry the sink's reader policy; a drop
+    // needs both.
+    let policy = rust_olap::read_lifetime::ReaderPolicy::production_defaults(
+        "reader-v1-30000-3600000".to_owned(),
+    )
+    .unwrap();
+    startup
+        .catalog
+        .write()
+        .unwrap()
+        .set_reader_policy(&policy)
+        .unwrap();
+    rust_olap::reader_retirement::install_writer_gate(
+        startup.data.path(),
+        policy.clone(),
+        true,
+        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
+            data_dir: startup.data.path().to_owned(),
+            policy: policy.clone(),
+            owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
+                sink: Arc::clone(&startup.sink),
+                policy,
+            }),
+        }),
+    )
+    .unwrap();
+    crate::repl::commands::table::handle_drop(
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        None,
+        &startup.sink,
+        &startup.state.recovery,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        None
+    );
+    startup
+        .catalog
+        .write()
+        .unwrap()
+        .create_table("events", Arc::clone(&startup.schema))
+        .unwrap();
+
+    let schema = rust_olap::schema_provider::OlapSchema::new(
+        Arc::clone(&startup.catalog),
+        Arc::new(InvertedIndexCache::new(0)),
+        Arc::new(BloomFilterCache::new(0)),
+        None,
+        Arc::new(ParquetMetadataCache::new(0)),
+    )
+    .with_recovery_registry(Arc::clone(&startup.recovery));
+    let ctx = SessionContext::new_with_config(
+        rust_olap::default_session_config().with_extension(Arc::clone(&startup.sink)),
+    );
+    ctx.catalog("datafusion")
+        .unwrap()
+        .register_schema("public", Arc::new(schema))
+        .unwrap();
+    let query = rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
+        .await
+        .unwrap();
+    let rows = query.collect("SELECT * FROM events").await.unwrap();
+    assert!(rows.iter().all(|batch| batch.num_rows() == 0));
+
+    let config = IngestionConfig::new(
+        "127.0.0.1:1".to_owned(),
+        TOPIC.to_owned(),
+        "events".to_owned(),
+        "recreated".to_owned(),
+    );
+    let error = start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap_err();
+    assert!(
+        !format!("{error:#}").contains("unavailable"),
+        "not refused as unavailable: {error:#}"
+    );
+}
+
+/// A table that `--load-tables` registers, whose commits Iceberg already holds
+/// (the catalog file never heard of it), is rebuilt from them before anything is
+/// served, and its ingestion resumes one past the committed offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
+    let startup = Startup::new("127.0.0.1:1", &[]).await;
+    startup.commit("events", 0, 20, vec![20, 10]).await;
+    let configs = tempfile::tempdir().unwrap();
+    std::fs::write(
+        configs.path().join("events.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "tableName": "events",
+            "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+            "ingestionConfig": {"topic": TOPIC, "brokers": "127.0.0.1:1", "groupId": "g"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_none()
+    );
+
+    crate::recovery::prepare_committed_state(
+        Some(configs.path()),
+        None,
+        startup.data.path(),
+        &startup.catalog,
+        &startup.state,
+    )
+    .await
+    .unwrap();
+
+    let (segments, config) = {
+        let catalog = startup.catalog.read().unwrap();
+        let table = catalog.get_table("events").unwrap();
+        (
+            table.segments().to_vec(),
+            table.ingestion_config().unwrap().clone(),
+        )
+    };
+    assert_eq!(segments.len(), 1, "the committed segment is there");
+    assert_eq!(segments[0].row_count, 2);
+    assert!(segments[0].parquet_location.is_some());
+    let watermark = committed_watermark(&startup.state, "events", &config).unwrap();
+    assert_eq!(committed_resume_offsets(watermark.as_ref(), 1), [Some(20)]);
+}
+
+/// A segment whose range index hash was cleared (a crash window, or a segment
+/// list rebuilt from Iceberg) gets its range index back, like the other indexes;
+/// one that still carries the configured hash and its files does not.
+#[test]
+fn startup_index_recovery_queues_range_index_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = |id: &str, hash: Option<String>| rust_olap::catalog::SegmentMetadata {
+        id: id.to_owned(),
+        row_count: 1,
+        size_bytes: 1,
+        created_at: chrono::Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
+        inverted_index_hash: None,
+        bloom_filter_hash: None,
+        range_index_hash: hash,
+        parquet_location: None,
+    };
+    let columns = vec!["id".to_owned()];
+    let hash = rust_olap::catalog::compute_range_index_hash(&columns);
+    std::fs::create_dir_all(dir.path().join("current")).unwrap();
+    std::fs::write(dir.path().join("current/range_id.idx"), b"index").unwrap();
+    std::fs::create_dir_all(dir.path().join("lost")).unwrap();
+    let info = TableIndexInfo {
+        name: "events".to_owned(),
+        star_tree_config: None,
+        inverted_columns: None,
+        range_columns: Some(columns.clone()),
+        segments: vec![
+            segment("cleared", None),
+            segment("current", Some(hash.clone())),
+            segment("lost", Some(hash.clone())),
+            segment("other", Some("another-config".to_owned())),
+        ],
+    };
+    let jobs = collect_range_index_jobs(&info, dir.path());
+    let queued: Vec<_> = jobs.iter().map(|job| job.segment_id.as_str()).collect();
+    assert_eq!(queued, ["cleared", "lost", "other"]);
+    assert!(jobs.iter().all(|job| matches!(
+        &job.action,
+        rust_olap::indexer::IndexAction::RangeIndex { columns: c, config_hash }
+            if *c == columns && *config_hash == hash
+    )));
 }
 
 /// Exercise the command, not only its preflight helper. Each refusal compares
@@ -870,7 +1033,7 @@ async fn command_admission_refusals_preserve_state(brokers: &str) {
         let mut cat = unsupported.catalog.write().unwrap();
         cat.create_table(
             "unsupported",
-            Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)])),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Binary, false)])),
         )
         .unwrap();
         cat.save().unwrap();
@@ -993,7 +1156,7 @@ async fn command_stop_reset_and_restart(startup: &mut Startup, brokers: &str) {
         old_runtime.upgrade().is_none(),
         "stopped pool and native owners are actually destroyed"
     );
-    assert_sql_keys(startup, "events", &[10, 20, 30, 40, 200]).await;
+    assert_sql_keys(startup, "events", &[10, 20, 40, 200]).await;
     assert_sql_keys(startup, "mirror", &[10, 20, 30, 40, 200]).await;
     command_restart_and_replay(startup, brokers).await;
 }
@@ -1039,12 +1202,7 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
     .await
     .expect("restarted command consumes exactly the next durable record");
     stop_command(startup, "events").await;
-    assert_eq!(
-        OffsetCheckpoint::load(&startup.checkpoint_path("events"), TOPIC)
-            .unwrap()
-            .get(0),
-        Some(26)
-    );
+    assert_eq!(committed_offset(startup, "events", 0).await, Some(26));
     assert!(startup.state.ingestion_runtime.is_none());
     assert!(budget.try_snapshot().unwrap().peak <= budget.limit());
 }
@@ -1096,377 +1254,13 @@ async fn assert_sql_keys(startup: &Startup, table: &str, expected: &[i64]) {
     );
 }
 
-async fn local_crash_recovery_installs_durable_winners(brokers: &str) {
-    let mut startup = Startup::new(brokers, &["local_events"]).await;
-    startup.state.iceberg_sink = empty_sink().await;
-    // Crash image after a local replacement and checkpoint became durable:
-    // the superseded physical row remains on disk with an explicit empty bitmap.
-    startup.add_local_segment("local_events", "local_events__p0__o10", vec![20, 10]);
-    startup.write_bitmap(
-        "local_events",
-        "local_events__p0__o10",
-        &RoaringBitmap::new(),
-    );
-    startup.add_local_segment(
-        "local_events",
-        "local_events__p0__o25",
-        vec![10, 20, 30, 40],
-    );
-    startup.add_local_segment("local_events", "local_events__p1__o7", vec![200]);
-    let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
-    checkpoint.update(0, 25);
-    checkpoint.update(1, 7);
-    checkpoint
-        .save(&startup.checkpoint_path("local_events"))
-        .unwrap();
-    startup.recover();
-    assert_eq!(
-        rust_olap::health::status_nonblocking(&startup.recovery, "local_events"),
-        Some(RecoveryStatus::Ready)
-    );
-    startup.assert_start_offsets("local_events", &[(0, 26), (1, 8)]);
-    startup.assert_validity("local_events", "local_events__p0__o10", &[]);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while startup.state.active_ingestions["local_events"]
-            .tasks
-            .iter()
-            .map(|task| task.stats().rows_ingested())
-            .sum::<u64>()
-            != 1
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("local startup replays only the record after its durable checkpoint");
-    assert_sql_keys(&startup, "local_events", &[10, 20, 30, 40, 50, 200]).await;
-    // Seal through the real local task path, then discard every runtime/provider
-    // registry and reload only catalog, physical Parquet, validity and offsets.
-    startup.shutdown().await;
-    assert_eq!(
-        OffsetCheckpoint::load(&startup.checkpoint_path("local_events"), TOPIC)
-            .unwrap()
-            .get(0),
-        Some(26)
-    );
-    assert_local_durable_validity(&startup);
-    reset_local_startup(&mut startup).await;
-    startup.recover();
-    assert_eq!(
-        rust_olap::health::status_nonblocking(&startup.recovery, "local_events"),
-        Some(RecoveryStatus::Ready)
-    );
-    startup.assert_start_offsets("local_events", &[(0, 27), (1, 8)]);
-    assert_sql_keys(&startup, "local_events", &[10, 20, 30, 40, 50, 200]).await;
-    assert!(
-        startup.state.active_ingestions["local_events"]
-            .tasks
-            .iter()
-            .all(|task| task.stats().rows_ingested() == 0)
-    );
-    stop_command(&mut startup, "local_events").await;
-}
-
-fn assert_local_durable_validity(startup: &Startup) {
-    let cat = Catalog::load(startup.data.path()).unwrap();
-    let table = cat.get_table("local_events").unwrap();
-    assert!(table.upsert_config().is_some());
-    let mut winners = 0;
-    for segment in table.segments() {
-        assert!(segment.parquet_location.is_none());
-        let dir = startup.segment_dir("local_events", &segment.id);
-        assert!(dir.join("data.parquet").is_file());
-        let bitmap = rust_olap::parquet_segment::ParquetSegment::load_bitmap(&dir)
-            .unwrap()
-            .expect("local publication durably writes every upsert bitmap");
-        startup.assert_validity(
-            "local_events",
-            &segment.id,
-            &bitmap.iter().collect::<Vec<_>>(),
-        );
-        winners += bitmap.len();
-    }
-    assert_eq!(winners, 6);
-}
-
-/// A sink over a catalog that holds no table: nothing is committed, so recovery
-/// sees only the local segments a fixture adds.
-async fn empty_sink() -> Arc<IcebergSink> {
-    let warehouse = tempfile::tempdir().unwrap().keep();
-    let memory = MemoryCatalogBuilder::default()
-        .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
-        .load(
-            "owned",
-            HashMap::from([(
-                MEMORY_CATALOG_WAREHOUSE.to_owned(),
-                warehouse.to_str().unwrap().to_owned(),
-            )]),
-        )
-        .await
-        .unwrap();
-    Arc::new(IcebergSink::with_catalog(Arc::new(memory), "recovery"))
-}
-
-async fn reset_local_startup(startup: &mut Startup) {
-    let mut state = ReplState::new(
-        &startup.catalog,
-        startup.data.path(),
-        Arc::new(RwLock::new(HashMap::new())),
-        Arc::new(RwLock::new(HashMap::new())),
-        Arc::new(ParquetMetadataCache::new(16)),
-        crate::repl::StorageWiring {
-            object_store_config: None,
-            iceberg_sink: empty_sink().await,
-        },
-        crate::repl::IndexCaches {
-            star_tree: Arc::new(StarTreeIndexCache::new(0)),
-            inverted: Arc::new(InvertedIndexCache::new(0)),
-            bloom: Arc::new(BloomFilterCache::new(0)),
-            range: None,
-        },
-    );
-    state.ingestion_budget = Some(ingestion_budget());
-    startup.state = state;
-    startup.context = SessionContext::new();
-    startup.recovery = crate::seed_recovery_registry(&startup.catalog).unwrap();
-}
-
-async fn command_partial_install_failure_restores_registrations(brokers: &str) {
-    use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
-    let mut startup = partial_install_fixture(brokers).await;
-    // Bitmap hydration replaces prior registry entries before the absent PK
-    // fails the real physical rebuild. Refusal must restore every old identity.
-    let sentinel = refusal_provider(&startup, "events").await;
-    let mutable = Arc::new(RwLock::new(Vec::new()));
-    let published = Arc::new(
-        MutableTableProvider::new(
-            Arc::clone(&startup.schema),
-            sentinel,
-            Arc::clone(&mutable),
-            Arc::clone(&startup.state.parquet_metadata_cache),
-        )
-        .unwrap(),
-    );
-    startup
-        .state
-        .table_provider_registry
-        .write()
-        .unwrap()
-        .insert("events".to_owned(), published);
-    startup
-        .state
-        .mutable_segments_registry
-        .write()
-        .unwrap()
-        .insert("events".to_owned(), Arc::clone(&mutable));
-    let manager = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "id".to_owned(),
-    ])));
-    startup
-        .state
-        .pk_index_registry
-        .write()
-        .unwrap()
-        .insert("events".to_owned(), Arc::clone(&manager));
-    rust_olap::bitmap_registry::register_bitmap(
-        &startup.state.bitmap_registry,
-        "events",
-        "events__p0__o10",
-        RoaringBitmap::new(),
-    )
-    .unwrap();
-    let bitmap = rust_olap::bitmap_registry::get_bitmap(
-        &startup.state.bitmap_registry,
-        "events",
-        "events__p0__o10",
-    )
-    .unwrap();
-    let health = rust_olap::health::TableHealth {
-        status: "stopped".to_owned(),
-        last_flush_at: None,
-        flush_count: 3,
-        latest_offset: Some(10),
-        partition: Some(0),
-        error: None,
-    };
-    startup
-        .state
-        .health_registry
-        .write()
-        .unwrap()
-        .insert("events:p0".to_owned(), health);
-    let before_health =
-        serde_json::to_value(&*startup.state.health_registry.read().unwrap()).unwrap();
-    let error = assert_ingest_refused(&mut startup, "events", brokers).await;
-    assert!(error.contains("failed to rebuild PK index"), "{error}");
-    assert!(Arc::ptr_eq(
-        &mutable,
-        &startup.state.mutable_segments_registry.read().unwrap()["events"]
-    ));
-    assert!(Arc::ptr_eq(
-        &manager,
-        &startup.state.pk_index_registry.read().unwrap()["events"]
-    ));
-    assert!(Arc::ptr_eq(
-        &bitmap,
-        &rust_olap::bitmap_registry::get_bitmap(
-            &startup.state.bitmap_registry,
-            "events",
-            "events__p0__o10"
-        )
-        .unwrap()
-    ));
-    assert!(bitmap.read().unwrap().is_empty());
-    assert_eq!(
-        serde_json::to_value(&*startup.state.health_registry.read().unwrap()).unwrap(),
-        before_health
-    );
-    assert!(startup.state.ingestion_runtime.is_none());
-    assert!(startup.state.active_ingestions.is_empty());
-}
-
-async fn partial_install_fixture(brokers: &str) -> Startup {
-    let mut startup = Startup::new(brokers, &["events"]).await;
-    startup.state.iceberg_sink = empty_sink().await;
-    startup.add_local_segment("events", "events__p0__o10", vec![10]);
-    let physical_schema = Arc::new(Schema::new(vec![Field::new(
-        "other",
-        DataType::Int64,
-        false,
-    )]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&physical_schema),
-        vec![Arc::new(Int64Array::from(vec![10]))],
-    )
-    .unwrap();
-    let file = std::fs::File::create(
-        startup
-            .segment_dir("events", "events__p0__o10")
-            .join("data.parquet"),
-    )
-    .unwrap();
-    let mut writer = ArrowWriter::try_new(file, physical_schema, None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    startup
-}
-
-async fn local_partial_publication_repairs_validity_before_ready(brokers: &str) {
-    let mut startup = Startup::new(brokers, &["local_events"]).await;
-    startup.state.iceberg_sink = empty_sink().await;
-    startup.add_local_segment("local_events", "local_events__p0__o10", vec![20, 10]);
-    startup.add_local_segment("local_events", "local_events__p0__o20", vec![20]);
-    startup.add_local_segment("local_events", "local_events__p1__o7", vec![200]);
-    // Crash after new catalog publication, before either its initial bitmap or
-    // the old segment invalidations and advanced checkpoint became durable.
-    std::fs::remove_file(
-        startup
-            .segment_dir("local_events", "local_events__p0__o20")
-            .join("valid_docs.bitmap"),
-    )
-    .unwrap();
-    let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
-    checkpoint.update(0, 10);
-    checkpoint.update(1, 7);
-    checkpoint
-        .save(&startup.checkpoint_path("local_events"))
-        .unwrap();
-    startup.recover();
-    assert_eq!(
-        rust_olap::health::status_nonblocking(&startup.recovery, "local_events"),
-        Some(RecoveryStatus::Ready)
-    );
-    startup.assert_start_offsets("local_events", &[(0, 11), (1, 8)]);
-    startup.assert_validity("local_events", "local_events__p0__o10", &[1]);
-    assert_sql_has_no_duplicates(&startup, "local_events").await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while startup.state.active_ingestions["local_events"]
-            .tasks
-            .iter()
-            .map(|task| task.stats().rows_ingested())
-            .sum::<u64>()
-            != 16
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("partial publication replays every record after the previous checkpoint");
-    assert_sql_keys(&startup, "local_events", &[10, 20, 40, 50, 200]).await;
-    startup.shutdown().await;
-    reset_local_startup(&mut startup).await;
-    startup.recover();
-    startup.assert_start_offsets("local_events", &[(0, 27), (1, 8)]);
-    assert_sql_keys(&startup, "local_events", &[10, 20, 40, 50, 200]).await;
-    stop_command(&mut startup, "local_events").await;
-}
-
-async fn assert_sql_has_no_duplicates(startup: &Startup, table: &str) {
-    let duplicates = startup
-        .context
-        .sql(&format!(
-            "SELECT id FROM public.{table} GROUP BY id HAVING COUNT(*) > 1"
-        ))
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-    assert!(
-        duplicates.iter().all(|batch| batch.num_rows() == 0),
-        "Ready must not expose both the previous row and its durable replacement"
-    );
-}
-
-async fn mixed_partition_history_refuses_ambiguous_winners(brokers: &str) {
-    let mut startup = Startup::new(brokers, &["events"]).await;
-    startup.commit("events", 0, 20, vec![20]).await;
-    startup.add_local_segment("events", "events__p1__o5", vec![20]);
-    startup.save_checkpoint("events", 5);
-    let before_checkpoint = std::fs::read(startup.checkpoint_path("events")).unwrap();
-    let before_catalog = std::fs::read(startup.data.path().join("catalog.json")).unwrap();
-    startup.recover();
-    assert_eq!(
-        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
-        Some(RecoveryStatus::Failed)
-    );
-    assert!(startup.state.active_ingestions.is_empty());
-    assert!(
-        !startup
-            .state
-            .table_provider_registry
-            .read()
-            .unwrap()
-            .contains_key("events")
-    );
-    assert!(!startup.context.table_exist("public.events").unwrap());
-    assert_eq!(
-        std::fs::read(startup.checkpoint_path("events")).unwrap(),
-        before_checkpoint
-    );
-    assert_eq!(
-        std::fs::read(startup.data.path().join("catalog.json")).unwrap(),
-        before_catalog
-    );
-    assert_eq!(
-        startup
-            .state
-            .ingestion_runtime
-            .as_ref()
-            .unwrap()
-            .native_queue_counts(),
-        (0, 0)
-    );
-    startup.shutdown().await;
-}
-
 async fn committed_partition_history_preserves_commit_order(brokers: &str) {
     let mut startup = Startup::new(brokers, &["events"]).await;
     // Offsets from different partitions are incomparable; snapshot ancestry
     // defines the latest committed physical winner in this supported history.
     startup.commit("events", 0, 26, vec![20]).await;
     startup.commit("events", 1, 7, vec![20]).await;
-    startup.recover();
+    startup.recover().await;
     assert_eq!(
         rust_olap::health::status_nonblocking(&startup.recovery, "events"),
         Some(RecoveryStatus::Ready)
@@ -1496,7 +1290,7 @@ async fn fresh_config_sources_start_as_one_pool(brokers: &str) {
         startup.state.ingestion_runtime.is_none(),
         "pool is not finalized by the first file"
     );
-    startup.recover();
+    startup.recover().await;
     assert_eq!(startup.state.active_ingestions.len(), 3);
     assert_eq!(
         startup

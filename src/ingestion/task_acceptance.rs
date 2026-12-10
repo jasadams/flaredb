@@ -72,9 +72,23 @@ pub(super) fn fixture_schema(derived: bool) -> Arc<Schema> {
 }
 
 pub(super) struct Pipeline {
+    pub(super) sink: Arc<crate::iceberg_sink::IcebergSink>,
     pub(super) tasks: Vec<IngestionTask>,
     pub(super) segments: Vec<Arc<MutableSegment>>,
     pub(super) provider: Arc<super::super::mutable_table_provider::MutableTableProvider>,
+}
+
+/// The offset `partition` of `table` last committed to Iceberg, which is where
+/// ingestion resumes (one past it).
+pub(super) async fn committed_offset(
+    sink: &crate::iceberg_sink::IcebergSink,
+    table: &str,
+    partition: i32,
+) -> Option<i64> {
+    sink.committed_watermark(table)
+        .await
+        .unwrap()
+        .and_then(|watermark| watermark.offset(partition))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,10 +131,6 @@ pub(super) fn pipeline(
         ])))
     });
     catalog.write().unwrap().save().unwrap();
-    let mut checkpoint = OffsetCheckpoint::new(topic.to_owned());
-    if let Some(offset) = resume {
-        checkpoint.update(0, offset);
-    }
     let segments: Vec<_> = partitions
         .iter()
         .map(|p| {
@@ -128,7 +138,7 @@ pub(super) fn pipeline(
                 MutableSegment::new_managed(
                     Arc::clone(&schema),
                     *p,
-                    checkpoint.get(*p).map_or(0, |o| o + 1),
+                    resume.map_or(0, |offset| offset + 1),
                     runtime.budget(),
                     upsert,
                 )
@@ -192,7 +202,7 @@ pub(super) fn pipeline(
                 Arc::clone(segment),
                 Arc::clone(catalog),
                 dir.to_path_buf(),
-                &checkpoint,
+                resume,
                 *p,
                 Arc::clone(&provider),
                 transforms.clone(),
@@ -208,6 +218,7 @@ pub(super) fn pipeline(
         })
         .collect();
     Pipeline {
+        sink,
         tasks,
         segments,
         provider,
@@ -519,16 +530,9 @@ pub(super) async fn broker_fixture() {
         budgets.try_snapshot().unwrap().groups[Group::Ingestion.index()].used > 0,
         "reader-held backing refunded early"
     );
-    let checkpoint =
-        OffsetCheckpoint::load(&dir.path().join("tables/table_a/offsets.json"), topic).unwrap();
-    assert_eq!(checkpoint.get(0), Some(1999));
-    assert_eq!(checkpoint.get(2), Some(1));
-    assert_eq!(
-        OffsetCheckpoint::load(&dir.path().join("tables/table_b/offsets.json"), topic)
-            .unwrap()
-            .get(0),
-        Some(1999)
-    );
+    assert_eq!(committed_offset(&a.sink, "table_a", 0).await, Some(1999));
+    assert_eq!(committed_offset(&a.sink, "table_a", 2).await, Some(1));
+    assert_eq!(committed_offset(&b.sink, "table_b", 0).await, Some(1999));
     assert_eq!(
         partition_rows(&catalog, "table_a", 0),
         (0..2000).collect::<Vec<i64>>()
@@ -570,96 +574,6 @@ pub(super) fn local_runtime(cap: usize) -> Arc<IngestionRuntime> {
         )
         .unwrap(),
     )
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn production_seal_checkpoint_failure_retains_source_and_retries() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
-    let runtime = local_runtime(2 * 1024 * 1024);
-    let pipeline = pipeline(
-        &runtime,
-        &catalog,
-        dir.path(),
-        "unused:9092",
-        "fixture",
-        "seal",
-        &[0],
-        None,
-        false,
-        true,
-    );
-    let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
-    let ctx = &contexts[0];
-    IngestionTask::process_record(ctx, br#"{"city":"same","country":"US","population":1}"#, 0)
-        .unwrap();
-    IngestionTask::process_record(ctx, br#"{"city":"same","country":"US","population":2}"#, 2)
-        .unwrap();
-    assert_eq!(
-        crate::segment_query::Segment::row_count(ctx.mutable_segment.as_ref()),
-        Some(1)
-    );
-    let checkpoint = dir.path().join("tables/seal/offsets.json");
-    std::fs::create_dir_all(&checkpoint).unwrap();
-    assert!(IngestionTask::flush_segment(ctx).await.is_err());
-    assert_eq!(ctx.mutable_segment.num_rows(), 2);
-    assert_eq!(ctx.stats.durable_offset(), -1);
-    pipeline
-        .provider
-        .refresh_immutable_from_catalog(&catalog, "seal")
-        .unwrap();
-    assert_eq!(
-        pipeline
-            .provider
-            .published_segment_ids_unfenced()
-            .unwrap()
-            .len(),
-        0
-    );
-    std::fs::remove_dir(&checkpoint).unwrap();
-    IngestionTask::flush_segment(ctx).await.unwrap();
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
-    assert_eq!(ctx.stats.durable_offset(), 2);
-    assert_eq!(
-        OffsetCheckpoint::load(&checkpoint, "fixture")
-            .unwrap()
-            .get(0),
-        Some(2)
-    );
-    assert_eq!(
-        pipeline
-            .provider
-            .published_segment_ids_unfenced()
-            .unwrap()
-            .len(),
-        1
-    );
-    let bitmaps = crate::bitmap_registry::flush_dirty_bitmaps(
-        &ctx.bitmap_registry,
-        &catalog,
-        dir.path(),
-        "seal",
-    )
-    .unwrap();
-    assert_eq!(bitmaps.len(), 1);
-    assert_eq!(bitmaps[0].1.iter().collect::<Vec<_>>(), [0]);
-    let segment = catalog
-        .read()
-        .unwrap()
-        .get_table("seal")
-        .unwrap()
-        .segments()[0]
-        .id
-        .clone();
-    assert_eq!(
-        crate::parquet_segment::ParquetSegment::load_bitmap(
-            &dir.path().join("tables/seal").join(segment)
-        )
-        .unwrap()
-        .unwrap()
-        .len(),
-        1
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -783,7 +697,12 @@ async fn seal_publication_stage_failures_remain_replayable() {
         assert!(IngestionTask::flush_segment(ctx).await.is_err());
         assert_eq!(ctx.mutable_segment.num_rows(), 1);
         assert_eq!(ctx.stats.durable_offset(), -1);
-        assert!(!dir.path().join("tables/stages/offsets.json").exists());
+        // The Iceberg commit already happened: it is what makes the offset durable,
+        // and a restart rebuilds the segment, its validity and the key index from it.
+        assert_eq!(
+            committed_offset(&ctx.iceberg_sink, "stages", 0).await,
+            Some(0)
+        );
         pipeline
             .provider
             .refresh_immutable_from_catalog(&catalog, "stages")
@@ -882,13 +801,14 @@ async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
             .sum::<u64>(),
         2
     );
-    let checkpoint = OffsetCheckpoint::load(
-        &dir.path().join("tables/partitions/offsets.json"),
-        "fixture",
-    )
-    .unwrap();
-    assert_eq!(checkpoint.get(0), Some(0));
-    assert_eq!(checkpoint.get(1), Some(2));
+    assert_eq!(
+        committed_offset(&contexts[0].iceberg_sink, "partitions", 0).await,
+        Some(0)
+    );
+    assert_eq!(
+        committed_offset(&contexts[0].iceberg_sink, "partitions", 1).await,
+        Some(2)
+    );
 }
 
 async fn reader_pin_cancel_restart(
@@ -987,9 +907,7 @@ async fn reader_pin_cancel_restart(
     runtime.shutdown().await.unwrap();
     assert!(pinned.tasks[0].completed.load(Ordering::Acquire));
     assert_eq!(
-        OffsetCheckpoint::load(&dir.join("tables/pinned/offsets.json"), topic)
-            .unwrap()
-            .get(0),
+        committed_offset(&pinned.sink, "pinned", 0).await,
         Some(2001)
     );
     assert!(runtime.budget.try_snapshot().unwrap().used >= 1200 * 1024);
@@ -1015,9 +933,7 @@ async fn reader_pin_cancel_restart(
     recovered.tasks[0].shutdown().await.unwrap();
     restart.shutdown().await.unwrap();
     assert_eq!(
-        OffsetCheckpoint::load(&dir.join("tables/pinned/offsets.json"), topic)
-            .unwrap()
-            .get(0),
+        committed_offset(&recovered.sink, "pinned", 0).await,
         Some(2002)
     );
 }
@@ -1184,9 +1100,7 @@ async fn failure_after_checkpoint_retains_one_durable_published_winner() {
     assert_eq!(ctx.mutable_segment.num_rows(), 0);
     assert_eq!(ctx.stats.durable_offset(), 0);
     assert_eq!(
-        OffsetCheckpoint::load(&dir.path().join("tables/published/offsets.json"), "fixture")
-            .unwrap()
-            .get(0),
+        committed_offset(&pipeline.sink, "published", 0).await,
         Some(0)
     );
     assert_eq!(
@@ -1255,9 +1169,8 @@ async fn immutable_oversize_broker_record_replays_at_larger_cap(
     assert!(source.tasks[0].shutdown().await.is_err());
     runtime.shutdown().await.unwrap();
     assert_eq!(runtime.native_queue_counts(), (0, 0));
-    let checkpoint = dir.join("tables/large_replay/offsets.json");
     assert_eq!(
-        OffsetCheckpoint::load(&checkpoint, topic).unwrap().get(0),
+        committed_offset(&source.sink, "large_replay", 0).await,
         Some(2004)
     );
     drop(source);
@@ -1293,7 +1206,7 @@ async fn immutable_oversize_broker_record_replays_at_larger_cap(
     recovered.tasks[0].shutdown().await.unwrap();
     restart.shutdown().await.unwrap();
     assert_eq!(
-        OffsetCheckpoint::load(&checkpoint, topic).unwrap().get(0),
+        committed_offset(&recovered.sink, "large_replay", 0).await,
         Some(2006)
     );
     assert_eq!(partition_rows(catalog, "large_replay", 0), vec![1, 99, 100]);
@@ -1369,7 +1282,7 @@ async fn shutdown_during_frozen_persistence(
         .register_table("slowseal", source.provider.clone())
         .unwrap();
     assert_eq!(query_count(&session, "slowseal").await, 1);
-    assert!(!dir.join("tables/slowseal/offsets.json").exists());
+    assert_eq!(committed_offset(&source.sink, "slowseal", 0).await, None);
     barrier.release.add_permits(1);
     let task = shutdown.await.unwrap();
     runtime.shutdown().await.unwrap();
@@ -1385,9 +1298,7 @@ async fn shutdown_during_frozen_persistence(
             >= 500 * 1024
     );
     assert_eq!(
-        OffsetCheckpoint::load(&dir.join("tables/slowseal/offsets.json"), topic)
-            .unwrap()
-            .get(0),
+        committed_offset(&source.sink, "slowseal", 0).await,
         Some(2007)
     );
     let budget = runtime.budget.clone();

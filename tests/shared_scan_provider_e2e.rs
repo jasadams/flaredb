@@ -217,7 +217,7 @@ async fn add_csv_segment(
     let csv = root.join(format!("{name}.csv"));
     std::fs::write(&csv, rows).unwrap();
     let (schema, metadata) = common::seal_test_segment(
-        &common::local_warehouse_sink(root).await,
+        &*common::local_warehouse_sink(root).await,
         root,
         "events",
         &csv,
@@ -351,6 +351,7 @@ async fn mixed_index_fixture() -> (
             Arc::new(StarTreeIndexCache::new(0)),
         )),
     ];
+    let planner_sink = common::planner_sink(&root);
     let planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         root.to_owned(),
@@ -358,6 +359,7 @@ async fn mixed_index_fixture() -> (
         None,
         None,
         None,
+        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(registry)
     .with_column_cache(Arc::clone(&cache));
@@ -366,6 +368,7 @@ async fn mixed_index_fixture() -> (
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
+        Arc::clone(&planner_sink),
     );
     parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
@@ -806,6 +809,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     let decoded = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
         4 * 1024 * 1024,
     ));
+    let planner_sink = common::planner_sink(&root);
     let planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         root.to_owned(),
@@ -813,6 +817,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         None,
         None,
         None,
+        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(registry)
     .with_column_cache(Arc::clone(&decoded))
@@ -822,6 +827,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
+        Arc::clone(&planner_sink),
     );
     parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&decoded));
     parts.object_store = Some(config.clone());
@@ -1124,6 +1130,7 @@ async fn mutable_sealed_upsert_fixture() -> (
         "events".to_owned(),
         Arc::clone(&list),
     )])));
+    let planner_sink = common::planner_sink(&temporary.path());
     let planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         temporary.path().to_owned(),
@@ -1131,6 +1138,7 @@ async fn mutable_sealed_upsert_fixture() -> (
         None,
         None,
         None,
+        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_mutable_segments(mutable_registry);
@@ -1139,6 +1147,7 @@ async fn mutable_sealed_upsert_fixture() -> (
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
+        Arc::clone(&planner_sink),
     );
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     let immutable = Arc::new(sealed_segment(

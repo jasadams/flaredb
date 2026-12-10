@@ -117,6 +117,7 @@ struct CapacitySource {
 }
 
 struct CapacityFixture {
+    sink: Arc<crate::iceberg_sink::IcebergSink>,
     sources: Vec<CapacitySource>,
     runtime: Arc<IngestionRuntime>,
     budgets: MemoryBudgets,
@@ -124,8 +125,6 @@ struct CapacityFixture {
     // The normal native provider does not consult star-tree; keep its separate
     // global configured cache, exactly as the production catalog/query setup.
     _star_tree: Arc<crate::index_cache::StarTreeIndexCache>,
-    state: PathBuf,
-    topic: String,
 }
 
 impl CapacityFixture {
@@ -218,20 +217,20 @@ impl CapacityFixture {
                     "restart schema changed"
                 );
             }
-            let checkpoint = OffsetCheckpoint::load(
-                &state.join("tables").join(table).join("offsets.json"),
-                &topic,
-            )?;
+            let committed = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(sink.committed_watermark(table))
+            })?
+            .and_then(|watermark| watermark.offset(0));
             if recovery && table == "events" {
                 anyhow::ensure!(
-                    checkpoint.get(0).is_some(),
-                    "restart requires a durable input checkpoint"
+                    committed.is_some(),
+                    "restart requires a durable committed offset"
                 );
             }
             let segment = Arc::new(MutableSegment::new_managed(
                 Arc::clone(&schema),
                 0,
-                checkpoint.get(0).map_or(0, |offset| offset + 1),
+                committed.map_or(0, |offset| offset + 1),
                 runtime.budget(),
                 false,
             )?);
@@ -273,7 +272,7 @@ impl CapacityFixture {
                 segment,
                 Arc::clone(&catalog),
                 state.clone(),
-                &checkpoint,
+                committed,
                 0,
                 Arc::clone(&provider),
                 None,
@@ -301,9 +300,17 @@ impl CapacityFixture {
             budgets,
             query,
             _star_tree: star_tree,
-            state,
-            topic: format!("{prefix}-events"),
+            sink,
         })
+    }
+
+    /// Where `table`'s ingestion resumes from: the offset last committed to Iceberg.
+    async fn committed_offset(&self, table: &str) -> Result<Option<i64>> {
+        Ok(self
+            .sink
+            .committed_watermark(table)
+            .await?
+            .and_then(|watermark| watermark.offset(0)))
     }
 
     async fn count(&self, table: &str) -> Result<i64> {
@@ -677,8 +684,8 @@ async fn child_loop(role: &str, writer: &mut OwnedWriteHalf, commands: &mut Fram
                     }
                     "flush" => {
                         for source in &fixture.sources { source.task.flush().await?; }
-                        let saved = OffsetCheckpoint::load(&fixture.state.join("tables/events/offsets.json"), &fixture.topic)?;
-                        emit(writer,json!({"kind":"flushed","durable_offset":saved.get(0),"stats":fixture.stats()?})).await?;
+                        let saved = fixture.committed_offset("events").await?;
+                        emit(writer,json!({"kind":"flushed","durable_offset":saved,"stats":fixture.stats()?})).await?;
                     }
                     "stop" => break,
                     _ => anyhow::bail!("unknown child command"),

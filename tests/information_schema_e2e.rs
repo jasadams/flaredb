@@ -42,6 +42,7 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+    let planner_sink = common::planner_sink(&data_dir);
     let planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         data_dir.to_path_buf(),
@@ -51,6 +52,7 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
         Some(Arc::clone(&inverted_cache)),
         Some(Arc::clone(&bloom_cache)),
         None,
+        Arc::clone(&planner_sink),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],
@@ -58,6 +60,7 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
     let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
         optimizer,
         query_planner,
+        Arc::clone(&planner_sink),
     ))
     .expect("build FlareDB session");
     ctx.catalog("datafusion")
@@ -111,7 +114,7 @@ async fn information_schema_tables_lists_registered_table() {
     );
 
     let (schema, metadata) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "orders",
         &csv,
@@ -164,7 +167,7 @@ async fn information_schema_columns_shows_schema() {
     );
 
     let (schema, metadata) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "products",
         &csv,
@@ -350,7 +353,7 @@ async fn information_schema_tables_multiple_tables() {
     let csv_b = write_csv(&csv_dir, "beta.csv", "id,name,amount\n2,b,2.0\n");
 
     let (schema_a, meta_a) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "alpha",
         &csv_a,
@@ -360,7 +363,7 @@ async fn information_schema_tables_multiple_tables() {
     )
     .await;
     let (schema_b, meta_b) = common::seal_test_segment(
-        &common::local_warehouse_sink(&data_dir).await,
+        &*common::local_warehouse_sink(&data_dir).await,
         &data_dir,
         "beta",
         &csv_b,

@@ -28,11 +28,14 @@ async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree()
         "the segment's data file is the Iceberg data file: {location}"
     );
 
-    // The load is one Iceberg snapshot whose data file is the segment's.
-    // Reopening the data directory is a restart.
-    let sink = IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
-        .await
-        .expect("reopen the warehouse");
+    // The load is one Iceberg snapshot whose data file is the segment's, read back
+    // through the sink the session serves from.
+    let sink = harness
+        .ctx
+        .state()
+        .config()
+        .get_extension::<IcebergSink>()
+        .expect("the session carries the writer's sink");
     let table = sink.load_owned_table("t").await.unwrap();
     assert_eq!(table.metadata().snapshots().count(), 1);
     let files = sink.committed_data_files("t").await.unwrap();

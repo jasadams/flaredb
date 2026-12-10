@@ -1,4 +1,6 @@
 //! Initial upsert validity and catalog membership publish as one visible state.
+mod common;
+
 use std::sync::{Arc, RwLock, TryLockError};
 use std::time::Duration;
 
@@ -97,6 +99,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         Arc::new(ParquetMetadataCache::new(16)),
     )
     .with_bitmap_registry(Arc::clone(&registry));
+    let planner_sink = common::planner_sink(root.path());
     let planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
         root.path().into(),
@@ -104,6 +107,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         None,
         None,
         None,
+        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&cache));
@@ -112,6 +116,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         },
+        Arc::clone(&planner_sink),
     );
     parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");

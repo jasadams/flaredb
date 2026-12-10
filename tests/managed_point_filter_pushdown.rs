@@ -146,13 +146,19 @@ struct Fixture {
     cold: Vec<SegmentMetadata>,
     remote: Option<Arc<ObjectStorageConfig>>,
     io: Option<Arc<common::CountingObjectStore>>,
-    sink: IcebergSink,
+    sink: std::sync::Arc<IcebergSink>,
     tmp: TempDir,
 }
 impl Fixture {
     async fn new(remote: bool, hot: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::load(tmp.path()).unwrap()));
+        let catalog = {
+            let mut catalog = Catalog::load(tmp.path()).unwrap();
+            catalog
+                .set_reader_policy(&common::harness_reader_policy())
+                .unwrap();
+            Arc::new(RwLock::new(catalog))
+        };
         catalog
             .write()
             .unwrap()
@@ -238,7 +244,9 @@ impl Fixture {
         if config.is_some() {
             olap = olap.with_object_store_config(config.clone());
         }
-        let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
+        let ctx = SessionContext::new_with_config(
+            rust_olap::default_session_config().with_extension(Arc::clone(&sink)),
+        );
         ctx.catalog("datafusion")
             .unwrap()
             .register_schema("public", Arc::new(olap))
@@ -695,7 +703,7 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         catalog.save().unwrap();
     }
     h.provider
-        .finish_flush(&h.catalog, "events", &h.source, || Ok(()))
+        .finish_flush(&h.catalog, "events", &h.source)
         .unwrap();
     assert_eq!(h.source.num_rows(), 0);
     assert_eq!(

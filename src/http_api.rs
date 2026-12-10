@@ -483,12 +483,13 @@ async fn health_check(
     let recovery_snapshot =
         rust_olap::health::snapshot_nonblocking(&state.recovery).unwrap_or_default();
 
-    // Derive overall status: "degraded" if any table is still recovering, any
+    // Derive overall status: "degraded" if any table is still recovering or
+    // unavailable, any
     // ingestion has an error, OR any background task has panicked/errored;
     // "healthy" otherwise.
     let has_recovering = recovery_snapshot
         .values()
-        .any(|s| *s == RecoveryStatus::Recovering);
+        .any(|s| matches!(s, RecoveryStatus::Recovering | RecoveryStatus::Unavailable));
     let has_ingestion_error = ingestion_snapshot.values().any(|h| h.status == "error");
     let has_task_error = task_health_snapshot
         .values()
@@ -1016,6 +1017,13 @@ mod tests {
         );
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let sink = Arc::new(
+            rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+                &data_dir, None, "flaredb", None,
+            )
+            .await
+            .expect("open sink"),
+        );
         let planner = SegmentQueryPlanner::new(
             Arc::clone(&catalog_arc),
             data_dir.clone(),
@@ -1025,6 +1033,7 @@ mod tests {
             Some(Arc::clone(&inverted_cache)),
             Some(Arc::clone(&bloom_cache)),
             None,
+            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
@@ -1032,6 +1041,7 @@ mod tests {
         let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
             optimizer,
             query_planner,
+            sink,
         ))
         .expect("build FlareDB session");
         ctx.catalog("datafusion")

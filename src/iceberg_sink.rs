@@ -165,6 +165,44 @@ impl CommittedSnapshot {
         read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await
     }
 
+    /// The columns whose chunk carries a Parquet bloom filter in every row group
+    /// of `file`, read from the footer only.
+    ///
+    /// # Errors
+    /// The file is outside this generation, or its footer cannot be read.
+    pub async fn bloom_filter_columns(
+        &self,
+        file: &CommittedDataFile,
+    ) -> Result<std::collections::HashSet<String>> {
+        use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+        anyhow::ensure!(
+            self.data_files.iter().any(|captured| {
+                captured.segment_id == file.segment_id && captured.url == file.url
+            }),
+            "footer read is outside the captured Iceberg generation"
+        );
+        let input = self.table.file_io().new_input(&file.url)?;
+        let metadata = input.metadata().await?;
+        let reader = iceberg::arrow::ArrowFileReader::new(metadata, input.reader().await?);
+        let builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .await
+            .with_context(|| format!("read the Parquet footer of '{}'", file.url))?;
+        let mut columns: Option<std::collections::HashSet<String>> = None;
+        for group in builder.metadata().row_groups() {
+            let with_bloom: std::collections::HashSet<String> = group
+                .columns()
+                .iter()
+                .filter(|column| column.bloom_filter_offset().is_some())
+                .map(|column| column.column_path().string())
+                .collect();
+            columns = Some(match columns {
+                None => with_bloom,
+                Some(previous) => previous.intersection(&with_bloom).cloned().collect(),
+            });
+        }
+        Ok(columns.unwrap_or_default())
+    }
+
     /// Rebuild winners from committed physical rows, ignoring unbound local or
     /// shared bitmap caches. Only one file's PK batches are retained at a time;
     /// the existing PK index and bitmap representation remain storage-owned.
@@ -290,6 +328,15 @@ impl OffsetWatermark {
             topic: topic.into(),
             offsets,
         }
+    }
+
+    /// The last committed offset of `partition`, if the watermark has one.
+    #[must_use]
+    pub fn offset(&self, partition: i32) -> Option<i64> {
+        self.offsets
+            .iter()
+            .find(|(candidate, _)| *candidate == partition)
+            .map(|(_, offset)| *offset)
     }
 
     /// Encode as `<topic>:<partition>=<offset>,<partition>=<offset>`.
@@ -745,6 +792,31 @@ impl IcebergSink {
         self.set_table_upsert_config_unlocked(table, config).await
     }
 
+    async fn load_committed_table(&self, table: &str) -> Result<Option<Table>> {
+        if !self.catalog.namespace_exists(&self.namespace).await? {
+            return Ok(None);
+        }
+        let ident = self.table_ident(table);
+        if !self.catalog.table_exists(&ident).await? {
+            return Ok(None);
+        }
+        Ok(Some(self.catalog.load_table(&ident).await?))
+    }
+
+    /// The offsets every commit of `table` has recorded, merged per partition:
+    /// where ingestion resumes (one past each partition's offset). A `.load`
+    /// commit carries none. `None` when the table is absent or has no source
+    /// offsets.
+    ///
+    /// # Errors
+    /// Catalog failures or malformed owned snapshot history.
+    pub async fn committed_watermark(&self, table: &str) -> Result<Option<OffsetWatermark>> {
+        let Some(captured) = self.load_committed_table(table).await? else {
+            return Ok(None);
+        };
+        Ok(committed_ancestry(&captured)?.1)
+    }
+
     /// Capture the complete committed generation without mixing separate catalog
     /// loads for files, configuration or recovery offsets.
     ///
@@ -755,14 +827,9 @@ impl IcebergSink {
         &self,
         table: &str,
     ) -> Result<Option<CommittedSnapshot>> {
-        if !self.catalog.namespace_exists(&self.namespace).await? {
+        let Some(captured) = self.load_committed_table(table).await? else {
             return Ok(None);
-        }
-        let ident = self.table_ident(table);
-        if !self.catalog.table_exists(&ident).await? {
-            return Ok(None);
-        }
-        let captured = self.catalog.load_table(&ident).await?;
+        };
         let (segment_ids, watermark) = committed_ancestry(&captured)?;
         let data_files = committed_files_in_table(&captured, &segment_ids).await?;
         let properties = captured.metadata().properties();
