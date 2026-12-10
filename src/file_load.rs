@@ -299,14 +299,18 @@ pub async fn load_files(
     let total = files.len();
     let mut rows_total = 0_usize;
     for (index, file) in files.iter().enumerate() {
-        let rows = load_file(catalog, data_dir, file, table_name, sink, registries)
-            .await
-            .with_context(|| {
+        let loaded = load_file(catalog, data_dir, file, table_name, sink, registries).await;
+        // One file keeps `load_file`'s own error; a folder's error names the file.
+        let rows = if total == 1 {
+            loaded?
+        } else {
+            loaded.with_context(|| {
                 format!(
                     "{} failed ({index} of {total} files were loaded before it)",
                     file.display()
                 )
-            })?;
+            })?
+        };
         rows_total += rows;
         progress(&LoadedFile {
             number: index + 1,
