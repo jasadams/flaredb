@@ -746,7 +746,10 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
         "events".to_owned(),
         "recreated".to_owned(),
     );
-    let error = start_ingestion_pipeline(
+    // The brokers are unreachable, which the table's source reports and retries
+    // on the metadata interval; the recreated table is not refused as
+    // unavailable.
+    start_ingestion_pipeline(
         &startup.context,
         startup.data.path(),
         &startup.catalog,
@@ -754,11 +757,16 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
         "events",
         &config,
     )
-    .unwrap_err();
+    .unwrap();
+    let health = startup.state.health_registry.read().unwrap();
+    let reported = &health["events"];
+    assert_eq!(reported.status, "error");
     assert!(
-        !format!("{error:#}").contains("unavailable"),
-        "not refused as unavailable: {error:#}"
+        !reported.error.as_deref().unwrap().contains("unavailable"),
+        "not refused as unavailable: {reported:?}"
     );
+    drop(health);
+    startup.shutdown().await;
 }
 
 /// A table that `--load-tables` registered on an earlier start and whose commits
