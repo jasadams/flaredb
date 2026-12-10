@@ -104,29 +104,29 @@ impl Startup {
             .unwrap();
         let sink = Arc::new(IcebergSink::with_catalog(Arc::new(memory), "recovery"));
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let mut catalog = Catalog::load(data.path()).unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::load(data.path()).unwrap()));
         for table in tables {
-            catalog.create_table(table, Arc::clone(&schema)).unwrap();
-            catalog.set_upsert_config(table, upsert_config()).unwrap();
-            catalog
-                .set_ingestion_config(
-                    table,
-                    IngestionConfig::new(
-                        brokers.to_owned(),
-                        TOPIC.to_owned(),
-                        (*table).to_owned(),
-                        // The same broker/group/topic must still have separate
-                        // table replay assignments in the production pool.
-                        "recovery-same-group".to_owned(),
-                    ),
-                )
-                .unwrap();
-            sink.prepare_upsert_table(table, &schema, &upsert_config())
-                .await
-                .unwrap();
+            let ingestion = IngestionConfig::new(
+                brokers.to_owned(),
+                TOPIC.to_owned(),
+                (*table).to_owned(),
+                // The same broker/group/topic must still have separate
+                // table replay assignments in the production pool.
+                "recovery-same-group".to_owned(),
+            );
+            sink.create_table(
+                &catalog,
+                table,
+                &schema,
+                rust_olap::table_settings::TableSettings {
+                    upsert: Some(upsert_config()),
+                    ingestion: Some(ingestion),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         }
-        catalog.save().unwrap();
-        let catalog = Arc::new(RwLock::new(catalog));
         let mut state = ReplState::new(
             &catalog,
             data.path(),
@@ -145,7 +145,8 @@ impl Startup {
             },
         );
         state.ingestion_budget = Some(ingestion_budget());
-        let recovery = crate::seed_recovery_registry(&catalog).unwrap();
+        let recovery = rust_olap::health::new_recovery_registry();
+        crate::seed_recovery_registry(&recovery, &catalog).unwrap();
         // As `main` does: the state's query-side registry is the server's.
         state.recovery = Arc::clone(&recovery);
         Self {
@@ -190,6 +191,9 @@ impl Startup {
     /// state is rebuilt from Iceberg, then ingestion resumes.
     async fn recover(&mut self) {
         *self.catalog.write().unwrap() = Catalog::load(self.data.path()).unwrap();
+        rust_olap::committed_recovery::load_catalog_from_iceberg(&self.catalog, &self.sink)
+            .await
+            .unwrap();
         self.recover_committed().await;
         recover_ingestions_tracked(
             &self.context,
@@ -782,13 +786,13 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
     );
 }
 
-/// A table that `--load-tables` registers, whose commits Iceberg already holds
-/// (the catalog file never heard of it), is rebuilt from them before anything is
-/// served, and its ingestion resumes one past the committed offset.
+/// A table that `--load-tables` registered on an earlier start and whose commits
+/// Iceberg holds (the catalog file never heard of it) is rebuilt from Iceberg
+/// before anything is served, with the ingestion source its Iceberg table
+/// declares, and its ingestion resumes one past the committed offset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
     let startup = Startup::new("127.0.0.1:1", &[]).await;
-    startup.commit("events", 0, 20, vec![20, 10]).await;
     let configs = tempfile::tempdir().unwrap();
     std::fs::write(
         configs.path().join("events.json"),
@@ -800,6 +804,21 @@ async fn a_table_registered_by_the_config_files_is_rebuilt_from_its_commits() {
         .unwrap(),
     )
     .unwrap();
+    // The earlier start registered the table; its seal committed rows.
+    crate::recovery::prepare_committed_state(
+        Some(configs.path()),
+        None,
+        startup.data.path(),
+        &startup.catalog,
+        &startup.state,
+    )
+    .await
+    .unwrap();
+    startup.commit("events", 0, 20, vec![20, 10]).await;
+
+    // The restart: nothing in memory, and no catalog file.
+    std::fs::remove_file(startup.data.path().join("catalog.json")).unwrap();
+    *startup.catalog.write().unwrap() = Catalog::load(startup.data.path()).unwrap();
     assert!(
         startup
             .catalog
@@ -913,11 +932,25 @@ async fn refusal_provider(
     }
 }
 
+/// The configuration properties Iceberg holds for `table`.
+async fn published_settings(
+    startup: &Startup,
+    table: &str,
+) -> std::collections::HashMap<String, String> {
+    startup
+        .sink
+        .table_definition(table)
+        .await
+        .unwrap()
+        .1
+        .to_properties()
+        .unwrap()
+}
+
 async fn assert_ingest_refused(startup: &mut Startup, table: &str, brokers: &str) -> String {
     let provider = refusal_provider(startup, table).await;
     let table_ref = format!("public.{table}");
-    let catalog_path = startup.data.path().join("catalog.json");
-    let before = std::fs::read(&catalog_path).unwrap();
+    let before = published_settings(startup, table).await;
     let runtime = startup.state.ingestion_runtime.clone();
     let queues = runtime
         .as_ref()
@@ -951,17 +984,25 @@ async fn assert_ingest_refused(startup: &mut Startup, table: &str, brokers: &str
         &startup.catalog,
         &mut startup.state,
     )
+    .await
     .expect_err("command must refuse admission");
     assert_eq!(
-        std::fs::read(&catalog_path).unwrap(),
+        published_settings(startup, table).await,
         before,
-        "refusal must not rewrite the persisted ingestion config"
+        "refusal must not change the ingestion config Iceberg holds"
     );
-    startup.catalog.read().unwrap().save().unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(catalog_path).unwrap()).unwrap(),
-        serde_json::from_slice::<serde_json::Value>(&before).unwrap(),
-        "in-memory catalog/config must also remain unchanged"
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table(table)
+            .unwrap()
+            .settings()
+            .to_properties()
+            .unwrap(),
+        before,
+        "in-memory config must also remain unchanged"
     );
     assert!(Arc::ptr_eq(
         &provider,
@@ -1029,15 +1070,16 @@ async fn command_admission_refusals_preserve_state(brokers: &str) {
     assert!(insufficient.state.active_ingestions.is_empty());
 
     let mut unsupported = Startup::new(brokers, &[]).await;
-    {
-        let mut cat = unsupported.catalog.write().unwrap();
-        cat.create_table(
+    unsupported
+        .sink
+        .create_table(
+            &unsupported.catalog,
             "unsupported",
-            Arc::new(Schema::new(vec![Field::new("id", DataType::Binary, false)])),
+            &Schema::new(vec![Field::new("id", DataType::Binary, false)]),
+            rust_olap::table_settings::TableSettings::default(),
         )
+        .await
         .unwrap();
-        cat.save().unwrap();
-    }
     assert!(
         assert_ingest_refused(&mut unsupported, "unsupported", brokers)
             .await
@@ -1090,15 +1132,37 @@ async fn stop_command(startup: &mut Startup, table: &str) {
     )
     .await
     .unwrap();
+    assert!(
+        published_ingestion(startup, table).await.is_none(),
+        "`.stop` clears the ingestion property of '{table}' in Iceberg"
+    );
+}
+
+/// The ingestion source Iceberg holds for `table`.
+async fn published_ingestion(
+    startup: &Startup,
+    table: &str,
+) -> Option<rust_olap::ingestion::config::IngestionConfig> {
+    startup
+        .sink
+        .table_definition(table)
+        .await
+        .unwrap()
+        .1
+        .ingestion
 }
 
 async fn command_stop_reset_and_restart(startup: &mut Startup, brokers: &str) {
-    {
-        let mut cat = startup.catalog.write().unwrap();
-        cat.create_table("later", Arc::clone(&startup.schema))
-            .unwrap();
-        cat.save().unwrap();
-    }
+    startup
+        .sink
+        .create_table(
+            &startup.catalog,
+            "later",
+            &startup.schema,
+            rust_olap::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         startup
             .state
@@ -1175,7 +1239,15 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
         &startup.catalog,
         &mut startup.state,
     )
+    .await
     .expect("all-source stop permits a new pool under the same allowance");
+    assert_eq!(
+        published_ingestion(startup, "events")
+            .await
+            .expect("`.ingest` writes the ingestion property to Iceberg")
+            .topic,
+        TOPIC
+    );
     assert_eq!(
         startup
             .state
@@ -1281,7 +1353,15 @@ async fn fresh_config_sources_start_as_one_pool(brokers: &str) {
             "ingestionConfig":{"topic":TOPIC,"brokers":brokers,"groupId":format!("fresh-{name}")}
         })).unwrap()).unwrap();
     }
-    crate::table_config_loader::load_table_configs(configs.path(), &startup.catalog, None).unwrap();
+    crate::table_config_loader::load_table_configs(
+        configs.path(),
+        &startup.catalog,
+        None,
+        &startup.sink,
+        &std::collections::HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert!(
         startup.state.active_ingestions.is_empty(),
         "no source may start while files are being staged"

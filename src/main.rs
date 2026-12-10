@@ -100,11 +100,12 @@ async fn main() -> Result<()> {
 
     // Recovery registry (FLA-121): the HTTP listener binds BEFORE synchronous
     // recovery completes, so it can serve degraded during the recovery window.
-    // Seed it from the catalog now: a table whose PK index must be rebuilt (has
-    // an ingestion_config AND an upsert config) is gated `Recovering` until its
-    // pipeline resumes; every other table (append-only, config-less) carries no
-    // recovery-dependent state and is seeded `Ready` so it serves immediately.
-    let recovery_registry = seed_recovery_registry(&catalog_arc)?;
+    // It is seeded once the catalog has been built from Iceberg (see
+    // `recovery::prepare_committed_state`): a table whose PK index must be rebuilt
+    // (has an ingestion config AND an upsert config) is gated `Recovering` until
+    // its pipeline resumes; every other table carries no recovery-dependent state
+    // and is seeded `Ready` so it serves immediately.
+    let recovery_registry = rust_olap::health::new_recovery_registry();
 
     let inverted_cache_bytes =
         parse_memory_size(&cli.inverted_index_cache_size).with_context(|| {
@@ -692,9 +693,9 @@ async fn build_iceberg_sink(
 /// AND an upsert config) is gated `Recovering`; every other table is seeded
 /// `Ready` so it serves immediately.
 fn seed_recovery_registry(
+    registry: &rust_olap::health::RecoveryRegistry,
     catalog: &Arc<RwLock<Catalog>>,
-) -> Result<rust_olap::health::RecoveryRegistry> {
-    let registry = rust_olap::health::new_recovery_registry();
+) -> Result<()> {
     // Snapshot table→status under the catalog read lock, then release it before
     // writing the registry (avoids holding two locks at once).
     let statuses: Vec<(String, rust_olap::health::RecoveryStatus)> = {
@@ -717,10 +718,10 @@ fn seed_recovery_registry(
             .collect()
     };
     for (name, status) in statuses {
-        rust_olap::health::mark(&registry, &name, status)
+        rust_olap::health::mark(registry, &name, status)
             .context("failed to seed recovery registry")?;
     }
-    Ok(registry)
+    Ok(())
 }
 
 /// Mark every table currently in the catalog `Ready` (used by the REPL branch,
@@ -1139,8 +1140,15 @@ mod tests {
         }
 
         let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM"]},{"column":"*","functions":["COUNT"]}],"max_leaf_records":1}"#;
-        handle_index_set(&catalog_arc, "cities", json_config, &repl_state.indexer)
-            .expect("handle_index_set should succeed");
+        handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "cities",
+            json_config,
+            &repl_state.indexer,
+        )
+        .await
+        .expect("handle_index_set should succeed");
 
         repl_state.indexer.shutdown().await;
         repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
@@ -1162,15 +1170,6 @@ mod tests {
             assert!(
                 seg_dir.join("startree.idx").exists(),
                 "startree.idx should exist after config is set"
-            );
-        }
-
-        {
-            let reloaded = Catalog::load(&data_dir).expect("reload catalog");
-            let table = reloaded.get_table("cities").expect("table should exist");
-            assert!(
-                table.star_tree_config().is_some(),
-                "star-tree config should survive catalog round-trip"
             );
         }
 
@@ -1302,11 +1301,25 @@ mod tests {
         .await
         .expect("load should succeed");
 
-        let result = handle_index_set(&catalog_arc, "t", "not json", &repl_state.indexer);
+        let result = handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "t",
+            "not json",
+            &repl_state.indexer,
+        )
+        .await;
         assert!(result.is_err(), "should reject invalid JSON");
 
         let bad_config = r#"{"dimensions_split_order":["nope"],"metric_aggregations":[{"column":"population","functions":["SUM"]}]}"#;
-        let result = handle_index_set(&catalog_arc, "t", bad_config, &repl_state.indexer);
+        let result = handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "t",
+            bad_config,
+            &repl_state.indexer,
+        )
+        .await;
         assert!(result.is_err(), "should reject invalid star-tree config");
 
         let cat = catalog_arc.read().unwrap();
@@ -1333,10 +1346,12 @@ mod tests {
         let json_config = r#"{"dimensions_split_order":["x"],"metric_aggregations":[{"column":"y","functions":["SUM"]}]}"#;
         let result = handle_index_set(
             &catalog_arc,
+            &repl_state.iceberg_sink,
             "nonexistent",
             json_config,
             &repl_state.indexer,
-        );
+        )
+        .await;
         assert!(result.is_err(), "should fail for nonexistent table");
 
         repl_state.indexer.shutdown().await;
@@ -1377,8 +1392,15 @@ mod tests {
         .expect("load seg1");
 
         let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM","COUNT"]}]}"#;
-        handle_index_set(&catalog_arc, "cities", json_config, &repl_state.indexer)
-            .expect("set star-tree config");
+        handle_index_set(
+            &catalog_arc,
+            &repl_state.iceberg_sink,
+            "cities",
+            json_config,
+            &repl_state.indexer,
+        )
+        .await
+        .expect("set star-tree config");
 
         repl_state.indexer.shutdown().await;
         repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
@@ -1833,8 +1855,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sync_index_config_from_file_syncs_star_tree_changes() {
+    #[tokio::test]
+    async fn sync_index_config_from_file_syncs_star_tree_changes() {
         use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
 
         let tmp = TempDir::new().expect("temp dir");
@@ -1871,13 +1893,22 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        {
-            let mut cat = catalog_arc.write().unwrap();
-            cat.create_table_with_config("test_table", schema, None, None)
-                .expect("create table");
-            cat.set_star_tree_config("test_table", old_stc.clone())
-                .expect("set old star-tree config");
-        }
+        let sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            &data_dir, None, "flaredb", None,
+        )
+        .await
+        .expect("open sink");
+        sink.create_table(
+            &catalog_arc,
+            "test_table",
+            &schema,
+            rust_olap::table_settings::TableSettings {
+                star_tree: Some(old_stc.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create table");
 
         let new_stc = StarTreeConfig {
             dimensions_split_order: vec!["city".to_owned(), "country".to_owned()],
@@ -1903,8 +1934,9 @@ mod tests {
             upsert_config: None,
         };
 
-        let updated =
-            sync_index_config_from_file(&catalog_arc, &table_config).expect("sync should succeed");
+        let updated = sync_index_config_from_file(&catalog_arc, &table_config, &sink)
+            .await
+            .expect("sync should succeed");
         assert!(updated, "config change should be detected");
 
         let cat = catalog_arc.read().unwrap();
@@ -1917,10 +1949,20 @@ mod tests {
             vec!["city", "country"],
             "star-tree config should be updated to include 'country'"
         );
+        let declared = sink
+            .table_definition("test_table")
+            .await
+            .expect("definition")
+            .1;
+        assert_eq!(
+            declared.star_tree.as_ref(),
+            Some(&new_stc),
+            "the new config is the one Iceberg holds"
+        );
     }
 
-    #[test]
-    fn recover_indexes_queues_rebuild_after_config_sync() {
+    #[tokio::test]
+    async fn recover_indexes_queues_rebuild_after_config_sync() {
         use rust_olap::indexer::IndexAction;
         use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
 
@@ -1954,13 +1996,22 @@ mod tests {
         };
         let old_hash = old_stc.config_hash();
 
-        {
-            let mut cat = catalog_arc.write().unwrap();
-            cat.create_table_with_config("test_table", schema, None, None)
-                .expect("create table");
-            cat.set_star_tree_config("test_table", old_stc.clone())
-                .expect("set old star-tree config");
-        }
+        let sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
+            &data_dir, None, "flaredb", None,
+        )
+        .await
+        .expect("open sink");
+        sink.create_table(
+            &catalog_arc,
+            "test_table",
+            &schema,
+            rust_olap::table_settings::TableSettings {
+                star_tree: Some(old_stc.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create table");
 
         let seg_dir = data_dir.join("tables").join("test_table").join("seg_001");
         std::fs::create_dir_all(&seg_dir).expect("create segment dir");
@@ -2013,7 +2064,9 @@ mod tests {
             upsert_config: None,
         };
 
-        sync_index_config_from_file(&catalog_arc, &table_config).expect("sync should succeed");
+        sync_index_config_from_file(&catalog_arc, &table_config, &sink)
+            .await
+            .expect("sync should succeed");
 
         let table_info = {
             let cat = catalog_arc.read().unwrap();
@@ -2098,9 +2151,15 @@ mod tests {
         let inverted_hash = rust_olap::catalog::compute_inverted_index_hash(columns);
 
         let mut cat = Catalog::load(data_dir).expect("load empty catalog");
-        cat.create_table_with_config(table, schema, None, None)
-            .expect("create table");
-        cat.set_inverted_index_columns(table, columns.to_vec())
+        cat.create_table_with_settings(
+            table,
+            &schema,
+            rust_olap::table_settings::TableSettings {
+                ..Default::default()
+            },
+        )
+        .expect("create table");
+        cat.apply_config(table, |s| s.inverted_columns = Some(columns.to_vec()))
             .expect("set inverted columns");
         cat.add_segment(
             table,
@@ -2126,8 +2185,13 @@ mod tests {
             .expect("commit inverted hash");
         cat.save().expect("save catalog");
 
-        // Reload from disk — this is the restart boundary.
-        let reloaded = Catalog::load(data_dir).expect("reload catalog");
+        // Reload from disk — this is the restart boundary. Only the segment list
+        // and its hashes come from `catalog.json`; the startup step installs the
+        // configuration from Iceberg, modelled here by setting it again.
+        let mut reloaded = Catalog::load(data_dir).expect("reload catalog");
+        reloaded
+            .apply_config(table, |s| s.inverted_columns = Some(columns.to_vec()))
+            .expect("install the configuration Iceberg holds");
         (Arc::new(RwLock::new(reloaded)), inverted_hash)
     }
 
@@ -2223,8 +2287,10 @@ mod tests {
         // matches the persisted segment hash.
         {
             let mut cat = catalog_arc.write().unwrap();
-            cat.set_inverted_index_columns("events", vec!["city".to_owned(), "pop".to_owned()])
-                .expect("update inverted columns");
+            cat.apply_config("events", |s| {
+                s.inverted_columns = Some(vec!["city".to_owned(), "pop".to_owned()])
+            })
+            .expect("update inverted columns");
         }
 
         let table_info = table_index_info(&catalog_arc, "events");
@@ -2257,8 +2323,14 @@ mod tests {
         ]));
         {
             let mut cat = Catalog::load(&data_dir).expect("load catalog");
-            cat.create_table_with_config("events", schema, None, None)
-                .expect("create table");
+            cat.create_table_with_settings(
+                "events",
+                &schema,
+                rust_olap::table_settings::TableSettings {
+                    ..Default::default()
+                },
+            )
+            .expect("create table");
             cat.add_segment(
                 "events",
                 rust_olap::catalog::SegmentMetadata {
@@ -2276,14 +2348,13 @@ mod tests {
                 },
             )
             .expect("add sealed segment");
-            cat.set_bloom_filter_columns(
-                "events",
-                vec![BloomFilterColumnConfig {
+            cat.apply_config("events", |s| {
+                s.bloom_columns = Some(vec![BloomFilterColumnConfig {
                     column: "city".to_owned(),
                     fpp: 0.01,
                     ndv: None,
-                }],
-            )
+                }])
+            })
             .expect("set bloom columns");
             cat.save().expect("save catalog");
         }
@@ -2362,6 +2433,14 @@ mod tests {
         let cli = s3_warehouse_cli(&data_dir, bucket, Some(&format!("s3://{bucket}/lake")));
         let sink = sink_for(&cli, &data_dir).await.expect("open the sink");
 
+        sink.create_iceberg_table(
+            "events",
+            &events_batch().schema(),
+            &rust_olap::table_settings::TableSettings::default(),
+            "native-uuid",
+        )
+        .await
+        .expect("create the table");
         let meta = {
             let watermark = rust_olap::iceberg_sink::OffsetWatermark::new("events", vec![(0, 5)]);
             rust_olap::ingestion::flush::seal_segment(

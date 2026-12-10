@@ -146,14 +146,24 @@ async fn sealed_rows_read_back_with_the_declared_types_and_prune_correctly() {
 
     // Every column is Iceberg's type on disk, the declared type on read.
     let table = fixture.sink.load_owned_table("t").await.unwrap();
-    assert_eq!(
+    let (declared, _) = fixture.sink.table_definition("t").await.unwrap();
+    for (column, expected) in [
+        ("region", DataType::Int16),
+        ("huge", DataType::UInt64),
+        ("day64", DataType::Date64),
+        ("ucount", DataType::UInt8),
+    ] {
+        assert_eq!(
+            declared.field_with_name(column).unwrap().data_type(),
+            &expected,
+            "the declared type of {column} is recorded so a restart restores it"
+        );
+    }
+    assert!(
         table
             .metadata()
             .properties()
-            .get(rust_olap::iceberg_sink::PROP_ARROW_TYPES)
-            .map(String::as_str),
-        Some("region=Int16,huge=UInt64,day64=Date64,ucount=UInt8"),
-        "the declared types are recorded so a restart restores them"
+            .contains_key(rust_olap::iceberg_sink::PROP_DECLARED_SCHEMA)
     );
 
     let day = |days| format!("DATE '{}'", date_of(days));

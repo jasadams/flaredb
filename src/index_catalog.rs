@@ -697,7 +697,7 @@ mod tests {
         // And with a star-tree config registered, the same on-disk sidecar
         // DOES resolve — proving the gate is the config, not the file.
         let (_cat_tmp2, mut cat2) = catalog_with_cities();
-        cat2.set_star_tree_config("cities", star_tree_config())
+        cat2.apply_config("cities", |s| s.star_tree = Some(star_tree_config()))
             .expect("set star-tree config");
         let table2 = cat2.get_table("cities").expect("table present");
         let catalog2 = ManifestIndexCatalog::from_table("cities", table2);
@@ -713,8 +713,10 @@ mod tests {
     #[test]
     fn covered_columns_matches_table_metadata() {
         let (_tmp, mut cat) = catalog_with_cities();
-        cat.set_inverted_index_columns("cities", vec!["country".to_owned()])
-            .expect("set inverted columns");
+        cat.apply_config("cities", |s| {
+            s.inverted_columns = Some(vec!["country".to_owned()])
+        })
+        .expect("set inverted columns");
         let table = cat.get_table("cities").expect("table present");
         let catalog = ManifestIndexCatalog::from_table("cities", table);
         let binding = DataBinding::local(Arc::from("cities"), PathBuf::from("/tmp/seg"));

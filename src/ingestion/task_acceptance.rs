@@ -106,27 +106,49 @@ pub(super) fn pipeline(
     upsert: bool,
 ) -> Pipeline {
     let schema = fixture_schema(derived);
+    // Every task seals through the file-catalog sink under `dir`, as a writer
+    // started without `--iceberg-warehouse` does.
+    let sink = Arc::new(
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                crate::iceberg_sink::IcebergSink::open_writer_warehouse(dir, None, "flaredb", None),
+            )
+        })
+        .expect("open the file-catalog sink"),
+    );
+    let transforms = derived.then(|| {
+        vec![TransformConfig {
+            derived_column: "initial".to_owned(),
+            expression: super::super::transform::TransformExpression::Substr {
+                column: "city".to_owned(),
+                start: 0,
+                length: 1,
+            },
+        }]
+    });
+    let upsert_config = upsert.then(|| crate::upsert::UpsertConfig {
+        mode: crate::upsert::UpsertMode::Full,
+        primary_key_columns: vec!["city".to_owned()],
+        comparison_column: None,
+        max_entries: None,
+    });
     if catalog.read().unwrap().get_table(table).is_none() {
-        catalog
-            .write()
-            .unwrap()
-            .create_table(table, Arc::clone(&schema))
-            .unwrap();
+        let base = fixture_schema(false);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(sink.create_table(
+                catalog,
+                table,
+                &base,
+                crate::table_settings::TableSettings {
+                    upsert: upsert_config,
+                    transforms: transforms.clone(),
+                    ..Default::default()
+                },
+            ))
+        })
+        .unwrap();
     }
     let manager = upsert.then(|| {
-        catalog
-            .write()
-            .unwrap()
-            .set_upsert_config(
-                table,
-                crate::upsert::UpsertConfig {
-                    mode: crate::upsert::UpsertMode::Full,
-                    primary_key_columns: vec!["city".to_owned()],
-                    comparison_column: None,
-                    max_entries: None,
-                },
-            )
-            .unwrap();
         Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
             "city".to_owned(),
         ])))
@@ -168,26 +190,6 @@ pub(super) fn pipeline(
         .refresh_immutable_from_catalog(catalog, table)
         .unwrap();
     let health = Arc::new(RwLock::new(HashMap::new()));
-    let transforms = derived.then(|| {
-        vec![TransformConfig {
-            derived_column: "initial".to_owned(),
-            expression: super::super::transform::TransformExpression::Substr {
-                column: "city".to_owned(),
-                start: 0,
-                length: 1,
-            },
-        }]
-    });
-    // Every task seals through the file-catalog sink under `dir`, as a writer
-    // started without `--iceberg-warehouse` does.
-    let sink = Arc::new(
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(
-                crate::iceberg_sink::IcebergSink::open_writer_warehouse(dir, None, "flaredb", None),
-            )
-        })
-        .expect("open the file-catalog sink"),
-    );
     let tasks = partitions
         .iter()
         .zip(&segments)
@@ -903,6 +905,9 @@ async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
     let star_tree = crate::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = crate::index_cache::InvertedIndexCache::new(1 << 20);
     let bloom = crate::index_cache::BloomFilterCache::new(1 << 20);
+    crate::committed_recovery::load_catalog_from_iceberg(&restarted_catalog, &live.sink)
+        .await
+        .unwrap();
     let failures = crate::committed_recovery::recover_committed_tables(
         dir.path(),
         &restarted_catalog,
@@ -1042,6 +1047,9 @@ async fn restarted_rows(
     let star_tree = crate::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = crate::index_cache::InvertedIndexCache::new(1 << 20);
     let bloom = crate::index_cache::BloomFilterCache::new(1 << 20);
+    crate::committed_recovery::load_catalog_from_iceberg(&catalog, sink)
+        .await
+        .unwrap();
     let failures = crate::committed_recovery::recover_committed_tables(
         dir,
         &catalog,
@@ -1215,7 +1223,9 @@ async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
             .capture_committed_snapshot("people")
             .await
             .unwrap()
-            .is_none(),
+            .expect("the table exists from its creation")
+            .data_files
+            .is_empty(),
         "nothing is committed while the flush is in flight and the load waits"
     );
     barrier.release.add_permits(1);

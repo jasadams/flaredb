@@ -74,6 +74,9 @@ async fn start(data_dir: &Path) -> Server {
     let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
     let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
+    rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
+        .await
+        .unwrap();
     let failures = recover_committed_tables(
         data_dir,
         &catalog,
@@ -260,15 +263,22 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     let data_dir = tmp.path().join("data");
     {
         let sink = common::local_warehouse_sink(&data_dir).await;
-        let mut catalog = Catalog::load(&data_dir).unwrap();
-        catalog
+        let mut local = Catalog::load(&data_dir).unwrap();
+        local
             .set_reader_policy(&common::harness_reader_policy())
             .unwrap();
-        catalog.create_table("accounts", schema()).unwrap();
-        catalog.set_upsert_config("accounts", upsert()).unwrap();
-        sink.prepare_upsert_table("accounts", &schema(), &upsert())
-            .await
-            .unwrap();
+        let catalog = std::sync::RwLock::new(local);
+        sink.create_table(
+            &catalog,
+            "accounts",
+            &schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(upsert()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         for (offset, rows) in [
             (10, vec![(1, "a1"), (2, "a2"), (3, "a3")]),
             (20, vec![(2, "b2"), (3, "b3"), (4, "a4")]),
@@ -285,9 +295,13 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
                 ),
             )
             .await;
-            catalog.add_segment("accounts", segment).unwrap();
+            catalog
+                .write()
+                .unwrap()
+                .add_segment("accounts", segment)
+                .unwrap();
         }
-        catalog.save().unwrap();
+        catalog.read().unwrap().save().unwrap();
     }
 
     // Streamed rows only, after the startup step.

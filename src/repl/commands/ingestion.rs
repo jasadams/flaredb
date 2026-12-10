@@ -10,7 +10,7 @@ use rust_olap::ingestion::config::IngestionConfig;
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
 
-pub fn handle_ingest(
+pub async fn handle_ingest(
     ctx: &SessionContext,
     args: &str,
     data_dir: &Path,
@@ -57,16 +57,14 @@ pub fn handle_ingest(
     let prepared =
         crate::recovery::preflight_ingestion_start(catalog, repl_state, table_name, &config)?;
     let restore_registrations = capture_table_registrations(ctx, repl_state, table_name)?;
-    let started = (|| -> Result<()> {
-        {
-            let mut cat = catalog
-                .write()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            cat.set_ingestion_config(table_name, config.clone())
-                .context("failed to save ingestion config to catalog")?;
-            cat.save()
-                .context("failed to save catalog after setting ingestion config")?;
-        }
+    let started = async {
+        repl_state
+            .iceberg_sink
+            .update_table_config(catalog, table_name, |settings| {
+                settings.ingestion = Some(config.clone());
+            })
+            .await
+            .context("failed to save ingestion config to Iceberg")?;
         if previous_runtime.is_none() {
             repl_state.ingestion_runtime = Some(Arc::clone(&prepared));
         }
@@ -75,7 +73,8 @@ pub fn handle_ingest(
             prepared.start()?;
         }
         Ok(())
-    })();
+    }
+    .await;
     if let Err(error) = started {
         // No dispatcher survives failed native preparation. Retire pending
         // contexts before restoring any registry they reference.
@@ -83,17 +82,13 @@ pub fn handle_ingest(
         repl_state.active_ingestions.remove(table_name);
         repl_state.ingestion_runtime = previous_runtime;
         let restored = restore_registrations();
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog rollback poisoned: {e}"))?;
-        if let Some(previous) = previous_config {
-            cat.set_ingestion_config(table_name, previous)?;
-        } else {
-            cat.clear_ingestion_config(table_name)?;
-        }
-        cat.save()
+        repl_state
+            .iceberg_sink
+            .update_table_config(catalog, table_name, |settings| {
+                settings.ingestion = previous_config;
+            })
+            .await
             .context("failed to restore ingestion configuration after refused startup")?;
-        drop(cat);
         restored.context("failed to restore table registrations after refused startup")?;
         return Err(error);
     }
@@ -243,15 +238,13 @@ pub async fn handle_stop(
             .clear();
     }
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.clear_ingestion_config(table_name)
-            .context("failed to clear ingestion config from catalog")?;
-        cat.save()
-            .context("failed to save catalog after clearing ingestion config")?;
-    }
+    repl_state
+        .iceberg_sink
+        .update_table_config(catalog, table_name, |settings| {
+            settings.ingestion = None;
+        })
+        .await
+        .context("failed to clear ingestion config in Iceberg")?;
 
     if repl_state.active_ingestions.is_empty()
         && let Some(runtime) = repl_state.ingestion_runtime.take()

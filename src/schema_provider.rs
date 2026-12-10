@@ -1582,16 +1582,19 @@ mod tests {
         let tmp = TempDir::new().expect("temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("load");
         catalog
-            .create_table_with_config(
+            .create_table_with_settings(
                 "upserts",
-                test_schema(),
-                None,
-                Some(crate::upsert::UpsertConfig {
-                    mode: crate::upsert::UpsertMode::Full,
-                    primary_key_columns: vec!["id".to_owned()],
-                    comparison_column: None,
-                    max_entries: None,
-                }),
+                &test_schema(),
+                crate::table_settings::TableSettings {
+                    star_tree: None,
+                    upsert: Some(crate::upsert::UpsertConfig {
+                        mode: crate::upsert::UpsertMode::Full,
+                        primary_key_columns: vec!["id".to_owned()],
+                        comparison_column: None,
+                        max_entries: None,
+                    }),
+                    ..Default::default()
+                },
             )
             .expect("create upsert table");
         catalog

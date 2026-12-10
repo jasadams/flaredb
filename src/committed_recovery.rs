@@ -1,4 +1,7 @@
-//! The startup step that makes Iceberg the source of every table's sealed data.
+//! The startup step that makes Iceberg the source of every table.
+//!
+//! First the in-memory catalog is made to hold exactly the tables Iceberg holds,
+//! each with the schema and settings its Iceberg table declares.
 //!
 //! Before any query is served, each table's in-memory segment list is rebuilt
 //! from the Iceberg snapshot the writer's sink holds: one entry per committed
@@ -7,6 +10,7 @@
 //! segment list on disk except the index hashes of an entry that still describes
 //! the same committed file.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -51,6 +55,52 @@ struct TableInputs {
     existing: Vec<SegmentMetadata>,
     upsert: Option<UpsertConfig>,
     bloom: Option<Vec<BloomFilterColumnConfig>>,
+}
+
+/// Make the in-memory catalog hold exactly the tables Iceberg holds.
+///
+/// Each table gets the schema and settings its Iceberg table declares. A table
+/// the catalog file holds that Iceberg does not is dropped
+/// from memory, one line each naming it. A table whose definition cannot be read
+/// is not installed and is returned in the failures.
+///
+/// # Errors
+/// Iceberg cannot be listed or the catalog lock is poisoned.
+pub async fn load_catalog_from_iceberg(
+    catalog: &RwLock<Catalog>,
+    sink: &IcebergSink,
+) -> Result<Vec<TableRecoveryFailure>> {
+    let names = sink.list_owned_tables().await?;
+    let mut failures = Vec::new();
+    let mut installed = HashSet::new();
+    for name in &names {
+        let loaded = async {
+            let (schema, settings) = sink.table_definition(name).await?;
+            catalog
+                .write()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+                .install_iceberg_table(name, schema, settings)
+        }
+        .await;
+        match loaded {
+            Ok(()) => {
+                installed.insert(name.clone());
+            }
+            Err(error) => failures.push(TableRecoveryFailure {
+                table: name.clone(),
+                error,
+            }),
+        }
+    }
+    let held: HashSet<String> = names.into_iter().collect();
+    let removed = catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+        .retain_tables(&installed)?;
+    for name in removed.iter().filter(|name| !held.contains(*name)) {
+        eprintln!("Table '{name}' is in the catalog file but not in Iceberg, so it is not loaded");
+    }
+    Ok(failures)
 }
 
 /// Rebuild every table's committed state from Iceberg.
@@ -100,7 +150,7 @@ async fn recover_table(
 ) -> Result<()> {
     let committed = targets.sink.capture_committed_snapshot(table).await?;
     let files: &[CommittedDataFile] = committed.as_ref().map_or(&[], |view| &view.data_files);
-    let inputs = table_inputs(catalog, table, committed.as_ref())?;
+    let inputs = table_inputs(catalog, table)?;
 
     let table_dir = data_dir.join("tables").join(table);
     let mut segments = Vec::with_capacity(files.len());
@@ -133,31 +183,21 @@ async fn recover_table(
         install_upsert_state(targets, table, upsert, committed.as_ref(), files).await?;
     }
 
-    let mut catalog = catalog
+    catalog
         .write()
-        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-    if let Some(upsert) = inputs.upsert {
-        catalog.set_upsert_config(table, upsert)?;
-    }
-    catalog.replace_segments(table, segments)
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+        .replace_segments(table, segments)
 }
 
 /// What the catalog holds for `table`, read under one short lock.
-fn table_inputs(
-    catalog: &Arc<RwLock<Catalog>>,
-    table: &str,
-    committed: Option<&CommittedSnapshot>,
-) -> Result<TableInputs> {
+fn table_inputs(catalog: &Arc<RwLock<Catalog>>, table: &str) -> Result<TableInputs> {
     let catalog = catalog
         .read()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
     let metadata = catalog.get_table(table).context("recovery table missing")?;
     let inputs = TableInputs {
         existing: metadata.segments().to_vec(),
-        upsert: metadata
-            .upsert_config()
-            .cloned()
-            .or_else(|| committed.and_then(|view| view.upsert_config.clone())),
+        upsert: metadata.upsert_config().cloned(),
         bloom: metadata.bloom_filter_columns().map(<[_]>::to_vec),
     };
     drop(catalog);

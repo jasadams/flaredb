@@ -1,9 +1,10 @@
-//! A restart builds every table's segments from Iceberg alone (FLA-231).
+//! A restart builds every table, its configuration and its segments from Iceberg
+//! alone (FLA-231, FLA-233).
 //!
 //! Each test seals segments through the production seal function over a file
-//! catalog, drops every in-memory object, deletes what `catalog.json` says about
-//! segments, reopens the data directory and runs the startup step. No Kafka and
-//! no containers are involved.
+//! catalog, drops every in-memory object, deletes what `catalog.json` says,
+//! reopens the data directory and runs the startup step. No Kafka and no
+//! containers are involved.
 
 mod common;
 
@@ -15,11 +16,14 @@ use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use rust_olap::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
-use rust_olap::committed_recovery::{RecoveryTargets, recover_committed_tables};
+use rust_olap::committed_recovery::{
+    RecoveryTargets, load_catalog_from_iceberg, recover_committed_tables,
+};
 use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
@@ -122,18 +126,31 @@ async fn seal(recorded: usize) -> Sealed {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let sink = common::local_warehouse_sink(&data_dir).await;
-    let mut catalog = Catalog::load(&data_dir).unwrap();
-    catalog.create_table("sales", sales_schema()).unwrap();
-    catalog.set_star_tree_config("sales", star_tree()).unwrap();
-    catalog
-        .set_inverted_index_columns("sales", inverted())
-        .unwrap();
-    catalog.set_bloom_filter_columns("sales", bloom()).unwrap();
-    catalog.create_table("accounts", accounts_schema()).unwrap();
-    catalog.set_upsert_config("accounts", upsert()).unwrap();
-    sink.prepare_upsert_table("accounts", &accounts_schema(), &upsert())
-        .await
-        .unwrap();
+    let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+    sink.create_table(
+        &catalog,
+        "sales",
+        &sales_schema(),
+        TableSettings {
+            star_tree: Some(star_tree()),
+            inverted_columns: Some(inverted()),
+            bloom_columns: Some(bloom()),
+            ..TableSettings::default()
+        },
+    )
+    .await
+    .unwrap();
+    sink.create_table(
+        &catalog,
+        "accounts",
+        &accounts_schema(),
+        TableSettings {
+            upsert: Some(upsert()),
+            ..TableSettings::default()
+        },
+    )
+    .await
+    .unwrap();
 
     let star = star_tree();
     let inverted = inverted();
@@ -189,12 +206,14 @@ async fn seal(recorded: usize) -> Sealed {
             .await,
         );
     }
+    let mut catalog = catalog.write().unwrap();
     for (table, segments) in [("sales", &sales), ("accounts", &accounts)] {
         for segment in segments.iter().take(recorded) {
             catalog.add_segment(table, segment.clone()).unwrap();
         }
     }
     catalog.save().unwrap();
+    drop(catalog);
     Sealed { tmp, sales }
 }
 
@@ -235,6 +254,8 @@ async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
     let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).unwrap()));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
+    let definitions = load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
+    assert!(definitions.is_empty(), "{definitions:?}");
     let failures = recover_committed_tables(
         data_dir,
         &catalog,
@@ -274,7 +295,7 @@ fn erase_catalog_segments(data_dir: &Path) {
 /// The queries a restarted server answers, behind the production session over the
 /// startup step's registries, with the indexes the restart queues rebuilt.
 async fn serve(restarted: &Restarted, data_dir: &Path, tmp: TempDir) -> OptimizationTestHarness {
-    let indexed = index_recovery(&restarted.catalog, data_dir).await;
+    let indexed = index_recovery(&restarted.catalog, data_dir, "sales").await;
     assert!(
         indexed > 0,
         "the restart queues the star-tree and inverted rebuilds"
@@ -303,10 +324,14 @@ async fn serve(restarted: &Restarted, data_dir: &Path, tmp: TempDir) -> Optimiza
 /// What `recover_indexes` does after the startup step: queue a star-tree and an
 /// inverted-index build for each segment of an indexed table that lacks one, and
 /// wait for them. Returns how many jobs ran.
-async fn index_recovery(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> usize {
+async fn index_recovery(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    table_name: &str,
+) -> usize {
     let jobs: Vec<IndexJob> = {
         let cat = catalog.read().unwrap();
-        let table = cat.get_table("sales").unwrap();
+        let table = cat.get_table(table_name).unwrap();
         let star = table.star_tree_config().unwrap().clone();
         let columns = table.inverted_index_columns().unwrap().to_vec();
         table
@@ -316,7 +341,7 @@ async fn index_recovery(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> usiz
                 let mut jobs = Vec::new();
                 if segment.index_config_hash.is_none() {
                     jobs.push(IndexJob {
-                        table_name: "sales".to_owned(),
+                        table_name: table_name.to_owned(),
                         segment_id: segment.id.clone(),
                         action: IndexAction::StarTree {
                             config: star.clone(),
@@ -326,7 +351,7 @@ async fn index_recovery(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> usiz
                 }
                 if segment.inverted_index_hash.is_none() {
                     jobs.push(IndexJob {
-                        table_name: "sales".to_owned(),
+                        table_name: table_name.to_owned(),
                         segment_id: segment.id.clone(),
                         action: IndexAction::InvertedIndex {
                             config_hash: rust_olap::catalog::compute_inverted_index_hash(&columns),
@@ -550,18 +575,18 @@ async fn a_found_segment_records_only_the_bloom_filters_its_file_carries() {
     let data_dir = sealed.data_dir();
     {
         // The table is now configured for a column the sealed files have no filter on.
-        let mut catalog = Catalog::load(&data_dir).unwrap();
-        catalog
-            .set_bloom_filter_columns(
-                "sales",
-                vec![BloomFilterColumnConfig {
-                    column: "country".to_owned(),
-                    fpp: 0.01,
-                    ndv: None,
-                }],
-            )
-            .unwrap();
-        catalog.save().unwrap();
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+        load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
+        sink.update_table_config(&catalog, "sales", |s| {
+            s.bloom_columns = Some(vec![BloomFilterColumnConfig {
+                column: "country".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            }]);
+        })
+        .await
+        .unwrap();
     }
     let restarted = restart(&data_dir).await;
     let catalog = restarted.catalog.read().unwrap();
@@ -581,6 +606,21 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
     let source = tmp.path().join("accounts.csv");
     std::fs::write(&source, "id,name\n1,l1\n2,l2\n").unwrap();
     let sink = common::local_warehouse_sink(&data_dir).await;
+    let (schema, _) = rust_olap::segment::read_source_batches(&source, None)
+        .await
+        .unwrap();
+    let setup = RwLock::new(Catalog::load(&data_dir).unwrap());
+    sink.create_table(
+        &setup,
+        "accounts",
+        &schema,
+        TableSettings {
+            upsert: Some(upsert()),
+            ..TableSettings::default()
+        },
+    )
+    .await
+    .unwrap();
     let (schema, loaded) = common::seal_test_segment(
         &sink,
         &data_dir,
@@ -619,11 +659,7 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
         );
     }
     {
-        let mut catalog = Catalog::load(&data_dir).unwrap();
-        catalog
-            .create_table("accounts", Arc::clone(&schema))
-            .unwrap();
-        catalog.set_upsert_config("accounts", upsert()).unwrap();
+        let mut catalog = setup.write().unwrap();
         catalog.add_segment("accounts", loaded.clone()).unwrap();
         for segment in &streamed {
             catalog.add_segment("accounts", segment.clone()).unwrap();
@@ -762,4 +798,516 @@ async fn an_entry_for_another_file_is_reset_and_its_old_sidecars_retired() {
     harness
         .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
         .await;
+}
+
+// ---------------------------------------------------------------------------
+// FLA-233: table configuration lives in Iceberg table properties
+// ---------------------------------------------------------------------------
+
+fn metrics_base_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("country", DataType::Utf8, false),
+        Field::new("code", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None),
+            false,
+        ),
+    ])
+}
+
+fn initial_transform(length: usize) -> Vec<rust_olap::ingestion::transform::TransformConfig> {
+    vec![rust_olap::ingestion::transform::TransformConfig {
+        derived_column: "initial".to_owned(),
+        expression: rust_olap::ingestion::transform::TransformExpression::Substr {
+            column: "country".to_owned(),
+            start: 0,
+            length,
+        },
+    }]
+}
+
+fn metrics_ingestion(topic: &str, rows: usize) -> rust_olap::ingestion::config::IngestionConfig {
+    let mut config = rust_olap::ingestion::config::IngestionConfig::new(
+        "broker:9092".to_owned(),
+        topic.to_owned(),
+        "metrics".to_owned(),
+        format!("group-{topic}"),
+    );
+    config.max_rows_per_segment = rows;
+    config.max_segment_duration = Some(Duration::from_secs(90));
+    config.max_segment_bytes = Some(4 * 1024 * 1024);
+    config
+}
+
+/// The table `.table` creates from a config file that sets every setting but
+/// upsert, which star-tree excludes.
+fn metrics_settings() -> TableSettings {
+    TableSettings {
+        star_tree: Some(star_tree()),
+        upsert: None,
+        inverted_columns: Some(vec!["country".to_owned()]),
+        bloom_columns: Some(bloom()),
+        range_columns: Some(vec!["amount".to_owned()]),
+        sorted_column: Some("amount".to_owned()),
+        no_dictionary_columns: Some(vec!["code".to_owned()]),
+        transforms: Some(initial_transform(1)),
+        ingestion: Some(metrics_ingestion("events", 1000)),
+    }
+}
+
+fn metrics_batch(rows: &[(&str, &str, i64, i64)]) -> RecordBatch {
+    let base = metrics_base_schema();
+    let full = rust_olap::catalog::runtime_schema("metrics", &base, &metrics_settings()).unwrap();
+    RecordBatch::try_new(
+        full,
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(
+                datafusion::arrow::array::TimestampMillisecondArray::from_iter_values(
+                    rows.iter().map(|r| r.3),
+                ),
+            ),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| &r.0[..1]),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+/// Every setting is written at creation, changed once through the one write
+/// API, and then a restart that has no `catalog.json` at all rebuilds the table,
+/// its schema (derived column and millisecond timestamps included) and every
+/// setting from Iceberg, and serves a covered `GROUP BY` from the star-tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+    sink.create_table(
+        &catalog,
+        "metrics",
+        &metrics_base_schema(),
+        metrics_settings(),
+    )
+    .await
+    .unwrap();
+    // The Iceberg table exists, with every setting as a property, before any seal.
+    let (declared_schema, created) = sink.table_definition("metrics").await.unwrap();
+    assert_eq!(
+        created.to_properties().unwrap(),
+        metrics_settings().to_properties().unwrap()
+    );
+    assert_eq!(
+        declared_schema.field_with_name("ts").unwrap().data_type(),
+        &DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None),
+        "the declared millisecond precision is kept"
+    );
+    assert!(declared_schema.field_with_name("initial").is_ok());
+
+    let star = star_tree();
+    let inverted = vec!["country".to_owned()];
+    for (offset, rows) in [
+        (10, vec![("US", "aaa", 10, 1_000), ("US", "bbb", 20, 2_000)]),
+        (20, vec![("DE", "ccc", 30, 3_000), ("FR", "ddd", 40, 4_000)]),
+    ] {
+        let segment = seal_with(
+            &sink,
+            SealSpec::new(
+                &data_dir,
+                "metrics",
+                metrics_batch(&rows).schema(),
+                vec![metrics_batch(&rows)],
+                0,
+                offset,
+            )
+            .indexes(SealIndexConfig {
+                star_tree: Some(&star),
+                inverted_index_columns: Some(&inverted),
+                range_index_columns: None,
+            }),
+        )
+        .await;
+        catalog
+            .write()
+            .unwrap()
+            .add_segment("metrics", segment)
+            .unwrap();
+    }
+
+    // Each setting changes once.
+    let mut changed_star = star_tree();
+    changed_star.max_leaf_records = 3;
+    let changes: Vec<Box<dyn FnOnce(&mut TableSettings) + Send>> = vec![
+        Box::new(|s| s.inverted_columns = Some(vec!["country".to_owned(), "code".to_owned()])),
+        Box::new(|s| {
+            s.bloom_columns = Some(vec![BloomFilterColumnConfig {
+                column: "country".to_owned(),
+                fpp: 0.05,
+                ndv: Some(10),
+            }]);
+        }),
+        Box::new(|s| s.range_columns = None),
+        Box::new(|s| s.sorted_column = Some("country".to_owned())),
+        Box::new(|s| s.no_dictionary_columns = Some(vec!["country".to_owned()])),
+        Box::new(move |s| s.star_tree = Some(changed_star)),
+        Box::new(|s| s.transforms = Some(initial_transform(2))),
+        Box::new(|s| s.ingestion = Some(metrics_ingestion("events-v2", 2000))),
+    ];
+    let mut expected = metrics_settings();
+    for change in changes {
+        sink.update_table_config(&catalog, "metrics", change)
+            .await
+            .unwrap();
+        expected = catalog
+            .read()
+            .unwrap()
+            .get_table("metrics")
+            .unwrap()
+            .settings()
+            .clone();
+    }
+    assert_eq!(
+        expected.ingestion.as_ref().map(|i| i.topic.as_str()),
+        Some("events-v2")
+    );
+    assert_eq!(expected.star_tree.as_ref().unwrap().max_leaf_records, 3);
+    let expected_schema = Arc::clone(
+        catalog
+            .read()
+            .unwrap()
+            .get_table("metrics")
+            .unwrap()
+            .schema(),
+    );
+    catalog.read().unwrap().save().unwrap();
+    drop(catalog);
+    drop(sink);
+
+    // The restart has no catalog file: Iceberg is all there is.
+    std::fs::remove_file(data_dir.join("catalog.json")).unwrap();
+    let restarted = restart(&data_dir).await;
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let table = catalog.get_table("metrics").unwrap();
+        assert_eq!(
+            table.settings().to_properties().unwrap(),
+            expected.to_properties().unwrap(),
+            "every setting matches"
+        );
+        assert_eq!(table.schema().fields(), expected_schema.fields());
+        assert_eq!(table.segments().len(), 2);
+    }
+    let indexed = index_recovery(&restarted.catalog, &data_dir, "metrics").await;
+    assert!(indexed > 0, "the indexes are rebuilt for the rebuilt table");
+    let (ctx, inverted_cache, _providers) = common::create_test_session_with_bitmaps(
+        &restarted.catalog,
+        &data_dir,
+        None,
+        None,
+        None,
+        Arc::clone(&restarted.sink),
+        Arc::clone(&restarted.bitmaps),
+    );
+    let harness = OptimizationTestHarness {
+        ctx,
+        managed: false,
+        catalog: Arc::clone(&restarted.catalog),
+        mutable_provider: None,
+        mutable_segment: None,
+        inverted_cache,
+        bitmaps: Arc::clone(&restarted.bitmaps),
+        tmp_dir: tmp,
+    };
+    harness
+        .assert_uses_index("SELECT country, SUM(amount) FROM metrics GROUP BY country")
+        .await;
+    assert_eq!(
+        rows(
+            &harness,
+            "SELECT country, SUM(amount) FROM metrics GROUP BY country ORDER BY country"
+        )
+        .await,
+        ["DE,30", "FR,40", "US,30"]
+    );
+}
+
+/// A change that is not valid commits nothing: not an Iceberg snapshot of the
+/// properties, and not a change in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_change_is_rejected_and_commits_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+    sink.create_table(
+        &catalog,
+        "accounts",
+        &accounts_schema(),
+        TableSettings {
+            upsert: Some(upsert()),
+            ..TableSettings::default()
+        },
+    )
+    .await
+    .unwrap();
+    sink.create_table(
+        &catalog,
+        "metrics",
+        &metrics_base_schema(),
+        metrics_settings(),
+    )
+    .await
+    .unwrap();
+    let located = |table: &'static str| {
+        let sink = &sink;
+        async move {
+            sink.load_owned_table(table)
+                .await
+                .unwrap()
+                .metadata_location()
+                .map(str::to_owned)
+        }
+    };
+    let before_accounts = (
+        located("accounts").await,
+        catalog
+            .read()
+            .unwrap()
+            .get_table("accounts")
+            .unwrap()
+            .settings()
+            .to_properties()
+            .unwrap(),
+    );
+    let before_metrics = located("metrics").await;
+
+    // Star-tree on an upsert table.
+    let error = sink
+        .update_table_config(&catalog, "accounts", |s| s.star_tree = Some(star_tree()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("mutually exclusive"),
+        "{error:#}"
+    );
+    // A column the table does not have.
+    assert!(
+        sink.update_table_config(&catalog, "metrics", |s| {
+            s.inverted_columns = Some(vec!["absent".to_owned()]);
+        })
+        .await
+        .is_err()
+    );
+    // A range index on a column that is not Int64.
+    assert!(
+        sink.update_table_config(&catalog, "metrics", |s| {
+            s.range_columns = Some(vec!["country".to_owned()]);
+        })
+        .await
+        .is_err()
+    );
+    // Transforms that would change the table's columns.
+    let error = sink
+        .update_table_config(&catalog, "metrics", |s| {
+            s.transforms = Some(vec![rust_olap::ingestion::transform::TransformConfig {
+                derived_column: "another".to_owned(),
+                expression: rust_olap::ingestion::transform::TransformExpression::Substr {
+                    column: "country".to_owned(),
+                    start: 0,
+                    length: 1,
+                },
+            }]);
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("columns"), "{error:#}");
+    // The unknown table.
+    assert!(
+        sink.update_table_config(&catalog, "absent", |s| s.sorted_column = None)
+            .await
+            .is_err()
+    );
+
+    assert_eq!(
+        located("accounts").await,
+        before_accounts.0,
+        "no Iceberg commit"
+    );
+    assert_eq!(
+        located("metrics").await,
+        before_metrics,
+        "no Iceberg commit"
+    );
+    assert_eq!(
+        catalog
+            .read()
+            .unwrap()
+            .get_table("accounts")
+            .unwrap()
+            .settings()
+            .to_properties()
+            .unwrap(),
+        before_accounts.1,
+        "nothing changed in memory"
+    );
+
+    // A change that alters no property commits nothing either.
+    sink.update_table_config(&catalog, "metrics", |s| {
+        s.sorted_column = Some("amount".to_owned())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        located("metrics").await,
+        before_metrics,
+        "no property changed"
+    );
+}
+
+/// A table created and never loaded exists after a restart, with its settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_that_was_created_and_never_loaded_exists_after_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    {
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let catalog = RwLock::new(Catalog::load(&data_dir).unwrap());
+        sink.create_table(
+            &catalog,
+            "accounts",
+            &accounts_schema(),
+            TableSettings {
+                upsert: Some(upsert()),
+                ..TableSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        !data_dir.join("catalog.json").exists(),
+        "nothing local was written"
+    );
+    let restarted = restart(&data_dir).await;
+    let catalog = restarted.catalog.read().unwrap();
+    let table = catalog.get_table("accounts").expect("the table exists");
+    assert!(table.segments().is_empty());
+    assert_eq!(table.upsert_config(), Some(&upsert()));
+    assert_eq!(table.schema().fields(), accounts_schema().fields());
+}
+
+/// What `catalog.json` says about a table's configuration is not read, and a
+/// table it holds that Iceberg does not is not loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalog_file_neither_configures_a_table_nor_keeps_one_alive() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let local = RwLock::new(Catalog::load(&data_dir).unwrap());
+    sink.create_table(&local, "sales", &sales_schema(), TableSettings::default())
+        .await
+        .unwrap();
+    {
+        // The file says the table has a star-tree, and holds a table of its own.
+        let mut file = local.write().unwrap();
+        file.apply_config("sales", |s| s.star_tree = Some(star_tree()))
+            .unwrap();
+        file.create_table("only_in_the_file", accounts_schema())
+            .unwrap();
+        file.save().unwrap();
+    }
+    drop(local);
+    drop(sink);
+
+    let restarted = restart(&data_dir).await;
+    let catalog = restarted.catalog.read().unwrap();
+    assert!(
+        catalog
+            .get_table("sales")
+            .unwrap()
+            .star_tree_config()
+            .is_none(),
+        "Iceberg says no star-tree"
+    );
+    assert!(catalog.get_table("only_in_the_file").is_none());
+    assert_eq!(catalog.list_tables(), ["sales"]);
+}
+
+fn write_parquet(path: &Path, rows: &[(&str, i64)]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+        ],
+    )
+    .unwrap();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None)
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// DataFusion reads Parquet strings as `Utf8View`. A table created by the first
+/// `.load` keeps exactly that schema across a restart, so the next `.load` of the
+/// same kind of file is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let (first, second) = (tmp.path().join("a.parquet"), tmp.path().join("b.parquet"));
+    write_parquet(&first, &[("a", 1), ("b", 2)]);
+    write_parquet(&second, &[("c", 3)]);
+    let (loaded_schema, _) = rust_olap::segment::read_source_batches(&first, None)
+        .await
+        .unwrap();
+    {
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+        rust_olap::file_load::load_file(
+            &catalog,
+            &data_dir,
+            &first,
+            "t",
+            &sink,
+            &rust_olap::file_load::LoadRegistries::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let restarted = restart(&data_dir).await;
+    assert_eq!(
+        restarted
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("t")
+            .unwrap()
+            .schema()
+            .fields(),
+        loaded_schema.fields(),
+        "the schema the first load declared is the schema after the restart"
+    );
+    let loaded = rust_olap::file_load::load_file(
+        &restarted.catalog,
+        &data_dir,
+        &second,
+        "t",
+        &restarted.sink,
+        &rust_olap::file_load::LoadRegistries::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded, 1);
 }

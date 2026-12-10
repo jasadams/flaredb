@@ -10,8 +10,9 @@
 //!
 //! - **write** (`ms → µs`): normalize the schema + cast the batches so Iceberg
 //!   stores standard µs (lossless ×1000); record each downgraded column's
-//!   original unit in the [`PROP_TS_UNITS`](crate::iceberg_sink::PROP_TS_UNITS)
-//!   table property.
+//!   whole declared schema in the
+//!   [`PROP_DECLARED_SCHEMA`](crate::iceberg_sink::PROP_DECLARED_SCHEMA) table
+//!   property.
 //! - **read** (`µs → ms`): reconstruct the declared schema from that property and
 //!   cast cold batches back, so `SELECT *` / aggregation stay ms-visible on the
 //!   writer AND a reader with no local config.
@@ -21,9 +22,9 @@
 //! The same boundary bridges the scalar types Iceberg does not store as declared:
 //! `Int8`/`Int16`/`UInt8`/`UInt16` are stored as `int`, `UInt32` as `long`,
 //! `UInt64` as `decimal(20,0)` and `Date64` as `date`, each the nearest lossless
-//! Iceberg type. The declared Arrow type of every such column is recorded in the
-//! [`PROP_ARROW_TYPES`](crate::iceberg_sink::PROP_ARROW_TYPES) table property, so
-//! reads return the declared type.
+//! Iceberg type. Types that come back from Iceberg differently (`Utf8View`,
+//! `LargeUtf8`, binary views, a timestamp timezone, list item names) are restored
+//! the same way: the one property records the declared type of every column.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,46 +40,18 @@ const UINT64_DECIMAL_PRECISION: u8 = 20;
 /// The single timestamp precision Iceberg uses for FlareDB-downgraded columns.
 const ICEBERG_TS_UNIT: TimeUnit = TimeUnit::Microsecond;
 
-/// Render a [`TimeUnit`] for the `flaredb.ts_units` property.
-const fn unit_str(unit: TimeUnit) -> &'static str {
-    match unit {
-        TimeUnit::Second => "s",
-        TimeUnit::Millisecond => "ms",
-        TimeUnit::Microsecond => "us",
-        TimeUnit::Nanosecond => "ns",
-    }
-}
-
-/// Parse a `flaredb.ts_units` unit token back to a [`TimeUnit`].
-fn parse_unit(token: &str) -> Option<TimeUnit> {
-    match token {
-        "s" => Some(TimeUnit::Second),
-        "ms" => Some(TimeUnit::Millisecond),
-        "us" => Some(TimeUnit::Microsecond),
-        "ns" => Some(TimeUnit::Nanosecond),
-        _ => None,
-    }
-}
-
 /// Normalize an Arrow schema for the Iceberg copy.
 ///
 /// Rewrites every timestamp column whose unit Iceberg cannot store (ms / second)
-/// to µs, preserving name, nullability, timezone, and field metadata. Returns the
-/// normalized schema and the list of `(column, original_unit)` overrides (empty
-/// when nothing was downgraded).
+/// to µs, preserving name, nullability, timezone, and field metadata.
 #[must_use]
-pub fn normalize_arrow_schema_for_iceberg(
-    schema: &ArrowSchema,
-) -> (ArrowSchema, Vec<(String, TimeUnit)>) {
-    let mut overrides = Vec::new();
+pub fn normalize_arrow_schema_for_iceberg(schema: &ArrowSchema) -> ArrowSchema {
     let fields: Vec<Arc<Field>> = schema
         .fields()
         .iter()
         .map(|f| {
-            if let DataType::Timestamp(unit, tz) = f.data_type()
-                && matches!(unit, TimeUnit::Millisecond | TimeUnit::Second)
+            if let DataType::Timestamp(TimeUnit::Millisecond | TimeUnit::Second, tz) = f.data_type()
             {
-                overrides.push((f.name().clone(), *unit));
                 return Arc::new(
                     Field::new(
                         f.name(),
@@ -91,10 +64,7 @@ pub fn normalize_arrow_schema_for_iceberg(
             f.clone()
         })
         .collect();
-    (
-        ArrowSchema::new(fields).with_metadata(schema.metadata().clone()),
-        overrides,
-    )
+    ArrowSchema::new(fields).with_metadata(schema.metadata().clone())
 }
 
 /// The Iceberg storage type for a declared type Iceberg does not store as
@@ -111,23 +81,16 @@ const fn iceberg_storage_type(declared: &DataType) -> Option<DataType> {
     }
 }
 
-/// Normalize the scalar types Iceberg stores differently (see the module docs).
-///
-/// Returns the schema with each such column rewritten to its Iceberg storage
-/// type (name, nullability and metadata kept) and the `(column, declared type)`
-/// list to record in the `flaredb.arrow_types` property (empty when nothing was
-/// rewritten).
+/// Normalize the scalar types Iceberg stores differently (see the module docs):
+/// each such column is rewritten to its Iceberg storage type, name, nullability
+/// and metadata kept.
 #[must_use]
-pub fn normalize_scalar_types_for_iceberg(
-    schema: &ArrowSchema,
-) -> (ArrowSchema, Vec<(String, DataType)>) {
-    let mut overrides = Vec::new();
+pub fn normalize_scalar_types_for_iceberg(schema: &ArrowSchema) -> ArrowSchema {
     let fields: Vec<Arc<Field>> = schema
         .fields()
         .iter()
         .map(|f| {
             if let Some(storage) = iceberg_storage_type(f.data_type()) {
-                overrides.push((f.name().clone(), f.data_type().clone()));
                 return Arc::new(
                     Field::new(f.name(), storage, f.is_nullable())
                         .with_metadata(f.metadata().clone()),
@@ -136,146 +99,107 @@ pub fn normalize_scalar_types_for_iceberg(
             f.clone()
         })
         .collect();
-    (
-        ArrowSchema::new(fields).with_metadata(schema.metadata().clone()),
-        overrides,
-    )
+    ArrowSchema::new(fields).with_metadata(schema.metadata().clone())
 }
 
-/// The declared types [`encode_arrow_types`] can record: exactly the types
-/// [`iceberg_storage_type`] rewrites.
-fn parse_declared_type(token: &str) -> Option<DataType> {
-    match token {
-        "Int8" => Some(DataType::Int8),
-        "Int16" => Some(DataType::Int16),
-        "UInt8" => Some(DataType::UInt8),
-        "UInt16" => Some(DataType::UInt16),
-        "UInt32" => Some(DataType::UInt32),
-        "UInt64" => Some(DataType::UInt64),
-        "Date64" => Some(DataType::Date64),
-        _ => None,
-    }
+/// Encode a declared schema for the `flaredb.declared_schema` table property: the
+/// Arrow IPC schema message, hex encoded, so every type round-trips exactly.
+///
+/// # Errors
+/// The schema cannot be written as IPC.
+pub fn encode_declared_schema(schema: &ArrowSchema) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut bytes, schema)
+        .context("write the declared schema")?;
+    writer.finish().context("finish the declared schema")?;
+    drop(writer);
+    Ok(bytes.iter().fold(String::new(), |mut out, byte| {
+        use std::fmt::Write;
+        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+        out
+    }))
 }
 
-/// Encode declared-type overrides for the `flaredb.arrow_types` table property
-/// (`col=Type` comma list, e.g. `region=Int16,huge=UInt64`).
-#[must_use]
-pub fn encode_arrow_types(overrides: &[(String, DataType)]) -> String {
-    overrides
-        .iter()
-        .map(|(col, declared)| format!("{col}={declared}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// Decode a `flaredb.arrow_types` property into a `column → declared type` map.
-/// Malformed entries are skipped (the property is FlareDB-written).
-#[must_use]
-pub fn decode_arrow_types(encoded: &str) -> HashMap<String, DataType> {
-    encoded
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .filter_map(|entry| {
-            let (col, declared) = entry.rsplit_once('=')?;
-            Some((col.to_owned(), parse_declared_type(declared)?))
-        })
-        .collect()
+fn decode_declared_schema(encoded: &str) -> Result<ArrowSchema> {
+    anyhow::ensure!(
+        encoded.len().is_multiple_of(2),
+        "declared schema has an odd length"
+    );
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16))
+        .collect::<std::result::Result<Vec<u8>, _>>()
+        .context("declared schema is not hex")?;
+    let reader =
+        datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+            .context("read the declared schema")?;
+    Ok(reader.schema().as_ref().clone())
 }
 
 /// Reconstruct `FlareDB`'s declared schema from an Iceberg-derived schema.
 ///
-/// Uses the table's properties: restores timestamp units (`flaredb.ts_units`)
-/// and the declared scalar types (`flaredb.arrow_types`). Every other column
-/// passes through unchanged.
-#[must_use]
+/// A table `FlareDB` created records its declared schema in the
+/// `flaredb.declared_schema` property; every column then has exactly the declared
+/// type, nested types included, with the field metadata (Iceberg field ids) of the
+/// Iceberg-derived field.
+///
+/// # Errors
+/// The property is missing (a table created before it existed must be recreated:
+/// Iceberg alone would hand back other types), does not decode, or describes
+/// other columns than the table has.
 pub fn declared_schema<S: std::hash::BuildHasher>(
     schema: &ArrowSchema,
     properties: &HashMap<String, String, S>,
-) -> ArrowSchema {
-    let with_units = properties
-        .get(crate::iceberg_sink::PROP_TS_UNITS)
-        .map_or_else(
-            || schema.clone(),
-            |units| denormalize_arrow_schema(schema, units),
+) -> Result<ArrowSchema> {
+    let Some(encoded) = properties.get(crate::iceberg_sink::PROP_DECLARED_SCHEMA) else {
+        anyhow::bail!(
+            "the table was created before {}; recreate it",
+            crate::iceberg_sink::PROP_DECLARED_SCHEMA
         );
-    let Some(encoded) = properties.get(crate::iceberg_sink::PROP_ARROW_TYPES) else {
-        return with_units;
     };
-    let types = decode_arrow_types(encoded);
-    let fields: Vec<Arc<Field>> = with_units
+    let declared = decode_declared_schema(encoded)?;
+    anyhow::ensure!(
+        declared.fields().len() == schema.fields().len(),
+        "the declared schema has {} columns, the table {}",
+        declared.fields().len(),
+        schema.fields().len()
+    );
+    let fields = declared
         .fields()
         .iter()
-        .map(|f| {
-            types.get(f.name()).map_or_else(
-                || f.clone(),
-                |declared| {
-                    Arc::new(
-                        Field::new(f.name(), declared.clone(), f.is_nullable())
-                            .with_metadata(f.metadata().clone()),
-                    )
-                },
-            )
+        .zip(schema.fields())
+        .map(|(declared, stored)| {
+            anyhow::ensure!(
+                declared.name() == stored.name(),
+                "the declared column '{}' is the table's '{}'",
+                declared.name(),
+                stored.name()
+            );
+            Ok(Arc::new(
+                declared
+                    .as_ref()
+                    .clone()
+                    .with_metadata(stored.metadata().clone()),
+            ))
         })
-        .collect();
-    ArrowSchema::new(fields).with_metadata(with_units.metadata().clone())
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ArrowSchema::new(fields).with_metadata(schema.metadata().clone()))
 }
 
-/// Encode timestamp-unit overrides for the `flaredb.ts_units` table property
-/// (`col=unit` comma list, e.g. `event_time=ms,start_time=ms`).
-#[must_use]
-pub fn encode_ts_units(overrides: &[(String, TimeUnit)]) -> String {
-    overrides
-        .iter()
-        .map(|(col, unit)| format!("{col}={}", unit_str(*unit)))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// Decode a `flaredb.ts_units` property into a `column → original unit` map.
-/// Malformed entries are skipped (defensive; the property is FlareDB-written).
-#[must_use]
-pub fn decode_ts_units(encoded: &str) -> HashMap<String, TimeUnit> {
-    encoded
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .filter_map(|entry| {
-            let (col, unit) = entry.rsplit_once('=')?;
-            Some((col.to_owned(), parse_unit(unit)?))
-        })
-        .collect()
-}
-
-/// Reconstruct `FlareDB`'s declared schema from an Iceberg-derived (µs) schema.
+/// [`declared_schema`] for a table that may not be `FlareDB`'s own: a foreign
+/// Iceberg table has no recorded schema and is returned as Iceberg declares it.
 ///
-/// Using the `flaredb.ts_units` property, each recorded column's timestamp unit is
-/// restored (timezone, nullability, and metadata preserved). Columns absent from
-/// the property pass through unchanged (genuinely µs/ns).
-#[must_use]
-pub fn denormalize_arrow_schema(schema: &ArrowSchema, ts_units: &str) -> ArrowSchema {
-    let units = decode_ts_units(ts_units);
-    if units.is_empty() {
-        return schema.clone();
+/// # Errors
+/// As [`declared_schema`], when the property is present.
+pub fn declared_schema_if_recorded<S: std::hash::BuildHasher>(
+    schema: &ArrowSchema,
+    properties: &HashMap<String, String, S>,
+) -> Result<ArrowSchema> {
+    if properties.contains_key(crate::iceberg_sink::PROP_DECLARED_SCHEMA) {
+        declared_schema(schema, properties)
+    } else {
+        Ok(schema.clone())
     }
-    let fields: Vec<Arc<Field>> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            if let DataType::Timestamp(_, tz) = f.data_type()
-                && let Some(unit) = units.get(f.name())
-            {
-                return Arc::new(
-                    Field::new(
-                        f.name(),
-                        DataType::Timestamp(*unit, tz.clone()),
-                        f.is_nullable(),
-                    )
-                    .with_metadata(f.metadata().clone()),
-                );
-            }
-            f.clone()
-        })
-        .collect();
-    ArrowSchema::new(fields).with_metadata(schema.metadata().clone())
 }
 
 /// Cast a batch column-wise to `target`, preserving `target` exactly.
@@ -336,61 +260,93 @@ mod tests {
             tsfield("us_col", TimeUnit::Microsecond),
             tsfield("ns_col", TimeUnit::Nanosecond),
         ]);
-        let (norm, overrides) = normalize_arrow_schema_for_iceberg(&schema);
-        // ms + second become µs; µs + ns pass through.
-        assert_eq!(
-            norm.field_with_name("ms_col").unwrap().data_type(),
-            &DataType::Timestamp(TimeUnit::Microsecond, None)
-        );
-        assert_eq!(
-            norm.field_with_name("s_col").unwrap().data_type(),
-            &DataType::Timestamp(TimeUnit::Microsecond, None)
-        );
-        assert_eq!(
-            norm.field_with_name("us_col").unwrap().data_type(),
-            &DataType::Timestamp(TimeUnit::Microsecond, None)
-        );
+        let norm = normalize_arrow_schema_for_iceberg(&schema);
+        let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
+        assert_eq!(norm.field_with_name("ms_col").unwrap().data_type(), &micro);
+        assert_eq!(norm.field_with_name("s_col").unwrap().data_type(), &micro);
+        assert_eq!(norm.field_with_name("us_col").unwrap().data_type(), &micro);
         assert_eq!(
             norm.field_with_name("ns_col").unwrap().data_type(),
             &DataType::Timestamp(TimeUnit::Nanosecond, None)
         );
-        assert_eq!(
-            overrides,
-            vec![
-                ("ms_col".to_owned(), TimeUnit::Millisecond),
-                ("s_col".to_owned(), TimeUnit::Second),
-            ]
-        );
+    }
+
+    fn properties(schema: &ArrowSchema) -> HashMap<String, String> {
+        HashMap::from([(
+            crate::iceberg_sink::PROP_DECLARED_SCHEMA.to_owned(),
+            encode_declared_schema(schema).unwrap(),
+        )])
+    }
+
+    /// What a declared schema becomes when Iceberg stores it and gives it back:
+    /// the storage bridge, then the conversion to an Iceberg schema and back.
+    fn through_iceberg(declared: &ArrowSchema) -> ArrowSchema {
+        let stored =
+            normalize_scalar_types_for_iceberg(&normalize_arrow_schema_for_iceberg(declared));
+        let iceberg =
+            iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(&stored).expect("to Iceberg");
+        ArrowSchema::try_from(&iceberg).expect("from Iceberg")
     }
 
     #[test]
-    fn ts_units_round_trip_and_denormalize() {
-        let schema = ArrowSchema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            tsfield("ms_col", TimeUnit::Millisecond),
-            tsfield("us_col", TimeUnit::Microsecond),
+    fn every_declared_type_comes_back_exactly_after_an_iceberg_round_trip() {
+        let item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let declared = ArrowSchema::new(vec![
+            Field::new("view", DataType::Utf8View, true),
+            Field::new("large", DataType::LargeUtf8, true),
+            Field::new("bin_view", DataType::BinaryView, true),
+            Field::new("large_bin", DataType::LargeBinary, true),
+            Field::new(
+                "ms",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(
+                "utc",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("tags", DataType::List(item), true),
+            Field::new("small", DataType::Int16, false),
+            Field::new("huge", DataType::UInt64, false),
+            Field::new("day64", DataType::Date64, false),
         ]);
-        let (norm, overrides) = normalize_arrow_schema_for_iceberg(&schema);
-        let encoded = encode_ts_units(&overrides);
-        assert_eq!(encoded, "ms_col=ms");
-        // Round-trip the Iceberg (µs) schema back to the declared schema.
-        let restored = denormalize_arrow_schema(&norm, &encoded);
-        assert_eq!(
-            restored.field_with_name("ms_col").unwrap().data_type(),
-            &DataType::Timestamp(TimeUnit::Millisecond, None),
-            "ms restored"
+        let stored = through_iceberg(&declared);
+        assert_ne!(
+            stored.field_with_name("view").unwrap().data_type(),
+            &DataType::Utf8View,
+            "the premise: Iceberg alone does not give the declared type back"
         );
+        let restored = declared_schema(&stored, &properties(&declared)).unwrap();
+        for field in declared.fields() {
+            let back = restored.field_with_name(field.name()).unwrap();
+            assert_eq!(back.data_type(), field.data_type(), "{}", field.name());
+            assert_eq!(back.is_nullable(), field.is_nullable(), "{}", field.name());
+        }
+    }
+
+    #[test]
+    fn a_flaredb_table_without_the_property_is_an_error_a_foreign_one_passes_through() {
+        let schema = ArrowSchema::new(vec![tsfield("t", TimeUnit::Microsecond)]);
+        let error = declared_schema(&schema, &HashMap::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("recreate it"), "{error:#}");
         assert_eq!(
-            restored.field_with_name("us_col").unwrap().data_type(),
-            &DataType::Timestamp(TimeUnit::Microsecond, None),
-            "genuine µs untouched"
+            declared_schema_if_recorded(&schema, &HashMap::new()).unwrap(),
+            schema
         );
     }
 
     #[test]
-    fn denormalize_empty_property_is_identity() {
-        let schema = ArrowSchema::new(vec![tsfield("us_col", TimeUnit::Microsecond)]);
-        assert_eq!(denormalize_arrow_schema(&schema, ""), schema);
+    fn a_declared_schema_for_other_columns_is_an_error() {
+        let declared = ArrowSchema::new(vec![Field::new("a", DataType::Utf8View, true)]);
+        let stored = ArrowSchema::new(vec![Field::new("b", DataType::Utf8, true)]);
+        assert!(declared_schema(&stored, &properties(&declared)).is_err());
+        let mut broken = properties(&declared);
+        broken.insert(
+            crate::iceberg_sink::PROP_DECLARED_SCHEMA.to_owned(),
+            "zz".to_owned(),
+        );
+        assert!(declared_schema(&stored, &broken).is_err());
     }
 
     #[test]

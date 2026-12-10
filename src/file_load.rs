@@ -24,6 +24,7 @@ use crate::ingestion::mutable_table_provider::MutableTableProvider;
 use crate::ingestion::transform::TransformConfig;
 use crate::segment::read_source_batches;
 use crate::star_tree::StarTreeConfig;
+use crate::table_settings::TableSettings;
 use crate::upsert::manager::SegmentRef;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
 
@@ -129,23 +130,36 @@ pub async fn load_file(
         None => None,
     };
 
-    // A new table is registered in memory first: the seal needs its native
-    // generation, which the sink fences after a drop of an earlier table of the
-    // same name. Nothing is saved until the seal succeeded.
-    let (previous, native_uuid) = {
-        let mut cat = catalog
-            .write()
+    anyhow::ensure!(
+        batches.iter().any(|batch| batch.num_rows() > 0),
+        "{} has no rows to load",
+        source_path.display()
+    );
+
+    // A new table is created first, in Iceberg and in memory: the seal needs
+    // its native generation, which the sink fences after a drop of an earlier
+    // table of the same name. A seal that fails leaves the empty table.
+    let exists = {
+        let cat = catalog
+            .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         cat.ensure_publication_ready()?;
-        let previous = cat.get_table(table_name).cloned();
-        if previous.is_none() {
-            cat.create_table(table_name, Arc::clone(&schema))?;
-        }
-        let uuid = cat
+        cat.get_table(table_name).is_some()
+    };
+    if !exists {
+        sink.create_table(catalog, table_name, &schema, TableSettings::default())
+            .await?;
+    }
+    let (previous, native_uuid) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let previous = cat
             .get_table(table_name)
-            .map(|table| table.table_uuid().to_owned())
+            .cloned()
             .with_context(|| format!("table '{table_name}' vanished during load"))?;
         drop(cat);
+        let uuid = previous.table_uuid().to_owned();
         (previous, uuid)
     };
 
@@ -173,12 +187,6 @@ pub async fn load_file(
     let segment = match sealed {
         Ok(Some(segment)) => segment,
         failed => {
-            if previous.is_none() {
-                catalog
-                    .write()
-                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
-                    .drop_table(table_name)?;
-            }
             return Err(match failed {
                 Err(error) => error,
                 _ => anyhow::anyhow!("{} has no rows to load", source_path.display()),
@@ -204,14 +212,11 @@ pub async fn load_file(
 async fn publish_loaded(
     target: &LoadTarget<'_>,
     sink: &IcebergSink,
-    previous: Option<crate::catalog::TableMetadata>,
+    previous: crate::catalog::TableMetadata,
     segment: SegmentMetadata,
 ) -> Result<()> {
     let table_name = target.table_name;
-    let upsert = previous
-        .as_ref()
-        .and_then(|table| table.upsert_config().cloned());
-    if let Some(upsert) = upsert {
+    if let Some(upsert) = previous.upsert_config().cloned() {
         let view = sink
             .capture_committed_snapshot(table_name)
             .await?
@@ -406,7 +411,7 @@ pub async fn seal_loaded(
 fn save_loaded_membership(
     catalog: &mut Catalog,
     table_name: &str,
-    previous: Option<crate::catalog::TableMetadata>,
+    previous: crate::catalog::TableMetadata,
     metadata: SegmentMetadata,
 ) -> Result<()> {
     catalog.add_segment(table_name, metadata)?;
@@ -415,11 +420,7 @@ fn save_loaded_membership(
         .as_ref()
         .is_err_and(|error| !error.is::<crate::catalog::CatalogPublicationUncertain>())
     {
-        if let Some(previous) = previous {
-            catalog.insert_table_snapshot(table_name.to_owned(), previous)?;
-        } else {
-            catalog.drop_table(table_name)?;
-        }
+        catalog.insert_table_snapshot(table_name.to_owned(), previous)?;
     }
     result
 }

@@ -4,10 +4,12 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 
 use rust_olap::catalog::Catalog;
+use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::star_tree::StarTreeConfig;
-pub fn handle_index(
+pub async fn handle_index(
     catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
     data_dir: &Path,
     rest: &str,
     indexer: &BackgroundIndexer,
@@ -35,9 +37,9 @@ pub fn handle_index(
             println!("Usage: .index <table> set '<json_config>'");
             return Ok(());
         }
-        handle_index_set(catalog, table_name, json_config, indexer)?;
+        handle_index_set(catalog, sink, table_name, json_config, indexer).await?;
     } else if subcmd == "drop" {
-        handle_index_drop(catalog, data_dir, table_name, indexer)?;
+        handle_index_drop(catalog, sink, data_dir, table_name, indexer).await?;
     } else if subcmd == "status" {
         handle_index_status(catalog, table_name, indexer)?;
     } else if subcmd == "show" {
@@ -50,8 +52,9 @@ pub fn handle_index(
     Ok(())
 }
 
-pub fn handle_index_set(
+pub async fn handle_index_set(
     catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
     table_name: &str,
     json_config: &str,
     indexer: &BackgroundIndexer,
@@ -88,15 +91,10 @@ pub fn handle_index_set(
         indexer.cancel_jobs_for_table(table_name);
     }
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.set_star_tree_config(table_name, config.clone())?;
-        cat.save()
-            .context("failed to save catalog after setting star-tree config")?;
-    }
+    sink.update_table_config(catalog, table_name, |settings| {
+        settings.star_tree = Some(config.clone());
+    })
+    .await?;
 
     let jobs: Vec<IndexJob> = {
         let cat = catalog
@@ -148,9 +146,9 @@ pub fn handle_index_set(
     Ok(())
 }
 
-#[allow(clippy::significant_drop_tightening)]
-fn handle_index_drop(
+async fn handle_index_drop(
     catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
     _data_dir: &Path,
     table_name: &str,
     indexer: &BackgroundIndexer,
@@ -168,22 +166,20 @@ fn handle_index_drop(
             anyhow::bail!("no star-tree index configured for '{table_name}'");
         }
 
-        table_meta
+        let ids = table_meta
             .segments()
             .iter()
             .filter(|seg| seg.index_config_hash.is_some())
             .map(|seg| seg.id.clone())
-            .collect::<Vec<String>>()
+            .collect::<Vec<String>>();
+        drop(cat);
+        ids
     };
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.clear_star_tree_config(table_name)?;
-        cat.save()
-            .context("failed to save catalog after dropping star-tree config")?;
-    }
+    sink.update_table_config(catalog, table_name, |settings| {
+        settings.star_tree = None;
+    })
+    .await?;
 
     let jobs: Vec<IndexJob> = indexed_segment_ids
         .into_iter()

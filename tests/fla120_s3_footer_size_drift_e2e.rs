@@ -368,8 +368,15 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
     let bitmaps = bitmap_registry::new_bitmap_registry();
     {
         let mut cat = catalog.write().expect("catalog write");
-        cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
-            .expect("create profiles");
+        cat.create_table_with_settings(
+            "profiles",
+            &profiles_schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(upsert_config()),
+                ..Default::default()
+            },
+        )
+        .expect("create profiles");
         cat.save().expect("save");
     }
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
@@ -444,6 +451,14 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
     let catalog2 = Arc::new(RwLock::new(
         Catalog::load(&data_dir).expect("reload catalog"),
     ));
+
+    // The startup step installs the configuration Iceberg holds; `catalog.json`
+    // carries the segment list only.
+    catalog2
+        .write()
+        .unwrap()
+        .apply_config("profiles", |s| s.upsert = Some(upsert_config()))
+        .expect("install the upsert configuration");
 
     // The reloaded catalog still carries the drifted size_bytes and no local file.
     let reloaded_size = catalog_size_bytes(&catalog2, "profiles", &segment_id).expect("size");

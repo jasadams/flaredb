@@ -48,41 +48,37 @@ mod tests {
 
     /// A table with every index kind configured, as `.create`, `.index`,
     /// `.inverted` and `.bloom` leave it.
-    fn indexed_catalog(data_dir: &Path) -> Arc<RwLock<Catalog>> {
-        let mut catalog = Catalog::load(data_dir).expect("load catalog");
-        let schema = Arc::new(Schema::new(vec![
+    async fn indexed_catalog(data_dir: &Path, sink: &IcebergSink) -> Arc<RwLock<Catalog>> {
+        let catalog = Arc::new(RwLock::new(Catalog::load(data_dir).expect("load catalog")));
+        let schema = Schema::new(vec![
             Field::new("id", DataType::Int64, true),
             Field::new("name", DataType::Utf8, true),
-        ]));
-        catalog.create_table("events", schema).expect("create");
-        catalog
-            .set_inverted_index_columns("events", vec!["name".to_owned()])
-            .expect("inverted");
-        catalog
-            .set_bloom_filter_columns(
-                "events",
-                vec![BloomFilterColumnConfig {
+        ]);
+        sink.create_table(
+            &catalog,
+            "events",
+            &schema,
+            rust_olap::table_settings::TableSettings {
+                inverted_columns: Some(vec!["name".to_owned()]),
+                bloom_columns: Some(vec![BloomFilterColumnConfig {
                     column: "name".to_owned(),
                     fpp: 0.01,
                     ndv: None,
-                }],
-            )
-            .expect("bloom");
-        catalog
-            .set_star_tree_config(
-                "events",
-                rust_olap::star_tree::StarTreeConfig {
+                }]),
+                star_tree: Some(rust_olap::star_tree::StarTreeConfig {
                     dimensions_split_order: vec!["name".to_owned()],
                     metric_aggregations: vec![rust_olap::star_tree::config::MetricAggregation {
                         column: "id".to_owned(),
                         functions: vec![rust_olap::star_tree::config::AggregationFunction::Sum],
                     }],
                     max_leaf_records: 2,
-                },
-            )
-            .expect("star-tree");
-        catalog.save().expect("save");
-        Arc::new(RwLock::new(catalog))
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create");
+        catalog
     }
 
     fn queued_jobs(catalog: &Catalog, data_dir: &Path) -> usize {
@@ -108,7 +104,7 @@ mod tests {
         let csv = dir.path().join("events.csv");
         std::fs::write(&csv, CSV).unwrap();
         let sink = local_sink(&data_dir).await;
-        let catalog = indexed_catalog(&data_dir);
+        let catalog = indexed_catalog(&data_dir, &sink).await;
 
         handle_load(
             &catalog,
@@ -131,9 +127,17 @@ mod tests {
             .expect("the data file");
         let before = std::fs::read(&location).unwrap();
         drop(catalog);
+        drop(sink);
 
         // Restart: reopen the data directory and look for index recovery work.
-        let reopened = Catalog::load(&data_dir).expect("reopen catalog");
+        let reopened = Arc::new(RwLock::new(
+            Catalog::load(&data_dir).expect("reopen catalog"),
+        ));
+        let restarted_sink = local_sink(&data_dir).await;
+        rust_olap::committed_recovery::load_catalog_from_iceberg(&reopened, &restarted_sink)
+            .await
+            .expect("rebuild the tables from Iceberg");
+        let reopened = reopened.read().unwrap();
         assert_eq!(
             queued_jobs(&reopened, &data_dir),
             0,
@@ -151,7 +155,7 @@ mod tests {
         std::fs::write(&csv, CSV).unwrap();
         // No S3 and no warehouse flag: the local file catalog.
         let sink = local_sink(&data_dir).await;
-        let catalog = indexed_catalog(&data_dir);
+        let catalog = indexed_catalog(&data_dir, &sink).await;
 
         handle_load(
             &catalog,
@@ -197,7 +201,7 @@ mod tests {
         let csv = dir.path().join("other.csv");
         std::fs::write(&csv, "id,other\n1,x\n").unwrap();
         let sink = local_sink(&data_dir).await;
-        let catalog = indexed_catalog(&data_dir);
+        let catalog = indexed_catalog(&data_dir, &sink).await;
 
         assert!(
             handle_load(

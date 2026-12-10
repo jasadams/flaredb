@@ -303,8 +303,15 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
         cat.create_table("events", s3_events_schema())
             .expect("create events");
         // One upsert table too, to cover the bitmap-carrying reload path.
-        cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
-            .expect("create profiles");
+        cat.create_table_with_settings(
+            "profiles",
+            &profiles_schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(upsert_config()),
+                ..Default::default()
+            },
+        )
+        .expect("create profiles");
         cat.save().expect("save");
     }
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
@@ -496,7 +503,8 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     {
         let mut cat = catalog.write().unwrap();
         cat.create_table("events", Arc::clone(&schema)).unwrap();
-        cat.set_star_tree_config("events", index.clone()).unwrap();
+        cat.apply_config("events", |s| s.star_tree = Some(index.clone()))
+            .unwrap();
     }
     let sink = common::s3_warehouse_sink(tmp.path(), &config, "warehouse").await;
     let metadata = common::seal_with(
@@ -644,7 +652,8 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
         {
             let mut cat = catalog.write().unwrap();
             cat.create_table("events", Arc::clone(&schema)).unwrap();
-            cat.set_star_tree_config("events", index.clone()).unwrap();
+            cat.apply_config("events", |s| s.star_tree = Some(index.clone()))
+                .unwrap();
         }
         let sink = common::s3_warehouse_sink(tmp.path(), &config, "warehouse").await;
         let metadata = common::seal_with(

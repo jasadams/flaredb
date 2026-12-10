@@ -356,22 +356,29 @@ async fn handle_input(
     }
 
     if let Some(rest) = input.strip_prefix(".index") {
-        handle_index(catalog, data_dir, rest.trim(), &repl_state.indexer)?;
+        handle_index(
+            catalog,
+            &repl_state.iceberg_sink,
+            data_dir,
+            rest.trim(),
+            &repl_state.indexer,
+        )
+        .await?;
         return Ok(false);
     }
 
     if let Some(rest) = input.strip_prefix(".transform") {
-        handle_transform(catalog, rest.trim())?;
+        handle_transform(catalog, &repl_state.iceberg_sink, rest.trim()).await?;
         return Ok(false);
     }
 
     if let Some(rest) = input.strip_prefix(".inverted") {
-        handle_inverted(catalog, rest.trim())?;
+        handle_inverted(catalog, &repl_state.iceberg_sink, rest.trim()).await?;
         return Ok(false);
     }
 
     if let Some(rest) = input.strip_prefix(".bloom") {
-        handle_bloom(catalog, rest.trim())?;
+        handle_bloom(catalog, &repl_state.iceberg_sink, rest.trim()).await?;
         return Ok(false);
     }
 
@@ -381,12 +388,12 @@ async fn handle_input(
             println!("Usage: .table <path_to_config.json>");
             return Ok(false);
         }
-        apply_table_config(ctx, Path::new(path), data_dir, catalog, repl_state)?;
+        apply_table_config(ctx, Path::new(path), data_dir, catalog, repl_state).await?;
         return Ok(false);
     }
 
     if let Some(rest) = input.strip_prefix(".create") {
-        handle_create(catalog, rest.trim())?;
+        handle_create(catalog, &repl_state.iceberg_sink, rest.trim()).await?;
         return Ok(false);
     }
 
@@ -411,7 +418,7 @@ async fn handle_input(
     }
 
     if let Some(rest) = input.strip_prefix(".ingest") {
-        handle_ingest(ctx, rest.trim(), data_dir, catalog, repl_state)?;
+        handle_ingest(ctx, rest.trim(), data_dir, catalog, repl_state).await?;
         return Ok(false);
     }
 

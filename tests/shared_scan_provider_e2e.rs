@@ -318,7 +318,7 @@ async fn mixed_index_fixture() -> (
     catalog
         .write()
         .unwrap()
-        .set_star_tree_config("events", config.clone())
+        .apply_config("events", |s| s.star_tree = Some(config.clone()))
         .unwrap();
     common::build_star_tree_for_sealed_segment(
         &catalog,
@@ -797,7 +797,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     catalog
         .write()
         .unwrap()
-        .set_star_tree_config("events", index.clone())
+        .apply_config("events", |s| s.star_tree = Some(index.clone()))
         .unwrap();
     common::build_star_tree_for_sealed_segment(&catalog, &directory, &index, None).await;
     let (config, location, size) = publish_remote_fixture(&catalog, &id).await;
@@ -1107,15 +1107,14 @@ async fn mutable_sealed_upsert_fixture() -> (
     catalog
         .write()
         .unwrap()
-        .set_upsert_config(
-            "events",
-            rust_olap::upsert::UpsertConfig {
+        .apply_config("events", |s| {
+            s.upsert = Some(rust_olap::upsert::UpsertConfig {
                 mode: rust_olap::upsert::UpsertMode::Full,
                 primary_key_columns: vec!["id".to_owned()],
                 comparison_column: None,
                 max_entries: None,
-            },
-        )
+            })
+        })
         .unwrap();
     let schema = catalog_schema(&catalog);
     let registry = new_bitmap_registry();

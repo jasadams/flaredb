@@ -417,16 +417,19 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
     // ── Create the two tables ──
     {
         let mut cat = catalog.write().expect("catalog write");
-        cat.create_table_with_config(
+        cat.create_table_with_settings(
             "profiles",
-            profiles_schema(),
-            None,
-            Some(UpsertConfig {
-                mode: UpsertMode::Full,
-                primary_key_columns: vec!["user_id".to_owned()],
-                comparison_column: None,
-                max_entries: None,
-            }),
+            &profiles_schema(),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                upsert: Some(UpsertConfig {
+                    mode: UpsertMode::Full,
+                    primary_key_columns: vec!["user_id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ..Default::default()
+            },
         )
         .expect("create profiles");
         cat.create_table("events", events_schema())
@@ -772,16 +775,19 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
     let bitmaps = bitmap_registry::new_bitmap_registry();
     {
         let mut cat = catalog.write().expect("catalog write");
-        cat.create_table_with_config(
+        cat.create_table_with_settings(
             &table,
-            profiles_schema(),
-            None,
-            Some(UpsertConfig {
-                mode: UpsertMode::Full,
-                primary_key_columns: vec!["user_id".to_owned()],
-                comparison_column: None,
-                max_entries: None,
-            }),
+            &profiles_schema(),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                upsert: Some(UpsertConfig {
+                    mode: UpsertMode::Full,
+                    primary_key_columns: vec!["user_id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ..Default::default()
+            },
         )
         .expect("create table");
         cat.save().expect("save");
@@ -859,16 +865,19 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
     let single_table = format!("fla108_single_{}", unique_suffix());
     {
         let mut cat = catalog.write().expect("catalog write");
-        cat.create_table_with_config(
+        cat.create_table_with_settings(
             &single_table,
-            profiles_schema(),
-            None,
-            Some(UpsertConfig {
-                mode: UpsertMode::Full,
-                primary_key_columns: vec!["user_id".to_owned()],
-                comparison_column: None,
-                max_entries: None,
-            }),
+            &profiles_schema(),
+            rust_olap::table_settings::TableSettings {
+                star_tree: None,
+                upsert: Some(UpsertConfig {
+                    mode: UpsertMode::Full,
+                    primary_key_columns: vec!["user_id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ..Default::default()
+            },
         )
         .expect("create single-seg table");
         cat.save().expect("save");

@@ -1023,7 +1023,7 @@ impl StarTreeOptimizer {
                 provider.downcast_ref::<crate::schema_provider::BoundNativeProvider>()
         {
             let table = &bound.metadata;
-            return Ok(table.star_tree_config.as_ref().map_or_else(
+            return Ok(table.star_tree_config().map_or_else(
                 || ConfigLookup::NonStarTree {
                     is_upsert: table.upsert_config().is_some(),
                 },
@@ -1042,7 +1042,7 @@ impl StarTreeOptimizer {
             if table_meta.reader_policy().is_some() {
                 return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
             }
-            if let Some(config) = table_meta.star_tree_config.clone() {
+            if let Some(config) = table_meta.star_tree_config().cloned() {
                 let transforms = table_meta
                     .transform_configs()
                     .map(<[TransformConfig]>::to_vec);
@@ -2246,7 +2246,14 @@ mod tests {
         // Create catalog with the table and segment.
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
         catalog
-            .create_table_with_config("cities", schema.clone(), Some(config), None)
+            .create_table_with_settings(
+                "cities",
+                &schema.clone(),
+                crate::table_settings::TableSettings {
+                    star_tree: Some(config),
+                    ..Default::default()
+                },
+            )
             .expect("create table");
         catalog
             .add_segment("cities", seg_meta)
@@ -2730,7 +2737,14 @@ mod tests {
 
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
         catalog
-            .create_table_with_config(table_name, schema.clone(), Some(config), None)
+            .create_table_with_settings(
+                table_name,
+                &schema.clone(),
+                crate::table_settings::TableSettings {
+                    star_tree: Some(config),
+                    ..Default::default()
+                },
+            )
             .expect("create table");
         catalog
             .add_segment(table_name, seg_meta)

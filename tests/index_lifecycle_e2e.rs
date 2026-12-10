@@ -274,7 +274,8 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
     let config_hash = config.config_hash();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -366,7 +367,8 @@ async fn background_indexer_deletes_index_files() {
     // Update catalog with index metadata.
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.update_segment_index("cities", &seg1_id, &config_hash, idx_size, Utc::now())
             .unwrap();
         cat.save().unwrap();
@@ -382,7 +384,7 @@ async fn background_indexer_deletes_index_files() {
     // Match the real DROP INDEX command: desired config is cleared before jobs.
     {
         let mut cat = catalog.write().unwrap();
-        cat.clear_star_tree_config("cities").unwrap();
+        cat.apply_config("cities", |s| s.star_tree = None).unwrap();
         cat.save().unwrap();
     }
 
@@ -456,12 +458,14 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
     let directory = data_dir.join("tables/cities").join(&segment);
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.update_segment_index("cities", &segment, &hash, size, Utc::now())
             .unwrap();
-        cat.clear_star_tree_config("cities").unwrap();
+        cat.apply_config("cities", |s| s.star_tree = None).unwrap();
         // A queued delete must not undo a later desired configuration.
-        cat.set_star_tree_config("cities", config).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config))
+            .unwrap();
         cat.save().unwrap();
     }
     let original = std::fs::read(directory.join(STAR_TREE_INDEX_FILENAME)).unwrap();
@@ -528,7 +532,7 @@ async fn background_indexer_rebuilds_with_new_config() {
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config_a.clone())
+        cat.apply_config("cities", |s| s.star_tree = Some(config_a.clone()))
             .unwrap();
         cat.update_segment_index("cities", &seg1_id, &hash_a, idx_size, Utc::now())
             .unwrap();
@@ -545,7 +549,7 @@ async fn background_indexer_rebuilds_with_new_config() {
 
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config_b.clone())
+        cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
         cat.save().unwrap();
     }
@@ -700,7 +704,8 @@ async fn catalog_segment_index_metadata_persists_across_reload() {
 
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config))
+            .unwrap();
         cat.update_segment_index("cities", &seg1_id, &hash, 12345, indexed_at)
             .unwrap();
         cat.save().unwrap();
@@ -738,7 +743,8 @@ async fn catalog_clear_segment_index_resets_fields() {
 
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config))
+            .unwrap();
         cat.update_segment_index("cities", &seg1_id, &hash, 9999, Utc::now())
             .unwrap();
         cat.clear_segment_index("cities", &seg1_id).unwrap();
@@ -981,7 +987,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
     // Index was built with config A.
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config_b.clone())
+        cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
         cat.update_segment_index(
             "cities",
@@ -1023,7 +1029,8 @@ async fn missing_index_hash_detected_as_needing_build() {
     let config = cities_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config))
+            .unwrap();
         cat.save().unwrap();
     }
 

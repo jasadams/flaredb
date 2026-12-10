@@ -194,6 +194,32 @@ impl<'a> SealSpec<'a> {
     }
 }
 
+/// The Iceberg table a fixture seals into, created plain when the test has not
+/// created it with settings: a seal commits to an existing table only.
+///
+/// # Panics
+/// If the Iceberg catalog cannot be read or the table cannot be created.
+pub async fn ensure_iceberg_table(
+    sink: &crate::iceberg_sink::IcebergSink,
+    table: &str,
+    schema: &datafusion::arrow::datatypes::Schema,
+) {
+    let held = sink
+        .list_owned_tables()
+        .await
+        .expect("list the owned Iceberg tables");
+    if !held.iter().any(|name| name == table) {
+        sink.create_iceberg_table(
+            table,
+            schema,
+            &crate::table_settings::TableSettings::default(),
+            "fixture-native-uuid",
+        )
+        .await
+        .expect("create the fixture Iceberg table");
+    }
+}
+
 /// Seal `spec` through the production
 /// [`seal_segment`](crate::ingestion::flush::seal_segment).
 ///
@@ -203,6 +229,7 @@ pub async fn seal_with(
     sink: &crate::iceberg_sink::IcebergSink,
     spec: SealSpec<'_>,
 ) -> crate::catalog::SegmentMetadata {
+    ensure_iceberg_table(sink, spec.table, &spec.schema).await;
     let watermark =
         crate::iceberg_sink::OffsetWatermark::new(spec.table, vec![(spec.partition, spec.offset)]);
     crate::ingestion::flush::seal_segment(
@@ -271,6 +298,7 @@ pub async fn seal_test_segment(
     let (schema, batches) = crate::segment::read_source_batches(source, transforms)
         .await
         .expect("read the source file");
+    ensure_iceberg_table(sink, table_name, &schema).await;
     let metadata = crate::file_load::seal_loaded(
         sink,
         crate::file_load::LoadedSegment {

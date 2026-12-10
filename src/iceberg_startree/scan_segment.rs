@@ -225,8 +225,10 @@ impl IcebergScanProvider {
             .context("Iceberg scan snapshot is absent from loaded metadata")?;
         let iceberg_schema = snapshot.schema(table.metadata())?;
         let schema: ArrowSchema = iceberg_schema.as_ref().try_into()?;
-        let declared =
-            crate::iceberg_schema::declared_schema(&schema, table.metadata().properties());
+        let declared = crate::iceberg_schema::declared_schema_if_recorded(
+            &schema,
+            table.metadata().properties(),
+        )?;
         Ok(Self {
             table: Arc::new(table),
             snapshot_id,
@@ -915,6 +917,14 @@ mod tests {
             ],
         )
         .expect("batch");
+        sink.create_iceberg_table(
+            "events",
+            &schema,
+            &crate::table_settings::TableSettings::default(),
+            "native-uuid",
+        )
+        .await
+        .expect("create the table");
         sink.commit_segment(crate::iceberg_sink::SegmentCommit {
             table: "events",
             arrow_schema: &schema,

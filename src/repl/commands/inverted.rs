@@ -3,8 +3,13 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 
 use rust_olap::catalog::Catalog;
+use rust_olap::iceberg_sink::IcebergSink;
 
-pub fn handle_inverted(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+pub async fn handle_inverted(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
+    rest: &str,
+) -> Result<()> {
     if rest.is_empty() {
         println!("Usage: .inverted <table> set <col1,col2,...>");
         println!("       .inverted <table> show");
@@ -30,11 +35,11 @@ pub fn handle_inverted(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()>
             println!("Usage: .inverted <table> set <col1,col2,...>");
             return Ok(());
         }
-        handle_inverted_set(catalog, table_name, columns_str)?;
+        handle_inverted_set(catalog, sink, table_name, columns_str).await?;
     } else if subcmd == "show" {
         handle_inverted_show(catalog, table_name)?;
     } else if subcmd == "clear" {
-        handle_inverted_clear(catalog, table_name)?;
+        handle_inverted_clear(catalog, sink, table_name).await?;
     } else {
         println!("Unknown .inverted subcommand: {subcmd}");
         println!("Usage: .inverted <table> set <col1,col2,...> | show | clear");
@@ -43,8 +48,9 @@ pub fn handle_inverted(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()>
     Ok(())
 }
 
-fn handle_inverted_set(
+async fn handle_inverted_set(
     catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
     table_name: &str,
     columns_str: &str,
 ) -> Result<()> {
@@ -58,15 +64,10 @@ fn handle_inverted_set(
         bail!("no columns specified");
     }
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.set_inverted_index_columns(table_name, columns.clone())?;
-        cat.save()
-            .context("failed to save catalog after setting inverted index columns")?;
-    }
+    sink.update_table_config(catalog, table_name, |settings| {
+        settings.inverted_columns = Some(columns.clone());
+    })
+    .await?;
 
     println!(
         "Inverted index columns set for '{table_name}': {}",
@@ -104,16 +105,15 @@ fn handle_inverted_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Res
     Ok(())
 }
 
-fn handle_inverted_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.clear_inverted_index_columns(table_name)?;
-        cat.save()
-            .context("failed to save catalog after clearing inverted index columns")?;
-    }
+async fn handle_inverted_clear(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
+    table_name: &str,
+) -> Result<()> {
+    sink.update_table_config(catalog, table_name, |settings| {
+        settings.inverted_columns = None;
+    })
+    .await?;
 
     println!("Inverted index columns cleared for '{table_name}'");
 

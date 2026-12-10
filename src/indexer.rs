@@ -1307,7 +1307,7 @@ mod tests {
         catalog_arc
             .write()
             .expect("catalog")
-            .set_inverted_index_columns("cities", columns.clone())
+            .apply_config("cities", |s| s.inverted_columns = Some(columns.clone()))
             .expect("configure inverted");
 
         let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.to_path_buf());
@@ -1493,7 +1493,7 @@ mod tests {
         catalog.create_table("cities", schema).expect("table");
         let columns = vec!["city".to_owned(), "country".to_owned()];
         catalog
-            .set_inverted_index_columns("cities", columns.clone())
+            .apply_config("cities", |s| s.inverted_columns = Some(columns.clone()))
             .expect("configure inverted");
         catalog
             .add_segment(
@@ -1590,7 +1590,9 @@ mod tests {
         catalog
             .write()
             .expect("catalog")
-            .set_inverted_index_columns("cities", vec!["country".to_owned()])
+            .apply_config("cities", |s| {
+                s.inverted_columns = Some(vec!["country".to_owned()])
+            })
             .expect("change config");
         assert!(
             !attach_staged_index(

@@ -247,7 +247,8 @@ async fn query_uses_star_tree_after_index_build() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -318,7 +319,8 @@ async fn partial_index_coverage_returns_correct_results() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -364,7 +366,8 @@ async fn missing_index_file_falls_back_to_parquet() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -411,7 +414,7 @@ async fn config_change_rebuilds_index_correctly() {
     let config_a = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config_a.clone())
+        cat.apply_config("cities", |s| s.star_tree = Some(config_a.clone()))
             .unwrap();
         cat.save().unwrap();
     }
@@ -441,7 +444,7 @@ async fn config_change_rebuilds_index_correctly() {
     };
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config_b.clone())
+        cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
         cat.save().unwrap();
     }
@@ -502,7 +505,8 @@ async fn drop_config_falls_back_to_parquet_scan() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -512,7 +516,7 @@ async fn drop_config_falls_back_to_parquet_scan() {
     // Drop the star-tree config — but leave the index file on disk.
     {
         let mut cat = catalog.write().unwrap();
-        cat.clear_star_tree_config("cities").unwrap();
+        cat.apply_config("cities", |s| s.star_tree = None).unwrap();
         cat.save().unwrap();
     }
     assert!(
@@ -559,7 +563,8 @@ async fn multi_segment_group_by_re_aggregates_correctly() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -612,7 +617,8 @@ async fn multi_segment_total_aggregation() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -674,7 +680,8 @@ async fn hll_query_through_star_tree() {
 
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -780,7 +787,8 @@ async fn where_filter_on_star_tree_dimension() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
@@ -833,7 +841,8 @@ async fn where_filter_value_missing_from_one_segment() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
@@ -941,7 +950,8 @@ async fn setup_events_env(tmp: &TempDir) -> (Arc<RwLock<Catalog>>, PathBuf, Sess
     let config = events_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("events", config.clone()).unwrap();
+        cat.apply_config("events", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
@@ -968,7 +978,7 @@ async fn assert_matches_scan(
     ));
     {
         let mut cat = scan_catalog.write().unwrap();
-        cat.clear_star_tree_config("events").unwrap();
+        cat.apply_config("events", |s| s.star_tree = None).unwrap();
         cat.save().unwrap();
     }
     let scan_ctx = create_session(&scan_catalog, data_dir);
@@ -978,7 +988,7 @@ async fn assert_matches_scan(
     // Restore star-tree config for the indexed query.
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("events", events_star_tree_config())
+        cat.apply_config("events", |s| s.star_tree = Some(events_star_tree_config()))
             .unwrap();
         cat.save().unwrap();
     }
@@ -1226,7 +1236,8 @@ async fn hll_partial_index_coverage() {
     };
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
 
@@ -1320,7 +1331,8 @@ async fn range_predicate_lower_bound_matches_scan() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
@@ -1382,7 +1394,8 @@ async fn range_predicate_both_bounds_matches_scan() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
@@ -1564,7 +1577,8 @@ async fn setup_clickstream_env(tmp: &TempDir) -> SessionContext {
     let config = clickstream_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("clicks", config.clone()).unwrap();
+        cat.apply_config("clicks", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
     let seg_dir = data_dir.join("tables").join("clicks").join(&seg1_id);
@@ -1635,7 +1649,7 @@ JP,mobile,Safari,/home,500
     let config = clickstream_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("clicks_sentinel", config.clone())
+        cat.apply_config("clicks_sentinel", |s| s.star_tree = Some(config.clone()))
             .unwrap();
         cat.save().unwrap();
     }
@@ -1769,7 +1783,8 @@ async fn star_tree_results_match_parquet_scan_results() {
     let config = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
+            .unwrap();
         cat.save().unwrap();
     }
     for seg_id in [&seg1_id, &seg2_id] {
@@ -1834,7 +1849,7 @@ async fn load_csv_segment_with_transforms(
         let base_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(base_fields));
         cat.create_table(table_name, base_schema)
             .expect("create table");
-        cat.set_transform_configs(table_name, transforms.to_vec())
+        cat.apply_config(table_name, |s| s.transforms = Some(transforms.to_vec()))
             .expect("set transforms");
     }
     cat.add_segment(table_name, metadata).expect("add segment");
@@ -1930,7 +1945,7 @@ event_time,event_type,value
 
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("events", star_config.clone())
+        cat.apply_config("events", |s| s.star_tree = Some(star_config.clone()))
             .unwrap();
         cat.save().unwrap();
     }

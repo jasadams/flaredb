@@ -1661,7 +1661,6 @@ impl IngestionTask {
             no_dictionary_columns,
         } = Self::read_flush_index_config(ctx)?;
 
-        Self::prepare_upsert_publication(ctx, &frozen).await?;
         let write_config = crate::iceberg_sink::SegmentWriteConfig {
             bloom_filter_columns: bloom_filter_columns.as_deref(),
             sorted_column: sorted_column.as_deref(),
@@ -1694,8 +1693,7 @@ impl IngestionTask {
         let segment_meta = Self::record_flush_outcome(ctx, segment_meta)?;
 
         if let Some(meta) = segment_meta {
-            Self::finalize_committed_segment(ctx, meta, latest_offset, star_tree_config.as_ref())
-                .await?;
+            Self::finalize_committed_segment(ctx, meta, latest_offset).await?;
         }
 
         Self::record_segment_count_gauge(ctx);
@@ -1721,27 +1719,6 @@ impl IngestionTask {
         }
     }
 
-    async fn prepare_upsert_publication(ctx: &LoopContext, frozen: &[RecordBatch]) -> Result<()> {
-        let sink = ctx.iceberg_sink.as_ref();
-        let upsert = ctx
-            .catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-            .get_table(&ctx.config.table_name)
-            .and_then(|table| table.upsert_config().cloned());
-        if let Some(config) = upsert {
-            sink.prepare_upsert_table_with_generation(
-                &ctx.config.table_name,
-                frozen[0].schema().as_ref(),
-                &config,
-                &ctx.native_uuid,
-            )
-            .await
-            .context("failed to establish durable upsert configuration before data publication")?;
-        }
-        Ok(())
-    }
-
     /// Update the segment-count gauge after a successful flush.
     fn record_segment_count_gauge(ctx: &LoopContext) {
         // Precision loss is acceptable: segment counts won't exceed 2^52.
@@ -1757,14 +1734,11 @@ impl IngestionTask {
 
     /// Post-seal finalization. The seal's one Iceberg commit already happened
     /// (so `meta.parquet_location` is the Iceberg data-file URL); here we apply
-    /// the local catalog bookkeeping and publish the star-tree and upsert
-    /// configs to Iceberg so a reader can learn them. There is no second
-    /// segment commit.
+    /// the local catalog bookkeeping. There is no second segment commit.
     async fn finalize_committed_segment(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         latest_offset: i64,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
     ) -> Result<()> {
         let pk_batches = Self::prepare_post_flush_pk(ctx, &meta).await?;
         Self::post_flush_updates(ctx, meta, pk_batches.as_deref())?;
@@ -1772,21 +1746,6 @@ impl IngestionTask {
         Self::inject_failure(ctx, 4)?;
         #[cfg(test)]
         Self::inject_failure(ctx, 5)?;
-        // Publish the star-tree config so a reader with no local config learns it.
-        if let Some(config) = star_tree_config
-            && let Err(e) = ctx
-                .iceberg_sink
-                .set_table_star_tree_config(&ctx.config.table_name, config)
-                .await
-        {
-            tracing::warn!(
-                table = %ctx.config.table_name,
-                error = %format!("{e:#}"),
-                "failed to publish star-tree config to Iceberg (a reader with no local config may not see it)",
-            );
-        }
-        // Publish the upsert config too (so a reader's append-only gate works).
-        Self::maybe_publish_upsert_config(ctx).await;
         #[cfg(test)]
         Self::inject_failure(ctx, 6)?;
         Self::complete_flush(ctx, latest_offset)?;
@@ -1809,30 +1768,6 @@ impl IngestionTask {
             .store(latest_offset, Ordering::Relaxed);
         ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Publish the table's upsert config to Iceberg table properties so a read
-    /// reader can tell upsert from append-only (single-copy step 2: the gate that
-    /// decides whether committed sealed data is served on the native scan path).
-    /// Best-effort + idempotent (skips when unchanged); mirrors the star-tree
-    /// config publish. No-op for append-only tables / when no sink is configured.
-    async fn maybe_publish_upsert_config(ctx: &LoopContext) {
-        let sink = ctx.iceberg_sink.as_ref();
-        let upsert_cfg = ctx.catalog.read().ok().and_then(|cat| {
-            cat.get_table(&ctx.config.table_name)
-                .and_then(|t| t.upsert_config().cloned())
-        });
-        if let Some(cfg) = upsert_cfg
-            && let Err(e) = sink
-                .set_table_upsert_config(&ctx.config.table_name, &cfg)
-                .await
-        {
-            tracing::warn!(
-                table = %ctx.config.table_name,
-                error = %format!("{e:#}"),
-                "failed to publish upsert config to Iceberg (a reader with no local config may not see it)",
-            );
-        }
     }
 
     /// Prepare storage input before entering the bounded publication section.

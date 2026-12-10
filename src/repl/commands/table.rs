@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 
 use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::UpsertConfig;
 
 pub fn handle_tables(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
@@ -81,7 +82,11 @@ pub async fn handle_drop(
     Ok(())
 }
 
-pub fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
+pub async fn handle_create(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &rust_olap::iceberg_sink::IcebergSink,
+    args: &str,
+) -> Result<()> {
     let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
 
     let field_defs: Vec<FieldDef> =
@@ -96,20 +101,23 @@ pub fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
         .map(FieldDef::to_arrow_field)
         .collect::<anyhow::Result<_>>()?;
 
-    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+    let schema = datafusion::arrow::datatypes::Schema::new(fields);
 
     let upsert_config: Option<UpsertConfig> = upsert_json
         .map(|json| serde_json::from_str(&json))
         .transpose()
         .context("failed to parse upsert config JSON")?;
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.create_table_with_config(&table_name, schema, None, upsert_config)?;
-        cat.save().context("failed to save catalog")?;
-    }
+    sink.create_table(
+        catalog,
+        &table_name,
+        &schema,
+        TableSettings {
+            upsert: upsert_config,
+            ..TableSettings::default()
+        },
+    )
+    .await?;
 
     println!("Created table '{table_name}'");
     Ok(())
@@ -164,19 +172,24 @@ mod lifetime_drop_tests {
         let mut catalog = Catalog::load(root)?;
         let policy = rust_olap::read_lifetime::ReaderPolicy::new("drop-test".into(), 1000, 4000)?;
         catalog.set_reader_policy(&policy)?;
-        catalog.create_table(
-            "hot",
-            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-        )?;
-        catalog.save()?;
-        std::fs::create_dir_all(root.join("tables/hot"))?;
-        std::fs::write(root.join("tables/hot/hot-marker"), b"live")?;
+        let catalog = Arc::new(RwLock::new(catalog));
         let sink = Arc::new(
             rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
                 root, None, "flaredb", None,
             )
-            .await?,
+            .await?
+            .with_reader_policy(policy.clone())?,
         );
+        sink.create_table(
+            &catalog,
+            "hot",
+            &Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+            TableSettings::default(),
+        )
+        .await?;
+        catalog.read().unwrap().save()?;
+        std::fs::create_dir_all(root.join("tables/hot"))?;
+        std::fs::write(root.join("tables/hot/hot-marker"), b"live")?;
         install_writer_gate(
             root,
             policy.clone(),
@@ -190,7 +203,7 @@ mod lifetime_drop_tests {
                 }),
             }),
         )?;
-        Ok((Arc::new(RwLock::new(catalog)), sink))
+        Ok((catalog, sink))
     }
 
     #[tokio::test]
@@ -560,6 +573,13 @@ mod lifetime_drop_tests {
                 .with_reader_policy(policy.clone())?,
         );
         let batch = drop_batch();
+        sink.create_iceberg_table(
+            "hot",
+            batch.schema().as_ref(),
+            &TableSettings::default(),
+            &uuid,
+        )
+        .await?;
         sink.commit_segment_with_generation(
             rust_olap::iceberg_sink::SegmentCommit {
                 table: "hot",
