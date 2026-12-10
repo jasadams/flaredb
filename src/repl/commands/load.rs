@@ -326,7 +326,7 @@ mod tests {
         std::fs::create_dir_all(folder.join("day=1")).unwrap();
         write_parquet(&folder.join("day=1/part-9.parquet"), &[99], "z");
         let sink = local_sink(&data_dir).await;
-        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
         Folder {
             _dir: dir,
             data_dir,

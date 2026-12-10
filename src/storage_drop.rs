@@ -64,6 +64,18 @@ fn drop_root_id(table_uuid: &str, page: usize, objects: &[String]) -> String {
     format!("drop-{table_uuid}-{page}-{short}")
 }
 
+/// Whether the very table a DROP targeted is still in Iceberg, so the DROP
+/// certainly did nothing. A table of the name with another UUID was created after
+/// a drop whose response was lost; that is not the targeted table.
+async fn targeted_table_is_present(sink: &IcebergSink, pending: &PendingDrop) -> Result<bool> {
+    let ident = iceberg::TableIdent::new(sink.namespace().clone(), pending.name.clone());
+    if !sink.catalog().table_exists(&ident).await? {
+        return Ok(false);
+    }
+    let current = sink.load_owned_table(&pending.name).await?;
+    Ok(pending.owned_uuid.as_deref() == Some(current.metadata().uuid().to_string().as_str()))
+}
+
 fn prepare_drop_objects(
     data_dir: &Path,
     table_uuid: &str,
@@ -180,18 +192,7 @@ pub async fn drop_table(
             })?;
         }
         if let Err(error) = runtime.block_on(finish_shared(&sink, &pending)) {
-            // Nothing was dropped only if the very table this DROP targeted is
-            // still in Iceberg: a table of the name with another UUID was created
-            // after a drop whose response was lost.
-            let still_there = runtime.block_on(async {
-                let ident = iceberg::TableIdent::new(sink.namespace().clone(), name.clone());
-                if !sink.catalog().table_exists(&ident).await? {
-                    return Ok::<_, anyhow::Error>(false);
-                }
-                let current = sink.load_owned_table(&name).await?;
-                Ok(pending.owned_uuid.as_deref()
-                    == Some(current.metadata().uuid().to_string().as_str()))
-            });
+            let still_there = runtime.block_on(targeted_table_is_present(&sink, &pending));
             if matches!(still_there, Ok(true)) {
                 // The table is certainly still in Iceberg: nothing was dropped.
                 if archive.try_exists()? {
