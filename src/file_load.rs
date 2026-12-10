@@ -161,6 +161,31 @@ pub async fn load_file(
     };
     let row_count = segment.row_count;
 
+    publish_loaded(
+        catalog,
+        sink,
+        registries,
+        table_name,
+        &native_uuid,
+        previous,
+        segment,
+    )
+    .await?;
+
+    Ok(row_count)
+}
+
+/// Publish the sealed segment: through the upsert registries for an upsert table,
+/// else as plain catalog membership.
+async fn publish_loaded(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
+    registries: &LoadRegistries,
+    table_name: &str,
+    native_uuid: &str,
+    previous: Option<crate::catalog::TableMetadata>,
+    segment: SegmentMetadata,
+) -> Result<()> {
     let upsert = previous
         .as_ref()
         .and_then(|table| table.upsert_config().cloned());
@@ -181,7 +206,7 @@ pub async fn load_file(
             catalog,
             registries,
             table_name,
-            &native_uuid,
+            native_uuid,
             &upsert,
             segment,
             &pk_batches,
@@ -192,8 +217,7 @@ pub async fn load_file(
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         save_loaded_membership(&mut cat, table_name, previous, segment)?;
     }
-
-    Ok(row_count)
+    Ok(())
 }
 
 /// Publish a loaded segment of an upsert table: membership and an initial validity
@@ -269,6 +293,7 @@ fn publish_loaded_upsert(
             None => {}
         }
     }
+    drop(manager);
     Ok(())
 }
 
