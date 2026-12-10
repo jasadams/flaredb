@@ -3,14 +3,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Load a CSV or Parquet file into a table as one sealed segment.
+//! Load a CSV or Parquet file, or a folder or glob of them, into a table, one
+//! sealed segment per file.
 //!
 //! The file is read into memory (transforms applied) and sealed by
 //! [`seal_segment`], the one seal every segment goes through: one Iceberg commit,
 //! with the star-tree, inverted and range indexes built at load and the bloom
 //! filters written into the data file. Nothing is left for the indexer to build.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
@@ -205,6 +206,113 @@ pub async fn load_file(
     publish_loaded(&target, sink, previous, segment).await?;
 
     Ok(row_count)
+}
+
+/// The files a `.load` path names, in name order: the file itself, every
+/// `.parquet` and `.csv` file directly in a directory (no recursion; Hive-style
+/// `key=value/` directories are not read as columns), or every file a glob
+/// pattern matches.
+///
+/// # Errors
+/// The path does not exist, the directory holds no `.parquet` or `.csv` file,
+/// the glob pattern is invalid or matches no file, or a directory entry cannot
+/// be read.
+pub fn resolve_load_sources(path: &str) -> Result<Vec<PathBuf>> {
+    let literal = Path::new(path);
+    let mut files = if literal.is_dir() {
+        let mut files = Vec::new();
+        for entry in
+            std::fs::read_dir(literal).with_context(|| format!("cannot read directory {path}"))?
+        {
+            let entry_path = entry
+                .with_context(|| format!("cannot read directory {path}"))?
+                .path();
+            let supported = entry_path
+                .extension()
+                .is_some_and(|ext| ext == "parquet" || ext == "csv");
+            if supported && entry_path.is_file() {
+                files.push(entry_path);
+            }
+        }
+        anyhow::ensure!(
+            !files.is_empty(),
+            "directory {path} has no .parquet or .csv files"
+        );
+        files
+    } else if literal.exists() {
+        return Ok(vec![literal.to_path_buf()]);
+    } else if path.contains(['*', '?', '[']) {
+        let mut files = Vec::new();
+        for entry in glob::glob(path).with_context(|| format!("invalid glob pattern {path}"))? {
+            let entry_path = entry.with_context(|| format!("cannot read a match of {path}"))?;
+            if entry_path.is_file() {
+                files.push(entry_path);
+            }
+        }
+        anyhow::ensure!(!files.is_empty(), "no files match {path}");
+        files
+    } else {
+        bail!("File not found: {path}");
+    };
+    files.sort();
+    Ok(files)
+}
+
+/// One loaded file, reported to the progress callback of [`load_files`].
+#[derive(Debug)]
+pub struct LoadedFile<'a> {
+    /// The file's position in the load, from 1.
+    pub number: usize,
+    /// The number of files in the load.
+    pub total: usize,
+    /// The file.
+    pub path: &'a Path,
+    /// The rows it added.
+    pub rows: usize,
+}
+
+/// Load every file `path` names (see [`resolve_load_sources`]) into `table_name`,
+/// one file at a time and in name order: each file is read, sealed and published
+/// before the next is read, so the memory held is one file's, not the folder's.
+/// `progress` is called after each file. Returns the total rows loaded.
+///
+/// Each file is a segment published as [`load_file`] publishes it, so for an
+/// upsert table a later file's rows win over an earlier file's for the same key.
+///
+/// # Errors
+/// As [`resolve_load_sources`], and as [`load_file`] for the first file that
+/// fails. That error names the file and how many files were already loaded; those
+/// stay loaded, and no later file is read.
+pub async fn load_files(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    path: &str,
+    table_name: &str,
+    sink: &IcebergSink,
+    registries: &LoadRegistries,
+    mut progress: impl FnMut(&LoadedFile<'_>),
+) -> Result<usize> {
+    let files = resolve_load_sources(path)?;
+    let total = files.len();
+    let mut rows_total = 0_usize;
+    for (index, file) in files.iter().enumerate() {
+        let rows = load_file(catalog, data_dir, file, table_name, sink, registries)
+            .await
+            .with_context(|| {
+                format!(
+                    "{} failed ({index} of {total} files were loaded before it)",
+                    file.display()
+                )
+            })?;
+        rows_total += rows;
+        progress(&LoadedFile {
+            number: index + 1,
+            total,
+            path: file,
+            rows,
+        });
+    }
+    Ok(rows_total)
 }
 
 /// Publish the sealed segment: through the upsert registries for an upsert table,

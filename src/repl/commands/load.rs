@@ -4,9 +4,11 @@ use std::sync::{Arc, RwLock};
 use anyhow::Result;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadRegistries, load_file};
+use rust_olap::file_load::{LoadRegistries, load_files};
 use rust_olap::iceberg_sink::IcebergSink;
 
+/// `.load <path> <table_name>`: a file, a directory or a glob. Prints each file as
+/// it is loaded and the total.
 pub async fn handle_load(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -15,16 +17,27 @@ pub async fn handle_load(
     sink: &IcebergSink,
     registries: &LoadRegistries,
 ) -> Result<()> {
-    let row_count = load_file(
+    let mut files = 0_usize;
+    let row_count = load_files(
         catalog,
         data_dir,
-        Path::new(path),
+        path,
         table_name,
         sink,
         registries,
+        |loaded| {
+            files = loaded.number;
+            println!(
+                "[{}/{}] {}: {} rows",
+                loaded.number,
+                loaded.total,
+                loaded.path.display(),
+                loaded.rows
+            );
+        },
     )
     .await?;
-    println!("Loaded {row_count} rows into '{table_name}' from {path}");
+    println!("Loaded {row_count} rows in {files} file(s) into '{table_name}' from {path}");
     Ok(())
 }
 
@@ -255,5 +268,230 @@ mod tests {
             .is_err()
         );
         assert!(catalog.read().unwrap().get_table("events").is_none());
+    }
+
+    fn write_parquet(path: &Path, ids: &[i64], name: &str) {
+        use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(vec![name; ids.len()])),
+            ],
+        )
+        .unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(path).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    /// Segments of `table`: (row count, parquet file name) in catalog order.
+    fn segment_rows(catalog: &Arc<RwLock<Catalog>>, table: &str) -> Vec<usize> {
+        catalog
+            .read()
+            .unwrap()
+            .get_table(table)
+            .unwrap()
+            .segments()
+            .iter()
+            .map(|segment| segment.row_count)
+            .collect()
+    }
+
+    struct Folder {
+        _dir: tempfile::TempDir,
+        data_dir: std::path::PathBuf,
+        folder: std::path::PathBuf,
+        sink: IcebergSink,
+        catalog: Arc<RwLock<Catalog>>,
+    }
+
+    async fn folder_of_three() -> Folder {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let folder = dir.path().join("parts");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_parquet(&folder.join("part-2.parquet"), &[5, 6, 7], "c");
+        write_parquet(&folder.join("part-0.parquet"), &[1], "a");
+        write_parquet(&folder.join("part-1.parquet"), &[2, 3], "b");
+        std::fs::write(folder.join("notes.txt"), "not data").unwrap();
+        // A Hive-style directory is not entered.
+        std::fs::create_dir_all(folder.join("day=1")).unwrap();
+        write_parquet(&folder.join("day=1/part-9.parquet"), &[99], "z");
+        let sink = local_sink(&data_dir).await;
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+        Folder {
+            _dir: dir,
+            data_dir,
+            folder,
+            sink,
+            catalog,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_loads_one_segment_per_file_in_name_order() {
+        let f = folder_of_three().await;
+        handle_load(
+            &f.catalog,
+            &f.data_dir,
+            f.folder.to_str().unwrap(),
+            "parts",
+            &f.sink,
+            &LoadRegistries::default(),
+        )
+        .await
+        .unwrap();
+        // Name order: part-0 (1 row), part-1 (2 rows), part-2 (3 rows); the
+        // notes file and the key=value directory are not loaded.
+        assert_eq!(segment_rows(&f.catalog, "parts"), [1, 2, 3]);
+        assert_eq!(f.sink.committed_data_files("parts").await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_glob_loads_the_matching_files() {
+        let f = folder_of_three().await;
+        let pattern = format!("{}/part-[01].parquet", f.folder.display());
+        handle_load(
+            &f.catalog,
+            &f.data_dir,
+            &pattern,
+            "parts",
+            &f.sink,
+            &LoadRegistries::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(segment_rows(&f.catalog, "parts"), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_file_stops_the_load_and_names_the_file() {
+        let f = folder_of_three().await;
+        // Sorts between part-1 and part-2.
+        std::fs::write(f.folder.join("part-1b.csv"), "id,other\n1,x\n").unwrap();
+        let error = handle_load(
+            &f.catalog,
+            &f.data_dir,
+            f.folder.to_str().unwrap(),
+            "parts",
+            &f.sink,
+            &LoadRegistries::default(),
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("part-1b.csv"), "names the file: {message}");
+        assert!(
+            message.contains("2 of 4 files were loaded"),
+            "says how many were loaded: {message}"
+        );
+        assert!(message.contains("schema mismatch"), "{message}");
+        // The files before it stay loaded; none after it was read.
+        assert_eq!(segment_rows(&f.catalog, "parts"), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_directory_without_data_files_or_a_glob_without_matches_is_an_error() {
+        let f = folder_of_three().await;
+        let empty = f.folder.join("day=1/none");
+        std::fs::create_dir_all(&empty).unwrap();
+        for path in [
+            empty.to_str().unwrap().to_owned(),
+            format!("{}/nothing-*.parquet", f.folder.display()),
+            format!("{}/missing.parquet", f.folder.display()),
+        ] {
+            assert!(
+                handle_load(
+                    &f.catalog,
+                    &f.data_dir,
+                    &path,
+                    "parts",
+                    &f.sink,
+                    &LoadRegistries::default()
+                )
+                .await
+                .is_err(),
+                "{path}"
+            );
+        }
+        assert!(f.catalog.read().unwrap().get_table("parts").is_none());
+    }
+
+    #[tokio::test]
+    async fn on_an_upsert_table_a_later_file_wins_for_a_repeated_key() {
+        let f = folder_of_three().await;
+        f.sink
+            .create_table(
+                &f.catalog,
+                "keyed",
+                &Schema::new(vec![
+                    Field::new("id", DataType::Int64, true),
+                    Field::new("name", DataType::Utf8View, true),
+                ]),
+                rust_olap::table_settings::TableSettings {
+                    upsert: Some(rust_olap::upsert::UpsertConfig {
+                        mode: rust_olap::upsert::UpsertMode::Full,
+                        primary_key_columns: vec!["id".to_owned()],
+                        comparison_column: None,
+                        max_entries: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // Key 2 is in part-1 and again in the later key-overlap file.
+        write_parquet(&f.folder.join("part-3.parquet"), &[2, 8], "later");
+        std::fs::remove_dir_all(f.folder.join("day=1")).unwrap();
+        let registries = LoadRegistries::default();
+        handle_load(
+            &f.catalog,
+            &f.data_dir,
+            f.folder.to_str().unwrap(),
+            "keyed",
+            &f.sink,
+            &registries,
+        )
+        .await
+        .unwrap();
+
+        let ids: Vec<String> = f
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("keyed")
+            .unwrap()
+            .segments()
+            .iter()
+            .map(|segment| segment.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 4);
+        // part-1 (second segment) held keys 2 and 3: key 2 is now invalid there;
+        // part-3 (fourth) keeps both of its rows.
+        let valid = |segment: &str| -> Vec<u32> {
+            rust_olap::bitmap_registry::get_bitmap(&registries.bitmaps, "keyed", segment)
+                .unwrap()
+                .read()
+                .unwrap()
+                .iter()
+                .collect()
+        };
+        assert_eq!(
+            valid(&ids[1]),
+            [1],
+            "key 2 was overwritten by the later file"
+        );
+        assert_eq!(valid(&ids[3]), [0, 1]);
     }
 }

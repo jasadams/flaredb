@@ -4765,6 +4765,7 @@ dependencies = [
  "datafusion",
  "datafusion-datasource",
  "futures",
+ "glob",
  "iceberg",
  "iceberg-catalog-rest",
  "iceberg-datafusion",

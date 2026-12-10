@@ -289,17 +289,98 @@ pub async fn repl_loop(
 
         let _ = rl.add_history_entry(trimmed);
 
-        match handle_input(ctx, trimmed, data_dir, catalog, repl_state).await {
-            Ok(should_quit) => {
-                if should_quit {
-                    break;
-                }
+        // A paste arrives as one input holding every pasted line (bracketed
+        // paste), so each command in it runs on its own, in order.
+        for command in split_pasted_input(trimmed) {
+            match handle_input(ctx, &command, data_dir, catalog, repl_state).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => eprintln!("Error: {e:#}"),
             }
-            Err(e) => eprintln!("Error: {e:#}"),
         }
     }
 
     Ok(())
+}
+
+/// The commands in one input line or paste, in order. A line starting with `.` is
+/// a command of its own. SQL lines accumulate, joined by newlines, until a line
+/// ends with `;`, so a multi-line statement stays one statement; SQL still open at
+/// the end of the input, or at the next `.` line, runs as it is. An input of one
+/// line is that line.
+fn split_pasted_input(input: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut statement = String::new();
+    for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if statement.is_empty() && line.starts_with('.') {
+            commands.push(line.to_owned());
+            continue;
+        }
+        if !statement.is_empty() && line.starts_with('.') {
+            commands.push(std::mem::take(&mut statement));
+            commands.push(line.to_owned());
+            continue;
+        }
+        if !statement.is_empty() {
+            statement.push('\n');
+        }
+        statement.push_str(line);
+        if line.ends_with(';') {
+            commands.push(std::mem::take(&mut statement));
+        }
+    }
+    if !statement.is_empty() {
+        commands.push(statement);
+    }
+    commands
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::split_pasted_input;
+
+    #[test]
+    fn a_paste_of_several_load_lines_is_one_command_per_line() {
+        assert_eq!(
+            split_pasted_input(".load a.parquet t\n.load b.parquet t\r\n\n.load c.csv t\n"),
+            [".load a.parquet t", ".load b.parquet t", ".load c.csv t"]
+        );
+    }
+
+    #[test]
+    fn a_multi_line_select_is_one_statement() {
+        assert_eq!(
+            split_pasted_input("SELECT a,\n  COUNT(*)\nFROM t\nGROUP BY a;"),
+            ["SELECT a,\nCOUNT(*)\nFROM t\nGROUP BY a;"]
+        );
+    }
+
+    #[test]
+    fn a_paste_mixing_a_load_and_sql_keeps_the_order() {
+        assert_eq!(
+            split_pasted_input(".load a.csv t\nSELECT COUNT(*)\nFROM t;\n.tables\nSELECT 1"),
+            [
+                ".load a.csv t",
+                "SELECT COUNT(*)\nFROM t;",
+                ".tables",
+                "SELECT 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_typed_line_is_unchanged() {
+        assert_eq!(split_pasted_input("SELECT 1"), ["SELECT 1"]);
+        assert_eq!(split_pasted_input(".tables"), [".tables"]);
+    }
+
+    #[test]
+    fn open_sql_before_a_dot_command_runs_first() {
+        assert_eq!(
+            split_pasted_input("SELECT 1\n.tables"),
+            ["SELECT 1", ".tables"]
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines)]
