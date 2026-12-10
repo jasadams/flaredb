@@ -104,7 +104,6 @@ impl OwnedRetirementAuthority {
             retained_reference: false,
             active_staging: false,
         };
-        let validity = crate::owned_recovery::validity_binding_for_root(root)?;
         // A fresh namespace listing is also required for DROP/recreate and
         // aliases: a native removal alone cannot prove owned unreachability.
         for name in self.sink.list_owned_tables().await? {
@@ -129,7 +128,7 @@ impl OwnedRetirementAuthority {
                 observation.retained_reference = true;
             }
             if let Some(current) = table.metadata().current_snapshot()
-                && snapshot_references_root(&table, current, root, validity.as_ref()).await?
+                && snapshot_references_root(&table, current, root).await?
             {
                 observation.current = true;
             }
@@ -140,7 +139,7 @@ impl OwnedRetirementAuthority {
                 if Some(snapshot.snapshot_id()) == table.metadata().current_snapshot_id() {
                     continue;
                 }
-                if snapshot_references_root(&table, snapshot, root, validity.as_ref()).await? {
+                if snapshot_references_root(&table, snapshot, root).await? {
                     observation.retained_reference = true;
                 }
             }
@@ -175,7 +174,6 @@ async fn snapshot_references_root(
     table: &Table,
     snapshot: &SnapshotRef,
     root: &RetirementRoot,
-    validity: Option<&crate::owned_recovery::ValidityBinding>,
 ) -> Result<bool> {
     if root_contains(root, snapshot.manifest_list()) {
         return Ok(true);
@@ -189,21 +187,11 @@ async fn snapshot_references_root(
         let manifest = table.manifest_reader().read(&file).await?;
         // Both data and delete manifests are visited, preserving retained
         // snapshot delete semantics without relying on a data-only scan.
-        if manifest.entries().iter().any(|entry| {
-            entry.is_alive()
-                && (root_contains(root, entry.data_file().file_path())
-                    || validity.is_some_and(|binding| {
-                        table.metadata().uuid().to_string() == binding.shared_uuid
-                            && entry
-                                .data_file()
-                                .file_path()
-                                .rsplit('/')
-                                .next()
-                                .is_some_and(|name| {
-                                    name.starts_with(&format!("{}-", binding.segment))
-                                })
-                    }))
-        }) {
+        if manifest
+            .entries()
+            .iter()
+            .any(|entry| entry.is_alive() && root_contains(root, entry.data_file().file_path()))
+        {
             return Ok(true);
         }
     }

@@ -574,7 +574,6 @@ pub fn start_ingestion_pipeline(
         Arc::clone(&mutable_provider),
     )?;
 
-    let validity_store = repl_state.iceberg_startree_registry.shared_index_store();
     let mut tasks = Vec::with_capacity(partition_segments.len());
     for ((idx, mutable_segment), committed) in partition_segments
         .into_iter()
@@ -598,7 +597,6 @@ pub fn start_ingestion_pipeline(
             Arc::clone(&repl_state.memory_pressure_flag),
             Arc::clone(&repl_state.bitmap_registry),
             Arc::clone(&repl_state.iceberg_sink),
-            validity_store.clone(),
             repl_state
                 .ingestion_runtime
                 .as_ref()

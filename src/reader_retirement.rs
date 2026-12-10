@@ -1141,21 +1141,10 @@ impl RetirementAuthority for NativeRetirementAuthority {
             retained_reference: false,
             active_staging: false,
         };
-        let validity = crate::owned_recovery::validity_binding_for_root(root)?;
         for name in catalog.list_tables() {
             let table = catalog
                 .get_table(name)
                 .context("native retirement table missing")?;
-            if let Some(binding) = &validity
-                && name == binding.table
-                && table.table_uuid() == binding.native_uuid
-                && table
-                    .segments()
-                    .iter()
-                    .any(|segment| segment.id == binding.segment)
-            {
-                observation.current = true;
-            }
             // Independently veto deletion of a reused native path or URL,
             // even if a recreated table has a different UUID.
             for segment in table.segments() {

@@ -281,7 +281,6 @@ impl CapacityFixture {
                 Arc::new(AtomicU8::new(0)),
                 bitmaps,
                 Arc::clone(&sink),
-                None,
                 &runtime,
             )?;
             query.register_table(table, provider.clone())?;

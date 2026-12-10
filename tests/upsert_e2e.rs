@@ -105,16 +105,6 @@ fn hash_int64_pk(batch: &RecordBatch, pk_column: &str, row: usize) -> u64 {
     xxhash_rust::xxh64::xxh64(&bytes, 0)
 }
 
-/// Write a `RoaringBitmap` to `valid_docs.bitmap` inside the given directory.
-fn write_validity_bitmap(dir: &std::path::Path, bitmap: &roaring::RoaringBitmap) {
-    let bitmap_path = dir.join("valid_docs.bitmap");
-    let file = std::fs::File::create(&bitmap_path).expect("should create bitmap file");
-    let mut writer = std::io::BufWriter::new(file);
-    bitmap
-        .serialize_into(&mut writer)
-        .expect("should serialize bitmap");
-}
-
 /// Read all `RecordBatch`es from a Parquet file at the given path.
 /// The Iceberg data file a seal committed.
 fn sealed_file(meta: &rust_olap::catalog::SegmentMetadata) -> std::path::PathBuf {
@@ -505,15 +495,13 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
     assert_eq!(meta1.row_count, 3, "segment 1 should have 3 rows");
     assert_eq!(meta2.row_count, 2, "segment 2 should have 2 rows");
 
-    // Simulate what the upsert manager does on rebuild: write a validity
-    // bitmap to the older segment marking id=1 (row 0) as invalidated.
-    let seg1_dir = data_dir.join("tables").join("profiles").join(&meta1.id);
+    // Simulate what the upsert manager does on rebuild: a validity bitmap for
+    // the older segment marking id=1 (row 0) as invalidated.
     let seg1_file = sealed_file(&meta1);
     let mut bitmap = RoaringBitmap::new();
     bitmap.insert(1); // row 1 (id=2) is valid
     bitmap.insert(2); // row 2 (id=3) is valid
     // Row 0 (id=1) is NOT in the bitmap — it's been superseded.
-    write_validity_bitmap(&seg1_dir, &bitmap);
 
     // Read segment 1 and apply bitmap filter.
     let seg1_batches = read_parquet_batches(&seg1_file);
@@ -695,7 +683,7 @@ fn upsert_config_persists_across_catalog_reload() {
 ///       routes through `SegmentQueryPlanner` with the bitmap registry
 ///       attached) returns the correct count.
 ///
-/// No `valid_docs.bitmap` file is written to disk — the in-memory registry
+/// No validity file is written to disk — the in-memory registry
 /// is the sole source of truth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bitmap_registry_invalidation_across_segments() {
@@ -799,7 +787,7 @@ async fn bitmap_registry_invalidation_across_segments() {
 
     // ── Step 8: Flip the bitmap bit — simulate upsert invalidation ───
     // Access the bitmap through the registry's public type alias and flip
-    // bob's bit to mark the old row as invalidated. No valid_docs.bitmap
+    // bob's bit to mark the old row as invalidated. No validity
     // file is written to disk — the registry is the sole source of truth.
     let bitmap1_lock = {
         let reg = bitmap_registry.read().expect("registry read lock");
@@ -828,11 +816,14 @@ async fn bitmap_registry_invalidation_across_segments() {
         );
     }
 
-    // Confirm no bitmap file exists on disk — the in-memory registry
-    // is the sole source of truth.
+    // Confirm validity is stored nowhere on disk — the in-memory registry is the
+    // sole source of truth, so the segment directory holds no files at all.
+    let seg1_files: Vec<_> = std::fs::read_dir(&seg1_dir)
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+        .unwrap_or_default();
     assert!(
-        !seg1_dir.join("valid_docs.bitmap").exists(),
-        "no bitmap file should exist on disk for segment 1"
+        seg1_files.is_empty(),
+        "segment 1 directory must hold no validity file: {seg1_files:?}"
     );
 
     // ── Step 10: Ingest batch 2, freeze, and flush to segment 2 ──────

@@ -13,19 +13,17 @@
 //! For a streaming upsert table (e.g. `profiles`), ingestion registers a
 //! `MutableTableProvider` as the `public.<table>` override, so it — not
 //! `OlapSchema`'s `SegmentTable` — serves the query. `OlapSchema` resolves each
-//! committed segment's `valid_doc_ids` registry-first (with a local
-//! `valid_docs.bitmap` fallback), but `MutableTableProvider::refresh_immutable_\
-//! from_catalog` used to build every immutable `ParquetSegment` with
-//! `valid_doc_ids = None` and held no registry. On a fresh node whose
-//! `valid_docs.bitmap` sidecars are absent (validity lives in the hydrated
-//! in-memory registry), committed upsert segments therefore served with no
-//! validity → `SELECT COUNT(*) WHERE first_seen IS NOT NULL` returned the
+//! committed segment's `valid_doc_ids` from the registry, but
+//! `MutableTableProvider::refresh_immutable_from_catalog` used to build every immutable `ParquetSegment` with
+//! `valid_doc_ids = None` and held no registry. On a fresh node
+//! (validity lives in the hydrated in-memory registry), committed upsert segments
+//! therefore served with no validity → `SELECT COUNT(*) WHERE first_seen IS NOT NULL` returned the
 //! physical count (all superseded versions) instead of the valid count.
 //!
 //! ## Why this exercises the bug (and an `OlapSchema`-only test would not)
 //!
 //! The provider is registered with `DataFusion` and queried through its real
-//! `scan` path. The committed segment has NO `valid_docs.bitmap` on disk
+//! `scan` path. The committed segment has no validity file on disk
 //! (fresh-node simulation); the only source of validity is the in-memory
 //! registry — exactly what the writer's startup hydration produces. Before the
 //! fix the override ignored that registry and returned N (physical); after the
@@ -79,7 +77,7 @@ const VALID_ROWS: usize = 3;
 const VALID_DOC_IDS: [u32; 3] = [2, 4, 5];
 
 /// Write the committed segment's `data.parquet` in a deterministic single batch
-/// at `tables/<TABLE>/<seg_id>/`. NO `valid_docs.bitmap` is written — the
+/// at `tables/<TABLE>/<seg_id>/`. No validity file is written — the
 /// fresh-node case where validity lives only in the hydrated registry.
 fn write_committed_segment(data_dir: &Path, segment_id: &str) -> (SchemaRef, u64) {
     let schema = profiles_schema();
@@ -107,28 +105,17 @@ fn write_committed_segment(data_dir: &Path, segment_id: &str) -> (SchemaRef, u64
         .expect("stat parquet")
         .len();
 
-    assert!(
-        !segment_dir.join("valid_docs.bitmap").exists(),
-        "fresh-node simulation: there must be NO local validity sidecar"
+    let entries: Vec<_> = std::fs::read_dir(&segment_dir)
+        .expect("list segment dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![std::ffi::OsString::from("data.parquet")],
+        "fresh-node simulation: the segment directory holds only the data file"
     );
 
     (schema, size_bytes)
-}
-
-/// Write a `valid_docs.bitmap` sidecar next to the segment's `data.parquet`,
-/// matching the on-disk format `ParquetSegment::load_bitmap` reads. Used to
-/// exercise `resolve_validity`'s local disk-fallback branch (registry miss).
-fn write_validity_sidecar(data_dir: &Path, segment_id: &str, valid_doc_ids: &[u32]) {
-    let segment_dir = data_dir.join("tables").join(TABLE).join(segment_id);
-    let mut bitmap = RoaringBitmap::new();
-    bitmap.extend(valid_doc_ids.iter().copied());
-    let path = segment_dir.join("valid_docs.bitmap");
-    let file = std::fs::File::create(&path).expect("create sidecar");
-    let mut writer = std::io::BufWriter::new(file);
-    bitmap
-        .serialize_into(&mut writer)
-        .expect("serialize sidecar");
-    std::io::Write::flush(&mut writer).expect("flush sidecar");
 }
 
 /// Build a catalog that knows about the committed segment so
@@ -319,41 +306,4 @@ async fn mutable_provider_without_registry_entry_serves_all_rows() {
         i64::try_from(PHYSICAL_ROWS).expect("physical count fits i64"),
         "append-only table must serve all physical rows ({PHYSICAL_ROWS}), got {count}"
     );
-}
-
-/// Disk-fallback branch of `resolve_validity`: registry MISS but a local
-/// `valid_docs.bitmap` sidecar present on the segment dir. The override must
-/// still apply that validity (count == valid count, no duplicate PKs). This
-/// guards the local-fallback path the fix relies on — distinct from the
-/// registry-hit path the first test covers.
-#[tokio::test]
-async fn mutable_provider_applies_disk_sidecar_validity_when_registry_misses() {
-    let tmp = TempDir::new().expect("temp dir");
-    let data_dir = tmp.path().join("data");
-    let segment_id = format!("{TABLE}__p0__o6");
-
-    let (schema, size_bytes) = write_committed_segment(&data_dir, &segment_id);
-    // The validity lives ONLY on disk this time — no registry entry.
-    write_validity_sidecar(&data_dir, &segment_id, &VALID_DOC_IDS);
-    let catalog = build_catalog(&data_dir, &schema, &segment_id, size_bytes);
-
-    let registry = new_bitmap_registry();
-    let provider = build_provider(&schema, &catalog, &registry);
-
-    assert_eq!(
-        provider.immutable_validity_flags(),
-        vec![true],
-        "disk sidecar must be picked up when the registry misses"
-    );
-
-    let count = count_non_null_first_seen(&provider).await;
-    assert_eq!(
-        count,
-        i64::try_from(VALID_ROWS).expect("valid count fits i64"),
-        "disk-fallback validity must yield the valid count ({VALID_ROWS}), got {count}"
-    );
-
-    let (total, distinct) = select_ids(&provider).await;
-    assert_eq!(total, VALID_ROWS, "SELECT id must return only valid rows");
-    assert_eq!(total, distinct, "SELECT id must contain no duplicate PKs");
 }

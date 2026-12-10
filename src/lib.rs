@@ -46,7 +46,6 @@ pub mod segment;
 pub mod segment_indexes;
 pub mod segment_query;
 pub mod session;
-pub mod shared_validity;
 pub mod star_tree;
 pub mod storage_drop;
 pub mod table_config;

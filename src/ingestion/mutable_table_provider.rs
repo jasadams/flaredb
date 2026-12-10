@@ -120,8 +120,7 @@ pub struct MutableTableProvider {
     /// Per-segment upsert validity bitmaps (the SAME shared registry the writer
     /// hydrates at startup and that `OlapSchema` uses). When set,
     /// [`refresh_immutable_from_catalog`] resolves each rebuilt immutable
-    /// segment's `valid_doc_ids` registry-first (with a `valid_docs.bitmap` disk
-    /// fallback) so the streaming override excludes upsert-invalidated rows
+    /// segment's `valid_doc_ids` from the registry so the streaming override excludes upsert-invalidated rows
     /// instead of serving physical, un-deduplicated counts (FLA-127). `None` for
     /// append-only deployments — a registry miss ⇒ all rows valid, exactly as
     /// before.
@@ -625,15 +624,12 @@ impl MutableTableProvider {
             .map(|(id, row_count, parquet_location, size_bytes)| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(id);
                 // Upsert validity bitmap (FLA-127): resolve identically to
-                // OlapSchema::table (registry-first, then local valid_docs.bitmap)
+                // OlapSchema::table (from the registry)
                 // so the streaming override excludes upsert-invalidated rows. A
                 // registry miss ⇒ None ⇒ all rows valid (append-only).
-                let valid_doc_ids = crate::bitmap_registry::resolve_validity(
-                    self.bitmap_registry.as_ref(),
-                    table_name,
-                    id,
-                    &seg_dir,
-                );
+                let valid_doc_ids = self.bitmap_registry.as_ref().and_then(|registry| {
+                    crate::bitmap_registry::get_bitmap(registry, table_name, id)
+                });
                 let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),

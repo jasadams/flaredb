@@ -52,10 +52,9 @@ pub struct OlapSchema {
     /// Per-segment upsert validity bitmaps, so the native (`SELECT *`) scan path
     /// excludes upsert-invalidated (dead) rows — including a bare `SELECT *` with
     /// no predicate (single-copy step 4.4 / the F2 gap). `None` for append-only
-    /// deployments (no upsert table ever registers a bitmap). Looked up
-    /// registry-first, with a local `valid_docs.bitmap` disk fallback.
+    /// deployments (no upsert table ever registers a bitmap). The registry is the
+    /// one validity store.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
-    frozen_validity: bool,
     admission_leases: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
     admission_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
@@ -193,7 +192,6 @@ impl OlapSchema {
             object_store_config: None,
             recovery_registry: None,
             bitmap_registry: None,
-            frozen_validity: false,
             admission_leases: HashMap::new(),
             admission_lifetime: None,
         }
@@ -230,7 +228,6 @@ impl OlapSchema {
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
-            frozen_validity: false,
             admission_leases: HashMap::new(),
             admission_lifetime: None,
         };
@@ -456,7 +453,7 @@ impl OlapSchema {
             pins,
             hot_batches,
         } = capture;
-        let bitmaps = self.capture_bitmaps(name, table, data_dir, lifetime)?;
+        let bitmaps = self.capture_bitmaps(name, table, lifetime)?;
         let mut snapshot = Catalog::empty(data_dir);
         snapshot.insert_table_snapshot(name.to_owned(), table.clone())?;
         let snapshot = Arc::new(RwLock::new(snapshot));
@@ -470,7 +467,6 @@ impl OlapSchema {
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: Some(Arc::clone(&bitmaps)),
-            frozen_validity: true,
             admission_leases: pins.clone(),
             admission_lifetime: Some(Arc::clone(lifetime)),
         };
@@ -526,7 +522,6 @@ impl OlapSchema {
         &self,
         name: &str,
         table: &crate::catalog::TableMetadata,
-        data_dir: &std::path::Path,
         lifetime: &crate::read_lifetime::ReadLifetime,
     ) -> anyhow::Result<crate::bitmap_registry::BitmapRegistry> {
         let bitmaps = crate::bitmap_registry::new_bitmap_registry();
@@ -550,15 +545,13 @@ impl OlapSchema {
                         .map_err(|error| anyhow::anyhow!("validity bitmap poisoned: {error}"))?
                         .clone(),
                 ),
-                None => ParquetSegment::load_bitmap(
-                    &data_dir.join("tables").join(name).join(&segment.id),
-                )?,
+                None => None,
             };
             if let Some(bitmap) = bitmap {
                 crate::bitmap_registry::register_bitmap(&bitmaps, name, &segment.id, bitmap)?;
             } else {
-                // Every upsert segment gets its initial validity on disk before
-                // it is published; without it, superseded rows would read as live.
+                // Every upsert segment is in the registry (rebuilt at startup,
+                // registered at seal); without it, superseded rows would read as live.
                 anyhow::ensure!(
                     table.upsert_config().is_none(),
                     "committed native segment '{}' has missing validity",
@@ -571,8 +564,8 @@ impl OlapSchema {
     }
 
     /// Attach the per-segment upsert validity-bitmap registry so the native scan
-    /// path excludes dead rows (single-copy step 4.4). When unset, the disk
-    /// fallback (`valid_docs.bitmap`) is used; append-only tables have neither.
+    /// path excludes dead rows (single-copy step 4.4). When unset, the
+    /// registry is absent and every row reads as valid; append-only tables have none.
     #[must_use]
     pub fn with_bitmap_registry(
         mut self,
@@ -582,30 +575,16 @@ impl OlapSchema {
         self
     }
 
-    /// Resolve a segment's validity bitmap: in-memory registry first (live upsert
-    /// invalidations), else the local `valid_docs.bitmap`. `None` ⇒ all rows valid.
-    ///
-    /// Delegates to [`crate::bitmap_registry::resolve_validity`] so this path and
-    /// the streaming `MutableTableProvider` override resolve validity identically
-    /// (FLA-127 — the override previously ignored the registry and served physical
-    /// counts).
+    /// Resolve a segment's validity bitmap from the in-memory registry (live upsert
+    /// invalidations). `None` ⇒ all rows valid.
     fn validity_bitmap(
         &self,
         table_name: &str,
         segment_id: &str,
-        segment_dir: &std::path::Path,
     ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
-        if self.frozen_validity {
-            return self.bitmap_registry.as_ref().and_then(|registry| {
-                crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
-            });
-        }
-        crate::bitmap_registry::resolve_validity(
-            self.bitmap_registry.as_ref(),
-            table_name,
-            segment_id,
-            segment_dir,
-        )
+        self.bitmap_registry.as_ref().and_then(|registry| {
+            crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
+        })
     }
 
     /// Attach a per-table recovery registry so the query path gates queries
@@ -688,7 +667,6 @@ impl SchemaProvider for OlapSchema {
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
-            frozen_validity: self.frozen_validity,
             admission_leases: self.admission_leases.clone(),
             admission_lifetime: self.admission_lifetime.as_ref().map(Arc::clone),
         };
@@ -789,7 +767,7 @@ impl OlapSchema {
                 let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
                 // Upsert validity bitmap (single-copy step 4.4): so the native
                 // scan excludes dead rows even for a bare `SELECT *`.
-                let valid_doc_ids = self.validity_bitmap(name, &seg.id, &seg_dir);
+                let valid_doc_ids = self.validity_bitmap(name, &seg.id);
                 let ps = ParquetSegment::with_index_cache_and_location(
                     seg_dir.clone(),
                     Arc::clone(&schema),
@@ -1636,23 +1614,13 @@ mod tests {
         let cat = schema.catalog.read().unwrap();
 
         let error = schema
-            .capture_bitmaps(
-                "upserts",
-                cat.get_table("upserts").unwrap(),
-                tmp.path(),
-                &lifetime,
-            )
+            .capture_bitmaps("upserts", cat.get_table("upserts").unwrap(), &lifetime)
             .expect_err("an upsert segment with no bitmap must not read as all-valid");
         assert!(error.to_string().contains("missing validity"), "{error}");
 
         // An append-only table has no validity by design.
         schema
-            .capture_bitmaps(
-                "appends",
-                cat.get_table("appends").unwrap(),
-                tmp.path(),
-                &lifetime,
-            )
+            .capture_bitmaps("appends", cat.get_table("appends").unwrap(), &lifetime)
             .expect("append-only segments need no bitmap");
     }
 

@@ -52,15 +52,15 @@ use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
 use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
-/// Prepare disk validity before publication while the caller holds the upsert manager.
-/// Committed IDs retain their existing sidecar on replay.
+/// Build the all-valid initial validity bitmap for a new segment before publication,
+/// while the caller holds the upsert manager. A segment already in the catalog (a
+/// replay) keeps the live registry bitmap, so this returns `None` for it.
 fn prepare_initial_validity(
     catalog: &Arc<std::sync::RwLock<Catalog>>,
     table_name: &str,
     native_uuid: &str,
     segment_id: &str,
     flushed_row_count: usize,
-    segment_dir: &std::path::Path,
 ) -> Result<Option<roaring::RoaringBitmap>> {
     let catalog = catalog.read().map_err(|error| {
         anyhow::anyhow!("catalog lock poisoned before bitmap preparation: {error}")
@@ -84,25 +84,6 @@ fn prepare_initial_validity(
     let flushed_u32 = u32::try_from(flushed_row_count)
         .context("segment row count exceeds u32::MAX for validity bitmap")?;
     bitmap.insert_range(0..flushed_u32);
-    let bitmap_path = segment_dir.join("valid_docs.bitmap");
-    let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
-    let mut writer = std::io::BufWriter::new(
-        std::fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create bitmap: {}", tmp_path.display()))?,
-    );
-    bitmap
-        .serialize_into(&mut writer)
-        .context("failed to serialize initial validity bitmap")?;
-    std::io::Write::flush(&mut writer).context("failed to flush initial validity bitmap")?;
-    writer
-        .get_ref()
-        .sync_all()
-        .context("failed to sync initial validity bitmap")?;
-    drop(writer);
-    std::fs::rename(&tmp_path, &bitmap_path).context("failed to rename initial validity bitmap")?;
-    std::fs::File::open(segment_dir)?
-        .sync_all()
-        .context("failed to sync initial validity directory")?;
     Ok(Some(bitmap))
 }
 
@@ -242,14 +223,6 @@ struct LoopContext {
     /// The Iceberg sink every seal commits through: the one durable copy of a
     /// sealed segment.
     iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
-    /// Optional shared index store `(object-store config, prefix)` (Phase 5c.2).
-    /// When set (S3 + a configured index store), each flushed segment's validity
-    /// bitmap is also published as an immutable shared version. `None` preserves
-    /// the local-only-bitmap behavior.
-    validity_store: Option<(
-        std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
-        std::sync::Arc<str>,
-    )>,
 }
 
 impl Drop for LoopContext {
@@ -768,10 +741,6 @@ impl IngestionTask {
         memory_pressure: Arc<AtomicU8>,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
         iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
-        validity_store: Option<(
-            std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
-            std::sync::Arc<str>,
-        )>,
         runtime: &Arc<IngestionRuntime>,
     ) -> Result<Self> {
         // Retain the generation selected when this task was created. A queued
@@ -834,7 +803,6 @@ impl IngestionTask {
             memory_pressure,
             bitmap_registry,
             iceberg_sink,
-            validity_store,
         };
 
         runtime.register(ctx)?;
@@ -1362,17 +1330,7 @@ impl IngestionTask {
             if ctx.mutable_segment.num_rows() > 0
                 && crate::segment_query::Segment::row_count(ctx.mutable_segment.as_ref()) == Some(0)
             {
-                let result = async {
-                    let validity = crate::bitmap_registry::flush_dirty_bitmaps(
-                        &ctx.bitmap_registry,
-                        &ctx.catalog,
-                        &ctx.data_dir,
-                        &ctx.config.table_name,
-                    )?;
-                    Self::maybe_publish_shared_validity(ctx, &validity).await?;
-                    Self::complete_flush(ctx, ctx.mutable_segment.latest_offset())
-                }
-                .await;
+                let result = Self::complete_flush(ctx, ctx.mutable_segment.latest_offset());
                 result.map_err(|error| (index, error))?;
             }
         }
@@ -1603,8 +1561,8 @@ impl IngestionTask {
     /// Invalidate a single row in an immutable (Parquet) segment by flipping
     /// a bit in the in-memory bitmap registry.
     ///
-    /// This is a single in-memory operation — no disk I/O. The bitmap is
-    /// flushed to disk during segment flush via `flush_dirty_bitmaps`.
+    /// This is a single in-memory operation — no disk I/O. The registry is the
+    /// one validity store; it is rebuilt from Iceberg at startup.
     fn invalidate_immutable_row(
         bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
         table_name: &str,
@@ -1814,10 +1772,9 @@ impl IngestionTask {
         star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
     ) -> Result<()> {
         let pk_batches = Self::prepare_post_flush_pk(ctx, &meta).await?;
-        let flushed_validity = Self::post_flush_updates(ctx, meta, pk_batches.as_deref())?;
+        Self::post_flush_updates(ctx, meta, pk_batches.as_deref())?;
         #[cfg(test)]
         Self::inject_failure(ctx, 4)?;
-        Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
         #[cfg(test)]
         Self::inject_failure(ctx, 5)?;
         // Publish the star-tree config so a reader with no local config learns it.
@@ -1883,71 +1840,6 @@ impl IngestionTask {
         }
     }
 
-    /// Phase 5c.2: publish each just-flushed segment's validity bitmap as a new
-    /// immutable version in the shared index store, so the one piece of
-    /// owned-segment state that is NOT rebuildable from the Parquet is durable
-    /// beyond local disk. No-op when no shared index store is configured or
-    /// nothing was flushed (append-only tables). Fail-loud (propagates) so a lost
-    /// invalidation never silently resurrects deleted rows.
-    async fn maybe_publish_shared_validity(
-        ctx: &LoopContext,
-        flushed_validity: &[(String, roaring::RoaringBitmap)],
-    ) -> Result<()> {
-        let Some((store_cfg, prefix)) = ctx.validity_store.as_ref() else {
-            return Ok(());
-        };
-        if flushed_validity.is_empty() {
-            return Ok(());
-        }
-        let catalog = Arc::clone(&ctx.catalog);
-        let data_dir = ctx.data_dir.clone();
-        let table = ctx.config.table_name.clone();
-        let native_uuid = ctx.native_uuid.clone();
-        let sink = Arc::clone(&ctx.iceberg_sink);
-        let store_cfg = Arc::clone(store_cfg);
-        let prefix = Arc::clone(prefix);
-        let flushed_validity = flushed_validity.to_vec();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let runtime = tokio::runtime::Handle::current();
-            let catalog = catalog.read().map_err(|error| {
-                anyhow::anyhow!("validity publication catalog poisoned: {error}")
-            })?;
-            let current = catalog
-                .get_table(&table)
-                .context("validity table has been dropped")?;
-            anyhow::ensure!(
-                current.table_uuid() == native_uuid,
-                "validity publication generation has been dropped"
-            );
-            let gate = sink.maintenance_gate();
-            let _maintenance = runtime.block_on(gate.lock());
-            let shared_uuid = runtime
-                .block_on(sink.load_owned_table(&table))?
-                .metadata()
-                .uuid()
-                .to_string();
-            for (segment, bitmap) in flushed_validity {
-                let qualified = crate::owned_recovery::persist_validity_binding(
-                    &data_dir,
-                    &store_cfg,
-                    &prefix,
-                    &table,
-                    &segment,
-                    &native_uuid,
-                    &shared_uuid,
-                )?;
-                runtime.block_on(crate::shared_validity::publish_next(
-                    &store_cfg, &prefix, &qualified, &segment, &bitmap,
-                ))?;
-            }
-            drop(catalog);
-            Ok(())
-        })
-        .await
-        .context("shared validity publication worker failed")?
-        .context("failed to publish UUID-bound shared validity versions")
-    }
-
     /// Prepare storage input before entering the bounded publication section.
     async fn prepare_post_flush_pk(
         ctx: &LoopContext,
@@ -1993,7 +1885,7 @@ impl IngestionTask {
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         pk_batches: Option<&[RecordBatch]>,
-    ) -> Result<Vec<(String, roaring::RoaringBitmap)>> {
+    ) -> Result<()> {
         let _publication = ctx
             .table_provider
             .publication_fence()
@@ -2015,14 +1907,9 @@ impl IngestionTask {
             })
             .transpose()?;
 
-        // Prepare initial disk validity before exposing catalog membership.
+        // Prepare initial validity before exposing catalog membership.
         // Readers must acquire one coherent membership/live-mask
         // generation; bitmap publication uses the catalog -> registry order.
-        let segment_dir = ctx
-            .data_dir
-            .join("tables")
-            .join(&ctx.config.table_name)
-            .join(&new_segment_id);
         let initial_bitmap = if publication_manager.is_some() {
             prepare_initial_validity(
                 &ctx.catalog,
@@ -2030,7 +1917,6 @@ impl IngestionTask {
                 &ctx.native_uuid,
                 &new_segment_id,
                 flushed_row_count,
-                &segment_dir,
             )?
         } else {
             None
@@ -2086,21 +1972,10 @@ impl IngestionTask {
             }
         }
 
-        let flushed_validity = if ctx.upsert_manager.is_some() {
-            crate::bitmap_registry::flush_dirty_bitmaps(
-                &ctx.bitmap_registry,
-                &ctx.catalog,
-                &ctx.data_dir,
-                &ctx.config.table_name,
-            )?
-        } else {
-            Vec::new()
-        };
-
-        // Keep the manager through bitmap checkpoint publication.
+        // Keep the manager through publication.
         drop(publication_manager);
 
-        Ok(flushed_validity)
+        Ok(())
     }
 
     /// Seal the frozen batches with exponential backoff.
@@ -2189,7 +2064,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initial_validity_replay_preserves_committed_disk_invalidations() -> Result<()> {
+    fn initial_validity_replay_preserves_live_registry_invalidations() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut catalog = Catalog::load(root.path())?;
         catalog.create_table(
@@ -2198,11 +2073,8 @@ mod tests {
         )?;
         let uuid = catalog.get_table("events").unwrap().table_uuid().to_owned();
         let catalog = Arc::new(std::sync::RwLock::new(catalog));
-        let directory = root.path().join("segment");
-        std::fs::create_dir(&directory)?;
-        let initial =
-            prepare_initial_validity(&catalog, "events", &uuid, "segment", 10, &directory)?
-                .expect("fresh segment prepares validity");
+        let initial = prepare_initial_validity(&catalog, "events", &uuid, "segment", 10)?
+            .expect("fresh segment prepares validity");
         let metadata = crate::catalog::SegmentMetadata {
             id: "segment".into(),
             row_count: 10,
@@ -2227,33 +2099,15 @@ mod tests {
         )?;
         let live = crate::bitmap_registry::get_bitmap(&registry, "events", "segment").unwrap();
         live.write().unwrap().remove(0);
-        let bitmap_path = directory.join("valid_docs.bitmap");
-        live.read()
-            .unwrap()
-            .serialize_into(std::fs::File::create(&bitmap_path)?)?;
-        let invalidated_bytes = std::fs::read(&bitmap_path)?;
-        assert!(
-            prepare_initial_validity(&catalog, "events", &uuid, "segment", 10, &directory)?
-                .is_none()
-        );
-        assert_eq!(std::fs::read(&bitmap_path)?, invalidated_bytes);
-        assert!(!directory.join("valid_docs.bitmap.tmp").exists());
+        assert!(prepare_initial_validity(&catalog, "events", &uuid, "segment", 10)?.is_none());
         crate::bitmap_registry::publish_segment(
             &catalog, &registry, "events", &uuid, metadata, None,
         )?;
         assert_eq!(live.read().unwrap().len(), 9);
         assert!(
-            prepare_initial_validity(
-                &catalog,
-                "events",
-                "different-generation",
-                "segment",
-                10,
-                &directory
-            )
-            .is_err()
+            prepare_initial_validity(&catalog, "events", "different-generation", "segment", 10)
+                .is_err()
         );
-        assert_eq!(std::fs::read(bitmap_path)?, invalidated_bytes);
         Ok(())
     }
 

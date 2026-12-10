@@ -1625,7 +1625,7 @@ mod tests {
     #[test]
     fn atomic_snapshot_pairs_old_sidecars_with_old_file_during_replacement() {
         let (_root, source) = source_fixture();
-        let sidecar = source.with_file_name("valid_docs.bitmap");
+        let sidecar = source.with_file_name("visibility.sidecar");
         std::fs::write(&sidecar, b"old visibility").expect("old visibility");
         let replacement_source = source.clone();
         let replacement_sidecar = sidecar.clone();
@@ -1679,7 +1679,7 @@ mod tests {
     #[test]
     fn remote_snapshot_captures_sidecars_before_replacement() {
         let (_root, source) = source_fixture();
-        let sidecar = source.with_file_name("valid_docs.bitmap");
+        let sidecar = source.with_file_name("visibility.sidecar");
         std::fs::write(&sidecar, b"old visibility").expect("old visibility");
         let replacement_sidecar = sidecar.clone();
         let location = format!("s3://test/{}", uuid::Uuid::new_v4());
