@@ -16,9 +16,14 @@ use serde::{Deserialize, Serialize};
 /// File name of the index record inside a segment directory.
 pub const INDEXES_FILENAME: &str = "indexes.json";
 
-/// A kind of sidecar index a segment can carry.
+/// A kind of sidecar index file a segment can carry and whose build state is
+/// recorded in `indexes.json`.
+///
+/// Not [`crate::index_catalog::IndexKind`]: that names every artifact kind the
+/// index catalog binds to a data file, bloom filters included, and bloom filters
+/// live inside the Parquet file and have no build state of their own to record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexKind {
+pub enum SidecarKind {
     StarTree,
     Inverted,
     Range,
@@ -61,25 +66,25 @@ pub struct SegmentIndexes {
 
 impl SegmentIndexes {
     #[must_use]
-    pub const fn get(&self, kind: IndexKind) -> Option<&IndexState> {
+    pub const fn get(&self, kind: SidecarKind) -> Option<&IndexState> {
         match kind {
-            IndexKind::StarTree => self.star_tree.as_ref(),
-            IndexKind::Inverted => self.inverted.as_ref(),
-            IndexKind::Range => self.range.as_ref(),
+            SidecarKind::StarTree => self.star_tree.as_ref(),
+            SidecarKind::Inverted => self.inverted.as_ref(),
+            SidecarKind::Range => self.range.as_ref(),
         }
     }
 
     /// The config hash `kind` was built from, if it is built.
     #[must_use]
-    pub fn config_hash(&self, kind: IndexKind) -> Option<&str> {
+    pub fn config_hash(&self, kind: SidecarKind) -> Option<&str> {
         self.get(kind).map(|state| state.config_hash.as_str())
     }
 
-    pub fn set(&mut self, kind: IndexKind, state: Option<IndexState>) {
+    pub fn set(&mut self, kind: SidecarKind, state: Option<IndexState>) {
         match kind {
-            IndexKind::StarTree => self.star_tree = state,
-            IndexKind::Inverted => self.inverted = state,
-            IndexKind::Range => self.range = state,
+            SidecarKind::StarTree => self.star_tree = state,
+            SidecarKind::Inverted => self.inverted = state,
+            SidecarKind::Range => self.range = state,
         }
     }
 }
@@ -103,18 +108,9 @@ impl IndexRecord {
     /// The file cannot be written or synced.
     pub fn write(&self, segment_dir: &Path) -> Result<()> {
         let path = segment_dir.join(INDEXES_FILENAME);
-        let temp = segment_dir.join(format!("{INDEXES_FILENAME}.tmp"));
         let bytes = serde_json::to_vec_pretty(self).context("serialize segment index record")?;
-        std::fs::write(&temp, bytes)
-            .with_context(|| format!("failed to write {}", temp.display()))?;
-        std::fs::File::open(&temp)
-            .and_then(|file| file.sync_all())
-            .with_context(|| format!("failed to sync {}", temp.display()))?;
-        std::fs::rename(&temp, &path)
-            .with_context(|| format!("failed to publish {}", path.display()))?;
-        std::fs::File::open(segment_dir)
-            .and_then(|directory| directory.sync_all())
-            .with_context(|| format!("failed to sync {}", segment_dir.display()))
+        crate::durable_file::write_file_atomically(&path, &bytes)
+            .with_context(|| format!("failed to write {}", path.display()))
     }
 
     /// Read the record of `segment_dir`; `None` when there is none.
@@ -159,12 +155,14 @@ mod tests {
         let written = record();
         written.write(directory.path()).unwrap();
         assert_eq!(IndexRecord::read(directory.path()).unwrap(), Some(written));
-        assert!(
-            !directory
-                .path()
-                .join(format!("{INDEXES_FILENAME}.tmp"))
-                .exists(),
-            "the temporary file is renamed away"
+        let files: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            files,
+            [INDEXES_FILENAME],
+            "no temporary file is left behind"
         );
     }
 
@@ -180,12 +178,12 @@ mod tests {
     fn set_and_get_address_one_kind_each() {
         let mut indexes = SegmentIndexes::default();
         indexes.set(
-            IndexKind::Range,
+            SidecarKind::Range,
             Some(IndexState::built_now("r".to_owned(), None)),
         );
-        assert_eq!(indexes.config_hash(IndexKind::Range), Some("r"));
-        assert_eq!(indexes.config_hash(IndexKind::StarTree), None);
-        indexes.set(IndexKind::Range, None);
+        assert_eq!(indexes.config_hash(SidecarKind::Range), Some("r"));
+        assert_eq!(indexes.config_hash(SidecarKind::StarTree), None);
+        indexes.set(SidecarKind::Range, None);
         assert_eq!(indexes, SegmentIndexes::default());
     }
 }

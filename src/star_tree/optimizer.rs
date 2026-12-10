@@ -2774,7 +2774,8 @@ mod tests {
             .map(|s| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(&s.id);
                 Arc::new(crate::parquet_segment::ParquetSegment::new(
-                    seg_dir,
+                    seg_dir.clone(),
+                    seg_dir.join("data.parquet").to_string_lossy().into_owned(),
                     Arc::clone(&schema),
                     None,
                     None,

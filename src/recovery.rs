@@ -7,7 +7,7 @@ use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::OffsetWatermark;
-use rust_olap::index_state::IndexKind;
+use rust_olap::index_state::SidecarKind;
 use rust_olap::indexer::{IndexAction, IndexJob};
 use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
@@ -42,7 +42,7 @@ pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<I
         {
             eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
         }
-        let needs_build = match seg.indexes.config_hash(IndexKind::StarTree) {
+        let needs_build = match seg.indexes.config_hash(SidecarKind::StarTree) {
             None => true,
             Some(existing_hash) if existing_hash != config_hash => true,
             Some(_) => !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
@@ -78,7 +78,7 @@ pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> 
         {
             eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
         }
-        let needs_build = match seg.indexes.config_hash(IndexKind::Inverted) {
+        let needs_build = match seg.indexes.config_hash(SidecarKind::Inverted) {
             None => true,
             Some(existing_hash) if existing_hash != config_hash => true,
             Some(_) => !seg_dir
@@ -109,7 +109,7 @@ pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec
         .iter()
         .filter(|seg| {
             let seg_dir = table_dir.join(&seg.id);
-            match seg.indexes.config_hash(IndexKind::Range) {
+            match seg.indexes.config_hash(SidecarKind::Range) {
                 None => true,
                 Some(existing) if existing != config_hash => true,
                 Some(_) => columns

@@ -71,7 +71,7 @@ fn write_crafted_parquet(directory: &Path, parity: i64) -> Arc<ParquetSegment> {
     let reader =
         ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap()).unwrap();
     assert_eq!(reader.metadata().num_row_groups(), ROW_GROUPS);
-    Arc::new(ParquetSegment::with_index_cache(
+    Arc::new(ParquetSegment::with_index_cache_and_location(
         directory.to_owned(),
         schema(),
         None,
@@ -81,6 +81,11 @@ fn write_crafted_parquet(directory: &Path, parity: i64) -> Arc<ParquetSegment> {
         None,
         None,
         None,
+        directory
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
     ))
 }
 

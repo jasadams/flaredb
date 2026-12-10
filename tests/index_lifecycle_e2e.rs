@@ -27,7 +27,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::index_state::{IndexKind, IndexRecord, IndexState};
+use rust_olap::index_state::{IndexRecord, IndexState, SidecarKind};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::inverted_index::INVERTED_INDEX_FILENAME;
@@ -299,7 +299,7 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
     let table = cat.get_table("cities").unwrap();
     for seg in table.segments() {
         assert_eq!(
-            seg.indexes.config_hash(IndexKind::StarTree),
+            seg.indexes.config_hash(SidecarKind::StarTree),
             Some(config_hash.as_str()),
             "segment {} should have the config hash in catalog",
             seg.id
@@ -347,7 +347,7 @@ async fn background_indexer_deletes_index_files() {
         cat.set_segment_index(
             "cities",
             &seg1_id,
-            IndexKind::StarTree,
+            SidecarKind::StarTree,
             Some(IndexState::built_now(
                 (config_hash).to_owned(),
                 Some(idx_size),
@@ -436,7 +436,7 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
         cat.set_segment_index(
             "cities",
             &segment,
-            IndexKind::StarTree,
+            SidecarKind::StarTree,
             Some(IndexState::built_now((hash).to_owned(), Some(size))),
         )
         .unwrap();
@@ -466,7 +466,7 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
             .unwrap()
             .segments()[0]
             .indexes
-            .config_hash(IndexKind::StarTree),
+            .config_hash(SidecarKind::StarTree),
         Some(hash.as_str())
     );
     let (context, plan) = indexed_population_sum_plan(&catalog, &data_dir).await;
@@ -514,7 +514,7 @@ async fn background_indexer_rebuilds_with_new_config() {
         cat.set_segment_index(
             "cities",
             &seg1_id,
-            IndexKind::StarTree,
+            SidecarKind::StarTree,
             Some(IndexState::built_now((hash_a).to_owned(), Some(idx_size))),
         )
         .unwrap();
@@ -557,12 +557,12 @@ async fn background_indexer_rebuilds_with_new_config() {
     let table = cat.get_table("cities").unwrap();
     let seg = table.segments().iter().find(|s| s.id == seg1_id).unwrap();
     assert_eq!(
-        seg.indexes.config_hash(IndexKind::StarTree),
+        seg.indexes.config_hash(SidecarKind::StarTree),
         Some(hash_b.as_str()),
         "catalog should have config B's hash after rebuild"
     );
     assert_ne!(
-        seg.indexes.config_hash(IndexKind::StarTree),
+        seg.indexes.config_hash(SidecarKind::StarTree),
         Some(hash_a.as_str()),
         "catalog should NOT have config A's hash after rebuild"
     );
@@ -690,7 +690,7 @@ async fn catalog_segment_index_metadata_persists_across_restart() {
         cat.set_segment_index(
             "cities",
             &seg1_id,
-            IndexKind::StarTree,
+            SidecarKind::StarTree,
             Some(IndexState {
                 config_hash: hash.clone(),
                 size_bytes: Some(12345),
@@ -736,11 +736,11 @@ async fn catalog_clear_segment_index_resets_fields() {
         cat.set_segment_index(
             "cities",
             &seg1_id,
-            IndexKind::StarTree,
+            SidecarKind::StarTree,
             Some(IndexState::built_now(hash.clone(), Some(9999))),
         )
         .unwrap();
-        cat.set_segment_index("cities", &seg1_id, IndexKind::StarTree, None)
+        cat.set_segment_index("cities", &seg1_id, SidecarKind::StarTree, None)
             .unwrap();
     }
 
@@ -865,7 +865,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
 
     // Verify catalog metadata is populated.
     assert_eq!(
-        metadata.indexes.config_hash(IndexKind::StarTree),
+        metadata.indexes.config_hash(SidecarKind::StarTree),
         Some(config_hash.as_str()),
         "metadata should have config hash"
     );
@@ -988,7 +988,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
         cat.set_segment_index(
             "cities",
             &seg1_id,
-            IndexKind::StarTree,
+            SidecarKind::StarTree,
             Some(IndexState::built_now(
                 (config_a.config_hash()).to_owned(),
                 Some(5000),
@@ -1004,7 +1004,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
     let current_hash = config_b.config_hash();
 
     assert_ne!(
-        seg.indexes.config_hash(IndexKind::StarTree),
+        seg.indexes.config_hash(SidecarKind::StarTree),
         Some(current_hash.as_str()),
         "segment hash should NOT match current config — it's stale"
     );

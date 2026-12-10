@@ -34,17 +34,34 @@ async fn finish_shared(sink: &IcebergSink, pending: &PendingDrop) -> Result<()> 
     let ident = iceberg::TableIdent::new(sink.namespace().clone(), pending.name.clone());
     if sink.catalog().table_exists(&ident).await? {
         let table = sink.load_owned_table(&pending.name).await?;
-        ensure!(
-            pending.owned_uuid.as_deref() == Some(table.metadata().uuid().to_string().as_str()),
-            "pending DROP shared UUID changed; preserve and inspect descriptor"
-        );
-        sink.drop_owned_table_under_maintenance(&pending.name)
-            .await
-            .context(
-                "owned DROP publication uncertain; durable pending descriptor retained for restart",
-            )?;
+        // A table of this name with another UUID was created after the DROP: the
+        // dropped generation is already gone and the new table is not ours to drop.
+        if pending.owned_uuid.as_deref() == Some(table.metadata().uuid().to_string().as_str()) {
+            sink.drop_owned_table_under_maintenance(&pending.name)
+                .await
+                .context(
+                    "owned DROP publication uncertain; durable pending descriptor retained for restart",
+                )?;
+        }
     }
     Ok(())
+}
+
+/// The id of a DROP's retirement root page. It names the page's objects, because a
+/// root is immutable: a DROP that was refused and is tried again after the table
+/// gained a segment prepares a different page, not a conflicting one. A page left
+/// by the refused attempt only lists files of the table, which stay vetoed from
+/// collection while the table is current.
+fn drop_root_id(table_uuid: &str, page: usize, objects: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for object in objects {
+        digest.update(object.as_bytes());
+        digest.update([0]);
+    }
+    let digest = format!("{:x}", digest.finalize());
+    let short = &digest[..16];
+    format!("drop-{table_uuid}-{page}-{short}")
 }
 
 fn prepare_drop_objects(
@@ -58,7 +75,7 @@ fn prepare_drop_objects(
             prepare_writer_root(
                 data_dir,
                 RetirementRoot {
-                    root_id: format!("drop-{table_uuid}-{page}"),
+                    root_id: drop_root_id(table_uuid, page, objects),
                     table_uuid: table_uuid.to_owned(),
                     authority: data_dir.to_string_lossy().into_owned(),
                     identity: format!("drop:{table_uuid}"),
@@ -175,6 +192,7 @@ pub async fn drop_table(
                         Ok(())
                     })?;
                 }
+                sink.reopen_table_generation(&name, table.table_uuid())?;
                 remove_pending(&descriptor)?;
                 return Err(error).context("DROP not published; storage restored");
             }

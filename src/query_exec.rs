@@ -4278,7 +4278,7 @@ mod tests {
         write_inverted_count_fixture(&directory, Arc::clone(&schema), vec!["b", "a", "b", "a"]);
         let inverted = Arc::new(crate::index_cache::InvertedIndexCache::new(1 << 20));
         let make = |rows, validity| {
-            Arc::new(ParquetSegment::with_index_cache(
+            Arc::new(ParquetSegment::with_index_cache_and_location(
                 directory.clone(),
                 Arc::clone(&schema),
                 None,
@@ -4288,6 +4288,11 @@ mod tests {
                 Some(Arc::clone(&inverted)),
                 None,
                 None,
+                directory
+                    .join("data.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
+                std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
             ))
         };
         let request = AggregationRequest {
@@ -4390,6 +4395,12 @@ mod tests {
         let sealed = Arc::new(
             crate::parquet_segment::ParquetSegment::new(
                 temporary.path().join("sealed"),
+                temporary
+                    .path()
+                    .join("sealed")
+                    .join("data.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
                 raw_table_schema(),
                 None,
                 None,

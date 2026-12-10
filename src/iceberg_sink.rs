@@ -580,6 +580,21 @@ impl IcebergSink {
             .insert(native_uuid.to_owned());
         Ok(())
     }
+    /// Reopen a generation whose DROP was refused before anything was removed.
+    pub fn reopen_table_generation(&self, table: &str, native_uuid: &str) -> Result<()> {
+        let mut closed = self
+            .closed_generations
+            .lock()
+            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?;
+        if let Some(generations) = closed.get_mut(table) {
+            generations.remove(native_uuid);
+            if generations.is_empty() {
+                closed.remove(table);
+            }
+        }
+        drop(closed);
+        Ok(())
+    }
     pub fn maintenance_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.maintenance)
     }
@@ -677,7 +692,7 @@ impl IcebergSink {
         native_uuid: &str,
     ) -> Result<Table> {
         let _maintenance = self.maintenance.lock().await;
-        self.create_iceberg_table_unlocked(table, schema, settings, native_uuid)
+        self.create_iceberg_table_unlocked(table, schema, settings, Some(native_uuid))
             .await
     }
 
@@ -686,14 +701,15 @@ impl IcebergSink {
         table: &str,
         arrow_schema: &ArrowSchema,
         settings: &TableSettings,
-        native_uuid: &str,
+        native_uuid: Option<&str>,
     ) -> Result<Table> {
-        if let Some(closed) = self
-            .closed_generations
-            .lock()
-            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
-            .get(table)
-        {
+        if let (Some(native_uuid), Some(closed)) = (
+            native_uuid,
+            self.closed_generations
+                .lock()
+                .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
+                .get(table),
+        ) {
             anyhow::ensure!(
                 !closed.contains(native_uuid),
                 "sealed table generation has been dropped; reopen ingestion for the new table UUID"
@@ -764,7 +780,6 @@ impl IcebergSink {
         settings: TableSettings,
     ) -> Result<()> {
         let _maintenance = self.maintenance.lock().await;
-        let table_uuid = crate::catalog::new_table_uuid();
         let full_schema = crate::catalog::runtime_schema(name, base_schema, &settings)?;
         let known = catalog
             .read()
@@ -772,8 +787,11 @@ impl IcebergSink {
             .get_table(name)
             .is_some();
         anyhow::ensure!(!known, "table '{name}' already exists");
-        self.create_iceberg_table_unlocked(name, &full_schema, &settings, &table_uuid)
+        // The table's identity is its Iceberg UUID, the same after every restart.
+        let created = self
+            .create_iceberg_table_unlocked(name, &full_schema, &settings, None)
             .await?;
+        let table_uuid = created.metadata().uuid().to_string();
         catalog
             .write()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
@@ -875,6 +893,18 @@ impl IcebergSink {
     /// policy it advertises is not the one this server started with (a policy
     /// cannot be hot edited; roll it out in coordination).
     pub async fn table_definition(&self, table: &str) -> Result<(SchemaRef, TableSettings)> {
+        let (schema, settings, _) = self.table_definition_with_uuid(table).await?;
+        Ok((schema, settings))
+    }
+
+    /// [`Self::table_definition`] and the table's identity: its Iceberg UUID.
+    ///
+    /// # Errors
+    /// As [`Self::table_definition`].
+    pub async fn table_definition_with_uuid(
+        &self,
+        table: &str,
+    ) -> Result<(SchemaRef, TableSettings, String)> {
         let loaded = self.load_required_table(table).await?;
 
         // The Iceberg field ids are Iceberg's bookkeeping, not part of the
@@ -894,6 +924,7 @@ impl IcebergSink {
         Ok((
             Arc::new(ArrowSchema::new(fields)),
             TableSettings::from_properties(table, loaded.metadata().properties())?,
+            loaded.metadata().uuid().to_string(),
         ))
     }
 

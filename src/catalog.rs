@@ -7,7 +7,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::index_state::{IndexKind, IndexRecord, IndexState, SegmentIndexes};
+use crate::index_state::{IndexRecord, IndexState, SegmentIndexes, SidecarKind};
 use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::transform::{TransformConfig, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
@@ -58,29 +58,6 @@ pub fn compute_inverted_index_hash(columns: &[String]) -> String {
     let mut sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     let canonical = sorted.join(",");
-    sha256_hex(canonical.as_bytes())
-}
-
-/// Compute a deterministic SHA-256 hash of bloom filter column configs.
-///
-/// Sorts configs by column name, then serializes each to a stable string
-/// representation. Returns the full 64-char hex digest.
-pub fn compute_bloom_filter_hash(configs: &[BloomFilterColumnConfig]) -> String {
-    let mut sorted: Vec<&BloomFilterColumnConfig> = configs.iter().collect();
-    sorted.sort_by(|a, b| a.column.cmp(&b.column));
-
-    // Build a canonical string: "col=fpp=ndv;col=fpp=ndv;..."
-    let canonical = sorted
-        .iter()
-        .map(|c| {
-            c.ndv.map_or_else(
-                || format!("{}={:.10}", c.column, c.fpp),
-                |ndv| format!("{}={:.10}={ndv}", c.column, c.fpp),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-
     sha256_hex(canonical.as_bytes())
 }
 
@@ -191,7 +168,7 @@ impl SegmentMetadata {
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
-    // Runtime publication identity; intentionally absent from TableMetadataDef.
+    // Runtime publication identity: in memory only, never stored.
     publication_revision: u64,
     table_uuid: String,
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
@@ -467,19 +444,12 @@ impl Catalog {
         self.tables.insert(name, table);
         Ok(())
     }
+    /// Install the reader policy the server started with, and stamp it on every
+    /// table. Startup does this before any table is loaded; each table's own policy
+    /// is checked against its Iceberg properties when it loads
+    /// ([`crate::iceberg_sink::IcebergSink::table_definition`]).
     pub fn set_reader_policy(&mut self, policy: &crate::read_lifetime::ReaderPolicy) -> Result<()> {
         policy.validate()?;
-        if let Some(previous) = &self.reader_policy {
-            anyhow::ensure!(previous == policy, "reader policy cannot be hot edited");
-        }
-        for table in self.tables.values() {
-            if let Some(previous) = &table.reader_policy {
-                anyhow::ensure!(
-                    previous == policy,
-                    "reader policy cannot be hot edited; use coordinated rollout"
-                );
-            }
-        }
         let base = self
             .tables
             .values()
@@ -607,8 +577,9 @@ impl Catalog {
     }
 
     /// Install a table as Iceberg describes it: its declared schema (derived
-    /// columns included) and its settings. A table the catalog already holds keeps
-    /// its segments and identity; a table it does not hold starts with none.
+    /// columns included), its settings and its identity, the Iceberg table's own
+    /// UUID, which is the same after every restart. A table the catalog already
+    /// holds keeps its segments; a table it does not hold starts with none.
     ///
     /// # Errors
     /// A setting is invalid for the declared schema.
@@ -617,6 +588,7 @@ impl Catalog {
         name: &str,
         declared_schema: SchemaRef,
         settings: TableSettings,
+        table_uuid: &str,
     ) -> Result<()> {
         let base = base_schema_without(&declared_schema, settings.transforms.as_deref());
         let validated = runtime_schema(name, &base, &settings)?;
@@ -633,9 +605,10 @@ impl Catalog {
             let table = self.table_for_mutation(name)?;
             table.schema = declared_schema;
             table.settings = settings;
+            table_uuid.clone_into(&mut table.table_uuid);
             return Ok(());
         }
-        self.insert_new_table(name, declared_schema, settings, &new_table_uuid())
+        self.insert_new_table(name, declared_schema, settings, table_uuid)
     }
 
     /// Remove every table whose name is not in `kept`; returns the removed names.
@@ -804,7 +777,7 @@ impl Catalog {
         &mut self,
         table_name: &str,
         segment_id: &str,
-        kind: IndexKind,
+        kind: SidecarKind,
         state: Option<IndexState>,
     ) -> Result<()> {
         let segment_dir = self
@@ -1037,8 +1010,6 @@ mod tests {
         }
     }
 
-    // -- Catalog JSON serialization round-trip --
-
     // -- create_table tests --
 
     #[test]
@@ -1161,8 +1132,6 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["alpha", "beta", "gamma"]);
     }
-
-    // -- Atomic save tests --
 
     // -- data_dir accessor test --
 
@@ -1351,10 +1320,6 @@ mod tests {
             "error should mention unexpected extra_col, got: {err_msg}"
         );
     }
-
-    // -- Segment metadata serialization --
-
-    // -- Catalog JSON format verification --
 
     // -- Star-tree config in catalog tests --
 
@@ -1645,12 +1610,6 @@ mod tests {
             "error should mention 'not found'"
         );
     }
-
-    // -- Segment index metadata tests --
-
-    // -- update_segment_index tests --
-
-    // -- clear_segment_index tests --
 
     // -- clear_star_tree_config tests --
 
@@ -2683,7 +2642,7 @@ mod tests {
     }
 
     #[test]
-    fn install_iceberg_table_keeps_the_segments_and_identity_of_a_known_table() {
+    fn install_iceberg_table_keeps_the_segments_of_a_known_table_and_takes_icebergs_identity() {
         let tmp = TempDir::new().unwrap();
         let mut catalog = Catalog::new(tmp.path());
         catalog.create_table("events", olap_schema()).unwrap();
@@ -2698,16 +2657,19 @@ mod tests {
                     sorted_column: Some("country".to_owned()),
                     ..TableSettings::default()
                 },
+                "iceberg-uuid",
             )
             .unwrap();
         let table = catalog.get_table("events").unwrap();
         assert_eq!(table.sorted_column(), Some("country"));
         assert_eq!(table.segments().len(), 1);
-        assert_eq!(table.table_uuid(), uuid);
+        assert_ne!(uuid, "iceberg-uuid");
+        assert_eq!(table.table_uuid(), "iceberg-uuid");
 
         catalog
-            .install_iceberg_table("fresh", olap_schema(), TableSettings::default())
+            .install_iceberg_table("fresh", olap_schema(), TableSettings::default(), "u-fresh")
             .unwrap();
+        assert_eq!(catalog.get_table("fresh").unwrap().table_uuid(), "u-fresh");
         assert!(catalog.get_table("fresh").unwrap().segments().is_empty());
     }
 
@@ -2723,6 +2685,7 @@ mod tests {
                     inverted_columns: Some(vec!["absent".to_owned()]),
                     ..TableSettings::default()
                 },
+                "u",
             )
             .unwrap_err();
         assert!(format!("{error:#}").contains("not found"), "{error:#}");
@@ -2759,7 +2722,12 @@ mod tests {
         let mut catalog = catalog_with_segment(&directory);
         let state = IndexState::built_now("hash-a".to_owned(), Some(64));
         catalog
-            .set_segment_index("events", "seg-1", IndexKind::StarTree, Some(state.clone()))
+            .set_segment_index(
+                "events",
+                "seg-1",
+                SidecarKind::StarTree,
+                Some(state.clone()),
+            )
             .unwrap();
 
         let indexes = &catalog.get_table("events").unwrap().segments()[0].indexes;
@@ -2778,9 +2746,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut catalog = catalog_with_segment(&directory);
         for (kind, hash) in [
-            (IndexKind::StarTree, "s"),
-            (IndexKind::Inverted, "i"),
-            (IndexKind::Range, "r"),
+            (SidecarKind::StarTree, "s"),
+            (SidecarKind::Inverted, "i"),
+            (SidecarKind::Range, "r"),
         ] {
             catalog
                 .set_segment_index(
@@ -2792,13 +2760,13 @@ mod tests {
                 .unwrap();
         }
         catalog
-            .set_segment_index("events", "seg-1", IndexKind::Inverted, None)
+            .set_segment_index("events", "seg-1", SidecarKind::Inverted, None)
             .unwrap();
 
         let indexes = &catalog.get_table("events").unwrap().segments()[0].indexes;
-        assert_eq!(indexes.config_hash(IndexKind::StarTree), Some("s"));
-        assert_eq!(indexes.config_hash(IndexKind::Inverted), None);
-        assert_eq!(indexes.config_hash(IndexKind::Range), Some("r"));
+        assert_eq!(indexes.config_hash(SidecarKind::StarTree), Some("s"));
+        assert_eq!(indexes.config_hash(SidecarKind::Inverted), None);
+        assert_eq!(indexes.config_hash(SidecarKind::Range), Some("r"));
         let record = IndexRecord::read(&directory.path().join("tables/events/seg-1"))
             .unwrap()
             .unwrap();
@@ -2812,12 +2780,12 @@ mod tests {
         let state = Some(IndexState::built_now("h".to_owned(), None));
         assert!(
             catalog
-                .set_segment_index("nope", "seg-1", IndexKind::Range, state.clone())
+                .set_segment_index("nope", "seg-1", SidecarKind::Range, state.clone())
                 .is_err()
         );
         assert!(
             catalog
-                .set_segment_index("events", "nope", IndexKind::Range, state)
+                .set_segment_index("events", "nope", SidecarKind::Range, state)
                 .is_err()
         );
         assert!(!directory.path().join("tables/events/nope").exists());
@@ -2840,7 +2808,7 @@ mod tests {
             .set_segment_index(
                 "events",
                 "seg-1",
-                IndexKind::Range,
+                SidecarKind::Range,
                 Some(IndexState::built_now("h".to_owned(), None)),
             )
             .unwrap_err();

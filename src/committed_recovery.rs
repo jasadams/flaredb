@@ -8,7 +8,8 @@
 //! data file, in commit order. For an upsert table the primary-key index and the
 //! validity bitmaps are rebuilt from the same files. The only local state read is
 //! each segment's `indexes.json`, and only while it still describes the same
-//! committed file and its index files are still there.
+//! committed file; the startup index plan (`recovery.rs`) rebuilds any recorded index
+//! whose file is gone.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -54,7 +55,6 @@ pub struct TableRecoveryFailure {
 /// against.
 struct TableInputs {
     upsert: Option<UpsertConfig>,
-    range_columns: Option<Vec<String>>,
 }
 
 /// Make the in-memory catalog hold exactly the tables Iceberg holds.
@@ -75,11 +75,11 @@ pub async fn load_catalog_from_iceberg(
     let mut installed = HashSet::new();
     for name in &names {
         let loaded = async {
-            let (schema, settings) = sink.table_definition(name).await?;
+            let (schema, settings, uuid) = sink.table_definition_with_uuid(name).await?;
             catalog
                 .write()
                 .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-                .install_iceberg_table(name, schema, settings)
+                .install_iceberg_table(name, schema, settings, &uuid)
         }
         .await;
         match loaded {
@@ -157,11 +157,7 @@ async fn recover_table(
                 if record.parquet_location == file.url
                     && u64::try_from(record.row_count)? == file.record_count =>
             {
-                present_indexes(
-                    record.indexes,
-                    &segment_dir,
-                    inputs.range_columns.as_deref(),
-                )
+                record.indexes
             }
             _ => {
                 retire_sidecars(targets, &segment_dir)?;
@@ -200,35 +196,9 @@ fn table_inputs(catalog: &Arc<RwLock<Catalog>>, table: &str) -> Result<TableInpu
     let metadata = catalog.get_table(table).context("recovery table missing")?;
     let inputs = TableInputs {
         upsert: metadata.upsert_config().cloned(),
-        range_columns: metadata.range_index_columns().map(<[_]>::to_vec),
     };
     drop(catalog);
     Ok(inputs)
-}
-
-/// The recorded indexes whose files are still in the segment directory; an index
-/// whose file is gone is not built, and the startup plan rebuilds it.
-fn present_indexes(
-    mut indexes: SegmentIndexes,
-    segment_dir: &Path,
-    range_columns: Option<&[String]>,
-) -> SegmentIndexes {
-    let has = |name: &str| segment_dir.join(name).is_file();
-    if !has(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME) {
-        indexes.star_tree = None;
-    }
-    if !has(crate::inverted_index::INVERTED_INDEX_FILENAME) {
-        indexes.inverted = None;
-    }
-    let ranges_present = range_columns.is_some_and(|columns| {
-        columns
-            .iter()
-            .all(|column| has(&format!("range_{column}.idx")))
-    });
-    if !ranges_present {
-        indexes.range = None;
-    }
-    indexes
 }
 
 /// Remove the index files of a segment directory that belonged to another

@@ -371,7 +371,7 @@ mod tests {
 
     use super::*;
     use crate::catalog::BloomFilterColumnConfig;
-    use crate::index_state::IndexKind;
+    use crate::index_state::SidecarKind;
     use crate::test_utils::{SealSpec, file_catalog_sink, seal_plain, seal_with};
 
     /// (id: Int64, name: Utf8, score: Float64).
@@ -542,12 +542,12 @@ mod tests {
         .await;
 
         assert_eq!(
-            meta.indexes.config_hash(IndexKind::Inverted),
+            meta.indexes.config_hash(SidecarKind::Inverted),
             Some(crate::catalog::compute_inverted_index_hash(&inverted).as_str()),
             "recovery rebuilds on every restart without it (FLA-122)"
         );
         assert_eq!(
-            meta.indexes.config_hash(IndexKind::Range),
+            meta.indexes.config_hash(SidecarKind::Range),
             Some(crate::catalog::compute_range_index_hash(&range).as_str())
         );
         let dir = data.path().join("tables/events").join(&meta.id);

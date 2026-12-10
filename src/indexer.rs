@@ -9,7 +9,7 @@ use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
-use crate::index_state::{IndexKind, IndexState};
+use crate::index_state::{IndexState, SidecarKind};
 use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
@@ -570,7 +570,12 @@ fn clear_deleted_star_tree(
             .join(&job.segment_id)
             .join(STAR_TREE_INDEX_FILENAME)
     });
-    cat.set_segment_index(&job.table_name, &job.segment_id, IndexKind::StarTree, None)?;
+    cat.set_segment_index(
+        &job.table_name,
+        &job.segment_id,
+        SidecarKind::StarTree,
+        None,
+    )?;
     if let Some(path) = unmanaged_index {
         // Local reader generations retain hardlinks under the same barrier.
         // Retiring the canonical name cannot remove their captured bytes.
@@ -682,19 +687,19 @@ fn staged_filenames(action: &IndexAction) -> Vec<String> {
 }
 
 /// The index kind a job builds and the state to record for it once built.
-fn built_index(action: &IndexAction, index_size: Option<u64>) -> (IndexKind, Option<IndexState>) {
+fn built_index(action: &IndexAction, index_size: Option<u64>) -> (SidecarKind, Option<IndexState>) {
     match action {
         IndexAction::StarTree { config_hash, .. } => (
-            IndexKind::StarTree,
+            SidecarKind::StarTree,
             Some(IndexState::built_now(config_hash.clone(), index_size)),
         ),
-        IndexAction::DeleteStarTree => (IndexKind::StarTree, None),
+        IndexAction::DeleteStarTree => (SidecarKind::StarTree, None),
         IndexAction::InvertedIndex { config_hash, .. } => (
-            IndexKind::Inverted,
+            SidecarKind::Inverted,
             Some(IndexState::built_now(config_hash.clone(), None)),
         ),
         IndexAction::RangeIndex { config_hash, .. } => (
-            IndexKind::Range,
+            SidecarKind::Range,
             Some(IndexState::built_now(config_hash.clone(), None)),
         ),
     }
@@ -878,7 +883,6 @@ fn read_segment_batches_from_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::BloomFilterColumnConfig;
 
     /// Helper: create a `BackgroundIndexer` with a temporary catalog.
     fn create_test_indexer(data_dir: &std::path::Path) -> BackgroundIndexer {
@@ -1301,7 +1305,7 @@ mod tests {
             .find(|s| s.id == "seg1")
             .expect("segment should exist");
         assert_eq!(
-            seg.indexes.config_hash(IndexKind::Inverted),
+            seg.indexes.config_hash(SidecarKind::Inverted),
             Some(config_hash.as_str()),
             "catalog should have the inverted index config hash"
         );
@@ -1371,7 +1375,7 @@ mod tests {
             table.segments()[0].clone()
         };
 
-        let needs_rebuild = match seg.indexes.config_hash(IndexKind::Inverted) {
+        let needs_rebuild = match seg.indexes.config_hash(SidecarKind::Inverted) {
             None => true,
             Some(existing) => existing != config_hash,
         };
@@ -1404,42 +1408,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bloom_filter_hash_deterministic() {
-        let configs = vec![
-            BloomFilterColumnConfig {
-                column: "city".to_owned(),
-                fpp: 0.01,
-                ndv: None,
-            },
-            BloomFilterColumnConfig {
-                column: "country".to_owned(),
-                fpp: 0.05,
-                ndv: Some(100),
-            },
-        ];
-
-        let hash1 = crate::catalog::compute_bloom_filter_hash(&configs);
-        let hash2 = crate::catalog::compute_bloom_filter_hash(&configs);
-        assert_eq!(hash1, hash2, "same configs should produce same hash");
-
-        // Reversed order should produce the same hash (sorted internally).
-        let reversed = vec![configs[1].clone(), configs[0].clone()];
-        let hash3 = crate::catalog::compute_bloom_filter_hash(&reversed);
-        assert_eq!(
-            hash1, hash3,
-            "same configs in different order should produce same hash"
-        );
-
-        // Different fpp should produce different hash.
-        let different = vec![BloomFilterColumnConfig {
-            column: "city".to_owned(),
-            fpp: 0.05,
-            ndv: None,
-        }];
-        let hash4 = crate::catalog::compute_bloom_filter_hash(&different);
-        assert_ne!(hash1, hash4, "different fpp should produce different hash");
-    }
     fn staged_inverted_fixture() -> (tempfile::TempDir, Arc<RwLock<Catalog>>, PathBuf, IndexJob) {
         let temp = tempfile::TempDir::new().expect("temporary directory");
         let directory = temp.path().join("tables/cities/seg1");
@@ -1574,10 +1542,9 @@ mod tests {
         let staging = stage_inverted_fixture(&directory, &source, &job);
         let live_index = directory.join(inverted_index::INVERTED_INDEX_FILENAME);
         std::fs::write(&live_index, b"previous index").expect("previous artifact");
-        std::fs::create_dir(
-            directory.join(format!("{}.tmp", crate::index_state::INDEXES_FILENAME)),
-        )
-        .expect("force the index record write to fail");
+        // A directory where the record belongs makes publishing the record fail.
+        std::fs::create_dir(directory.join(crate::index_state::INDEXES_FILENAME))
+            .expect("force the index record write to fail");
         assert!(
             attach_staged_index(
                 &catalog,

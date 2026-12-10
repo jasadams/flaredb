@@ -1474,7 +1474,8 @@ mod tests {
             .map(|seg| {
                 let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
                 Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
-                    seg_dir,
+                    seg_dir.clone(),
+                    seg_dir.join("data.parquet").to_string_lossy().into_owned(),
                     Arc::clone(table_meta.schema()),
                     None,
                     None,
@@ -2181,7 +2182,7 @@ mod tests {
         cat.set_segment_index(
             table,
             seg_id,
-            rust_olap::index_state::IndexKind::Inverted,
+            rust_olap::index_state::SidecarKind::Inverted,
             Some(rust_olap::index_state::IndexState::built_now(
                 inverted_hash.clone(),
                 None,
@@ -2252,7 +2253,7 @@ mod tests {
             let seg = &cat.get_table("events").unwrap().segments()[0];
             assert_eq!(
                 seg.indexes
-                    .config_hash(rust_olap::index_state::IndexKind::Inverted),
+                    .config_hash(rust_olap::index_state::SidecarKind::Inverted),
                 Some(inverted_hash.as_str()),
                 "the inverted index state must survive a restart"
             );

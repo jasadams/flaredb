@@ -810,6 +810,58 @@ mod lifetime_drop_tests {
         Ok(())
     }
 
+    /// A DROP whose outcome was unknown leaves its descriptor; if the name is
+    /// created again before the restart, the restart finishes the old DROP without
+    /// touching the new table and without failing startup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pending_drop_of_a_recreated_name_is_finished_without_touching_the_new_table()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (native, _plain_sink) = fixture(root.path()).await?;
+        let (sink, fault, _) = owned_fixture(root.path(), &native).await?;
+        fault
+            .lose_response
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            handle_drop(
+                &native,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("reader-pending-drops"))?.count(),
+            1
+        );
+        // The name is created again before the restart.
+        let batch = drop_batch();
+        let recreated = sink
+            .create_iceberg_table(
+                "hot",
+                batch.schema().as_ref(),
+                &TableSettings::default(),
+                "recreated-generation",
+            )
+            .await?;
+        assert_eq!(
+            rust_olap::storage_drop::recover_pending_drops(root.path(), &sink).await?,
+            1
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("reader-pending-drops"))?.count(),
+            0
+        );
+        let still = sink.load_owned_table("hot").await?;
+        assert_eq!(still.metadata().uuid(), recreated.metadata().uuid());
+        assert_eq!(fault.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     /// A DROP the Iceberg catalog refuses changes nothing: the table stays in
     /// memory and in Iceberg, its files are back where they were and no pending
     /// descriptor remains.
@@ -859,6 +911,42 @@ mod lifetime_drop_tests {
                 .join(&uuid)
                 .exists()
         );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("reader-pending-drops"))?.count(),
+            0
+        );
+
+        // The table gains a segment, and the same DROP is tried again: the refused
+        // attempt left nothing that makes the retry conflict.
+        let csv = root.path().join("cold.csv");
+        std::fs::write(&csv, "id\n7\n")?;
+        let (schema, batches) = rust_olap::segment::read_source_batches(&csv, None).await?;
+        let segment = rust_olap::file_load::seal_loaded(
+            &sink,
+            rust_olap::file_load::LoadedSegment {
+                batches,
+                table_name: "hot",
+                data_dir: root.path(),
+                schema,
+                indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+                native_uuid: Some(&uuid),
+                write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            },
+        )
+        .await?
+        .expect("the file has a row");
+        native.write().unwrap().add_segment("hot", segment)?;
+        handle_drop(
+            &native,
+            root.path(),
+            "hot",
+            None,
+            &sink,
+            &rust_olap::health::new_recovery_registry(),
+        )
+        .await?;
+        assert!(native.read().unwrap().get_table("hot").is_none());
+        assert_eq!(fault.drops.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             std::fs::read_dir(root.path().join("reader-pending-drops"))?.count(),
             0

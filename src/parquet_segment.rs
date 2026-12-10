@@ -205,24 +205,27 @@ impl DataLocation {
 }
 
 impl ParquetSegment {
-    /// Create a new `ParquetSegment` wrapping the given segment directory.
+    /// Create a new `ParquetSegment` over the local data file `parquet_location`,
+    /// with the sidecar indexes in `segment_dir` (optionally `startree.idx`) loaded
+    /// eagerly into unbounded caches. Pass `valid_doc_ids` for upsert-enabled
+    /// segments; `None` for append-only segments (zero overhead).
     ///
-    /// The directory is expected to contain `data.parquet` and optionally
-    /// `startree.idx`. Pass `valid_doc_ids` for upsert-enabled segments;
-    /// `None` for append-only segments (zero overhead).
+    /// The production path is [`Self::with_index_cache_and_location`]; this one is
+    /// for tests and eager use over a local file.
     #[must_use]
     pub fn new(
         segment_dir: PathBuf,
+        parquet_location: String,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
         catalog_row_count: usize,
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-        let local_generation = (true).then(|| {
-            crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))
-                .map_err(|error| Arc::<str>::from(error.to_string()))
-        });
+        let local_generation = Some(
+            crate::file_lifetime::local_generation(Path::new(&parquet_location))
+                .map_err(|error| Arc::<str>::from(error.to_string())),
+        );
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
 
@@ -238,10 +241,6 @@ impl ParquetSegment {
         let range_cache = Some(Arc::new(RangeIndexCache::new(usize::MAX)));
 
         let column_stats = SegmentIndexes::load_column_stats(&segment_dir);
-        let parquet_location = segment_dir
-            .join("data.parquet")
-            .to_string_lossy()
-            .into_owned();
 
         let indexes = SegmentIndexes::new(
             segment_dir.clone(),
@@ -252,11 +251,8 @@ impl ParquetSegment {
             column_stats,
         );
 
-        // For local segments, derive size from the filesystem. For S3 segments
-        // there is no local file so we cannot stat it here; callers that need
-        // the size must pass it through `with_index_cache` instead.
-        let parquet_size_bytes_cached =
-            std::fs::metadata(segment_dir.join("data.parquet")).map_or(0, |m| m.len());
+        // The data file is local: its size comes from the filesystem.
+        let parquet_size_bytes_cached = std::fs::metadata(&parquet_location).map_or(0, |m| m.len());
 
         Self {
             segment_dir,
@@ -295,40 +291,6 @@ impl ParquetSegment {
     ///
     /// This is the production path used by [`crate::query_exec::SegmentQueryPlanner`]
     /// to avoid loading all indexes into memory at startup.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_index_cache(
-        segment_dir: PathBuf,
-        schema: SchemaRef,
-        star_tree_config: Option<StarTreeConfig>,
-        valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
-        catalog_row_count: usize,
-        star_tree_cache: Arc<StarTreeIndexCache>,
-        inverted_cache: Option<Arc<InvertedIndexCache>>,
-        bloom_cache: Option<Arc<BloomFilterCache>>,
-        range_cache: Option<Arc<RangeIndexCache>>,
-    ) -> Self {
-        let parquet_location = segment_dir
-            .join("data.parquet")
-            .to_string_lossy()
-            .into_owned();
-        Self::with_index_cache_and_location(
-            segment_dir,
-            schema,
-            star_tree_config,
-            valid_doc_ids,
-            catalog_row_count,
-            star_tree_cache,
-            inverted_cache,
-            bloom_cache,
-            range_cache,
-            parquet_location,
-            0,
-        )
-    }
-
-    /// Like [`with_index_cache`] but also accepts a remote Parquet location
-    /// and the file size from the catalog (needed for S3-backed segments).
     ///
     /// `parquet_location` is the committed data file: an `s3://` URL or a local
     /// path. `size_bytes` is the committed file's size.
@@ -1928,6 +1890,10 @@ mod tests {
         std::fs::create_dir(&directory).expect("create sidecar directory");
         let segment = ParquetSegment::new(
             directory.clone(),
+            directory
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             None,
@@ -3374,6 +3340,10 @@ mod tests {
     fn reader_publication_snapshot_retains_old_validity_generation() {
         let segment = ParquetSegment::new(
             PathBuf::from("/tmp/fake"),
+            PathBuf::from("/tmp/fake")
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             Some((0..10).collect()),
@@ -3403,6 +3373,10 @@ mod tests {
     fn has_invalidated_rows_returns_false_for_append_only() {
         let segment = ParquetSegment::new(
             PathBuf::from("/tmp/fake"),
+            PathBuf::from("/tmp/fake")
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             None,
@@ -3423,6 +3397,10 @@ mod tests {
 
         let segment = ParquetSegment::new(
             PathBuf::from("/tmp/fake"),
+            PathBuf::from("/tmp/fake")
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             Some(bitmap),
@@ -3444,6 +3422,10 @@ mod tests {
 
         let segment = ParquetSegment::new(
             PathBuf::from("/tmp/fake"),
+            PathBuf::from("/tmp/fake")
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             Some(bitmap),
@@ -3459,6 +3441,10 @@ mod tests {
     fn final_row_invalidation_uses_physical_row_count() {
         let segment = ParquetSegment::new(
             PathBuf::from("/tmp/fake"),
+            PathBuf::from("/tmp/fake")
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             Some((0..9).collect()),
@@ -4267,6 +4253,10 @@ mod tests {
         // Construct a segment pointing at a nonexistent directory so no stats are loaded.
         let segment = ParquetSegment::new(
             PathBuf::from("/tmp/nonexistent-segment-dir"),
+            PathBuf::from("/tmp/nonexistent-segment-dir")
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             None,
@@ -4305,7 +4295,7 @@ mod tests {
     /// Write a single-segment Parquet file with a timestamp column of the
     /// given unit and a `duration_ms` Int64 column. Constructed exactly like
     /// `MutableTableProvider::refresh_immutable_from_catalog` builds segments
-    /// (`ParquetSegment::new(dir, schema, None, None, n)`).
+    /// (`ParquetSegment::new(dir.clone(), dir.join("data.parquet").to_string_lossy().into_owned(), schema, None, None, n)`).
     fn write_timestamp_segment(
         unit: datafusion::arrow::datatypes::TimeUnit,
         times: &[i64],
@@ -4387,7 +4377,17 @@ mod tests {
             &[1_000_000, 2_000_000],
         );
         // Same construction as refresh_immutable_from_catalog (cause 1).
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 2);
+        let segment = ParquetSegment::new(
+            segment_dir.clone(),
+            segment_dir
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            schema,
+            None,
+            None,
+            2,
+        );
 
         let request = time_range_request(Some("2000001"), true, None, false);
         assert!(
@@ -4411,7 +4411,17 @@ mod tests {
             datafusion::arrow::datatypes::TimeUnit::Microsecond,
             &[1_000_000_000, 2_000_000_000],
         );
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 2);
+        let segment = ParquetSegment::new(
+            segment_dir.clone(),
+            segment_dir
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            schema,
+            None,
+            None,
+            2,
+        );
 
         let request = time_range_request(Some("2000001"), true, None, false);
         assert!(
@@ -4431,7 +4441,17 @@ mod tests {
             datafusion::arrow::datatypes::TimeUnit::Microsecond,
             &[1_000_000_000, 2_000_000_000],
         );
-        let segment = ParquetSegment::new(segment_dir, schema, None, None, 2);
+        let segment = ParquetSegment::new(
+            segment_dir.clone(),
+            segment_dir
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            schema,
+            None,
+            None,
+            2,
+        );
 
         let request = time_range_request(None, false, Some("1500000"), true);
         assert!(

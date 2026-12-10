@@ -79,6 +79,10 @@ fn inverted() -> Vec<String> {
     vec!["country".to_owned()]
 }
 
+fn range() -> Vec<String> {
+    vec!["amount".to_owned()]
+}
+
 fn accounts_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -118,8 +122,8 @@ impl Sealed {
     }
 }
 
-/// Seal the two segments of `sales` (star-tree, inverted index and bloom filter
-/// on) and the two of `accounts` (an upsert table whose second segment
+/// Seal the two segments of `sales` (star-tree, inverted index, range index and bloom
+/// filter on) and the two of `accounts` (an upsert table whose second segment
 /// overwrites keys 2 and 3). The sink and the catalog are dropped on return.
 async fn seal() -> Sealed {
     let tmp = TempDir::new().unwrap();
@@ -133,6 +137,7 @@ async fn seal() -> Sealed {
         TableSettings {
             star_tree: Some(star_tree()),
             inverted_columns: Some(inverted()),
+            range_columns: Some(range()),
             bloom_columns: Some(bloom()),
             ..TableSettings::default()
         },
@@ -153,6 +158,7 @@ async fn seal() -> Sealed {
 
     let star = star_tree();
     let inverted = inverted();
+    let range = range();
     let bloom = bloom();
     let mut sales = Vec::new();
     for (offset, rows) in [
@@ -175,7 +181,7 @@ async fn seal() -> Sealed {
             .indexes(SealIndexConfig {
                 star_tree: Some(&star),
                 inverted_index_columns: Some(&inverted),
-                range_index_columns: None,
+                range_index_columns: Some(&range),
             })
             .write_config(SegmentWriteConfig {
                 bloom_filter_columns: Some(&bloom),
@@ -320,6 +326,7 @@ async fn index_recovery(
         let table = cat.get_table(table_name).unwrap();
         let star = table.star_tree_config().unwrap().clone();
         let columns = table.inverted_index_columns().unwrap().to_vec();
+        let range_columns = table.range_index_columns().map(<[String]>::to_vec);
         table
             .segments()
             .iter()
@@ -342,6 +349,21 @@ async fn index_recovery(
                         action: IndexAction::InvertedIndex {
                             config_hash: rust_olap::catalog::compute_inverted_index_hash(&columns),
                             columns: columns.clone(),
+                        },
+                    });
+                }
+                if let Some(range_columns) = range_columns
+                    .as_ref()
+                    .filter(|_| segment.indexes.range.is_none())
+                {
+                    jobs.push(IndexJob {
+                        table_name: table_name.to_owned(),
+                        segment_id: segment.id.clone(),
+                        action: IndexAction::RangeIndex {
+                            config_hash: rust_olap::catalog::compute_range_index_hash(
+                                &range_columns,
+                            ),
+                            columns: range_columns.clone(),
                         },
                     });
                 }
@@ -710,11 +732,44 @@ async fn a_record_for_another_file_is_reset_and_its_old_sidecars_retired() {
     }
 
     // The restart rebuilds what was retired from the committed file.
-    let harness = serve(&restarted, &data_dir, sealed.tmp, 2).await;
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 3).await;
     assert!(startree.exists() && inverted_file.exists());
     harness
         .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
         .await;
+}
+
+/// A table's identity is its Iceberg UUID, so it is the same after every restart:
+/// what pending DROPs, retirement records and owned scopes are keyed by stays valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tables_id_is_its_iceberg_uuid_and_survives_restarts() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let ids = |restarted: &Restarted| -> Vec<(String, String)> {
+        let catalog = restarted.catalog.read().unwrap();
+        let mut ids: Vec<_> = catalog
+            .list_tables()
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    catalog.get_table(name).unwrap().table_uuid().to_owned(),
+                )
+            })
+            .collect();
+        ids.sort();
+        ids
+    };
+    let first = restart(&data_dir).await;
+    let before = ids(&first);
+    assert_eq!(before.len(), 2);
+    for (name, id) in &before {
+        let iceberg = first.sink.load_owned_table(name).await.unwrap();
+        assert_eq!(*id, iceberg.metadata().uuid().to_string());
+    }
+    drop(first);
+    let second = restart(&data_dir).await;
+    assert_eq!(ids(&second), before);
 }
 
 /// A table's reader policy lives in its Iceberg properties. A server started with
@@ -762,12 +817,16 @@ async fn a_deleted_index_record_rebuilds_exactly_that_segments_indexes() {
             assert_eq!(segments[0].indexes, SegmentIndexes::default());
             assert_eq!(segments[1], *kept, "the other segment keeps its indexes");
         }
-        // One star-tree job and one inverted-index job, for the one segment.
-        let harness = serve(&restarted, &data_dir, sealed.tmp, 2).await;
+        // One star-tree, one inverted-index and one range-index job, for the one segment.
+        let harness = serve(&restarted, &data_dir, sealed.tmp, 3).await;
         {
             let catalog = restarted.catalog.read().unwrap();
             let rebuilt = &catalog.get_table("sales").unwrap().segments()[0];
-            assert!(rebuilt.indexes.star_tree.is_some() && rebuilt.indexes.inverted.is_some());
+            assert!(
+                rebuilt.indexes.star_tree.is_some()
+                    && rebuilt.indexes.inverted.is_some()
+                    && rebuilt.indexes.range.is_some()
+            );
         }
         assert!(
             IndexRecord::read(&lost_dir).unwrap().is_some(),

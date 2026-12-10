@@ -3057,6 +3057,10 @@ async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
         let config = fla191_config();
         let segment = Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
             root.path().to_owned(),
+            root.path()
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
             fla191_read_raw(raw_file).schema(),
             Some(config),
             None,

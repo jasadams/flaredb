@@ -18,7 +18,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::ExecutionPlan;
 use rust_olap::catalog::{BloomFilterColumnConfig, SegmentMetadata};
 use rust_olap::iceberg_sink::{PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID};
-use rust_olap::index_state::{IndexKind, IndexRecord};
+use rust_olap::index_state::{IndexRecord, SidecarKind};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 fn schema() -> SchemaRef {
@@ -171,7 +171,7 @@ async fn assert_sealed_segments(fixture: &SealedFixture) {
             assert!(dir.join(file).exists(), "{} must have {file}", meta.id);
         }
         assert_eq!(
-            meta.indexes.config_hash(IndexKind::StarTree),
+            meta.indexes.config_hash(SidecarKind::StarTree),
             Some(indexes.star_tree.as_ref().unwrap().config_hash().as_str())
         );
         assert!(
@@ -182,14 +182,14 @@ async fn assert_sealed_segments(fixture: &SealedFixture) {
                 .is_some_and(|size| size > 0)
         );
         assert_eq!(
-            meta.indexes.config_hash(IndexKind::Inverted),
+            meta.indexes.config_hash(SidecarKind::Inverted),
             Some(
                 rust_olap::catalog::compute_inverted_index_hash(indexes.inverted.as_ref().unwrap())
                     .as_str()
             )
         );
         assert_eq!(
-            meta.indexes.config_hash(IndexKind::Range),
+            meta.indexes.config_hash(SidecarKind::Range),
             Some(
                 rust_olap::catalog::compute_range_index_hash(indexes.range.as_ref().unwrap())
                     .as_str()

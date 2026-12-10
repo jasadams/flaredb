@@ -271,7 +271,7 @@ async fn query_uses_star_tree_after_index_build() {
         cat.set_segment_index(
             "cities",
             seg_id,
-            rust_olap::index_state::IndexKind::StarTree,
+            rust_olap::index_state::SidecarKind::StarTree,
             Some(rust_olap::index_state::IndexState::built_now(
                 config_hash,
                 Some(idx_size),

@@ -55,7 +55,18 @@ async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegm
     let schema = write_fixture(temporary.path());
     let bitmap = partial.then(|| [0, 1, 3].into_iter().collect::<RoaringBitmap>());
     if !remote {
-        let segment = ParquetSegment::new(temporary.path().to_owned(), schema, None, bitmap, 4);
+        let segment = ParquetSegment::new(
+            temporary.path().to_owned(),
+            temporary
+                .path()
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            schema,
+            None,
+            bitmap,
+            4,
+        );
         return (temporary, segment);
     }
     let config = common::in_memory_s3_config(&format!("selective-cache-{}", ulid::Ulid::new()));

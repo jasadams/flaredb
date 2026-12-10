@@ -157,7 +157,7 @@ async fn flush_builds_the_range_index_the_table_configures() {
     assert_eq!(
         segment
             .indexes
-            .config_hash(crate::index_state::IndexKind::Range),
+            .config_hash(crate::index_state::SidecarKind::Range),
         Some(crate::catalog::compute_range_index_hash(&columns).as_str())
     );
     let index = dir

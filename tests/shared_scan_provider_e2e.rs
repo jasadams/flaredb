@@ -123,8 +123,8 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
     std::fs::create_dir_all(&directory).unwrap();
     let schema = write_wide_mixed_fixture(&directory);
     let bitmap = Arc::new(RwLock::new((0u32..2).collect::<RoaringBitmap>()));
-    let segment = Arc::new(ParquetSegment::with_index_cache(
-        directory,
+    let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
+        directory.clone(),
         Arc::clone(&schema),
         None,
         Some(Arc::clone(&bitmap)),
@@ -133,6 +133,11 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
         None,
         None,
         None,
+        directory
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
     ));
     let provider = Arc::new(InvalidateAfterScan {
         inner: SegmentTable::new(

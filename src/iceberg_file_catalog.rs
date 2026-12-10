@@ -45,6 +45,7 @@
 //! catalog is dropped. A second open on the same directory fails with an error
 //! that names the directory.
 
+use crate::durable_file::{sync_directory, write_file_atomically};
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -162,39 +163,6 @@ fn is_record_file(path: &Path) -> bool {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| !n.starts_with('.'))
-}
-
-/// Write `bytes` to `path` so that readers see either the old file or the new
-/// one: temp file in the same directory, fsync, rename over, fsync directory.
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "record path has no parent",
-        )
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad record name"))?;
-    let temp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)?;
-        sync_directory(parent)
-    })();
-    if result.is_err() {
-        // Best effort: the temp file is unreferenced either way.
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
-}
-
-fn sync_directory(dir: &Path) -> std::io::Result<()> {
-    File::open(dir)?.sync_all()
 }
 
 async fn blocking<T: Send + 'static>(

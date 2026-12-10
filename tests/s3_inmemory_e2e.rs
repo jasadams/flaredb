@@ -1,13 +1,14 @@
 //! FLA-110 acceptance tests: S3-backed segments against an in-process shared
 //! in-memory object store ([`rust_olap::object_storage::IN_MEMORY_ENDPOINT`]).
 //!
-//! (A restart that rebuilds remote segments from Iceberg is covered by
-//! `fla231_restart_from_iceberg_e2e`.)
+//! Includes the restart test: remote segments are rebuilt from the Iceberg tables
+//! in the S3 warehouse and queried through the SQL path.
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{AsArray, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
@@ -18,14 +19,101 @@ use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 mod common;
-use common::{in_memory_s3_config, s3_events_batch, s3_events_schema};
+use common::{in_memory_s3_config, s3_country_for, s3_events_batch, s3_events_schema};
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 //
 // The S3 events schema/batch live in `tests/common` (shared with
 // `tests/plan_baseline.rs`, FLA-194 finding 8).
+
+const ROWS_PER_SEGMENT: i64 = 2_000;
+
+fn profiles_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("score", DataType::Int64, false),
+    ]))
+}
+
+/// Build one profiles segment batch with `rows` rows: `user_id` in `[base, base+rows)`.
+fn profiles_batch(base: i64, rows: i64) -> RecordBatch {
+    let ids: Vec<i64> = (base..base + rows).collect();
+    let countries: Vec<&str> = ids.iter().map(|id| s3_country_for(*id)).collect();
+    let scores: Vec<i64> = ids.iter().map(|id| id % 100).collect();
+    RecordBatch::try_new(
+        profiles_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(countries)),
+            Arc::new(Int64Array::from(scores)),
+        ],
+    )
+    .expect("build profiles batch")
+}
+
+// ─── Query helpers ───────────────────────────────────────────────────────────
+
+async fn scalar_count(ctx: &SessionContext, sql: &str) -> i64 {
+    let batches = ctx
+        .sql(sql)
+        .await
+        .unwrap_or_else(|e| panic!("SQL parse failed: {sql}: {e:#}"))
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("SQL collect failed: {sql}: {e:#}"));
+    let batch = &batches[0];
+    batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count is Int64")
+        .value(0)
+}
+
+/// GROUP BY country → sorted (country, count) pairs (handles Utf8/Utf8View).
+async fn group_by_country(ctx: &SessionContext, table: &str) -> Vec<(String, i64)> {
+    let sql =
+        format!("SELECT country, COUNT(*) AS c FROM {table} GROUP BY country ORDER BY country");
+    let batches = ctx
+        .sql(&sql)
+        .await
+        .unwrap_or_else(|e| panic!("group by parse failed: {e:#}"))
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("group by collect failed: {e:#}"));
+    let mut pairs = Vec::new();
+    for batch in &batches {
+        let countries = batch.column(0);
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count Int64");
+        for i in 0..batch.num_rows() {
+            let c = match countries.data_type() {
+                DataType::Utf8 => countries.as_string::<i32>().value(i).to_owned(),
+                DataType::Utf8View => countries.as_string_view().value(i).to_owned(),
+                other => panic!("unexpected country type {other}"),
+            };
+            pairs.push((c, counts.value(i)));
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
+fn upsert_config() -> UpsertConfig {
+    UpsertConfig {
+        mode: UpsertMode::Full,
+        primary_key_columns: vec!["user_id".to_owned()],
+        comparison_column: None,
+        max_entries: None,
+    }
+}
 
 // ─── Session wiring (mirrors recovery.rs / main.rs) ──────────────────────────
 
@@ -81,6 +169,216 @@ fn build_session(
         .register_schema("public", Arc::new(olap_schema))
         .expect("register schema");
     ctx
+}
+
+// ─── Restart: remote segments are rebuilt from Iceberg ──────────────────────
+
+/// After a simulated restart (every in-memory object dropped, the catalog and the
+/// validity bitmaps rebuilt from the Iceberg tables in the S3 warehouse alone),
+/// remote segments come back with their `s3://` locations and no local data file,
+/// and a fresh session returns the same results through the SQL path: for an
+/// append table and for an upsert table (whose bitmaps are rebuilt too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
+    const SEGMENTS: i64 = 3;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = in_memory_s3_config("fla110-restart");
+
+    // ── Pre-restart process state ──
+    let sink = common::s3_warehouse_sink(&data_dir, &config, "warehouse").await;
+    let catalog1 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+    sink.create_table(
+        &catalog1,
+        "events",
+        &s3_events_schema(),
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create events");
+    sink.create_table(
+        &catalog1,
+        "profiles",
+        &profiles_schema(),
+        rust_olap::table_settings::TableSettings {
+            upsert: Some(upsert_config()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create profiles");
+    let bitmaps1 = bitmap_registry::new_bitmap_registry();
+    for s in 0..SEGMENTS {
+        let base = s * ROWS_PER_SEGMENT;
+        let offset = base + ROWS_PER_SEGMENT - 1;
+        let events = common::seal_plain(
+            &sink,
+            &data_dir,
+            "events",
+            s3_events_schema(),
+            vec![s3_events_batch(base, ROWS_PER_SEGMENT)],
+            0,
+            offset,
+        )
+        .await;
+        catalog1
+            .write()
+            .unwrap()
+            .add_segment("events", events)
+            .unwrap();
+        let profiles = common::seal_plain(
+            &sink,
+            &data_dir,
+            "profiles",
+            profiles_schema(),
+            vec![profiles_batch(base, ROWS_PER_SEGMENT)],
+            0,
+            offset,
+        )
+        .await;
+        let mut valid = roaring::RoaringBitmap::new();
+        valid.insert_range(0..u32::try_from(ROWS_PER_SEGMENT).expect("fits u32"));
+        bitmap_registry::register_bitmap(&bitmaps1, "profiles", &profiles.id, valid)
+            .expect("register bitmap");
+        catalog1
+            .write()
+            .unwrap()
+            .add_segment("profiles", profiles)
+            .unwrap();
+    }
+    let expected_total = SEGMENTS * ROWS_PER_SEGMENT;
+
+    // Session #1: the baseline.
+    let ctx1 = build_session(&catalog1, &data_dir, &bitmaps1, &config);
+    let events_count_1 = scalar_count(&ctx1, "SELECT COUNT(*) FROM events").await;
+    let profiles_count_1 = scalar_count(&ctx1, "SELECT COUNT(*) FROM profiles").await;
+    let events_group_1 = group_by_country(&ctx1, "events").await;
+    let profiles_group_1 = group_by_country(&ctx1, "profiles").await;
+    assert_eq!(events_count_1, expected_total);
+    assert_eq!(profiles_count_1, expected_total);
+    let sealed_locations: std::collections::HashMap<(String, String), String> =
+        ["events", "profiles"]
+            .into_iter()
+            .flat_map(|table| {
+                catalog1
+                    .read()
+                    .unwrap()
+                    .get_table(table)
+                    .unwrap()
+                    .segments()
+                    .iter()
+                    .map(|segment| {
+                        (
+                            (table.to_owned(), segment.id.clone()),
+                            segment.parquet_location.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+    // ── Restart: drop every in-memory object, then rebuild from Iceberg alone. ──
+    drop(ctx1);
+    drop(catalog1);
+    drop(bitmaps1);
+    drop(sink);
+
+    let sink2 = common::s3_warehouse_sink(&data_dir, &config, "warehouse").await;
+    let catalog2 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+    let bitmaps2 = bitmap_registry::new_bitmap_registry();
+    let pk = rust_olap::upsert::new_pk_index_registry();
+    let metadata = ParquetMetadataCache::new(16);
+    let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
+    let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
+    let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
+    let definitions = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog2, &sink2)
+        .await
+        .expect("load the tables Iceberg holds");
+    assert!(definitions.is_empty(), "{definitions:?}");
+    let failures = rust_olap::committed_recovery::recover_committed_tables(
+        &data_dir,
+        &catalog2,
+        rust_olap::committed_recovery::RecoveryTargets {
+            sink: &sink2,
+            bitmap_registry: &bitmaps2,
+            pk_index_registry: &pk,
+            parquet_metadata_cache: &metadata,
+            star_tree_cache: &star_tree,
+            inverted_cache: &inverted,
+            bloom_cache: &bloom,
+            range_cache: None,
+        },
+    )
+    .await
+    .expect("rebuild the committed state");
+    assert!(failures.is_empty(), "{failures:?}");
+
+    // Every rebuilt segment is remote at the location it was sealed at, with NO
+    // local data.parquet, so the queries below MUST hit S3.
+    {
+        let cat = catalog2.read().expect("catalog read");
+        for table in ["events", "profiles"] {
+            let segments = cat.get_table(table).expect("table rebuilt").segments();
+            assert_eq!(
+                i64::try_from(segments.len()).expect("segment count fits i64"),
+                SEGMENTS,
+                "all {SEGMENTS} {table} segments are rebuilt"
+            );
+            for segment in segments {
+                assert!(
+                    segment.parquet_location.starts_with("s3://"),
+                    "{table} segment {} is remote: {}",
+                    segment.id,
+                    segment.parquet_location
+                );
+                assert_eq!(
+                    segment.parquet_location,
+                    sealed_locations[&(table.to_owned(), segment.id.clone())],
+                    "{table} segment {} keeps the location it was sealed at",
+                    segment.id
+                );
+                assert!(
+                    !data_dir
+                        .join("tables")
+                        .join(table)
+                        .join(&segment.id)
+                        .join("data.parquet")
+                        .exists(),
+                    "{table} segment {} has no local data.parquet",
+                    segment.id
+                );
+            }
+        }
+    }
+    // The upsert table's validity was rebuilt for every segment.
+    for segment in catalog2
+        .read()
+        .unwrap()
+        .get_table("profiles")
+        .unwrap()
+        .segments()
+    {
+        assert!(
+            bitmap_registry::get_bitmap(&bitmaps2, "profiles", &segment.id).is_some(),
+            "validity of {} is rebuilt",
+            segment.id
+        );
+    }
+
+    // Session #2 from the rebuilt state returns the baseline results.
+    let ctx2 = build_session(&catalog2, &data_dir, &bitmaps2, &config);
+    assert_eq!(
+        scalar_count(&ctx2, "SELECT COUNT(*) FROM events").await,
+        events_count_1
+    );
+    assert_eq!(
+        scalar_count(&ctx2, "SELECT COUNT(*) FROM profiles").await,
+        profiles_count_1
+    );
+    assert_eq!(group_by_country(&ctx2, "events").await, events_group_1);
+    assert_eq!(group_by_country(&ctx2, "profiles").await, profiles_group_1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

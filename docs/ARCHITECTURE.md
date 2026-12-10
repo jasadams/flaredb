@@ -191,7 +191,7 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   later file wins for a repeated key. The REPL splits a multi-line paste into one command per
   `.` line and one statement per `;` (`split_pasted_input`, `src/repl/mod.rs`).
 
-## 8. Sealed storage: local catalog and Iceberg
+## 8. Sealed storage: the in-memory catalog and Iceberg
 
 Two mechanisms record sealed segments, and one small local file records what was built:
 

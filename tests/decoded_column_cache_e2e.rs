@@ -73,7 +73,7 @@ fn local_segment_with_rows(
     bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
     row_count: usize,
 ) -> Arc<ParquetSegment> {
-    Arc::new(ParquetSegment::with_index_cache(
+    Arc::new(ParquetSegment::with_index_cache_and_location(
         directory.to_owned(),
         schema(),
         None,
@@ -83,6 +83,11 @@ fn local_segment_with_rows(
         None,
         None,
         None,
+        directory
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
     ))
 }
 
@@ -249,8 +254,18 @@ async fn legacy_selective_aggregation_uses_shared_query_memory_pool() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
     let (cache, pool) = shared_cache(1024 * 1024);
-    let segment = ParquetSegment::new(tmp.path().to_owned(), schema(), None, None, 3)
-        .with_column_cache(Arc::clone(&cache));
+    let segment = ParquetSegment::new(
+        tmp.path().to_owned(),
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        schema(),
+        None,
+        None,
+        3,
+    )
+    .with_column_cache(Arc::clone(&cache));
     let mut request = sum_request();
     request.group_by.push("label".to_owned());
     request.predicates.push(EqualityPredicate {
@@ -460,14 +475,34 @@ async fn oversized_local_legacy_sum_streams_with_cache_enabled() {
     let baseline_pool = Arc::new(SharedCacheMemoryPool::new(LIMIT));
     let baseline_cache =
         DecodedColumnCache::with_memory_pool(0, Arc::clone(&baseline_pool), NonZeroUsize::MIN);
-    let baseline = ParquetSegment::new(tmp.path().to_owned(), schema(), None, None, ROWS)
-        .with_column_cache(baseline_cache);
+    let baseline = ParquetSegment::new(
+        tmp.path().to_owned(),
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        schema(),
+        None,
+        None,
+        ROWS,
+    )
+    .with_column_cache(baseline_cache);
     let expected = batch_rows(&[baseline.query_async(&request).await.unwrap()]);
     assert_eq!(baseline_pool.reserved(), 0);
 
     let (cache, pool) = shared_cache(LIMIT);
-    let enabled = ParquetSegment::new(tmp.path().to_owned(), schema(), None, None, ROWS)
-        .with_column_cache(Arc::clone(&cache));
+    let enabled = ParquetSegment::new(
+        tmp.path().to_owned(),
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        schema(),
+        None,
+        None,
+        ROWS,
+    )
+    .with_column_cache(Arc::clone(&cache));
     assert_eq!(
         batch_rows(&[enabled.query_async(&request).await.unwrap()]),
         expected
@@ -495,9 +530,29 @@ async fn legacy_segment_fallback_reuses_raw_columns_and_filters_correctly() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
     let cache = Arc::new(DecodedColumnCache::new(1 << 20));
-    let enabled = ParquetSegment::new(tmp.path().to_owned(), schema(), None, None, 3)
-        .with_column_cache(Arc::clone(&cache));
-    let disabled = ParquetSegment::new(tmp.path().to_owned(), schema(), None, None, 3);
+    let enabled = ParquetSegment::new(
+        tmp.path().to_owned(),
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        schema(),
+        None,
+        None,
+        3,
+    )
+    .with_column_cache(Arc::clone(&cache));
+    let disabled = ParquetSegment::new(
+        tmp.path().to_owned(),
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        schema(),
+        None,
+        None,
+        3,
+    );
     let request = sum_request();
     let cold = enabled.query_async(&request).await.unwrap();
     assert_eq!(
@@ -548,8 +603,18 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
     let cache = Arc::new(DecodedColumnCache::new(1 << 20));
-    let raw = ParquetSegment::new(tmp.path().to_owned(), schema(), None, None, 3)
-        .with_column_cache(Arc::clone(&cache));
+    let raw = ParquetSegment::new(
+        tmp.path().to_owned(),
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        schema(),
+        None,
+        None,
+        3,
+    )
+    .with_column_cache(Arc::clone(&cache));
     let request = sum_request();
     assert_eq!(
         batch_rows(&[raw.query_async(&request).await.unwrap()]),
@@ -557,7 +622,7 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
     );
     assert_eq!(cache.stats().misses, 1);
     let bitmap = Arc::new(RwLock::new((0u32..3).collect::<RoaringBitmap>()));
-    let validity_segment = ParquetSegment::with_index_cache(
+    let validity_segment = ParquetSegment::with_index_cache_and_location(
         tmp.path().to_owned(),
         schema(),
         None,
@@ -567,9 +632,14 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
         None,
         None,
         None,
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        std::fs::metadata(tmp.path().join("data.parquet")).map_or(0, |m| m.len()),
     )
     .with_column_cache(Arc::clone(&cache));
-    let validity_disabled = ParquetSegment::with_index_cache(
+    let validity_disabled = ParquetSegment::with_index_cache_and_location(
         tmp.path().to_owned(),
         schema(),
         None,
@@ -579,6 +649,11 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
         None,
         None,
         None,
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        std::fs::metadata(tmp.path().join("data.parquet")).map_or(0, |m| m.len()),
     );
     assert_eq!(
         batch_rows(&[validity_segment.query_async(&request).await.unwrap()]),
@@ -752,7 +827,7 @@ async fn separate_projection_fills_preserve_alignment_across_physical_row_groups
         reader.metadata().num_row_groups() > 1,
         "fixture must exercise multiple physical row groups"
     );
-    let segment = Arc::new(ParquetSegment::with_index_cache(
+    let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
         tmp.path().to_owned(),
         schema(),
         None,
@@ -762,6 +837,11 @@ async fn separate_projection_fills_preserve_alignment_across_physical_row_groups
         None,
         None,
         None,
+        tmp.path()
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned(),
+        std::fs::metadata(tmp.path().join("data.parquet")).map_or(0, |m| m.len()),
     ));
     let cache = Arc::new(DecodedColumnCache::new(1 << 20));
     let ctx = context(vec![segment], &cache);
@@ -1030,8 +1110,18 @@ async fn sql_and_raw_aggregation_plan_the_same_native_segment_and_share_decoded_
     write_file(&directory, 1);
     let cache = Arc::new(DecodedColumnCache::new(1 << 20));
     let segment = Arc::new(
-        ParquetSegment::new(directory, schema(), None, None, 3)
-            .with_column_cache(Arc::clone(&cache)),
+        ParquetSegment::new(
+            directory.clone(),
+            directory
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            schema(),
+            None,
+            None,
+            3,
+        )
+        .with_column_cache(Arc::clone(&cache)),
     );
     let ctx = context(vec![Arc::clone(&segment)], &cache);
     assert_eq!(segment.native_scan_count(), 0);
@@ -1430,8 +1520,18 @@ async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         segments.push(Arc::new(
-            ParquetSegment::new(directory, schema(), None, None, 3)
-                .with_column_cache(Arc::clone(&cache)),
+            ParquetSegment::new(
+                directory.clone(),
+                directory
+                    .join("data.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
+                schema(),
+                None,
+                None,
+                3,
+            )
+            .with_column_cache(Arc::clone(&cache)),
         ));
     }
     let ctx = context(segments.clone(), &cache);

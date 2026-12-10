@@ -911,7 +911,7 @@ mod tests {
         // Create a ParquetSegment with the cache — should NOT load the index.
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
         let config = test_star_tree_config();
-        let _segment = crate::parquet_segment::ParquetSegment::with_index_cache(
+        let _segment = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
             segment_dir.to_path_buf(),
             schema,
             Some(config),
@@ -921,6 +921,11 @@ mod tests {
             None,
             None,
             None,
+            segment_dir
+                .join("data.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            std::fs::metadata(segment_dir.join("data.parquet")).map_or(0, |m| m.len()),
         );
 
         assert_eq!(

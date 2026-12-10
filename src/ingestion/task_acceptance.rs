@@ -92,7 +92,6 @@ pub(super) async fn committed_offset(
         .and_then(|watermark| watermark.offset(partition))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The file-catalog sink under `dir`, which every task of that data directory
 /// seals through, as a writer started without `--iceberg-warehouse` has one sink
 /// for all of its tasks. The warehouse admits one opener at a time, so pipelines
@@ -119,6 +118,7 @@ fn shared_sink(dir: &std::path::Path) -> Arc<crate::iceberg_sink::IcebergSink> {
     sink
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pipeline(
     runtime: &Arc<IngestionRuntime>,
     catalog: &Arc<RwLock<Catalog>>,

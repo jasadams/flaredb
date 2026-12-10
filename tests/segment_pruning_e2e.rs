@@ -607,6 +607,7 @@ async fn inverted_index_row_group_pruning() {
     // Create SegmentTable and query for TARGET.
     let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
         seg_dir.clone(),
+        seg_dir.join("data.parquet").to_string_lossy().into_owned(),
         Arc::clone(&schema),
         None,
         None,
