@@ -1852,7 +1852,7 @@ async fn query_count(session: &SessionContext, table: &str) -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sources_join_a_running_pool_and_release_their_admission() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let runtime = local_runtime(8 * 1024 * 1024);
     // An empty pool starts and idles.
     runtime.start().unwrap();
@@ -1876,7 +1876,7 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
 
     // A source joining later gets its own consumer; the first is undisturbed.
     let other_dir = tempfile::tempdir().unwrap();
-    let other_catalog = Arc::new(RwLock::new(Catalog::load(other_dir.path()).unwrap()));
+    let other_catalog = Arc::new(RwLock::new(Catalog::new(other_dir.path())));
     let second = pipeline(
         &runtime,
         &other_catalog,
