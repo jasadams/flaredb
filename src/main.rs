@@ -100,11 +100,12 @@ async fn main() -> Result<()> {
 
     // Recovery registry (FLA-121): the HTTP listener binds BEFORE synchronous
     // recovery completes, so it can serve degraded during the recovery window.
-    // Seed it from the catalog now: a table whose PK index must be rebuilt (has
-    // an ingestion_config AND an upsert config) is gated `Recovering` until its
-    // pipeline resumes; every other table (append-only, config-less) carries no
-    // recovery-dependent state and is seeded `Ready` so it serves immediately.
-    let recovery_registry = seed_recovery_registry(&catalog_arc)?;
+    // It is seeded once the catalog has been built from Iceberg (see
+    // `recovery::prepare_committed_state`): a table whose PK index must be rebuilt
+    // (has an ingestion config AND an upsert config) is gated `Recovering` until
+    // its pipeline resumes; every other table carries no recovery-dependent state
+    // and is seeded `Ready` so it serves immediately.
+    let recovery_registry = rust_olap::health::new_recovery_registry();
 
     let inverted_cache_bytes =
         parse_memory_size(&cli.inverted_index_cache_size).with_context(|| {
@@ -692,9 +693,9 @@ async fn build_iceberg_sink(
 /// AND an upsert config) is gated `Recovering`; every other table is seeded
 /// `Ready` so it serves immediately.
 fn seed_recovery_registry(
+    registry: &rust_olap::health::RecoveryRegistry,
     catalog: &Arc<RwLock<Catalog>>,
-) -> Result<rust_olap::health::RecoveryRegistry> {
-    let registry = rust_olap::health::new_recovery_registry();
+) -> Result<()> {
     // Snapshot table→status under the catalog read lock, then release it before
     // writing the registry (avoids holding two locks at once).
     let statuses: Vec<(String, rust_olap::health::RecoveryStatus)> = {
@@ -717,10 +718,10 @@ fn seed_recovery_registry(
             .collect()
     };
     for (name, status) in statuses {
-        rust_olap::health::mark(&registry, &name, status)
+        rust_olap::health::mark(registry, &name, status)
             .context("failed to seed recovery registry")?;
     }
-    Ok(registry)
+    Ok(())
 }
 
 /// Mark every table currently in the catalog `Ready` (used by the REPL branch,

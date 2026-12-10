@@ -3,8 +3,13 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 
 use rust_olap::catalog::Catalog;
+use rust_olap::iceberg_sink::IcebergSink;
 
-pub fn handle_bloom(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+pub async fn handle_bloom(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
+    rest: &str,
+) -> Result<()> {
     if rest.is_empty() {
         println!("Usage: .bloom <table> set <col1,col2,...>");
         println!("       .bloom <table> show");
@@ -30,11 +35,11 @@ pub fn handle_bloom(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
             println!("Usage: .bloom <table> set <col1,col2,...>");
             return Ok(());
         }
-        handle_bloom_set(catalog, table_name, columns_str)?;
+        handle_bloom_set(catalog, sink, table_name, columns_str).await?;
     } else if subcmd == "show" {
         handle_bloom_show(catalog, table_name)?;
     } else if subcmd == "clear" {
-        handle_bloom_clear(catalog, table_name)?;
+        handle_bloom_clear(catalog, sink, table_name).await?;
     } else {
         println!("Unknown .bloom subcommand: {subcmd}");
         println!("Usage: .bloom <table> set <col1,col2,...> | show | clear");
@@ -43,8 +48,9 @@ pub fn handle_bloom(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
     Ok(())
 }
 
-fn handle_bloom_set(
+async fn handle_bloom_set(
     catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
     table_name: &str,
     columns_str: &str,
 ) -> Result<()> {
@@ -67,15 +73,10 @@ fn handle_bloom_set(
         })
         .collect();
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.set_bloom_filter_columns(table_name, configs)?;
-        cat.save()
-            .context("failed to save catalog after setting bloom filter columns")?;
-    }
+    sink.update_table_config(catalog, table_name, |settings| {
+        settings.bloom_columns = Some(configs);
+    })
+    .await?;
 
     println!(
         "Bloom filter columns set for '{table_name}': {}",
@@ -117,16 +118,15 @@ fn handle_bloom_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
     Ok(())
 }
 
-fn handle_bloom_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.clear_bloom_filter_columns(table_name)?;
-        cat.save()
-            .context("failed to save catalog after clearing bloom filter columns")?;
-    }
+async fn handle_bloom_clear(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &IcebergSink,
+    table_name: &str,
+) -> Result<()> {
+    sink.update_table_config(catalog, table_name, |settings| {
+        settings.bloom_columns = None;
+    })
+    .await?;
 
     println!("Bloom filter columns cleared for '{table_name}'");
 

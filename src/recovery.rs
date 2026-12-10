@@ -195,12 +195,14 @@ pub fn recover_indexes(
     Ok(())
 }
 
-/// The startup order: the tables the config files register exist first, so the
-/// step that follows rebuilds them from whatever Iceberg already holds for them
-/// too, and only then may a query be served or an ingestion started.
+/// The startup order. The in-memory catalog is first made to hold the tables
+/// Iceberg holds, with the settings their Iceberg tables declare. The tables the
+/// config files describe then exist (created, or their settings synced). Then
+/// every table's sealed state is rebuilt from Iceberg. Only after that may a
+/// query be served or an ingestion started.
 ///
 /// # Errors
-/// The catalog cannot be read or saved.
+/// Iceberg cannot be listed, or the catalog cannot be read or saved.
 pub async fn prepare_committed_state(
     config_dir: Option<&Path>,
     brokers: Option<&str>,
@@ -208,10 +210,32 @@ pub async fn prepare_committed_state(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<()> {
+    let definition_failures =
+        rust_olap::committed_recovery::load_catalog_from_iceberg(catalog, &repl_state.iceberg_sink)
+            .await?;
     if let Some(dir) = config_dir
-        && let Err(e) = crate::table_config_loader::load_table_configs(dir, catalog, brokers)
+        && let Err(e) = crate::table_config_loader::load_table_configs(
+            dir,
+            catalog,
+            brokers,
+            &repl_state.iceberg_sink,
+        )
+        .await
     {
         crate::record_startup_error(&repl_state.task_health, "table-config-loader", &e);
+    }
+    crate::seed_recovery_registry(&repl_state.recovery, catalog)?;
+    for failure in definition_failures {
+        eprintln!(
+            "Failed to read the definition of '{}': {:#}",
+            failure.table, failure.error
+        );
+        rust_olap::health::mark_unavailable(
+            &repl_state.recovery,
+            &failure.table,
+            &format!("{:#}", failure.error),
+        )?;
+        record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
     }
     recover_committed_tables(data_dir, catalog, repl_state).await
 }

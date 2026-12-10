@@ -5,13 +5,15 @@ use anyhow::{Context, Result, bail};
 use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::ingestion::config::IngestionConfig;
-use rust_olap::table_config::TableConfig;
+use rust_olap::table_config::{IndexConfig, TableConfig};
+use rust_olap::table_settings::TableSettings;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
 
-pub fn apply_table_config(
+pub async fn apply_table_config(
     ctx: &SessionContext,
     config_path: &Path,
     data_dir: &Path,
@@ -22,17 +24,17 @@ pub fn apply_table_config(
         .with_context(|| format!("failed to read config file: {}", config_path.display()))?;
     let config: TableConfig = serde_json::from_str(&contents)
         .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
-    apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state)
+    apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state).await
 }
 
-pub fn apply_parsed_table_config(
+pub async fn apply_parsed_table_config(
     ctx: &SessionContext,
     config: &TableConfig,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
-    register_table_config(config, catalog)?;
+    register_table_config(config, catalog, &repl_state.iceberg_sink).await?;
     if let Some(ic) = ingestion_config(config)? {
         start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, &config.table_name, &ic)?;
     }
@@ -66,10 +68,31 @@ fn ingestion_config(config: &TableConfig) -> Result<Option<IngestionConfig>> {
         .transpose()
 }
 
-/// Register configuration without finalizing or starting the node's intake pool.
-fn register_table_config(config: &TableConfig, catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
-    // Validate before creating/persisting any part of this table.
-    let ingestion = ingestion_config(config)?;
+/// Every setting a config file describes.
+fn settings_from_file(config: &TableConfig) -> Result<TableSettings> {
+    let index = config.index_config.as_ref();
+    Ok(TableSettings {
+        star_tree: index.and_then(|ic| ic.star_tree_config.clone()),
+        upsert: config.upsert_config.clone(),
+        inverted_columns: index.and_then(|ic| ic.inverted_index_columns.clone()),
+        bloom_columns: index.and_then(IndexConfig::bloom_filter_column_configs),
+        range_columns: index.and_then(|ic| ic.range_index_columns.clone()),
+        sorted_column: index.and_then(|ic| ic.sorted_column.clone()),
+        no_dictionary_columns: None,
+        transforms: config.transform_configs.clone(),
+        ingestion: ingestion_config(config)?,
+    })
+}
+
+/// Create the table a config file describes, in Iceberg and in memory, without
+/// starting ingestion or the node's intake pool.
+async fn register_table_config(
+    config: &TableConfig,
+    catalog: &RwLock<Catalog>,
+    sink: &IcebergSink,
+) -> Result<()> {
+    // Validate before creating any part of this table.
+    let settings = settings_from_file(config)?;
     let table_name = &config.table_name;
     println!("Creating table '{table_name}'");
 
@@ -81,83 +104,43 @@ fn register_table_config(config: &TableConfig, catalog: &Arc<RwLock<Catalog>>) -
         .iter()
         .map(FieldDef::to_arrow_field)
         .collect::<anyhow::Result<_>>()?;
-    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+    let schema = datafusion::arrow::datatypes::Schema::new(fields);
 
-    let star_tree_config = config
-        .index_config
-        .as_ref()
-        .and_then(|ic| ic.star_tree_config.clone());
-
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.create_table_with_config(table_name, schema, None, config.upsert_config.clone())?;
-
-        if let Some(ref transforms) = config.transform_configs {
-            cat.set_transform_configs(table_name, transforms.clone())
-                .with_context(|| format!("failed to set transforms on '{table_name}'"))?;
-            println!("  Transforms: {} derived columns", transforms.len());
-        }
-
-        if let Some(ref ic) = config.index_config {
-            if let Some(ref cols) = ic.inverted_index_columns {
-                cat.set_inverted_index_columns(table_name, cols.clone())
-                    .with_context(|| format!("failed to set inverted indexes on '{table_name}'"))?;
-                println!("  Inverted indexes: {}", cols.join(", "));
-            }
-            if let Some(ref cols) = ic.range_index_columns {
-                cat.set_range_index_columns(table_name, cols.clone())
-                    .with_context(|| format!("failed to set range indexes on '{table_name}'"))?;
-                println!("  Range indexes: {}", cols.join(", "));
-            }
-            if let Some(bloom_configs) = ic.bloom_filter_column_configs() {
-                let col_names: Vec<String> =
-                    bloom_configs.iter().map(|c| c.column.clone()).collect();
-                cat.set_bloom_filter_columns(table_name, bloom_configs)
-                    .with_context(|| format!("failed to set bloom filters on '{table_name}'"))?;
-                println!("  Bloom filters: {}", col_names.join(", "));
-            }
-        }
-
-        if let Some(ref stc) = star_tree_config {
-            cat.set_star_tree_config(table_name, stc.clone())?;
-            println!("  Star-tree index: configured");
-        }
-
-        if let Some(ref ic) = config.index_config
-            && let Some(ref col) = ic.sorted_column
-        {
-            cat.set_sorted_column(table_name, col.clone())
-                .with_context(|| format!("failed to set sorted column on '{table_name}'"))?;
-            println!("  Sorted column: {col}");
-        }
-
-        cat.save().context("failed to save catalog")?;
+    if let Some(transforms) = &settings.transforms {
+        println!("  Transforms: {} derived columns", transforms.len());
     }
-
-    if let Some(ref uc) = config.upsert_config {
+    if let Some(cols) = &settings.inverted_columns {
+        println!("  Inverted indexes: {}", cols.join(", "));
+    }
+    if let Some(cols) = &settings.range_columns {
+        println!("  Range indexes: {}", cols.join(", "));
+    }
+    if let Some(configs) = &settings.bloom_columns {
+        let names: Vec<&str> = configs.iter().map(|c| c.column.as_str()).collect();
+        println!("  Bloom filters: {}", names.join(", "));
+    }
+    if settings.star_tree.is_some() {
+        println!("  Star-tree index: configured");
+    }
+    if let Some(col) = &settings.sorted_column {
+        println!("  Sorted column: {col}");
+    }
+    if let Some(uc) = &settings.upsert {
         println!("  Upsert: PK({})", uc.primary_key_columns.join(", "));
     }
 
-    if let Some(ic) = ingestion {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.set_ingestion_config(table_name, ic)?;
-        cat.save()?;
-    }
-
+    sink.create_table(catalog, table_name, &schema, settings)
+        .await?;
     println!("Table '{table_name}' registered.");
     Ok(())
 }
 
 /// Stage every file before startup recovery sizes and starts the shared pool.
-pub fn load_table_configs(
+pub async fn load_table_configs(
     tables_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     broker_override: Option<&str>,
+    sink: &IcebergSink,
 ) -> Result<()> {
     let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
         .with_context(|| {
@@ -213,9 +196,11 @@ pub fn load_table_configs(
         };
 
         if exists {
-            let updated = sync_index_config_from_file(catalog, &config).with_context(|| {
-                format!("failed to sync index config for existing table '{table_name}'")
-            })?;
+            let updated = sync_index_config_from_file(catalog, &config, sink)
+                .await
+                .with_context(|| {
+                    format!("failed to sync index config for existing table '{table_name}'")
+                })?;
             if updated {
                 println!("Table '{table_name}' already exists, index config updated");
             } else {
@@ -225,12 +210,14 @@ pub fn load_table_configs(
             continue;
         }
 
-        register_table_config(&config, catalog).with_context(|| {
-            format!(
-                "failed to apply table config from {}",
-                config_path.display()
-            )
-        })?;
+        register_table_config(&config, catalog, sink)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to apply table config from {}",
+                    config_path.display()
+                )
+            })?;
         loaded += 1;
     }
 
@@ -238,84 +225,51 @@ pub fn load_table_configs(
     Ok(())
 }
 
-pub fn sync_index_config_from_file(
-    catalog: &Arc<RwLock<Catalog>>,
+/// Make an existing table's inverted, bloom and star-tree settings those of its
+/// config file, in one Iceberg commit. Returns whether anything changed.
+pub async fn sync_index_config_from_file(
+    catalog: &RwLock<Catalog>,
     config: &TableConfig,
+    sink: &IcebergSink,
 ) -> Result<bool> {
     let table_name = &config.table_name;
-    let mut cat = catalog
-        .write()
-        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
     let Some(ref ic) = config.index_config else {
         return Ok(false);
     };
-
-    let mut changed = false;
-
     let desired_inverted = ic.inverted_index_columns.clone();
-    let current_inverted = {
-        let table = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-        table.inverted_index_columns().map(<[String]>::to_vec)
-    };
-    if desired_inverted != current_inverted {
-        if let Some(ref cols) = desired_inverted {
-            println!("  Updating inverted indexes: {}", cols.join(", "));
-            cat.set_inverted_index_columns(table_name, cols.clone())?;
-        } else {
-            println!("  Clearing inverted indexes");
-            cat.clear_inverted_index_columns(table_name)?;
-        }
-        changed = true;
-    }
-
     let desired_bloom = ic.bloom_filter_column_configs();
-    let current_bloom = {
-        let table = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-        table
-            .bloom_filter_columns()
-            .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec)
-    };
-    if desired_bloom != current_bloom {
-        if let Some(configs) = desired_bloom {
-            let col_names: Vec<String> = configs.iter().map(|c| c.column.clone()).collect();
-            println!("  Updating bloom filters: {}", col_names.join(", "));
-            cat.set_bloom_filter_columns(table_name, configs)?;
-        } else {
-            println!("  Clearing bloom filters");
-            cat.clear_bloom_filter_columns(table_name)?;
-        }
-        changed = true;
-    }
-
     let desired_star_tree = ic.star_tree_config.clone();
-    let current_star_tree = {
-        let table = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-        table.star_tree_config().cloned()
+    let current = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+        .get_table(table_name)
+        .with_context(|| format!("table '{table_name}' not found"))?
+        .settings();
+
+    let describe = |label: &str, set: bool| {
+        println!("  {} {label}", if set { "Updating" } else { "Clearing" });
     };
-    if desired_star_tree != current_star_tree {
-        if let Some(ref stc) = desired_star_tree {
-            println!("  Updating star-tree config");
-            cat.set_star_tree_config(table_name, stc.clone())?;
-        } else {
-            println!("  Clearing star-tree config");
-            cat.clear_star_tree_config(table_name)?;
-        }
-        changed = true;
+    let inverted_changed = desired_inverted != current.inverted_columns;
+    if inverted_changed {
+        describe("inverted indexes", desired_inverted.is_some());
     }
-
+    let bloom_changed = desired_bloom != current.bloom_columns;
+    if bloom_changed {
+        describe("bloom filters", desired_bloom.is_some());
+    }
+    let star_tree_changed = desired_star_tree != current.star_tree;
+    if star_tree_changed {
+        describe("star-tree config", desired_star_tree.is_some());
+    }
+    let changed = inverted_changed || bloom_changed || star_tree_changed;
     if changed {
-        cat.save()
-            .context("failed to save catalog after index config sync")?;
+        sink.update_table_config(catalog, table_name, |settings| {
+            settings.inverted_columns = desired_inverted;
+            settings.bloom_columns = desired_bloom;
+            settings.star_tree = desired_star_tree;
+        })
+        .await?;
     }
-    drop(cat);
-
     Ok(changed)
 }
 

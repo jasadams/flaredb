@@ -28,7 +28,7 @@
 //!   optimization is a separate, regression-gated step.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
@@ -52,10 +52,10 @@ use iceberg_catalog_rest::{
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
 
+use crate::catalog::Catalog as OlapCatalog;
 use crate::iceberg_attach::file_io_props_from_object_store;
 use crate::object_storage::ObjectStorageConfig;
-use crate::star_tree::config::StarTreeConfig;
-use crate::upsert::UpsertConfig;
+use crate::table_settings::TableSettings;
 
 /// Reserved catalog name under which the owned Iceberg sink is registered for
 /// reads (Phase 4).
@@ -74,18 +74,6 @@ pub const PROP_KAFKA_OFFSETS: &str = "flaredb.kafka.offsets";
 pub const PROP_SEGMENT_ID: &str = "flaredb.segment_id";
 /// Snapshot-summary property carrying the schema id the segment was written with.
 pub const PROP_SCHEMA_ID: &str = "flaredb.schema_id";
-/// Iceberg **table** property carrying the table's star-tree config (JSON), so a
-/// reader with no local config can learn it without a local `catalog.json`.
-pub const PROP_STAR_TREE_CONFIG: &str = "flaredb.config.star_tree";
-/// Iceberg **table** property carrying the table's upsert config (JSON).
-///
-/// A reader with no local config reads this to tell upsert from append-only: append-only
-/// committed data is served on the native (`SELECT *`) scan path directly from
-/// Iceberg data files, whereas upsert needs the positional validity bitmap
-/// (single-copy step 2 serves append-only only; upsert native-scan validity
-/// lands with step 4).
-pub const PROP_UPSERT_CONFIG: &str = "flaredb.config.upsert";
-
 /// Iceberg **table** property recording original timestamp precision.
 ///
 /// Records the `FlareDB`-declared `TimeUnit` of any timestamp column whose
@@ -133,7 +121,8 @@ pub struct CommittedSnapshot {
     pub data_files: Vec<CommittedDataFile>,
     pub watermark: Option<OffsetWatermark>,
     pub schema: SchemaRef,
-    pub upsert_config: Option<UpsertConfig>,
+    /// The table's configuration, from the same loaded table as the files.
+    pub settings: TableSettings,
 }
 
 /// Reconstructed storage state; installing it into a live provider belongs to
@@ -668,12 +657,54 @@ impl IcebergSink {
         TableIdent::new(self.namespace.clone(), table.to_owned())
     }
 
-    /// Ensure the namespace and table exist; load and return the table.
+    /// The owned Iceberg table `table`, which must exist: a table is created when it
+    /// is registered, never by a commit.
+    async fn load_required_table(&self, table: &str) -> Result<Table> {
+        self.load_committed_table(table)
+            .await?
+            .with_context(|| format!("owned Iceberg table '{table}' does not exist"))
+    }
+
+    /// Create the owned Iceberg table `table` with `schema` (the table's full
+    /// runtime schema) and every configured setting as a table property, in one
+    /// `create_table` call.
     ///
-    /// Idempotent — concurrent creators (or a re-seal) converge on the existing
-    /// table. The table is created from `arrow_schema` with auto-assigned field
-    /// ids.
-    async fn ensure_table(&self, table: &str, arrow_schema: &ArrowSchema) -> Result<Table> {
+    /// This is the durable half of table creation; [`Self::create_table`] also
+    /// registers the table in the in-memory catalog.
+    ///
+    /// # Errors
+    /// The table already exists in Iceberg, its generation was dropped, or the
+    /// catalog refuses the creation.
+    pub async fn create_iceberg_table(
+        &self,
+        table: &str,
+        schema: &ArrowSchema,
+        settings: &TableSettings,
+        native_uuid: &str,
+    ) -> Result<Table> {
+        let _maintenance = self.maintenance.lock().await;
+        self.create_iceberg_table_unlocked(table, schema, settings, native_uuid)
+            .await
+    }
+
+    async fn create_iceberg_table_unlocked(
+        &self,
+        table: &str,
+        arrow_schema: &ArrowSchema,
+        settings: &TableSettings,
+        native_uuid: &str,
+    ) -> Result<Table> {
+        if let Some(closed) = self
+            .closed_generations
+            .lock()
+            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
+            .get(table)
+        {
+            anyhow::ensure!(
+                !closed.contains(native_uuid),
+                "sealed table generation has been dropped; reopen ingestion for the new table UUID"
+            );
+        }
         if !self
             .catalog
             .namespace_exists(&self.namespace)
@@ -686,20 +717,15 @@ impl IcebergSink {
                 .create_namespace(&self.namespace, HashMap::new())
                 .await;
         }
-
         let ident = self.table_ident(table);
-        if self
-            .catalog
-            .table_exists(&ident)
-            .await
-            .context("table_exists failed")?
-        {
-            return self
+        anyhow::ensure!(
+            !self
                 .catalog
-                .load_table(&ident)
+                .table_exists(&ident)
                 .await
-                .with_context(|| format!("failed to load owned Iceberg table '{table}'"));
-        }
+                .context("table_exists failed")?,
+            "table '{table}' already exists in Iceberg"
+        );
 
         // Iceberg has no millisecond/second timestamp; normalize those columns to
         // µs for the Iceberg copy and record their original units in a table
@@ -724,72 +750,124 @@ impl IcebergSink {
                 crate::iceberg_schema::encode_arrow_types(&type_overrides),
             );
         }
+        table_props.extend(settings.to_properties()?);
         let creation = TableCreation::builder()
             .name(table.to_owned())
             .schema(schema)
             .properties(table_props)
             .build();
-        match self.catalog.create_table(&self.namespace, creation).await {
-            Ok(t) => Ok(t),
-            // Lost a create race — load the table the winner created.
-            Err(_) => self
-                .catalog
-                .load_table(&ident)
-                .await
-                .with_context(|| format!("failed to load owned Iceberg table '{table}'")),
-        }
+        self.catalog
+            .create_table(&self.namespace, creation)
+            .await
+            .with_context(|| format!("failed to create owned Iceberg table '{table}'"))
     }
 
-    /// Establish required upsert metadata before the first data publication.
-    /// Callers must propagate failure and must not commit upsert data until this
-    /// succeeds; a reader selects its validity reconstruction from this property.
+    /// Create table `name`: its Iceberg table at once, with `base_schema` plus the
+    /// columns its transforms derive and every setting as a table property, then
+    /// the table in the in-memory `catalog`.
+    ///
+    /// Nothing is created if a setting is invalid or the name is taken in the
+    /// catalog or in Iceberg. A name Iceberg already holds is refused, not
+    /// adopted: its committed state is rebuilt only by startup recovery.
     ///
     /// # Errors
-    /// Table creation or durable property publication fails.
-    pub async fn prepare_upsert_table(
+    /// The settings are invalid, the name is taken, or the Iceberg creation fails.
+    pub async fn create_table(
         &self,
-        table: &str,
-        schema: &ArrowSchema,
-        config: &UpsertConfig,
+        catalog: &RwLock<OlapCatalog>,
+        name: &str,
+        base_schema: &ArrowSchema,
+        settings: TableSettings,
     ) -> Result<()> {
-        self.prepare_upsert_table_generation(table, schema, config, None)
-            .await
-    }
-
-    /// Prepare only the still-open native generation, under the writer gate.
-    pub(crate) async fn prepare_upsert_table_with_generation(
-        &self,
-        table: &str,
-        schema: &ArrowSchema,
-        config: &UpsertConfig,
-        native_uuid: &str,
-    ) -> Result<()> {
-        self.prepare_upsert_table_generation(table, schema, config, Some(native_uuid))
-            .await
-    }
-
-    async fn prepare_upsert_table_generation(
-        &self,
-        table: &str,
-        schema: &ArrowSchema,
-        config: &UpsertConfig,
-        native_uuid: Option<&str>,
-    ) -> Result<()> {
-        config.validate(&Arc::new(schema.clone()))?;
         let _maintenance = self.maintenance.lock().await;
-        if let Some(closed) = self
-            .closed_generations
-            .lock()
-            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
-            .get(table)
+        let table_uuid = crate::catalog::new_table_uuid();
+        let full_schema = crate::catalog::runtime_schema(name, base_schema, &settings)?;
         {
+            let catalog = catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
             anyhow::ensure!(
-                native_uuid.is_some_and(|uuid| !closed.contains(uuid)),
-                "sealed table generation has been dropped; reopen ingestion for the new table UUID"
+                catalog.get_table(name).is_none(),
+                "table '{name}' already exists"
             );
         }
-        self.ensure_table(table, schema).await?;
-        self.set_table_upsert_config_unlocked(table, config).await
+        self.create_iceberg_table_unlocked(name, &full_schema, &settings, &table_uuid)
+            .await?;
+        catalog
+            .write()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+            .create_table_with_settings(name, base_schema, settings, &table_uuid)
+            .with_context(|| {
+                format!("table '{name}' was created in Iceberg but not registered in memory")
+            })
+    }
+
+    /// Change a table's settings: validate the result, commit it as one
+    /// `update_table_properties` transaction on the table's Iceberg properties, and
+    /// only then apply it to the in-memory `catalog`. A rejected change commits
+    /// nothing; a change that alters no property commits nothing.
+    ///
+    /// # Errors
+    /// The table is unknown, the changed settings are invalid, or the commit fails.
+    pub async fn update_table_config(
+        &self,
+        catalog: &RwLock<OlapCatalog>,
+        table: &str,
+        change: impl FnOnce(&mut TableSettings),
+    ) -> Result<()> {
+        let _maintenance = self.maintenance.lock().await;
+        let settings = {
+            let catalog = catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+            let mut settings = catalog
+                .get_table(table)
+                .with_context(|| format!("table '{table}' not found"))?
+                .settings();
+            change(&mut settings);
+            let table_metadata = catalog
+                .get_table(table)
+                .with_context(|| format!("table '{table}' not found"))?;
+            let schema = catalog.validate_settings(table, &settings)?;
+            anyhow::ensure!(
+                schema.fields() == table_metadata.schema().fields(),
+                "the change would alter the columns of table '{table}'; \
+                 changing a table's columns is not supported"
+            );
+            settings
+        };
+        let tbl = self.load_required_table(table).await?;
+        let properties = tbl.metadata().properties();
+        let mut update = None;
+        for (name, json) in settings.encode()? {
+            let current = properties.get(name);
+            if current == json.as_ref() {
+                continue;
+            }
+            let action = update
+                .take()
+                .unwrap_or_else(|| Transaction::new(&tbl).update_table_properties());
+            update = Some(match json {
+                Some(json) => action.set(name.to_owned(), json),
+                None => action.remove(name.to_owned()),
+            });
+        }
+        if let Some(action) = update {
+            let tx = Transaction::new(&tbl);
+            action
+                .apply(tx.clone())
+                .context("build update-properties action")?
+                .commit(self.catalog.as_ref())
+                .await
+                .with_context(|| format!("commit configuration properties of '{table}'"))?;
+        }
+        catalog
+            .write()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+            .apply_config(table, settings)
+            .with_context(|| {
+                format!("configuration of '{table}' was committed to Iceberg but not applied")
+            })
     }
 
     async fn load_committed_table(&self, table: &str) -> Result<Option<Table>> {
@@ -801,6 +879,18 @@ impl IcebergSink {
             return Ok(None);
         }
         Ok(Some(self.catalog.load_table(&ident).await?))
+    }
+
+    /// A table's declared schema and its settings, as its Iceberg table holds them.
+    ///
+    /// # Errors
+    /// The table does not exist or its metadata cannot be decoded.
+    pub async fn table_definition(&self, table: &str) -> Result<(SchemaRef, TableSettings)> {
+        let loaded = self.load_required_table(table).await?;
+        Ok((
+            declared_arrow_schema(&loaded)?,
+            TableSettings::from_properties(table, loaded.metadata().properties())?,
+        ))
     }
 
     /// The offsets every commit of `table` has recorded, merged per partition:
@@ -832,18 +922,14 @@ impl IcebergSink {
         };
         let (segment_ids, watermark) = committed_ancestry(&captured)?;
         let data_files = committed_files_in_table(&captured, &segment_ids).await?;
-        let properties = captured.metadata().properties();
-        let upsert_config = properties
-            .get(PROP_UPSERT_CONFIG)
-            .map(|json| serde_json::from_str(json).context("decode committed upsert config"))
-            .transpose()?;
+        let settings = TableSettings::from_properties(table, captured.metadata().properties())?;
         Ok(Some(CommittedSnapshot {
             snapshot_id: captured.metadata().current_snapshot_id(),
             schema: declared_arrow_schema(&captured)?,
             table: captured,
             data_files,
             watermark,
-            upsert_config,
+            settings,
         }))
     }
 
@@ -925,7 +1011,7 @@ impl IcebergSink {
             schema_id,
             write_config,
         } = commit;
-        let tbl = self.ensure_table(table, arrow_schema).await?;
+        let tbl = self.load_required_table(table).await?;
 
         if let Some(snapshot_id) = snapshot_id_for_segment(&tbl, segment_id) {
             // Already committed (re-seal / retry after a crash): no second commit;
@@ -1058,102 +1144,6 @@ impl IcebergSink {
             .additional_properties
             .get(PROP_KAFKA_OFFSETS)?;
         OffsetWatermark::decode(encoded).ok()
-    }
-
-    /// Persist a table's star-tree config to its Iceberg **table** properties so a
-    /// reader with no local config can learn it. Idempotent: a no-op when
-    /// the stored value already matches (avoids a property-commit per seal).
-    ///
-    /// # Errors
-    /// Table load / property-commit failures.
-    pub async fn set_table_star_tree_config(
-        &self,
-        table: &str,
-        config: &StarTreeConfig,
-    ) -> Result<()> {
-        let _maintenance = self.maintenance.lock().await;
-        let json = serde_json::to_string(config).context("serialize star-tree config")?;
-        let tbl = self
-            .catalog
-            .load_table(&self.table_ident(table))
-            .await
-            .with_context(|| format!("load owned table '{table}' for config sync"))?;
-        if tbl.metadata().properties().get(PROP_STAR_TREE_CONFIG) == Some(&json) {
-            return Ok(()); // unchanged — no extra commit.
-        }
-        let tx = Transaction::new(&tbl);
-        let applied = tx
-            .update_table_properties()
-            .set(PROP_STAR_TREE_CONFIG.to_owned(), json)
-            .apply(tx.clone())
-            .context("build update-properties action")?;
-        applied
-            .commit(self.catalog.as_ref())
-            .await
-            .with_context(|| format!("commit star-tree config property for '{table}'"))?;
-        Ok(())
-    }
-
-    /// Read a table's star-tree config from its Iceberg table properties.
-    /// `None` for an unknown table or a table with no config property.
-    pub async fn get_table_star_tree_config(&self, table: &str) -> Option<StarTreeConfig> {
-        let tbl = self
-            .catalog
-            .load_table(&self.table_ident(table))
-            .await
-            .ok()?;
-        let json = tbl.metadata().properties().get(PROP_STAR_TREE_CONFIG)?;
-        serde_json::from_str(json).ok()
-    }
-
-    /// Publish a table's upsert config to its Iceberg table properties (so a read
-    /// reader can tell upsert from append-only). Idempotent: no commit when the
-    /// stored value already matches. Mirrors [`set_table_star_tree_config`].
-    ///
-    /// # Errors
-    /// Table load / property-commit failures.
-    pub async fn set_table_upsert_config(&self, table: &str, config: &UpsertConfig) -> Result<()> {
-        let _maintenance = self.maintenance.lock().await;
-        self.set_table_upsert_config_unlocked(table, config).await
-    }
-
-    async fn set_table_upsert_config_unlocked(
-        &self,
-        table: &str,
-        config: &UpsertConfig,
-    ) -> Result<()> {
-        let json = serde_json::to_string(config).context("serialize upsert config")?;
-        let tbl = self
-            .catalog
-            .load_table(&self.table_ident(table))
-            .await
-            .with_context(|| format!("load owned table '{table}' for upsert config sync"))?;
-        if tbl.metadata().properties().get(PROP_UPSERT_CONFIG) == Some(&json) {
-            return Ok(()); // unchanged — no extra commit.
-        }
-        let tx = Transaction::new(&tbl);
-        let applied = tx
-            .update_table_properties()
-            .set(PROP_UPSERT_CONFIG.to_owned(), json)
-            .apply(tx.clone())
-            .context("build update-properties action")?;
-        applied
-            .commit(self.catalog.as_ref())
-            .await
-            .with_context(|| format!("commit upsert config property for '{table}'"))?;
-        Ok(())
-    }
-
-    /// Read a table's upsert config from its Iceberg table properties.
-    /// `None` for an unknown table or an append-only table (no config property).
-    pub async fn get_table_upsert_config(&self, table: &str) -> Option<UpsertConfig> {
-        let tbl = self
-            .catalog
-            .load_table(&self.table_ident(table))
-            .await
-            .ok()?;
-        let json = tbl.metadata().properties().get(PROP_UPSERT_CONFIG)?;
-        serde_json::from_str(json).ok()
     }
 
     /// The committed data files of `table`'s current snapshot — one per sealed

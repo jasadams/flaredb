@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::ingestion::config::{IngestionConfig, MessageFormat};
 use crate::ingestion::transform::{TransformConfig, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
+use crate::table_settings::TableSettings;
 use crate::upsert::UpsertConfig;
 
 // ---------------------------------------------------------------------------
@@ -114,7 +115,7 @@ fn sha256_hex(data: &[u8]) -> String {
 /// restart. The `format` field is stored as a string (e.g. `"json"`) rather
 /// than using the in-memory [`MessageFormat`] enum directly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct IngestionConfigDef {
+pub(crate) struct IngestionConfigDef {
     kafka_brokers: String,
     topic: String,
     group_id: String,
@@ -131,7 +132,7 @@ struct IngestionConfigDef {
 
 impl IngestionConfigDef {
     /// Convert from an in-memory [`IngestionConfig`] to the serializable form.
-    fn from_config(config: &IngestionConfig) -> Self {
+    pub(crate) fn from_config(config: &IngestionConfig) -> Self {
         let format = match config.format {
             MessageFormat::Json => "json".to_owned(),
         };
@@ -150,7 +151,7 @@ impl IngestionConfigDef {
     ///
     /// `table_name` is passed separately because it is the map key in the
     /// catalog, not stored redundantly inside this struct.
-    fn to_config(&self, table_name: &str) -> Result<IngestionConfig> {
+    pub(crate) fn to_config(&self, table_name: &str) -> Result<IngestionConfig> {
         let format = match self.format.as_str() {
             "json" => MessageFormat::Json,
             other => bail!("unsupported ingestion format: '{other}'"),
@@ -426,29 +427,43 @@ impl TableMetadata {
         &self.schema
     }
 
+    /// This table's settings, as they are published to its Iceberg properties.
+    pub fn settings(&self) -> TableSettings {
+        TableSettings {
+            star_tree: self.star_tree_config.clone(),
+            upsert: self.upsert_config.clone(),
+            inverted_columns: self.inverted_index_columns.clone(),
+            bloom_columns: self.bloom_filter_columns.clone(),
+            range_columns: self.range_index_columns.clone(),
+            sorted_column: self.sorted_column.clone(),
+            no_dictionary_columns: self.no_dictionary_columns.clone(),
+            transforms: self.transform_configs.clone(),
+            ingestion: self.ingestion_config.clone(),
+        }
+    }
+
+    fn set_settings(&mut self, settings: TableSettings) {
+        self.star_tree_config = settings.star_tree;
+        self.upsert_config = settings.upsert;
+        self.inverted_index_columns = settings.inverted_columns;
+        self.bloom_filter_columns = settings.bloom_columns;
+        self.range_index_columns = settings.range_columns;
+        self.sorted_column = settings.sorted_column;
+        self.no_dictionary_columns = settings.no_dictionary_columns;
+        self.transform_configs = settings.transforms;
+        self.ingestion_config = settings.ingestion;
+    }
+
     /// The base schema (without derived transform columns).
     ///
     /// This is the schema that matches the raw ingestion data — use it for
     /// deserializing messages from Kafka. The full schema (with derived
     /// columns) is available via [`schema()`].
     pub fn base_schema(&self) -> SchemaRef {
-        self.transform_configs.as_ref().map_or_else(
-            || Arc::clone(&self.schema),
-            |configs| {
-                let derived_names: HashSet<&str> = configs
-                    .iter()
-                    .map(|tc| tc.derived_column.as_str())
-                    .collect();
-                let base_fields: Vec<Arc<Field>> = self
-                    .schema
-                    .fields()
-                    .iter()
-                    .filter(|f| !derived_names.contains(f.name().as_str()))
-                    .cloned()
-                    .collect();
-                Arc::new(Schema::new(base_fields))
-            },
-        )
+        if self.transform_configs.is_none() {
+            return Arc::clone(&self.schema);
+        }
+        Arc::new(base_schema_for(self))
     }
 
     /// The segments belonging to this table.
@@ -520,28 +535,111 @@ struct CatalogFile {
     tables: HashMap<String, TableMetadataDef>,
 }
 
+/// `schema` without the columns `transforms` derive.
+fn base_schema_without(schema: &Schema, transforms: Option<&[TransformConfig]>) -> Schema {
+    let derived: HashSet<&str> = transforms
+        .unwrap_or_default()
+        .iter()
+        .map(|tc| tc.derived_column.as_str())
+        .collect();
+    Schema::new(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| !derived.contains(field.name().as_str()))
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Validate `settings` for a table with `base_schema` and return its runtime
+/// schema: the base schema plus the columns the transforms derive.
+///
+/// # Errors
+/// A setting is invalid for the schema.
+pub fn runtime_schema(
+    name: &str,
+    base_schema: &Schema,
+    settings: &TableSettings,
+) -> Result<SchemaRef> {
+    if settings.star_tree.is_some() && settings.upsert.is_some() {
+        bail!(
+            "table '{name}' cannot have both a star-tree index and an upsert config — \
+             star-tree pre-aggregation is incompatible with row-level upserts"
+        );
+    }
+    let schema = match settings.transforms.as_deref() {
+        Some(transforms) => {
+            crate::ingestion::transform::validate_transforms(transforms, base_schema)
+                .with_context(|| format!("invalid transform configs for table '{name}'"))?;
+            Arc::new(compute_full_schema(base_schema, transforms))
+        }
+        None => Arc::new(base_schema.clone()),
+    };
+    let columns_exist = |label: &str, columns: &[String]| -> Result<()> {
+        for column in columns {
+            anyhow::ensure!(
+                schema.field_with_name(column).is_ok(),
+                "{label} column '{column}' not found in table '{name}' schema"
+            );
+        }
+        Ok(())
+    };
+    if let Some(config) = &settings.star_tree {
+        config
+            .validate(&schema)
+            .with_context(|| format!("invalid star-tree config for table '{name}'"))?;
+    }
+    if let Some(config) = &settings.upsert {
+        config
+            .validate(&schema)
+            .with_context(|| format!("invalid upsert config for table '{name}'"))?;
+    }
+    if let Some(columns) = &settings.inverted_columns {
+        columns_exist("inverted index", columns)?;
+    }
+    if let Some(columns) = &settings.range_columns {
+        columns_exist("range index", columns)?;
+        for column in columns {
+            // The range index is a bit-sliced index over Int64 values; a seal
+            // that cannot build it would fail after its Iceberg commit.
+            let field = schema.field_with_name(column)?;
+            anyhow::ensure!(
+                field.data_type() == &DataType::Int64,
+                "range index column '{column}' of table '{name}' must be Int64, not {}",
+                field.data_type()
+            );
+        }
+    }
+    if let Some(configs) = &settings.bloom_columns {
+        let columns: Vec<String> = configs.iter().map(|c| c.column.clone()).collect();
+        columns_exist("bloom filter", &columns)?;
+    }
+    if let Some(column) = &settings.sorted_column {
+        columns_exist("sorted", std::slice::from_ref(column))?;
+    }
+    if let Some(columns) = &settings.no_dictionary_columns {
+        columns_exist("no-dictionary", columns)?;
+    }
+    if let Some(ingestion) = &settings.ingestion {
+        anyhow::ensure!(
+            ingestion.table_name == name,
+            "ingestion config of table '{name}' names table '{}'",
+            ingestion.table_name
+        );
+        ingestion
+            .validate()
+            .with_context(|| format!("invalid ingestion config for table '{name}'"))?;
+    }
+    Ok(schema)
+}
+
 /// Compute the base schema for a table by stripping any derived columns
 /// produced by the table's current transform configs.
 ///
 /// If the table has no transforms, the schema is returned as-is.
 fn base_schema_for(table: &TableMetadata) -> Schema {
-    table.transform_configs.as_ref().map_or_else(
-        || table.schema.as_ref().clone(),
-        |configs| {
-            let derived_names: HashSet<&str> = configs
-                .iter()
-                .map(|tc| tc.derived_column.as_str())
-                .collect();
-            let base_fields: Vec<Arc<Field>> = table
-                .schema
-                .fields()
-                .iter()
-                .filter(|f| !derived_names.contains(f.name().as_str()))
-                .cloned()
-                .collect();
-            Schema::new(base_fields)
-        },
-    )
+    base_schema_without(&table.schema, table.transform_configs.as_deref())
 }
 
 /// Publication may have reached disk; callers must retain physical generations.
@@ -572,7 +670,7 @@ pub struct Catalog {
     data_dir: PathBuf,
 }
 
-fn new_table_uuid() -> String {
+pub(crate) fn new_table_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -876,69 +974,154 @@ impl Catalog {
     ///
     /// Returns an error if a table with the same name already exists.
     pub fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
-        self.create_table_with_config(name, schema, None, None)
+        self.create_table_with_settings(name, &schema, TableSettings::default(), &new_table_uuid())
     }
 
-    /// Create a new table with the given name, schema, and optional star-tree
-    /// index and/or upsert configuration.
+    /// Create a new table from its base schema and its settings.
     ///
-    /// Validates configs against the schema before creating the table.
-    /// Star-tree and upsert configs are mutually exclusive — returns an error
-    /// if both are provided.
-    /// Returns an error if a table with the same name already exists or if
-    /// any config is invalid.
-    pub fn create_table_with_config(
+    /// The settings are validated as [`Self::validate_settings`] does. The table's
+    /// runtime schema is the base schema plus the columns its transforms derive.
+    /// Returns an error if a table with the same name already exists or any
+    /// setting is invalid.
+    pub fn create_table_with_settings(
         &mut self,
         name: &str,
-        schema: SchemaRef,
-        star_tree_config: Option<StarTreeConfig>,
-        upsert_config: Option<UpsertConfig>,
+        base_schema: &Schema,
+        settings: TableSettings,
+        table_uuid: &str,
     ) -> Result<()> {
         if self.tables.contains_key(name) {
             bail!("table '{name}' already exists");
         }
-
-        if star_tree_config.is_some() && upsert_config.is_some() {
-            bail!(
-                "table '{name}' cannot have both star-tree index and upsert config — \
-                 star-tree pre-aggregation is incompatible with row-level upserts"
-            );
-        }
-
-        if let Some(ref config) = star_tree_config {
-            config
-                .validate(&schema)
-                .with_context(|| format!("invalid star-tree config for table '{name}'"))?;
-        }
-
-        if let Some(ref config) = upsert_config {
-            config
-                .validate(&schema)
-                .with_context(|| format!("invalid upsert config for table '{name}'"))?;
-        }
-
+        let schema = runtime_schema(name, base_schema, &settings)?;
         let publication_revision = self.allocate_publication_revision(0)?;
-        self.tables.insert(
-            name.to_owned(),
-            TableMetadata {
-                publication_revision,
-                table_uuid: new_table_uuid(),
-                reader_policy: self.reader_policy.clone(),
-                schema,
-                segments: Vec::new(),
-                star_tree_config,
-                ingestion_config: None,
-                transform_configs: None,
-                inverted_index_columns: None,
-                bloom_filter_columns: None,
-                upsert_config,
-                sorted_column: None,
-                no_dictionary_columns: None,
-                range_index_columns: None,
-            },
-        );
-
+        let mut table = TableMetadata {
+            publication_revision,
+            table_uuid: table_uuid.to_owned(),
+            reader_policy: self.reader_policy.clone(),
+            schema,
+            segments: Vec::new(),
+            star_tree_config: None,
+            ingestion_config: None,
+            transform_configs: None,
+            inverted_index_columns: None,
+            bloom_filter_columns: None,
+            upsert_config: None,
+            sorted_column: None,
+            no_dictionary_columns: None,
+            range_index_columns: None,
+        };
+        table.set_settings(settings);
+        self.tables.insert(name.to_owned(), table);
         Ok(())
+    }
+
+    /// Check `settings` against the table: every setting must be valid for its
+    /// schema (the base schema plus the columns the transforms derive) and star-tree
+    /// and upsert must not both be set.
+    ///
+    /// Returns the runtime schema the table would have with `settings`.
+    ///
+    /// # Errors
+    /// The table does not exist or a setting is invalid.
+    pub fn validate_settings(
+        &self,
+        table_name: &str,
+        settings: &TableSettings,
+    ) -> Result<SchemaRef> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        runtime_schema(table_name, &base_schema_for(table), settings)
+    }
+
+    /// Replace all of a table's settings with `settings`, the one in-memory
+    /// way a table's configuration changes. Callers durable-publish the settings
+    /// to the table's Iceberg properties first (see
+    /// [`crate::iceberg_sink::IcebergSink::update_table_config`]).
+    ///
+    /// Updates the runtime schema to include the columns the transforms derive.
+    ///
+    /// # Errors
+    /// The table does not exist or a setting is invalid.
+    pub fn apply_config(&mut self, table_name: &str, settings: TableSettings) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let schema = runtime_schema(table_name, &base_schema_for(table), &settings)?;
+        let table = self.table_for_mutation(table_name)?;
+        table.schema = schema;
+        table.set_settings(settings);
+        Ok(())
+    }
+
+    /// Install a table as Iceberg describes it: its declared schema (derived
+    /// columns included) and its settings. A table the catalog already holds keeps
+    /// its segments and identity; a table it does not hold starts with none.
+    ///
+    /// # Errors
+    /// A setting is invalid for the declared schema.
+    pub fn install_iceberg_table(
+        &mut self,
+        name: &str,
+        declared_schema: SchemaRef,
+        settings: TableSettings,
+    ) -> Result<()> {
+        let base = base_schema_without(&declared_schema, settings.transforms.as_deref());
+        let validated = runtime_schema(name, &base, &settings)?;
+        anyhow::ensure!(
+            validated.fields().len() == declared_schema.fields().len()
+                && validated
+                    .fields()
+                    .iter()
+                    .zip(declared_schema.fields())
+                    .all(|(derived, declared)| derived.name() == declared.name()),
+            "table '{name}' declares columns its transforms do not derive"
+        );
+        if self.tables.contains_key(name) {
+            let table = self.table_for_mutation(name)?;
+            table.schema = declared_schema;
+            table.set_settings(settings);
+            return Ok(());
+        }
+        let publication_revision = self.allocate_publication_revision(0)?;
+        let mut table = TableMetadata {
+            publication_revision,
+            table_uuid: new_table_uuid(),
+            reader_policy: self.reader_policy.clone(),
+            schema: declared_schema,
+            segments: Vec::new(),
+            star_tree_config: None,
+            ingestion_config: None,
+            transform_configs: None,
+            inverted_index_columns: None,
+            bloom_filter_columns: None,
+            upsert_config: None,
+            sorted_column: None,
+            no_dictionary_columns: None,
+            range_index_columns: None,
+        };
+        table.set_settings(settings);
+        self.tables.insert(name.to_owned(), table);
+        Ok(())
+    }
+
+    /// Remove every table whose name is not in `kept`; returns the removed names.
+    /// Startup keeps exactly the tables Iceberg holds.
+    pub fn retain_tables(&mut self, kept: &HashSet<String>) -> Result<Vec<String>> {
+        let mut removed: Vec<String> = self
+            .tables
+            .keys()
+            .filter(|name| !kept.contains(*name))
+            .cloned()
+            .collect();
+        removed.sort_unstable();
+        for name in &removed {
+            self.drop_table(name)?;
+        }
+        Ok(removed)
     }
 
     /// Add a segment to an existing table.
@@ -1080,118 +1263,6 @@ impl Catalog {
         }
     }
 
-    /// Set or update the star-tree index configuration for an existing table.
-    ///
-    /// Validates the config against the table's schema before applying.
-    /// Returns an error if the table does not exist, the config is invalid,
-    /// or the table has an upsert config (star-tree and upsert are mutually
-    /// exclusive).
-    pub fn set_star_tree_config(&mut self, table_name: &str, config: StarTreeConfig) -> Result<()> {
-        let table = self
-            .tables
-            .get(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-
-        if table.upsert_config.is_some() {
-            bail!(
-                "table '{table_name}' has an upsert config — \
-                 star-tree and upsert configs are mutually exclusive"
-            );
-        }
-
-        config
-            .validate(table.schema())
-            .with_context(|| format!("invalid star-tree config for table '{table_name}'"))?;
-
-        // Re-borrow mutably after validation (validation only needed shared ref).
-        let table = self.table_for_mutation(table_name)?;
-        table.star_tree_config = Some(config);
-        Ok(())
-    }
-
-    /// Save the ingestion config for a table so it can auto-resume on restart.
-    ///
-    /// Returns an error if the table does not exist.
-    pub fn set_ingestion_config(
-        &mut self,
-        table_name: &str,
-        config: IngestionConfig,
-    ) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.ingestion_config = Some(config);
-        Ok(())
-    }
-
-    /// Clear the ingestion config for a table (e.g. when ingestion is stopped).
-    ///
-    /// Returns an error if the table does not exist.
-    pub fn clear_ingestion_config(&mut self, table_name: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.ingestion_config = None;
-        Ok(())
-    }
-
-    /// Set the transform configs for a table.
-    ///
-    /// Validates the configs against the table's base schema (without any
-    /// previously derived columns) before applying.  After validation, updates
-    /// the runtime schema to include the derived columns so that
-    /// `validate_schema`, star-tree config validation, and SQL queries all see
-    /// the full schema.
-    ///
-    /// Returns an error if the table does not exist or validation fails.
-    pub fn set_transform_configs(
-        &mut self,
-        table_name: &str,
-        configs: Vec<TransformConfig>,
-    ) -> Result<()> {
-        let table = self
-            .tables
-            .get(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-
-        // Compute the base schema (strip any derived columns from a previous
-        // set_transform_configs call) so that validation runs against the true
-        // base schema.
-        let base_schema = base_schema_for(table);
-
-        crate::ingestion::transform::validate_transforms(&configs, &base_schema)
-            .with_context(|| format!("invalid transform configs for table '{table_name}'"))?;
-
-        let full_schema = compute_full_schema(&base_schema, &configs);
-
-        let table = self.table_for_mutation(table_name)?;
-        table.schema = Arc::new(full_schema);
-        table.transform_configs = Some(configs);
-        Ok(())
-    }
-
-    /// Clear the transform configs for a table.
-    ///
-    /// Reverts the runtime schema back to the base schema (without any derived
-    /// columns).  Returns an error if the table does not exist.
-    pub fn clear_transform_configs(&mut self, table_name: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-
-        if let Some(ref configs) = table.transform_configs {
-            let derived_names: HashSet<&str> = configs
-                .iter()
-                .map(|tc| tc.derived_column.as_str())
-                .collect();
-            let base_fields: Vec<Arc<Field>> = table
-                .schema
-                .fields()
-                .iter()
-                .filter(|f| !derived_names.contains(f.name().as_str()))
-                .cloned()
-                .collect();
-            table.schema = Arc::new(Schema::new(base_fields));
-        }
-
-        table.transform_configs = None;
-        Ok(())
-    }
-
     /// Update the index metadata for a specific segment after building its
     /// star-tree index.
     ///
@@ -1306,16 +1377,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// Clear the star-tree index configuration for a table (e.g. when running
-    /// `.index drop`).
-    ///
-    /// Returns an error if the table does not exist.
-    pub fn clear_star_tree_config(&mut self, table_name: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.star_tree_config = None;
-        Ok(())
-    }
-
     /// Remove a segment by ID from a table's segment list.
     ///
     /// Does NOT delete segment files on disk — the caller is responsible for
@@ -1328,162 +1389,6 @@ impl Catalog {
             .position(|s| s.id == segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
         table.segments.remove(pos);
-        Ok(())
-    }
-
-    /// Set the columns on which to build inverted (bitmap) indexes.
-    ///
-    /// Validates that all specified columns exist in the table schema.
-    /// Returns an error if the table does not exist or any column is missing.
-    pub fn set_inverted_index_columns(
-        &mut self,
-        table_name: &str,
-        columns: Vec<String>,
-    ) -> Result<()> {
-        let table = self
-            .tables
-            .get(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-
-        // Validate that every specified column exists in the table schema.
-        let schema = table.schema();
-        for col in &columns {
-            if schema.field_with_name(col).is_err() {
-                bail!("column '{col}' not found in table '{table_name}' schema");
-            }
-        }
-
-        let table = self.table_for_mutation(table_name)?;
-        table.inverted_index_columns = Some(columns);
-        Ok(())
-    }
-
-    /// Clear the inverted index column configuration for a table.
-    ///
-    /// Returns an error if the table does not exist.
-    pub fn clear_inverted_index_columns(&mut self, table_name: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.inverted_index_columns = None;
-        Ok(())
-    }
-
-    /// Set the columns on which to build range (bit-sliced) indexes.
-    ///
-    /// Validates that all specified columns exist in the table schema and are
-    /// `Int64` (the range index is built over Int64 values). Returns an error
-    /// if the table does not exist or a column is missing or not `Int64`.
-    pub fn set_range_index_columns(
-        &mut self,
-        table_name: &str,
-        columns: Vec<String>,
-    ) -> Result<()> {
-        let table = self
-            .tables
-            .get(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-
-        let schema = table.schema();
-        for col in &columns {
-            let field = schema.field_with_name(col).map_err(|_| {
-                anyhow::anyhow!("column '{col}' not found in table '{table_name}' schema")
-            })?;
-            // The range index is a bit-sliced index over Int64 values; a seal
-            // that cannot build it would fail after its Iceberg commit.
-            if field.data_type() != &datafusion::arrow::datatypes::DataType::Int64 {
-                bail!(
-                    "range index column '{col}' of table '{table_name}' must be Int64, not {}",
-                    field.data_type()
-                );
-            }
-        }
-
-        let table = self.table_for_mutation(table_name)?;
-        table.range_index_columns = Some(columns);
-        Ok(())
-    }
-
-    /// Set the per-column bloom filter configs for a table.
-    ///
-    /// Validates that all specified columns exist in the table schema.
-    /// Returns an error if the table does not exist or any column is missing.
-    pub fn set_bloom_filter_columns(
-        &mut self,
-        table_name: &str,
-        configs: Vec<BloomFilterColumnConfig>,
-    ) -> Result<()> {
-        let table = self
-            .tables
-            .get(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-
-        // Validate that every specified column exists in the table schema.
-        let schema = table.schema();
-        for cfg in &configs {
-            if schema.field_with_name(&cfg.column).is_err() {
-                bail!(
-                    "column '{}' not found in table '{table_name}' schema",
-                    cfg.column
-                );
-            }
-        }
-
-        let table = self.table_for_mutation(table_name)?;
-        table.bloom_filter_columns = Some(configs);
-        Ok(())
-    }
-
-    /// Clear the bloom filter column configuration for a table.
-    ///
-    /// Returns an error if the table does not exist.
-    pub fn clear_bloom_filter_columns(&mut self, table_name: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.bloom_filter_columns = None;
-        Ok(())
-    }
-
-    /// Set the upsert config for a table.
-    ///
-    /// Validates the config against the table's schema and checks mutual
-    /// exclusion with star-tree config. Returns an error if the table does
-    /// not exist, validation fails, or the table has a star-tree config.
-    pub fn set_upsert_config(&mut self, table_name: &str, config: UpsertConfig) -> Result<()> {
-        let table = self
-            .tables
-            .get(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
-
-        if table.star_tree_config.is_some() {
-            bail!(
-                "table '{table_name}' has a star-tree index — \
-                 star-tree and upsert configs are mutually exclusive"
-            );
-        }
-
-        config
-            .validate(table.schema())
-            .with_context(|| format!("invalid upsert config for table '{table_name}'"))?;
-
-        let table = self.table_for_mutation(table_name)?;
-        table.upsert_config = Some(config);
-        Ok(())
-    }
-
-    /// Clear the upsert config for a table.
-    ///
-    /// Returns an error if the table does not exist.
-    pub fn clear_upsert_config(&mut self, table_name: &str) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        table.upsert_config = None;
-        Ok(())
-    }
-
-    pub fn set_sorted_column(&mut self, table_name: &str, column: String) -> Result<()> {
-        let table = self.table_for_mutation(table_name)?;
-        anyhow::ensure!(
-            table.schema.column_with_name(&column).is_some(),
-            "column '{column}' not found in table '{table_name}'"
-        );
-        table.sorted_column = Some(column);
         Ok(())
     }
 

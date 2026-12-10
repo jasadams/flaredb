@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 
 use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::UpsertConfig;
 
 pub fn handle_tables(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
@@ -81,7 +82,11 @@ pub async fn handle_drop(
     Ok(())
 }
 
-pub fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
+pub async fn handle_create(
+    catalog: &Arc<RwLock<Catalog>>,
+    sink: &rust_olap::iceberg_sink::IcebergSink,
+    args: &str,
+) -> Result<()> {
     let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
 
     let field_defs: Vec<FieldDef> =
@@ -96,20 +101,23 @@ pub fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
         .map(FieldDef::to_arrow_field)
         .collect::<anyhow::Result<_>>()?;
 
-    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+    let schema = datafusion::arrow::datatypes::Schema::new(fields);
 
     let upsert_config: Option<UpsertConfig> = upsert_json
         .map(|json| serde_json::from_str(&json))
         .transpose()
         .context("failed to parse upsert config JSON")?;
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.create_table_with_config(&table_name, schema, None, upsert_config)?;
-        cat.save().context("failed to save catalog")?;
-    }
+    sink.create_table(
+        catalog,
+        &table_name,
+        &schema,
+        TableSettings {
+            upsert: upsert_config,
+            ..TableSettings::default()
+        },
+    )
+    .await?;
 
     println!("Created table '{table_name}'");
     Ok(())
