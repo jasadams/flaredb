@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Context as _;
@@ -1561,11 +1561,10 @@ pub struct SegmentQueryPlanner {
         std::collections::HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
     table_providers: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
     /// In-memory bitmap registry for upsert invalidation bitmaps.
-    /// When present, bitmap lookups avoid disk I/O entirely.
+    /// The one validity store.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
-    frozen_validity: bool,
     /// Cache of `ParquetSegment` instances keyed by `"table_name/segment_id"`.
-    /// Avoids re-reading star-tree indexes and validity bitmaps from disk on
+    /// Avoids re-reading star-tree indexes from disk on
     /// every query. Entries are evicted when a segment disappears from the
     /// catalog (e.g., after DROP).
     segment_cache: Arc<RwLock<HashMap<String, Arc<ParquetSegment>>>>,
@@ -1651,7 +1650,6 @@ impl SegmentQueryPlanner {
             admission_leases: std::collections::HashMap::new(),
             table_providers: None,
             bitmap_registry: None,
-            frozen_validity: false,
             segment_cache: Arc::new(RwLock::new(HashMap::new())),
             index_cache,
             inverted_cache,
@@ -2179,11 +2177,10 @@ impl SegmentQueryPlanner {
         self
     }
 
-    /// Attach an in-memory bitmap registry so bitmap lookups avoid disk I/O.
+    /// Attach the in-memory bitmap registry, the one validity store.
     ///
     /// When set, `build_cached_segments` reads validity bitmaps from the
-    /// registry (as shared `Arc<RwLock<RoaringBitmap>>` references) instead
-    /// of loading from `valid_docs.bitmap` files on every query.
+    /// registry as shared `Arc<RwLock<RoaringBitmap>>` references.
     #[must_use]
     pub fn with_bitmap_registry(
         mut self,
@@ -2193,49 +2190,19 @@ impl SegmentQueryPlanner {
         self
     }
 
-    /// Resolve a validity bitmap from the in-memory registry (zero disk I/O)
-    /// or load from disk when no registry is available.
+    /// Resolve a validity bitmap from the in-memory registry.
     ///
     /// Returns the shared `Arc<RwLock<RoaringBitmap>>` so that cached
     /// `ParquetSegment` instances always see live bitmap state — upsert
-    /// invalidations modify the bitmap through the same `Arc`, eliminating
-    /// the stale-cache problem that previously required `build_uncached_segments`.
-    ///
-    /// The registry path is the authoritative source during normal server
-    /// operation. The disk path exists for tests and standalone queries
-    /// that run without a registry.
-    fn bitmap_from_registry_or_disk(
+    /// invalidations modify the bitmap through the same `Arc`. `None` ⇒ all rows valid.
+    fn bitmap_from_registry(
         &self,
         table_name: &str,
         segment_id: &str,
-        segment_dir: &Path,
     ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
-        if let Some(ref registry) = self.bitmap_registry
-            && let Some(lock) = crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
-        {
-            return Some(lock);
-        }
-
-        // Absence in an admitted registry means all rows were valid at capture.
-        // A later disk bitmap belongs to another publication.
-        if self.frozen_validity {
-            return None;
-        }
-
-        // No registry or bitmap not registered — load from disk.
-        // This path is used by tests and during startup before registration.
-        match ParquetSegment::load_bitmap(segment_dir) {
-            Ok(Some(bm)) => Some(Arc::new(RwLock::new(bm))),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    segment_id = %segment_id,
-                    error = %e,
-                    "failed to load validity bitmap"
-                );
-                None
-            }
-        }
+        self.bitmap_registry.as_ref().and_then(|registry| {
+            crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
+        })
     }
 
     /// Bind direct extension-planner callers to the original admission token too.
@@ -2311,7 +2278,6 @@ impl SegmentQueryPlanner {
         if let Some(view) = &native_view {
             admitted_planner.catalog = Arc::clone(&view.catalog);
             admitted_planner.bitmap_registry = Some(view.bitmaps.clone());
-            admitted_planner.frozen_validity = true;
             admitted_planner.segment_cache = Arc::clone(&view.segment_cache);
             admitted_planner.mutable_segments = None;
             admitted_planner.table_providers = None;
@@ -2649,7 +2615,7 @@ impl SegmentQueryPlanner {
             index_catalog,
         } = *index_inputs;
         let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-        let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
+        let bitmap = self.bitmap_from_registry(table_name, &seg.id);
         let ps = ParquetSegment::with_index_cache_and_location(
             seg_dir,
             Arc::clone(table_schema),

@@ -20,9 +20,34 @@ use datafusion::arrow::datatypes::SchemaRef;
 use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
 use crate::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
+use crate::ingestion::mutable_table_provider::MutableTableProvider;
 use crate::ingestion::transform::TransformConfig;
 use crate::segment::read_source_batches;
 use crate::star_tree::StarTreeConfig;
+use crate::upsert::manager::SegmentRef;
+use crate::upsert::{PkIndexRegistry, UpsertConfig};
+
+/// The in-memory state a load into an upsert table updates: the primary-key
+/// index and the validity registry, the same ones the streaming seal updates.
+#[derive(Clone, Debug, Default)]
+pub struct LoadRegistries {
+    /// Primary-key index of every upsert table.
+    pub pk_index: PkIndexRegistry,
+    /// Validity bitmaps, the one validity store.
+    pub bitmaps: crate::bitmap_registry::BitmapRegistry,
+    /// The live table providers: a table that is being streamed into has one, and
+    /// the load publishes through it.
+    pub providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+}
+
+/// Where a load publishes: the table, its registries and its live provider.
+struct LoadTarget<'a> {
+    catalog: &'a Arc<RwLock<Catalog>>,
+    registries: &'a LoadRegistries,
+    table_name: &'a str,
+    native_uuid: &'a str,
+    provider: Option<&'a MutableTableProvider>,
+}
 
 /// What `.load` reads from the table's configuration, owned so the catalog lock
 /// is not held across the read and the seal.
@@ -36,9 +61,34 @@ struct TableIndexConfig {
     no_dictionary_columns: Option<Vec<String>>,
 }
 
+/// The table's index and write configuration, read under a brief catalog lock.
+fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<TableIndexConfig> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+    cat.ensure_publication_ready()?;
+    let table = cat.get_table(table_name);
+    let config = TableIndexConfig {
+        transforms: table.and_then(|t| t.transform_configs().map(<[_]>::to_vec)),
+        star_tree: table.and_then(|t| t.star_tree_config().cloned()),
+        inverted_index_columns: table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
+        range_index_columns: table.and_then(|t| t.range_index_columns().map(<[_]>::to_vec)),
+        bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
+        sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
+        no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
+    };
+    drop(cat);
+    Ok(config)
+}
+
 /// Load `source_path` (CSV or Parquet) into `table_name` as one sealed segment,
 /// creating the table from the file's schema when it does not exist. Returns the
 /// number of rows loaded.
+///
+/// Loading into an upsert table behaves like a streaming seal: the loaded rows
+/// enter the primary-key index, a validity bitmap is registered for the segment
+/// and the rows they overwrite (in earlier segments, the mutable tier, or earlier
+/// in the same file) are invalidated.
 ///
 /// The segment id is a ULID and its commit records no Kafka offsets.
 ///
@@ -52,30 +102,13 @@ pub async fn load_file(
     source_path: &Path,
     table_name: &str,
     sink: &IcebergSink,
+    registries: &LoadRegistries,
 ) -> Result<usize> {
     if !source_path.exists() {
         bail!("File not found: {}", source_path.display());
     }
 
-    let config = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.ensure_publication_ready()?;
-        let table = cat.get_table(table_name);
-        let config = TableIndexConfig {
-            transforms: table.and_then(|t| t.transform_configs().map(<[_]>::to_vec)),
-            star_tree: table.and_then(|t| t.star_tree_config().cloned()),
-            inverted_index_columns: table
-                .and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
-            range_index_columns: table.and_then(|t| t.range_index_columns().map(<[_]>::to_vec)),
-            bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
-            sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
-            no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
-        };
-        drop(cat);
-        config
-    };
+    let config = read_index_config(catalog, table_name)?;
 
     let (schema, batches) = read_source_batches(source_path, config.transforms.as_deref()).await?;
 
@@ -84,6 +117,17 @@ pub async fn load_file(
         .read()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
         .validate_schema(table_name, &schema)?;
+
+    // A table being streamed into has one seal at a time: this load's Iceberg
+    // commit and publication are ordered against every flush of the table.
+    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
+        &registries.providers,
+        table_name,
+    );
+    let _seal = match &provider {
+        Some(provider) => Some(provider.seal_lock().lock_owned().await),
+        None => None,
+    };
 
     // A new table is registered in memory first: the seal needs its native
     // generation, which the sink fences after a drop of an earlier table of the
@@ -143,14 +187,164 @@ pub async fn load_file(
     };
     let row_count = segment.row_count;
 
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        save_loaded_membership(&mut cat, table_name, previous, segment)?;
-    }
+    let target = LoadTarget {
+        catalog,
+        registries,
+        table_name,
+        native_uuid: &native_uuid,
+        provider: provider.as_deref(),
+    };
+    publish_loaded(&target, sink, previous, segment).await?;
 
     Ok(row_count)
+}
+
+/// Publish the sealed segment: through the upsert registries for an upsert table,
+/// else as plain catalog membership.
+async fn publish_loaded(
+    target: &LoadTarget<'_>,
+    sink: &IcebergSink,
+    previous: Option<crate::catalog::TableMetadata>,
+    segment: SegmentMetadata,
+) -> Result<()> {
+    let table_name = target.table_name;
+    let upsert = previous
+        .as_ref()
+        .and_then(|table| table.upsert_config().cloned());
+    if let Some(upsert) = upsert {
+        let view = sink
+            .capture_committed_snapshot(table_name)
+            .await?
+            .context("committed table missing after load")?;
+        let file = view
+            .data_files
+            .iter()
+            .find(|file| file.segment_id == segment.id)
+            .context("loaded segment missing from the committed generation")?;
+        let pk_batches = view
+            .read_pk_batches(file, &upsert.primary_key_columns)
+            .await?;
+        publish_loaded_upsert(target, &upsert, segment, &pk_batches)?;
+    } else {
+        // A table being streamed into publishes through its provider, so the
+        // new segment is visible at once instead of at the next flush.
+        let _publication = target
+            .provider
+            .map(|provider| {
+                provider
+                    .publication_fence()
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("publication fence poisoned during load: {e}"))
+            })
+            .transpose()?;
+        {
+            let mut cat = target
+                .catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            save_loaded_membership(&mut cat, table_name, previous, segment)?;
+        }
+        if let Some(provider) = target.provider {
+            provider.refresh_immutable_from_catalog_unfenced(target.catalog, table_name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Publish a loaded segment of an upsert table: membership and an initial validity
+/// bitmap together, then the primary-key index entries and the invalidation of
+/// every row a loaded row overwrites. Holds the table's manager throughout, as the
+/// streaming seal does, so a concurrent upsert cannot interleave.
+fn publish_loaded_upsert(
+    target: &LoadTarget<'_>,
+    upsert: &UpsertConfig,
+    segment: SegmentMetadata,
+    pk_batches: &[RecordBatch],
+) -> Result<()> {
+    let LoadTarget {
+        catalog,
+        registries,
+        table_name,
+        native_uuid,
+        provider,
+    } = *target;
+    // The flush's order: table publication fence, then the key index manager.
+    let _publication = provider
+        .map(|provider| {
+            provider
+                .publication_fence()
+                .lock()
+                .map_err(|e| anyhow::anyhow!("publication fence poisoned during load: {e}"))
+        })
+        .transpose()?;
+    let manager = crate::upsert::shared_manager(&registries.pk_index, table_name, upsert)?;
+    let mut manager = manager
+        .lock()
+        .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
+    let segment_id = segment.id.clone();
+    // The last row of a key in the file wins; earlier ones are invalid at birth.
+    let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut initial = roaring::RoaringBitmap::new();
+    let mut doc_id = 0_u32;
+    for batch in pk_batches {
+        for row in 0..batch.num_rows() {
+            let hash = manager.hash_primary_key(batch, row)?;
+            initial.insert(doc_id);
+            if let Some(earlier) = winners.insert(hash, doc_id) {
+                initial.remove(earlier);
+            }
+            doc_id = doc_id
+                .checked_add(1)
+                .context("loaded segment row count exceeds u32::MAX")?;
+        }
+    }
+    // Every prior immutable row to be invalidated needs a bitmap; find out before
+    // anything is published.
+    for hash in winners.keys() {
+        if let Some(previous) = manager.lookup(*hash)
+            && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
+        {
+            crate::bitmap_registry::get_bitmap(&registries.bitmaps, table_name, segment_id)
+                .with_context(|| format!("prior row bitmap missing for segment '{segment_id}'"))?;
+        }
+    }
+    crate::bitmap_registry::publish_segment(
+        catalog,
+        &registries.bitmaps,
+        table_name,
+        native_uuid,
+        segment,
+        Some(initial),
+    )?;
+    for (hash, doc_id) in winners {
+        let previous = manager.add_record(
+            hash,
+            SegmentRef::Immutable {
+                segment_id: segment_id.clone(),
+            },
+            doc_id,
+        );
+        match previous.map(|previous| (previous.segment_ref, previous.doc_id)) {
+            Some((SegmentRef::Mutable(mutable), doc)) => mutable.invalidate_row_unfenced(doc)?,
+            Some((SegmentRef::Immutable { segment_id }, doc)) => {
+                crate::bitmap_registry::invalidate_row(
+                    &registries.bitmaps,
+                    table_name,
+                    &segment_id,
+                    doc,
+                )?;
+            }
+            None => {}
+        }
+    }
+    manager.enforce_max_entries(upsert.max_entries, table_name);
+    drop(manager);
+    // The new segment joins the provider's sealed list in the same critical
+    // section that invalidated the rows it replaced.
+    if let Some(provider) = provider {
+        provider.refresh_immutable_from_catalog_unfenced(catalog, table_name)?;
+    }
+    Ok(())
 }
 
 /// Rows read from a file, ready to seal as one segment that has no source

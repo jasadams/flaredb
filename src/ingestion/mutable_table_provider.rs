@@ -93,6 +93,7 @@ pub fn get_table_provider(
 pub struct MutableTableProvider {
     schema: SchemaRef,
     publication_fence: Arc<Mutex<()>>,
+    seal_lock: Arc<tokio::sync::Mutex<()>>,
     staged_flushes: Mutex<Vec<(i32, Option<String>)>>,
     immutable_table: RwLock<Arc<dyn TableProvider>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
@@ -120,8 +121,7 @@ pub struct MutableTableProvider {
     /// Per-segment upsert validity bitmaps (the SAME shared registry the writer
     /// hydrates at startup and that `OlapSchema` uses). When set,
     /// [`refresh_immutable_from_catalog`] resolves each rebuilt immutable
-    /// segment's `valid_doc_ids` registry-first (with a `valid_docs.bitmap` disk
-    /// fallback) so the streaming override excludes upsert-invalidated rows
+    /// segment's `valid_doc_ids` from the registry so the streaming override excludes upsert-invalidated rows
     /// instead of serving physical, un-deduplicated counts (FLA-127). `None` for
     /// append-only deployments — a registry miss ⇒ all rows valid, exactly as
     /// before.
@@ -167,6 +167,7 @@ impl MutableTableProvider {
         Ok(Self {
             schema,
             publication_fence,
+            seal_lock: Arc::new(tokio::sync::Mutex::new(())),
             staged_flushes: Mutex::new(staged_flushes),
             immutable_table: RwLock::new(immutable_table),
             mutable_segments,
@@ -186,6 +187,13 @@ impl MutableTableProvider {
     /// Readers capture input and validity under this fence, then execute outside it.
     pub fn publication_fence(&self) -> &Mutex<()> {
         &self.publication_fence
+    }
+
+    /// The table's seal lock. Every partition's flush and every `.load` takes it
+    /// from before the Iceberg commit until publication ends, so commit order,
+    /// publication order and the order restart rebuilds in are one order.
+    pub fn seal_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.seal_lock)
     }
 
     pub fn publication_fence_handle(&self) -> Arc<Mutex<()>> {
@@ -625,15 +633,12 @@ impl MutableTableProvider {
             .map(|(id, row_count, parquet_location, size_bytes)| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(id);
                 // Upsert validity bitmap (FLA-127): resolve identically to
-                // OlapSchema::table (registry-first, then local valid_docs.bitmap)
+                // OlapSchema::table (from the registry)
                 // so the streaming override excludes upsert-invalidated rows. A
                 // registry miss ⇒ None ⇒ all rows valid (append-only).
-                let valid_doc_ids = crate::bitmap_registry::resolve_validity(
-                    self.bitmap_registry.as_ref(),
-                    table_name,
-                    id,
-                    &seg_dir,
-                );
+                let valid_doc_ids = self.bitmap_registry.as_ref().and_then(|registry| {
+                    crate::bitmap_registry::get_bitmap(registry, table_name, id)
+                });
                 let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),

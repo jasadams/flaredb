@@ -311,6 +311,8 @@ pub struct OptimizationTestHarness {
     /// tests can assert how many inverted-index loads a query triggers
     /// (FLA-119: a non-inverted predicate column must trigger zero loads).
     pub inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
+    /// The one validity store: the in-memory registry the session reads.
+    pub bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
     pub tmp_dir: TempDir,
 }
 
@@ -708,9 +710,16 @@ impl HarnessBuilder {
             cat.save().expect("save catalog");
         }
 
-        load_file(&catalog, &data_dir, &csv_path, &self.table_name, &sink)
-            .await
-            .expect("load the first segment");
+        load_file(
+            &catalog,
+            &data_dir,
+            &csv_path,
+            &self.table_name,
+            &sink,
+            &rust_olap::file_load::LoadRegistries::default(),
+        )
+        .await
+        .expect("load the first segment");
         if !self.index_second_segment {
             catalog
                 .write()
@@ -720,9 +729,16 @@ impl HarnessBuilder {
         }
         for (i, extra) in self.extra_csvs.iter().enumerate() {
             let extra_path = write_csv(&csv_dir, &format!("data{}.csv", i + 2), extra);
-            load_file(&catalog, &data_dir, &extra_path, &self.table_name, &sink)
-                .await
-                .expect("load an extra segment");
+            load_file(
+                &catalog,
+                &data_dir,
+                &extra_path,
+                &self.table_name,
+                &sink,
+                &rust_olap::file_load::LoadRegistries::default(),
+            )
+            .await
+            .expect("load an extra segment");
         }
         if !self.index_second_segment
             && let Some(config) = &self.star_tree_config
@@ -783,13 +799,15 @@ impl HarnessBuilder {
             ))
         });
 
-        let (ctx, inverted_cache, table_providers) = create_test_session(
+        let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+        let (ctx, inverted_cache, table_providers) = create_test_session_with_bitmaps(
             &catalog,
             &data_dir,
             range_cache,
             mutable_registry,
             None,
             Arc::clone(&sink),
+            Arc::clone(&bitmaps),
         );
 
         // Mirror production (recovery.rs): register a MutableTableProvider
@@ -846,6 +864,7 @@ impl HarnessBuilder {
             mutable_provider,
             mutable_segment: mutable_segment_handle,
             inverted_cache,
+            bitmaps,
             tmp_dir: tmp,
         }
     }
@@ -1521,13 +1540,15 @@ pub async fn build_sealed_fixture(
         ));
         registry
     });
-    let (ctx, inverted_cache, table_providers) = create_test_session(
+    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let (ctx, inverted_cache, table_providers) = create_test_session_with_bitmaps(
         &catalog,
         &data_dir,
         None,
         mutable_registry,
         s3,
         Arc::clone(&sink),
+        Arc::clone(&bitmaps),
     );
     let mut mutable_provider = None;
     if let Some(list) = mutable_list {
@@ -1565,6 +1586,7 @@ pub async fn build_sealed_fixture(
             mutable_provider,
             mutable_segment,
             inverted_cache,
+            bitmaps,
             tmp_dir: tmp,
         },
         sink,
@@ -1722,13 +1744,15 @@ pub async fn build_s3_plan_harness(
         cat.save().expect("save catalog");
     }
 
-    let (ctx, inverted_cache, _table_providers) = create_test_session(
+    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let (ctx, inverted_cache, _table_providers) = create_test_session_with_bitmaps(
         &catalog,
         &data_dir,
         None,
         None,
         Some(Arc::clone(&config)),
         Arc::clone(&sink),
+        Arc::clone(&bitmaps),
     );
 
     OptimizationTestHarness {
@@ -1738,6 +1762,7 @@ pub async fn build_s3_plan_harness(
         mutable_provider: None,
         mutable_segment: None,
         inverted_cache,
+        bitmaps,
         tmp_dir: tmp,
     }
 }

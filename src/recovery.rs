@@ -574,7 +574,6 @@ pub fn start_ingestion_pipeline(
         Arc::clone(&mutable_provider),
     )?;
 
-    let validity_store = repl_state.iceberg_startree_registry.shared_index_store();
     let mut tasks = Vec::with_capacity(partition_segments.len());
     for ((idx, mutable_segment), committed) in partition_segments
         .into_iter()
@@ -598,7 +597,6 @@ pub fn start_ingestion_pipeline(
             Arc::clone(&repl_state.memory_pressure_flag),
             Arc::clone(&repl_state.bitmap_registry),
             Arc::clone(&repl_state.iceberg_sink),
-            validity_store.clone(),
             repl_state
                 .ingestion_runtime
                 .as_ref()
@@ -670,17 +668,11 @@ fn shared_upsert_manager(
     let Some(upsert) = upsert else {
         return Ok(None);
     };
-    let mut registry = repl_state
-        .pk_index_registry
-        .write()
-        .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?;
-    Ok(Some(Arc::clone(
-        registry.entry(table_name.to_owned()).or_insert_with(|| {
-            Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(
-                upsert.primary_key_columns.clone(),
-            )))
-        }),
-    )))
+    Ok(Some(rust_olap::upsert::shared_manager(
+        &repl_state.pk_index_registry,
+        table_name,
+        upsert,
+    )?))
 }
 
 /// The offsets the table's Iceberg commits have recorded, checked against the

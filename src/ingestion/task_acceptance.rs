@@ -60,9 +60,9 @@ fn budgets_with_query(cap: usize, query: bool) -> MemoryBudgets {
 
 pub(super) fn fixture_schema(derived: bool) -> Arc<Schema> {
     let mut fields = vec![
-        Field::new("city", DataType::Utf8, false),
-        Field::new("country", DataType::Utf8, false),
-        Field::new("population", DataType::Int64, false),
+        Field::new("city", DataType::Utf8, true),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("population", DataType::Int64, true),
     ];
     if derived {
         fields.push(Field::new("initial", DataType::Utf8, true));
@@ -76,6 +76,7 @@ pub(super) struct Pipeline {
     pub(super) tasks: Vec<IngestionTask>,
     pub(super) segments: Vec<Arc<MutableSegment>>,
     pub(super) provider: Arc<super::super::mutable_table_provider::MutableTableProvider>,
+    pub(super) bitmaps: crate::bitmap_registry::BitmapRegistry,
 }
 
 /// The offset `partition` of `table` last committed to Iceberg, which is where
@@ -211,7 +212,6 @@ pub(super) fn pipeline(
                 Arc::new(AtomicU8::new(0)),
                 Arc::clone(&bitmaps),
                 Arc::clone(&sink),
-                None,
                 runtime,
             )
             .unwrap()
@@ -222,6 +222,7 @@ pub(super) fn pipeline(
         tasks,
         segments,
         provider,
+        bitmaps,
     }
 }
 
@@ -786,10 +787,8 @@ async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
             .read_pk_batches(file, &["city".to_owned()])
             .await
             .unwrap();
-        let segment_dir = dir.path().join("tables/partitions").join(&file.segment_id);
-        let bitmap = crate::parquet_segment::ParquetSegment::load_bitmap(&segment_dir).unwrap();
         restored
-            .rebuild_segment_index_from_batches(&file.segment_id, &batches, bitmap.as_ref())
+            .rebuild_segment_index_from_batches(&file.segment_id, &batches, None)
             .unwrap();
     }
     assert_eq!(restored.len(), 2);
@@ -808,6 +807,524 @@ async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
     assert_eq!(
         committed_offset(&contexts[0].iceberg_sink, "partitions", 1).await,
         Some(2)
+    );
+}
+
+/// Rows of `table` as `city,population`, sorted by city.
+async fn city_rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        datafusion::arrow::util::display::array_value_to_string(column, row)
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+    rows
+}
+
+/// The one validity store is the in-memory registry: an upsert table whose keys
+/// are overwritten across two seals and the mutable tier excludes the replaced
+/// rows live, and again after a restart that rebuilds the registry from Iceberg.
+/// No validity file exists on disk at any point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let live = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "people",
+        &[0],
+        None,
+        false,
+        true,
+    );
+    let ctx = runtime.pending.lock().unwrap().remove(0);
+    let record = |city: &str, population: i64, offset: i64| {
+        IngestionTask::process_record(
+            &ctx,
+            format!("{{\"city\":\"{city}\",\"country\":\"US\",\"population\":{population}}}")
+                .as_bytes(),
+            offset,
+        )
+        .unwrap();
+    };
+    // First seal: a, b. Second seal: a again (replaces seal one's row) and c.
+    record("a", 1, 0);
+    record("b", 1, 1);
+    IngestionTask::flush_segment(&ctx).await.unwrap();
+    record("a", 2, 2);
+    record("c", 1, 3);
+    IngestionTask::flush_segment(&ctx).await.unwrap();
+    // The mutable tier: b again (replaces seal one's row).
+    record("b", 2, 4);
+
+    let query = SessionContext::new();
+    query
+        .register_table("people", live.provider.clone())
+        .unwrap();
+    let live_all = ["a,US,2", "b,US,2", "c,US,1"];
+    assert_eq!(
+        city_rows(&query, "SELECT * FROM people ORDER BY city").await,
+        live_all
+    );
+    assert_eq!(
+        city_rows(&query, "SELECT COUNT(*) FROM people").await,
+        ["3"]
+    );
+    assert_eq!(
+        city_rows(&query, "SELECT * FROM people WHERE city = 'a'").await,
+        ["a,US,2"]
+    );
+
+    // Seal the mutable tier so the restart sees every row.
+    IngestionTask::flush_segment(&ctx).await.unwrap();
+    assert_no_validity_files(dir.path());
+
+    // Restart: fresh registries, rebuilt from Iceberg alone.
+    let restarted_catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+    let pk = crate::upsert::new_pk_index_registry();
+    let metadata = crate::parquet_metadata_cache::ParquetMetadataCache::new(16);
+    let star_tree = crate::index_cache::StarTreeIndexCache::new(1 << 20);
+    let inverted = crate::index_cache::InvertedIndexCache::new(1 << 20);
+    let bloom = crate::index_cache::BloomFilterCache::new(1 << 20);
+    let failures = crate::committed_recovery::recover_committed_tables(
+        dir.path(),
+        &restarted_catalog,
+        crate::committed_recovery::RecoveryTargets {
+            sink: &live.sink,
+            bitmap_registry: &bitmaps,
+            pk_index_registry: &pk,
+            parquet_metadata_cache: &metadata,
+            star_tree_cache: &star_tree,
+            inverted_cache: &inverted,
+            bloom_cache: &bloom,
+            range_cache: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let schema = fixture_schema(false);
+    let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(16));
+    let provider = Arc::new(
+        super::super::mutable_table_provider::MutableTableProvider::new(
+            Arc::clone(&schema),
+            Arc::new(crate::table_provider::SegmentTable::new(
+                schema,
+                Vec::new(),
+                Arc::clone(&cache),
+            )),
+            Arc::new(RwLock::new(Vec::new())),
+            cache,
+        )
+        .unwrap()
+        .with_bitmap_registry(Arc::clone(&bitmaps)),
+    );
+    provider
+        .refresh_immutable_from_catalog(&restarted_catalog, "people")
+        .unwrap();
+    let restarted = SessionContext::new();
+    restarted.register_table("people", provider).unwrap();
+    assert_eq!(
+        city_rows(&restarted, "SELECT * FROM people ORDER BY city").await,
+        live_all
+    );
+    assert_eq!(
+        city_rows(&restarted, "SELECT COUNT(*) FROM people").await,
+        ["3"]
+    );
+    assert_eq!(
+        city_rows(&restarted, "SELECT * FROM people WHERE city = 'b'").await,
+        ["b,US,2"]
+    );
+    assert_no_validity_files(dir.path());
+}
+
+/// Nothing stores validity: each segment directory of the table holds exactly the
+/// files the seal wrote (none: the table has no sidecar index), and no file under
+/// the data directory is a validity file.
+fn assert_no_validity_files(root: &std::path::Path) {
+    fn walk(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let table = root.join("tables/people");
+    if table.exists() {
+        for segment in std::fs::read_dir(&table).unwrap() {
+            let mut files = Vec::new();
+            walk(&segment.unwrap().path(), &mut files);
+            assert!(
+                files.is_empty(),
+                "a segment directory holds unexpected files: {files:?}"
+            );
+        }
+    }
+    let mut all = Vec::new();
+    walk(root, &mut all);
+    let stray: Vec<_> = all
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("valid")
+        })
+        .collect();
+    assert!(stray.is_empty(), "validity stored on disk: {stray:?}");
+}
+
+/// A CSV file of `city,US,population` rows, as `.load` reads them.
+fn write_load_file(path: &std::path::Path, rows: &[(&str, i64)]) {
+    let mut text = String::from("city,country,population\n");
+    for (city, population) in rows {
+        text.push_str(&format!("{city},US,{population}\n"));
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// The registries `.load` publishes through for a running upsert table.
+fn load_registries(
+    source: &Pipeline,
+    table: &str,
+    manager: &Arc<std::sync::Mutex<PartitionUpsertManager>>,
+) -> crate::file_load::LoadRegistries {
+    let registries = crate::file_load::LoadRegistries {
+        bitmaps: Arc::clone(&source.bitmaps),
+        ..Default::default()
+    };
+    registries
+        .pk_index
+        .write()
+        .unwrap()
+        .insert(table.to_owned(), Arc::clone(manager));
+    crate::ingestion::mutable_table_provider::register_table_provider(
+        &registries.providers,
+        table,
+        Arc::clone(&source.provider),
+    )
+    .unwrap();
+    registries
+}
+
+/// The rows a restarted server serves for `table`, rebuilt from Iceberg alone.
+async fn restarted_rows(
+    dir: &std::path::Path,
+    sink: &crate::iceberg_sink::IcebergSink,
+    table: &str,
+) -> Vec<String> {
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir).unwrap()));
+    let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+    let pk = crate::upsert::new_pk_index_registry();
+    let metadata = crate::parquet_metadata_cache::ParquetMetadataCache::new(16);
+    let star_tree = crate::index_cache::StarTreeIndexCache::new(1 << 20);
+    let inverted = crate::index_cache::InvertedIndexCache::new(1 << 20);
+    let bloom = crate::index_cache::BloomFilterCache::new(1 << 20);
+    let failures = crate::committed_recovery::recover_committed_tables(
+        dir,
+        &catalog,
+        crate::committed_recovery::RecoveryTargets {
+            sink,
+            bitmap_registry: &bitmaps,
+            pk_index_registry: &pk,
+            parquet_metadata_cache: &metadata,
+            star_tree_cache: &star_tree,
+            inverted_cache: &inverted,
+            bloom_cache: &bloom,
+            range_cache: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    let schema = fixture_schema(false);
+    let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(16));
+    let provider = Arc::new(
+        super::super::mutable_table_provider::MutableTableProvider::new(
+            Arc::clone(&schema),
+            Arc::new(crate::table_provider::SegmentTable::new(
+                schema,
+                Vec::new(),
+                Arc::clone(&cache),
+            )),
+            Arc::new(RwLock::new(Vec::new())),
+            cache,
+        )
+        .unwrap()
+        .with_bitmap_registry(Arc::clone(&bitmaps)),
+    );
+    provider
+        .refresh_immutable_from_catalog(&catalog, table)
+        .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table(table, provider).unwrap();
+    city_rows(&ctx, &format!("SELECT * FROM {table} ORDER BY city")).await
+}
+
+/// A loaded row supersedes a row in the mutable tier and one in a sealed segment,
+/// and a later streamed row supersedes a loaded one. Each is visible at once
+/// through the running table's provider, with no refresh, and a restart serves the
+/// same winners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn load_and_streaming_supersede_each_other_live_and_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "people",
+        &[0],
+        None,
+        false,
+        true,
+    );
+    let ctx = runtime.pending.lock().unwrap().remove(0);
+    let manager = ctx.upsert_manager.clone().unwrap();
+    let registries = load_registries(&source, "people", &manager);
+    let record = |city: &str, population: i64, offset: i64| {
+        IngestionTask::process_record(
+            &ctx,
+            format!("{{\"city\":\"{city}\",\"country\":\"US\",\"population\":{population}}}")
+                .as_bytes(),
+            offset,
+        )
+        .unwrap();
+    };
+    let query = SessionContext::new();
+    query
+        .register_table("people", source.provider.clone())
+        .unwrap();
+    let live = || city_rows(&query, "SELECT * FROM people ORDER BY city");
+
+    record("a", 1, 0);
+    record("b", 1, 1);
+    IngestionTask::flush_segment(&ctx).await.unwrap();
+    // `c` stays in the mutable tier; the load supersedes it and the sealed `a`.
+    record("c", 1, 2);
+    let file = dir.path().join("load.csv");
+    write_load_file(&file, &[("c", 9), ("a", 9)]);
+    crate::file_load::load_file(
+        &catalog,
+        dir.path(),
+        &file,
+        "people",
+        &source.sink,
+        &registries,
+    )
+    .await
+    .unwrap();
+    assert_eq!(live().await, ["a,US,9", "b,US,1", "c,US,9"]);
+
+    // A later streamed row supersedes the loaded `a`.
+    record("a", 5, 3);
+    assert_eq!(live().await, ["a,US,5", "b,US,1", "c,US,9"]);
+    IngestionTask::flush_segment(&ctx).await.unwrap();
+    assert_eq!(live().await, ["a,US,5", "b,US,1", "c,US,9"]);
+    assert_eq!(
+        restarted_rows(dir.path(), &source.sink, "people").await,
+        ["a,US,5", "b,US,1", "c,US,9"]
+    );
+}
+
+/// A load and a flush of the same key serialize on the table's seal lock: the
+/// load waits for the flush that holds it, commits after it, and wins both live
+/// and after a restart. Never both rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "people",
+        &[0],
+        None,
+        false,
+        true,
+    );
+    let ctx = Arc::new(runtime.pending.lock().unwrap().remove(0));
+    let manager = ctx.upsert_manager.clone().unwrap();
+    let registries = load_registries(&source, "people", &manager);
+    let barrier = Arc::new(PersistenceBarrier::new());
+    *ctx.persistence_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+    IngestionTask::process_record(&ctx, br#"{"city":"k","country":"US","population":1}"#, 0)
+        .unwrap();
+    let entered = barrier.entered.notified();
+    let flushing = Arc::clone(&ctx);
+    let flush = tokio::spawn(async move { IngestionTask::flush_segment(&flushing).await });
+    tokio::time::timeout(Duration::from_secs(30), entered)
+        .await
+        .unwrap();
+
+    let file = dir.path().join("load.csv");
+    write_load_file(&file, &[("k", 2)]);
+    let (catalog_for_load, sink, data_dir) = (
+        Arc::clone(&catalog),
+        Arc::clone(&source.sink),
+        dir.path().to_owned(),
+    );
+    let load = tokio::spawn(async move {
+        crate::file_load::load_file(
+            &catalog_for_load,
+            &data_dir,
+            &file,
+            "people",
+            &sink,
+            &registries,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !load.is_finished(),
+        "the load must wait for the flush that holds the seal lock"
+    );
+    assert!(
+        source
+            .sink
+            .capture_committed_snapshot("people")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is committed while the flush is in flight and the load waits"
+    );
+    barrier.release.add_permits(1);
+    flush.await.unwrap().unwrap();
+    load.await.unwrap().unwrap();
+
+    let query = SessionContext::new();
+    query
+        .register_table("people", source.provider.clone())
+        .unwrap();
+    assert_eq!(
+        city_rows(&query, "SELECT * FROM people ORDER BY city").await,
+        ["k,US,2"]
+    );
+    assert_eq!(
+        restarted_rows(dir.path(), &source.sink, "people").await,
+        ["k,US,2"]
+    );
+}
+
+/// A time-due or emergency flush never waits for the table's seal lock: the
+/// processing lane serves every table of the node, so a `.load` holding the lock
+/// must not stop another table's admission. The flush stays due and runs once the
+/// load releases the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "people",
+        &[0],
+        None,
+        false,
+        true,
+    );
+    let ctx = runtime.pending.lock().unwrap().remove(0);
+    IngestionTask::process_record(&ctx, br#"{"city":"k","country":"US","population":1}"#, 0)
+        .unwrap();
+    let load = source.provider.seal_lock().lock_owned().await;
+    let deferred = tokio::time::timeout(
+        Duration::from_secs(5),
+        IngestionTask::try_flush_segment(&ctx),
+    )
+    .await
+    .expect("the flush must not wait for the lock")
+    .unwrap();
+    assert!(!deferred, "a busy seal lock defers the flush");
+    assert_eq!(ctx.mutable_segment.num_rows(), 1, "the rows stay buffered");
+    drop(load);
+    assert!(IngestionTask::try_flush_segment(&ctx).await.unwrap());
+    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.stats.durable_offset(), 0);
+}
+
+/// An append-only load into a table that is being streamed into is visible
+/// through the live provider at once, with no flush and no manual refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_only_load_is_visible_through_the_live_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "events",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let registries = crate::file_load::LoadRegistries {
+        bitmaps: Arc::clone(&source.bitmaps),
+        ..Default::default()
+    };
+    crate::ingestion::mutable_table_provider::register_table_provider(
+        &registries.providers,
+        "events",
+        Arc::clone(&source.provider),
+    )
+    .unwrap();
+    let query = SessionContext::new();
+    query
+        .register_table("events", source.provider.clone())
+        .unwrap();
+    assert!(city_rows(&query, "SELECT * FROM events").await.is_empty());
+    let file = dir.path().join("load.csv");
+    write_load_file(&file, &[("a", 1), ("b", 2)]);
+    crate::file_load::load_file(
+        &catalog,
+        dir.path(),
+        &file,
+        "events",
+        &source.sink,
+        &registries,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        city_rows(&query, "SELECT * FROM events ORDER BY city").await,
+        ["a,US,1", "b,US,2"]
     );
 }
 

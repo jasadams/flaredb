@@ -90,6 +90,27 @@ impl UpsertConfig {
 pub type PkIndexRegistry =
     Arc<RwLock<HashMap<String, Arc<Mutex<manager::PartitionUpsertManager>>>>>;
 
+/// The table's one shared manager, created empty when none is registered yet.
+///
+/// # Errors
+/// The registry lock is poisoned.
+pub fn shared_manager(
+    registry: &PkIndexRegistry,
+    table_name: &str,
+    upsert: &UpsertConfig,
+) -> anyhow::Result<Arc<Mutex<manager::PartitionUpsertManager>>> {
+    let mut registry = registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?;
+    Ok(Arc::clone(
+        registry.entry(table_name.to_owned()).or_insert_with(|| {
+            Arc::new(Mutex::new(manager::PartitionUpsertManager::new(
+                upsert.primary_key_columns.clone(),
+            )))
+        }),
+    ))
+}
+
 /// Create an empty PK index registry.
 pub fn new_pk_index_registry() -> PkIndexRegistry {
     Arc::new(RwLock::new(HashMap::new()))

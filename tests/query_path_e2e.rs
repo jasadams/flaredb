@@ -2602,24 +2602,21 @@ async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
         .segments()[0]
         .id
         .clone();
-    let path = h
-        .tmp_dir
-        .path()
-        .join("data/tables/events")
-        .join(id)
-        .join("valid_docs.bitmap");
-    let bitmap = roaring::RoaringBitmap::from_iter([0, 1]);
-    bitmap
-        .serialize_into(std::fs::File::create(path).unwrap())
-        .unwrap();
+    rust_olap::bitmap_registry::register_bitmap(
+        &h.bitmaps,
+        "events",
+        &id,
+        roaring::RoaringBitmap::from_iter([0, 1]),
+    )
+    .unwrap();
     let plan = query.plan(df).await.unwrap();
-    // Admitted before the later disk bitmap: guard the bound plan directly
+    // Admitted before the later registry bitmap: guard the bound plan directly
     // (FLA-201).
     common::record_plan(sql, plan.as_ref());
     assert_eq!(
         extract_query_path(&plan).indexed_segments,
         2,
-        "all-valid admission retains both indexes despite a later bitmap"
+        "all-valid admission retains both indexes despite a later registry bitmap"
     );
     let result = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
         .await
@@ -2627,7 +2624,7 @@ async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
     assert_eq!(
         fla90_scalar_i64(&result),
         7,
-        "physical planning must not recapture later disk validity"
+        "physical planning must not recapture later validity"
     );
     let fresh = h.query_path(sql).await;
     assert_eq!(
@@ -3248,7 +3245,6 @@ fn fla189_fixture_file_hashes(h: &OptimizationTestHarness) -> Vec<(String, Optio
         for name in [
             "data.parquet",
             rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME,
-            "valid_docs.bitmap",
             "metadata.json",
         ] {
             let path = h
@@ -3914,19 +3910,13 @@ async fn upsert_validity_bitmap_applies_to_in_and_or_scans() {
         .id
         .clone();
     // Row 0 (`/a`, 10) is superseded: only row 1 stays valid.
-    let bitmap = roaring::RoaringBitmap::from_iter([1]);
-    bitmap
-        .serialize_into(
-            std::fs::File::create(
-                h.tmp_dir
-                    .path()
-                    .join("data/tables/t")
-                    .join(segment_id)
-                    .join("valid_docs.bitmap"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+    rust_olap::bitmap_registry::register_bitmap(
+        &h.bitmaps,
+        "t",
+        &segment_id,
+        roaring::RoaringBitmap::from_iter([1]),
+    )
+    .unwrap();
     for sql in [
         "SELECT COUNT(*) FROM t WHERE page_url IN ('/a', '/b', '/c', '/d')",
         "SELECT COUNT(*) FROM t WHERE page_url = '/a' OR page_url = '/b'",

@@ -5,25 +5,23 @@
 
 //! In-memory bitmap registry for upsert invalidation.
 //!
-//! Stores validity bitmaps for immutable segments in memory so that upsert
-//! invalidations can flip bits without per-row disk I/O. Bitmaps are flushed
-//! to disk atomically during segment flush for crash consistency.
+//! The one validity store: bitmaps for immutable segments live in memory only, so
+//! upsert invalidations flip bits without per-row I/O. Nothing is persisted; the
+//! registry is rebuilt from the committed Iceberg rows at startup by
+//! `committed_recovery` and updated live as segments seal or load.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use roaring::RoaringBitmap;
 
 use crate::catalog::Catalog;
-use crate::parquet_segment::ParquetSegment;
 
 /// Shared registry mapping `table_name → segment_id → live bitmap`.
 ///
 /// Used by the ingestion path to perform in-memory bit flips during upsert
-/// invalidation instead of per-row disk I/O. Bitmaps are periodically
-/// flushed to disk alongside offset checkpoints.
+/// invalidation. In memory only; rebuilt from Iceberg at startup.
 pub type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, Arc<RwLock<RoaringBitmap>>>>>>;
 
 /// Create a new empty bitmap registry.
@@ -34,7 +32,7 @@ pub fn new_bitmap_registry() -> BitmapRegistry {
 /// Insert a bitmap for a `(table_name, segment_id)` pair.
 ///
 /// Used when a new segment is flushed (to register the initial all-valid
-/// bitmap) and when loading existing bitmaps from disk at startup.
+/// bitmap) and when the startup rebuild registers a segment's validity.
 pub fn register_bitmap(
     registry: &BitmapRegistry,
     table_name: &str,
@@ -53,10 +51,34 @@ pub fn register_bitmap(
     Ok(())
 }
 
+/// Invalidate one row of an immutable segment by clearing its bit in the registry.
+///
+/// # Errors
+/// The segment has no bitmap in the registry (every upsert segment registers one
+/// when it is sealed, loaded or rebuilt at startup), or the bitmap lock is poisoned.
+pub fn invalidate_row(
+    registry: &BitmapRegistry,
+    table_name: &str,
+    segment_id: &str,
+    doc_id: u32,
+) -> Result<()> {
+    let bitmap_lock = get_bitmap(registry, table_name, segment_id).with_context(|| {
+        format!(
+            "no bitmap in registry for segment '{segment_id}' in table '{table_name}' — \
+             bitmap should have been registered when the segment was sealed, loaded or rebuilt"
+        )
+    })?;
+    bitmap_lock
+        .write()
+        .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?
+        .remove(doc_id);
+    Ok(())
+}
+
 /// Publish initial validity and catalog membership as one storage transaction.
 ///
 /// Upsert ingestion must retain its publication-manager guard around this call.
-/// Initial bitmap disk preparation precedes this transaction. Admission takes
+/// Admission takes
 /// catalog before registry, so it cannot observe membership without the
 /// corresponding live bitmap. The immutable UUID fences DROP/recreate.
 pub fn publish_segment(
@@ -148,157 +170,10 @@ pub fn get_bitmap(
         .map(Arc::clone)
 }
 
-/// Resolve a segment's upsert validity bitmap.
-///
-/// In-memory registry first (so the caller sees live upsert invalidations), else
-/// the local `valid_docs.bitmap` sidecar. `None` ⇒ no bitmap ⇒ every physical
-/// row is valid (append-only).
-///
-/// This is the single source of truth for validity resolution shared by every
-/// read path that builds a [`ParquetSegment`] over committed data:
-/// `OlapSchema::table` (the catalog-backed `SegmentTable`) and
-/// `MutableTableProvider::refresh_immutable_from_catalog` (the streaming
-/// override). Keeping them on one function prevents the two paths from drifting
-/// — a divergence is exactly how FLA-127 (the streaming override served
-/// physical, un-deduplicated counts) arose.
-///
-/// A local-load failure is surfaced (logged) and treated as "no bitmap" rather
-/// than aborting the query: a missing/corrupt sidecar must not wedge a read, but
-/// it must not be silent either.
-#[must_use]
-pub fn resolve_validity(
-    registry: Option<&BitmapRegistry>,
-    table_name: &str,
-    segment_id: &str,
-    segment_dir: &Path,
-) -> Option<Arc<RwLock<RoaringBitmap>>> {
-    if let Some(registry) = registry
-        && let Some(lock) = get_bitmap(registry, table_name, segment_id)
-    {
-        return Some(lock);
-    }
-    match ParquetSegment::load_bitmap(segment_dir) {
-        Ok(Some(bm)) => Some(Arc::new(RwLock::new(bm))),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(
-                segment_id = %segment_id,
-                error = %e,
-                "failed to load validity bitmap; treating segment as all-valid"
-            );
-            None
-        }
-    }
-}
-
-/// Flush all bitmaps for a table to disk.
-///
-/// For each registered bitmap in the table, read-lock the bitmap and serialize
-/// it to `valid_docs.bitmap` via atomic write (`.tmp` then rename).
-///
-/// This runs during segment flush — not per-row — so flushing all bitmaps
-/// for the table is acceptable.
-///
-/// Returns the `(segment_id, bitmap)` pairs actually written (those still
-/// referenced by the catalog). The ingestion flush path uses this to also
-/// publish each as a shared, immutable validity version (Phase 5c.2) — the
-/// validity bitmap is the one piece of owned-segment state that is not
-/// rebuildable from the Parquet, so for stateless/multi-writer it must reach the
-/// shared store. Synchronous (local write only); the async publish happens at the
-/// call site from the returned pairs.
-#[allow(clippy::significant_drop_tightening)]
-pub fn flush_dirty_bitmaps(
-    registry: &BitmapRegistry,
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    table_name: &str,
-) -> Result<Vec<(String, RoaringBitmap)>> {
-    let cat = catalog
-        .read()
-        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-    let bitmaps_snapshot: Vec<(String, RoaringBitmap)> = {
-        let reg = registry
-            .read()
-            .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
-
-        let Some(table_bitmaps) = reg.get(table_name) else {
-            return Ok(Vec::new());
-        };
-
-        table_bitmaps
-            .iter()
-            .map(|(segment_id, bitmap_lock)| {
-                let bitmap = bitmap_lock.read().map_err(|error| {
-                    anyhow::anyhow!("validity bitmap poisoned for '{segment_id}': {error}")
-                })?;
-                Ok((segment_id.clone(), bitmap.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    if bitmaps_snapshot.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut flushed: Vec<(String, RoaringBitmap)> = Vec::with_capacity(bitmaps_snapshot.len());
-    for (segment_id, bitmap) in &bitmaps_snapshot {
-        // Only flush bitmaps for segments the catalog still references, checked
-        // under the catalog lock we hold here. `delete_dead_segment`
-        // removes a segment's catalog entry and its registry bitmap atomically
-        // under this same lock, but if a stale registry entry ever outlives its
-        // catalog entry, the segment directory may already have been removed by
-        // the orphan sweep — and writing its now-moot validity bitmap there
-        // would fail the flush and HALT the table's consumer (FLA-88). A segment
-        // absent from the catalog has no live data, so its bitmap is irrelevant;
-        // skip it rather than letting one deleted segment wedge ingestion.
-        if !cat
-            .get_table(table_name)
-            .is_some_and(|t| t.segments().iter().any(|s| s.id == *segment_id))
-        {
-            continue;
-        }
-
-        let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
-
-        // Atomic write: serialize to .tmp, then rename.
-        let bitmap_path = segment_dir.join("valid_docs.bitmap");
-        let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
-        {
-            let file = std::fs::File::create(&tmp_path).with_context(|| {
-                format!("failed to create temp bitmap file: {}", tmp_path.display())
-            })?;
-            let mut writer = std::io::BufWriter::new(file);
-            bitmap
-                .serialize_into(&mut writer)
-                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
-            std::io::Write::flush(&mut writer).context("failed to flush validity bitmap")?;
-            writer
-                .get_ref()
-                .sync_all()
-                .context("failed to sync validity bitmap")?;
-        }
-        std::fs::rename(&tmp_path, &bitmap_path).with_context(|| {
-            format!(
-                "failed to rename {} to {}",
-                tmp_path.display(),
-                bitmap_path.display()
-            )
-        })?;
-
-        std::fs::File::open(&segment_dir)?.sync_all()?;
-
-        flushed.push((segment_id.clone(), bitmap.clone()));
-    }
-
-    Ok(flushed)
-}
-
 /// Remove a single segment's bitmap from the registry.
 ///
 /// Must be called when a segment is deleted (e.g. when its table is
-/// dropped) so that subsequent [`flush_dirty_bitmaps`] calls do
-/// not attempt to write into the deleted segment directory.
+/// dropped) so the registry never holds a bitmap for a deleted segment.
 pub fn remove_segment_bitmap(
     registry: &BitmapRegistry,
     table_name: &str,

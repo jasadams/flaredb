@@ -69,7 +69,6 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     writer.write(&batch)?;
     writer.close()?;
     let initial: RoaringBitmap = (0..u32::try_from(ROWS)?).collect();
-    initial.serialize_into(std::fs::File::create(directory.join("valid_docs.bitmap"))?)?;
     let mut catalog = Catalog::load(root.path())?;
     catalog.create_table_with_config(
         "events",
@@ -326,9 +325,6 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         directory.join("data.parquet"),
         failed_directory.join("data.parquet"),
     )?;
-    all_valid.serialize_into(std::fs::File::create(
-        failed_directory.join("valid_docs.bitmap"),
-    )?)?;
     let mut failed_metadata = replay_metadata;
     failed_metadata.id = "failed-segment".into();
     assert!(

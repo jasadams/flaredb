@@ -23,9 +23,6 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
-/// Filename for the validity bitmap persisted alongside `data.parquet`.
-const VALID_DOCS_FILENAME: &str = "valid_docs.bitmap";
-
 type RemoteBloomColumns = Arc<
     std::sync::Mutex<
         std::collections::HashMap<
@@ -588,28 +585,6 @@ impl ParquetSegment {
             || bitmap
                 .max()
                 .is_none_or(|max| u64::from(max) + 1 != expected)
-    }
-
-    /// Load a validity bitmap from `valid_docs.bitmap` in the given segment
-    /// directory. Returns `None` if the file does not exist (append-only
-    /// segment).
-    pub fn load_bitmap(segment_dir: &Path) -> Result<Option<RoaringBitmap>> {
-        let bitmap_path = segment_dir.join(VALID_DOCS_FILENAME);
-        if !bitmap_path.exists() {
-            return Ok(None);
-        }
-
-        let file = std::fs::File::open(&bitmap_path)
-            .with_context(|| format!("failed to open bitmap file: {}", bitmap_path.display()))?;
-        let reader = std::io::BufReader::new(file);
-        let bitmap = RoaringBitmap::deserialize_from(reader).with_context(|| {
-            format!(
-                "failed to deserialize bitmap from {}",
-                bitmap_path.display()
-            )
-        })?;
-
-        Ok(Some(bitmap))
     }
 
     /// Capture proofs from the immutable RAW schema/footer, never aggregate fields.
@@ -3455,19 +3430,6 @@ mod tests {
     }
 
     // ─── Validity bitmap tests ─────────────────────────────────────────
-
-    #[test]
-    fn load_bitmap_returns_none_when_file_absent() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let segment_dir = tmp.path().join("seg_002");
-        std::fs::create_dir_all(&segment_dir).expect("create segment dir");
-
-        let loaded = ParquetSegment::load_bitmap(&segment_dir).expect("load_bitmap should succeed");
-        assert!(
-            loaded.is_none(),
-            "load_bitmap should return None when no bitmap file exists"
-        );
-    }
 
     #[test]
     fn reader_publication_snapshot_retains_old_validity_generation() {

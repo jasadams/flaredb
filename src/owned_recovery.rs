@@ -29,9 +29,6 @@ pub struct OwnedRecoveryCursor {
     index_store: Option<(Arc<ObjectStorageConfig>, String)>,
     replay_scopes: Option<std::fs::ReadDir>,
     replay_complete: bool,
-    native_bindings: Option<std::fs::ReadDir>,
-    binding_turn: bool,
-    native_validity: Option<(ValidityBinding, u64, u64)>,
 }
 struct ActiveTable {
     name: String,
@@ -48,182 +45,6 @@ struct ActiveTable {
     scope: OwnedEnumerationScope,
     replay_remaining: u64,
     history_index: usize,
-    validity: Option<ActiveValidity>,
-}
-struct ActiveValidity {
-    table_key: String,
-    segment: String,
-    identity: String,
-    next: u64,
-    maximum: u64,
-}
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ValidityBinding {
-    pub table: String,
-    pub segment: String,
-    pub native_uuid: String,
-    pub shared_uuid: String,
-    object_prefix: String,
-}
-fn binding_path(data_dir: &Path, object_prefix: &str) -> std::path::PathBuf {
-    data_dir.join("reader-ownership").join(format!(
-        "validity-{:x}.owner",
-        Sha256::digest(object_prefix.as_bytes())
-    ))
-}
-/// Persist ownership before publishing any managed validity object or pointer.
-pub fn persist_validity_binding(
-    data_dir: &Path,
-    config: &ObjectStorageConfig,
-    prefix: &str,
-    table: &str,
-    segment: &str,
-    native_uuid: &str,
-    shared_uuid: &str,
-) -> Result<String> {
-    for value in [table, segment, native_uuid, shared_uuid] {
-        ensure!(
-            !value.is_empty() && !value.contains('/') && value != "." && value != "..",
-            "invalid managed validity ownership component"
-        );
-    }
-    let table_key = format!("{shared_uuid}/{table}");
-    let pointer = crate::shared_validity::pointer_key(prefix, &table_key, segment);
-    let object_prefix = format!(
-        "s3://{}/{}",
-        config.bucket,
-        pointer
-            .strip_suffix("/current")
-            .context("validity pointer suffix")?
-    );
-    let binding = ValidityBinding {
-        table: table.to_owned(),
-        segment: segment.to_owned(),
-        native_uuid: native_uuid.to_owned(),
-        shared_uuid: shared_uuid.to_owned(),
-        object_prefix,
-    };
-    let path = binding_path(data_dir, &binding.object_prefix);
-    if path.try_exists()? {
-        let prior: ValidityBinding = serde_json::from_slice(&std::fs::read(&path)?)?;
-        ensure!(
-            prior.native_uuid == native_uuid
-                && prior.shared_uuid == shared_uuid
-                && prior.table == table
-                && prior.segment == segment,
-            "managed validity ownership changed; protect objects and repair ownership binding"
-        );
-        return Ok(table_key);
-    }
-    persist_binding_descriptor(data_dir, &binding, |_| Ok(()))?;
-    Ok(table_key)
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BindingDurability {
-    Parent,
-    Descriptor,
-    Directory,
-}
-// The observer receives receipts only after real filesystem operations succeed.
-// Production uses the same sequence with a no-op observer.
-fn persist_binding_descriptor(
-    data_dir: &Path,
-    binding: &ValidityBinding,
-    mut receipt: impl FnMut(BindingDurability) -> Result<()>,
-) -> Result<()> {
-    use std::io::Write as _;
-    let path = binding_path(data_dir, &binding.object_prefix);
-    std::fs::create_dir_all(path.parent().context("validity binding directory")?)?;
-    // Persist the first directory link before any remote blob can be exposed.
-    std::fs::File::open(data_dir)?.sync_all()?;
-    receipt(BindingDurability::Parent)?;
-    let temporary = path.with_extension("owner-tmp");
-    let mut file = std::fs::File::create(&temporary)?;
-    file.write_all(&serde_json::to_vec(binding)?)?;
-    file.sync_all()?;
-    receipt(BindingDurability::Descriptor)?;
-    std::fs::rename(temporary, &path)?;
-    std::fs::File::open(path.parent().context("validity binding directory")?)?.sync_all()?;
-    receipt(BindingDurability::Directory)?;
-    Ok(())
-}
-fn validate_validity_binding(binding: &ValidityBinding) -> Result<()> {
-    for value in [
-        &binding.table,
-        &binding.segment,
-        &binding.native_uuid,
-        &binding.shared_uuid,
-    ] {
-        ensure!(
-            !value.is_empty() && !value.contains('/') && value != "." && value != "..",
-            "invalid durable validity ownership component"
-        );
-    }
-    ensure!(
-        binding.object_prefix.starts_with("s3://")
-            && binding.object_prefix.ends_with(&format!(
-                "/owned/validity/{}/{}/{}",
-                binding.shared_uuid, binding.table, binding.segment
-            )),
-        "validity descriptor UUID namespace mismatch; protect and restore ownership"
-    );
-    Ok(())
-}
-fn load_validity_binding(data_dir: &Path, object: &str) -> Result<Option<ValidityBinding>> {
-    if !object.contains("/owned/validity/") {
-        return Ok(None);
-    }
-    let (prefix, filename) = object.rsplit_once('/').context("invalid validity object")?;
-    ensure!(
-        filename
-            .strip_prefix('v')
-            .and_then(|v| v.strip_suffix(".bitmap"))
-            .is_some_and(|v| v.parse::<u64>().is_ok()),
-        "mutable validity pointer cannot be retired"
-    );
-    let path = binding_path(data_dir, prefix);
-    ensure!(
-        path.try_exists()?,
-        "unknown validity ownership; protect {object} and restore binding"
-    );
-    let binding: ValidityBinding = serde_json::from_slice(&std::fs::read(path)?)?;
-    validate_validity_binding(&binding)?;
-    ensure!(
-        binding.object_prefix == prefix,
-        "validity ownership prefix mismatch"
-    );
-    Ok(Some(binding))
-}
-pub(crate) fn validity_binding_for_root(root: &RetirementRoot) -> Result<Option<ValidityBinding>> {
-    let Some(object) = root
-        .objects
-        .iter()
-        .find(|object| object.contains("/owned/validity/"))
-    else {
-        return Ok(None);
-    };
-    let cursors = RECOVERY
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|error| anyhow::anyhow!("owned recovery cursors poisoned: {error}"))?;
-    let directories: Vec<_> = cursors.keys().cloned().collect();
-    drop(cursors);
-    for directory in directories {
-        let prefix = object
-            .rsplit_once('/')
-            .context("invalid validity object")?
-            .0;
-        if binding_path(&directory, prefix).try_exists()? {
-            let binding =
-                load_validity_binding(&directory, object)?.context("validity binding absent")?;
-            ensure!(
-                binding.native_uuid == root.table_uuid,
-                "validity root ownership mismatch"
-            );
-            return Ok(Some(binding));
-        }
-    }
-    anyhow::bail!("unknown validity ownership; protect {object} and restore binding")
 }
 
 /// Immutable rooted metadata plus durable bounded traversal position.
@@ -306,7 +127,6 @@ fn activate_scope(loaded: &Table, scope: OwnedEnumerationScope) -> Result<Active
         list_source: None,
         replay_remaining: scope.steps,
         history_index: 0,
-        validity: None,
         scope,
     })
 }
@@ -347,9 +167,6 @@ pub async fn quarantine_owned_inventory(
         if let Some(active) = &mut cursor.table {
             if let Some(count) = step_pending(active, data_dir, policy)? {
                 recorded += count;
-                continue;
-            }
-            if step_validity(active, data_dir, cursor.index_store.as_ref()).await? {
                 continue;
             }
             if let Some(count) = step_manifest_entry(active, data_dir, policy)? {
@@ -509,55 +326,6 @@ async fn step_manifest(active: &mut ActiveTable, data_dir: &Path) -> Result<bool
     Ok(false)
 }
 
-async fn step_validity(
-    active: &mut ActiveTable,
-    data_dir: &Path,
-    index_store: Option<&(Arc<ObjectStorageConfig>, String)>,
-) -> Result<bool> {
-    let Some(validity) = active.validity.as_ref() else {
-        return Ok(false);
-    };
-    let (config, prefix) = index_store.context("validity recovery store missing")?;
-    let key = crate::shared_validity::version_key(
-        prefix,
-        &validity.table_key,
-        &validity.segment,
-        validity.next,
-    );
-    let object = format!("s3://{}/{key}", config.bucket);
-    load_validity_binding(data_dir, &object)?.context("validity binding missing")?;
-    let candidate = match crate::object_storage::build_object_store(config)?
-        .head(&object_store::path::Path::from(key))
-        .await
-    {
-        Ok(metadata) => Some((object, validity.identity.clone(), metadata.size)),
-        Err(object_store::Error::NotFound { .. }) => None,
-        Err(error) => return Err(error.into()),
-    };
-    let next = (validity.next < validity.maximum)
-        .then(|| {
-            validity
-                .next
-                .checked_add(1)
-                .context("validity version overflow")
-        })
-        .transpose()?;
-    checkpoint(data_dir, active)?;
-    if let Some(candidate) = candidate {
-        active.pending.push_back(candidate);
-    }
-    if let Some(next) = next {
-        active
-            .validity
-            .as_mut()
-            .context("validity cursor missing")?
-            .next = next;
-    } else {
-        active.validity = None;
-    }
-    Ok(true)
-}
-
 async fn step_snapshot(
     active: &mut ActiveTable,
     data_dir: &Path,
@@ -596,43 +364,6 @@ async fn step_snapshot(
     Ok(false)
 }
 
-async fn start_validity_inventory(
-    active: &mut ActiveTable,
-    data_dir: &Path,
-    segment: &str,
-    identity: &str,
-    index_store: Option<&(Arc<ObjectStorageConfig>, String)>,
-) -> Result<()> {
-    if let Some((config, prefix)) = index_store {
-        let shared_uuid = active.loaded.metadata().uuid().to_string();
-        let table_key = format!("{shared_uuid}/{}", active.name);
-        let key = crate::shared_validity::version_key(prefix, &table_key, segment, 0);
-        let object = format!("s3://{}/{key}", config.bucket);
-        // Missing binding means this namespace was never safely published.
-        if binding_path(data_dir, object.rsplit_once('/').context("validity key")?.0)
-            .try_exists()?
-        {
-            let binding = load_validity_binding(data_dir, &object)?.context("validity binding")?;
-            ensure!(
-                binding.native_uuid == active.uuid && binding.shared_uuid == shared_uuid,
-                "validity recovery ownership mismatch; protect and repair binding"
-            );
-            if let Some(maximum) =
-                crate::shared_validity::current_version(config, prefix, &table_key, segment).await?
-            {
-                active.validity = Some(ActiveValidity {
-                    table_key,
-                    segment: segment.to_owned(),
-                    identity: identity.to_owned(),
-                    next: 0,
-                    maximum,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn enqueue_snapshot_artifacts(
     active: &mut ActiveTable,
     data_dir: &Path,
@@ -661,7 +392,6 @@ async fn enqueue_snapshot_artifacts(
                     .all(|component| matches!(component, std::path::Component::Normal(_))),
             "invalid owned segment sidecar identity"
         );
-        start_validity_inventory(active, data_dir, &segment, identity, index_store).await?;
         let sidecars = data_dir.join("tables").join(&active.name).join(segment);
         if sidecars.try_exists()? {
             active.pending.push_back((
@@ -1090,9 +820,6 @@ pub fn resolve_registered_index_store(
     if key.starts_with(&owned) {
         return Ok(Some(config));
     }
-    if object.contains("/owned/validity/") && load_validity_binding(data_dir, object)?.is_some() {
-        return Ok(Some(config));
-    }
     Ok(None)
 }
 
@@ -1113,24 +840,7 @@ pub(crate) fn reconstruct_registered_owned(
         cursors.remove(data_dir).unwrap_or_default()
     };
     let result = tokio::runtime::Handle::current().block_on(async {
-        let validity_budget = if budget == 1 {
-            usize::from(cursor.binding_turn)
-        } else {
-            budget / 2
-        };
-        cursor.binding_turn = !cursor.binding_turn;
-        let recorded =
-            quarantine_validity_inventory(data_dir, policy, &mut cursor, validity_budget).await?;
-        let metadata = quarantine_owned_inventory(
-            sink,
-            data_dir,
-            native,
-            policy,
-            &mut cursor,
-            budget - validity_budget,
-        )
-        .await?;
-        Ok(recorded + metadata)
+        quarantine_owned_inventory(sink, data_dir, native, policy, &mut cursor, budget).await
     });
     RECOVERY
         .get_or_init(Default::default)
@@ -1144,286 +854,5 @@ impl std::fmt::Debug for OwnedRecoveryCursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OwnedRecoveryCursor")
             .finish_non_exhaustive()
-    }
-}
-
-/// Reconstruct every durable UUID-qualified validity inventory, including dropped
-/// owned tables. Each budget step reads one binding or heads one immutable version.
-pub async fn quarantine_validity_inventory(
-    data_dir: &Path,
-    policy: &ReaderPolicy,
-    cursor: &mut OwnedRecoveryCursor,
-    budget: usize,
-) -> Result<usize> {
-    let Some((config, prefix)) = cursor.index_store.clone() else {
-        return Ok(0);
-    };
-    let mut recorded = 0;
-    for _ in 0..budget {
-        if let Some((binding, next, maximum)) = cursor.native_validity.as_ref() {
-            let key = crate::shared_validity::version_key(
-                &prefix,
-                &format!("{}/{}", binding.shared_uuid, binding.table),
-                &binding.segment,
-                *next,
-            );
-            let object = format!("s3://{}/{key}", config.bucket);
-            load_validity_binding(data_dir, &object)?.context("native validity binding")?;
-            match crate::object_storage::build_object_store(&config)?
-                .head(&object_store::path::Path::from(key))
-                .await
-            {
-                Ok(metadata) => {
-                    persist_candidate(
-                        data_dir,
-                        policy,
-                        &binding.native_uuid,
-                        Candidate {
-                            object,
-                            identity: format!(
-                                "validity:{}:{}",
-                                binding.native_uuid, binding.segment
-                            ),
-                            bytes: metadata.size,
-                            scope_key: None,
-                            dependencies: Vec::new(),
-                            enumeration_open: false,
-                        },
-                    )?;
-                    recorded += 1;
-                }
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-            if next == maximum {
-                cursor.native_validity = None;
-            } else {
-                let following = next
-                    .checked_add(1)
-                    .context("native validity version overflow")?;
-                cursor
-                    .native_validity
-                    .as_mut()
-                    .context("native validity cursor")?
-                    .1 = following;
-            }
-            continue;
-        }
-        if cursor.native_bindings.is_none() {
-            let directory = data_dir.join("reader-ownership");
-            if !directory.try_exists()? {
-                break;
-            }
-            cursor.native_bindings = Some(std::fs::read_dir(directory)?);
-        }
-        let Some(entry) = cursor
-            .native_bindings
-            .as_mut()
-            .context("native binding cursor")?
-            .next()
-        else {
-            cursor.native_bindings = None;
-            break;
-        };
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_none_or(|extension| extension != "owner")
-        {
-            continue;
-        }
-        let binding: ValidityBinding = serde_json::from_slice(&std::fs::read(&path)?)?;
-        validate_validity_binding(&binding)?;
-        ensure!(
-            path == binding_path(data_dir, &binding.object_prefix),
-            "validity ownership filename mismatch; protect and restore binding"
-        );
-        let table_key = format!("{}/{}", binding.shared_uuid, binding.table);
-        if let Some(maximum) =
-            crate::shared_validity::current_version(&config, &prefix, &table_key, &binding.segment)
-                .await?
-        {
-            cursor.native_validity = Some((binding, 0, maximum));
-        }
-    }
-    Ok(recorded)
-}
-
-#[cfg(test)]
-mod validity_tests {
-    use super::*;
-    #[tokio::test]
-    async fn dropped_owned_binding_reconstructs_after_journal_loss_without_live_tables() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = Arc::new(ObjectStorageConfig {
-            endpoint: "memory://".into(),
-            bucket: format!("owned-validity-{}", uuid::Uuid::new_v4()),
-            access_key_id: "x".into(),
-            secret_access_key: "x".into(),
-            region: "us-east-1".into(),
-            allow_http: true,
-        });
-        let qualified = persist_validity_binding(
-            directory.path(),
-            &config,
-            "idx",
-            "events",
-            "segment",
-            "old-native",
-            "old-shared",
-        )
-        .unwrap();
-        crate::shared_validity::publish_next(
-            &config,
-            "idx",
-            &qualified,
-            "segment",
-            &roaring::RoaringBitmap::new(),
-        )
-        .await
-        .unwrap();
-        let policy = ReaderPolicy::new("owned-recovery".into(), 1, 1003).unwrap();
-        let (_owned_dir, owned) = crate::test_utils::owned_retirement_authority(&policy).await;
-        let authority = Arc::new(crate::reader_retirement::NativeRetirementAuthority {
-            data_dir: directory.path().to_owned(),
-            policy: policy.clone(),
-            owned,
-        });
-        std::fs::create_dir_all(directory.path().join("reader-retirement")).unwrap();
-        std::fs::remove_dir_all(directory.path().join("reader-retirement")).unwrap();
-        crate::reader_retirement::install_writer_gate(
-            directory.path(),
-            policy.clone(),
-            true,
-            authority,
-        )
-        .unwrap();
-        let mut cursor = OwnedRecoveryCursor::default().with_index_store(config, "idx".into());
-        assert_eq!(
-            quarantine_validity_inventory(directory.path(), &policy, &mut cursor, 1)
-                .await
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            quarantine_validity_inventory(directory.path(), &policy, &mut cursor, 1)
-                .await
-                .unwrap(),
-            1
-        );
-        let journal =
-            crate::reader_retirement::RetirementCatalog::open(directory.path(), policy, true)
-                .unwrap();
-        let roots = journal.roots().collect::<Result<Vec<_>>>().unwrap();
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].table_uuid, "old-native");
-        assert!(roots[0].objects[0].contains("/old-shared/events/segment/v0.bitmap"));
-        assert_eq!(roots[0].state, RetirementState::Prepared);
-    }
-    #[test]
-    fn parent_sync_receipt_precedes_descriptor_and_publication_success() {
-        let directory = tempfile::tempdir().unwrap();
-        let binding = ValidityBinding {
-            table: "events".into(),
-            segment: "segment".into(),
-            native_uuid: "native-id".into(),
-            shared_uuid: "shared-id".into(),
-            object_prefix: "s3://indexes/idx/owned/validity/shared-id/events/segment".into(),
-        };
-        let path = binding_path(directory.path(), &binding.object_prefix);
-        let mut receipts = Vec::new();
-        let mut publisher_received_success = false;
-        let result = persist_binding_descriptor(directory.path(), &binding, |event| {
-            receipts.push(event);
-            assert_eq!(event, BindingDurability::Parent);
-            assert!(directory.path().join("reader-ownership").is_dir());
-            assert!(!path.exists());
-            assert!(!path.with_extension("owner-tmp").exists());
-            anyhow::bail!("injected failure after actual parent fsync")
-        });
-        if result.is_ok() {
-            publisher_received_success = true;
-        }
-        assert!(result.is_err());
-        assert!(!publisher_received_success);
-        assert_eq!(receipts, [BindingDurability::Parent]);
-        receipts.clear();
-        persist_binding_descriptor(directory.path(), &binding, |event| {
-            receipts.push(event);
-            match event {
-                BindingDurability::Parent => assert!(!path.exists()),
-                BindingDurability::Descriptor => {
-                    assert!(path.with_extension("owner-tmp").is_file());
-                    assert!(!path.exists());
-                }
-                BindingDurability::Directory => {
-                    assert!(path.is_file());
-                    assert!(!path.with_extension("owner-tmp").exists());
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            receipts,
-            [
-                BindingDurability::Parent,
-                BindingDurability::Descriptor,
-                BindingDurability::Directory
-            ]
-        );
-    }
-    #[test]
-    fn validity_ownership_survives_journal_loss_and_rejects_rebinding() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = ObjectStorageConfig {
-            endpoint: "memory://".into(),
-            bucket: "indexes".into(),
-            access_key_id: "x".into(),
-            secret_access_key: "x".into(),
-            region: "us-east-1".into(),
-            allow_http: true,
-        };
-        let key = persist_validity_binding(
-            directory.path(),
-            &config,
-            "idx",
-            "events",
-            "segment",
-            "native-id",
-            "shared-id",
-        )
-        .unwrap();
-        assert_eq!(key, "shared-id/events");
-        std::fs::create_dir_all(directory.path().join("reader-retirement")).unwrap();
-        std::fs::remove_dir_all(directory.path().join("reader-retirement")).unwrap();
-        let object = format!(
-            "s3://indexes/{}",
-            crate::shared_validity::version_key("idx", &key, "segment", 0)
-        );
-        let binding = load_validity_binding(directory.path(), &object)
-            .unwrap()
-            .unwrap();
-        assert_eq!(binding.native_uuid, "native-id");
-        assert!(
-            persist_validity_binding(
-                directory.path(),
-                &config,
-                "idx",
-                "events",
-                "segment",
-                "recreated-native",
-                "shared-id"
-            )
-            .is_err()
-        );
-        assert!(
-            load_validity_binding(directory.path(), &object.replace("v0.bitmap", "current"))
-                .is_err()
-        );
-        assert!(
-            load_validity_binding(directory.path(), &object.replace("shared-id", "unknown-id"))
-                .is_err()
-        );
     }
 }

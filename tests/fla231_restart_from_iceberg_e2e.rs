@@ -295,6 +295,7 @@ async fn serve(restarted: &Restarted, data_dir: &Path, tmp: TempDir) -> Optimiza
         mutable_provider: None,
         mutable_segment: None,
         inverted_cache,
+        bitmaps: Arc::clone(&restarted.bitmaps),
         tmp_dir: tmp,
     }
 }
@@ -689,6 +690,7 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
         mutable_provider: None,
         mutable_segment: None,
         inverted_cache: Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+        bitmaps: Arc::clone(&restarted.bitmaps),
         tmp_dir: tmp,
     };
     assert_eq!(

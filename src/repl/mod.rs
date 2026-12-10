@@ -91,9 +91,9 @@ pub struct ReplState {
     /// Shared PK index registry for upsert tables. Ingestion tasks register
     /// their `PartitionUpsertManager` here; the PK optimizer reads from it.
     pub pk_index_registry: rust_olap::upsert::PkIndexRegistry,
-    /// Shared in-memory bitmap registry for upsert tables. Stores validity
-    /// bitmaps so upsert invalidations use in-memory bit flips instead of
-    /// per-row disk I/O.
+    /// Shared in-memory bitmap registry for upsert tables: the one validity
+    /// store. In memory only; rebuilt from Iceberg at startup by
+    /// `committed_recovery`.
     pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
     /// Shared registry of live table providers. Ingestion registers each
     /// table's `MutableTableProvider` here so background tasks (index builds)
@@ -137,6 +137,15 @@ pub struct ReplState {
 }
 
 impl ReplState {
+    /// The in-memory state `.load` updates for upsert tables.
+    pub fn load_registries(&self) -> rust_olap::file_load::LoadRegistries {
+        rust_olap::file_load::LoadRegistries {
+            pk_index: Arc::clone(&self.pk_index_registry),
+            bitmaps: Arc::clone(&self.bitmap_registry),
+            providers: Arc::clone(&self.table_provider_registry),
+        }
+    }
+
     pub(crate) fn set_decoded_column_cache(
         &mut self,
         cache: Arc<rust_olap::column_cache::DecodedColumnCache>,
@@ -395,6 +404,7 @@ async fn handle_input(
             path,
             table_name,
             &repl_state.iceberg_sink,
+            &repl_state.load_registries(),
         )
         .await?;
         return Ok(false);
