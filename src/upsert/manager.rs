@@ -175,6 +175,22 @@ impl PartitionUpsertManager {
     ///
     /// Returns the total number of entries evicted. Mutable segment entries are
     /// never evicted (they represent in-flight data not yet flushed).
+    /// Apply the table's `max_entries` cap, if it has one, and log what it evicted.
+    pub fn enforce_max_entries(&mut self, max_entries: Option<usize>, table_name: &str) {
+        if let Some(max_entries) = max_entries {
+            let evicted = self.evict_if_over_cap(max_entries, table_name);
+            if evicted > 0 {
+                tracing::info!(
+                    table = table_name,
+                    evicted,
+                    remaining = self.len(),
+                    max_entries,
+                    "evicted PK index entries for oldest segments",
+                );
+            }
+        }
+    }
+
     pub fn evict_if_over_cap(&mut self, max_entries: usize, table_name: &str) -> usize {
         if self.pk_index.len() <= max_entries {
             return 0;

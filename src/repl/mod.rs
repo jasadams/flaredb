@@ -142,6 +142,7 @@ impl ReplState {
         rust_olap::file_load::LoadRegistries {
             pk_index: Arc::clone(&self.pk_index_registry),
             bitmaps: Arc::clone(&self.bitmap_registry),
+            providers: Arc::clone(&self.table_provider_registry),
         }
     }
 

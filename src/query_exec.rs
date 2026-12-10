@@ -1564,7 +1564,7 @@ pub struct SegmentQueryPlanner {
     /// The one validity store.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
     /// Cache of `ParquetSegment` instances keyed by `"table_name/segment_id"`.
-    /// Avoids re-reading star-tree indexes and validity bitmaps from disk on
+    /// Avoids re-reading star-tree indexes from disk on
     /// every query. Entries are evicted when a segment disappears from the
     /// catalog (e.g., after DROP).
     segment_cache: Arc<RwLock<HashMap<String, Arc<ParquetSegment>>>>,

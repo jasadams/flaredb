@@ -172,7 +172,10 @@ async fn assert_winners(
 fn live_session(
     server: &Server,
     mutable: &Arc<MutableSegment>,
-) -> datafusion::prelude::SessionContext {
+) -> (
+    datafusion::prelude::SessionContext,
+    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+) {
     let list = Arc::new(RwLock::new(vec![Arc::clone(mutable)]));
     let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(std::collections::HashMap::from(
         [("accounts".to_owned(), Arc::clone(&list))],
@@ -208,7 +211,7 @@ fn live_session(
     )
     .unwrap();
     register_table_provider(&providers, "accounts", provider).unwrap();
-    ctx
+    (ctx, providers)
 }
 
 /// Every segment directory holds exactly the files the seal wrote (none), and no
@@ -292,6 +295,11 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     let (rows, _) = managed(&server.ctx, "SELECT * FROM accounts ORDER BY id").await;
     assert_eq!(rows, ["1,a1", "2,b2", "3,b3", "4,a4"]);
 
+    // Streaming is running on the table: its provider is registered, with an
+    // empty mutable tier, before the load.
+    let mutable = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 30));
+    let (live, providers) = live_session(&server, &mutable);
+
     // `.load` overwrites keys 1 and 4 and holds key 5 twice: the later row wins.
     let source = tmp.path().join("accounts.csv");
     std::fs::write(&source, "id,name\n1,l1\n4,l4\n5,c5\n5,d5\n").unwrap();
@@ -304,19 +312,20 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
         &LoadRegistries {
             pk_index: Arc::clone(&server.pk),
             bitmaps: Arc::clone(&server.bitmaps),
+            providers,
         },
     )
     .await
     .unwrap();
     assert_eq!(loaded, 4);
     let winners = ["1,l1", "2,b2", "3,b3", "4,l4", "5,d5"];
-    assert_winners(&server.ctx, &winners, 3).await;
+    // No manual refresh: the load publishes through the provider.
+    assert_winners(&live, &winners, 3).await;
     assert_only_expected_files(&data_dir);
 
     // The mutable tier: key 2 arrives again (superseding the sealed row of the
     // second segment) and key 6 is new. The superseded sealed row is invalidated
     // in the registry, as the ingestion task does when the row is admitted.
-    let mutable = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 30));
     mutable.append(batch(&[(2, "m2"), (6, "m6")]), 30).unwrap();
     let second = server
         .catalog
@@ -328,7 +337,6 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
         .id
         .clone();
     rust_olap::bitmap_registry::invalidate_row(&server.bitmaps, "accounts", &second, 0).unwrap();
-    let live = live_session(&server, &mutable);
     let with_mutable = ["1,l1", "2,m2", "3,b3", "4,l4", "5,d5", "6,m6"];
     assert_winners(&live, &with_mutable, 4).await;
 

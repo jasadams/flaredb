@@ -1584,6 +1584,9 @@ impl IngestionTask {
     /// Freeze the mutable segment, flush to Parquet, update the catalog, and
     /// write the offset checkpoint.
     async fn flush_segment(ctx: &LoopContext) -> Result<()> {
+        // One seal at a time per table, with `.load`: from the capture through
+        // publication, so the Iceberg commit order is the publication order.
+        let _seal = ctx.table_provider.seal_lock().lock_owned().await;
         // Capture estimated bytes before drop_flushed zeroes the counter.
         let estimated_bytes = ctx.mutable_segment.estimated_bytes();
 
@@ -1931,18 +1934,7 @@ impl IngestionTask {
 
             // Evict PK index entries for the oldest segments if the index
             // exceeds the configured cap.
-            if let Some(max_entries) = pk_max_entries {
-                let evicted = mgr.evict_if_over_cap(max_entries, &ctx.config.table_name);
-                if evicted > 0 {
-                    tracing::info!(
-                        table = ctx.config.table_name,
-                        evicted,
-                        remaining = mgr.len(),
-                        max_entries,
-                        "evicted PK index entries for oldest segments",
-                    );
-                }
-            }
+            mgr.enforce_max_entries(pk_max_entries, &ctx.config.table_name);
         }
 
         // Keep the manager through publication.

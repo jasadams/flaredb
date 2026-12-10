@@ -93,6 +93,7 @@ pub fn get_table_provider(
 pub struct MutableTableProvider {
     schema: SchemaRef,
     publication_fence: Arc<Mutex<()>>,
+    seal_lock: Arc<tokio::sync::Mutex<()>>,
     staged_flushes: Mutex<Vec<(i32, Option<String>)>>,
     immutable_table: RwLock<Arc<dyn TableProvider>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
@@ -166,6 +167,7 @@ impl MutableTableProvider {
         Ok(Self {
             schema,
             publication_fence,
+            seal_lock: Arc::new(tokio::sync::Mutex::new(())),
             staged_flushes: Mutex::new(staged_flushes),
             immutable_table: RwLock::new(immutable_table),
             mutable_segments,
@@ -185,6 +187,13 @@ impl MutableTableProvider {
     /// Readers capture input and validity under this fence, then execute outside it.
     pub fn publication_fence(&self) -> &Mutex<()> {
         &self.publication_fence
+    }
+
+    /// The table's seal lock. Every partition's flush and every `.load` takes it
+    /// from before the Iceberg commit until publication ends, so commit order,
+    /// publication order and the order restart rebuilds in are one order.
+    pub fn seal_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.seal_lock)
     }
 
     pub fn publication_fence_handle(&self) -> Arc<Mutex<()>> {
