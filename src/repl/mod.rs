@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use datafusion::prelude::SessionContext;
 use rustyline::DefaultEditor;
 
@@ -13,7 +13,6 @@ use rust_olap::catalog::Catalog;
 use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use rust_olap::indexer::BackgroundIndexer;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::task::IngestionTask;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
 use crate::table_config_loader::apply_table_config;
@@ -27,14 +26,42 @@ use commands::transform::handle_transform;
 
 /// Tracks the state of an active streaming ingestion pipeline.
 ///
-/// With multi-partition support, a single table may have one task per Kafka
-/// partition. All partition tasks share the same `mutable_segments` vec (one
-/// entry per partition) so query-time reads see all in-flight data.
+/// A table may have one task per Kafka partition, added as the topic and its
+/// partitions appear. All partition tasks share the same `mutable_segments` vec
+/// (one entry per partition) so query-time reads see all in-flight data.
 pub struct ActiveIngestion {
-    pub tasks: Vec<IngestionTask>,
+    pub source: Arc<crate::table_source::LiveSource>,
+    /// The metadata watcher; ended by [`ActiveIngestion::stop`].
+    pub watcher: Option<tokio::task::JoinHandle<()>>,
     pub mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     pub topic: String,
-    pub partition_count: i32,
+}
+
+impl ActiveIngestion {
+    /// Partitions that have a source now (zero while the topic is missing).
+    #[must_use]
+    pub fn partition_count(&self) -> i32 {
+        self.source.partition_count()
+    }
+
+    /// Stop the watcher and every partition task, and wait for them to finish.
+    ///
+    /// # Errors
+    /// A partition task failed to persist admitted input or panicked.
+    pub async fn stop(&mut self) -> anyhow::Result<()> {
+        self.source.request_shutdown();
+        if let Some(watcher) = self.watcher.take() {
+            watcher.await.context("ingestion watcher panicked")?;
+        }
+        self.source.release_pending()?;
+        let tasks = self.source.tasks()?;
+        for (i, task) in tasks.iter().enumerate() {
+            task.shutdown()
+                .await
+                .with_context(|| format!("failed to shut down ingestion task for partition {i}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// The process-wide index LRU caches threaded into [`ReplState`] so the live
@@ -70,6 +97,11 @@ pub struct ReplState {
     pub ingestion_budget: Option<rust_olap::memory_budget::Budget>,
     pub ingestion_runtime: Option<Arc<rust_olap::ingestion::task::IngestionRuntime>>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
+    /// How often each ingestion source asks the brokers whether its topic or
+    /// partition count changed.
+    pub source_refresh_interval: std::time::Duration,
+    /// How long one topic metadata request may take before it fails.
+    pub source_metadata_timeout: std::time::Duration,
     pub indexer: BackgroundIndexer,
     pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
@@ -181,6 +213,10 @@ impl ReplState {
             ingestion_budget: None,
             ingestion_runtime: None,
             active_ingestions: HashMap::new(),
+            source_refresh_interval: std::time::Duration::from_secs(
+                crate::cli::DEFAULT_INGESTION_METADATA_REFRESH_SECS,
+            ),
+            source_metadata_timeout: rust_olap::ingestion::task::TopicMetadata::DEFAULT_TIMEOUT,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone()),

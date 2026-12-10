@@ -10,7 +10,8 @@ use serde::Serialize;
 /// Per-table ingestion health snapshot, exposed via the `/health` endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct TableHealth {
-    /// Current ingestion status: "connecting", "consuming", "paused", "stopped", or "error".
+    /// Current ingestion status: "connecting", "consuming", "paused", "stopped",
+    /// "`waiting_for_topic`" (the table exists, its topic does not yet), or "error".
     pub status: String,
     /// Timestamp of the last successful flush, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23,7 +24,7 @@ pub struct TableHealth {
     /// Kafka partition this ingestion task is assigned to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partition: Option<i32>,
-    /// Error message, present only when status is "error".
+    /// Error message, present when status is "error" or "`waiting_for_topic`".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

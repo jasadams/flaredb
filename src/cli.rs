@@ -2,6 +2,9 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::path::PathBuf;
 
+/// How often an ingestion source asks the brokers about its topic.
+pub const DEFAULT_INGESTION_METADATA_REFRESH_SECS: u64 = 10;
+
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -25,6 +28,18 @@ pub struct Cli {
     /// Directory of JSON table configs to load on startup
     #[arg(long)]
     pub load_tables: Option<PathBuf>,
+
+    /// How often, in seconds, each ingestion source asks the Kafka brokers
+    /// whether its topic now exists or has gained partitions. A table whose
+    /// topic is missing starts ingesting within this interval of the topic
+    /// appearing; `FlareDB` never creates the topic itself.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_INGESTION_METADATA_REFRESH_SECS,
+        env = "FLAREDB_INGESTION_METADATA_REFRESH_SECS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub ingestion_metadata_refresh_secs: u64,
 
     /// Query timeout in seconds for every managed execution (default: 30)
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
@@ -64,7 +79,10 @@ pub struct Cli {
 
     /// Retained ingestion backing cap; writer default 25% of node envelope.
     /// Environment: `FLAREDB_MEMORY_INGESTION`.
-    /// Minimum 64 MiB. Native Kafka/decoder workspace remains unmanaged.
+    /// Minimum 64 MiB. Native Kafka/decoder workspace remains unmanaged, except
+    /// that each ingested partition admits a fixed 256 KiB native receive queue
+    /// against min(64 MiB, a quarter of this cap): 64 partitions per node at the
+    /// 64 MiB minimum, rising with the cap to 256 at 256 MiB or more.
     #[arg(long)]
     pub memory_ingestion: Option<String>,
 

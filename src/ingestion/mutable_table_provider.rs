@@ -196,6 +196,40 @@ impl MutableTableProvider {
         Arc::clone(&self.seal_lock)
     }
 
+    /// Add the source of a partition that joined after the provider was built
+    /// (a topic that appeared later, or partitions added to it). The segment
+    /// joins the publication fence and the flush bookkeeping, then becomes
+    /// reader-visible, all under the fence so a reader sees it whole.
+    ///
+    /// # Errors
+    /// The partition already has a source, or a lock is poisoned.
+    pub fn add_partition(&self, segment: &Arc<MutableSegment>) -> Result<()> {
+        let _publication = self
+            .publication_fence
+            .lock()
+            .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))?;
+        let mut staged = self
+            .staged_flushes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("flush lifecycle poisoned: {error}"))?;
+        anyhow::ensure!(
+            !staged
+                .iter()
+                .any(|(partition, _)| *partition == segment.partition()),
+            "partition {} already has a source",
+            segment.partition()
+        );
+        segment.attach_publication_fence(Arc::clone(&self.publication_fence))?;
+        staged.try_reserve(1)?;
+        staged.push((segment.partition(), None));
+        drop(staged);
+        self.mutable_segments
+            .write()
+            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
+            .push(Arc::clone(segment));
+        Ok(())
+    }
+
     pub fn publication_fence_handle(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.publication_fence)
     }
@@ -227,7 +261,7 @@ impl MutableTableProvider {
     }
 
     /// Caller holds publication fence; catalog staging must follow this marker.
-    /// One pending sealed identity per fixed startup partition is supported.
+    /// One pending sealed identity per partition is supported.
     pub fn stage_flush_unfenced(&self, segment: &MutableSegment, id: &str) -> Result<()> {
         let mut staged = self
             .staged_flushes

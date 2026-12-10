@@ -32,10 +32,6 @@ pub async fn handle_ingest(
         }
     }
 
-    if let Some(runtime) = &repl_state.ingestion_runtime {
-        runtime.check_registration(1)?;
-    }
-
     let config = IngestionConfig::new(
         brokers,
         topic.to_owned(),
@@ -54,8 +50,6 @@ pub async fn handle_ingest(
         .and_then(|table| table.ingestion_config())
         .cloned();
     let previous_runtime = repl_state.ingestion_runtime.clone();
-    let prepared =
-        crate::recovery::preflight_ingestion_start(catalog, repl_state, table_name, &config)?;
     let restore_registrations = capture_table_registrations(ctx, repl_state, table_name)?;
     let started = async {
         repl_state
@@ -65,20 +59,11 @@ pub async fn handle_ingest(
             })
             .await
             .context("failed to save ingestion config to Iceberg")?;
-        if previous_runtime.is_none() {
-            repl_state.ingestion_runtime = Some(Arc::clone(&prepared));
-        }
         start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, &config)?;
-        if previous_runtime.is_none() {
-            prepared.start()?;
-        }
         Ok(())
     }
     .await;
     if let Err(error) = started {
-        // No dispatcher survives failed native preparation. Retire pending
-        // contexts before restoring any registry they reference.
-        prepared.unregister_pending_source(&config)?;
         repl_state.active_ingestions.remove(table_name);
         repl_state.ingestion_runtime = previous_runtime;
         let restored = restore_registrations();
@@ -96,8 +81,31 @@ pub async fn handle_ingest(
     let partition_count = repl_state
         .active_ingestions
         .get(table_name)
-        .map_or(1, |a| a.partition_count);
-    println!("Ingestion started: {topic} ({partition_count} partitions) -> {table_name}");
+        .map_or(0, super::super::ActiveIngestion::partition_count);
+    if partition_count > 0 {
+        println!("Ingestion started: {topic} ({partition_count} partitions) -> {table_name}");
+    } else {
+        // Registered, but nothing is consuming yet: say why.
+        let reason = repl_state
+            .health_registry
+            .read()
+            .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
+            .get(table_name)
+            .map_or_else(
+                || "no status reported yet".to_owned(),
+                |health| {
+                    format!(
+                        "{}{}",
+                        health.status,
+                        health
+                            .error
+                            .as_deref()
+                            .map_or_else(String::new, |error| format!(": {error}"))
+                    )
+                },
+            );
+        println!("Ingestion registered: {topic} -> {table_name}; not consuming yet ({reason})");
+    }
 
     Ok(())
 }
@@ -201,14 +209,7 @@ pub async fn handle_stop(
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
 
-    for task in &active.tasks {
-        task.request_shutdown();
-    }
-    for (i, task) in active.tasks.iter_mut().enumerate() {
-        task.shutdown()
-            .await
-            .with_context(|| format!("failed to shut down ingestion task for partition {i}"))?;
-    }
+    active.stop().await?;
 
     {
         let mut registry = repl_state
@@ -268,7 +269,7 @@ pub async fn handle_flush(
         .active_ingestions
         .get(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
-    for task in &active.tasks {
+    for task in active.source.tasks()? {
         task.flush().await?;
     }
     println!("Flushed admitted rows for '{table_name}'");
@@ -292,7 +293,14 @@ pub fn handle_status(repl_state: &ReplState) {
         let mut total_rows: u64 = 0;
         let mut total_errors: u64 = 0;
         let mut total_flushes: u64 = 0;
-        for task in &active.tasks {
+        let tasks = match active.source.tasks() {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                eprintln!("  {table_name}: {error:#}");
+                continue;
+            }
+        };
+        for task in &tasks {
             let stats = task.stats();
             total_rows += stats.rows_ingested();
             total_errors += stats.errors();
@@ -318,11 +326,24 @@ pub fn handle_status(repl_state: &ReplState) {
 
         println!(
             "  {table_name}: ingesting from {} ({} partitions)",
-            active.topic, active.partition_count
+            active.topic,
+            active.partition_count()
         );
+        if let Ok(health) = repl_state.health_registry.read()
+            && let Some(entry) = health.get(table_name)
+        {
+            println!(
+                "    status: {}{}",
+                entry.status,
+                entry
+                    .error
+                    .as_deref()
+                    .map_or_else(String::new, |error| format!(" ({error})"))
+            );
+        }
         println!("    rows: {total_rows}  errors: {total_errors}  flushes: {total_flushes}");
         println!("    mutable segments: {seg_rows} rows ({seg_age_secs:.1}s old)");
-        for task in &active.tasks {
+        for task in &tasks {
             println!(
                 "    source offset: {}  durable offset: {}  capacity pauses: {}",
                 task.stats().source_offset(),

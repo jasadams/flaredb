@@ -191,7 +191,14 @@ struct LoopContext {
     manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
-    fixed_startup_bytes: usize,
+    /// Registry and baseline bytes the runtime held when this partition was
+    /// admitted: a lower bound used only for the early oversize check; the
+    /// ledger admission is the authority.
+    fixed_bytes_at_admission: usize,
+    /// The source baseline this partition added to the runtime's total.
+    admitted_source_baseline: usize,
+    /// Index of this partition's consumer in the dispatcher's consumer list.
+    consumer_slot: usize,
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
     native_uuid: String,
@@ -240,118 +247,187 @@ impl std::fmt::Display for MalformedInput {
 }
 impl std::error::Error for MalformedInput {}
 
-/// Fetch the number of partitions for the configured topic.
+/// A long-lived metadata client for one ingestion source's topic.
 ///
-/// Creates a temporary consumer, queries broker metadata, and returns the
-/// partition count. Used at ingestion startup to spawn one task per partition.
-pub fn fetch_partition_count(config: &IngestionConfig) -> Result<i32> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", &config.kafka_brokers)
-        .set("group.id", format!("{}-metadata", config.group_id))
-        .set("enable.auto.commit", "false")
-        .create()
-        .context("failed to create metadata consumer")?;
+/// It only reads metadata and never asks the broker to create the topic: the
+/// topic belongs to whoever produces into it.
+pub struct TopicMetadata {
+    consumer: rdkafka::consumer::BaseConsumer,
+    topic: String,
+    timeout: Duration,
+}
 
-    let metadata = consumer
-        .fetch_metadata(Some(&config.topic), Duration::from_secs(10))
-        .context("failed to fetch topic metadata")?;
+impl std::fmt::Debug for TopicMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TopicMetadata")
+            .field("topic", &self.topic)
+            .finish_non_exhaustive()
+    }
+}
 
-    let topic = metadata
-        .topics()
-        .iter()
-        .find(|t| t.name() == config.topic)
-        .with_context(|| format!("topic '{}' not found in metadata", config.topic))?;
+impl TopicMetadata {
+    /// How long one metadata request may take before it is reported as a failure.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-    let count = topic.partitions().len();
-    i32::try_from(count).context("partition count exceeds i32")
+    /// # Errors
+    /// The Kafka client could not be created from the configuration.
+    pub fn new(config: &IngestionConfig, timeout: Duration) -> Result<Self> {
+        let consumer: rdkafka::consumer::BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &config.kafka_brokers)
+            .set("group.id", format!("{}-metadata", config.group_id))
+            .set("enable.auto.commit", "false")
+            .set("allow.auto.create.topics", "false")
+            .create()
+            .context("failed to create metadata consumer")?;
+        Ok(Self {
+            consumer,
+            topic: config.topic.clone(),
+            timeout,
+        })
+    }
+
+    /// The topic's partition count, or `None` while the topic does not exist.
+    /// Blocks for up to the request timeout: call it off the async threads.
+    ///
+    /// # Errors
+    /// The brokers could not be reached or reported a failure other than a
+    /// missing topic.
+    pub fn partitions(&self) -> Result<Option<i32>> {
+        use rdkafka::types::RDKafkaErrorCode;
+        let metadata = self
+            .consumer
+            .fetch_metadata(Some(&self.topic), self.timeout)
+            .context("failed to fetch topic metadata")?;
+        let Some(topic) = metadata.topics().iter().find(|t| t.name() == self.topic) else {
+            return Ok(None);
+        };
+        if let Some(error) = topic.error() {
+            return match RDKafkaErrorCode::from(error) {
+                RDKafkaErrorCode::UnknownTopicOrPartition
+                | RDKafkaErrorCode::LeaderNotAvailable => Ok(None),
+                other => Err(anyhow::anyhow!(
+                    "broker reported an error for topic '{}': {other}",
+                    self.topic
+                )),
+            };
+        }
+        let count = topic.partitions().len();
+        if count == 0 {
+            return Ok(None);
+        }
+        i32::try_from(count)
+            .map(Some)
+            .context("partition count exceeds i32")
+    }
 }
 
 /// One finite node-wide processing and persistence lane. Native Kafka queues
 /// are deliberately outside retained backing accounting.
 pub struct IngestionRuntime {
     budget: Budget,
-    partition_capacity: usize,
     pending: Mutex<Vec<LoopContext>>,
+    /// Held while the dispatcher is spawned or fed, so concurrent activations
+    /// do not interleave.
     handle: Mutex<Option<JoinHandle<()>>>,
-    started: AtomicBool,
-    baseline: Reservation,
-    source_baseline_bytes: usize,
-    minimum_input_capture: usize,
+    /// Sources activated after the dispatcher started travel over this channel.
+    incoming: tokio::sync::mpsc::UnboundedSender<NativeGroup>,
+    incoming_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<NativeGroup>>>,
+    closed: AtomicBool,
+    closed_signal: tokio::sync::Notify,
+    /// Serializes one table's whole registration (all its partitions and the
+    /// activation), so a concurrent table never activates half of it.
+    registration: Mutex<()>,
+    baseline: Mutex<Reservation>,
+    /// Every partition registered and not yet retired, active or pending: a
+    /// partition has at most one source.
+    assigned: Mutex<std::collections::HashSet<(String, i32)>>,
+    registered_partitions: AtomicUsize,
+    source_baseline_bytes: AtomicUsize,
+    minimum_input_capture: AtomicUsize,
     active_consumers: AtomicUsize,
     active_partition_queues: AtomicUsize,
-    per_queue_kib: AtomicUsize,
+    /// Native queue bytes admitted by the registered partitions.
+    native_queue_bytes: AtomicUsize,
     completion: OwnedMutableBytes,
+}
+
+/// Native receive queue given to every partition, whenever its source joins.
+const NATIVE_QUEUE_KIB: usize = 256;
+
+/// The node's native queue allowance: `min(64 MiB, cap / 4)`. Each partition
+/// admits [`NATIVE_QUEUE_KIB`] against it, so 256 partitions fit an
+/// ingestion budget of 256 MiB or more and 64 fit the 64 MiB minimum.
+fn native_queue_allowance(cap: usize) -> usize {
+    (64 * 1024 * 1024_usize).min(cap / 4)
+}
+
+/// Directory bytes one registered partition occupies in the runtime.
+const fn partition_entry_bytes() -> usize {
+    std::mem::size_of::<LoopContext>()
+        + std::mem::size_of::<
+            Option<(
+                Arc<StreamConsumer>,
+                StreamPartitionQueue<DefaultConsumerContext>,
+            )>,
+        >()
+        + std::mem::size_of::<Option<Arc<StreamConsumer>>>()
+        + std::mem::size_of::<bool>()
 }
 
 impl std::fmt::Debug for IngestionRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IngestionRuntime")
-            .field("partition_capacity", &self.partition_capacity)
             .field("limit", &self.budget.limit())
             .finish_non_exhaustive()
     }
 }
 
 impl IngestionRuntime {
-    /// Admit fixed registry storage and completion workspace before intake.
-    pub fn new(
-        budget: Budget,
-        partition_capacity: usize,
-        source_baseline_bytes: usize,
-        minimum_input_capture: usize,
-    ) -> Result<Self> {
-        let directory_bytes = partition_capacity
-            .checked_mul(
-                std::mem::size_of::<LoopContext>()
-                    + std::mem::size_of::<
-                        Option<(
-                            Arc<StreamConsumer>,
-                            StreamPartitionQueue<DefaultConsumerContext>,
-                        )>,
-                    >()
-                    + std::mem::size_of::<Option<Arc<StreamConsumer>>>()
-                    + std::mem::size_of::<bool>(),
-            )
-            .context("ingestion registry size overflow")?;
+    /// Admit the completion workspace before intake. Registry slots and source
+    /// baselines are admitted as sources join.
+    ///
+    /// # Errors
+    /// The completion workspace does not fit the budget.
+    pub fn new(budget: Budget) -> Result<Self> {
         let minimum = 256 * 1024_usize;
-        let required = directory_bytes
-            .checked_add(source_baseline_bytes)
-            .and_then(|bytes| bytes.checked_add(minimum))
-            .and_then(|n| n.checked_add(minimum_input_capture))
-            .context("ingestion startup requirement overflow")?;
         anyhow::ensure!(
-            required <= budget.limit(),
-            "ingestion startup cannot fit: baseline={directory_bytes} sources={source_baseline_bytes} completion={minimum} minimum_input_capture={minimum_input_capture} required={required} cap={}",
+            minimum <= budget.limit(),
+            "ingestion startup cannot fit: completion={minimum} cap={}",
             budget.limit()
         );
-        let baseline = budget.try_reserve_class(
-            directory_bytes,
-            crate::memory_budget::AllocationClass::RuntimeOverhead,
-        )?;
+        let baseline =
+            budget.try_reserve_class(0, crate::memory_budget::AllocationClass::RuntimeOverhead)?;
         let completion = budget.try_allocate_mutable_class(
             minimum,
             crate::memory_budget::AllocationClass::RuntimeOverhead,
         )?;
-        let mut pending = Vec::new();
-        pending.try_reserve_exact(partition_capacity)?;
+        let pending = Vec::new();
+        let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             budget,
-            partition_capacity,
             pending: Mutex::new(pending),
             handle: Mutex::new(None),
-            started: AtomicBool::new(false),
-            baseline,
-            source_baseline_bytes,
-            minimum_input_capture,
+            incoming,
+            incoming_rx: Mutex::new(Some(incoming_rx)),
+            closed: AtomicBool::new(false),
+            closed_signal: tokio::sync::Notify::new(),
+            registration: Mutex::new(()),
+            baseline: Mutex::new(baseline),
+            assigned: Mutex::new(std::collections::HashSet::new()),
+            registered_partitions: AtomicUsize::new(0),
+            source_baseline_bytes: AtomicUsize::new(0),
+            minimum_input_capture: AtomicUsize::new(0),
             active_consumers: AtomicUsize::new(0),
             active_partition_queues: AtomicUsize::new(0),
-            per_queue_kib: AtomicUsize::new(0),
+            native_queue_bytes: AtomicUsize::new(0),
             completion,
         })
     }
 
     /// Await the dispatcher and native teardown after all task flags are set.
     pub async fn shutdown(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
+        self.closed_signal.notify_one();
         let handle = self
             .handle
             .lock()
@@ -384,160 +460,316 @@ impl IngestionRuntime {
         let snapshot = sample.group;
         let components = sample.components;
         Ok(format!(
-            "Ingestion cap={} used={} peak={} registry={} source_baseline={} completion={} minimum_input_capture={} partition_slots={} consumers={} partition_queues={} native_queue_allowance={} per_queue_kib={} native_queue_nominal_sum={} processing_lanes=1 components={components:?}; native decoding, storage/sealing, PK/validity and runtime control metadata are unmanaged",
+            "Ingestion cap={} used={} peak={} registry={} source_baseline={} completion={} minimum_input_capture={} partition_slots={} consumers={} partition_queues={} native_queue_allowance={} native_queue_admitted={} per_queue_kib={} processing_lanes=1 components={components:?}; native decoding, storage/sealing, PK/validity and runtime control metadata are unmanaged",
             self.budget.limit(),
             snapshot.used,
             snapshot.peak,
-            self.baseline.bytes(),
-            self.source_baseline_bytes,
+            self.baseline_bytes()?,
+            self.source_baseline_bytes.load(Ordering::Acquire),
             self.completion.as_slice().len(),
-            self.minimum_input_capture,
-            self.partition_capacity,
+            self.minimum_input_capture.load(Ordering::Acquire),
+            self.registered_partitions.load(Ordering::Acquire),
             self.active_consumers.load(Ordering::Acquire),
             self.active_partition_queues.load(Ordering::Acquire),
-            (64 * 1024 * 1024_usize).min(self.budget.limit() / 4),
-            self.per_queue_kib.load(Ordering::Acquire),
-            self.per_queue_kib.load(Ordering::Acquire)
-                * 1024
-                * self.active_partition_queues.load(Ordering::Acquire),
+            native_queue_allowance(self.budget.limit()),
+            self.native_queue_bytes.load(Ordering::Acquire),
+            NATIVE_QUEUE_KIB,
         ))
     }
 
-    pub fn check_registration(&self, partitions: usize) -> Result<()> {
-        anyhow::ensure!(
-            !self.started.load(Ordering::Acquire),
-            "ingestion source cannot fit the finalized startup registry; stop all sources to drain and rebuild the pool, then retry"
-        );
-        let pending = self
-            .pending
+    fn baseline_bytes(&self) -> Result<usize> {
+        Ok(self
+            .baseline
             .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion registry poisoned: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("ingestion baseline poisoned: {e}"))?
+            .bytes())
+    }
+
+    /// Whether `partitions` more partitions of a table with this schema fit the
+    /// ingestion budget, beside everything already registered.
+    ///
+    /// # Errors
+    /// The registered partitions, source baselines and completion workspace no longer
+    /// fit the budget.
+    pub fn check_registration(
+        &self,
+        partitions: usize,
+        source_baseline_bytes: usize,
+        minimum_input_capture: usize,
+    ) -> Result<()> {
+        let registered = self.registered_partitions.load(Ordering::Acquire);
+        let directory = registered
+            .checked_add(partitions)
+            .and_then(|total| total.checked_mul(partition_entry_bytes()))
+            .context("ingestion registry size overflow")?;
+        let required = directory
+            .checked_add(self.source_baseline_bytes.load(Ordering::Acquire))
+            .and_then(|bytes| bytes.checked_add(source_baseline_bytes))
+            .and_then(|bytes| bytes.checked_add(self.completion.as_slice().len()))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    self.minimum_input_capture
+                        .load(Ordering::Acquire)
+                        .max(minimum_input_capture),
+                )
+            })
+            .context("ingestion registration requirement overflow")?;
         anyhow::ensure!(
-            pending
-                .len()
-                .checked_add(partitions)
-                .is_some_and(|count| count <= self.partition_capacity),
-            "ingestion source cannot fit fixed partition registry"
+            required <= self.budget.limit(),
+            "ingestion source cannot fit: registered_partitions={registered} adding={partitions} required={required} cap={}",
+            self.budget.limit()
         );
-        drop(pending);
+        let queues = partitions
+            .checked_mul(NATIVE_QUEUE_KIB * 1024)
+            .and_then(|bytes| bytes.checked_add(self.native_queue_bytes.load(Ordering::Acquire)))
+            .context("native queue requirement overflow")?;
+        anyhow::ensure!(
+            queues <= native_queue_allowance(self.budget.limit()),
+            "ingestion source cannot fit: native partition queues need {queues} bytes of the {} byte allowance (registered_partitions={registered} adding={partitions})",
+            native_queue_allowance(self.budget.limit())
+        );
         Ok(())
     }
 
-    fn source_shutdown(&self, config: &IngestionConfig) -> Result<Arc<AtomicBool>> {
-        let pending = self
-            .pending
+    /// Serialize one table's registration of partitions and their activation.
+    ///
+    /// # Errors
+    /// The registration lock is poisoned.
+    pub fn registration_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.registration
             .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion registry poisoned: {e}"))?;
-        Ok(pending
-            .iter()
-            .find(|ctx| same_replay_source(&ctx.config, config))
-            .map_or_else(
-                || Arc::new(AtomicBool::new(false)),
-                |ctx| Arc::clone(&ctx.shutdown),
-            ))
+            .map_err(|e| anyhow::anyhow!("ingestion registration lock poisoned: {e}"))
     }
 
-    fn register(&self, ctx: LoopContext) -> Result<()> {
+    /// Admit one more partition: its directory slot and the source baseline its
+    /// mutable segment holds. Returns the registry bytes held after admission
+    /// and the source baseline this partition added.
+    fn admit_partition(&self, ctx: &LoopContext) -> Result<(usize, usize)> {
+        let source_baseline =
+            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
+        let minimum_capture =
+            crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
+                &ctx.schema,
+            )?;
+        let mut baseline = self
+            .baseline
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion baseline poisoned: {e}"))?;
+        baseline.try_grow(partition_entry_bytes())?;
+        self.minimum_input_capture
+            .fetch_max(minimum_capture, Ordering::AcqRel);
+        self.registered_partitions.fetch_add(1, Ordering::AcqRel);
+        self.native_queue_bytes
+            .fetch_add(NATIVE_QUEUE_KIB * 1024, Ordering::AcqRel);
+        self.source_baseline_bytes
+            .fetch_add(source_baseline, Ordering::AcqRel);
+        Ok((baseline.bytes(), source_baseline))
+    }
+
+    /// Return the admission of one partition whose source was removed, exactly
+    /// as it was admitted.
+    fn release_partition(&self, ctx: &LoopContext) {
+        self.registered_partitions.fetch_sub(1, Ordering::AcqRel);
+        self.native_queue_bytes
+            .fetch_sub(NATIVE_QUEUE_KIB * 1024, Ordering::AcqRel);
+        self.source_baseline_bytes
+            .fetch_sub(ctx.admitted_source_baseline, Ordering::AcqRel);
+        match self.baseline.lock() {
+            Ok(mut baseline) => {
+                if let Err(error) = baseline.shrink(partition_entry_bytes()) {
+                    tracing::warn!("ingestion registry accounting out of step: {error}");
+                }
+            }
+            Err(error) => tracing::warn!("ingestion baseline poisoned on release: {error}"),
+        }
+        match self.assigned.lock() {
+            Ok(mut assigned) => {
+                assigned.remove(&(ctx.config.table_name.clone(), ctx.partition));
+            }
+            Err(error) => tracing::warn!("ingestion assignments poisoned on release: {error}"),
+        }
+    }
+
+    fn register(&self, mut ctx: LoopContext) -> Result<()> {
         anyhow::ensure!(
-            !self.started.load(Ordering::Acquire),
-            "ingestion source cannot fit the finalized startup registry; stop all sources to drain and rebuild the pool, then retry"
+            !self.closed.load(Ordering::Acquire),
+            "ingestion runtime has shut down"
         );
         let mut pending = self
             .pending
             .lock()
             .map_err(|e| anyhow::anyhow!("ingestion registry poisoned: {e}"))?;
+        let mut assigned = self
+            .assigned
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion assignments poisoned: {e}"))?;
+        let key = (ctx.config.table_name.clone(), ctx.partition);
         anyhow::ensure!(
-            pending.len() < self.partition_capacity,
-            "ingestion partition registry is full"
-        );
-        anyhow::ensure!(
-            !self.started.load(Ordering::Acquire),
-            "ingestion registration raced startup finalization"
-        );
-        anyhow::ensure!(
-            !pending
-                .iter()
-                .any(|other| same_replay_source(&other.config, &ctx.config)
-                    && other.partition == ctx.partition),
+            !assigned.contains(&key),
             "duplicate source partition assignment"
         );
+        self.check_registration(
+            1,
+            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?,
+            crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
+                &ctx.schema,
+            )?,
+        )?;
+        let (baseline, source_baseline) = self.admit_partition(&ctx)?;
+        ctx.admitted_source_baseline = source_baseline;
+        ctx.fixed_bytes_at_admission = baseline
+            + self.source_baseline_bytes.load(Ordering::Acquire)
+            + self.completion.as_slice().len();
+        assigned.insert(key);
+        drop(assigned);
         pending.push(ctx);
         drop(pending);
         Ok(())
     }
 
-    /// Remove a refused source before a dispatcher owns the startup registry.
-    pub fn unregister_pending_source(&self, config: &IngestionConfig) -> Result<()> {
-        let handle = self
-            .handle
-            .lock()
-            .map_err(|error| anyhow::anyhow!("ingestion handle poisoned: {error}"))?;
-        anyhow::ensure!(
-            handle.is_none(),
-            "cannot unregister a running ingestion source"
-        );
-        drop(handle);
+    /// Remove one registered, not yet activated partition of a table, after
+    /// the caller could not finish setting it up.
+    ///
+    /// # Errors
+    /// The registry is poisoned.
+    pub fn unregister_pending_partition(
+        &self,
+        config: &IngestionConfig,
+        partition: i32,
+    ) -> Result<()> {
+        self.remove_pending(|context| {
+            same_replay_source(&context.config, config) && context.partition == partition
+        })
+    }
+
+    fn remove_pending(&self, matches: impl Fn(&LoopContext) -> bool) -> Result<()> {
         let mut pending = self
             .pending
             .lock()
             .map_err(|error| anyhow::anyhow!("ingestion registry poisoned: {error}"))?;
-        pending.retain(|context| !same_replay_source(&context.config, config));
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
+            .into_iter()
+            .partition(|context| matches(context));
+        *pending = kept;
         drop(pending);
-        self.started.store(false, Ordering::Release);
+        for context in &removed {
+            self.release_partition(context);
+        }
         Ok(())
     }
 
-    /// Finalize the startup pool. Independent table checkpoints never share a
-    /// consumer even when their broker/topic/group configuration matches.
+    /// Remove a table's sources that were registered but never activated, so
+    /// a stopping table leaves nothing behind.
+    ///
+    /// # Errors
+    /// The registry is poisoned.
+    pub fn unregister_pending_source(&self, config: &IngestionConfig) -> Result<()> {
+        self.remove_pending(|context| same_replay_source(&context.config, config))
+    }
+
+    /// Activate every registered source (see [`Self::start_source`] for one
+    /// table's). The first call spawns the node-wide
+    /// dispatcher (possibly with no source yet); later calls hand new sources
+    /// to the running dispatcher, which serves them from its next sweep.
+    /// Independent table checkpoints never share a consumer even when their
+    /// broker/topic/group configuration matches.
+    ///
+    /// # Errors
+    /// The runtime is shut down, or the native consumers could not be created;
+    /// the sources stay registered and the next call retries them.
+    #[cfg(test)]
     pub fn start(self: &Arc<Self>) -> Result<()> {
+        self.activate(|_| true)
+    }
+
+    /// Activate only the registered sources of one table, so another table's
+    /// stuck sources neither delay nor fail this table's.
+    ///
+    /// # Errors
+    /// As [`Self::start`], for this table's sources.
+    pub fn start_source(self: &Arc<Self>, config: &IngestionConfig) -> Result<()> {
+        self.activate(|context| same_replay_source(&context.config, config))
+    }
+
+    fn activate(self: &Arc<Self>, wanted: impl Fn(&LoopContext) -> bool) -> Result<()> {
+        let mut handle = self
+            .handle
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion handle poisoned: {e}"))?;
         anyhow::ensure!(
-            !self.started.swap(true, Ordering::AcqRel),
-            "ingestion runtime already started"
+            !self.closed.load(Ordering::Acquire),
+            "ingestion runtime has shut down"
         );
         let mut pending = self
             .pending
             .lock()
             .map_err(|e| anyhow::anyhow!("ingestion registry poisoned: {e}"))?;
-        let contexts = std::mem::take(&mut *pending);
+        let (contexts, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
+            .into_iter()
+            .partition(|context| wanted(context));
+        *pending = others;
         drop(pending);
-        let pool = create_native_pool(&contexts, self.budget.limit());
-        let (queues, consumers, queue_kib) = match pool {
-            Ok(pool) => pool,
+        let running = handle.is_some();
+        if running && contexts.is_empty() {
+            return Ok(());
+        }
+        let mut contexts = contexts;
+        let group = match build_native_group(&mut contexts) {
+            Ok((queues, consumers)) => NativeGroup {
+                contexts,
+                queues,
+                consumers,
+            },
             Err(error) => {
-                *self.pending.lock().map_err(|poison| {
-                    anyhow::anyhow!("ingestion registry poisoned during startup rollback: {poison}")
-                })? = contexts;
-                self.started.store(false, Ordering::Release);
+                self.pending
+                    .lock()
+                    .map_err(|poison| {
+                        anyhow::anyhow!(
+                            "ingestion registry poisoned during activation rollback: {poison}"
+                        )
+                    })?
+                    .extend(contexts);
                 return Err(error);
             }
         };
         tracing::info!(
-            consumer_count = consumers.len(),
-            partition_queue_count = queues.len(),
-            per_queue_kib = queue_kib,
-            nominal_queue_bytes = queue_kib * 1024 * queues.len(),
-            baseline = self.baseline.bytes(),
+            consumer_count = group.consumers.len(),
+            partition_queue_count = group.queues.len(),
+            per_queue_kib = NATIVE_QUEUE_KIB,
+            baseline = self.baseline_bytes()?,
             completion = self.completion.as_slice().len(),
             processing_lanes = 1,
             persistence_lanes = 1,
-            "ingestion pool ready; native broker/in-flight/decompression and decoder scratch remain unmanaged"
+            "ingestion sources activated; native broker/in-flight/decompression and decoder scratch remain unmanaged"
         );
-        self.per_queue_kib.store(queue_kib, Ordering::Release);
-        self.active_consumers
-            .store(consumers.len(), Ordering::Release);
-        self.active_partition_queues
-            .store(queues.len(), Ordering::Release);
-        let anchor = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            IngestionTask::dispatch(contexts, queues, consumers, &anchor).await;
-            drop(anchor);
-        });
-        *self
-            .handle
+        if running {
+            self.incoming
+                .send(group)
+                .map_err(|_| anyhow::anyhow!("ingestion dispatcher has stopped"))?;
+            return Ok(());
+        }
+        let receiver = self
+            .incoming_rx
             .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion handle poisoned: {e}"))? = Some(handle);
+            .map_err(|e| anyhow::anyhow!("ingestion receiver poisoned: {e}"))?
+            .take()
+            .context("ingestion dispatcher already consumed its channel")?;
+        let anchor = Arc::clone(self);
+        *handle = Some(tokio::spawn(async move {
+            IngestionTask::dispatch(group, receiver, &anchor).await;
+            drop(anchor);
+        }));
+        drop(handle);
         Ok(())
     }
+}
+
+/// Native sources handed to the dispatcher together: one consumer per replay
+/// source in the group, one split queue per partition.
+struct NativeGroup {
+    contexts: Vec<LoopContext>,
+    queues: NativeQueues,
+    consumers: Vec<Arc<StreamConsumer>>,
 }
 
 type NativeQueues = Vec<
@@ -548,32 +780,34 @@ type NativeQueues = Vec<
 >;
 type NativeConsumers = Vec<Option<Arc<StreamConsumer>>>;
 
-fn create_native_pool(
-    contexts: &[LoopContext],
-    cap: usize,
-) -> Result<(NativeQueues, NativeConsumers, usize)> {
-    let queue_kib = nominal_queue_kib(cap, contexts.len())?;
-    let mut consumers: Vec<Option<Arc<StreamConsumer>>> = Vec::new();
+/// Create one consumer per replay source among `contexts` and split one
+/// partition queue per context. Every queue has the same fixed size, admitted
+/// when its partition registered.
+fn build_native_group(
+    contexts: &mut [LoopContext],
+) -> Result<(NativeQueues, Vec<Arc<StreamConsumer>>)> {
+    let mut consumers: Vec<Arc<StreamConsumer>> = Vec::new();
     let mut queues = Vec::new();
     consumers.try_reserve_exact(contexts.len())?;
     queues.try_reserve_exact(contexts.len())?;
     queues.resize_with(contexts.len(), || None);
-    for ctx in contexts {
-        if contexts
+    for index in 0..contexts.len() {
+        if contexts[..index]
             .iter()
-            .take_while(|other| !std::ptr::eq(*other, ctx))
-            .any(|other| same_replay_source(&other.config, &ctx.config))
+            .any(|other| same_replay_source(&other.config, &contexts[index].config))
         {
             continue;
         }
+        let config = contexts[index].config.clone();
         let consumer: StreamConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &ctx.config.kafka_brokers)
-            .set("group.id", &ctx.config.group_id)
+            .set("bootstrap.servers", &config.kafka_brokers)
+            .set("group.id", &config.group_id)
             .set("enable.auto.commit", "false")
             .set("enable.auto.offset.store", "false")
             .set("auto.offset.reset", "earliest")
+            .set("allow.auto.create.topics", "false")
             .set("queued.min.messages", "1")
-            .set("queued.max.messages.kbytes", queue_kib.to_string())
+            .set("queued.max.messages.kbytes", NATIVE_QUEUE_KIB.to_string())
             .set("fetch.message.max.bytes", "1048576")
             .set("fetch.max.bytes", "1048576")
             .set("fetch.wait.max.ms", "100")
@@ -583,33 +817,35 @@ fn create_native_pool(
         let mut assignment = TopicPartitionList::new();
         for partition in contexts
             .iter()
-            .filter(|other| same_replay_source(&other.config, &ctx.config))
+            .filter(|other| same_replay_source(&other.config, &config))
         {
             assignment.add_partition_offset(
-                &ctx.config.topic,
+                &config.topic,
                 partition.partition,
                 Offset::Offset(partition.mutable_segment.start_offset()),
             )?;
         }
         consumer.assign(&assignment)?;
         consumer.pause(&assignment)?;
-        for (index, partition) in contexts
-            .iter()
+        for (position, partition) in contexts
+            .iter_mut()
             .enumerate()
-            .filter(|(_, other)| same_replay_source(&other.config, &ctx.config))
+            .filter(|(_, other)| same_replay_source(&other.config, &config))
         {
             let queue = consumer
-                .split_partition_queue(&ctx.config.topic, partition.partition)
+                .split_partition_queue(&config.topic, partition.partition)
                 .context("failed to split Kafka partition queue")?;
-            queues[index] = Some((Arc::clone(&consumer), queue));
+            queues[position] = Some((Arc::clone(&consumer), queue));
+            partition.consumer_slot = consumers.len();
         }
-        consumers.push(Some(consumer));
+        consumers.push(consumer);
     }
-    Ok((queues, consumers, queue_kib))
+    Ok((queues, consumers))
 }
 
-/// Drop every split queue and the last `StreamConsumer` owner for a stopped
-/// replay source before returning its partition shutdown barriers.
+/// Drop every split queue of a stopped source and, once all queues of a
+/// consumer are stopped, the consumer itself, before announcing the stop.
+/// Returns the number of native queue bytes released.
 fn release_stopped_sources(
     contexts: &[LoopContext],
     stopped: &[bool],
@@ -624,33 +860,64 @@ fn release_stopped_sources(
             queues[index].take();
         }
     }
-    for (source, ctx) in contexts
-        .iter()
-        .enumerate()
-        .filter(|(index, ctx)| {
-            !contexts[..*index]
-                .iter()
-                .any(|previous| same_replay_source(&previous.config, &ctx.config))
-        })
-        .map(|(_, ctx)| ctx)
-        .enumerate()
-    {
-        if contexts
+    for (slot, consumer) in consumers.iter_mut().enumerate() {
+        if consumer.is_none() {
+            continue;
+        }
+        let mut members = contexts
             .iter()
             .zip(stopped)
-            .filter(|(other, _)| same_replay_source(&other.config, &ctx.config))
-            .all(|(_, stopped)| *stopped)
+            .filter(|(ctx, _)| ctx.consumer_slot == slot);
+        // The sources are marked completed when they are retired, after their
+        // admission is returned.
+        if members.all(|(_, stopped)| *stopped)
+            && let Some(consumer) = consumer.take()
         {
-            if let Some(consumer) = consumers[source].take() {
-                tokio::task::block_in_place(|| drop(consumer));
-            }
-            for other in contexts
-                .iter()
-                .filter(|other| same_replay_source(&other.config, &ctx.config))
-            {
-                other.completed.store(true, Ordering::Release);
-            }
+            tokio::task::block_in_place(|| drop(consumer));
         }
+    }
+}
+
+/// Remove sources whose consumer was released and that are stopped, returning
+/// their admission to the runtime. `contexts`, `queues` and `stopped` always have
+/// one entry per source, so one flag list indexes all three; trailing released
+/// consumer slots are dropped and the others are reused by later consumers.
+fn retire_released_sources(
+    runtime: &IngestionRuntime,
+    contexts: &mut Vec<LoopContext>,
+    queues: &mut NativeQueues,
+    stopped: &mut Vec<bool>,
+    consumers: &mut NativeConsumers,
+) {
+    let retired: Vec<bool> = contexts
+        .iter()
+        .zip(stopped.iter())
+        .map(|(ctx, stopped)| *stopped && consumers[ctx.consumer_slot].is_none())
+        .collect();
+    if retired.iter().any(|retired| *retired) {
+        let mut index = 0;
+        contexts.retain(|ctx| {
+            let keep = !retired[index];
+            index += 1;
+            if !keep {
+                runtime.release_partition(ctx);
+            }
+            keep
+        });
+        let mut index = 0;
+        queues.retain(|_| {
+            index += 1;
+            !retired[index - 1]
+        });
+        let mut index = 0;
+        stopped.retain(|_| {
+            index += 1;
+            !retired[index - 1]
+        });
+    }
+    // Every source of a released consumer was retired above.
+    while consumers.last().is_some_and(Option::is_none) {
+        consumers.pop();
     }
 }
 
@@ -681,22 +948,6 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
         && a.group_id == b.group_id
 }
 
-fn nominal_queue_kib(cap: usize, partitions: usize) -> Result<usize> {
-    if partitions == 0 {
-        return Ok(1);
-    }
-    let nominal = (64 * 1024 * 1024_usize).min(cap / 4);
-    let denominator = partitions
-        .checked_mul(1024)
-        .context("partition queue count overflow")?;
-    let per_queue = (nominal / denominator).min(1024);
-    anyhow::ensure!(
-        per_queue > 0,
-        "partition queues exceed nominal native queue allowance {nominal}"
-    );
-    Ok(per_queue)
-}
-
 /// A streaming ingestion task for a single Kafka partition.
 ///
 /// Created via [`IngestionTask::start`], which registers this partition in the
@@ -708,7 +959,6 @@ pub struct IngestionTask {
     manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     stats: Arc<IngestionStats>,
-    handle: Option<JoinHandle<()>>,
     completed: Arc<AtomicBool>,
 }
 
@@ -741,6 +991,7 @@ impl IngestionTask {
         memory_pressure: Arc<AtomicU8>,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
         iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
+        shutdown: &Arc<AtomicBool>,
         runtime: &Arc<IngestionRuntime>,
     ) -> Result<Self> {
         // Retain the generation selected when this task was created. A queued
@@ -753,7 +1004,7 @@ impl IngestionTask {
             .table_uuid()
             .to_owned();
 
-        let shutdown = runtime.source_shutdown(&config)?;
+        let shutdown = Arc::clone(shutdown);
         let stats = Arc::new(IngestionStats::new());
         stats
             .durable_offset
@@ -784,9 +1035,9 @@ impl IngestionTask {
             manual_flush_requested: Arc::clone(&manual_flush_requested),
             shutdown: Arc::clone(&shutdown),
             completed: Arc::clone(&completed),
-            fixed_startup_bytes: runtime.baseline.bytes()
-                + runtime.source_baseline_bytes
-                + runtime.completion.as_slice().len(),
+            fixed_bytes_at_admission: 0,
+            admitted_source_baseline: 0,
+            consumer_slot: 0,
             stats: Arc::clone(&stats),
             config,
             native_uuid,
@@ -811,7 +1062,6 @@ impl IngestionTask {
             manual_flush_requested,
             shutdown,
             stats,
-            handle: None,
             completed,
         })
     }
@@ -822,12 +1072,9 @@ impl IngestionTask {
         self.shutdown.store(true, Ordering::Release);
     }
 
-    pub async fn shutdown(&mut self) -> Result<()> {
+    pub async fn shutdown(&self) -> Result<()> {
         self.shutdown.store(true, Ordering::Relaxed);
 
-        if let Some(handle) = self.handle.take() {
-            handle.await.context("ingestion task panicked")?;
-        }
         while !self.completed.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -886,22 +1133,45 @@ impl IngestionTask {
     /// Exactly one native record and one decode/append/persistence lane are
     /// outstanding. The cursor advances after one record, including hot queues.
     async fn dispatch(
-        contexts: Vec<LoopContext>,
-        mut queues: Vec<
-            Option<(
-                Arc<StreamConsumer>,
-                StreamPartitionQueue<DefaultConsumerContext>,
-            )>,
-        >,
-        mut consumers: Vec<Option<Arc<StreamConsumer>>>,
+        first: NativeGroup,
+        mut incoming: tokio::sync::mpsc::UnboundedReceiver<NativeGroup>,
         runtime: &IngestionRuntime,
     ) {
-        let mut stopped = vec![false; contexts.len()];
+        let mut contexts: Vec<LoopContext> = Vec::new();
+        let mut queues: NativeQueues = Vec::new();
+        let mut consumers: NativeConsumers = Vec::new();
+        let mut stopped: Vec<bool> = Vec::new();
         let probe = ReceiverProbe::new();
-        Self::drain_startup_main(&contexts, &queues, &consumers, &mut stopped, &probe).await;
+        Self::admit_group(
+            first,
+            &mut contexts,
+            &mut queues,
+            &mut consumers,
+            &mut stopped,
+            &probe,
+        )
+        .await;
 
         loop {
+            while let Ok(group) = incoming.try_recv() {
+                Self::admit_group(
+                    group,
+                    &mut contexts,
+                    &mut queues,
+                    &mut consumers,
+                    &mut stopped,
+                    &probe,
+                )
+                .await;
+            }
             release_stopped_sources(&contexts, &stopped, &mut queues, &mut consumers);
+            retire_released_sources(
+                runtime,
+                &mut contexts,
+                &mut queues,
+                &mut stopped,
+                &mut consumers,
+            );
             runtime
                 .active_consumers
                 .store(consumers.iter().flatten().count(), Ordering::Release);
@@ -909,79 +1179,31 @@ impl IngestionTask {
                 .active_partition_queues
                 .store(queues.iter().flatten().count(), Ordering::Release);
             if stopped.iter().all(|value| *value) {
-                break;
+                if runtime.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                // Nothing to serve: wait for a new source or for shutdown
+                // instead of sweeping.
+                tokio::select! {
+                    group = incoming.recv() => match group {
+                        Some(group) => {
+                            Self::admit_group(
+                                group,
+                                &mut contexts,
+                                &mut queues,
+                                &mut consumers,
+                                &mut stopped,
+                                &probe,
+                            )
+                            .await;
+                        }
+                        None => break,
+                    },
+                    () = runtime.closed_signal.notified() => {}
+                }
+                continue;
             }
-            let mut processed_data = false;
-            for index in 0..contexts.len() {
-                if stopped[index] {
-                    continue;
-                }
-                let ctx = &contexts[index];
-                let Some((consumer, queue)) = &queues[index] else {
-                    continue;
-                };
-                if !Self::service_partition(&contexts, index, consumer, &mut stopped).await {
-                    continue;
-                }
-                // Main queues can retain records fetched before partition splitting.
-                // Serve one control delivery before this partition without retaining
-                // an extra application queue or borrowed message.
-                match Self::service_main_queue(
-                    &contexts,
-                    consumer,
-                    &queues,
-                    &mut stopped,
-                    &probe,
-                    false,
-                )
-                .await
-                {
-                    Probe::Empty => {}
-                    Probe::Ready(()) => {
-                        processed_data = true;
-                        continue;
-                    }
-                    Probe::Retry => continue,
-                }
-                if stopped[index] {
-                    continue;
-                }
-                let record = match probe.poll(queue.recv()) {
-                    Probe::Ready(Ok(record)) => record,
-                    Probe::Ready(Err(KafkaError::PartitionEOF(_)))
-                    | Probe::Empty
-                    | Probe::Retry => continue,
-                    Probe::Ready(Err(error)) => {
-                        Self::update_health(ctx, |h| h.error = Some(error.to_string()));
-                        continue;
-                    }
-                };
-                processed_data = true;
-                let offset = record.offset();
-                ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-                Self::update_health(ctx, |h| h.latest_offset = Some(offset));
-                Self::process_delivered_record(
-                    &contexts,
-                    index,
-                    consumer,
-                    &mut stopped,
-                    record.payload().unwrap_or_default(),
-                    offset,
-                )
-                .await;
-                drop(record);
-                if stopped[index] {
-                    Self::pause(ctx, consumer, true);
-                    continue;
-                }
-                Self::pause(ctx, consumer, false);
-                if Self::flush_due(ctx)
-                    && let Err(error) = Self::try_flush_segment(ctx).await
-                {
-                    Self::fail(ctx, "persistence_failed", &error);
-                    stop_table(&contexts, &mut stopped, &ctx.config.table_name);
-                }
-            }
+            let processed_data = Self::sweep(&contexts, &queues, &mut stopped, &probe).await;
             polling::finish_sweep(processed_data).await;
         }
         // Await real native queue/consumer destruction before announcing stop.
@@ -990,6 +1212,119 @@ impl IngestionTask {
         for ctx in contexts {
             ctx.completed.store(true, Ordering::Release);
         }
+    }
+
+    /// One round-robin pass over every live partition, serving at most one
+    /// record from each. Returns whether any data was processed.
+    async fn sweep(
+        contexts: &[LoopContext],
+        queues: &NativeQueues,
+        stopped: &mut [bool],
+        probe: &ReceiverProbe,
+    ) -> bool {
+        let mut processed_data = false;
+        for index in 0..contexts.len() {
+            if stopped[index] {
+                continue;
+            }
+            let ctx = &contexts[index];
+            let Some((consumer, queue)) = &queues[index] else {
+                continue;
+            };
+            if !Self::service_partition(contexts, index, consumer, stopped).await {
+                continue;
+            }
+            // Main queues can retain records fetched before partition splitting.
+            // Serve one control delivery before this partition without retaining
+            // an extra application queue or borrowed message.
+            match Self::service_main_queue(contexts, consumer, queues, stopped, probe, false).await
+            {
+                Probe::Empty => {}
+                Probe::Ready(()) => {
+                    processed_data = true;
+                    continue;
+                }
+                Probe::Retry => continue,
+            }
+            if stopped[index] {
+                continue;
+            }
+            let record = match probe.poll(queue.recv()) {
+                Probe::Ready(Ok(record)) => record,
+                Probe::Ready(Err(KafkaError::PartitionEOF(_))) | Probe::Empty | Probe::Retry => {
+                    continue;
+                }
+                Probe::Ready(Err(error)) => {
+                    Self::update_health(ctx, |h| h.error = Some(error.to_string()));
+                    continue;
+                }
+            };
+            processed_data = true;
+            let offset = record.offset();
+            ctx.stats.source_offset.store(offset, Ordering::Relaxed);
+            Self::update_health(ctx, |h| h.latest_offset = Some(offset));
+            Self::process_delivered_record(
+                contexts,
+                index,
+                consumer,
+                stopped,
+                record.payload().unwrap_or_default(),
+                offset,
+            )
+            .await;
+            drop(record);
+            if stopped[index] {
+                Self::pause(ctx, consumer, true);
+                continue;
+            }
+            Self::pause(ctx, consumer, false);
+            if Self::flush_due(ctx)
+                && let Err(error) = Self::try_flush_segment(ctx).await
+            {
+                Self::fail(ctx, "persistence_failed", &error);
+                stop_table(contexts, stopped, &ctx.config.table_name);
+            }
+        }
+        processed_data
+    }
+
+    /// Take over a freshly activated group: serve its pre-split main-queue
+    /// records first, then add its partitions to the sweep.
+    async fn admit_group(
+        group: NativeGroup,
+        contexts: &mut Vec<LoopContext>,
+        queues: &mut NativeQueues,
+        consumers: &mut NativeConsumers,
+        stopped: &mut Vec<bool>,
+        probe: &ReceiverProbe,
+    ) {
+        let NativeGroup {
+            contexts: new_contexts,
+            queues: new_queues,
+            consumers: new_consumers,
+        } = group;
+        // Each new consumer takes a free slot, or a new one.
+        let slots: Vec<usize> = new_consumers
+            .into_iter()
+            .map(|consumer| {
+                if let Some(slot) = consumers.iter().position(Option::is_none) {
+                    consumers[slot] = Some(consumer);
+                    slot
+                } else {
+                    consumers.push(Some(consumer));
+                    consumers.len() - 1
+                }
+            })
+            .collect();
+        for mut ctx in new_contexts {
+            ctx.consumer_slot = slots[ctx.consumer_slot];
+            contexts.push(ctx);
+            stopped.push(false);
+        }
+        queues.extend(new_queues);
+        let new_group: NativeConsumers =
+            slots.iter().map(|slot| consumers[*slot].clone()).collect();
+        Self::drain_startup_main(contexts, queues, &new_group, stopped, probe).await;
     }
 
     async fn drain_startup_main(
@@ -1401,7 +1736,7 @@ impl IngestionTask {
         let required = ctx
             .mutable_segment
             .required_append_peak(&batch)?
-            .checked_add(ctx.fixed_startup_bytes)
+            .checked_add(ctx.fixed_bytes_at_admission)
             .context("record input/capture/startup peak overflow")?;
         if let Some(budget) = ctx.mutable_segment.ingestion_budget()?
             && required > budget.limit()
