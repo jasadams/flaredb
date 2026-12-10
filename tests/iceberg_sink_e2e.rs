@@ -108,6 +108,7 @@ async fn seal_commits_iceberg_snapshot_with_offset_watermark() {
     let segment_id = "events__p0__o4242";
     let schema = events_schema();
     let batches = [events_batch()];
+    common::ensure_iceberg_table(&sink, "events", &events_schema()).await;
 
     // ── Commit the sealed segment. ───────────────────────────────────────────
     let snapshot_id = sink
@@ -163,6 +164,7 @@ async fn seal_iceberg_commit_is_idempotent() {
     let segment_id = "events__p0__o100";
     let schema = events_schema();
     let batches = [events_batch()];
+    common::ensure_iceberg_table(&sink, "events", &events_schema()).await;
 
     let first = sink
         .commit_segment(commit(&schema, &batches, segment_id, &watermark))
@@ -214,6 +216,7 @@ async fn committed_segment_survives_sink_restart() {
     let batches = [events_batch()];
 
     let sink = env.open_sink().await;
+    common::ensure_iceberg_table(&sink, "events", &events_schema()).await;
     let snapshot_id = sink
         .commit_segment(commit(&schema, &batches, segment_id, &watermark))
         .await
@@ -268,6 +271,7 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
     let data_dir = tempfile::tempdir().expect("tmp");
     let segment_id = "events__p0__o100";
     let watermark = OffsetWatermark::new("events", vec![(0, 100)]);
+    common::ensure_iceberg_table(&sink, "events", &events_schema()).await;
 
     let meta = seal_segment(
         &sink,

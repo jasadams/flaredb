@@ -147,6 +147,7 @@ async fn seal_single_copy(
     cfg: Option<&StarTreeConfig>,
 ) -> SegmentMetadata {
     let watermark = OffsetWatermark::new("events", vec![(0, 100)]);
+    common::ensure_iceberg_table(sink, "events", &events_schema()).await;
     seal_segment(
         sink,
         SealInput {
