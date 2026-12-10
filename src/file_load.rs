@@ -118,6 +118,17 @@ pub async fn load_file(
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
         .validate_schema(table_name, &schema)?;
 
+    // A table being streamed into has one seal at a time: this load's Iceberg
+    // commit and publication are ordered against every flush of the table.
+    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
+        &registries.providers,
+        table_name,
+    );
+    let _seal = match &provider {
+        Some(provider) => Some(provider.seal_lock().lock_owned().await),
+        None => None,
+    };
+
     // A new table is registered in memory first: the seal needs its native
     // generation, which the sink fences after a drop of an earlier table of the
     // same name. Nothing is saved until the seal succeeded.
@@ -136,17 +147,6 @@ pub async fn load_file(
             .with_context(|| format!("table '{table_name}' vanished during load"))?;
         drop(cat);
         (previous, uuid)
-    };
-
-    // A table being streamed into has one seal at a time: this load's Iceberg
-    // commit and publication are ordered against every flush of the table.
-    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
-        &registries.providers,
-        table_name,
-    );
-    let _seal = match &provider {
-        Some(provider) => Some(provider.seal_lock().lock_owned().await),
-        None => None,
     };
 
     let sealed = seal_loaded(
@@ -226,11 +226,27 @@ async fn publish_loaded(
             .await?;
         publish_loaded_upsert(target, &upsert, segment, &pk_batches)?;
     } else {
-        let mut cat = target
-            .catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        save_loaded_membership(&mut cat, table_name, previous, segment)?;
+        // A table being streamed into publishes through its provider, so the
+        // new segment is visible at once instead of at the next flush.
+        let _publication = target
+            .provider
+            .map(|provider| {
+                provider
+                    .publication_fence()
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("publication fence poisoned during load: {e}"))
+            })
+            .transpose()?;
+        {
+            let mut cat = target
+                .catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            save_loaded_membership(&mut cat, table_name, previous, segment)?;
+        }
+        if let Some(provider) = target.provider {
+            provider.refresh_immutable_from_catalog_unfenced(target.catalog, table_name)?;
+        }
     }
     Ok(())
 }

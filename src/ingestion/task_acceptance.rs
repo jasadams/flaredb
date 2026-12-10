@@ -1209,10 +1209,14 @@ async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
         !load.is_finished(),
         "the load must wait for the flush that holds the seal lock"
     );
-    assert_eq!(
-        committed_offset(&source.sink, "people", 0).await,
-        None,
-        "the load has not committed while the flush is in flight"
+    assert!(
+        source
+            .sink
+            .capture_committed_snapshot("people")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is committed while the flush is in flight and the load waits"
     );
     barrier.release.add_permits(1);
     flush.await.unwrap().unwrap();
@@ -1229,6 +1233,98 @@ async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
     assert_eq!(
         restarted_rows(dir.path(), &source.sink, "people").await,
         ["k,US,2"]
+    );
+}
+
+/// A time-due or emergency flush never waits for the table's seal lock: the
+/// processing lane serves every table of the node, so a `.load` holding the lock
+/// must not stop another table's admission. The flush stays due and runs once the
+/// load releases the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "people",
+        &[0],
+        None,
+        false,
+        true,
+    );
+    let ctx = runtime.pending.lock().unwrap().remove(0);
+    IngestionTask::process_record(&ctx, br#"{"city":"k","country":"US","population":1}"#, 0)
+        .unwrap();
+    let load = source.provider.seal_lock().lock_owned().await;
+    let deferred = tokio::time::timeout(
+        Duration::from_secs(5),
+        IngestionTask::try_flush_segment(&ctx),
+    )
+    .await
+    .expect("the flush must not wait for the lock")
+    .unwrap();
+    assert!(!deferred, "a busy seal lock defers the flush");
+    assert_eq!(ctx.mutable_segment.num_rows(), 1, "the rows stay buffered");
+    drop(load);
+    assert!(IngestionTask::try_flush_segment(&ctx).await.unwrap());
+    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.stats.durable_offset(), 0);
+}
+
+/// An append-only load into a table that is being streamed into is visible
+/// through the live provider at once, with no flush and no manual refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_only_load_is_visible_through_the_live_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "events",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let registries = crate::file_load::LoadRegistries {
+        bitmaps: Arc::clone(&source.bitmaps),
+        ..Default::default()
+    };
+    crate::ingestion::mutable_table_provider::register_table_provider(
+        &registries.providers,
+        "events",
+        Arc::clone(&source.provider),
+    )
+    .unwrap();
+    let query = SessionContext::new();
+    query
+        .register_table("events", source.provider.clone())
+        .unwrap();
+    assert!(city_rows(&query, "SELECT * FROM events").await.is_empty());
+    let file = dir.path().join("load.csv");
+    write_load_file(&file, &[("a", 1), ("b", 2)]);
+    crate::file_load::load_file(
+        &catalog,
+        dir.path(),
+        &file,
+        "events",
+        &source.sink,
+        &registries,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        city_rows(&query, "SELECT * FROM events ORDER BY city").await,
+        ["a,US,1", "b,US,2"]
     );
 }
 

@@ -976,7 +976,7 @@ impl IngestionTask {
                 }
                 Self::pause(ctx, consumer, false);
                 if Self::flush_due(ctx)
-                    && let Err(error) = Self::flush_segment(ctx).await
+                    && let Err(error) = Self::try_flush_segment(ctx).await
                 {
                     Self::fail(ctx, "persistence_failed", &error);
                     stop_table(&contexts, &mut stopped, &ctx.config.table_name);
@@ -1081,7 +1081,7 @@ impl IngestionTask {
                 )
                 .await;
                 if Self::flush_due(ctx)
-                    && let Err(error) = Self::flush_segment(ctx).await
+                    && let Err(error) = Self::try_flush_segment(ctx).await
                 {
                     Self::fail(ctx, "persistence_failed", &error);
                     stop_table(contexts, stopped, &ctx.config.table_name);
@@ -1138,7 +1138,7 @@ impl IngestionTask {
             Self::pause(ctx, consumer, true);
             Self::update_health(ctx, |h| "node_emergency".clone_into(&mut h.status));
             if ctx.mutable_segment.num_rows() > 0
-                && let Err(error) = Self::flush_segment(ctx).await
+                && let Err(error) = Self::try_flush_segment(ctx).await
             {
                 Self::fail(ctx, "persistence_failed", &error);
                 stop_table(contexts, stopped, &ctx.config.table_name);
@@ -1149,7 +1149,7 @@ impl IngestionTask {
         Self::pause(ctx, consumer, false);
         // Time-triggered drain must not depend on another Kafka record.
         if Self::flush_due(ctx)
-            && let Err(error) = Self::flush_segment(ctx).await
+            && let Err(error) = Self::try_flush_segment(ctx).await
         {
             Self::fail(ctx, "persistence_failed", &error);
             stop_table(contexts, stopped, &ctx.config.table_name);
@@ -1583,10 +1583,29 @@ impl IngestionTask {
 
     /// Freeze the mutable segment, flush to Parquet, update the catalog, and
     /// write the offset checkpoint.
+    /// Flush, waiting for the table's seal lock. Used where the flush must
+    /// happen now: a manual flush and shutdown.
     async fn flush_segment(ctx: &LoopContext) -> Result<()> {
         // One seal at a time per table, with `.load`: from the capture through
         // publication, so the Iceberg commit order is the publication order.
         let _seal = ctx.table_provider.seal_lock().lock_owned().await;
+        Self::flush_segment_locked(ctx).await
+    }
+
+    /// Flush if the table's seal lock is free; `Ok(false)` when a `.load` (or
+    /// another partition's flush) holds it. The processing lane serves every table
+    /// of the node, so it must not wait: the flush stays due and the next service
+    /// tick tries again.
+    async fn try_flush_segment(ctx: &LoopContext) -> Result<bool> {
+        let Ok(_seal) = ctx.table_provider.seal_lock().try_lock_owned() else {
+            return Ok(false);
+        };
+        Self::flush_segment_locked(ctx).await?;
+        Ok(true)
+    }
+
+    /// The caller holds the table's seal lock.
+    async fn flush_segment_locked(ctx: &LoopContext) -> Result<()> {
         // Capture estimated bytes before drop_flushed zeroes the counter.
         let estimated_bytes = ctx.mutable_segment.estimated_bytes();
 
