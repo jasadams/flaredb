@@ -361,6 +361,7 @@ mod lifetime_drop_tests {
         pause: std::sync::atomic::AtomicBool,
         lose_response: std::sync::atomic::AtomicBool,
         fail_before_drop: std::sync::atomic::AtomicBool,
+        recreate_after_lost_response: std::sync::atomic::AtomicBool,
         drops: std::sync::atomic::AtomicUsize,
         entered: tokio::sync::Notify,
         resume: tokio::sync::Notify,
@@ -460,8 +461,23 @@ mod lifetime_drop_tests {
                     "DROP refused before any change",
                 ));
             }
+            let before = self.inner.load_table(table).await?;
             self.inner.drop_table(table).await?;
             if self.lose_response.swap(false, SeqCst) {
+                if self.recreate_after_lost_response.swap(false, SeqCst) {
+                    // Another client creates the name again before the caller
+                    // looks at the outcome.
+                    self.inner
+                        .create_table(
+                            &table.namespace,
+                            iceberg::TableCreation::builder()
+                                .name(table.name.clone())
+                                .schema(before.metadata().current_schema().as_ref().clone())
+                                .properties(before.metadata().properties().clone())
+                                .build(),
+                        )
+                        .await?;
+                }
                 return Err(iceberg::Error::new(
                     iceberg::ErrorKind::Unexpected,
                     "DROP response lost after authoritative success",
@@ -511,6 +527,7 @@ mod lifetime_drop_tests {
             pause: false.into(),
             lose_response: false.into(),
             fail_before_drop: false.into(),
+            recreate_after_lost_response: false.into(),
             drops: 0.into(),
             entered: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
@@ -859,6 +876,76 @@ mod lifetime_drop_tests {
         let still = sink.load_owned_table("hot").await?;
         assert_eq!(still.metadata().uuid(), recreated.metadata().uuid());
         assert_eq!(fault.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// The response of a DROP that succeeded is lost and another client creates the
+    /// name again before the caller checks: the table now there is not the one that
+    /// was dropped, so the DROP rolls forward (nothing is restored, the dropped
+    /// generation stays fenced, the new table is untouched).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_drop_response_followed_by_a_recreation_rolls_forward() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (native, _plain_sink) = fixture(root.path()).await?;
+        let (sink, fault, uuid) = owned_fixture(root.path(), &native).await?;
+        fault
+            .lose_response
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fault
+            .recreate_after_lost_response
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            handle_drop(
+                &native,
+                root.path(),
+                "hot",
+                None,
+                &sink,
+                &rust_olap::health::new_recovery_registry()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            native.read().unwrap().get_table("hot").is_none(),
+            "the dropped table leaves memory"
+        );
+        assert!(
+            !root.path().join("tables/hot/hot-marker").exists(),
+            "the dropped generation's files are not restored"
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("reader-pending-drops"))?.count(),
+            1,
+            "the descriptor stays for the restart"
+        );
+        assert!(
+            sink.catalog()
+                .table_exists(&iceberg::TableIdent::new(
+                    sink.namespace().clone(),
+                    "hot".into()
+                ))
+                .await?,
+            "the recreated table is untouched"
+        );
+        // A seal of the dropped generation is still refused.
+        let csv = root.path().join("old.csv");
+        std::fs::write(&csv, "id\n7\n")?;
+        let (schema, batches) = rust_olap::segment::read_source_batches(&csv, None).await?;
+        let sealed = rust_olap::file_load::seal_loaded(
+            &sink,
+            rust_olap::file_load::LoadedSegment {
+                batches,
+                table_name: "hot",
+                data_dir: root.path(),
+                schema,
+                indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+                native_uuid: Some(&uuid),
+                write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            },
+        )
+        .await;
+        assert!(sealed.is_err(), "the old generation stays fenced");
         Ok(())
     }
 

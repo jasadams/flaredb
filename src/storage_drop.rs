@@ -180,11 +180,19 @@ pub async fn drop_table(
             })?;
         }
         if let Err(error) = runtime.block_on(finish_shared(&sink, &pending)) {
-            let ident = iceberg::TableIdent::new(sink.namespace().clone(), name.clone());
-            if matches!(
-                runtime.block_on(sink.catalog().table_exists(&ident)),
-                Ok(true)
-            ) {
+            // Nothing was dropped only if the very table this DROP targeted is
+            // still in Iceberg: a table of the name with another UUID was created
+            // after a drop whose response was lost.
+            let still_there = runtime.block_on(async {
+                let ident = iceberg::TableIdent::new(sink.namespace().clone(), name.clone());
+                if !sink.catalog().table_exists(&ident).await? {
+                    return Ok::<_, anyhow::Error>(false);
+                }
+                let current = sink.load_owned_table(&name).await?;
+                Ok(pending.owned_uuid.as_deref()
+                    == Some(current.metadata().uuid().to_string().as_str()))
+            });
+            if matches!(still_there, Ok(true)) {
                 // The table is certainly still in Iceberg: nothing was dropped.
                 if archive.try_exists()? {
                     crate::file_lifetime::with_local_mutation(|| {
