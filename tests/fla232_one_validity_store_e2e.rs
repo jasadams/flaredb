@@ -17,8 +17,13 @@ use rust_olap::catalog::Catalog;
 use rust_olap::committed_recovery::{RecoveryTargets, recover_committed_tables};
 use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::managed_query::ManagedQuery;
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::query_path::{QueryPath, extract_query_path};
+use rust_olap::table_provider::SegmentTable;
 use rust_olap::upsert::{PkIndexRegistry, UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
@@ -106,10 +111,10 @@ async fn start(data_dir: &Path) -> Server {
 
 /// One managed query: the rows it returns and the query path it planned.
 async fn managed(
-    server: &Server,
+    ctx: &datafusion::prelude::SessionContext,
     sql: &str,
 ) -> (Vec<String>, rust_olap::query_path::QueryPathInfo) {
-    let query = ManagedQuery::begin(&server.ctx, None).await.unwrap();
+    let query = ManagedQuery::begin(ctx, None).await.unwrap();
     let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
     let path = extract_query_path(&plan);
     let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
@@ -134,18 +139,22 @@ async fn managed(
     (rows, path)
 }
 
-async fn assert_winners(server: &Server, expected: &[&str]) {
-    let (rows, _) = managed(server, "SELECT * FROM accounts ORDER BY id").await;
+async fn assert_winners(
+    ctx: &datafusion::prelude::SessionContext,
+    expected: &[&str],
+    total_segments: usize,
+) {
+    let (rows, _) = managed(ctx, "SELECT * FROM accounts ORDER BY id").await;
     assert_eq!(rows, expected, "SELECT * excludes replaced rows");
-    let (count, path) = managed(server, "SELECT COUNT(*) FROM accounts").await;
+    let (count, path) = managed(ctx, "SELECT COUNT(*) FROM accounts").await;
     assert_eq!(count, [expected.len().to_string()]);
     assert_eq!(
         path.path,
         QueryPath::SegmentQuery,
         "upsert COUNT(*) takes the SegmentQuery path: {path:?}"
     );
-    assert_eq!(path.total_segments, 3, "{path:?}");
-    let (filtered, _) = managed(server, "SELECT * FROM accounts WHERE id >= 4 ORDER BY id").await;
+    assert_eq!(path.total_segments, total_segments, "{path:?}");
+    let (filtered, _) = managed(ctx, "SELECT * FROM accounts WHERE id >= 4 ORDER BY id").await;
     let from_four: Vec<&str> = expected
         .iter()
         .copied()
@@ -155,6 +164,51 @@ async fn assert_winners(server: &Server, expected: &[&str]) {
         filtered, from_four,
         "a filtered scan excludes replaced rows"
     );
+}
+
+/// The production session with the table's `MutableTableProvider` override
+/// registered as `recovery.rs` wires it: sharing the key index and the validity
+/// registry, over the live mutable segment.
+fn live_session(
+    server: &Server,
+    mutable: &Arc<MutableSegment>,
+) -> datafusion::prelude::SessionContext {
+    let list = Arc::new(RwLock::new(vec![Arc::clone(mutable)]));
+    let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(std::collections::HashMap::from(
+        [("accounts".to_owned(), Arc::clone(&list))],
+    )));
+    let data_dir = server.catalog.read().unwrap().data_dir().to_path_buf();
+    let (ctx, _inverted, providers) = common::create_test_session_with_bitmaps(
+        &server.catalog,
+        &data_dir,
+        None,
+        Some(registry),
+        None,
+        Arc::clone(&server.sink),
+        Arc::clone(&server.bitmaps),
+    );
+    let cache = Arc::new(ParquetMetadataCache::new(0));
+    let provider = Arc::new(
+        MutableTableProvider::new(
+            schema(),
+            Arc::new(SegmentTable::new(schema(), Vec::new(), Arc::clone(&cache))),
+            list,
+            cache,
+        )
+        .unwrap()
+        .with_upsert_registry(Arc::clone(&server.pk))
+        .with_bitmap_registry(Arc::clone(&server.bitmaps)),
+    );
+    provider
+        .refresh_immutable_from_catalog(&server.catalog, "accounts")
+        .unwrap();
+    ctx.register_table(
+        "public.accounts",
+        Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .unwrap();
+    register_table_provider(&providers, "accounts", provider).unwrap();
+    ctx
 }
 
 /// Every segment directory holds exactly the files the seal wrote (none), and no
@@ -235,7 +289,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
 
     // Streamed rows only, after the startup step.
     let server = start(&data_dir).await;
-    let (rows, _) = managed(&server, "SELECT * FROM accounts ORDER BY id").await;
+    let (rows, _) = managed(&server.ctx, "SELECT * FROM accounts ORDER BY id").await;
     assert_eq!(rows, ["1,a1", "2,b2", "3,b3", "4,a4"]);
 
     // `.load` overwrites keys 1 and 4 and holds key 5 twice: the later row wins.
@@ -256,8 +310,27 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     .unwrap();
     assert_eq!(loaded, 4);
     let winners = ["1,l1", "2,b2", "3,b3", "4,l4", "5,d5"];
-    assert_winners(&server, &winners).await;
+    assert_winners(&server.ctx, &winners, 3).await;
     assert_only_expected_files(&data_dir);
+
+    // The mutable tier: key 2 arrives again (superseding the sealed row of the
+    // second segment) and key 6 is new. The superseded sealed row is invalidated
+    // in the registry, as the ingestion task does when the row is admitted.
+    let mutable = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 30));
+    mutable.append(batch(&[(2, "m2"), (6, "m6")]), 30).unwrap();
+    let second = server
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("accounts")
+        .unwrap()
+        .segments()[1]
+        .id
+        .clone();
+    rust_olap::bitmap_registry::invalidate_row(&server.bitmaps, "accounts", &second, 0).unwrap();
+    let live = live_session(&server, &mutable);
+    let with_mutable = ["1,l1", "2,m2", "3,b3", "4,l4", "5,d5", "6,m6"];
+    assert_winners(&live, &with_mutable, 4).await;
 
     // A later streamed key still finds the loaded row in the key index.
     assert_eq!(
@@ -265,8 +338,24 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
         5
     );
 
+    // The mutable rows are sealed, as the next flush does; the restart rebuilds the
+    // registry from Iceberg and the sealed rows win in commit order.
+    let sealed = seal_with(
+        &server.sink,
+        SealSpec::new(
+            &data_dir,
+            "accounts",
+            schema(),
+            vec![batch(&[(2, "m2"), (6, "m6")])],
+            0,
+            30,
+        ),
+    )
+    .await;
+    drop(live);
     drop(server);
+    drop(sealed);
     let restarted = start(&data_dir).await;
-    assert_winners(&restarted, &winners).await;
+    assert_winners(&restarted.ctx, &with_mutable, 4).await;
     assert_only_expected_files(&data_dir);
 }
