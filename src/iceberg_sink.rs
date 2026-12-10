@@ -13,8 +13,8 @@
 //! catalog-driven, plus the deterministic segment id (the **idempotency key**)
 //! and the schema id.
 //!
-//! This is **additive** (Phase 3): the local `catalog.json` remains the source of
-//! truth for reads; Iceberg is a parallel, interoperable record. The sink never
+//! Iceberg is the record of every seal: the in-memory catalog is rebuilt from it at
+//! start. The sink never
 //! gates ingestion liveness — a commit failure is the caller's to retry /
 //! reconcile, never a seal blocker.
 //!
@@ -871,9 +871,12 @@ impl IcebergSink {
     /// A table's declared schema and its settings, as its Iceberg table holds them.
     ///
     /// # Errors
-    /// The table does not exist or its metadata cannot be decoded.
+    /// The table does not exist, its metadata cannot be decoded, or the reader
+    /// policy it advertises is not the one this server started with (a policy
+    /// cannot be hot edited; roll it out in coordination).
     pub async fn table_definition(&self, table: &str) -> Result<(SchemaRef, TableSettings)> {
         let loaded = self.load_required_table(table).await?;
+
         // The Iceberg field ids are Iceberg's bookkeeping, not part of the
         // table's runtime schema.
         let declared = declared_arrow_schema(&loaded)?;
@@ -882,6 +885,12 @@ impl IcebergSink {
             .iter()
             .map(|field| Arc::new(field.as_ref().clone().with_metadata(HashMap::new())))
             .collect();
+        anyhow::ensure!(
+            crate::read_lifetime::ReaderPolicy::from_properties(loaded.metadata().properties())?
+                == self.reader_policy,
+            "reader policy of table '{table}' differs from the startup policy; \
+             it cannot be hot edited, use coordinated rollout"
+        );
         Ok((
             Arc::new(ArrowSchema::new(fields)),
             TableSettings::from_properties(table, loaded.metadata().properties())?,
@@ -1248,7 +1257,7 @@ impl IcebergSink {
     }
 
     /// The table's Arrow schema, derived from its current Iceberg schema — what a
-    /// reader registers the table with (no local `catalog.json` needed).
+    /// reader registers the table with (no local state needed).
     pub async fn table_arrow_schema(&self, table: &str) -> Option<SchemaRef> {
         let tbl = self
             .catalog
@@ -1974,19 +1983,12 @@ mod tests {
     }
 
     fn seg(id: &str) -> crate::catalog::SegmentMetadata {
-        use chrono::{TimeZone as _, Utc};
         crate::catalog::SegmentMetadata {
             id: id.to_owned(),
             row_count: 100,
             size_bytes: 1000,
-            created_at: Utc.with_ymd_and_hms(2026, 6, 22, 0, 0, 0).unwrap(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: format!("file:///warehouse/{id}.parquet"),
+            indexes: Default::default(),
         }
     }
 

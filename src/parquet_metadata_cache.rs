@@ -2496,7 +2496,7 @@ mod versioned_footer_tests {
                 None,
                 None,
                 None,
-                Some(format!("s3://page-index-fixture/{}", actual.location)),
+                format!("s3://page-index-fixture/{}", actual.location),
                 actual.size,
             )
             .with_column_cache(Arc::clone(decoded))

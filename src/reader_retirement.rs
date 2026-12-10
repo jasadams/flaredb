@@ -1053,7 +1053,6 @@ pub fn collect_writer_roots<F>(
 where
     F: FnMut(&str) -> Result<()>,
 {
-    catalog.ensure_publication_ready()?;
     let observer = {
         let gates = GATES
             .get_or_init(Default::default)
@@ -1132,7 +1131,6 @@ impl RetirementAuthority for NativeRetirementAuthority {
         root: &RetirementRoot,
         catalog: &crate::catalog::Catalog,
     ) -> Result<AuthorityObservation> {
-        catalog.ensure_publication_ready()?;
         let mut observation = AuthorityObservation {
             table_uuid: root.table_uuid.clone(),
             authority: self.data_dir.to_string_lossy().into_owned(),
@@ -1151,7 +1149,7 @@ impl RetirementAuthority for NativeRetirementAuthority {
                 let current_directory = self.data_dir.join("tables").join(name).join(&segment.id);
                 if root.objects.iter().any(|object| {
                     if object.starts_with("s3://") {
-                        segment.parquet_location.as_deref() == Some(object.as_str())
+                        segment.parquet_location == *object
                     } else {
                         current_directory.starts_with(Path::new(object))
                     }
@@ -1171,7 +1169,7 @@ impl RetirementAuthority for NativeRetirementAuthority {
                 observation.current = true;
             }
             for segment in table.segments() {
-                if segment.parquet_location.as_deref() == Some(root.identity.as_str()) {
+                if segment.parquet_location == root.identity {
                     observation.current = true;
                 }
                 let segment_dir = self.data_dir.join("tables").join(name).join(&segment.id);

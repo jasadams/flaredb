@@ -78,9 +78,6 @@ pub struct ParquetSegment {
     has_star_tree_file: bool,
     /// Prepared COUNT(column) capabilities, without retaining an index outside its LRU budget.
     prepared_star_counts: Arc<RwLock<Option<PreparedColumnCounts>>>,
-    /// Whether a data.parquet file exists on disk at construction time.
-    /// Cached to avoid a filesystem stat syscall on every query.
-    has_parquet_file: bool,
     /// Validity bitmap for upsert tables. Protected by `RwLock` for
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
@@ -91,12 +88,9 @@ pub struct ParquetSegment {
     /// Row count from the catalog metadata. Used by the metadata-only
     /// `COUNT(*)` path to avoid touching the star-tree or Parquet files.
     catalog_row_count: usize,
-    /// S3/object-store URL for the Parquet file, when stored remotely.
-    ///
-    /// `None` means the file is on local disk at the canonical path
-    /// `segment_dir/data.parquet`. When `Some`, `has_parquet_file` is always
-    /// `false` (no local file exists) and queries go through the S3 path.
-    parquet_location: Option<String>,
+    /// Where the committed Parquet file is: an `s3://` URL (queries go through
+    /// the object-store path) or a local path.
+    parquet_location: String,
     /// Size of the Parquet file in bytes, from the catalog metadata.
     ///
     /// Local readers use the actual filesystem size captured at construction;
@@ -159,7 +153,6 @@ impl std::fmt::Debug for ParquetSegment {
             .field("star_tree_config", &self.star_tree_config)
             .field("indexes", &self.indexes)
             .field("has_star_tree_file", &self.has_star_tree_file)
-            .field("has_parquet_file", &self.has_parquet_file)
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .field("catalog_row_count", &self.catalog_row_count)
             .field("parquet_location", &self.parquet_location)
@@ -187,28 +180,24 @@ impl std::fmt::Debug for ParquetSegment {
 /// Where a segment's Parquet file is, classified once from its catalog
 /// `parquet_location`.
 enum DataLocation {
-    /// `{segment_dir}/data.parquet` (no recorded location).
-    SegmentDir,
-    /// A local file elsewhere: the Iceberg data file of a seal into a local
-    /// warehouse.
+    /// A local file: the Iceberg data file of a seal into a local warehouse.
     Local(PathBuf),
     /// An object-store URL (`s3://…`).
     Remote,
 }
 
 impl DataLocation {
-    fn of(parquet_location: Option<&str>) -> Self {
-        match parquet_location {
-            None => Self::SegmentDir,
-            Some(url) if url.starts_with("s3://") => Self::Remote,
-            Some(path) => Self::Local(PathBuf::from(path)),
+    fn of(parquet_location: &str) -> Self {
+        if parquet_location.starts_with("s3://") {
+            Self::Remote
+        } else {
+            Self::Local(PathBuf::from(parquet_location))
         }
     }
 
     /// The file on local disk, if the data is local.
-    fn local_path(&self, segment_dir: &Path) -> Option<PathBuf> {
+    fn local_path(&self) -> Option<PathBuf> {
         match self {
-            Self::SegmentDir => Some(segment_dir.join("data.parquet")),
             Self::Local(path) => Some(path.clone()),
             Self::Remote => None,
         }
@@ -236,7 +225,6 @@ impl ParquetSegment {
         });
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
-        let has_parquet_file = segment_dir.join("data.parquet").exists();
 
         // For the non-cache (test/eager) path, create unbounded caches
         // so indexes are loaded lazily on first query.
@@ -250,6 +238,10 @@ impl ParquetSegment {
         let range_cache = Some(Arc::new(RangeIndexCache::new(usize::MAX)));
 
         let column_stats = SegmentIndexes::load_column_stats(&segment_dir);
+        let parquet_location = segment_dir
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned();
 
         let indexes = SegmentIndexes::new(
             segment_dir.clone(),
@@ -263,11 +255,8 @@ impl ParquetSegment {
         // For local segments, derive size from the filesystem. For S3 segments
         // there is no local file so we cannot stat it here; callers that need
         // the size must pass it through `with_index_cache` instead.
-        let parquet_size_bytes_cached = if has_parquet_file {
-            std::fs::metadata(segment_dir.join("data.parquet")).map_or(0, |m| m.len())
-        } else {
-            0
-        };
+        let parquet_size_bytes_cached =
+            std::fs::metadata(segment_dir.join("data.parquet")).map_or(0, |m| m.len());
 
         Self {
             segment_dir,
@@ -281,11 +270,10 @@ impl ParquetSegment {
             indexes,
             has_star_tree_file,
             prepared_star_counts: Arc::new(RwLock::new(None)),
-            has_parquet_file,
             valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
             index_validity_source: None,
             catalog_row_count,
-            parquet_location: None,
+            parquet_location,
             parquet_size_bytes_cached,
             catalog_size_bytes: parquet_size_bytes_cached,
             object_store_config: None,
@@ -320,6 +308,10 @@ impl ParquetSegment {
         bloom_cache: Option<Arc<BloomFilterCache>>,
         range_cache: Option<Arc<RangeIndexCache>>,
     ) -> Self {
+        let parquet_location = segment_dir
+            .join("data.parquet")
+            .to_string_lossy()
+            .into_owned();
         Self::with_index_cache_and_location(
             segment_dir,
             schema,
@@ -330,7 +322,7 @@ impl ParquetSegment {
             inverted_cache,
             bloom_cache,
             range_cache,
-            None,
+            parquet_location,
             0,
         )
     }
@@ -338,10 +330,8 @@ impl ParquetSegment {
     /// Like [`with_index_cache`] but also accepts a remote Parquet location
     /// and the file size from the catalog (needed for S3-backed segments).
     ///
-    /// `parquet_location` is an explicit remote URL or committed local path;
-    /// `None` selects the segment directory's local Parquet file. `size_bytes` is used directly for S3 segments
-    /// (where `std::fs::metadata` would fail); for local segments it is
-    /// ignored and the filesystem is consulted instead.
+    /// `parquet_location` is the committed data file: an `s3://` URL or a local
+    /// path. `size_bytes` is the committed file's size.
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
@@ -357,29 +347,19 @@ impl ParquetSegment {
         inverted_cache: Option<Arc<InvertedIndexCache>>,
         bloom_cache: Option<Arc<BloomFilterCache>>,
         range_cache: Option<Arc<RangeIndexCache>>,
-        parquet_location: Option<String>,
+        parquet_location: String,
         size_bytes: u64,
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-        let location = DataLocation::of(parquet_location.as_deref());
-        let local_generation = location.local_path(&segment_dir).map(|path| {
+        let location = DataLocation::of(&parquet_location);
+        let local_generation = location.local_path().map(|path| {
             crate::file_lifetime::local_generation(&path)
                 .map_err(|error| Arc::<str>::from(error.to_string()))
         });
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
-        // Remote segments have no local Parquet file.
-        let has_parquet_file =
-            parquet_location.is_none() && segment_dir.join("data.parquet").exists();
-
-        let parquet_size_bytes_cached = if parquet_location.is_some() {
-            // Use catalog-recorded size — no local file to stat.
-            size_bytes
-        } else if has_parquet_file {
-            std::fs::metadata(segment_dir.join("data.parquet")).map_or(size_bytes, |m| m.len())
-        } else {
-            0
-        };
+        // The committed file's recorded size; there may be no local file to stat.
+        let parquet_size_bytes_cached = size_bytes;
 
         // A segment sealed into a local warehouse has its data file there, not in
         // the segment directory; its statistics and bloom filters come from it.
@@ -387,9 +367,7 @@ impl ParquetSegment {
             DataLocation::Local(path) => {
                 SegmentIndexes::load_column_stats_from_file(path, schema.as_ref())
             }
-            DataLocation::SegmentDir | DataLocation::Remote => {
-                SegmentIndexes::load_column_stats(&segment_dir)
-            }
+            DataLocation::Remote => SegmentIndexes::load_column_stats(&segment_dir),
         };
 
         let mut indexes = SegmentIndexes::new(
@@ -423,7 +401,6 @@ impl ParquetSegment {
             indexes,
             has_star_tree_file,
             prepared_star_counts: Arc::new(RwLock::new(None)),
-            has_parquet_file,
             valid_doc_ids,
             index_validity_source: None,
             catalog_row_count,
@@ -462,7 +439,7 @@ impl ParquetSegment {
         )
     }
 
-    /// Must be called when `parquet_location` is `Some` so that
+    /// Must be called when `parquet_location` is remote so that
     /// `query_via_scan_async` can register the S3 object store on the
     /// ephemeral `SessionContext` it creates.
     #[must_use]
@@ -524,21 +501,17 @@ impl ParquetSegment {
         table_name: &str,
     ) -> Self {
         let table: Arc<str> = Arc::from(table_name);
-        let binding = match (
-            DataLocation::of(self.parquet_location.as_deref()),
-            &self.parquet_location,
-        ) {
-            (DataLocation::Local(data_file), _) => crate::index_catalog::DataBinding::local_file(
+        let binding = match DataLocation::of(&self.parquet_location) {
+            DataLocation::Local(data_file) => crate::index_catalog::DataBinding::local_file(
                 table,
                 self.segment_dir.clone(),
                 data_file,
             ),
-            (DataLocation::Remote, Some(url)) => crate::index_catalog::DataBinding::object(
+            DataLocation::Remote => crate::index_catalog::DataBinding::object(
                 table,
                 self.segment_dir.clone(),
-                Arc::from(url.as_str()),
+                Arc::from(self.parquet_location.as_str()),
             ),
-            _ => crate::index_catalog::DataBinding::local(table, self.segment_dir.clone()),
         };
         self.indexes = self.indexes.with_catalog(catalog, binding);
         self
@@ -595,10 +568,7 @@ impl ParquetSegment {
         let lease = if let Some(lease) = &self.admission_lease {
             Some(Arc::clone(lease))
         } else if matches!(self.local_generation, Some(Ok(_))) {
-            let path = self
-                .parquet_location
-                .as_ref()
-                .map_or_else(|| self.segment_dir.join("data.parquet"), PathBuf::from);
+            let path = PathBuf::from(&self.parquet_location);
             Some(crate::file_lifetime::acquire_local(&path)?)
         } else {
             None
@@ -677,10 +647,7 @@ impl ParquetSegment {
         if !raw.columns.is_empty() {
             let binding_matches = crate::file_lifetime::with_local_mutation(|| {
                 let raw_matches = raw.lease.as_ref().is_none_or(|lease| {
-                    let path = self
-                        .parquet_location
-                        .as_ref()
-                        .map_or_else(|| self.segment_dir.join("data.parquet"), PathBuf::from);
+                    let path = PathBuf::from(&self.parquet_location);
                     crate::file_lifetime::local_generation(&path)
                         .is_ok_and(|generation| lease.generation() == Some(generation.as_str()))
                 });
@@ -899,7 +866,7 @@ impl ParquetSegment {
                 .admission_lease
                 .as_ref()
                 .and_then(|lease| lease.path())
-                .map_or_else(|| self.segment_dir.join("data.parquet"), Path::to_path_buf);
+                .map_or_else(|| PathBuf::from(&self.parquet_location), Path::to_path_buf);
             let store: Arc<dyn object_store::ObjectStore> =
                 Arc::new(object_store::local::LocalFileSystem::new());
             let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &self.lifetime {
@@ -973,7 +940,6 @@ impl ParquetSegment {
     ) -> Self {
         if let Some(generation) = lease.generation() {
             self.local_generation = Some(Ok(generation.to_owned()));
-            self.has_parquet_file = true;
             if let Some(path) = lease.path()
                 && let Ok(metadata) = std::fs::metadata(path)
             {
@@ -1036,34 +1002,24 @@ impl ParquetSegment {
             .and_then(|filter| filter.bitmap())
     }
 
-    pub(crate) fn matches_catalog_file(
-        &self,
-        row_count: usize,
-        size: u64,
-        location: Option<&str>,
-    ) -> bool {
+    pub(crate) fn matches_catalog_file(&self, row_count: usize, size: u64, location: &str) -> bool {
         self.catalog_row_count == row_count
             && self.catalog_size_bytes == size
-            && self.parquet_location.as_deref() == location
+            && self.parquet_location == location
     }
 
     pub(crate) fn matches_published_catalog_file(
         &self,
         row_count: usize,
         size: u64,
-        location: Option<&str>,
+        location: &str,
     ) -> bool {
         self.matches_catalog_file(row_count, size, location)
-            && (location.is_some_and(|location| location.starts_with("s3://"))
+            && (location.starts_with("s3://")
                 || self.local_generation.as_ref().is_some_and(|expected| {
                     expected.as_ref().is_ok_and(|expected| {
-                        crate::file_lifetime::local_generation(
-                            &location.map_or_else(
-                                || self.segment_dir.join("data.parquet"),
-                                PathBuf::from,
-                            ),
-                        )
-                        .is_ok_and(|current| current == *expected)
+                        crate::file_lifetime::local_generation(&PathBuf::from(location))
+                            .is_ok_and(|current| current == *expected)
                     })
                 }))
     }
@@ -1263,29 +1219,12 @@ impl Segment for ParquetSegment {
         if let Some(lease) = &self.admission_lease {
             return lease.path().map(|path| path.to_string_lossy().into_owned());
         }
-        // Remote segment: return the S3 URL string.
-        // Local segment: return the absolute path string (or None if no file).
-        self.parquet_location.as_ref().map_or_else(
-            || {
-                if self.has_parquet_file {
-                    self.segment_dir
-                        .join("data.parquet")
-                        .to_str()
-                        .map(str::to_owned)
-                } else {
-                    None
-                }
-            },
-            |url| Some(url.clone()),
-        )
+        // The S3 URL of a remote segment, the path of a local one.
+        Some(self.parquet_location.clone())
     }
 
     fn parquet_size_bytes(&self) -> Option<u64> {
-        if self.parquet_location.is_some() || self.has_parquet_file {
-            Some(self.parquet_size_bytes_cached)
-        } else {
-            None
-        }
+        Some(self.parquet_size_bytes_cached)
     }
 
     fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
@@ -1417,10 +1356,10 @@ impl ParquetSegment {
         }
 
         let s3 = match (
-            self.parquet_location.as_deref(),
+            self.parquet_location.as_str(),
             self.object_store_config.as_deref(),
         ) {
-            (Some(url), Some(cfg)) => (url, cfg),
+            (url, Some(cfg)) => (url, cfg),
             // Local segment without construction-time stats, or an S3 segment
             // missing its object-store config. Neither can derive stats from a
             // footer here; leave the pre-filter disabled rather than guessing.
@@ -1447,8 +1386,8 @@ impl ParquetSegment {
         predicates: &[crate::segment_query::EqualityPredicate],
     ) -> Result<()> {
         self.check_lifetime()?;
-        let (Some(url), Some(cfg)) = (
-            self.parquet_location.as_deref(),
+        let (url, Some(cfg)) = (
+            self.parquet_location.as_str(),
             self.object_store_config.as_deref(),
         ) else {
             return Ok(());
@@ -1961,7 +1900,7 @@ mod tests {
             None,
             None,
             None,
-            Some(physical.to_string_lossy().into_owned()),
+            physical.to_string_lossy().into_owned(),
             std::fs::metadata(&physical).unwrap().len(),
         );
         let lease = crate::file_lifetime::acquire_local_snapshot(&physical, |lease| {
@@ -3139,7 +3078,7 @@ mod tests {
             None,
             None,
             None,
-            Some(s3_url.clone()),
+            s3_url.clone(),
             file_size,
         )
         .with_object_store_config(Arc::clone(&config));
@@ -3895,7 +3834,7 @@ mod tests {
             None,
             None,
             None,
-            Some(meta.parquet_location.clone().expect("sealed data file")),
+            meta.parquet_location.clone(),
             meta.size_bytes,
         );
 
@@ -3967,7 +3906,7 @@ mod tests {
             None,
             None,
             None,
-            Some(meta.parquet_location.clone().expect("sealed data file")),
+            meta.parquet_location.clone(),
             meta.size_bytes,
         );
 
@@ -4091,7 +4030,7 @@ mod tests {
             None,
             None,
             None,
-            Some(meta_a.parquet_location.clone().expect("sealed data file")),
+            meta_a.parquet_location.clone(),
             meta_a.size_bytes,
         );
 

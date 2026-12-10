@@ -342,7 +342,7 @@ impl MutableTableProvider {
                     segment.matches_published_catalog_file(
                         candidate.row_count,
                         candidate.size_bytes,
-                        candidate.parquet_location.as_deref(),
+                        candidate.parquet_location.as_str(),
                     )
                 });
             if !valid {
@@ -654,10 +654,7 @@ impl MutableTableProvider {
                 );
                 // S3-backed segments need the store config so the scan path can
                 // stream them (otherwise they resolve to a removed local file).
-                let ps = if parquet_location
-                    .as_deref()
-                    .is_some_and(|location| location.starts_with("s3://"))
-                {
+                let ps = if parquet_location.starts_with("s3://") {
                     if let Some(ref osc) = self.object_store_config {
                         ps.with_object_store_config(Arc::clone(osc))
                     } else {

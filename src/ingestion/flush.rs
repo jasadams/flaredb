@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::SchemaRef;
 
 use crate::catalog::SegmentMetadata;
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
+use crate::index_state::{IndexRecord, IndexState, SegmentIndexes};
 use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
@@ -143,32 +143,26 @@ pub async fn seal_segment(
             segment_dir.display()
         )
     })?;
-    let sidecars = build_sidecars(merged, indexes, segment_dir).await?;
+    let built = build_sidecars(merged, indexes, segment_dir.clone()).await?;
+    // The record names the committed file the indexes were built over, so a
+    // restart can tell they still describe it. A segment with no index has
+    // nothing to record.
+    if built != SegmentIndexes::default() {
+        IndexRecord {
+            parquet_location: data_file.url.clone(),
+            row_count,
+            indexes: built.clone(),
+        }
+        .write(&segment_dir)?;
+    }
 
     Ok(Some(SegmentMetadata {
         id: segment_id,
         row_count,
         size_bytes: data_file.size_bytes,
-        created_at: Utc::now(),
-        index_config_hash: sidecars.star_tree_hash,
-        index_size_bytes: sidecars.star_tree_size,
-        indexed_at: sidecars.star_tree_size.map(|_| Utc::now()),
-        inverted_index_hash: sidecars.inverted_hash,
-        bloom_filter_hash: write_config
-            .bloom_filter_columns
-            .filter(|columns| !columns.is_empty())
-            .map(crate::catalog::compute_bloom_filter_hash),
-        range_index_hash: sidecars.range_hash,
-        parquet_location: Some(data_file.url),
+        parquet_location: data_file.url,
+        indexes: built,
     }))
-}
-
-/// What [`build_sidecars`] built, as the hashes and size the catalog records.
-struct Sidecars {
-    star_tree_hash: Option<String>,
-    star_tree_size: Option<u64>,
-    inverted_hash: Option<String>,
-    range_hash: Option<String>,
 }
 
 /// Build the star-tree, inverted and range sidecars from the in-memory batch on
@@ -177,7 +171,7 @@ async fn build_sidecars(
     merged: RecordBatch,
     indexes: SealIndexConfig<'_>,
     segment_dir: PathBuf,
-) -> Result<Sidecars> {
+) -> Result<SegmentIndexes> {
     let star_tree = indexes.star_tree.cloned();
     let inverted = indexes
         .inverted_index_columns
@@ -188,8 +182,8 @@ async fn build_sidecars(
         .filter(|columns| !columns.is_empty())
         .map(<[String]>::to_vec);
 
-    tokio::task::spawn_blocking(move || -> Result<Sidecars> {
-        let (star_tree_hash, star_tree_size) = match &star_tree {
+    tokio::task::spawn_blocking(move || -> Result<SegmentIndexes> {
+        let star_tree = match &star_tree {
             Some(config) => {
                 let index = StarTreeBuilder::build(std::slice::from_ref(&merged), config)
                     .context("failed to build star-tree index during seal")?;
@@ -216,11 +210,11 @@ async fn build_sidecars(
                         )
                     })?
                     .len();
-                (Some(config.config_hash()), Some(size))
+                Some(IndexState::built_now(config.config_hash(), Some(size)))
             }
-            None => (None, None),
+            None => None,
         };
-        let inverted_hash = match &inverted {
+        let inverted_state = match &inverted {
             Some(columns) => {
                 inverted_index::build_and_write(
                     &segment_dir,
@@ -228,11 +222,14 @@ async fn build_sidecars(
                     columns,
                 )
                 .context("inverted index build failed during seal")?;
-                Some(crate::catalog::compute_inverted_index_hash(columns))
+                Some(IndexState::built_now(
+                    crate::catalog::compute_inverted_index_hash(columns),
+                    None,
+                ))
             }
             None => None,
         };
-        let range_hash = match &range {
+        let range_state = match &range {
             Some(columns) => {
                 build_range_indexes_from_batches(
                     std::slice::from_ref(&merged),
@@ -240,15 +237,17 @@ async fn build_sidecars(
                     columns,
                 )
                 .context("range index build failed during seal")?;
-                Some(crate::catalog::compute_range_index_hash(columns))
+                Some(IndexState::built_now(
+                    crate::catalog::compute_range_index_hash(columns),
+                    None,
+                ))
             }
             None => None,
         };
-        Ok(Sidecars {
-            star_tree_hash,
-            star_tree_size,
-            inverted_hash,
-            range_hash,
+        Ok(SegmentIndexes {
+            star_tree,
+            inverted: inverted_state,
+            range: range_state,
         })
     })
     .await
@@ -372,6 +371,7 @@ mod tests {
 
     use super::*;
     use crate::catalog::BloomFilterColumnConfig;
+    use crate::index_state::IndexKind;
     use crate::test_utils::{SealSpec, file_catalog_sink, seal_plain, seal_with};
 
     /// (id: Int64, name: Utf8, score: Float64).
@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(meta.id, "events__p0__o10", "deterministic segment id");
         assert_eq!(meta.row_count, 5);
         assert!(meta.size_bytes > 0);
-        let location = meta.parquet_location.as_deref().expect("data file URL");
+        let location = meta.parquet_location.as_str();
         assert_eq!(read_ids(location).len(), 5);
         let files = sink.committed_data_files("events").await.unwrap();
         assert_eq!(files.len(), 1);
@@ -505,10 +505,7 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(
-            read_ids(meta.parquet_location.as_deref().unwrap()),
-            [1, 3, 5]
-        );
+        assert_eq!(read_ids(meta.parquet_location.as_str()), [1, 3, 5]);
     }
 
     #[tokio::test]
@@ -545,19 +542,20 @@ mod tests {
         .await;
 
         assert_eq!(
-            meta.inverted_index_hash,
-            Some(crate::catalog::compute_inverted_index_hash(&inverted)),
+            meta.indexes.config_hash(IndexKind::Inverted),
+            Some(crate::catalog::compute_inverted_index_hash(&inverted).as_str()),
             "recovery rebuilds on every restart without it (FLA-122)"
         );
         assert_eq!(
-            meta.bloom_filter_hash,
-            Some(crate::catalog::compute_bloom_filter_hash(&bloom))
-        );
-        assert_eq!(
-            meta.range_index_hash,
-            Some(crate::catalog::compute_range_index_hash(&range))
+            meta.indexes.config_hash(IndexKind::Range),
+            Some(crate::catalog::compute_range_index_hash(&range).as_str())
         );
         let dir = data.path().join("tables/events").join(&meta.id);
+        // The state is recorded beside the index files, naming the committed file.
+        let record = IndexRecord::read(&dir).unwrap().expect("index record");
+        assert_eq!(record.indexes, meta.indexes);
+        assert_eq!(record.parquet_location, meta.parquet_location);
+        assert_eq!(record.row_count, meta.row_count);
         assert!(dir.join(inverted_index::INVERTED_INDEX_FILENAME).exists());
         let mut file = std::fs::File::open(dir.join("range_id.idx")).expect("range index");
         let bitmap = crate::range_bitmap::RangeBitmap::deserialize(&mut file).unwrap();
@@ -597,9 +595,9 @@ mod tests {
         let dir = data.path().join("tables/events").join(&meta.id);
         assert!(dir.join(STAR_TREE_INDEX_FILENAME).exists());
         assert!(!dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp")).exists());
-        assert_eq!(meta.index_config_hash, Some(config.config_hash()));
-        assert!(meta.index_size_bytes.is_some_and(|size| size > 0));
-        assert!(meta.indexed_at.is_some());
+        let built = meta.indexes.star_tree.as_ref().expect("star-tree state");
+        assert_eq!(built.config_hash, config.config_hash());
+        assert!(built.size_bytes.is_some_and(|size| size > 0));
     }
 
     #[tokio::test]

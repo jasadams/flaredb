@@ -335,7 +335,6 @@ impl OlapSchema {
             .catalog
             .read()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-        catalog.ensure_publication_ready()?;
         let Some(mut table) = catalog.get_table(name).cloned() else {
             return Ok(None);
         };
@@ -387,15 +386,7 @@ impl OlapSchema {
             .table
             .segments()
             .iter()
-            .filter_map(|segment| {
-                segment.local_parquet_path(
-                    &capture
-                        .data_dir
-                        .join("tables")
-                        .join(capture.name)
-                        .join(&segment.id),
-                )
-            })
+            .filter_map(crate::catalog::SegmentMetadata::local_parquet_path)
             .collect();
         let (_, view) = crate::file_lifetime::acquire_local_snapshots(&paths, |leases| {
             capture.lifetime.check()?;
@@ -732,10 +723,6 @@ impl OlapSchema {
             .catalog
             .read()
             .map_err(|e| DataFusionError::Internal(format!("catalog lock poisoned: {e}")))?;
-
-        catalog
-            .ensure_publication_ready()
-            .map_err(|error| DataFusionError::External(error.into()))?;
         let Some(table_meta) = catalog.get_table(name) else {
             return Ok(None);
         };
@@ -769,7 +756,7 @@ impl OlapSchema {
                 // scan excludes dead rows even for a bare `SELECT *`.
                 let valid_doc_ids = self.validity_bitmap(name, &seg.id);
                 let ps = ParquetSegment::with_index_cache_and_location(
-                    seg_dir.clone(),
+                    seg_dir,
                     Arc::clone(&schema),
                     None,
                     valid_doc_ids,
@@ -783,11 +770,7 @@ impl OlapSchema {
                 );
                 // S3-backed segments need the store config so the scan path can
                 // fetch the Parquet into the read-through cache.
-                let ps = if seg
-                    .parquet_location
-                    .as_deref()
-                    .is_some_and(|location| location.starts_with("s3://"))
-                {
+                let ps = if seg.parquet_location.starts_with("s3://") {
                     if let Some(ref osc) = self.object_store_config {
                         ps.with_object_store_config(Arc::clone(osc))
                     } else {
@@ -797,7 +780,7 @@ impl OlapSchema {
                     ps
                 };
                 let ps = if let Some(lease) = seg
-                    .local_parquet_path(&seg_dir)
+                    .local_parquet_path()
                     .as_ref()
                     .and_then(|path| self.admission_leases.get(path))
                 {
@@ -840,7 +823,6 @@ mod tests {
     use crate::health::RecoveryStatus;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
     use crate::parquet_metadata_cache::ParquetMetadataCache;
-    use chrono::{TimeZone, Utc};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::prelude::SessionContext;
     use std::path::PathBuf;
@@ -875,14 +857,8 @@ mod tests {
             id: id.to_owned(),
             row_count: 1000,
             size_bytes: 50_000,
-            created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: format!("/data/tables/t/{id}/data.parquet"),
+            indexes: Default::default(),
         }
     }
 
@@ -1055,7 +1031,7 @@ mod tests {
         let bound = view.provider.downcast_ref::<BoundNativeProvider>().unwrap();
         assert!(Arc::ptr_eq(&bound.lifetime, &token));
         let mut replacement = metadata.clone();
-        replacement.parquet_location = Some("s3://new-generation/items/data.parquet".into());
+        replacement.parquet_location = "s3://new-generation/items/data.parquet".into();
         {
             let mut catalog = native.catalog.write().unwrap();
             catalog.remove_segment("items", &metadata.id).unwrap();

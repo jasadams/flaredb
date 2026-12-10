@@ -986,7 +986,7 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(location),
+                location,
                 size,
             )
             .with_object_store_config(config);
@@ -1029,7 +1029,7 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(format!("s3://{}/{key}", config.bucket)),
+                format!("s3://{}/{key}", config.bucket),
                 size,
             )
             .with_object_store_config(Arc::clone(config))

@@ -415,12 +415,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Everything a restart knows of a table with no catalog file: the tables and
-    /// settings Iceberg holds.
+    /// Everything a restart knows of a table: the tables and settings Iceberg holds.
     async fn restart(dir: &Path) -> (Arc<RwLock<Catalog>>, IcebergSink) {
-        if dir.join("catalog.json").exists() {
-            std::fs::remove_file(dir.join("catalog.json")).unwrap();
-        }
         let sink = sink(dir).await;
         let catalog = Arc::new(RwLock::new(Catalog::new(dir)));
         let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)

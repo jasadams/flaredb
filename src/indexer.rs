@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use anyhow::Context;
-use chrono::Utc;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
+use crate::index_state::{IndexKind, IndexState};
 use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
@@ -306,7 +306,6 @@ struct IndexSource {
 impl IndexSource {
     fn capture(
         catalog: &RwLock<Catalog>,
-        directory: &Path,
         job: &IndexJob,
         remote_authority: Option<&str>,
     ) -> anyhow::Result<Self> {
@@ -323,17 +322,14 @@ impl IndexSource {
             .find(|segment| segment.id == job.segment_id)
             .context("index segment missing")?
             .clone();
-        let lease = if let Some(path) = segment.local_parquet_path(directory) {
+        let lease = if let Some(path) = segment.local_parquet_path() {
             crate::file_lifetime::acquire_local(&path)?
         } else {
-            let location = segment
-                .parquet_location
-                .as_deref()
-                .context("remote identity missing")?;
             let authority =
                 remote_authority.context("remote index job requires storage authority")?;
             crate::file_lifetime::acquire_remote(&crate::file_lifetime::scoped_remote_key(
-                authority, location,
+                authority,
+                &segment.parquet_location,
             ))?
         };
         drop(cat);
@@ -347,7 +343,6 @@ impl IndexSource {
     fn matches(
         &self,
         table: &crate::catalog::TableMetadata,
-        directory: &Path,
         job: &IndexJob,
     ) -> anyhow::Result<bool> {
         if table.table_uuid() != self.table.table_uuid()
@@ -369,7 +364,7 @@ impl IndexSource {
         if segment.parquet_location != self.segment.parquet_location {
             return Ok(false);
         }
-        if let Some(path) = segment.local_parquet_path(directory) {
+        if let Some(path) = segment.local_parquet_path() {
             return Ok(
                 Some(crate::file_lifetime::local_generation(&path)?.as_str())
                     == self.lease.generation(),
@@ -471,18 +466,12 @@ async fn run_index_job(
         .join(&job.segment_id);
     // The blocking task owns all publication guards; none cross an await.
     let capture_catalog = Arc::clone(catalog);
-    let capture_directory = directory.clone();
     let capture_job = job.clone();
     let authority = object_store_config
         .map(crate::file_lifetime::remote_store_config_authority)
         .transpose()?;
     let source = tokio::task::spawn_blocking(move || {
-        IndexSource::capture(
-            &capture_catalog,
-            &capture_directory,
-            &capture_job,
-            authority.as_deref(),
-        )
+        IndexSource::capture(&capture_catalog, &capture_job, authority.as_deref())
     })
     .await
     .context("index source capture panicked")??;
@@ -561,19 +550,19 @@ fn clear_deleted_star_tree(
     let mut cat = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-    cat.ensure_publication_ready()?;
     let table = cat
         .get_table(&job.table_name)
         .context("index table missing")?;
     if !action_matches(table, &job.action) {
         return Ok(());
     }
-    let original = table
-        .segments()
-        .iter()
-        .find(|segment| segment.id == job.segment_id)
-        .context("index segment missing")?
-        .clone();
+    anyhow::ensure!(
+        table
+            .segments()
+            .iter()
+            .any(|segment| segment.id == job.segment_id),
+        "index segment missing"
+    );
     let unmanaged_index = table.reader_policy().is_none().then(|| {
         cat.data_dir()
             .join("tables")
@@ -581,14 +570,7 @@ fn clear_deleted_star_tree(
             .join(&job.segment_id)
             .join(STAR_TREE_INDEX_FILENAME)
     });
-    cat.clear_segment_index(&job.table_name, &job.segment_id)?;
-    if let Err(error) = cat.save() {
-        if !error.is::<crate::catalog::CatalogPublicationUncertain>() {
-            cat.remove_segment(&job.table_name, &job.segment_id)?;
-            cat.add_segment(&job.table_name, original)?;
-        }
-        return Err(error);
-    }
+    cat.set_segment_index(&job.table_name, &job.segment_id, IndexKind::StarTree, None)?;
     if let Some(path) = unmanaged_index {
         // Local reader generations retain hardlinks under the same barrier.
         // Retiring the canonical name cannot remove their captured bytes.
@@ -635,13 +617,12 @@ async fn load_index_source_batches(
     } else {
         let config =
             object_store_config.context("remote index job requires object storage config")?;
-        let location = source
-            .segment
-            .parquet_location
-            .as_deref()
-            .context("remote identity missing")?;
-        let (_, batches) =
-            crate::object_storage::read_record_batches(config, location, None).await?;
+        let (_, batches) = crate::object_storage::read_record_batches(
+            config,
+            &source.segment.parquet_location,
+            None,
+        )
+        .await?;
         batches
             .iter()
             .map(|batch| crate::iceberg_schema::cast_batch_to_schema(batch, source.table.schema()))
@@ -700,28 +681,22 @@ fn staged_filenames(action: &IndexAction) -> Vec<String> {
     }
 }
 
-fn update_index_metadata(
-    segment: &mut crate::catalog::SegmentMetadata,
-    action: &IndexAction,
-    index_size: Option<u64>,
-) {
+/// The index kind a job builds and the state to record for it once built.
+fn built_index(action: &IndexAction, index_size: Option<u64>) -> (IndexKind, Option<IndexState>) {
     match action {
-        IndexAction::StarTree { config_hash, .. } => {
-            segment.index_config_hash = Some(config_hash.clone());
-            segment.index_size_bytes = index_size;
-            segment.indexed_at = Some(Utc::now());
-        }
-        IndexAction::DeleteStarTree => {
-            segment.index_config_hash = None;
-            segment.index_size_bytes = None;
-            segment.indexed_at = None;
-        }
-        IndexAction::InvertedIndex { config_hash, .. } => {
-            segment.inverted_index_hash = Some(config_hash.clone());
-        }
-        IndexAction::RangeIndex { config_hash, .. } => {
-            segment.range_index_hash = Some(config_hash.clone());
-        }
+        IndexAction::StarTree { config_hash, .. } => (
+            IndexKind::StarTree,
+            Some(IndexState::built_now(config_hash.clone(), index_size)),
+        ),
+        IndexAction::DeleteStarTree => (IndexKind::StarTree, None),
+        IndexAction::InvertedIndex { config_hash, .. } => (
+            IndexKind::Inverted,
+            Some(IndexState::built_now(config_hash.clone(), None)),
+        ),
+        IndexAction::RangeIndex { config_hash, .. } => (
+            IndexKind::Range,
+            Some(IndexState::built_now(config_hash.clone(), None)),
+        ),
     }
 }
 
@@ -834,40 +809,23 @@ fn attach_staged_index(
     let mut cat = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-    cat.ensure_publication_ready()?;
     let Some(table) = cat.get_table(&job.table_name).cloned() else {
         return Ok(false);
     };
-    if !source.matches(&table, directory, job)? {
+    if !source.matches(&table, job)? {
         return Ok(false);
     }
-    let original = table
-        .segments()
-        .iter()
-        .find(|segment| segment.id == job.segment_id)
-        .context("index segment disappeared")?
-        .clone();
     // Catalog-first storage-barrier order matches reader capture.
     let attached = crate::file_lifetime::with_local_mutation(|| {
-        if !source.matches(&table, directory, job)? {
+        if !source.matches(&table, job)? {
             return Ok(false);
         }
-        let mut updated = original.clone();
-        update_index_metadata(&mut updated, &job.action, index_size);
+        let (kind, state) = built_index(&job.action, index_size);
         let filenames = staged_filenames(&job.action);
         let promoted = promote_index_files(directory, staging, &filenames)?;
-        let publication = (|| {
-            cat.remove_segment(&job.table_name, &job.segment_id)?;
-            cat.add_segment(&job.table_name, updated)?;
-            cat.save()
-        })();
-        if let Err(error) = publication {
-            if !error.is::<crate::catalog::CatalogPublicationUncertain>() {
-                cat.remove_segment(&job.table_name, &job.segment_id)?;
-                cat.add_segment(&job.table_name, original)?;
-                restore_index_files(directory, staging, &promoted)?;
-            }
-            return Err(error).context("publish index metadata");
+        if let Err(error) = cat.set_segment_index(&job.table_name, &job.segment_id, kind, state) {
+            restore_index_files(directory, staging, &promoted)?;
+            return Err(error).context("publish index record");
         }
         Ok(true)
     })?;
@@ -1146,14 +1104,11 @@ mod tests {
                     id: "seg1".to_owned(),
                     row_count: 100,
                     size_bytes: 5000,
-                    created_at: Utc::now(),
-                    index_config_hash: None,
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    inverted_index_hash: None,
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
+                    parquet_location: data_dir
+                        .join("tables/test_table/seg1/data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    indexes: Default::default(),
                 },
             )
             .expect("add segment");
@@ -1282,14 +1237,11 @@ mod tests {
                     id: "seg1".to_owned(),
                     row_count: 3,
                     size_bytes: 5000,
-                    created_at: Utc::now(),
-                    index_config_hash: None,
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    inverted_index_hash: None,
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
+                    parquet_location: data_dir
+                        .join("tables/cities/seg1/data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    indexes: Default::default(),
                 },
             )
             .expect("add segment");
@@ -1349,10 +1301,18 @@ mod tests {
             .find(|s| s.id == "seg1")
             .expect("segment should exist");
         assert_eq!(
-            seg.inverted_index_hash.as_deref(),
+            seg.indexes.config_hash(IndexKind::Inverted),
             Some(config_hash.as_str()),
             "catalog should have the inverted index config hash"
         );
+        // The same state is recorded beside the index files, where a restart
+        // finds it.
+        let record = crate::index_state::IndexRecord::read(
+            &data_dir.join("tables").join("cities").join("seg1"),
+        )
+        .expect("read index record")
+        .expect("index record written with the index");
+        assert_eq!(&record.indexes, &seg.indexes);
 
         // Verify the index is readable and contains expected data.
         let mut file = std::fs::File::open(&idx_path).expect("open inverted.idx");
@@ -1389,14 +1349,14 @@ mod tests {
                     id: "seg1".to_owned(),
                     row_count: 3,
                     size_bytes: 5000,
-                    created_at: Utc::now(),
-                    index_config_hash: None,
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    inverted_index_hash: Some(config_hash.clone()),
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
+                    parquet_location: data_dir
+                        .join("tables/test/seg1/data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    indexes: crate::index_state::SegmentIndexes {
+                        inverted: Some(IndexState::built_now(config_hash.clone(), None)),
+                        ..Default::default()
+                    },
                 },
             )
             .expect("add segment");
@@ -1411,9 +1371,9 @@ mod tests {
             table.segments()[0].clone()
         };
 
-        let needs_rebuild = match &seg.inverted_index_hash {
+        let needs_rebuild = match seg.indexes.config_hash(IndexKind::Inverted) {
             None => true,
-            Some(existing) => existing != &config_hash,
+            Some(existing) => existing != config_hash,
         };
 
         assert!(
@@ -1499,14 +1459,12 @@ mod tests {
                     id: "seg1".to_owned(),
                     row_count: 3,
                     size_bytes: 5000,
-                    created_at: Utc::now(),
-                    index_config_hash: None,
-                    index_size_bytes: None,
-                    indexed_at: None,
-                    inverted_index_hash: None,
-                    bloom_filter_hash: None,
-                    range_index_hash: None,
-                    parquet_location: None,
+                    parquet_location: temp
+                        .path()
+                        .join("tables/cities/seg1/data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    indexes: Default::default(),
                 },
             )
             .expect("segment");
@@ -1540,7 +1498,7 @@ mod tests {
     #[test]
     fn stale_index_job_cannot_attach_after_data_generation_replacement() {
         let (_temp, catalog, directory, job) = staged_inverted_fixture();
-        let source = IndexSource::capture(&catalog, &directory, &job, None).expect("pin source");
+        let source = IndexSource::capture(&catalog, &job, None).expect("pin source");
         let staging = stage_inverted_fixture(&directory, &source, &job);
         let live_index = directory.join(inverted_index::INVERTED_INDEX_FILENAME);
         std::fs::write(&live_index, b"new generation index").expect("current artifact");
@@ -1573,7 +1531,8 @@ mod tests {
                 .get_table("cities")
                 .expect("table")
                 .segments()[0]
-                .inverted_index_hash
+                .indexes
+                .inverted
                 .is_none()
         );
     }
@@ -1581,7 +1540,7 @@ mod tests {
     #[test]
     fn changed_config_rejects_staged_index_without_stamping_hash() {
         let (_temp, catalog, directory, job) = staged_inverted_fixture();
-        let source = IndexSource::capture(&catalog, &directory, &job, None).expect("pin source");
+        let source = IndexSource::capture(&catalog, &job, None).expect("pin source");
         let staging = stage_inverted_fixture(&directory, &source, &job);
         catalog
             .write()
@@ -1609,14 +1568,16 @@ mod tests {
     }
 
     #[test]
-    fn failed_catalog_save_restores_previous_index_and_metadata() {
-        let (temp, catalog, directory, job) = staged_inverted_fixture();
-        let source = IndexSource::capture(&catalog, &directory, &job, None).expect("pin source");
+    fn a_failed_index_record_write_restores_previous_index_and_metadata() {
+        let (_temp, catalog, directory, job) = staged_inverted_fixture();
+        let source = IndexSource::capture(&catalog, &job, None).expect("pin source");
         let staging = stage_inverted_fixture(&directory, &source, &job);
         let live_index = directory.join(inverted_index::INVERTED_INDEX_FILENAME);
         std::fs::write(&live_index, b"previous index").expect("previous artifact");
-        std::fs::create_dir(temp.path().join("catalog.json.tmp"))
-            .expect("force prepublication save failure");
+        std::fs::create_dir(
+            directory.join(format!("{}.tmp", crate::index_state::INDEXES_FILENAME)),
+        )
+        .expect("force the index record write to fail");
         assert!(
             attach_staged_index(
                 &catalog,
@@ -1639,7 +1600,8 @@ mod tests {
                 .get_table("cities")
                 .expect("table")
                 .segments()[0]
-                .inverted_index_hash
+                .indexes
+                .inverted
                 .is_none()
         );
     }

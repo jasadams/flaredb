@@ -1563,7 +1563,7 @@ fn partition_rows(catalog: &Arc<RwLock<Catalog>>, table: &str, partition: i32) -
         .segments()
         .iter()
         .filter(|meta| meta.id.starts_with(&format!("{table}__p{partition}__o")))
-        .map(|meta| meta.parquet_location.clone().expect("sealed data file"))
+        .map(|meta| meta.parquet_location.clone())
         .collect::<Vec<_>>();
     let mut values = Vec::new();
     for location in ids {

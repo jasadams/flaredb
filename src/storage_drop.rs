@@ -47,34 +47,6 @@ async fn finish_shared(sink: &IcebergSink, pending: &PendingDrop) -> Result<()> 
     Ok(())
 }
 
-fn publish_native_drop(
-    catalog: &mut Catalog,
-    name: &str,
-    table: crate::catalog::TableMetadata,
-    source: &Path,
-    archive: &Path,
-    descriptor: &Path,
-) -> Result<()> {
-    catalog.drop_table(name)?;
-    if let Err(error) = catalog.save() {
-        if error.is::<crate::catalog::CatalogPublicationUncertain>() {
-            return Err(error);
-        }
-        catalog.insert_table_snapshot(name.to_owned(), table)?;
-        if archive.try_exists()? {
-            crate::file_lifetime::with_local_mutation(|| {
-                std::fs::rename(archive, source)?;
-                Ok(())
-            })?;
-        }
-        remove_pending(descriptor)?;
-        return Err(error).context("native DROP publication restored before shared removal");
-    }
-    std::fs::File::open(catalog.data_dir().join("catalog.json"))?.sync_all()?;
-    std::fs::File::open(catalog.data_dir())?.sync_all()?;
-    Ok(())
-}
-
 fn prepare_drop_objects(
     data_dir: &Path,
     table_uuid: &str,
@@ -104,7 +76,12 @@ fn prepare_drop_objects(
 }
 
 /// Catalog -> owned-maintenance -> file-retirement order matches admission and
-/// collector. Native durable non-admission precedes irreversible shared removal.
+/// collector.
+///
+/// The one durable step is dropping the Iceberg table (its catalog
+/// pointer), under the sink's maintenance gate; the table then leaves the
+/// in-memory catalog. A crash before that step is rolled forward at restart from
+/// the pending-DROP descriptor.
 pub async fn drop_table(
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
@@ -116,7 +93,6 @@ pub async fn drop_table(
         let mut catalog = catalog
             .write()
             .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-        catalog.ensure_publication_ready()?;
         let table = catalog
             .get_table(&name)
             .with_context(|| format!("table '{name}' not found"))?
@@ -150,12 +126,18 @@ pub async fn drop_table(
         let archive = data_dir
             .join("reader-retirement/data")
             .join(table.table_uuid());
-        let mut objects: Vec<String> = table
+        let locations: Vec<String> = table
             .segments()
             .iter()
-            .filter_map(|segment| segment.parquet_location.clone())
+            .map(|segment| segment.parquet_location.clone())
             .collect();
-        let locations = objects.clone();
+        // A data file inside the table's own directory is retired with the
+        // archive of that directory, not as an object of its own.
+        let mut objects: Vec<String> = locations
+            .iter()
+            .filter(|location| !Path::new(location.as_str()).starts_with(&source))
+            .cloned()
+            .collect();
         if source.try_exists()? {
             objects.push(archive.to_string_lossy().into_owned());
         }
@@ -180,12 +162,29 @@ pub async fn drop_table(
                 Ok(())
             })?;
         }
-        publish_native_drop(&mut catalog, &name, table, &source, &archive, &descriptor)?;
-        runtime.block_on(finish_shared(&sink, &pending))?;
-        ensure!(
-            catalog.get_table(&name).is_none(),
-            "native DROP visibility unexpectedly restored"
-        );
+        if let Err(error) = runtime.block_on(finish_shared(&sink, &pending)) {
+            let ident = iceberg::TableIdent::new(sink.namespace().clone(), name.clone());
+            if matches!(
+                runtime.block_on(sink.catalog().table_exists(&ident)),
+                Ok(true)
+            ) {
+                // The table is certainly still in Iceberg: nothing was dropped.
+                if archive.try_exists()? {
+                    crate::file_lifetime::with_local_mutation(|| {
+                        std::fs::rename(&archive, &source)?;
+                        Ok(())
+                    })?;
+                }
+                remove_pending(&descriptor)?;
+                return Err(error).context("DROP not published; storage restored");
+            }
+            // The Iceberg table is gone or its state is unknown: the DROP goes
+            // ahead. The table leaves memory now, the descriptor stays, and
+            // restart finishes whatever the Iceberg drop left undone.
+            catalog.drop_table(&name)?;
+            return Err(error);
+        }
+        catalog.drop_table(&name)?;
         remove_pending(&descriptor)?;
         drop(catalog);
         Ok(locations)
@@ -196,11 +195,7 @@ pub async fn drop_table(
 
 /// Run before ingestion/query admission after startup sink construction. A
 /// fresh authoritative UUID prevents replay from dropping a recreated table.
-pub async fn recover_pending_drops(
-    data_dir: &Path,
-    native: &Arc<RwLock<Catalog>>,
-    sink: &Arc<IcebergSink>,
-) -> Result<usize> {
+pub async fn recover_pending_drops(data_dir: &Path, sink: &Arc<IcebergSink>) -> Result<usize> {
     let directory = data_dir.join("reader-pending-drops");
     if !directory.try_exists()? {
         return Ok(0);
@@ -212,26 +207,6 @@ pub async fn recover_pending_drops(
             continue;
         }
         let pending: PendingDrop = serde_json::from_reader(std::fs::File::open(&path)?)?;
-        let prepublication = native
-            .read()
-            .map_err(|error| anyhow::anyhow!("pending DROP catalog poisoned: {error}"))?
-            .get_table(&pending.name)
-            .is_some_and(|table| table.table_uuid() == pending.native_uuid);
-        if prepublication {
-            let source = data_dir.join("tables").join(&pending.name);
-            let archive = data_dir
-                .join("reader-retirement/data")
-                .join(&pending.native_uuid);
-            if archive.try_exists()? && !source.try_exists()? {
-                crate::file_lifetime::with_local_mutation(|| {
-                    std::fs::rename(&archive, &source)?;
-                    Ok(())
-                })?;
-            }
-            remove_pending(&path)?;
-            completed += 1;
-            continue;
-        }
         let gate = sink.maintenance_gate();
         let _publication = gate.lock().await;
         finish_shared(sink, &pending).await?;
@@ -239,66 +214,4 @@ pub async fn recover_pending_drops(
         completed += 1;
     }
     Ok(completed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn failed_native_drop_restoration_advances_runtime_publication_revision() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::new(directory.path());
-        catalog
-            .create_table(
-                "items",
-                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            )
-            .unwrap();
-        catalog.save().unwrap();
-        let durable_before = std::fs::read(directory.path().join("catalog.json")).unwrap();
-        let table = catalog.get_table("items").unwrap().clone();
-        let before_revision = table.publication_revision();
-        let before_uuid = table.table_uuid().to_owned();
-        let source = directory.path().join("tables/items");
-        let archive = directory
-            .path()
-            .join("reader-retirement/data")
-            .join(&before_uuid);
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("row-owner"), b"preserved").unwrap();
-        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
-        std::fs::rename(&source, &archive).unwrap();
-        let descriptor = directory
-            .path()
-            .join("reader-pending-drops")
-            .join(format!("{before_uuid}.json"));
-        persist_pending(
-            &descriptor,
-            &PendingDrop {
-                name: "items".into(),
-                native_uuid: before_uuid.clone(),
-                owned_uuid: None,
-            },
-        )
-        .unwrap();
-        // Real filesystem failure occurs before durable catalog publication.
-        std::fs::create_dir(directory.path().join("catalog.json.tmp")).unwrap();
-        assert!(
-            publish_native_drop(&mut catalog, "items", table, &source, &archive, &descriptor)
-                .is_err()
-        );
-        let restored = catalog.get_table("items").unwrap();
-        assert_eq!(restored.table_uuid(), before_uuid);
-        assert!(restored.publication_revision() > before_revision);
-        assert_eq!(
-            std::fs::read(source.join("row-owner")).unwrap(),
-            b"preserved"
-        );
-        assert!(!archive.exists());
-        assert!(!descriptor.exists());
-        assert_eq!(
-            std::fs::read(directory.path().join("catalog.json")).unwrap(),
-            durable_before
-        );
-    }
 }

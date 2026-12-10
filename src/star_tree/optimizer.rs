@@ -2724,14 +2724,8 @@ mod tests {
             id: segment_id,
             row_count,
             size_bytes: std::fs::metadata(&parquet_path).expect("meta").len(),
-            created_at: chrono::Utc::now(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: parquet_path.to_string_lossy().into_owned(),
+            indexes: Default::default(),
         };
 
         let mut catalog = Catalog::new(&data_dir);

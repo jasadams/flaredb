@@ -161,7 +161,7 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   directory is created only after the commit succeeds. The segment id is
   `{table}__p{partition}__o{latest_offset}`, so a replay after a crash finds the segment
   already committed and returns its data file without a second commit. The seal result is
-  then recorded in the local catalog and the primary-key index and validity are updated
+  then recorded in the in-memory catalog and the primary-key index and validity are updated
   (`finalize_committed_segment` in `task.rs`).
 - **Recovery** (`src/committed_recovery.rs`, `src/recovery.rs`; tests in
   `tests/fla231_restart_from_iceberg_e2e.rs` and `src/recovery_acceptance.rs`): one path.
@@ -169,15 +169,16 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   (every table Iceberg holds, with its declared schema and settings, section 8), then reads each
   table's committed Iceberg snapshot and
   makes the in-memory segment list one entry per committed data file, in commit order. A segment
-  committed but missing from `catalog.json` (a crash between the commit and the catalog write) is
-  found this way; an entry the catalog holds for another file is replaced, and the sidecar
-  directories of segments Iceberg does not hold are removed (they are cache). For an upsert table
+  committed whose seal crashed before it was registered in memory is found this way, and the
+  sidecar directories of segments Iceberg does not hold are removed (they are cache). A
+  segment's `indexes.json` that names another data file than the committed one is dropped with
+  its index files. For an upsert table
   it also rebuilds the primary-key index and every segment's validity from the committed rows in
   commit order, so a repeated key is decided as it was at ingest (the record that arrived last
-  wins; a `.load` segment takes part by its place in the commit order). Index hashes in the
-  catalog entry are kept while the entry still describes the same file; for a file the catalog
-  does not describe, the bloom filters inside the data file are recorded and the other indexes
-  are rebuilt. Tables are marked `Recovering` until ingestion resumes (`src/health.rs`); a table
+  wins; a `.load` segment takes part by its place in the commit order). A segment's
+  index state is read from its `indexes.json` while the file describes the committed data file and
+  the index files are there; otherwise its indexes are rebuilt (the bloom filters are inside the
+  data file). Tables are marked `Recovering` until ingestion resumes (`src/health.rs`); a table
   whose committed state cannot be read is `Unavailable`: it serves no segments, queries and
   managed admission are refused with the table and the cause, `/health` is degraded, and no
   ingestion starts.
@@ -192,7 +193,7 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
 
 ## 8. Sealed storage: local catalog and Iceberg
 
-Two mechanisms record sealed segments:
+Two mechanisms record sealed segments, and one small local file records what was built:
 
 - **In-memory catalog** (`Catalog`, `src/catalog.rs`): the serving catalog; queries and the
   optimizer read it. A table's configuration lives only in the properties of its Iceberg table.
@@ -209,12 +210,14 @@ Two mechanisms record sealed segments:
   rebuilds a table's committed state. At start the catalog is built from Iceberg alone
   (`load_catalog_from_iceberg`): each table's declared schema and settings, then its segments
   (section 7, Recovery).
-- **`catalog.json`** in the data directory: a single-writer JSON file, written atomically,
-  that holds each table's name, schema, native generation and segment list (`SegmentMetadata`,
-  with its index hashes), which the startup step keeps for an entry that still describes the
-  same committed file. It holds no configuration (an old file's configuration fields are
-  ignored), and it keeps no table alive: a table it holds that Iceberg does not is dropped from
-  memory at start, with one line naming it. Segment data is the Iceberg data file named by `parquet_location`.
+- **`indexes.json`** in each segment's directory (`tables/{table}/{segment}/`,
+  `src/index_state.rs`): the only local state. It names the committed data file the indexes were
+  built over and, per index kind (star-tree, inverted, range), the config hash, size and build
+  time. It is written atomically by whatever builds an index (the seal and the background
+  indexer, through `Catalog::set_segment_index`) and read at start. It is a cache of the index
+  files beside it: when it is missing or does not describe the committed file, the segment's
+  indexes are rebuilt from Iceberg data. The segment list itself is never stored locally: a
+  segment's data is the Iceberg data file named by `parquet_location`.
 - **Iceberg sink** (`src/iceberg_sink.rs`, always present in a writer): each seal is a
   `fast_append` commit to an owned Iceberg table, stamped with the Kafka offset watermark and
   the segment id (idempotency key). By default the catalog is a `FileCatalog`
@@ -242,9 +245,9 @@ registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.n
 it in a separate index store, bound to the Iceberg snapshot id; the optimizer rewrites only
 when a `Ready` artifact exists for the current snapshot. Merge-on-read tables are refused.
 
-This is two catalogs of truth (Iceberg and `IcebergStarTreeRegistry`) plus `catalog.json`, which
-holds only index hashes. Tables, their configuration, segments and resume offsets come from
-Iceberg at start. Phase 2 goes on to delete `catalog.json` itself.
+This is two catalogs of truth (Iceberg and `IcebergStarTreeRegistry`). Tables, their
+configuration, segments and resume offsets come from Iceberg at start; `DROP TABLE` is durable
+once the Iceberg table is dropped.
 
 File lifetime for readers is a separate layer: query leases hold hardlinked generations of
 local files (`src/file_lifetime.rs`), and an owned retirement journal gates deletion

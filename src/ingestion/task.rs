@@ -1998,14 +1998,12 @@ mod tests {
             id: "segment".into(),
             row_count: 10,
             size_bytes: 1,
-            created_at: chrono::Utc::now(),
-            index_config_hash: None,
-            index_size_bytes: None,
-            indexed_at: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
-            range_index_hash: None,
-            parquet_location: None,
+            parquet_location: root
+                .path()
+                .join("segment.parquet")
+                .to_string_lossy()
+                .into_owned(),
+            indexes: Default::default(),
         };
         let registry = crate::bitmap_registry::new_bitmap_registry();
         crate::bitmap_registry::publish_segment(

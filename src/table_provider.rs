@@ -1938,7 +1938,7 @@ mod tests {
             None,
             None,
             None,
-            Some(s3_url.clone()),
+            s3_url.clone(),
             s3_len,
         ));
 
@@ -2085,7 +2085,7 @@ mod tests {
             None,
             None,
             None,
-            Some(s3_url.clone()),
+            s3_url.clone(),
             s3_len,
         ));
 
@@ -2192,7 +2192,7 @@ mod tests {
             None,
             None,
             None,
-            Some(format!("s3://{bucket}/{object_key}")),
+            format!("s3://{bucket}/{object_key}"),
             len,
         ));
         (schema, segment)

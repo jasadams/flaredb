@@ -6878,7 +6878,7 @@ mod managed_tests {
             0,
         )
         .await;
-        let location = metadata.parquet_location.expect("sealed data file");
+        let location = metadata.parquet_location;
         let file = std::fs::File::open(location).unwrap();
         let batches =
             datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(

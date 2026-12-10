@@ -136,8 +136,7 @@ mod tests {
             .unwrap()
             .segments()[0]
             .parquet_location
-            .clone()
-            .expect("the data file");
+            .clone();
         let before = std::fs::read(&location).unwrap();
         drop(catalog);
         drop(sink);
@@ -194,7 +193,7 @@ mod tests {
         );
         let files = sink.committed_data_files("events").await.unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(Some(&files[0].url), segment.parquet_location.as_ref());
+        assert_eq!(files[0].url, segment.parquet_location);
         let table = sink.load_owned_table("events").await.unwrap();
         assert_eq!(table.metadata().snapshots().count(), 1, "one commit");
         let segment_dir = data_dir.join("tables/events").join(&segment.id);

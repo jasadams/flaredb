@@ -133,12 +133,12 @@ impl CapacityFixture {
         anyhow::ensure!(state.is_absolute(), "state path must be absolute");
         if recovery {
             anyhow::ensure!(
-                state.join("catalog.json").is_file(),
+                state.join("iceberg_catalog").is_dir(),
                 "restart cannot create a new catalog"
             );
         } else {
             anyhow::ensure!(
-                !state.join("catalog.json").exists(),
+                !state.join("iceberg_catalog").exists(),
                 "measurement cannot reuse an existing catalog"
             );
         }
