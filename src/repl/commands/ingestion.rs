@@ -50,8 +50,6 @@ pub async fn handle_ingest(
         .and_then(|table| table.ingestion_config())
         .cloned();
     let previous_runtime = repl_state.ingestion_runtime.clone();
-    let prepared =
-        crate::recovery::preflight_ingestion_start(catalog, repl_state, table_name, &config)?;
     let restore_registrations = capture_table_registrations(ctx, repl_state, table_name)?;
     let started = async {
         repl_state
@@ -61,17 +59,11 @@ pub async fn handle_ingest(
             })
             .await
             .context("failed to save ingestion config to Iceberg")?;
-        if previous_runtime.is_none() {
-            repl_state.ingestion_runtime = Some(Arc::clone(&prepared));
-        }
         start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, &config)?;
         Ok(())
     }
     .await;
     if let Err(error) = started {
-        // No dispatcher survives failed native preparation. Retire pending
-        // contexts before restoring any registry they reference.
-        prepared.unregister_pending_source(&config)?;
         repl_state.active_ingestions.remove(table_name);
         repl_state.ingestion_runtime = previous_runtime;
         let restored = restore_registrations();
@@ -254,7 +246,7 @@ pub async fn handle_flush(
         .active_ingestions
         .get(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
-    for task in active.source.tasks() {
+    for task in active.source.tasks()? {
         task.flush().await?;
     }
     println!("Flushed admitted rows for '{table_name}'");
@@ -278,7 +270,13 @@ pub fn handle_status(repl_state: &ReplState) {
         let mut total_rows: u64 = 0;
         let mut total_errors: u64 = 0;
         let mut total_flushes: u64 = 0;
-        let tasks = active.source.tasks();
+        let tasks = match active.source.tasks() {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                eprintln!("  {table_name}: {error:#}");
+                continue;
+            }
+        };
         for task in &tasks {
             let stats = task.stats();
             total_rows += stats.rows_ingested();

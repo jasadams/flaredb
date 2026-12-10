@@ -1524,11 +1524,12 @@ async fn emergency_pause_drains_without_new_record(
 #[test]
 fn startup_feasibility_and_queue_counts_use_checked_exact_terms() {
     let budget = budgets(1024 * 1024).budget(Group::Ingestion).unwrap();
-    // The node allowance left for native queues is shared among partitions.
-    assert_eq!(nominal_queue_kib(16 * 1024 * 1024, 4).unwrap(), 1024);
-    assert!(nominal_queue_kib(16 * 1024 * 1024, 32768).is_err());
-    assert!(nominal_queue_kib(16 * 1024 * 1024, usize::MAX).is_err());
-    assert!(nominal_queue_kib(0, 1).is_err());
+    // Every queue gets the same share of the native allowance, whenever its
+    // source joins: a sixteenth of min(64 MiB, cap / 4), at most 1 MiB.
+    assert_eq!(queue_kib(64 * 1024 * 1024).unwrap(), 1024);
+    assert_eq!(queue_kib(1024 * 1024 * 1024).unwrap(), 1024);
+    assert_eq!(queue_kib(8 * 1024 * 1024).unwrap(), 128);
+    assert!(queue_kib(0).is_err());
     let runtime = IngestionRuntime::new(budget.clone()).unwrap();
     assert_eq!(runtime.native_queue_counts(), (0, 0));
     assert!(runtime.check_registration(1, 0, 1).is_ok());
@@ -1892,15 +1893,17 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
     runtime.start().unwrap();
     wait_until(|| runtime.native_queue_counts() == (2, 2)).await;
     assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 2);
-    let admitted = runtime.baseline_bytes();
-    assert_eq!(admitted, 2 * partition_entry_bytes());
+    assert_eq!(
+        runtime.baseline_bytes().unwrap(),
+        2 * partition_entry_bytes()
+    );
     assert!(runtime.native_queue_bytes.load(Ordering::Acquire) > 0);
 
     // Stopping one source releases its consumer, queue allowance and slot.
     first.tasks[0].shutdown().await.unwrap();
     wait_until(|| runtime.native_queue_counts() == (1, 1)).await;
     wait_until(|| runtime.registered_partitions.load(Ordering::Acquire) == 1).await;
-    assert_eq!(runtime.baseline_bytes(), partition_entry_bytes());
+    assert_eq!(runtime.baseline_bytes().unwrap(), partition_entry_bytes());
 
     second.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
@@ -1911,4 +1914,134 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
         runtime.start().is_err(),
         "a shut-down pool takes no further source"
     );
+}
+
+/// A later source gets the same queue share as an earlier one: many partitions
+/// in the first group do not starve the next table, however many join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_sources_fit_however_many_partitions_joined_before() {
+    // nominal native allowance 16 MiB, 1 MiB per queue: 20 queues exceed it.
+    let runtime = local_runtime(64 * 1024 * 1024);
+    let first_dir = tempfile::tempdir().unwrap();
+    let first_catalog = Arc::new(RwLock::new(Catalog::new(first_dir.path())));
+    let first = pipeline(
+        &runtime,
+        &first_catalog,
+        first_dir.path(),
+        "unused:9092",
+        "first-topic",
+        "first",
+        &(0..10).collect::<Vec<_>>(),
+        None,
+        false,
+        false,
+    );
+    runtime.start().unwrap();
+    wait_until(|| runtime.native_queue_counts() == (1, 10)).await;
+
+    let later_dir = tempfile::tempdir().unwrap();
+    let later_catalog = Arc::new(RwLock::new(Catalog::new(later_dir.path())));
+    let later = pipeline(
+        &runtime,
+        &later_catalog,
+        later_dir.path(),
+        "unused:9092",
+        "later-topic",
+        "later",
+        &(0..10).collect::<Vec<_>>(),
+        None,
+        false,
+        false,
+    );
+    runtime.start().unwrap();
+    wait_until(|| runtime.native_queue_counts() == (2, 20)).await;
+    assert_eq!(runtime.per_queue_kib.load(Ordering::Acquire), 1024);
+    assert_eq!(
+        runtime.native_queue_bytes.load(Ordering::Acquire),
+        20 * 1024 * 1024
+    );
+    for task in first.tasks.iter().chain(&later.tasks) {
+        task.shutdown().await.unwrap();
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+/// A table's own sources are activated and given back on their own: another
+/// table's sources that never activated neither delay it nor keep it from
+/// stopping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let live_dir = tempfile::tempdir().unwrap();
+    let live_catalog = Arc::new(RwLock::new(Catalog::new(live_dir.path())));
+    let live = pipeline(
+        &runtime,
+        &live_catalog,
+        live_dir.path(),
+        "unused:9092",
+        "live-topic",
+        "live",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let stuck_dir = tempfile::tempdir().unwrap();
+    let stuck_catalog = Arc::new(RwLock::new(Catalog::new(stuck_dir.path())));
+    let stuck = pipeline(
+        &runtime,
+        &stuck_catalog,
+        stuck_dir.path(),
+        "unused:9092",
+        "stuck-topic",
+        "stuck",
+        &[0, 1],
+        None,
+        false,
+        false,
+    );
+    assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 3);
+    let source_config = |topic: &str, table: &str| {
+        IngestionConfig::new(
+            "unused:9092".to_owned(),
+            topic.to_owned(),
+            table.to_owned(),
+            format!("accept-{table}"),
+        )
+    };
+    let live_config = source_config("live-topic", "live");
+    let stuck_config = source_config("stuck-topic", "stuck");
+
+    // Only the live table activates; the other stays registered.
+    runtime.start_source(&live_config).unwrap();
+    wait_until(|| runtime.native_queue_counts() == (1, 1)).await;
+    assert_eq!(runtime.pending.lock().unwrap().len(), 2);
+
+    // Stopping the table that never activated returns its admission and does
+    // not wait for a dispatcher that never saw it.
+    runtime.unregister_pending_source(&stuck_config).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stuck.tasks[0].shutdown())
+        .await
+        .expect("a never-activated source completes when given back")
+        .unwrap();
+    assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 1);
+    assert!(runtime.pending.lock().unwrap().is_empty());
+    // The partition can be registered again: its assignment was released.
+    let again = pipeline(
+        &runtime,
+        &stuck_catalog,
+        stuck_dir.path(),
+        "unused:9092",
+        "stuck-topic",
+        "stuck",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 2);
+    runtime.unregister_pending_source(&stuck_config).unwrap();
+    drop(again);
+    live.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
 }

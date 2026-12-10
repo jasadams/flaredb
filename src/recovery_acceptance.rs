@@ -443,6 +443,7 @@ async fn recover_committed_history(brokers: &str) {
             let rows: u64 = startup.state.active_ingestions["mirror"]
                 .source
                 .tasks()
+                .unwrap()
                 .iter()
                 .map(|task| task.stats().rows_ingested())
                 .sum();
@@ -458,6 +459,7 @@ async fn recover_committed_history(brokers: &str) {
         startup.state.active_ingestions["events"]
             .source
             .tasks()
+            .unwrap()
             .iter()
             .all(|task| task.stats().rows_ingested() == 0)
     );
@@ -512,29 +514,7 @@ async fn missing_committed_file_prevents_ready_and_consumption(brokers: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated Redpanda through testcontainers (Podman/Docker)"]
 async fn iceberg_crash_recovery_installs_winners_before_ready_and_replay() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let broker = GenericImage::new("docker.io/redpandadata/redpanda", "v24.3.7")
-        .with_exposed_port(ContainerPort::Tcp(9092))
-        .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
-        .with_mapped_port(port, ContainerPort::Tcp(9092))
-        .with_cmd(vec![
-            "redpanda".to_owned(),
-            "start".to_owned(),
-            "--overprovisioned".to_owned(),
-            "--smp=1".to_owned(),
-            "--memory=512M".to_owned(),
-            "--reserve-memory=0M".to_owned(),
-            "--node-id=0".to_owned(),
-            "--check=false".to_owned(),
-            "--kafka-addr=0.0.0.0:9092".to_owned(),
-            format!("--advertise-kafka-addr=127.0.0.1:{port}"),
-        ])
-        .start()
-        .await
-        .expect("isolated recovery broker");
-    let brokers = format!("127.0.0.1:{port}");
+    let (broker, brokers) = start_redpanda().await;
     seed_kafka(&brokers).await;
     fresh_config_sources_start_as_one_pool(&brokers).await;
     command_admission_refusals_preserve_state(&brokers).await;
@@ -1040,13 +1020,34 @@ async fn command_admission_refusals_preserve_state(brokers: &str) {
     // room for the required source and directory backing. CLI minimum parsing
     // is tested independently; this exercises command rollback at its ledger seam.
     insufficient.state.ingestion_budget = Some(ingestion_budget_at(256 * 1024));
-    assert!(
-        assert_ingest_refused(&mut insufficient, "events", brokers)
-            .await
-            .contains("ingestion source cannot fit")
+    // Capacity is a state of the table's source, reported and retried, not a
+    // refusal of the command: the table is created and says why it is not
+    // consuming.
+    crate::repl::commands::ingestion::handle_ingest(
+        &insufficient.context,
+        &format!("{TOPIC} events --brokers {brokers}"),
+        insufficient.data.path(),
+        &insufficient.catalog,
+        &mut insufficient.state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        insufficient.state.active_ingestions["events"].partition_count(),
+        0
     );
-    assert!(insufficient.state.ingestion_runtime.is_none());
-    assert!(insufficient.state.active_ingestions.is_empty());
+    {
+        let health = insufficient.state.health_registry.read().unwrap();
+        assert_eq!(health["events"].status, "error");
+        assert!(
+            health["events"]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("ingestion source cannot fit")
+        );
+    }
+    insufficient.shutdown().await;
 
     let mut unsupported = Startup::new(brokers, &[]).await;
     unsupported
@@ -1200,6 +1201,7 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
         while startup.state.active_ingestions["events"]
             .source
             .tasks()
+            .unwrap()
             .iter()
             .map(|task| task.stats().rows_ingested())
             .sum::<u64>()
@@ -1508,4 +1510,97 @@ async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
 
     startup.shutdown().await;
     broker.stop().await.unwrap();
+}
+
+fn table_ingestion_config(startup: &Startup, table: &str) -> IngestionConfig {
+    startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table(table)
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone()
+}
+
+fn start_source(startup: &mut Startup, table: &str) -> Arc<crate::table_source::LiveSource> {
+    let config = table_ingestion_config(startup, table);
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        table,
+        &config,
+    )
+    .unwrap();
+    Arc::clone(&startup.state.active_ingestions[table].source)
+}
+
+fn source_status(startup: &Startup, table: &str) -> Option<(String, Option<String>)> {
+    startup
+        .state
+        .health_registry
+        .read()
+        .unwrap()
+        .get(table)
+        .map(|health| (health.status.clone(), health.error.clone()))
+}
+
+/// A source the ingestion budget cannot hold reports why on its table, keeps
+/// the partitions it already has, and activates on a later refresh once another
+/// table gives capacity back. No broker is needed: the metadata answers are
+/// handed to the source directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_refused_for_capacity_reports_it_and_activates_when_capacity_frees() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events", "mirror"]).await;
+    startup.state.ingestion_budget = Some(ingestion_budget_at(320 * 1024));
+    let events = start_source(&mut startup, "events");
+    let mirror = start_source(&mut startup, "mirror");
+
+    // `events` doubles its partitions until the budget says no.
+    let mut wanted = 1;
+    let held = loop {
+        events.apply_probe(Ok(Some(wanted)));
+        if let Some((status, error)) = source_status(&startup, "events")
+            && error.as_deref().is_some_and(|e| e.contains("cannot fit"))
+        {
+            assert_eq!(status, "error");
+            break events.partition_count();
+        }
+        assert_eq!(events.partition_count(), wanted);
+        assert!(wanted < 100_000, "the budget never refused a partition");
+        wanted *= 2;
+    };
+    assert_eq!(held, wanted / 2, "the partitions it had are kept");
+    assert!(held > 0);
+
+    // As many more as `events` just asked for do not fit beside what it holds,
+    // so the next table cannot join either, and says so on its own entry.
+    mirror.apply_probe(Ok(Some(held)));
+    assert_eq!(mirror.partition_count(), 0);
+    let (status, error) = source_status(&startup, "mirror").unwrap();
+    assert_eq!(status, "error");
+    assert!(error.unwrap().contains("cannot fit"));
+
+    // Capacity returns when `events` stops: the next refresh of `mirror`
+    // activates it and clears its status.
+    stop_command(&mut startup, "events").await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while mirror.partition_count() < held {
+            mirror.apply_probe(Ok(Some(held)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "capacity never came back: {} of {held}, {:?}",
+            mirror.partition_count(),
+            source_status(&startup, "mirror")
+        )
+    });
+    assert!(source_status(&startup, "mirror").is_none());
+    startup.shutdown().await;
 }

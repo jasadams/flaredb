@@ -53,7 +53,8 @@ impl ActiveIngestion {
         if let Some(watcher) = self.watcher.take() {
             watcher.await.context("ingestion watcher panicked")?;
         }
-        let tasks = self.source.tasks();
+        self.source.release_pending()?;
+        let tasks = self.source.tasks()?;
         for (i, task) in tasks.iter().enumerate() {
             task.shutdown()
                 .await
@@ -210,7 +211,9 @@ impl ReplState {
             ingestion_budget: None,
             ingestion_runtime: None,
             active_ingestions: HashMap::new(),
-            source_refresh_interval: std::time::Duration::from_secs(10),
+            source_refresh_interval: std::time::Duration::from_secs(
+                crate::cli::DEFAULT_INGESTION_METADATA_REFRESH_SECS,
+            ),
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone()),

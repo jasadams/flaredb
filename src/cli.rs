@@ -2,6 +2,9 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::path::PathBuf;
 
+/// How often an ingestion source asks the brokers about its topic.
+pub const DEFAULT_INGESTION_METADATA_REFRESH_SECS: u64 = 10;
+
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -32,7 +35,7 @@ pub struct Cli {
     /// appearing; `FlareDB` never creates the topic itself.
     #[arg(
         long,
-        default_value = "10",
+        default_value_t = DEFAULT_INGESTION_METADATA_REFRESH_SECS,
         env = "FLAREDB_INGESTION_METADATA_REFRESH_SECS",
         value_parser = clap::value_parser!(u64).range(1..)
     )]

@@ -325,15 +325,6 @@ pub fn recover_ingestions_tracked(
         return Ok(());
     }
 
-    let budget = repl_state
-        .ingestion_budget
-        .as_ref()
-        .context("writer ingestion budget missing")?
-        .clone();
-    repl_state.ingestion_runtime = Some(Arc::new(
-        rust_olap::ingestion::task::IngestionRuntime::new(budget)?,
-    ));
-
     let total = tables_to_recover.len();
     println!("Recovering {total} ingestion(s)...");
 
@@ -362,10 +353,6 @@ pub fn recover_ingestions_tracked(
                 failures += 1;
             }
         }
-    }
-
-    if let Some(runtime) = &repl_state.ingestion_runtime {
-        runtime.start()?;
     }
 
     if failures > 0 {
@@ -442,68 +429,6 @@ fn resume_ingestion(
     Ok(())
 }
 
-/// Admit the complete first-start fixed layout before publishing a command's
-/// ingestion configuration. The temporary sources validate actual baseline
-/// allocation under existing reader pins; they are released before intake.
-pub fn preflight_ingestion_start(
-    catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &ReplState,
-    table_name: &str,
-    config: &IngestionConfig,
-) -> Result<Arc<rust_olap::ingestion::task::IngestionRuntime>> {
-    let schema = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog preflight poisoned: {e}"))?;
-        Arc::clone(
-            cat.get_table(table_name)
-                .context("ingestion table missing")?
-                .schema(),
-        )
-    };
-    let count = match rust_olap::ingestion::task::TopicMetadata::new(config)?.partitions()? {
-        Some(count) => usize::try_from(count)?,
-        None => 0,
-    };
-    let baseline = MutableSegment::managed_baseline_bytes(&schema)?
-        .checked_mul(count)
-        .context("source baseline overflow")?;
-    let minimum_input_capture = MutableSegment::minimum_managed_input_capture(&schema)?;
-    if let Some(runtime) = repl_state.ingestion_runtime.as_ref() {
-        runtime.check_registration(count, baseline, minimum_input_capture)?;
-        return Ok(Arc::clone(runtime));
-    }
-    let budget = repl_state
-        .ingestion_budget
-        .as_ref()
-        .context("writer ingestion budget missing")?
-        .clone();
-    let runtime = Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
-        budget.clone(),
-    )?);
-    runtime.check_registration(count, baseline, minimum_input_capture)?;
-    let probe_bytes = count
-        .checked_mul(std::mem::size_of::<Arc<MutableSegment>>())
-        .context("startup probe directory overflow")?;
-    let _probe_credit = budget.try_reserve_class(
-        probe_bytes,
-        rust_olap::memory_budget::AllocationClass::RuntimeOverhead,
-    )?;
-    let mut sources = Vec::new();
-    sources.try_reserve_exact(count)?;
-    for partition in 0..count {
-        sources.push(Arc::new(MutableSegment::new_managed(
-            Arc::clone(&schema),
-            i32::try_from(partition)?,
-            0,
-            budget.clone(),
-            false,
-        )?));
-    }
-    drop(sources);
-    Ok(runtime)
-}
-
 /// Start the pipeline of one ingestion table: one mutable segment and task per
 /// source partition, resuming one past the offset each partition last committed
 /// to Iceberg.
@@ -530,6 +455,11 @@ pub fn start_ingestion_pipeline(
         transforms: transform_configs,
         upsert: upsert_config,
     } = table_pipeline_inputs(catalog, table_name)?;
+    // A schema the managed buffers cannot hold never ingests: refuse it here
+    // rather than report it as a retried source state.
+    MutableSegment::managed_baseline_bytes(&schema)
+        .and_then(|_| MutableSegment::minimum_managed_input_capture(&schema))
+        .with_context(|| format!("table '{table_name}' has a schema ingestion cannot hold"))?;
     let runtime = ensure_runtime(repl_state)?;
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(Vec::new()));
     let mutable_provider =

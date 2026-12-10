@@ -191,7 +191,12 @@ struct LoopContext {
     manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
-    fixed_startup_bytes: usize,
+    /// Registry and baseline bytes the runtime held when this partition was
+    /// admitted: a lower bound used only for the early oversize check; the
+    /// ledger admission is the authority.
+    fixed_bytes_at_admission: usize,
+    /// The source baseline this partition added to the runtime's total.
+    admitted_source_baseline: usize,
     /// Index of this partition's consumer in the dispatcher's consumer list.
     consumer_slot: usize,
     /// Native queue allowance (KiB) this partition's split queue was given.
@@ -333,6 +338,9 @@ pub struct IngestionRuntime {
     /// activation), so a concurrent table never activates half of it.
     registration: Mutex<()>,
     baseline: Mutex<Reservation>,
+    /// Every partition registered and not yet retired, active or pending: a
+    /// partition has at most one source.
+    assigned: Mutex<std::collections::HashSet<(String, i32)>>,
     registered_partitions: AtomicUsize,
     source_baseline_bytes: AtomicUsize,
     minimum_input_capture: AtomicUsize,
@@ -395,6 +403,7 @@ impl IngestionRuntime {
             closed_signal: tokio::sync::Notify::new(),
             registration: Mutex::new(()),
             baseline: Mutex::new(baseline),
+            assigned: Mutex::new(std::collections::HashSet::new()),
             registered_partitions: AtomicUsize::new(0),
             source_baseline_bytes: AtomicUsize::new(0),
             minimum_input_capture: AtomicUsize::new(0),
@@ -446,7 +455,7 @@ impl IngestionRuntime {
             self.budget.limit(),
             snapshot.used,
             snapshot.peak,
-            self.baseline_bytes(),
+            self.baseline_bytes()?,
             self.source_baseline_bytes.load(Ordering::Acquire),
             self.completion.as_slice().len(),
             self.minimum_input_capture.load(Ordering::Acquire),
@@ -459,15 +468,19 @@ impl IngestionRuntime {
         ))
     }
 
-    fn baseline_bytes(&self) -> usize {
-        self.baseline.lock().map_or(0, |baseline| baseline.bytes())
+    fn baseline_bytes(&self) -> Result<usize> {
+        Ok(self
+            .baseline
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion baseline poisoned: {e}"))?
+            .bytes())
     }
 
     /// Whether `partitions` more partitions of a table with this schema fit the
     /// ingestion budget, beside everything already registered.
     ///
     /// # Errors
-    /// The fixed registry, source baselines and completion workspace no longer
+    /// The registered partitions, source baselines and completion workspace no longer
     /// fit the budget.
     pub fn check_registration(
         &self,
@@ -511,39 +524,47 @@ impl IngestionRuntime {
     }
 
     /// Admit one more partition: its directory slot and the source baseline its
-    /// mutable segment holds.
-    fn admit_partition(&self, ctx: &LoopContext) -> Result<usize> {
+    /// mutable segment holds. Returns the registry bytes held after admission
+    /// and the source baseline this partition added.
+    fn admit_partition(&self, ctx: &LoopContext) -> Result<(usize, usize)> {
         let source_baseline =
             crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
+        let minimum_capture =
+            crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
+                &ctx.schema,
+            )?;
         let mut baseline = self
             .baseline
             .lock()
             .map_err(|e| anyhow::anyhow!("ingestion baseline poisoned: {e}"))?;
         baseline.try_grow(partition_entry_bytes())?;
-        self.minimum_input_capture.fetch_max(
-            crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
-                &ctx.schema,
-            )?,
-            Ordering::AcqRel,
-        );
+        self.minimum_input_capture
+            .fetch_max(minimum_capture, Ordering::AcqRel);
         self.registered_partitions.fetch_add(1, Ordering::AcqRel);
         self.source_baseline_bytes
             .fetch_add(source_baseline, Ordering::AcqRel);
-        Ok(baseline.bytes())
+        Ok((baseline.bytes(), source_baseline))
     }
 
-    /// Return the admission of one partition whose source was removed.
+    /// Return the admission of one partition whose source was removed, exactly
+    /// as it was admitted.
     fn release_partition(&self, ctx: &LoopContext) {
-        let source_baseline =
-            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)
-                .unwrap_or(0);
         self.registered_partitions.fetch_sub(1, Ordering::AcqRel);
         self.source_baseline_bytes
-            .fetch_sub(source_baseline, Ordering::AcqRel);
-        if let Ok(mut baseline) = self.baseline.lock()
-            && let Err(error) = baseline.shrink(partition_entry_bytes())
-        {
-            tracing::warn!("ingestion registry accounting out of step: {error}");
+            .fetch_sub(ctx.admitted_source_baseline, Ordering::AcqRel);
+        match self.baseline.lock() {
+            Ok(mut baseline) => {
+                if let Err(error) = baseline.shrink(partition_entry_bytes()) {
+                    tracing::warn!("ingestion registry accounting out of step: {error}");
+                }
+            }
+            Err(error) => tracing::warn!("ingestion baseline poisoned on release: {error}"),
+        }
+        match self.assigned.lock() {
+            Ok(mut assigned) => {
+                assigned.remove(&(ctx.config.table_name.clone(), ctx.partition));
+            }
+            Err(error) => tracing::warn!("ingestion assignments poisoned on release: {error}"),
         }
     }
 
@@ -556,11 +577,13 @@ impl IngestionRuntime {
             .pending
             .lock()
             .map_err(|e| anyhow::anyhow!("ingestion registry poisoned: {e}"))?;
+        let mut assigned = self
+            .assigned
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion assignments poisoned: {e}"))?;
+        let key = (ctx.config.table_name.clone(), ctx.partition);
         anyhow::ensure!(
-            !pending
-                .iter()
-                .any(|other| same_replay_source(&other.config, &ctx.config)
-                    && other.partition == ctx.partition),
+            !assigned.contains(&key),
             "duplicate source partition assignment"
         );
         self.check_registration(
@@ -570,27 +593,41 @@ impl IngestionRuntime {
                 &ctx.schema,
             )?,
         )?;
-        let baseline = self.admit_partition(&ctx)?;
-        ctx.fixed_startup_bytes = baseline
+        let (baseline, source_baseline) = self.admit_partition(&ctx)?;
+        ctx.admitted_source_baseline = source_baseline;
+        ctx.fixed_bytes_at_admission = baseline
             + self.source_baseline_bytes.load(Ordering::Acquire)
             + self.completion.as_slice().len();
+        assigned.insert(key);
+        drop(assigned);
         pending.push(ctx);
         drop(pending);
         Ok(())
     }
 
-    /// Remove sources registered but not yet activated, for one table.
+    /// Remove one registered, not yet activated partition of a table, after
+    /// the caller could not finish setting it up.
     ///
     /// # Errors
     /// The registry is poisoned.
-    pub fn unregister_pending_source(&self, config: &IngestionConfig) -> Result<()> {
+    pub fn unregister_pending_partition(
+        &self,
+        config: &IngestionConfig,
+        partition: i32,
+    ) -> Result<()> {
+        self.remove_pending(|context| {
+            same_replay_source(&context.config, config) && context.partition == partition
+        })
+    }
+
+    fn remove_pending(&self, matches: impl Fn(&LoopContext) -> bool) -> Result<()> {
         let mut pending = self
             .pending
             .lock()
             .map_err(|error| anyhow::anyhow!("ingestion registry poisoned: {error}"))?;
         let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
             .into_iter()
-            .partition(|context| same_replay_source(&context.config, config));
+            .partition(|context| matches(context));
         *pending = kept;
         drop(pending);
         for context in &removed {
@@ -599,7 +636,17 @@ impl IngestionRuntime {
         Ok(())
     }
 
-    /// Activate every registered source. The first call spawns the node-wide
+    /// Remove a table's sources that were registered but never activated, so
+    /// a stopping table leaves nothing behind.
+    ///
+    /// # Errors
+    /// The registry is poisoned.
+    pub fn unregister_pending_source(&self, config: &IngestionConfig) -> Result<()> {
+        self.remove_pending(|context| same_replay_source(&context.config, config))
+    }
+
+    /// Activate every registered source (see [`Self::start_source`] for one
+    /// table's). The first call spawns the node-wide
     /// dispatcher (possibly with no source yet); later calls hand new sources
     /// to the running dispatcher, which serves them from its next sweep.
     /// Independent table checkpoints never share a consumer even when their
@@ -609,6 +656,19 @@ impl IngestionRuntime {
     /// The runtime is shut down, or the native consumers could not be created;
     /// the sources stay registered and the next call retries them.
     pub fn start(self: &Arc<Self>) -> Result<()> {
+        self.activate(|_| true)
+    }
+
+    /// Activate only the registered sources of one table, so another table's
+    /// stuck sources neither delay nor fail this table's.
+    ///
+    /// # Errors
+    /// As [`Self::start`], for this table's sources.
+    pub fn start_source(self: &Arc<Self>, config: &IngestionConfig) -> Result<()> {
+        self.activate(|context| same_replay_source(&context.config, config))
+    }
+
+    fn activate(self: &Arc<Self>, wanted: impl Fn(&LoopContext) -> bool) -> Result<()> {
         let mut handle = self
             .handle
             .lock()
@@ -621,7 +681,10 @@ impl IngestionRuntime {
             .pending
             .lock()
             .map_err(|e| anyhow::anyhow!("ingestion registry poisoned: {e}"))?;
-        let contexts = std::mem::take(&mut *pending);
+        let (contexts, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
+            .into_iter()
+            .partition(|context| wanted(context));
+        *pending = others;
         drop(pending);
         let running = handle.is_some();
         if running && contexts.is_empty() {
@@ -653,7 +716,7 @@ impl IngestionRuntime {
             consumer_count = group.consumers.len(),
             partition_queue_count = group.queues.len(),
             per_queue_kib = group.queue_kib,
-            baseline = self.baseline_bytes(),
+            baseline = self.baseline_bytes()?,
             completion = self.completion.as_slice().len(),
             processing_lanes = 1,
             persistence_lanes = 1,
@@ -699,16 +762,14 @@ type NativeQueues = Vec<
 type NativeConsumers = Vec<Option<Arc<StreamConsumer>>>;
 
 /// Create one consumer per replay source among `contexts` and split one
-/// partition queue per context. Native queue memory comes from what remains of
-/// the node allowance; a source that cannot fit is refused.
+/// partition queue per context. Every queue has the same fixed size, whenever
+/// its source joins.
 fn build_native_group(
     contexts: &mut [LoopContext],
     budget: &Budget,
     native_queue_bytes: &AtomicUsize,
 ) -> Result<(NativeQueues, Vec<Arc<StreamConsumer>>, usize)> {
-    let nominal = (64 * 1024 * 1024_usize).min(budget.limit() / 4);
-    let remaining = nominal.saturating_sub(native_queue_bytes.load(Ordering::Acquire));
-    let queue_kib = nominal_queue_kib(remaining, contexts.len())?;
+    let queue_kib = queue_kib(budget.limit())?;
     let mut consumers: Vec<Arc<StreamConsumer>> = Vec::new();
     let mut queues = Vec::new();
     consumers.try_reserve_exact(contexts.len())?;
@@ -807,34 +868,46 @@ fn release_stopped_sources(
 }
 
 /// Remove sources whose consumer was released and that are stopped, returning
-/// their admission to the runtime.
+/// their admission to the runtime. `contexts`, `queues` and `stopped` always have
+/// one entry per source, so one flag list indexes all three; trailing released
+/// consumer slots are dropped and the others are reused by later consumers.
 fn retire_released_sources(
     runtime: &IngestionRuntime,
     contexts: &mut Vec<LoopContext>,
     queues: &mut NativeQueues,
     stopped: &mut Vec<bool>,
-    consumers: &NativeConsumers,
+    consumers: &mut NativeConsumers,
 ) {
     let retired: Vec<bool> = contexts
         .iter()
         .zip(stopped.iter())
         .map(|(ctx, stopped)| *stopped && consumers[ctx.consumer_slot].is_none())
         .collect();
-    if !retired.iter().any(|retired| *retired) {
-        return;
+    if retired.iter().any(|retired| *retired) {
+        let mut index = 0;
+        contexts.retain(|ctx| {
+            let keep = !retired[index];
+            index += 1;
+            if !keep {
+                runtime.release_partition(ctx);
+            }
+            keep
+        });
+        let mut index = 0;
+        queues.retain(|_| {
+            index += 1;
+            !retired[index - 1]
+        });
+        let mut index = 0;
+        stopped.retain(|_| {
+            index += 1;
+            !retired[index - 1]
+        });
     }
-    let mut keep = retired.iter().map(|retired| !retired);
-    contexts.retain(|ctx| {
-        let keep = keep.next().unwrap_or(true);
-        if !keep {
-            runtime.release_partition(ctx);
-        }
-        keep
-    });
-    let mut keep = retired.iter().map(|retired| !retired);
-    queues.retain(|_| keep.next().unwrap_or(true));
-    let mut keep = retired.iter().map(|retired| !retired);
-    stopped.retain(|_| keep.next().unwrap_or(true));
+    // Every source of a released consumer was retired above.
+    while consumers.last().is_some_and(Option::is_none) {
+        consumers.pop();
+    }
 }
 
 fn stop_table(contexts: &[LoopContext], stopped: &mut [bool], table: &str) {
@@ -864,19 +937,17 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
         && a.group_id == b.group_id
 }
 
-/// Per-partition native queue size (KiB) from the node allowance that is still
-/// free when a source joins.
-fn nominal_queue_kib(remaining_bytes: usize, partitions: usize) -> Result<usize> {
-    if partitions == 0 {
-        return Ok(1);
-    }
-    let denominator = partitions
-        .checked_mul(1024)
-        .context("partition queue count overflow")?;
-    let per_queue = (remaining_bytes / denominator).min(1024);
+/// Native queue size (KiB) of every partition: a sixteenth of the node's native
+/// queue allowance (`min(64 MiB, cap / 4)`), at most 1 MiB. It does not depend on
+/// how many partitions joined before, so a later source always gets the same
+/// share. Native queue memory therefore grows with the partition count and stays
+/// outside retained backing accounting, like the rest of the native buffers.
+fn queue_kib(cap: usize) -> Result<usize> {
+    let nominal = (64 * 1024 * 1024_usize).min(cap / 4);
+    let per_queue = (nominal / (16 * 1024)).min(1024);
     anyhow::ensure!(
         per_queue > 0,
-        "native partition queue allowance exhausted: {remaining_bytes} bytes free for {partitions} new partitions"
+        "ingestion cap {cap} leaves no native partition queue allowance"
     );
     Ok(per_queue)
 }
@@ -968,7 +1039,8 @@ impl IngestionTask {
             manual_flush_requested: Arc::clone(&manual_flush_requested),
             shutdown: Arc::clone(&shutdown),
             completed: Arc::clone(&completed),
-            fixed_startup_bytes: 0,
+            fixed_bytes_at_admission: 0,
+            admitted_source_baseline: 0,
             consumer_slot: 0,
             native_queue_kib: 0,
             stats: Arc::clone(&stats),
@@ -1107,7 +1179,7 @@ impl IngestionTask {
                 &mut contexts,
                 &mut queues,
                 &mut stopped,
-                &consumers,
+                &mut consumers,
             );
             runtime
                 .active_consumers
@@ -1241,15 +1313,27 @@ impl IngestionTask {
             consumers: new_consumers,
             queue_kib: _,
         } = group;
-        let slot_offset = consumers.len();
+        // Each new consumer takes a free slot, or a new one.
+        let slots: Vec<usize> = new_consumers
+            .into_iter()
+            .map(|consumer| {
+                if let Some(slot) = consumers.iter().position(Option::is_none) {
+                    consumers[slot] = Some(consumer);
+                    slot
+                } else {
+                    consumers.push(Some(consumer));
+                    consumers.len() - 1
+                }
+            })
+            .collect();
         for mut ctx in new_contexts {
-            ctx.consumer_slot += slot_offset;
+            ctx.consumer_slot = slots[ctx.consumer_slot];
             contexts.push(ctx);
             stopped.push(false);
         }
         queues.extend(new_queues);
-        consumers.extend(new_consumers.into_iter().map(Some));
-        let new_group: NativeConsumers = consumers[slot_offset..].to_vec();
+        let new_group: NativeConsumers =
+            slots.iter().map(|slot| consumers[*slot].clone()).collect();
         Self::drain_startup_main(contexts, queues, &new_group, stopped, probe).await;
     }
 
@@ -1662,7 +1746,7 @@ impl IngestionTask {
         let required = ctx
             .mutable_segment
             .required_append_peak(&batch)?
-            .checked_add(ctx.fixed_startup_bytes)
+            .checked_add(ctx.fixed_bytes_at_admission)
             .context("record input/capture/startup peak overflow")?;
         if let Some(budget) = ctx.mutable_segment.ingestion_budget()?
             && required > budget.limit()

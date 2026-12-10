@@ -77,11 +77,27 @@ impl LiveSource {
     }
 
     /// The partition tasks that exist now.
-    pub fn tasks(&self) -> Vec<Arc<IngestionTask>> {
-        self.tasks
+    ///
+    /// # Errors
+    /// The task list lock is poisoned.
+    pub fn tasks(&self) -> Result<Vec<Arc<IngestionTask>>> {
+        Ok(self
+            .tasks
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .map_err(|e| anyhow::anyhow!("ingestion tasks lock poisoned: {e}"))?
+            .clone())
+    }
+
+    /// Give back the partitions that were registered with the runtime but never
+    /// activated (an activation that kept failing), so stopping the table has
+    /// nothing left to wait for.
+    ///
+    /// # Errors
+    /// The runtime registry is poisoned.
+    pub fn release_pending(&self) -> Result<()> {
+        self.spec
+            .runtime
+            .unregister_pending_source(&self.spec.config)
     }
 
     /// Ask the watcher and every partition task to stop, without waiting.
@@ -93,7 +109,7 @@ impl LiveSource {
     /// Ask the brokers once and apply the answer. Used at startup so a table
     /// whose topic exists is consuming before startup returns.
     pub fn refresh_now(&self, metadata: &TopicMetadata) {
-        self.apply(metadata.partitions());
+        self.apply_probe(tokio::task::block_in_place(|| metadata.partitions()));
     }
 
     /// Refresh on `interval` until shut down. A failed refresh is recorded in
@@ -115,11 +131,13 @@ impl LiveSource {
                 result = probe => result.map_err(anyhow::Error::from).and_then(|r| r),
                 () = self.stop_signal.notified() => return,
             };
-            self.apply(result);
+            self.apply_probe(result);
         }
     }
 
-    fn apply(&self, probe: Result<Option<i32>>) {
+    /// Apply what the brokers said about the topic: add the partitions that
+    /// have no source, activate them, and report the table's state.
+    pub(crate) fn apply_probe(&self, probe: Result<Option<i32>>) {
         let table = &self.spec.config.table_name;
         let outcome = probe.and_then(|count| {
             count.map_or_else(
@@ -131,20 +149,23 @@ impl LiveSource {
                                 "topic '{}' does not exist on '{}'; waiting for it to appear",
                                 self.spec.config.topic, self.spec.config.kafka_brokers
                             )),
-                        );
+                        )?;
                     }
                     self.activate()
                 },
                 |count| self.add_partitions(count),
             )
         });
-        match outcome {
+        let reported = match outcome {
             Ok(()) if self.partition_count() > 0 => self.clear_report(),
-            Ok(()) => {}
+            Ok(()) => Ok(()),
             Err(error) => {
                 tracing::warn!(table = %table, "ingestion source refresh failed: {error:#}");
-                self.report("error", Some(format!("{error:#}")));
+                self.report("error", Some(format!("{error:#}")))
             }
+        };
+        if let Err(error) = reported {
+            tracing::error!(table = %table, "ingestion source status not recorded: {error:#}");
         }
     }
 
@@ -155,13 +176,13 @@ impl LiveSource {
         let result = self.register_new_partitions(count);
         // Activate what was registered even if a later partition failed, and
         // retry anything left pending from an earlier failed activation.
-        let activated = self.spec.runtime.start();
+        let activated = self.spec.runtime.start_source(&self.spec.config);
         result.and(activated)
     }
 
     fn activate(&self) -> Result<()> {
         let _registration = self.spec.runtime.registration_guard()?;
-        self.spec.runtime.start()
+        self.spec.runtime.start_source(&self.spec.config)
     }
 
     fn register_new_partitions(&self, count: i32) -> Result<()> {
@@ -209,13 +230,19 @@ impl LiveSource {
                 &spec.runtime,
             )
             .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
+            if let Err(error) = spec.provider.add_partition(&segment) {
+                // The partition is registered but readers cannot see it: take
+                // it back so a retry builds it afresh.
+                spec.runtime
+                    .unregister_pending_partition(&spec.config, partition)?;
+                return Err(error);
+            }
             println!(
                 "  Ingesting '{}' from {} partition {partition} offset {}",
                 spec.config.table_name,
                 spec.config.topic,
                 segment.start_offset()
             );
-            spec.provider.add_partition(&segment)?;
             self.tasks
                 .lock()
                 .map_err(|e| anyhow::anyhow!("ingestion tasks lock poisoned: {e}"))?
@@ -225,9 +252,12 @@ impl LiveSource {
         Ok(())
     }
 
-    fn report(&self, status: &str, error: Option<String>) {
-        if let Ok(mut registry) = self.spec.health_registry.write() {
-            registry.insert(
+    fn report(&self, status: &str, error: Option<String>) -> Result<()> {
+        self.spec
+            .health_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
+            .insert(
                 self.spec.config.table_name.clone(),
                 TableHealth {
                     status: status.to_owned(),
@@ -238,14 +268,17 @@ impl LiveSource {
                     error,
                 },
             );
-        }
+        Ok(())
     }
 
     /// Drop the table-level status once the table has partitions: each
     /// partition reports its own.
-    fn clear_report(&self) {
-        if let Ok(mut registry) = self.spec.health_registry.write() {
-            registry.remove(&self.spec.config.table_name);
-        }
+    fn clear_report(&self) -> Result<()> {
+        self.spec
+            .health_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
+            .remove(&self.spec.config.table_name);
+        Ok(())
     }
 }

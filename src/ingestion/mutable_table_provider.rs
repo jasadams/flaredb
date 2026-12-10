@@ -261,7 +261,7 @@ impl MutableTableProvider {
     }
 
     /// Caller holds publication fence; catalog staging must follow this marker.
-    /// One pending sealed identity per fixed startup partition is supported.
+    /// One pending sealed identity per partition is supported.
     pub fn stage_flush_unfenced(&self, segment: &MutableSegment, id: &str) -> Result<()> {
         let mut staged = self
             .staged_flushes
