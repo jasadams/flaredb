@@ -479,7 +479,16 @@ async fn main() -> Result<()> {
             "  .table <config.json>                         — create table from config (schema + ingestion + indexes)"
         );
         println!(
-            "  .load <path> <table_name>                    — load a CSV or Parquet file as a table"
+            "  .load <path> <table_name>                    — load a CSV or Parquet file, a directory of them or a glob (a/*.parquet) into a table"
+        );
+        println!(
+            "                                                 one segment per file in byte-wise name order (hits_10 before hits_2); every file must match the table's schema;"
+        );
+        println!(
+            "                                                 ~ is your home directory; hidden files and subdirectories are skipped, and key=value/ partition directories are not read as columns;"
+        );
+        println!(
+            "                                                 an upsert table sees later files win for a repeated key"
         );
         println!(
             "  .create <table> '<schema_json>'               — create an empty table from schema"

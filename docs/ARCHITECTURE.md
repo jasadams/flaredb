@@ -182,7 +182,13 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   managed admission are refused with the table and the cause, `/health` is degraded, and no
   ingestion starts.
 - **Files.** `.load` and the REPL load CSV or Parquet through the one seal function
-  (`seal_loaded` in `src/file_load.rs`).
+  (`seal_loaded` in `src/file_load.rs`). `.load <path> <table>` takes a file, a directory
+  (every `.parquet` and `.csv` file directly in it, hidden files skipped, a leading `~` expanded) or a glob; `load_files` loads the files one
+  at a time in byte-wise name order (`hits_10` before `hits_2`), each its own segment and Iceberg commit, so memory is one file's. A
+  file that fails stops the load with its name and the count already loaded. On an upsert table
+  each file publishes through the same seal lock and key/validity path as a single `.load`, so a
+  later file wins for a repeated key. The REPL splits a multi-line paste into one command per
+  `.` line and one statement per `;` (`split_pasted_input`, `src/repl/mod.rs`).
 
 ## 8. Sealed storage: local catalog and Iceberg
 
