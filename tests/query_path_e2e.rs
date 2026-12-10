@@ -2586,7 +2586,7 @@ async fn fla189_managed_nullable_count_and_mutable_invalidation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla189_managed_all_valid_capture_ignores_later_registry_bitmap() {
+async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
     let h = fla189_harness(FLA189_HOT, true, false).await;
     let query = rust_olap::managed_query::ManagedQuery::begin(&h.ctx, None)
         .await
