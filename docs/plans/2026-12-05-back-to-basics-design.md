@@ -1,7 +1,7 @@
 # Back to Basics: Paring FlareDB to a Clean Core
 
 **Date:** 2026-12-05
-**Status:** Approved direction; phases not started
+**Status:** Phases 0-2 done (main at `0131386`, 2026-12-11); Phase 3 ticketed
 **Base commit:** `b64066f` (`origin/main`)
 **Builds on:** `2026-06-20-pinot-on-iceberg-target-architecture.md` (still the north star)
 
@@ -273,29 +273,69 @@ coverage including restart, and there is no `catalog.json`.
 
 ### Phase 3: Replace the October machinery
 
-- Memory: DataFusion `MemoryPool` reservations for ingestion; delete `memory_budget.rs`,
-  `memory_config*`, the detector and `ingestion/managed_*`.
-- Deadlines: one timeout and cancellation at the HTTP and Flight entry points; delete
-  `read_lifetime.rs`, `deadline_storage.rs` and `LifetimeExec`.
-- Snapshots: introduce `TableSnapshot` with atomic swap; delete the publication fence,
-  `managed_query.rs` and the `*_unfenced` API family.
-- File lifetime: pin Iceberg snapshots; delete `reader_retirement.rs`, `owned_recovery.rs`,
-  `owned_retirement.rs` and most of `file_lifetime.rs`. `storage_drop.rs` is not in any
-  deletion list and still depends on them: it imports
-  `reader_retirement::{RetirementRoot, RetirementState, prepare_writer_root}`
-  (`storage_drop.rs:5`) and calls `file_lifetime::with_local_mutation` and
-  `owned_retirement::journal_owned_drop`. `DROP TABLE` reaches it from
-  `repl/commands/table.rs:63`, and `main.rs:306` calls its startup recovery
-  (`recover_pending_drops`). Phase 2 made dropping the Iceberg table (the catalog's
-  `drop_table`) DROP's durable step; Phase 3 replaces the remaining retirement and cleanup
-  machinery.
-- Re-evaluate the vendored `iceberg-rust` patch once its hooks have fewer callers.
-- Move or delete the `#[cfg(test)]` fail-points and the `*_acceptance.rs` test modules in
-  `ingestion/` and `recovery.rs` as `task.rs` and `mutable_segment.rs` are rewritten
-  (moved here from Phase 1).
+A query takes one `TableSnapshot` and holds it; ingestion reserves memory from DataFusion's
+pool; a query has one timeout at its entry point; nothing keeps files alive except
+Iceberg's own immutability. Reviewed against main at `0131386` (2026-12-11).
 
-Done when: a concurrent ingest-and-query test shows no double count, no dip and no retry
-error, and ingestion memory stays within the configured pool under load.
+What the review found, which shapes the tickets:
+
+- **Nothing deletes data files in production.** Compaction and retention went in Phase 2,
+  `collect_writer_roots` and `try_retire_remote` are called only from tests, and DROP
+  renames the table directory into `reader-retirement/data/` where nothing ever empties
+  it. Leases, hardlink generations and the retirement journal now protect only two
+  things: an index rebuild overwriting a sidecar at the same path, and DROP's rename.
+- **One retirement effect is live.** `main.rs` installs a writer gate whose owned
+  authority can expire Iceberg snapshots by exact id (`owned_retirement.rs` →
+  `iceberg_sink.rs` `expire_owned_snapshot_ids`), although `docs/ARCHITECTURE.md` says
+  expiry is Phase 5. FLA-241 deletes it.
+- **The fence exists because validity is edited in place.** `BitmapRegistry` bitmaps are
+  mutated by the upsert writer, so a reader copies them under the fence. Validity becomes
+  copy-on-write first (FLA-238), then the snapshot replaces the fence (FLA-239).
+- **Work merged outside the plan builds on code Phase 3 deletes.** FLA-236 added
+  per-partition queue admission on `memory_budget` (`task.rs` `native_queue_allowance`,
+  `try_reserve_class`) and `table_source.rs` uses the managed buffers; Phase 2's
+  `file_load.rs` takes the publication fence and calls `*_unfenced` functions. FLA-239 and
+  FLA-244 rebuild those call sites. FLA-218 to FLA-222 and FLA-236 merged alongside
+  Phase 2 without being in this document.
+- **There are two memory detectors**: `memory_config/detector.rs` (cgroup/host) and
+  `ingestion/memory_pressure.rs` (an RSS poller with an emergency stop), plus a third
+  cgroup probe in `cli.rs` that sizes `--memory-limit`. One survives.
+- **No table reads from more than one source**, so FLA-185's multi-source case has no
+  counterpart in the code; the done test covers append-only and upsert tables.
+
+Tickets, run one at a time in this order (most touch `task.rs`, `query_exec.rs`,
+`schema_provider.rs` or `main.rs`):
+
+1. FLA-237: contract test first. Concurrent ingest and query on append-only and upsert
+   tables: no double count, no dip, no query error, run by default.
+2. FLA-238: upsert validity is copy-on-write; a reader keeps the version it started with.
+3. FLA-239: `TableSnapshot` with an atomic swap; delete the publication fence,
+   `staged_flushes`, the retry loop and the `*_unfenced` API.
+4. FLA-240: DROP TABLE drops the Iceberg table and deletes the local directory; startup
+   deletes local directories of tables Iceberg does not have. No retirement journal.
+5. FLA-241: delete `reader_retirement.rs`, `owned_retirement.rs`, `owned_recovery.rs`,
+   FlareDB's exact-id snapshot expiry, and the fork's `expire_exact_snapshot_ids` and
+   `set_snapshot_reference`.
+6. FLA-242: delete `file_lifetime.rs`, `LeaseExec`, hardlink generations and the fork's
+   `admit_tasks`, `ScanLease`, `PreparedTableScan` and `prepare_with_hooks`. An index
+   rebuild writes a new file name instead of overwriting, so no reader needs a lease.
+7. FLA-243: one `--query-timeout-secs` timeout at the HTTP, Flight and REPL entry points,
+   with cancellation on drop; delete `managed_query.rs`, `read_lifetime.rs`,
+   `deadline_storage.rs` and `LifetimeExec`; re-home `admit_current_table` so a query sees
+   one snapshot of a foreign table.
+8. FLA-244: ingestion reserves from the shared DataFusion pool, buffers in Arrow
+   builders, seals then pauses on refusal; FLA-236's queue admission moves to the pool.
+9. FLA-245: delete `memory_budget.rs`, `memory_config*`, the extra memory detectors,
+   `managed_*.rs` and their flags.
+10. FLA-246: remove the numbered fail-points and move the `*_acceptance.rs` test modules
+    out of `src/`, keeping every durability case as a default-run test under `tests/`.
+
+The vendored-patch re-evaluation is folded into FLA-241 and FLA-242, which delete the hooks
+that lose their callers and record the patch size. Upsert primary-key and validity memory
+stays unaccounted (open decision 4).
+
+Done when: FLA-237's tests pass with no `#[ignore]`, FLA-244's test shows ingestion memory
+stays within the configured pool under load, and none of the deleted modules remain.
 
 ### Phase 4: One query path
 
@@ -675,7 +715,7 @@ a comment with its reason.
 PRs jasadams/flaredb#117 (memory-limits design) and #90 (FLA-114 draft) were closed as
 superseded. FLA-130's requirement (declared ordering matches the data files, including
 NULLS FIRST/LAST) carries into Phase 4. FLA-185's requirement (upsert and multi-source
-tables under concurrent ingestion) is part of Phase 3's done test.
+tables under concurrent ingestion) is part of Phase 3's done test (FLA-237); no table reads from more than one source.
 
 ## Not in scope
 
