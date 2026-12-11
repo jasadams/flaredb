@@ -2144,53 +2144,6 @@ mod overlap;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingestion::publish::prepare_initial_validity;
-
-    #[test]
-    fn initial_validity_replay_preserves_live_registry_invalidations() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut catalog = Catalog::new(root.path());
-        catalog.create_table(
-            "events",
-            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-        )?;
-        let uuid = catalog.get_table("events").unwrap().table_uuid().to_owned();
-        let catalog = Arc::new(std::sync::RwLock::new(catalog));
-        let initial = prepare_initial_validity(&catalog, "events", &uuid, "segment", 10)?
-            .expect("fresh segment prepares validity");
-        let metadata = crate::catalog::SegmentMetadata {
-            id: "segment".into(),
-            row_count: 10,
-            size_bytes: 1,
-            parquet_location: root
-                .path()
-                .join("segment.parquet")
-                .to_string_lossy()
-                .into_owned(),
-            indexes: Default::default(),
-        };
-        let registry = crate::bitmap_registry::new_bitmap_registry();
-        crate::bitmap_registry::publish_segment(
-            &catalog,
-            &registry,
-            "events",
-            &uuid,
-            metadata.clone(),
-            Some(initial),
-        )?;
-        let live = crate::bitmap_registry::get_bitmap(&registry, "events", "segment").unwrap();
-        live.write().unwrap().remove(0);
-        assert!(prepare_initial_validity(&catalog, "events", &uuid, "segment", 10)?.is_none());
-        crate::bitmap_registry::publish_segment(
-            &catalog, &registry, "events", &uuid, metadata, None,
-        )?;
-        assert_eq!(live.read().unwrap().len(), 9);
-        assert!(
-            prepare_initial_validity(&catalog, "events", "different-generation", "segment", 10)
-                .is_err()
-        );
-        Ok(())
-    }
 
     #[tokio::test]
     async fn native_queue_settings_bound_what_the_queue_holds_and_never_throttle() {

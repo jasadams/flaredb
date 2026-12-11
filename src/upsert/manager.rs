@@ -487,15 +487,15 @@ fn append_timestamp(
 /// mutable segment, the key index (`None` for an append-only table), and the
 /// validity registry.
 pub struct Admission<'a> {
-    pub publication_fence: &'a std::sync::Mutex<()>,
-    pub segment: &'a Arc<MutableSegment>,
-    pub manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
-    pub bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
-    pub table_name: &'a str,
+    publication_fence: &'a std::sync::Mutex<()>,
+    segment: &'a Arc<MutableSegment>,
+    manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
+    bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
+    table_name: &'a str,
     /// The ingestion task's numbered failure points, which its tests use to
     /// prove each stage rolls back. Exists only in test builds.
     #[cfg(test)]
-    pub(crate) fail_point: Option<&'a std::sync::atomic::AtomicU8>,
+    fail_point: Option<&'a std::sync::atomic::AtomicU8>,
 }
 
 impl std::fmt::Debug for Admission<'_> {
