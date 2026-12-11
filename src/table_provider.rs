@@ -46,10 +46,11 @@ pub struct SegmentTable {
     admitted_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
     /// Live validity source for a provider that outlives writer batches (the
-    /// streaming `MutableTableProvider`'s immutable snapshot). A scan or a
-    /// publication snapshot resolves one [`TableValidity`] generation from it and
-    /// binds every segment to that generation. `None` keeps the validity the
-    /// segments were built with (the admitted/frozen view).
+    /// streaming `MutableTableProvider`'s immutable snapshot). Only
+    /// [`Self::publication_snapshot`] resolves a [`TableValidity`] generation
+    /// from it and binds every segment to that generation; that snapshot is the
+    /// only table safe to scan. `None` keeps the validity the segments were
+    /// built with (the admitted/frozen view).
     validity_source: Option<(crate::bitmap_registry::BitmapRegistry, String)>,
 }
 
@@ -92,8 +93,10 @@ impl SegmentTable {
         }
     }
 
-    /// Resolve validity from the registry on every scan/publication snapshot,
-    /// e.g. the streaming provider whose immutable segments outlive batches.
+    /// Tag this table with its live validity source, e.g. the streaming provider
+    /// whose immutable segments outlive batches. Only `publication_snapshot`
+    /// binds a generation; scanning this table directly is refused so a stale
+    /// source can never read as all-valid.
     #[must_use]
     pub fn with_validity_source(
         mut self,
@@ -237,6 +240,13 @@ impl TableProvider for SegmentTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        if self.validity_source.is_some() {
+            return Err(datafusion::common::DataFusionError::Internal(
+                "a SegmentTable with a live validity source must be captured with \
+                 publication_snapshot before it is scanned"
+                    .to_owned(),
+            ));
+        }
         let lifetime = state
             .config()
             .get_extension::<crate::read_lifetime::ReadLifetime>();
@@ -1575,6 +1585,29 @@ mod tests {
         assert_eq!(
             row_count, 2,
             "only Tokyo (13960000) and Shanghai (24870000) should match"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_refuses_a_live_validity_source_without_publication_snapshot() {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let table = SegmentTable::new(schema, vec![], no_cache())
+            .with_validity_source(registry, "events".to_owned());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        let error = table
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect_err("a live-source table must not scan without a capture");
+        assert!(
+            error.to_string().contains("publication_snapshot"),
+            "the refusal must name the required capture: {error}"
         );
     }
 

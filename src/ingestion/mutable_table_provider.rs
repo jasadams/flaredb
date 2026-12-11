@@ -564,8 +564,9 @@ impl MutableTableProvider {
     ///
     /// # Panics
     ///
-    /// Panics if the immutable-table lock is poisoned or the backing table is not
-    /// a [`crate::table_provider::SegmentTable`]. Both are invariant violations —
+    /// Panics if the immutable-table lock is poisoned, the backing table is not
+    /// a [`crate::table_provider::SegmentTable`], or the validity registry lock is
+    /// poisoned while reading the live flags. All are invariant violations —
     /// [`refresh_immutable_from_catalog`] always installs a `SegmentTable`, and a
     /// poisoned lock signals a prior panic — not recoverable states to paper over.
     #[must_use]
@@ -704,9 +705,10 @@ impl MutableTableProvider {
             segments,
             Arc::clone(&self.parquet_metadata_cache),
         );
-        // The immutable snapshot outlives admission batches, so its scans and
-        // publication captures resolve the generation the query starts with from
-        // the shared registry instead of serving the one built here.
+        // The immutable snapshot outlives admission batches. Only a publication
+        // capture resolves the generation the query starts with from the shared
+        // registry and binds it; a direct scan of this live-source table is
+        // refused rather than serving the generation built here.
         let new_immutable = if let Some(registry) = &self.bitmap_registry {
             new_immutable.with_validity_source(Arc::clone(registry), table_name.to_owned())
         } else {

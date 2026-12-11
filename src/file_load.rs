@@ -423,10 +423,11 @@ async fn publish_loaded(
     Ok(())
 }
 
-/// Publish a loaded segment of an upsert table: membership and an initial validity
-/// bitmap together, then the primary-key index entries and the invalidation of
-/// every row a loaded row overwrites. Holds the table's manager throughout, as the
-/// streaming seal does, so a concurrent upsert cannot interleave.
+/// Publish a loaded segment of an upsert table: membership, its initial validity
+/// bitmap and the invalidation of every sealed row a loaded row overwrites are one
+/// catalog+registry critical section, then the primary-key index entries move.
+/// Holds the table's manager throughout, as the streaming seal does, so a
+/// concurrent upsert cannot interleave.
 fn publish_loaded_upsert(
     target: &LoadTarget<'_>,
     upsert: &UpsertConfig,
@@ -473,15 +474,14 @@ fn publish_loaded_upsert(
     // Collect every prior immutable row the loaded rows supersede before
     // anything is published. They are applied in the same catalog+registry
     // critical section as the new segment, so a reader can never observe the
-    // new row without the invalidations that hide the old one.
+    // new row without the invalidations that hide the old one; the registry
+    // validates every touched segment there before membership changes.
     let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
         std::collections::HashMap::new();
     for hash in winners.keys() {
         if let Some(previous) = manager.lookup(*hash)
             && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
         {
-            crate::bitmap_registry::get_bitmap(&registries.bitmaps, table_name, segment_id)
-                .with_context(|| format!("prior row bitmap missing for segment '{segment_id}'"))?;
             invalidations
                 .entry(segment_id.clone())
                 .or_default()
