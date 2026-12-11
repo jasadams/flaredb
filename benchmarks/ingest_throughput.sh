@@ -6,15 +6,24 @@
 # natively against it with the `events` table of deploy/config/events.json, and
 # reports rows/min and CPU from first record to the last offset.
 #
-#   benchmarks/ingest_throughput.sh [--rows N] [--bin PATH] [--keep-topic]
+#   benchmarks/ingest_throughput.sh [--rows N] [--bin PATH] [--segment-rows N]
+#                                   [--copy-from NETWORK:BROKERS]
 #
-# Needs: docker, python3, a release build (scripts/dev-build cargo build --release).
+# --copy-from reads the first N records of topic `unified-events` from another
+# Redpanda (read-only, no consumer group, through a throwaway container on that
+# container network, e.g. fla202_default:redpanda:9092) instead of generating
+# events, so the same run can use real data.
+#
+# Needs: a container runtime (CONTAINER_RT, default docker; podman on Linux),
+# python3, a release build (scripts/dev-build cargo build --release).
 # macOS needs the memory flags below; they are harmless on Linux.
 set -euo pipefail
 
 ROWS=300000
 BIN=target/release/rust-olap
 SEGMENT_ROWS=100000
+COPY_FROM=
+RT=${CONTAINER_RT:-docker}
 PORT_KAFKA=29192
 PORT_HTTP=28214
 NAME=fla214bench-redpanda
@@ -23,6 +32,7 @@ while [ $# -gt 0 ]; do
     --rows) ROWS=$2; shift 2 ;;
     --bin) BIN=$2; shift 2 ;;
     --segment-rows) SEGMENT_ROWS=$2; shift 2 ;;
+    --copy-from) COPY_FROM=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -34,23 +44,31 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/fla214bench.XXXXXX")
 SERVER_PID=""
 cleanup() {
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  $RT rm -f "$NAME" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
-docker run -d --name "$NAME" --memory 1g -p "$PORT_KAFKA:$PORT_KAFKA" \
+$RT rm -f "$NAME" >/dev/null 2>&1 || true
+$RT run -d --name "$NAME" --memory 1g -p "$PORT_KAFKA:$PORT_KAFKA" \
   redpandadata/redpanda:v24.3.7 redpanda start --smp 1 --memory 512M --overprovisioned \
   --node-id 0 --check=false --kafka-addr "0.0.0.0:$PORT_KAFKA" \
   --advertise-kafka-addr "localhost:$PORT_KAFKA" >/dev/null
 for _ in $(seq 60); do
-  docker exec "$NAME" rpk cluster info >/dev/null 2>&1 && break
+  $RT exec "$NAME" rpk cluster info >/dev/null 2>&1 && break
   sleep 1
 done
-docker exec "$NAME" rpk topic create unified-events -p 1 >/dev/null
-python3 "$HERE/gen_events.py" "$ROWS" | docker exec -i "$NAME" rpk topic produce unified-events >/dev/null
-END=$(docker exec "$NAME" rpk topic describe unified-events -p | awk 'NR>1 {print $6}')
+$RT exec "$NAME" rpk topic create unified-events -p 1 >/dev/null
+if [ -n "$COPY_FROM" ]; then
+  SRC_NET=${COPY_FROM%%:*}
+  SRC_BROKERS=${COPY_FROM#*:}
+  $RT run --rm --memory 256m --network "$SRC_NET" redpandadata/redpanda:v24.3.7 \
+    -X "brokers=$SRC_BROKERS" topic consume unified-events -o start -n "$ROWS" -f '%v\n' \
+    | $RT exec -i "$NAME" rpk topic produce unified-events >/dev/null
+else
+  python3 "$HERE/gen_events.py" "$ROWS" | $RT exec -i "$NAME" rpk topic produce unified-events >/dev/null
+fi
+END=$($RT exec "$NAME" rpk topic describe unified-events -p | awk 'NR>1 {print $6}')
 [ "$END" = "$ROWS" ] || { echo "topic holds $END records, expected $ROWS" >&2; exit 1; }
 
 mkdir -p "$WORK/tables" "$WORK/data"
@@ -69,7 +87,11 @@ PY
 SERVER_PID=$!
 
 cpu_seconds() { # cumulative user+system CPU seconds of the server
-  ps -o time= -p "$SERVER_PID" | awk -F'[:.]' '{ n=NF; s=$(n-1)+$(n-2)*60; if (n>=4) s+=$(n-3)*3600; print s+$n/100 }'
+  if [ -r "/proc/$SERVER_PID/stat" ]; then # Linux: utime + stime in clock ticks
+    awk -v hz="$(getconf CLK_TCK)" '{ print ($14 + $15) / hz }' "/proc/$SERVER_PID/stat"
+  else # macOS: [[H:]M:]SS.hh
+    ps -o time= -p "$SERVER_PID" | awk '{ n = split($1, p, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + p[i]; print s }'
+  fi
 }
 rows_now() {
   curl -s "http://127.0.0.1:$PORT_HTTP/health" | python3 -c '

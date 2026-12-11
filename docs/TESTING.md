@@ -26,7 +26,8 @@ over the same directory).
 
 ### Kafka ingest throughput
 
-`benchmarks/ingest_throughput.sh` (about a minute; needs Docker and a release build) measures
+`benchmarks/ingest_throughput.sh` (about a minute; needs a container runtime, `docker` by default or
+`CONTAINER_RT=podman`, and a release build) measures
 rows per minute and CPU for one single-partition topic. Its method and committed numbers are
 in `benchmarks/baselines/2026-12-ingest-throughput.md`; re-run it after any change to the
 ingestion loop, the consumer settings or the mutable segment.

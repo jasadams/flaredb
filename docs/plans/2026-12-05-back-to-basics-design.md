@@ -329,6 +329,9 @@ Tickets, run one at a time in this order (most touch `task.rs`, `query_exec.rs`,
    `managed_*.rs` and their flags.
 10. FLA-246: remove the numbered fail-points and move the `*_acceptance.rs` test modules
     out of `src/`, keeping every durability case as a default-run test under `tests/`.
+12. FLA-248 (after FLA-244): charge the native Kafka memory consumer settings cannot bound
+    (decompressed batches, a producer batch larger than the fetch limit) at its real size on
+    the pool.
 
 The vendored-patch re-evaluation is folded into FLA-241 and FLA-242, which delete the hooks
 that lose their callers and record the patch size. Upsert primary-key and validity memory

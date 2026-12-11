@@ -25,15 +25,24 @@ system time as a percentage of one core, so 100% is one core fully busy.
 
 Machine: MacBook Pro (10 cores, 32 GiB), Docker Desktop 7.7 GiB VM, Redpanda v24.3.7 in
 the container, FlareDB native. Release build. Memory flags
-`--memory-envelope 4G --memory-ingestion 1G --memory-limit 3G`.
+`--memory-envelope 4G --memory-ingestion 1G --memory-limit 3G`. Other teams' jobs shared the
+machine (load average 20-28 on 10 cores during the final runs), so rates vary by about 20% between
+runs.
 
 | Run | Before (main 19655cf) | After (FLA-214) | Speed-up |
 |---|---|---|---|
-| 300,000 events | 353,734 rows/min, 27% of one core | 1,651,329 rows/min, 106% | 4.7x |
-| 1,000,000 events | 350,649 rows/min, 30% of one core | 1,425,916 rows/min, 106% | 4.1x |
+| 300,000 generated events | 353,734 rows/min, 27% of one core | 1,370,243 rows/min, 93% | 3.9x |
+| 1,000,000 generated events (earlier settings, see below) | 350,649 rows/min, 30% | 1,425,916 rows/min, 106% | 4.1x |
+| first 2,000,000 events of the FLA-200 `unified-events` topic | 391,820 rows/min, 18% of one core | 1,664,569 rows/min, 74% | 4.2x |
 
-Before: the process was idle about 70% of the time. After: it uses one full core, which is the
-limit for a single partition (one lane decodes and appends).
+The real-topic row copied the first 2,000,000 records of the FLA-200 `unified-events` topic
+(read-only, no consumer group, through a throwaway container on the FLA-202 stack's network) into
+the benchmark's own Redpanda: `benchmarks/ingest_throughput.sh --rows 2000000 --segment-rows 500000
+--copy-from fla202_default:redpanda:9092`. The FLA-200 re-ingest ran at about 125k rows/min; on this
+setup the broker holds the log in its container's memory-cached filesystem, so absolute rates are
+higher than a 21 GB log, and the ratio is the result. Before: the process is idle about 70-80% of
+the time. After: it uses most of one core, which is the limit for a single partition (one lane
+decodes and appends); the remainder is waiting for the next 32 KiB fetch on a loaded machine.
 
 ## Where the time went
 
@@ -58,12 +67,24 @@ an empty queue, so every fetch cycle left the ingest task idle.
 |---|---|
 | old settings (min 1, queue 256 KiB, fetch 1 MiB) | 6.4k records/s (measured over 18 s) |
 | `fetch.queue.backoff.ms=1`, min 100000, queue 256 KiB, fetch 1 MiB | all 590,000 in 0.72 s (about 820k records/s) |
-| the new settings (backoff 1 ms, min 100000, queue 128 KiB, fetch 128 KiB) | all 590,000 in 0.44 s (about 1.3M records/s) |
+| first version (backoff 1 ms, min 100000, queue 128 KiB, fetch 128 KiB) | all 590,000 in 0.44 s (about 1.3M records/s) |
 
 ## The fix
 
-The consumer settings in `native_queue_settings` (`src/ingestion/task.rs`) now keep the byte
-limit as the only prefetch bound and shrink the fetch so the worst case per partition is
-the 256 KiB the partition already admits (queue limit 128 KiB plus one 128 KiB response). Before,
-one 1 MiB response could land in a queue admitted at 256 KiB. A record larger than a response
-is still delivered whole by the broker (tested with 200 KB, 900 KB, 3 MiB and 9 MiB records).
+`native_queue_settings` (`src/ingestion/task.rs`) sets `fetch.queue.backoff.ms=5`, a 160-message
+queue cap, 65,000 queued value bytes and 32 KiB fetch responses. What a partition's librdkafka
+queue can hold is then at most 65,000 value bytes, plus 160 messages at about 1 KiB of overhead
+each (librdkafka counts only value bytes against its byte limit; the 1 KiB per message is the
+review's measurement), plus one 32 KiB response: 254 KiB, within the 256 KiB the partition admits.
+Before, a 1 MiB response could land in a queue admitted at 256 KiB.
+
+Not bounded by any consumer setting (the same before and after, and smaller after): the number
+of messages in one response of tiny values, the decompressed size of a compressed batch, and a
+producer batch larger than the fetch limit, which the broker returns whole. FLA-248 charges
+that at its real size on the pool. A record larger than a response is still delivered whole
+(tested with 200 KB, 900 KB, 3 MiB and 9 MiB records).
+
+The first version of the fix used a 128 KiB queue, 128 KiB responses, no count cap and
+`queued.min.messages=100000`; it measured 1,651,329 rows/min on the 300,000-event run. It admitted
+256 KiB but could hold several times that once per-message overhead was counted, so it was
+tightened to the settings above.
