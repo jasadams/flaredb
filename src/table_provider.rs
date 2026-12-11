@@ -45,6 +45,13 @@ pub struct SegmentTable {
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     admitted_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
+    /// Live validity source for a provider that outlives writer batches (the
+    /// streaming `MutableTableProvider`'s immutable snapshot). Only
+    /// [`Self::publication_snapshot`] resolves a [`TableValidity`] generation
+    /// from it and binds every segment to that generation; that snapshot is the
+    /// only table safe to scan. `None` keeps the validity the segments were
+    /// built with (the admitted/frozen view).
+    validity_source: Option<(crate::bitmap_registry::BitmapRegistry, String)>,
 }
 
 /// Query options shared by each homogeneous storage group.
@@ -82,7 +89,61 @@ impl SegmentTable {
             reader_policy: None,
             admitted_lifetime: None,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
+            validity_source: None,
         }
+    }
+
+    /// Tag this table with its live validity source, e.g. the streaming provider
+    /// whose immutable segments outlive batches. Only `publication_snapshot`
+    /// binds a generation; scanning this table directly is refused so a stale
+    /// source can never read as all-valid.
+    #[must_use]
+    pub fn with_validity_source(
+        mut self,
+        registry: crate::bitmap_registry::BitmapRegistry,
+        table_name: String,
+    ) -> Self {
+        self.validity_source = Some((registry, table_name));
+        self
+    }
+
+    /// The table's validity generation right now, when this provider has a live
+    /// source. `None` means the segments' bound validity is authoritative.
+    fn current_validity(&self) -> anyhow::Result<Option<crate::bitmap_registry::TableValidity>> {
+        match &self.validity_source {
+            Some((registry, table_name)) => {
+                crate::bitmap_registry::current_table_validity(Some(registry), table_name)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Whether each segment currently has a validity bitmap: from the live
+    /// generation when this provider has a source, otherwise from the validity
+    /// bound to the segments at construction.
+    ///
+    /// # Errors
+    /// The registry lock is poisoned.
+    pub fn validity_flags(&self) -> anyhow::Result<Vec<bool>> {
+        let flags = self.current_validity()?.map_or_else(
+            || {
+                self.segments
+                    .iter()
+                    .map(|segment| segment.valid_doc_ids_snapshot().is_some())
+                    .collect()
+            },
+            |validity| {
+                self.segments
+                    .iter()
+                    .map(|segment| {
+                        segment
+                            .catalog_segment_id()
+                            .is_some_and(|id| validity.segment(id).is_some())
+                    })
+                    .collect()
+            },
+        );
+        Ok(flags)
     }
 
     pub(crate) fn with_admitted_lifetime(
@@ -109,13 +170,26 @@ impl SegmentTable {
         self
     }
 
-    /// Capture all immutable validity versions under the caller's table fence.
-    pub(crate) fn publication_snapshot(&self) -> anyhow::Result<Self> {
+    /// Capture the validity generation of every segment under the caller's table
+    /// fence. The bitmaps are shared `Arc`s; nothing is copied. The result is
+    /// frozen: it keeps no live validity source.
+    pub fn publication_snapshot(&self) -> anyhow::Result<Self> {
+        let validity = self.current_validity()?;
         let segments = self
             .segments
             .iter()
-            .map(|segment| segment.publication_snapshot().map(Arc::new))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .map(|segment| {
+                let mut snapshot = segment.publication_snapshot();
+                if let Some(validity) = &validity {
+                    snapshot = snapshot.with_validity(
+                        segment
+                            .catalog_segment_id()
+                            .and_then(|id| validity.segment(id)),
+                    );
+                }
+                Arc::new(snapshot)
+            })
+            .collect::<Vec<_>>();
         Ok(Self {
             schema: Arc::clone(&self.schema),
             segments,
@@ -124,6 +198,7 @@ impl SegmentTable {
             reader_policy: self.reader_policy.clone(),
             admitted_lifetime: self.admitted_lifetime.clone(),
             scan_policy: self.scan_policy,
+            validity_source: None,
         })
     }
 
@@ -165,6 +240,13 @@ impl TableProvider for SegmentTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        if self.validity_source.is_some() {
+            return Err(datafusion::common::DataFusionError::Internal(
+                "a SegmentTable with a live validity source must be captured with \
+                 publication_snapshot before it is scanned"
+                    .to_owned(),
+            ));
+        }
         let lifetime = state
             .config()
             .get_extension::<crate::read_lifetime::ReadLifetime>();
@@ -331,12 +413,12 @@ impl TableProvider for SegmentTable {
             let validity =
                 validity.filter(|bitmap| physical_rows == 0 || bitmap.len() < physical_rows);
             let effective = match (match_bitmap, validity) {
-                (Some(matches), Some(valid)) => Some(matches & valid),
-                (Some(matches), None) => Some(matches),
+                (Some(matches), Some(valid)) => Some(Arc::new(&matches & &*valid)),
+                (Some(matches), None) => Some(Arc::new(matches)),
                 (None, Some(valid)) => Some(valid),
                 (None, None) => None,
             };
-            if effective.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            if effective.as_ref().is_some_and(|bitmap| bitmap.is_empty()) {
                 continue;
             }
             let original_source = if url.starts_with("s3://") {
@@ -1115,14 +1197,14 @@ pub(crate) fn url_to_object_store_path(url: &str) -> String {
 type NativeScanFile = (
     String,
     u64,
-    Option<RoaringBitmap>,
+    Option<Arc<RoaringBitmap>>,
     Option<std::path::PathBuf>,
 );
 
 type NativeScanSnapshot = (
     Arc<crate::file_lifetime::FileLease>,
     ParquetSegment,
-    Option<RoaringBitmap>,
+    Option<Arc<RoaringBitmap>>,
     Option<RoaringBitmap>,
     String,
 );
@@ -1341,7 +1423,7 @@ mod tests {
             seg_dir,
             Arc::clone(&schema),
             None,
-            Some(Arc::new(std::sync::RwLock::new(valid))),
+            Some(Arc::new(valid)),
             meta.row_count,
             Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
             None,
@@ -1503,6 +1585,29 @@ mod tests {
         assert_eq!(
             row_count, 2,
             "only Tokyo (13960000) and Shanghai (24870000) should match"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_refuses_a_live_validity_source_without_publication_snapshot() {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let table = SegmentTable::new(schema, vec![], no_cache())
+            .with_validity_source(registry, "events".to_owned());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        let error = table
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect_err("a live-source table must not scan without a capture");
+        assert!(
+            error.to_string().contains("publication_snapshot"),
+            "the refusal must name the required capture: {error}"
         );
     }
 

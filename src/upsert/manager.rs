@@ -609,14 +609,8 @@ impl<'a> Admission<'a> {
             if let Some(old) = manager.lookup(*hash)
                 && let SegmentRef::Immutable { segment_id } = &old.segment_ref
             {
-                let bitmap =
-                    crate::bitmap_registry::get_bitmap(self.bitmaps, self.table_name, segment_id)
-                        .context("prior row bitmap missing")?;
-                drop(
-                    bitmap
-                        .read()
-                        .map_err(|error| anyhow::anyhow!("prior bitmap poisoned: {error}"))?,
-                );
+                crate::bitmap_registry::get_bitmap(self.bitmaps, self.table_name, segment_id)
+                    .context("prior row bitmap missing")?;
             }
         }
         Ok(())
@@ -630,6 +624,11 @@ impl<'a> Admission<'a> {
         previous_offset: i64,
     ) -> Result<()> {
         let mut undo: Vec<(u64, Option<RecordLocation>)> = Vec::new();
+        // One batch's sealed-segment invalidations, published together after
+        // every row has been admitted. Keyed by segment so each bitmap is
+        // copied once no matter how many rows of the batch touch it.
+        let mut invalidations: std::collections::HashMap<String, RoaringBitmap> =
+            std::collections::HashMap::new();
         for (row, hash) in hashes.into_iter().enumerate() {
             let previous = mgr.add_record(
                 hash,
@@ -641,51 +640,68 @@ impl<'a> Admission<'a> {
             #[cfg(not(test))]
             let injected: Result<()> = Ok(());
             let result = injected.and_then(|()| {
-                previous.as_ref().map_or_else(
-                    || Ok(()),
-                    |previous| match &previous.segment_ref {
+                previous
+                    .as_ref()
+                    .map_or(Ok(()), |previous| match &previous.segment_ref {
                         SegmentRef::Mutable(old) => old.invalidate_row_unfenced(previous.doc_id),
                         SegmentRef::Immutable { segment_id } => {
-                            crate::bitmap_registry::invalidate_row(
-                                self.bitmaps,
-                                self.table_name,
-                                segment_id,
-                                previous.doc_id,
-                            )
+                            invalidations
+                                .entry(segment_id.clone())
+                                .or_default()
+                                .insert(previous.doc_id);
+                            Ok(())
                         }
-                    },
-                )
+                    })
             });
             if let Err(error) = result {
                 mgr.restore_record(hash, previous);
-                for (hash, old) in undo.into_iter().rev() {
-                    if let Some(old) = &old {
-                        match &old.segment_ref {
-                            SegmentRef::Mutable(old_segment) => {
-                                old_segment.restore_row_unfenced(old.doc_id)?;
-                            }
-                            SegmentRef::Immutable { segment_id } => {
-                                let bitmap = crate::bitmap_registry::get_bitmap(
-                                    self.bitmaps,
-                                    self.table_name,
-                                    segment_id,
-                                )
-                                .context("rollback bitmap missing")?;
-                                bitmap
-                                    .write()
-                                    .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?
-                                    .insert(old.doc_id);
-                            }
-                        }
-                    }
-                    mgr.restore_record(hash, old);
-                }
-                self.segment
-                    .rollback_append_unfenced(start_row, previous_offset)?;
+                self.rollback_admission(mgr, undo, start_row, previous_offset)?;
                 return Err(error.context("unpublished upsert rolled back"));
             }
             undo.push((hash, previous));
         }
+        #[cfg(test)]
+        if let Err(error) = self.stage(8) {
+            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+            return Err(error);
+        }
+        // Publish the whole batch's sealed-segment invalidations as one
+        // generation, so a reader sees all of them or none.
+        if !invalidations.is_empty()
+            && let Err(error) = crate::bitmap_registry::invalidate_rows(
+                self.bitmaps,
+                self.table_name,
+                &invalidations,
+            )
+        {
+            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+            return Err(error.context("unpublished upsert validity rolled back"));
+        }
+        Ok(())
+    }
+
+    /// Undo an unpublished admission batch: restore the mutable-tier rows the
+    /// batch invalidated and the key-index winners, then roll back the append.
+    ///
+    /// Sealed-segment validity needs no undo: the batch's invalidations are only
+    /// published after every row succeeded, in one generation.
+    fn rollback_admission(
+        &self,
+        mgr: &mut PartitionUpsertManager,
+        undo: Vec<(u64, Option<RecordLocation>)>,
+        start_row: u32,
+        previous_offset: i64,
+    ) -> Result<()> {
+        for (hash, old) in undo.into_iter().rev() {
+            if let Some(old) = &old
+                && let SegmentRef::Mutable(old_segment) = &old.segment_ref
+            {
+                old_segment.restore_row_unfenced(old.doc_id)?;
+            }
+            mgr.restore_record(hash, old);
+        }
+        self.segment
+            .rollback_append_unfenced(start_row, previous_offset)?;
         Ok(())
     }
 }

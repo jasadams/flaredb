@@ -564,8 +564,9 @@ impl MutableTableProvider {
     ///
     /// # Panics
     ///
-    /// Panics if the immutable-table lock is poisoned or the backing table is not
-    /// a [`crate::table_provider::SegmentTable`]. Both are invariant violations —
+    /// Panics if the immutable-table lock is poisoned, the backing table is not
+    /// a [`crate::table_provider::SegmentTable`], or the validity registry lock is
+    /// poisoned while reading the live flags. All are invariant violations —
     /// [`refresh_immutable_from_catalog`] always installs a `SegmentTable`, and a
     /// poisoned lock signals a prior panic — not recoverable states to paper over.
     #[must_use]
@@ -578,10 +579,8 @@ impl MutableTableProvider {
             .as_ref()
             .downcast_ref::<crate::table_provider::SegmentTable>()
             .expect("immutable backing table is always a SegmentTable")
-            .segments()
-            .iter()
-            .map(|seg| seg.valid_doc_ids_snapshot().is_some())
-            .collect()
+            .validity_flags()
+            .expect("validity registry lock poisoned while reading flags")
     }
 
     /// Rebuild the immutable `SegmentTable` snapshot from the catalog's
@@ -666,18 +665,14 @@ impl MutableTableProvider {
             .iter()
             .map(|(id, row_count, parquet_location, size_bytes)| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(id);
-                // Upsert validity bitmap (FLA-127): resolve identically to
-                // OlapSchema::table (from the registry)
-                // so the streaming override excludes upsert-invalidated rows. A
-                // registry miss ⇒ None ⇒ all rows valid (append-only).
-                let valid_doc_ids = self.bitmap_registry.as_ref().and_then(|registry| {
-                    crate::bitmap_registry::get_bitmap(registry, table_name, id)
-                });
+                // Validity is bound at capture, not here: this snapshot outlives
+                // admission batches, and a bitmap pinned at build time would be
+                // stale and would make every writer batch copy it.
                 let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),
                     None,
-                    valid_doc_ids,
+                    None,
                     *row_count,
                     Arc::clone(&self.star_tree_cache),
                     self.inverted_cache.as_ref().map(Arc::clone),
@@ -710,6 +705,15 @@ impl MutableTableProvider {
             segments,
             Arc::clone(&self.parquet_metadata_cache),
         );
+        // The immutable snapshot outlives admission batches. Only a publication
+        // capture resolves the generation the query starts with from the shared
+        // registry and binds it; a direct scan of this live-source table is
+        // refused rather than serving the generation built here.
+        let new_immutable = if let Some(registry) = &self.bitmap_registry {
+            new_immutable.with_validity_source(Arc::clone(registry), table_name.to_owned())
+        } else {
+            new_immutable
+        };
         let new_immutable = if let Some(policy) = reader_policy {
             new_immutable.with_reader_policy(policy)
         } else {

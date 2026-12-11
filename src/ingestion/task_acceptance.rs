@@ -681,6 +681,102 @@ async fn unpublished_append_and_pk_failures_restore_prior_winner() {
     }
 }
 
+/// The batch's sealed-segment invalidation is published only after every row
+/// was admitted. A failure at that publication restores the append and the key
+/// index, and must leave the sealed segment's validity generation untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(2 * 1024 * 1024);
+    let pipeline = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "publication",
+        &[0],
+        None,
+        false,
+        true,
+    );
+    let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let ctx = &contexts[0];
+    let first = br#"{"city":"same","country":"US","population":1}"#;
+    IngestionTask::process_record(ctx, first, 0).unwrap();
+    IngestionTask::flush_segment(ctx).await.unwrap();
+    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.stats.durable_offset(), 0);
+
+    let segment_id = catalog
+        .read()
+        .unwrap()
+        .get_table("publication")
+        .unwrap()
+        .segments()[0]
+        .id
+        .clone();
+    let sealed = crate::bitmap_registry::get_bitmap(&pipeline.bitmaps, "publication", &segment_id)
+        .expect("sealed segment registered validity");
+    let sealed_len = sealed.len();
+    assert_eq!(sealed_len, 1);
+
+    let batch = deserialize_json_batch(&[first.as_slice()], &ctx.deser_schema)
+        .unwrap()
+        .0;
+    let manager = ctx.upsert_manager.as_ref().unwrap();
+    let hash = manager.lock().unwrap().hash_primary_key(&batch, 0).unwrap();
+    {
+        let winner = manager.lock().unwrap().lookup(hash).unwrap().clone();
+        assert!(
+            matches!(&winner.segment_ref, SegmentRef::Immutable { segment_id: id } if id == &segment_id),
+            "flush must re-point the key at the sealed row"
+        );
+        assert_eq!(winner.doc_id, 0);
+    }
+
+    ctx.fail_point.store(8, Ordering::Relaxed);
+    assert!(
+        IngestionTask::process_record(ctx, br#"{"city":"same","country":"US","population":2}"#, 1)
+            .is_err(),
+        "the injected validity-publication failure must fail the record"
+    );
+    ctx.fail_point.store(0, Ordering::Relaxed);
+
+    assert_eq!(
+        ctx.mutable_segment.num_rows(),
+        0,
+        "the failed append must be rolled back"
+    );
+    assert_eq!(
+        ctx.mutable_segment.latest_offset(),
+        0,
+        "the failed append must not advance the mutable offset"
+    );
+    assert_eq!(ctx.stats.rows_ingested(), 1);
+    {
+        let winner = manager.lock().unwrap().lookup(hash).unwrap().clone();
+        assert!(
+            matches!(&winner.segment_ref, SegmentRef::Immutable { segment_id: id } if id == &segment_id),
+            "the key-index winner must stay on the sealed row"
+        );
+        assert_eq!(winner.doc_id, 0);
+    }
+    let after = crate::bitmap_registry::get_bitmap(&pipeline.bitmaps, "publication", &segment_id)
+        .expect("sealed segment still registered");
+    assert!(
+        Arc::ptr_eq(&sealed, &after),
+        "a failed publication must not replace the sealed generation"
+    );
+    assert_eq!(after.len(), sealed_len, "the sealed bitmap is unchanged");
+
+    // The record is still admissible once the failure is cleared.
+    IngestionTask::process_record(ctx, br#"{"city":"same","country":"US","population":2}"#, 1)
+        .unwrap();
+    assert_eq!(ctx.mutable_segment.num_rows(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seal_publication_stage_failures_remain_replayable() {
     for point in 4..=6 {

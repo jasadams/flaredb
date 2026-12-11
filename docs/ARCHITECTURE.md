@@ -287,11 +287,14 @@ primary-key columns, optional comparison column). It is merge-on-write:
   key to its current segment and row. Ingesting a newer row invalidates the older one.
 - Validity is a `RoaringBitmap` per immutable segment, held in `BitmapRegistry`
   (`src/bitmap_registry.rs`). That in-memory registry is the **one validity store**: nothing
-  is written to disk or to the index store. Startup rebuilds it from the committed Iceberg
-  rows in commit order (`src/committed_recovery.rs`), and the upsert manager updates it live
-  as newer rows arrive and as segments seal. Scans apply it as a row selection; the aggregate
-  path applies it in `SegmentQueryExec`. A segment of an upsert table that is missing from
-  the registry fails admission rather than reading as all-valid.
+  is written to disk or to the index store. Validity is copy-on-write: a segment's bitmap is
+  an immutable `Arc`, an admission batch copies each touched segment's bitmap at most once
+  and publishes every one of them under a single registry lock, and a reader takes the
+  generation it started with and keeps it for the query. Startup rebuilds the registry from
+  the committed Iceberg rows in commit order (`src/committed_recovery.rs`), and the upsert
+  manager updates it as newer rows arrive and as segments seal. Scans apply it as a row
+  selection; the aggregate path applies it in `SegmentQueryExec`. A segment of an upsert
+  table that is missing from the registry fails admission rather than reading as all-valid.
 - The Kafka topic must be partitioned by primary key, so one writer owns each key's
   invalidations.
 

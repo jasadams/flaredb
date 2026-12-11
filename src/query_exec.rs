@@ -2176,8 +2176,8 @@ impl SegmentQueryPlanner {
 
     /// Attach the in-memory bitmap registry, the one validity store.
     ///
-    /// When set, `build_cached_segments` reads validity bitmaps from the
-    /// registry as shared `Arc<RwLock<RoaringBitmap>>` references.
+    /// When set, `build_cached_segments` captures one validity generation from
+    /// the registry per query and binds every segment to it.
     #[must_use]
     pub fn with_bitmap_registry(
         mut self,
@@ -2185,21 +2185,6 @@ impl SegmentQueryPlanner {
     ) -> Self {
         self.bitmap_registry = Some(bitmap_registry);
         self
-    }
-
-    /// Resolve a validity bitmap from the in-memory registry.
-    ///
-    /// Returns the shared `Arc<RwLock<RoaringBitmap>>` so that cached
-    /// `ParquetSegment` instances always see live bitmap state — upsert
-    /// invalidations modify the bitmap through the same `Arc`. `None` ⇒ all rows valid.
-    fn bitmap_from_registry(
-        &self,
-        table_name: &str,
-        segment_id: &str,
-    ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
-        self.bitmap_registry.as_ref().and_then(|registry| {
-            crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
-        })
     }
 
     /// Bind direct extension-planner callers to the original admission token too.
@@ -2429,11 +2414,10 @@ impl SegmentQueryPlanner {
     /// Reuse cached segment payloads with this query's frozen validity and token.
     /// Build segments using the segment cache.
     ///
-    /// Used for ALL tables (both upsert and non-upsert). For upsert tables,
-    /// the cached `ParquetSegment` holds a shared `Arc<RwLock<RoaringBitmap>>`
-    /// from the registry. Upsert invalidations modify the bitmap through the
-    /// same `Arc`, so cached segments always see the live bitmap state — no
-    /// separate uncached path is needed.
+    /// Used for ALL tables (both upsert and non-upsert). For an upsert table,
+    /// every cached segment is bound to the validity generation the reader
+    /// captured; the bitmaps are shared `Arc`s, so a writer batch published
+    /// after the capture is invisible to this query.
     ///
     /// Uses two-phase locking: first checks with a read lock whether all
     /// segments are cached (fast path for concurrent readers), only
@@ -2442,19 +2426,22 @@ impl SegmentQueryPlanner {
         cache: &HashMap<String, Arc<ParquetSegment>>,
         table: &str,
         metas: &[crate::catalog::SegmentMetadata],
+        validity: Option<&crate::bitmap_registry::TableValidity>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
         metas
             .iter()
             .map(|meta| {
                 let segment = &cache[&format!("{table}/{}", meta.id)];
-                if segment.has_validity_bitmap() {
-                    segment
-                        .publication_snapshot()
-                        .map(|snapshot| Arc::new(snapshot) as Arc<dyn Segment>)
-                        .map_err(|error| DataFusionError::External(error.into()))
-                } else {
-                    Ok(Arc::clone(segment) as Arc<dyn Segment>)
+                // No validity generation means nothing to bind: keep the cached
+                // handle so a cache hit returns the same `Arc`.
+                if validity.is_none() {
+                    return Ok(Arc::clone(segment) as Arc<dyn Segment>);
                 }
+                let mut snapshot = segment.publication_snapshot();
+                if let Some(validity) = validity {
+                    snapshot = snapshot.with_validity(validity.segment(&meta.id));
+                }
+                Ok(Arc::new(snapshot) as Arc<dyn Segment>)
             })
             .collect()
     }
@@ -2473,6 +2460,15 @@ impl SegmentQueryPlanner {
         let catalog = self.catalog.read().map_err(|error| {
             DataFusionError::Internal(format!("catalog lock poisoned: {error}"))
         })?;
+        // Capture validity after the catalog, matching the writer's
+        // catalog-then-registry publication order, so this reader can never
+        // deadlock and no segment set can be seen without its bitmap.
+        let validity = crate::bitmap_registry::current_table_validity(
+            self.bitmap_registry.as_ref(),
+            table_name,
+        )
+        .map_err(|error| DataFusionError::External(error.into()))?;
+        let validity = validity.as_ref();
         let table = catalog.get_table(table_name).ok_or_else(|| {
             DataFusionError::Plan(format!("table '{table_name}' retired during planning"))
         })?;
@@ -2504,7 +2500,7 @@ impl SegmentQueryPlanner {
             let cache = self.segment_cache.read().map_err(|e| {
                 DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
             })?;
-            return self.bind_cached_segments(table_name, segment_metas, &cache);
+            return self.bind_cached_segments(table_name, segment_metas, &cache, validity);
         }
 
         // Slow path: write lock to populate cache misses and evict stale entries.
@@ -2562,7 +2558,7 @@ impl SegmentQueryPlanner {
             cache.insert(key, Arc::new(ps));
         }
 
-        let segments = self.bind_cached_segments(table_name, segment_metas, &cache)?;
+        let segments = self.bind_cached_segments(table_name, segment_metas, &cache, validity)?;
 
         // Drop the write lock before returning to minimize hold time.
         drop(cache);
@@ -2575,20 +2571,23 @@ impl SegmentQueryPlanner {
         table_name: &str,
         segments: &[crate::catalog::SegmentMetadata],
         cache: &HashMap<String, Arc<ParquetSegment>>,
+        validity: Option<&crate::bitmap_registry::TableValidity>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
         if self.read_lifetime.is_none() {
-            return Self::capture_cached_publication(cache, table_name, segments);
+            return Self::capture_cached_publication(cache, table_name, segments, validity);
         }
         Ok(segments
             .iter()
             .map(|segment| {
                 let key = format!("{table_name}/{}", segment.id);
-                Arc::new(
-                    cache[&key]
-                        .as_ref()
-                        .clone()
-                        .with_lifetime(self.read_lifetime.clone()),
-                ) as Arc<dyn Segment>
+                let mut snapshot = cache[&key]
+                    .as_ref()
+                    .clone()
+                    .with_lifetime(self.read_lifetime.clone());
+                if let Some(validity) = validity {
+                    snapshot = snapshot.with_validity(validity.segment(&segment.id));
+                }
+                Arc::new(snapshot) as Arc<dyn Segment>
             })
             .collect())
     }
@@ -2606,12 +2605,13 @@ impl SegmentQueryPlanner {
             index_catalog,
         } = *index_inputs;
         let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-        let bitmap = self.bitmap_from_registry(table_name, &seg.id);
+        // Validity is bound on every capture, never pinned here: a cached
+        // segment outlives many writer batches.
         let ps = ParquetSegment::with_index_cache_and_location(
             seg_dir,
             Arc::clone(table_schema),
             star_tree_config.cloned(),
-            bitmap,
+            None,
             seg.row_count,
             Arc::clone(&self.index_cache),
             self.inverted_cache.as_ref().map(Arc::clone),
@@ -4282,7 +4282,7 @@ mod tests {
                 directory.clone(),
                 Arc::clone(&schema),
                 None,
-                Some(Arc::new(RwLock::new(validity))),
+                Some(Arc::new(validity)),
                 rows,
                 Arc::new(StarTreeIndexCache::new(1 << 20)),
                 Some(Arc::clone(&inverted)),

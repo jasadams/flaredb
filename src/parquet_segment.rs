@@ -78,13 +78,9 @@ pub struct ParquetSegment {
     has_star_tree_file: bool,
     /// Prepared COUNT(column) capabilities, without retaining an index outside its LRU budget.
     prepared_star_counts: Arc<RwLock<Option<PreparedColumnCounts>>>,
-    /// Validity bitmap for upsert tables. Protected by `RwLock` for
-    /// concurrent reader access during queries and writer access during
-    /// row invalidation from the PK manager.
-    valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
-    /// Original publication authority retained only to reject an aggregate index
-    /// invalidated after planning. Reader row filtering uses `valid_doc_ids`.
-    index_validity_source: Option<Arc<RwLock<RoaringBitmap>>>,
+    /// Validity bitmap for upsert tables. Immutable: the writer publishes a new
+    /// `Arc` for a batch, and a reader keeps the `Arc` it captured.
+    valid_doc_ids: Option<Arc<RoaringBitmap>>,
     /// Row count from the catalog metadata. Used by the metadata-only
     /// `COUNT(*)` path to avoid touching the star-tree or Parquet files.
     catalog_row_count: usize,
@@ -266,8 +262,7 @@ impl ParquetSegment {
             indexes,
             has_star_tree_file,
             prepared_star_counts: Arc::new(RwLock::new(None)),
-            valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
-            index_validity_source: None,
+            valid_doc_ids: valid_doc_ids.map(Arc::new),
             catalog_row_count,
             parquet_location,
             parquet_size_bytes_cached,
@@ -303,7 +298,7 @@ impl ParquetSegment {
         segment_dir: PathBuf,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
-        valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
+        valid_doc_ids: Option<Arc<RoaringBitmap>>,
         catalog_row_count: usize,
         star_tree_cache: Arc<StarTreeIndexCache>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
@@ -364,7 +359,6 @@ impl ParquetSegment {
             has_star_tree_file,
             prepared_star_counts: Arc::new(RwLock::new(None)),
             valid_doc_ids,
-            index_validity_source: None,
             catalog_row_count,
             parquet_location,
             parquet_size_bytes_cached,
@@ -488,22 +482,9 @@ impl ParquetSegment {
         self.bitmap_has_invalidated_rows(self.valid_doc_ids.as_ref())
     }
 
-    fn index_has_invalidated_rows(&self) -> bool {
-        self.bitmap_has_invalidated_rows(
-            self.index_validity_source
-                .as_ref()
-                .or(self.valid_doc_ids.as_ref()),
-        )
-    }
-
-    fn bitmap_has_invalidated_rows(&self, bitmap: Option<&Arc<RwLock<RoaringBitmap>>>) -> bool {
-        let Some(bitmap_lock) = bitmap else {
+    fn bitmap_has_invalidated_rows(&self, bitmap: Option<&Arc<RoaringBitmap>>) -> bool {
+        let Some(bitmap) = bitmap else {
             return false;
-        };
-        let Ok(bitmap) = bitmap_lock.read() else {
-            // If the lock is poisoned, treat as having invalidated rows
-            // to force the safe (scan) path.
-            return true;
         };
         if bitmap.is_empty() {
             return true;
@@ -577,7 +558,7 @@ impl ParquetSegment {
         let (index, star_generation) = crate::file_lifetime::with_local_mutation(|| {
             if !self.has_star_tree_file
                 || !self.index_generation_matches()
-                || self.index_has_invalidated_rows()
+                || self.has_invalidated_rows()
             {
                 return Ok((None, None));
             }
@@ -710,7 +691,7 @@ impl ParquetSegment {
     }
 
     fn validate_index_generation(&self) -> Result<()> {
-        if !self.index_generation_matches() || self.index_has_invalidated_rows() {
+        if !self.index_generation_matches() || self.has_invalidated_rows() {
             return Err(crate::segment_query::IndexSnapshotUnavailable.into());
         }
         Ok(())
@@ -1117,7 +1098,7 @@ impl Segment for ParquetSegment {
 
     fn index_storage_available(&self, request: &AggregationRequest) -> bool {
         crate::file_lifetime::with_local_mutation(|| {
-            Ok(!self.index_has_invalidated_rows()
+            Ok(!self.has_invalidated_rows()
                 && self.index_generation_matches()
                 && self.star_tree_request(request).is_some()
                 && self.segment_dir.join(STAR_TREE_INDEX_FILENAME).is_file())
@@ -1141,14 +1122,13 @@ impl Segment for ParquetSegment {
     }
 
     fn row_count(&self) -> Option<usize> {
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            // Upsert segment: return count of live (valid) rows from bitmap.
-            let bitmap = bitmap_lock.read().ok()?;
-            usize::try_from(bitmap.len()).ok()
-        } else {
-            // Append-only segment: return catalog row count.
-            Some(self.catalog_row_count)
-        }
+        // Upsert segment: count live (valid) rows from its bitmap;
+        // append-only segment: the catalog row count.
+        self.valid_doc_ids
+            .as_ref()
+            .map_or(Some(self.catalog_row_count), |bitmap| {
+                usize::try_from(bitmap.len()).ok()
+            })
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
@@ -1204,10 +1184,6 @@ impl Segment for ParquetSegment {
                 false
             })
     }
-
-    fn has_validity_bitmap(&self) -> bool {
-        self.valid_doc_ids.is_some()
-    }
 }
 
 impl ParquetSegment {
@@ -1215,49 +1191,37 @@ impl ParquetSegment {
         self.segment_dir.file_name()?.to_str()
     }
 
-    /// Capture an immutable validity generation for one reader. The bitmap copy
-    /// belongs to storage/query workspace and is explicitly unmanaged.
-    pub fn publication_snapshot(&self) -> Result<Self> {
-        let mut snapshot = self.clone();
-        snapshot.index_validity_source = self
-            .index_validity_source
-            .clone()
-            .or_else(|| self.valid_doc_ids.clone());
-        snapshot.valid_doc_ids = self
-            .valid_doc_ids
-            .as_ref()
-            .map(|lock| {
-                lock.read()
-                    .map(|bitmap| Arc::new(RwLock::new(bitmap.clone())))
-                    .map_err(|error| anyhow::anyhow!("validity lock poisoned: {error}"))
-            })
-            .transpose()?;
-        Ok(snapshot)
+    /// Capture the validity generation this reader holds.
+    ///
+    /// The bitmaps are immutable `Arc`s already, so the snapshot shares them
+    /// instead of copying bits. The publication fence stays in place around the
+    /// capture (FLA-239 removes it); this method no longer needs a lock.
+    #[must_use]
+    pub fn publication_snapshot(&self) -> Self {
+        self.clone()
     }
 
-    /// Snapshot the validity bitmap (the set of still-valid row positions),
-    /// cloned under the read lock. `None` when the segment has no bitmap
-    /// (append-only) — i.e. all rows are valid. Used by the native scan path to
-    /// exclude upsert-invalidated rows (single-copy step 4.4).
+    /// Bind a reader's captured validity generation to this segment.
     #[must_use]
-    pub fn valid_doc_ids_snapshot(&self) -> Option<RoaringBitmap> {
-        let lock = self.valid_doc_ids.as_ref()?;
-        lock.read().ok().map(|bm| bm.clone())
+    pub fn with_validity(mut self, validity: Option<Arc<RoaringBitmap>>) -> Self {
+        self.valid_doc_ids = validity;
+        self
+    }
+
+    /// The validity bitmap (the set of still-valid row positions), shared.
+    /// `None` when the segment has no bitmap (append-only) — i.e. all rows are
+    /// valid. Used by the native scan path to exclude upsert-invalidated rows
+    /// (single-copy step 4.4).
+    #[must_use]
+    pub fn valid_doc_ids_snapshot(&self) -> Option<Arc<RoaringBitmap>> {
+        self.valid_doc_ids.as_ref().map(Arc::clone)
     }
 
     /// Capture visibility once for a provider plan. Predicate indexes operate
     /// independently of validity, then intersect this authoritative snapshot.
-    pub(crate) fn scan_visibility_snapshot(&self) -> Result<(Self, Option<RoaringBitmap>)> {
+    pub(crate) fn scan_visibility_snapshot(&self) -> Result<(Self, Option<Arc<RoaringBitmap>>)> {
         self.check_lifetime()?;
-        let validity = self
-            .valid_doc_ids
-            .as_ref()
-            .map(|lock| {
-                lock.read()
-                    .map(|bitmap| bitmap.clone())
-                    .map_err(|error| anyhow::anyhow!("validity lock poisoned: {error}"))
-            })
-            .transpose()?;
+        let validity = self.valid_doc_ids.as_ref().map(Arc::clone);
         let mut indexes = self.clone();
         indexes.valid_doc_ids = None;
         Ok((indexes, validity))
@@ -1695,15 +1659,8 @@ impl ParquetSegment {
 
         // 4. If this segment has a validity bitmap (upsert table), add it
         //    to the AND composition.
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            let valid_bitmap = match bitmap_lock.read() {
-                Ok(guard) => guard.clone(),
-                Err(e) => {
-                    tracing::error!("valid_doc_ids lock poisoned in build_filter: {e}");
-                    return None;
-                }
-            };
-            filters.push(Box::new(ValidDocIdsFilter::new(valid_bitmap)));
+        if let Some(ref valid_bitmap) = self.valid_doc_ids {
+            filters.push(Box::new(ValidDocIdsFilter::new((**valid_bitmap).clone())));
         }
 
         // Compose all filters with AND.
@@ -3349,24 +3306,22 @@ mod tests {
             Some((0..10).collect()),
             10,
         );
-        let old = segment.publication_snapshot().unwrap();
-        segment
-            .valid_doc_ids
-            .as_ref()
-            .unwrap()
-            .write()
-            .unwrap()
-            .remove(5);
+        let old = segment.publication_snapshot();
+        // The writer publishes a new generation for the segment; the reader's
+        // snapshot keeps the bitmap it captured.
+        let segment = segment.with_validity(Some(Arc::new((0..9).collect())));
         assert_eq!(old.valid_doc_ids_snapshot().unwrap().len(), 10);
         assert_eq!(segment.valid_doc_ids_snapshot().unwrap().len(), 9);
         assert!(!old.has_invalidated_rows());
-        assert!(old.index_has_invalidated_rows());
         assert!(segment.has_invalidated_rows());
-        // A second snapshot must retain the original authority, rather than
-        // replacing it with the first snapshot's frozen all-live bitmap.
-        let nested = old.publication_snapshot().unwrap();
+        // A second snapshot shares the same immutable bitmap rather than
+        // replacing it with the writer's newer generation.
+        let nested = old.publication_snapshot();
         assert_eq!(nested.valid_doc_ids_snapshot().unwrap().len(), 10);
-        assert!(nested.index_has_invalidated_rows());
+        assert!(Arc::ptr_eq(
+            &old.valid_doc_ids_snapshot().unwrap(),
+            &nested.valid_doc_ids_snapshot().unwrap()
+        ));
     }
 
     #[test]

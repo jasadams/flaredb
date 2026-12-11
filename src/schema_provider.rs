@@ -509,49 +509,31 @@ impl OlapSchema {
         })
     }
 
+    /// Capture one table's validity generation for the admitted view.
+    ///
+    /// Readers take the `Arc`s of the generation they started with; no bitmap is
+    /// copied and no per-segment lookup can straddle a writer batch.
     fn capture_bitmaps(
         &self,
         name: &str,
         table: &crate::catalog::TableMetadata,
         lifetime: &crate::read_lifetime::ReadLifetime,
     ) -> anyhow::Result<crate::bitmap_registry::BitmapRegistry> {
-        let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+        let validity =
+            crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)?
+                .unwrap_or_default();
         for segment in table.segments() {
             lifetime.check()?;
-            let live = if let Some(registry) = &self.bitmap_registry {
-                let registry = registry
-                    .read()
-                    .map_err(|error| anyhow::anyhow!("bitmap registry poisoned: {error}"))?;
-                registry
-                    .get(name)
-                    .and_then(|entries| entries.get(&segment.id))
-                    .cloned()
-            } else {
-                None
-            };
-            let bitmap = match live {
-                Some(bitmap) => Some(
-                    bitmap
-                        .read()
-                        .map_err(|error| anyhow::anyhow!("validity bitmap poisoned: {error}"))?
-                        .clone(),
-                ),
-                None => None,
-            };
-            if let Some(bitmap) = bitmap {
-                crate::bitmap_registry::register_bitmap(&bitmaps, name, &segment.id, bitmap)?;
-            } else {
-                // Every upsert segment is in the registry (rebuilt at startup,
-                // registered at seal); without it, superseded rows would read as live.
-                anyhow::ensure!(
-                    table.upsert_config().is_none(),
-                    "committed native segment '{}' has missing validity",
-                    segment.id
-                );
-            }
+            // Every upsert segment is in the registry (rebuilt at startup,
+            // registered at seal); without it, superseded rows would read as live.
+            anyhow::ensure!(
+                table.upsert_config().is_none() || validity.segment(&segment.id).is_some(),
+                "committed native segment '{}' has missing validity",
+                segment.id
+            );
         }
         lifetime.check()?;
-        Ok(bitmaps)
+        Ok(crate::bitmap_registry::frozen_registry(name, &validity))
     }
 
     /// Attach the per-segment upsert validity-bitmap registry so the native scan
@@ -564,18 +546,6 @@ impl OlapSchema {
     ) -> Self {
         self.bitmap_registry = Some(registry);
         self
-    }
-
-    /// Resolve a segment's validity bitmap from the in-memory registry (live upsert
-    /// invalidations). `None` ⇒ all rows valid.
-    fn validity_bitmap(
-        &self,
-        table_name: &str,
-        segment_id: &str,
-    ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
-        self.bitmap_registry.as_ref().and_then(|registry| {
-            crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
-        })
     }
 
     /// Attach a per-table recovery registry so the query path gates queries
@@ -741,6 +711,13 @@ impl OlapSchema {
         let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
             crate::index_catalog::ManifestIndexCatalog::from_table(name, table_meta),
         );
+        // One generation for the whole provider construction, so every segment
+        // resolves to the same validity version.
+        let validity =
+            crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)
+                .map_err(|error| {
+                    DataFusionError::Internal(format!("validity registry unavailable: {error}"))
+                })?;
 
         // Build ParquetSegments with shared inverted and bloom caches.
         // Star-tree is not used via the SegmentTable path (the star-tree
@@ -754,7 +731,9 @@ impl OlapSchema {
                 let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
                 // Upsert validity bitmap (single-copy step 4.4): so the native
                 // scan excludes dead rows even for a bare `SELECT *`.
-                let valid_doc_ids = self.validity_bitmap(name, &seg.id);
+                let valid_doc_ids = validity
+                    .as_ref()
+                    .and_then(|generation| generation.segment(&seg.id));
                 let ps = ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&schema),
@@ -921,7 +900,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let live = crate::bitmap_registry::get_bitmap(&registry, "items", &metadata.id).unwrap();
-        *live.write().unwrap() = roaring::RoaringBitmap::from_iter([1]);
+        assert_eq!(live.len(), 1);
+        // The writer publishes a new validity generation; the admitted reader
+        // keeps the Arc it captured.
+        crate::bitmap_registry::register_bitmap(
+            &registry,
+            "items",
+            &metadata.id,
+            roaring::RoaringBitmap::from_iter([1]),
+        )
+        .unwrap();
         {
             let mut writer = catalog.write().unwrap();
             crate::file_lifetime::with_local_mutation(|| {
@@ -944,8 +932,6 @@ mod tests {
         );
         assert_eq!(
             crate::bitmap_registry::get_bitmap(&admitted.bitmaps, "items", &metadata.id)
-                .unwrap()
-                .read()
                 .unwrap()
                 .iter()
                 .collect::<Vec<_>>(),
@@ -1236,9 +1222,10 @@ mod tests {
         );
         let fence = mutable.publication_fence_handle();
         native.register_table("items".into(), mutable).unwrap();
-        let live = crate::bitmap_registry::get_bitmap(&bitmaps, "items", &metadata.id).unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (publish_tx, publish_rx) = std::sync::mpsc::channel();
+        let writer_bitmaps = Arc::clone(&bitmaps);
+        let writer_segment = metadata.id.clone();
         let writer = std::thread::spawn(move || {
             let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
                 arrow_schema,
@@ -1255,7 +1242,10 @@ mod tests {
             // but the old cold row has not been invalidated yet.
             entered_tx.send(()).unwrap();
             publish_rx.recv().unwrap();
-            live.write().unwrap().clear();
+            let mut invalidations = std::collections::HashMap::new();
+            invalidations.insert(writer_segment, roaring::RoaringBitmap::from_iter([0]));
+            crate::bitmap_registry::invalidate_rows(&writer_bitmaps, "items", &invalidations)
+                .unwrap();
         });
         entered_rx.recv().unwrap();
         let token =

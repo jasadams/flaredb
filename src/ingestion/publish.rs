@@ -170,6 +170,7 @@ impl SealedPublication<'_> {
             self.table_uuid,
             meta,
             initial_bitmap,
+            std::iter::empty(),
         )?;
 
         // Initial membership and live validity are now visible together. Keep
@@ -245,14 +246,29 @@ mod tests {
             &uuid,
             metadata.clone(),
             Some(initial),
+            std::iter::empty(),
         )?;
         let live = crate::bitmap_registry::get_bitmap(&registry, "events", "segment").unwrap();
-        live.write().unwrap().remove(0);
+        let mut invalidations = std::collections::HashMap::new();
+        invalidations.insert("segment".to_owned(), roaring::RoaringBitmap::from_iter([0]));
+        crate::bitmap_registry::invalidate_rows(&registry, "events", &invalidations)?;
         assert!(prepare_initial_validity(&catalog, "events", &uuid, "segment", 10)?.is_none());
         crate::bitmap_registry::publish_segment(
-            &catalog, &registry, "events", &uuid, metadata, None,
+            &catalog,
+            &registry,
+            "events",
+            &uuid,
+            metadata,
+            None,
+            std::iter::empty(),
         )?;
-        assert_eq!(live.read().unwrap().len(), 9);
+        assert_eq!(live.len(), 10, "the held generation is unchanged");
+        assert_eq!(
+            crate::bitmap_registry::get_bitmap(&registry, "events", "segment")
+                .unwrap()
+                .len(),
+            9
+        );
         assert!(
             prepare_initial_validity(&catalog, "events", "different-generation", "segment", 10)
                 .is_err()

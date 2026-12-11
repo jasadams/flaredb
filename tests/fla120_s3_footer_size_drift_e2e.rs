@@ -155,12 +155,10 @@ async fn flush_segment_to_s3(
 // ─── Catalog probes ──────────────────────────────────────────────────────────
 
 fn invalidate_rows(bitmaps: &BitmapRegistry, table: &str, segment_id: &str, count: u32) {
-    let lock = bitmap_registry::get_bitmap(bitmaps, table, segment_id)
-        .expect("segment has a registry bitmap");
-    let mut bm = lock.write().expect("bitmap write");
-    for doc in 0..count {
-        bm.remove(doc);
-    }
+    let mut invalidations = std::collections::HashMap::new();
+    invalidations.insert(segment_id.to_owned(), (0..count).collect());
+    bitmap_registry::invalidate_rows(bitmaps, table, &invalidations)
+        .expect("segment has a registry bitmap and the batch publishes");
 }
 
 fn catalog_size_bytes(

@@ -282,9 +282,9 @@ async fn install_upsert_state(
         validity.len() == files.len(),
         "committed validity must cover every committed segment"
     );
-    for (segment, bitmap) in validity {
-        crate::bitmap_registry::register_bitmap(targets.bitmap_registry, table, &segment, bitmap)?;
-    }
+    // Publish the rebuilt table's validity as one generation: a reader never
+    // observes half a recovered table.
+    crate::bitmap_registry::register_bitmaps(targets.bitmap_registry, table, validity)?;
     println!(
         "Rebuilt PK index for '{table}': {} entries from {} segments",
         manager.len(),

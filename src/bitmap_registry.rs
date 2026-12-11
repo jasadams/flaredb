@@ -9,6 +9,15 @@
 //! upsert invalidations flip bits without per-row I/O. Nothing is persisted; the
 //! registry is rebuilt from the committed Iceberg rows at startup by
 //! `committed_recovery` and updated live as segments seal or load.
+//!
+//! Validity is copy-on-write. A segment's bitmap is an immutable
+//! `Arc<RoaringBitmap>`; the writer never clears bits in place. A reader takes
+//! one [`TableValidity`] generation ([`table_validity`]) and keeps the `Arc`s it
+//! was given for its whole query, so it needs no copy under the publication
+//! fence. The writer builds the next generation for a whole admission batch and
+//! installs every segment's touched bitmap under one registry write lock
+//! ([`invalidate_rows`]), so a reader sees all of a batch's invalidations or
+//! none.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -18,18 +27,51 @@ use roaring::RoaringBitmap;
 
 use crate::catalog::Catalog;
 
-/// Shared registry mapping `table_name → segment_id → live bitmap`.
+/// One segment's immutable validity bitmap for a reader's lifetime.
+pub type SegmentValidity = Arc<RoaringBitmap>;
+
+/// A reader's immutable view of one table's validity: `segment_id → bitmap`.
 ///
-/// Used by the ingestion path to perform in-memory bit flips during upsert
-/// invalidation. In memory only; rebuilt from Iceberg at startup.
-pub type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, Arc<RwLock<RoaringBitmap>>>>>>;
+/// Cloned from the registry under one read lock; the bitmaps are shared `Arc`s,
+/// not copies. `None` for a segment (or a table with no registry entry) means
+/// every row is valid.
+#[derive(Debug, Clone, Default)]
+pub struct TableValidity {
+    segments: HashMap<String, SegmentValidity>,
+}
+
+impl TableValidity {
+    const fn with(segments: HashMap<String, SegmentValidity>) -> Self {
+        Self { segments }
+    }
+
+    /// The generation's bitmap for one segment.
+    #[must_use]
+    pub fn segment(&self, segment_id: &str) -> Option<SegmentValidity> {
+        self.segments.get(segment_id).map(Arc::clone)
+    }
+
+    /// How many segments this generation carries a bitmap for.
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.segments.len()
+    }
+}
+
+/// Shared registry mapping `table_name → segment_id → immutable validity bitmap`.
+///
+/// Used by the ingestion path to publish in-memory bitmaps and by readers to take
+/// the generation a query started with. In memory only; rebuilt from Iceberg at
+/// startup.
+pub type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, SegmentValidity>>>>;
 
 /// Create a new empty bitmap registry.
 pub fn new_bitmap_registry() -> BitmapRegistry {
     Arc::new(RwLock::new(HashMap::new()))
 }
 
-/// Insert a bitmap for a `(table_name, segment_id)` pair.
+/// Insert one bitmap for a `(table_name, segment_id)` pair.
 ///
 /// Used when a new segment is flushed (to register the initial all-valid
 /// bitmap) and when the startup rebuild registers a segment's validity.
@@ -39,39 +81,57 @@ pub fn register_bitmap(
     segment_id: &str,
     bitmap: RoaringBitmap,
 ) -> Result<()> {
+    register_bitmaps(
+        registry,
+        table_name,
+        std::iter::once((segment_id.to_owned(), bitmap)),
+    )
+}
+
+/// Insert a batch of `(segment_id, bitmap)` entries under one registry lock.
+///
+/// Startup recovery rebuilds every committed segment at once; publishing them
+/// together means a reader never observes half a table's rebuilt validity.
+pub fn register_bitmaps(
+    registry: &BitmapRegistry,
+    table_name: &str,
+    bitmaps: impl IntoIterator<Item = (String, RoaringBitmap)>,
+) -> Result<()> {
     let mut reg = registry
         .write()
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
-
-    reg.entry(table_name.to_owned())
-        .or_default()
-        .insert(segment_id.to_owned(), Arc::new(RwLock::new(bitmap)));
+    let table = reg.entry(table_name.to_owned()).or_default();
+    for (segment_id, bitmap) in bitmaps {
+        table.insert(segment_id, Arc::new(bitmap));
+    }
     drop(reg);
-
     Ok(())
 }
 
-/// Invalidate one row of an immutable segment by clearing its bit in the registry.
+/// Publish a whole admission batch's invalidations as one generation.
+///
+/// `invalidations` maps each touched segment to the row positions the batch
+/// clears. Every touched bitmap is copied at most once, then all of them are
+/// installed under one registry write lock, so a reader either sees the whole
+/// batch or none of it.
 ///
 /// # Errors
-/// The segment has no bitmap in the registry (every upsert segment registers one
-/// when it is sealed, loaded or rebuilt at startup), or the bitmap lock is poisoned.
-pub fn invalidate_row(
+/// The table or a touched segment has no registered validity, the registry lock
+/// is poisoned, or the poisoned table exists without the segment.
+pub fn invalidate_rows<S: std::hash::BuildHasher>(
     registry: &BitmapRegistry,
     table_name: &str,
-    segment_id: &str,
-    doc_id: u32,
+    invalidations: &HashMap<String, RoaringBitmap, S>,
 ) -> Result<()> {
-    let bitmap_lock = get_bitmap(registry, table_name, segment_id).with_context(|| {
-        format!(
-            "no bitmap in registry for segment '{segment_id}' in table '{table_name}' — \
-             bitmap should have been registered when the segment was sealed, loaded or rebuilt"
-        )
-    })?;
-    bitmap_lock
+    let mut reg = registry
         .write()
-        .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?
-        .remove(doc_id);
+        .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+    validate_invalidations(reg.get(table_name), table_name, invalidations)?;
+    let table = reg
+        .get_mut(table_name)
+        .with_context(|| format!("no validity registered for table '{table_name}'"))?;
+    apply_invalidations(table, invalidations);
+    drop(reg);
     Ok(())
 }
 
@@ -88,7 +148,9 @@ pub fn publish_segment(
     table_uuid: &str,
     meta: crate::catalog::SegmentMetadata,
     initial_bitmap: Option<RoaringBitmap>,
+    invalidations: impl IntoIterator<Item = (String, RoaringBitmap)>,
 ) -> Result<()> {
+    let invalidations: HashMap<String, RoaringBitmap> = invalidations.into_iter().collect();
     let mut catalog = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
@@ -100,56 +162,159 @@ pub fn publish_segment(
     );
     // Catalog segment IDs are idempotent. A replay must retain the original
     // live bitmap, including invalidations made after initial publication.
-    if let Some(existing) = catalog.get_table(table_name).and_then(|table| {
-        table
-            .segments()
-            .iter()
-            .find(|segment| segment.id == meta.id)
-    }) {
+    let replay = catalog
+        .get_table(table_name)
+        .and_then(|table| {
+            table
+                .segments()
+                .iter()
+                .find(|segment| segment.id == meta.id)
+        })
+        .cloned();
+    if let Some(existing) = &replay {
         anyhow::ensure!(
             existing.parquet_location == meta.parquet_location
                 && existing.row_count == meta.row_count
                 && existing.size_bytes == meta.size_bytes,
             "segment publication replay conflicts with committed physical identity"
         );
-        return Ok(());
     }
-    let mut registry = initial_bitmap
-        .as_ref()
-        .map(|_| {
+    let publish_initial = replay.is_none();
+    let segment_id = meta.id.clone();
+    let needs_registry = (publish_initial && initial_bitmap.is_some()) || !invalidations.is_empty();
+    let mut registry_guard = needs_registry
+        .then(|| {
             registry
                 .write()
                 .map_err(|error| anyhow::anyhow!("bitmap registry lock poisoned: {error}"))
         })
         .transpose()?;
-    let segment_id = meta.id.clone();
-    catalog
-        .add_segment(table_name, meta)
-        .context("failed to add segment to catalog")?;
-    if let (Some(registry), Some(bitmap)) = (&mut registry, initial_bitmap) {
-        registry
-            .entry(table_name.to_owned())
-            .or_default()
-            .insert(segment_id, Arc::new(RwLock::new(bitmap)));
+    // Validate every invalidation before membership changes: a rejected batch
+    // must leave the catalog and every published generation exactly as they were.
+    if let Some(reg) = &registry_guard {
+        validate_invalidations(reg.get(table_name), table_name, &invalidations)?;
     }
-    drop(registry);
+    if publish_initial {
+        catalog
+            .add_segment(table_name, meta)
+            .context("failed to add segment to catalog")?;
+    }
+    // Keep the catalog write through the registry update: membership and every
+    // validity change this publication makes become visible together, including
+    // the rows of already-sealed segments the new one supersedes. A reader takes
+    // catalog before registry, so it can never see the new row without the
+    // invalidations that hide the old one.
+    if let Some(reg) = &mut registry_guard {
+        let table = reg.entry(table_name.to_owned()).or_default();
+        if publish_initial && let Some(bitmap) = initial_bitmap {
+            table.insert(segment_id, Arc::new(bitmap));
+        }
+        apply_invalidations(table, &invalidations);
+    }
+    drop(registry_guard);
     drop(catalog);
     Ok(())
 }
 
+/// Check every touched segment has a registered bitmap.
+///
+/// Runs before a publication changes membership or a generation.
+fn validate_invalidations<S: std::hash::BuildHasher>(
+    table: Option<&HashMap<String, SegmentValidity>>,
+    table_name: &str,
+    invalidations: &HashMap<String, RoaringBitmap, S>,
+) -> Result<()> {
+    for segment_id in invalidations.keys() {
+        anyhow::ensure!(
+            table.is_some_and(|table| table.contains_key(segment_id)),
+            "no bitmap in registry for segment '{segment_id}' in table '{table_name}' — \
+             bitmap should have been registered when the segment was sealed, loaded or rebuilt"
+        );
+    }
+    Ok(())
+}
+
+/// Apply one already-validated batch of invalidations to a table's bitmaps.
+///
+/// The caller holds the registry write lock, which is what makes the batch
+/// atomic for readers, and ran [`validate_invalidations`] first.
+fn apply_invalidations<S: std::hash::BuildHasher>(
+    table: &mut HashMap<String, SegmentValidity>,
+    invalidations: &HashMap<String, RoaringBitmap, S>,
+) {
+    for (segment_id, removed) in invalidations {
+        let bitmap = table
+            .get_mut(segment_id)
+            .expect("invalidations were validated before publication");
+        // Copy at most once per touched segment per batch. The registry's `Arc`
+        // is shared with every reader that took this generation, so `make_mut`
+        // clones instead of mutating the bitmap those readers hold.
+        let updated = Arc::make_mut(bitmap);
+        *updated -= removed;
+    }
+}
+
+/// Clone one table's current validity generation.
+///
+/// This is the reader's capture: one read lock, then the query owns the `Arc`s
+/// for as long as it needs them. Returns `None` when the table has no registered
+/// validity (append-only).
+///
+/// # Errors
+/// The registry lock is poisoned.
+pub fn table_validity(
+    registry: &BitmapRegistry,
+    table_name: &str,
+) -> Result<Option<TableValidity>> {
+    let reg = registry
+        .read()
+        .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+    Ok(reg
+        .get(table_name)
+        .map(|table| TableValidity::with(table.clone())))
+}
+
+/// One registry-to-generation helper for every reader.
+///
+/// `None` registry or no entry for the table means all rows valid. The caller
+/// maps the error to its own type.
+///
+/// # Errors
+/// The registry lock is poisoned.
+pub fn current_table_validity(
+    registry: Option<&BitmapRegistry>,
+    table_name: &str,
+) -> Result<Option<TableValidity>> {
+    registry
+        .map(|registry| table_validity(registry, table_name))
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// Freeze one table's validity generation into a private registry.
+///
+/// The admitted native scan path hands its segments a registry that holds only
+/// the generation the query captured, so every segment lookup resolves to that
+/// version and no later publication is visible to the query.
+#[must_use]
+pub fn frozen_registry(table_name: &str, validity: &TableValidity) -> BitmapRegistry {
+    let mut tables = HashMap::new();
+    tables.insert(table_name.to_owned(), validity.segments.clone());
+    Arc::new(RwLock::new(tables))
+}
+
 /// Look up a bitmap by `(table_name, segment_id)`.
 ///
-/// Returns the shared `Arc<RwLock<RoaringBitmap>>` so callers see live upsert
-/// invalidations, or `None` if no bitmap is registered for the given pair.
+/// Returns the generation's immutable bitmap. Readers that need a coherent
+/// multi-segment view call [`table_validity`] once instead of looking segments up
+/// one at a time.
 pub fn get_bitmap(
     registry: &BitmapRegistry,
     table_name: &str,
     segment_id: &str,
-) -> Option<Arc<RwLock<RoaringBitmap>>> {
+) -> Option<SegmentValidity> {
     let reg = registry.read().ok()?;
-    reg.get(table_name)
-        .and_then(|table_bitmaps| table_bitmaps.get(segment_id))
-        .map(Arc::clone)
+    reg.get(table_name)?.get(segment_id).map(Arc::clone)
 }
 
 /// Remove a single segment's bitmap from the registry.
@@ -187,20 +352,22 @@ pub fn remove_table_bitmaps(registry: &BitmapRegistry, table_name: &str) -> Resu
 mod tests {
     use super::*;
 
+    fn range(start: u32, end: u32) -> RoaringBitmap {
+        (start..end).collect()
+    }
+
     #[test]
     fn register_and_get_bitmap() {
         let registry = new_bitmap_registry();
-        let mut bm = RoaringBitmap::new();
-        bm.insert_range(0..100);
-
-        register_bitmap(&registry, "orders", "seg_001", bm).unwrap();
+        register_bitmap(&registry, "orders", "seg_001", range(0, 100)).unwrap();
 
         let retrieved = get_bitmap(&registry, "orders", "seg_001");
         assert!(retrieved.is_some(), "bitmap should be found after register");
-
-        let bitmap_lock = retrieved.unwrap();
-        let bitmap = bitmap_lock.read().unwrap();
-        assert_eq!(bitmap.len(), 100, "bitmap should contain 100 entries");
+        assert_eq!(
+            retrieved.unwrap().len(),
+            100,
+            "bitmap should contain 100 entries"
+        );
     }
 
     #[test]
@@ -232,21 +399,307 @@ mod tests {
         );
     }
 
+    /// FLA-238: one admission batch's invalidations across several segments are
+    /// published as one generation. A reader that took the previous generation
+    /// keeps it unchanged, and the new generation has the whole batch.
     #[test]
-    fn invalidate_via_registry() {
+    fn batch_invalidations_publish_one_generation_across_segments() -> Result<()> {
         let registry = new_bitmap_registry();
-        let mut bm = RoaringBitmap::new();
-        bm.insert_range(0..10);
-        register_bitmap(&registry, "events", "seg_a", bm).unwrap();
+        register_bitmap(&registry, "events", "seg_a", range(0, 10))?;
+        register_bitmap(&registry, "events", "seg_b", range(0, 10))?;
+        register_bitmap(&registry, "events", "seg_c", range(0, 10))?;
 
-        // Simulate invalidation: remove doc_id 5.
-        let bitmap_lock = get_bitmap(&registry, "events", "seg_a").unwrap();
-        bitmap_lock.write().unwrap().remove(5);
+        // The reader starts its query on this generation.
+        let reader = table_validity(&registry, "events")?.expect("reader generation");
 
-        // Verify.
-        let bitmap = bitmap_lock.read().unwrap();
-        assert!(!bitmap.contains(5), "doc_id 5 should be invalidated");
-        assert!(bitmap.contains(4), "doc_id 4 should remain valid");
-        assert_eq!(bitmap.len(), 9, "9 valid docs should remain");
+        // The writer applies one batch touching two segments and leaves the
+        // third untouched.
+        let mut invalidations = HashMap::new();
+        invalidations.insert("seg_a".to_owned(), range(0, 3));
+        invalidations.insert("seg_b".to_owned(), range(7, 10));
+        invalidate_rows(&registry, "events", &invalidations)?;
+
+        // The version the reader holds is unchanged for every segment.
+        for segment in ["seg_a", "seg_b", "seg_c"] {
+            assert_eq!(
+                reader.segment(segment).expect("reader segment").len(),
+                10,
+                "reader's generation must not change for {segment}"
+            );
+        }
+
+        // The published generation has the whole batch, atomically.
+        let published = table_validity(&registry, "events")?.expect("published generation");
+        assert_eq!(published.segment("seg_a").expect("seg_a").len(), 7);
+        assert_eq!(published.segment("seg_b").expect("seg_b").len(), 7);
+        assert_eq!(
+            published.segment("seg_c").expect("seg_c").len(),
+            10,
+            "an untouched segment keeps its bitmap"
+        );
+        assert_eq!(published.len(), 3);
+        Ok(())
+    }
+
+    /// FLA-238: a reader's held bitmap is never mutated by a later writer batch,
+    /// even though both name the same segment.
+    #[test]
+    fn writer_never_mutates_a_bitmap_a_reader_holds() -> Result<()> {
+        let registry = new_bitmap_registry();
+        register_bitmap(&registry, "events", "seg_a", range(0, 10))?;
+        let held = get_bitmap(&registry, "events", "seg_a").expect("held bitmap");
+
+        let mut invalidations = HashMap::new();
+        invalidations.insert("seg_a".to_owned(), range(0, 5));
+        invalidate_rows(&registry, "events", &invalidations)?;
+
+        assert_eq!(held.len(), 10, "the reader's bitmap must be unchanged");
+        assert!(
+            held.contains(0),
+            "the reader's bitmap still contains an invalidated row"
+        );
+        let published = get_bitmap(&registry, "events", "seg_a").expect("published bitmap");
+        assert_eq!(published.len(), 5);
+        assert!(!published.contains(0));
+        Ok(())
+    }
+
+    fn catalog_with_published_segment_a() -> anyhow::Result<(
+        tempfile::TempDir,
+        Arc<RwLock<Catalog>>,
+        String,
+        crate::catalog::SegmentMetadata,
+    )> {
+        let root = tempfile::tempdir()?;
+        let mut catalog = Catalog::new(root.path());
+        catalog.create_table(
+            "events",
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+        )?;
+        let uuid = catalog
+            .get_table("events")
+            .expect("table")
+            .table_uuid()
+            .to_owned();
+        let meta = crate::catalog::SegmentMetadata {
+            id: "seg_a".into(),
+            row_count: 3,
+            size_bytes: 1,
+            parquet_location: "seg_a.parquet".into(),
+            indexes: Default::default(),
+        };
+        catalog.add_segment("events", meta.clone())?;
+        Ok((root, Arc::new(RwLock::new(catalog)), uuid, meta))
+    }
+
+    fn segment_b() -> crate::catalog::SegmentMetadata {
+        crate::catalog::SegmentMetadata {
+            id: "seg_b".into(),
+            row_count: 1,
+            size_bytes: 1,
+            parquet_location: "seg_b.parquet".into(),
+            indexes: Default::default(),
+        }
+    }
+
+    /// FLA-238 review: the new segment and the rows it supersedes become one
+    /// visible state. A generation captured before has neither; the current one
+    /// has both.
+    #[test]
+    fn publish_segment_makes_membership_and_invalidations_visible_together() -> Result<()> {
+        let (_root, catalog, uuid, _) = catalog_with_published_segment_a()?;
+        let registry = new_bitmap_registry();
+        register_bitmap(&registry, "events", "seg_a", range(0, 3))?;
+        let before = table_validity(&registry, "events")?.expect("generation before");
+
+        let mut invalidations = HashMap::new();
+        invalidations.insert("seg_a".to_owned(), std::iter::once(1u32).collect());
+        publish_segment(
+            &catalog,
+            &registry,
+            "events",
+            &uuid,
+            segment_b(),
+            Some(range(0, 1)),
+            invalidations,
+        )?;
+
+        assert!(
+            before.segment("seg_b").is_none(),
+            "the earlier generation must not gain the new segment"
+        );
+        assert_eq!(
+            before.segment("seg_a").expect("seg_a").len(),
+            3,
+            "the earlier generation keeps its rows"
+        );
+
+        let after = table_validity(&registry, "events")?.expect("generation after");
+        assert_eq!(
+            after.segment("seg_b").expect("seg_b").len(),
+            1,
+            "the new segment is published"
+        );
+        let seg_a = after.segment("seg_a").expect("seg_a");
+        assert_eq!(seg_a.len(), 2, "the superseded row is hidden");
+        assert!(seg_a.contains(0) && seg_a.contains(2) && !seg_a.contains(1));
+        assert!(
+            catalog
+                .read()
+                .expect("catalog")
+                .get_table("events")
+                .expect("table")
+                .segments()
+                .iter()
+                .any(|segment| segment.id == "seg_b"),
+            "catalog membership moved with the validity"
+        );
+        Ok(())
+    }
+
+    /// FLA-238 review: with the writer's catalog-then-registry order, a reader
+    /// that takes both locks can never see the new membership without the
+    /// invalidations that hide the superseded rows.
+    #[test]
+    fn a_reader_never_sees_new_membership_without_its_invalidations() -> Result<()> {
+        let (_root, catalog, uuid, _) = catalog_with_published_segment_a()?;
+        let registry = new_bitmap_registry();
+        register_bitmap(&registry, "events", "seg_a", range(0, 3))?;
+
+        let blocker = registry.write().expect("registry write");
+        let publisher = {
+            let catalog = Arc::clone(&catalog);
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                let mut invalidations = HashMap::new();
+                invalidations.insert("seg_a".to_owned(), std::iter::once(1u32).collect());
+                publish_segment(
+                    &catalog,
+                    &registry,
+                    "events",
+                    &uuid,
+                    segment_b(),
+                    Some(range(0, 1)),
+                    invalidations,
+                )
+            })
+        };
+        // Wait until the publisher owns the catalog write and is waiting for the
+        // registry write this test holds.
+        loop {
+            match catalog.try_read() {
+                Err(std::sync::TryLockError::WouldBlock) => break,
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    panic!("catalog poisoned: {error}")
+                }
+                Ok(guard) => drop(guard),
+            }
+            std::thread::yield_now();
+        }
+        let reader = {
+            let catalog = Arc::clone(&catalog);
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || -> Result<(bool, Option<TableValidity>)> {
+                let has_new = catalog
+                    .read()
+                    .expect("catalog read")
+                    .get_table("events")
+                    .expect("table")
+                    .segments()
+                    .iter()
+                    .any(|segment| segment.id == "seg_b");
+                let generation = table_validity(&registry, "events")?;
+                Ok((has_new, generation))
+            })
+        };
+        drop(blocker);
+        publisher
+            .join()
+            .expect("publisher thread")
+            .expect("publish segment");
+        let (has_new, generation) = reader.join().expect("reader thread")?;
+        assert!(has_new, "the reader runs after publication");
+        let generation = generation.expect("generation");
+        assert_eq!(
+            generation.segment("seg_a").expect("seg_a").len(),
+            2,
+            "new membership always arrives with its invalidations"
+        );
+        assert!(
+            generation.segment("seg_b").is_some(),
+            "the new segment is in the same generation"
+        );
+        Ok(())
+    }
+
+    /// An unknown invalidation target rejects the publication before membership
+    /// or any bitmap changes.
+    #[test]
+    fn publish_segment_rejects_unknown_invalidation_before_membership_changes() -> Result<()> {
+        let (_root, catalog, uuid, _) = catalog_with_published_segment_a()?;
+        let registry = new_bitmap_registry();
+        register_bitmap(&registry, "events", "seg_a", range(0, 3))?;
+        let before = get_bitmap(&registry, "events", "seg_a").expect("seg_a bitmap");
+
+        let mut invalidations = HashMap::new();
+        invalidations.insert("missing".to_owned(), std::iter::once(0u32).collect());
+        let error = publish_segment(
+            &catalog,
+            &registry,
+            "events",
+            &uuid,
+            segment_b(),
+            Some(range(0, 1)),
+            invalidations,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no bitmap in registry"),
+            "unexpected error: {error:#}"
+        );
+        let table = catalog
+            .read()
+            .expect("catalog")
+            .get_table("events")
+            .expect("table")
+            .segments()
+            .to_vec();
+        assert_eq!(table.len(), 1, "the new segment must not be published");
+        assert_eq!(table[0].id, "seg_a");
+        let after = get_bitmap(&registry, "events", "seg_a").expect("seg_a bitmap");
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the failed publication must not replace a bitmap"
+        );
+        assert_eq!(after.len(), 3, "the failed publication changed no bits");
+        Ok(())
+    }
+
+    #[test]
+    fn invalidate_rows_rejects_unknown_segment() {
+        let registry = new_bitmap_registry();
+        register_bitmap(&registry, "events", "seg_a", range(0, 10)).unwrap();
+        let before = get_bitmap(&registry, "events", "seg_a").expect("seg_a bitmap");
+
+        // A missing segment anywhere in the batch, alongside a known one, must
+        // reject the batch without publishing the known segment's change.
+        let mut invalidations = HashMap::new();
+        invalidations.insert("seg_a".to_owned(), range(0, 3));
+        invalidations.insert("missing".to_owned(), range(0, 1));
+        let error = invalidate_rows(&registry, "events", &invalidations).unwrap_err();
+        assert!(
+            error.to_string().contains("no bitmap in registry"),
+            "unexpected error: {error:#}"
+        );
+        let after = get_bitmap(&registry, "events", "seg_a").expect("seg_a bitmap");
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "a rejected batch leaves the previous generation intact"
+        );
+        assert_eq!(
+            after.len(),
+            10,
+            "no earlier change in the batch was published"
+        );
     }
 }

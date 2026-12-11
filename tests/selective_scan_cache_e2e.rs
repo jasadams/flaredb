@@ -1,6 +1,6 @@
 //! Selective aggregation keeps cached physical columns complete and unfiltered.
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -83,7 +83,7 @@ async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegm
         temporary.path().to_owned(),
         schema,
         None,
-        bitmap.map(|ids| Arc::new(RwLock::new(ids))),
+        bitmap.map(Arc::new),
         4,
         Arc::new(StarTreeIndexCache::new(0)),
         None,

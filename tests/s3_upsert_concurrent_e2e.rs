@@ -182,6 +182,7 @@ async fn flush_segment_to_s3(
         &table_uuid,
         meta,
         initial_bitmap,
+        std::iter::empty(),
     )
     .expect("publish segment membership and initial live bitmap together");
 
@@ -475,12 +476,14 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
     //    registry bitmap is what the scan path consults. ──
     const INVALIDATED: u32 = 500;
     {
-        let lock = bitmap_registry::get_bitmap(&bitmaps, "profiles", &profile_segment_ids[0])
-            .expect("first profiles segment has a registry bitmap");
-        let mut bm = lock.write().expect("bitmap write");
-        for doc in 0..INVALIDATED {
-            bm.remove(doc);
-        }
+        assert!(
+            bitmap_registry::get_bitmap(&bitmaps, "profiles", &profile_segment_ids[0]).is_some(),
+            "first profiles segment has a registry bitmap"
+        );
+        let mut invalidations = std::collections::HashMap::new();
+        invalidations.insert(profile_segment_ids[0].clone(), (0..INVALIDATED).collect());
+        bitmap_registry::invalidate_rows(&bitmaps, "profiles", &invalidations)
+            .expect("publish invalidation batch");
     }
 
     let total_profile_rows = INITIAL_SEGMENTS * ROWS_PER_SEGMENT;
@@ -579,11 +582,11 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
                 )
                 .await;
                 // Supersede a few rows in this fresh segment immediately.
-                if let Some(lock) = bitmap_registry::get_bitmap(&bitmaps, "profiles", &id) {
-                    let mut bm = lock.write().expect("bitmap write");
-                    for doc in 0..50u32 {
-                        bm.remove(doc);
-                    }
+                if bitmap_registry::get_bitmap(&bitmaps, "profiles", &id).is_some() {
+                    let mut invalidations = std::collections::HashMap::new();
+                    invalidations.insert(id.clone(), (0..50u32).collect());
+                    bitmap_registry::invalidate_rows(&bitmaps, "profiles", &invalidations)
+                        .expect("publish invalidation batch");
                 }
                 let _ = flush_errors; // reserved for future non-panic error paths
                 next += 1;
@@ -677,7 +680,7 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
             .iter()
             .map(|seg| {
                 let valid = bitmap_registry::get_bitmap(&bitmaps, "profiles", &seg.id)
-                    .map_or(seg.row_count as u64, |b| b.read().expect("bitmap").len());
+                    .map_or(seg.row_count as u64, |b| b.len());
                 i64::try_from(valid).expect("valid count fits i64")
             })
             .sum();
@@ -807,11 +810,11 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
             base + ROWS_PER_SEGMENT - 1,
         )
         .await;
-        if let Some(lock) = bitmap_registry::get_bitmap(&bitmaps, &table, &id) {
-            let mut bm = lock.write().expect("bitmap write");
-            for doc in 0..INVALIDATED_PER_SEG {
-                bm.remove(doc);
-            }
+        if bitmap_registry::get_bitmap(&bitmaps, &table, &id).is_some() {
+            let mut invalidations = std::collections::HashMap::new();
+            invalidations.insert(id.clone(), (0..INVALIDATED_PER_SEG).collect());
+            bitmap_registry::invalidate_rows(&bitmaps, &table, &invalidations)
+                .expect("publish invalidation batch");
         }
         segment_ids.push(id);
     }
@@ -889,8 +892,11 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
         ROWS_PER_SEGMENT - 1,
     )
     .await;
-    if let Some(lock) = bitmap_registry::get_bitmap(&bitmaps, &single_table, &single_id) {
-        lock.write().expect("bitmap write").remove(0);
+    if bitmap_registry::get_bitmap(&bitmaps, &single_table, &single_id).is_some() {
+        let mut invalidations = std::collections::HashMap::new();
+        invalidations.insert(single_id.clone(), std::iter::once(0u32).collect());
+        bitmap_registry::invalidate_rows(&bitmaps, &single_table, &invalidations)
+            .expect("publish invalidation batch");
     }
     let ctx2 = build_session(&catalog, &data_dir, &bitmaps, &config);
     // warm the single-segment footer
