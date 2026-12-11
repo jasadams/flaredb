@@ -519,12 +519,9 @@ impl OlapSchema {
         table: &crate::catalog::TableMetadata,
         lifetime: &crate::read_lifetime::ReadLifetime,
     ) -> anyhow::Result<crate::bitmap_registry::BitmapRegistry> {
-        let validity = match &self.bitmap_registry {
-            Some(registry) => {
-                crate::bitmap_registry::table_validity(registry, name)?.unwrap_or_default()
-            }
-            None => crate::bitmap_registry::TableValidity::default(),
-        };
+        let validity =
+            crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)?
+                .unwrap_or_default();
         for segment in table.segments() {
             lifetime.check()?;
             // Every upsert segment is in the registry (rebuilt at startup,
@@ -549,19 +546,6 @@ impl OlapSchema {
     ) -> Self {
         self.bitmap_registry = Some(registry);
         self
-    }
-
-    /// Resolve the table's current validity generation once for a provider
-    /// construction. `None` ⇒ all rows valid.
-    fn validity_generation(
-        &self,
-        table_name: &str,
-    ) -> anyhow::Result<Option<crate::bitmap_registry::TableValidity>> {
-        self.bitmap_registry
-            .as_ref()
-            .map(|registry| crate::bitmap_registry::table_validity(registry, table_name))
-            .transpose()
-            .map(Option::flatten)
     }
 
     /// Attach a per-table recovery registry so the query path gates queries
@@ -729,9 +713,11 @@ impl OlapSchema {
         );
         // One generation for the whole provider construction, so every segment
         // resolves to the same validity version.
-        let validity = self.validity_generation(name).map_err(|error| {
-            DataFusionError::Internal(format!("validity registry unavailable: {error}"))
-        })?;
+        let validity =
+            crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)
+                .map_err(|error| {
+                    DataFusionError::Internal(format!("validity registry unavailable: {error}"))
+                })?;
 
         // Build ParquetSegments with shared inverted and bloom caches.
         // Star-tree is not used via the SegmentTable path (the star-tree

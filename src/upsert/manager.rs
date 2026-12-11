@@ -655,24 +655,15 @@ impl<'a> Admission<'a> {
             });
             if let Err(error) = result {
                 mgr.restore_record(hash, previous);
-                for (hash, old) in undo.into_iter().rev() {
-                    if let Some(old) = &old {
-                        match &old.segment_ref {
-                            SegmentRef::Mutable(old_segment) => {
-                                old_segment.restore_row_unfenced(old.doc_id)?;
-                            }
-                            // Nothing was published for sealed segments, so
-                            // their validity generation is untouched.
-                            SegmentRef::Immutable { .. } => {}
-                        }
-                    }
-                    mgr.restore_record(hash, old);
-                }
-                self.segment
-                    .rollback_append_unfenced(start_row, previous_offset)?;
+                self.rollback_admission(mgr, undo, start_row, previous_offset)?;
                 return Err(error.context("unpublished upsert rolled back"));
             }
             undo.push((hash, previous));
+        }
+        #[cfg(test)]
+        if let Err(error) = self.stage(8) {
+            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+            return Err(error);
         }
         // Publish the whole batch's sealed-segment invalidations as one
         // generation, so a reader sees all of them or none.
@@ -683,18 +674,34 @@ impl<'a> Admission<'a> {
                 &invalidations,
             )
         {
-            for (hash, old) in undo.into_iter().rev() {
-                if let Some(old) = &old
-                    && let SegmentRef::Mutable(old_segment) = &old.segment_ref
-                {
-                    old_segment.restore_row_unfenced(old.doc_id)?;
-                }
-                mgr.restore_record(hash, old);
-            }
-            self.segment
-                .rollback_append_unfenced(start_row, previous_offset)?;
+            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
             return Err(error.context("unpublished upsert validity rolled back"));
         }
+        Ok(())
+    }
+
+    /// Undo an unpublished admission batch: restore the mutable-tier rows the
+    /// batch invalidated and the key-index winners, then roll back the append.
+    ///
+    /// Sealed-segment validity needs no undo: the batch's invalidations are only
+    /// published after every row succeeded, in one generation.
+    fn rollback_admission(
+        &self,
+        mgr: &mut PartitionUpsertManager,
+        undo: Vec<(u64, Option<RecordLocation>)>,
+        start_row: u32,
+        previous_offset: i64,
+    ) -> Result<()> {
+        for (hash, old) in undo.into_iter().rev() {
+            if let Some(old) = &old
+                && let SegmentRef::Mutable(old_segment) = &old.segment_ref
+            {
+                old_segment.restore_row_unfenced(old.doc_id)?;
+            }
+            mgr.restore_record(hash, old);
+        }
+        self.segment
+            .rollback_append_unfenced(start_row, previous_offset)?;
         Ok(())
     }
 }

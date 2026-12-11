@@ -578,10 +578,8 @@ impl MutableTableProvider {
             .as_ref()
             .downcast_ref::<crate::table_provider::SegmentTable>()
             .expect("immutable backing table is always a SegmentTable")
-            .segments()
-            .iter()
-            .map(|seg| seg.valid_doc_ids_snapshot().is_some())
-            .collect()
+            .validity_flags()
+            .expect("validity registry lock poisoned while reading flags")
     }
 
     /// Rebuild the immutable `SegmentTable` snapshot from the catalog's
@@ -600,18 +598,6 @@ impl MutableTableProvider {
             .lock()
             .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))?;
         self.refresh_immutable_from_catalog_unfenced(catalog, table_name)
-    }
-
-    /// The table's current validity generation, when a registry is attached.
-    fn validity_generation(
-        &self,
-        table_name: &str,
-    ) -> Result<Option<crate::bitmap_registry::TableValidity>> {
-        self.bitmap_registry
-            .as_ref()
-            .map(|registry| crate::bitmap_registry::table_validity(registry, table_name))
-            .transpose()
-            .map(Option::flatten)
     }
 
     /// Caller holds the table publication fence.
@@ -674,26 +660,18 @@ impl MutableTableProvider {
         let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
             crate::index_catalog::ManifestIndexCatalog::from_table(table_name, table_meta),
         );
-        // One validity generation for the rebuilt snapshot. The segment set is
-        // replaced under the publication fence, so this matches the catalog the
-        // segments come from.
-        let validity = self.validity_generation(table_name)?;
         let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = seg_data
             .iter()
             .map(|(id, row_count, parquet_location, size_bytes)| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(id);
-                // Upsert validity bitmap (FLA-127): resolve identically to
-                // OlapSchema::table (from the registry)
-                // so the streaming override excludes upsert-invalidated rows. A
-                // registry miss ⇒ None ⇒ all rows valid (append-only).
-                let valid_doc_ids = validity
-                    .as_ref()
-                    .and_then(|generation| generation.segment(id));
+                // Validity is bound at capture, not here: this snapshot outlives
+                // admission batches, and a bitmap pinned at build time would be
+                // stale and would make every writer batch copy it.
                 let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),
                     None,
-                    valid_doc_ids,
+                    None,
                     *row_count,
                     Arc::clone(&self.star_tree_cache),
                     self.inverted_cache.as_ref().map(Arc::clone),

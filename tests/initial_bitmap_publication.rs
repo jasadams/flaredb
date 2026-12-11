@@ -155,6 +155,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
             &uuid,
             metadata,
             Some(initial),
+            std::iter::empty(),
         )
     });
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -257,6 +258,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         &generation,
         replay_metadata.clone(),
         Some(all_valid.clone()),
+        std::iter::empty(),
     )?;
     let replayed = get_bitmap(&registry, "events", "segment").context("replayed bitmap")?;
     assert!(
@@ -280,6 +282,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
             &generation,
             conflicting_metadata,
             Some((0..u32::try_from(ROWS)?).collect()),
+            std::iter::empty(),
         )
         .is_err(),
         "replay cannot change committed physical identity"
@@ -295,6 +298,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         &generation,
         replay_metadata,
         Some(all_valid),
+        std::iter::empty(),
     )?;
     let after_replay = get_bitmap(&registry, "events", "segment").context("bitmap after replay")?;
     assert!(Arc::ptr_eq(&invalidated, &after_replay));
@@ -313,6 +317,147 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         count(&ctx).await?,
         1950,
         "a replay preserves the original cached count"
+    );
+    Ok(())
+}
+
+/// The loader publishes the new segment and the rows it supersedes in one
+/// catalog+registry critical section. A reader with no streaming provider takes
+/// only those locks; it must never see both the old and the new row of a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
+    use rust_olap::file_load::{LoadRegistries, load_file};
+    use rust_olap::table_settings::TableSettings;
+
+    const LOADS: i64 = 20;
+    let root = tempfile::tempdir()?;
+    // The same nullability `.load` infers for a CSV.
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let catalog = Arc::new(RwLock::new(Catalog::new(root.path())));
+    let sink = common::local_warehouse_sink(root.path()).await;
+    sink.create_table(
+        &catalog,
+        "events",
+        &schema,
+        TableSettings {
+            upsert: Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["id".into()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let registry = new_bitmap_registry();
+    let registries = LoadRegistries {
+        pk_index: rust_olap::upsert::new_pk_index_registry(),
+        bitmaps: Arc::clone(&registry),
+        providers: Default::default(),
+    };
+    let load = |value: i64| {
+        let catalog = Arc::clone(&catalog);
+        let sink = Arc::clone(&sink);
+        let registries = registries.clone();
+        let path = root.path().join(format!("row_{value}.csv"));
+        std::fs::write(&path, format!("id,v\nkey,{value}\n")).unwrap();
+        let root = root.path().to_owned();
+        async move {
+            let loaded = load_file(&catalog, &root, &path, "events", &sink, &registries).await?;
+            ensure!(loaded == 1, "each load loads one row, got {loaded}");
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    load(0).await?;
+
+    // A reader with no streaming provider: it takes the catalog and registry
+    // directly, with no publication fence.
+    let cache = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
+    let schema_provider = OlapSchema::new(
+        Arc::clone(&catalog),
+        Arc::new(InvertedIndexCache::new(0)),
+        Arc::new(BloomFilterCache::new(0)),
+        None,
+        Arc::new(ParquetMetadataCache::new(16)),
+    )
+    .with_bitmap_registry(Arc::clone(&registry));
+    let planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog),
+        root.path().into(),
+        Arc::new(StarTreeIndexCache::new(0)),
+        None,
+        None,
+        None,
+        Arc::clone(&sink),
+    )
+    .with_bitmap_registry(Arc::clone(&registry))
+    .with_column_cache(Arc::clone(&cache));
+    let mut parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(Arc::clone(&catalog)),
+        StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        },
+        Arc::clone(&sink),
+    );
+    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
+    let ctx = rust_olap::session::build_session(parts)?;
+    ctx.catalog("datafusion")
+        .context("default catalog")?
+        .register_schema("public", Arc::new(schema_provider))?;
+    let plain_count = |ctx: SessionContext| async move {
+        let batches = ctx
+            .sql("SELECT COUNT(*) FROM events")
+            .await?
+            .collect()
+            .await?;
+        Ok::<_, anyhow::Error>(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .context("count type")?
+                .value(0),
+        )
+    };
+    ensure!(
+        plain_count(ctx.clone()).await? == 1,
+        "one key is visible after the first load"
+    );
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let ctx = ctx.clone();
+        let done = Arc::clone(&done);
+        tokio::spawn(async move {
+            let mut reads = 0_u64;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let count = plain_count(ctx.clone())
+                    .await
+                    .map_err(|error| format!("reader query failed: {error:#}"))?;
+                assert_eq!(count, 1, "a superseded key must never be visible twice");
+                reads += 1;
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, String>(reads)
+        })
+    };
+
+    for value in 1..=LOADS {
+        load(value).await?;
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let reads = reader
+        .await
+        .map_err(|error| anyhow::anyhow!("reader task failed: {error}"))?
+        .map_err(anyhow::Error::msg)?;
+    ensure!(reads > 0, "the reader must have queried during the loads");
+    ensure!(
+        plain_count(ctx).await? == 1,
+        "one key is visible after every load"
     );
     Ok(())
 }

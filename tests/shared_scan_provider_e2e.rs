@@ -92,7 +92,12 @@ impl TableProvider for InvalidateAfterScan {
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         self.projections.lock().unwrap().push(projection.cloned());
-        let captured = self.inner.scan(state, projection, filters, limit).await?;
+        // Production captures a frozen publication snapshot before scanning.
+        let admitted = self
+            .inner
+            .publication_snapshot()
+            .expect("validity registry poisoned");
+        let captured = admitted.scan(state, projection, filters, limit).await?;
         if self.scans.fetch_add(1, Ordering::SeqCst) == 0 {
             // The writer publishes a new generation after this scan captured
             // the one it started with.

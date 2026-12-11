@@ -2187,22 +2187,6 @@ impl SegmentQueryPlanner {
         self
     }
 
-    /// Resolve a validity bitmap from the in-memory registry.
-    ///
-    /// The table's current validity generation, when this planner has a
-    /// registry. A reader resolves it once per capture.
-    fn validity_generation(
-        &self,
-        table_name: &str,
-    ) -> Result<Option<crate::bitmap_registry::TableValidity>> {
-        self.bitmap_registry
-            .as_ref()
-            .map(|registry| crate::bitmap_registry::table_validity(registry, table_name))
-            .transpose()
-            .map(Option::flatten)
-            .map_err(|error| DataFusionError::External(error.into()))
-    }
-
     /// Bind direct extension-planner callers to the original admission token too.
     fn bind_execution_lifetime(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
         if let Some(lifetime) = &self.read_lifetime {
@@ -2453,9 +2437,7 @@ impl SegmentQueryPlanner {
                 if validity.is_none() {
                     return Ok(Arc::clone(segment) as Arc<dyn Segment>);
                 }
-                let mut snapshot = segment
-                    .publication_snapshot()
-                    .map_err(|error| DataFusionError::External(error.into()))?;
+                let mut snapshot = segment.publication_snapshot();
                 if let Some(validity) = validity {
                     snapshot = snapshot.with_validity(validity.segment(&meta.id));
                 }
@@ -2481,7 +2463,11 @@ impl SegmentQueryPlanner {
         // Capture validity after the catalog, matching the writer's
         // catalog-then-registry publication order, so this reader can never
         // deadlock and no segment set can be seen without its bitmap.
-        let validity = self.validity_generation(table_name)?;
+        let validity = crate::bitmap_registry::current_table_validity(
+            self.bitmap_registry.as_ref(),
+            table_name,
+        )
+        .map_err(|error| DataFusionError::External(error.into()))?;
         let validity = validity.as_ref();
         let table = catalog.get_table(table_name).ok_or_else(|| {
             DataFusionError::Plan(format!("table '{table_name}' retired during planning"))
@@ -2558,8 +2544,7 @@ impl SegmentQueryPlanner {
                 segment_id = %seg.id,
                 "segment cache miss — creating lazy-loaded segment"
             );
-            let mut ps =
-                self.create_cached_segment(table_name, seg, table_schema, index_inputs, validity)?;
+            let mut ps = self.create_cached_segment(table_name, seg, table_schema, index_inputs)?;
             let local_path = seg.local_parquet_path();
             if let Some(lease) = local_path
                 .as_ref()
@@ -2612,7 +2597,6 @@ impl SegmentQueryPlanner {
         seg: &crate::catalog::SegmentMetadata,
         table_schema: &SchemaRef,
         index_inputs: &TableIndexInputs<'_>,
-        validity: Option<&crate::bitmap_registry::TableValidity>,
     ) -> Result<ParquetSegment> {
         let TableIndexInputs {
             star_tree_config,
@@ -2621,12 +2605,13 @@ impl SegmentQueryPlanner {
             index_catalog,
         } = *index_inputs;
         let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-        let bitmap = validity.and_then(|generation| generation.segment(&seg.id));
+        // Validity is bound on every capture, never pinned here: a cached
+        // segment outlives many writer batches.
         let ps = ParquetSegment::with_index_cache_and_location(
             seg_dir,
             Arc::clone(table_schema),
             star_tree_config.cloned(),
-            bitmap,
+            None,
             seg.row_count,
             Arc::clone(&self.index_cache),
             self.inverted_cache.as_ref().map(Arc::clone),

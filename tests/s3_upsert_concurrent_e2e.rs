@@ -182,6 +182,7 @@ async fn flush_segment_to_s3(
         &table_uuid,
         meta,
         initial_bitmap,
+        std::iter::empty(),
     )
     .expect("publish segment membership and initial live bitmap together");
 

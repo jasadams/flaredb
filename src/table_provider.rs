@@ -109,10 +109,38 @@ impl SegmentTable {
     fn current_validity(&self) -> anyhow::Result<Option<crate::bitmap_registry::TableValidity>> {
         match &self.validity_source {
             Some((registry, table_name)) => {
-                crate::bitmap_registry::table_validity(registry, table_name)
+                crate::bitmap_registry::current_table_validity(Some(registry), table_name)
             }
             None => Ok(None),
         }
+    }
+
+    /// Whether each segment currently has a validity bitmap: from the live
+    /// generation when this provider has a source, otherwise from the validity
+    /// bound to the segments at construction.
+    ///
+    /// # Errors
+    /// The registry lock is poisoned.
+    pub fn validity_flags(&self) -> anyhow::Result<Vec<bool>> {
+        let flags = self.current_validity()?.map_or_else(
+            || {
+                self.segments
+                    .iter()
+                    .map(|segment| segment.valid_doc_ids_snapshot().is_some())
+                    .collect()
+            },
+            |validity| {
+                self.segments
+                    .iter()
+                    .map(|segment| {
+                        segment
+                            .catalog_segment_id()
+                            .is_some_and(|id| validity.segment(id).is_some())
+                    })
+                    .collect()
+            },
+        );
+        Ok(flags)
     }
 
     pub(crate) fn with_admitted_lifetime(
@@ -142,13 +170,13 @@ impl SegmentTable {
     /// Capture the validity generation of every segment under the caller's table
     /// fence. The bitmaps are shared `Arc`s; nothing is copied. The result is
     /// frozen: it keeps no live validity source.
-    pub(crate) fn publication_snapshot(&self) -> anyhow::Result<Self> {
+    pub fn publication_snapshot(&self) -> anyhow::Result<Self> {
         let validity = self.current_validity()?;
         let segments = self
             .segments
             .iter()
             .map(|segment| {
-                let mut snapshot = segment.publication_snapshot()?;
+                let mut snapshot = segment.publication_snapshot();
                 if let Some(validity) = &validity {
                     snapshot = snapshot.with_validity(
                         segment
@@ -156,9 +184,9 @@ impl SegmentTable {
                             .and_then(|id| validity.segment(id)),
                     );
                 }
-                Ok(Arc::new(snapshot))
+                Arc::new(snapshot)
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         Ok(Self {
             schema: Arc::clone(&self.schema),
             segments,
@@ -311,12 +339,6 @@ impl TableProvider for SegmentTable {
         // not registered fails here rather than falling back, because the scan
         // config built below resolves the same URL from the same registry.
         let plan_stores = self.resolve_plan_stores(state)?;
-        // One validity generation for this scan. A provider with a live registry
-        // source (the streaming immutable snapshot) binds every segment to it, so
-        // a batch's invalidations are either all visible or none.
-        let validity = self
-            .current_validity()
-            .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
         let acquisitions: Vec<_> = self
             .segments
             .iter()
@@ -331,13 +353,6 @@ impl TableProvider for SegmentTable {
                             .get_extension::<crate::read_lifetime::ReadLifetime>(),
                     )
                     .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
-                if let Some(validity) = &validity {
-                    snapshot = snapshot.with_validity(
-                        segment
-                            .catalog_segment_id()
-                            .and_then(|id| validity.segment(id)),
-                    );
-                }
                 if let Some(store) = plan_store {
                     snapshot = snapshot.with_scan_store(store);
                 }

@@ -470,14 +470,22 @@ fn publish_loaded_upsert(
                 .context("loaded segment row count exceeds u32::MAX")?;
         }
     }
-    // Every prior immutable row to be invalidated needs a bitmap; find out before
-    // anything is published.
+    // Collect every prior immutable row the loaded rows supersede before
+    // anything is published. They are applied in the same catalog+registry
+    // critical section as the new segment, so a reader can never observe the
+    // new row without the invalidations that hide the old one.
+    let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
+        std::collections::HashMap::new();
     for hash in winners.keys() {
         if let Some(previous) = manager.lookup(*hash)
             && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
         {
             crate::bitmap_registry::get_bitmap(&registries.bitmaps, table_name, segment_id)
                 .with_context(|| format!("prior row bitmap missing for segment '{segment_id}'"))?;
+            invalidations
+                .entry(segment_id.clone())
+                .or_default()
+                .insert(previous.doc_id);
         }
     }
     crate::bitmap_registry::publish_segment(
@@ -487,11 +495,10 @@ fn publish_loaded_upsert(
         native_uuid,
         segment,
         Some(initial),
+        invalidations,
     )?;
-    // One batch's invalidations of already-sealed segments, published together
-    // after every winning key has been re-pointed at the loaded segment.
-    let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
-        std::collections::HashMap::new();
+    // The validity side is published; only mutable-tier rows and the key index
+    // remain to update.
     for (hash, doc_id) in winners {
         let previous = manager.add_record(
             hash,
@@ -500,16 +507,11 @@ fn publish_loaded_upsert(
             },
             doc_id,
         );
-        match previous.map(|previous| (previous.segment_ref, previous.doc_id)) {
-            Some((SegmentRef::Mutable(mutable), doc)) => mutable.invalidate_row_unfenced(doc)?,
-            Some((SegmentRef::Immutable { segment_id }, doc)) => {
-                invalidations.entry(segment_id).or_default().insert(doc);
-            }
-            None => {}
+        if let Some((SegmentRef::Mutable(mutable), doc)) =
+            previous.map(|previous| (previous.segment_ref, previous.doc_id))
+        {
+            mutable.invalidate_row_unfenced(doc)?;
         }
-    }
-    if !invalidations.is_empty() {
-        crate::bitmap_registry::invalidate_rows(&registries.bitmaps, table_name, &invalidations)?;
     }
     manager.enforce_max_entries(upsert.max_entries, table_name);
     drop(manager);

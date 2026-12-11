@@ -1184,10 +1184,6 @@ impl Segment for ParquetSegment {
                 false
             })
     }
-
-    fn has_validity_bitmap(&self) -> bool {
-        self.valid_doc_ids.is_some()
-    }
 }
 
 impl ParquetSegment {
@@ -1200,8 +1196,9 @@ impl ParquetSegment {
     /// The bitmaps are immutable `Arc`s already, so the snapshot shares them
     /// instead of copying bits. The publication fence stays in place around the
     /// capture (FLA-239 removes it); this method no longer needs a lock.
-    pub fn publication_snapshot(&self) -> Result<Self> {
-        Ok(self.clone())
+    #[must_use]
+    pub fn publication_snapshot(&self) -> Self {
+        self.clone()
     }
 
     /// Bind a reader's captured validity generation to this segment.
@@ -3309,7 +3306,7 @@ mod tests {
             Some((0..10).collect()),
             10,
         );
-        let old = segment.publication_snapshot().unwrap();
+        let old = segment.publication_snapshot();
         // The writer publishes a new generation for the segment; the reader's
         // snapshot keeps the bitmap it captured.
         let segment = segment.with_validity(Some(Arc::new((0..9).collect())));
@@ -3319,7 +3316,7 @@ mod tests {
         assert!(segment.has_invalidated_rows());
         // A second snapshot shares the same immutable bitmap rather than
         // replacing it with the writer's newer generation.
-        let nested = old.publication_snapshot().unwrap();
+        let nested = old.publication_snapshot();
         assert_eq!(nested.valid_doc_ids_snapshot().unwrap().len(), 10);
         assert!(Arc::ptr_eq(
             &old.valid_doc_ids_snapshot().unwrap(),
