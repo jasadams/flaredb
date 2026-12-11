@@ -323,21 +323,37 @@ Tickets, run one at a time in this order (most touch `task.rs`, `query_exec.rs`,
    with cancellation on drop; delete `managed_query.rs`, `read_lifetime.rs`,
    `deadline_storage.rs` and `LifetimeExec`; re-home `admit_current_table` so a query sees
    one snapshot of a foreign table.
-8. FLA-244: ingestion reserves from the shared DataFusion pool, buffers in Arrow
-   builders, seals then pauses on refusal; FLA-236's queue admission moves to the pool.
+8. FLA-244: ingestion buffers in Arrow builders and reserves its worst case,
+   `partitions × (max_segment_bytes + per-partition queue)`, from the shared DataFusion
+   pool once when a table starts; a table that does not fit refuses to start with a clear
+   error. No per-batch accounting, pause or retry (decided 2026-12-12: the segment size
+   limit already bounds ingestion, so a fixed reservation keeps the container limit honest
+   without new machinery).
 9. FLA-245: delete `memory_budget.rs`, `memory_config*`, the extra memory detectors,
    `managed_*.rs` and their flags.
 10. FLA-246: remove the numbered fail-points and move the `*_acceptance.rs` test modules
     out of `src/`, keeping every durability case as a default-run test under `tests/`.
 11. FLA-247: count Parquet decode memory in the pool so FlareDB stays inside its container by
     default (after FLA-244).
-12. FLA-248 (after FLA-244): charge at real size on the pool the native Kafka memory consumer
-    settings cannot bound: records under 300 B, large keys, compressed batches
-    (decompressed after the broker's limit) and a producer batch larger than the fetch limit.
+12. FLA-248 (after FLA-244): FlareDB never reads blindly off a topic. librdkafka reads
+    ahead only a small fixed amount per partition, set by `--kafka-read-ahead` with a
+    per-table override; its worst-case native size (measured for tiny records, large keys
+    and large compressed batches) goes into FLA-244's fixed reservation. When FlareDB is
+    slow, the queue and read-ahead fill and fetching stops; messages wait in Kafka.
+13. FLA-249 (after FLA-239): publishing an upsert batch copies only the validity of the
+    segments it touched.
+14. FLA-250: spike measuring fjall for the upsert primary-key map (open decision 4).
+15. FLA-251 (after FLA-250 and FLA-246): the upsert primary-key map moves into fjall within
+    `--upsert-key-memory`.
 
 The vendored-patch re-evaluation is folded into FLA-241 and FLA-242, which delete the hooks
 that lose their callers and record the patch size. Upsert primary-key and validity memory
-stays unaccounted (open decision 4).
+is resolved by open decision 4 (FLA-250, FLA-251).
+
+Considered and dropped on 2026-12-12: letting ingestion continue into a new segment while
+the previous one seals. Rows are queryable as soon as they are appended, so it does not make
+data visible sooner; it only removes a freshness delay and idle time equal to the seal
+duration. Revisit only if measured seal time is large compared with segment fill time.
 
 Done when: FLA-237's tests pass with no `#[ignore]`, FLA-244's test shows ingestion memory
 stays within the configured pool under load, and none of the deleted modules remain.
@@ -669,9 +685,29 @@ These are flagged, not resolved here.
    answer above for what upstream has since shipped.
 3. **Read replica. Decided 2026-12-09 (Jason):** removed in Phase 2 (FLA-225), with
    its CLI mode, code and tests. It is restored after Phase 3, on the snapshot model.
-4. **Upsert primary-key and validity memory.** Phase 3 bounds ingestion buffers, but the
-   upsert PK index and validity bitmaps still grow with history (the requirement behind
-   cancelled FLA-170). In scope for the reset or not.
+4. **Upsert primary-key and validity memory. Decided 2026-12-12 (Jason): in scope, end of
+   Phase 3.** The primary-key map (hashed key to segment and row of the latest version)
+   grows with every distinct key ever written and cannot be freed by sealing, so it is a
+   scaling limit, and `--memory-limit` exists so FlareDB runs in a container without being
+   OOM-killed. The map therefore moves into **fjall**, a pure-Rust LSM store: hot keys stay
+   in its memtable and block cache, the rest on local disk, and its per-file bloom filters
+   make lookups of new keys cheap. fjall manages memory against disk itself; FlareDB adds no
+   cache or bloom filter of its own in front of it.
+   - One store per process under the data directory, one keyspace per upsert table.
+   - Memory: `--upsert-key-memory`, default 10% of `--memory-limit` with a 64 MiB minimum,
+     reserved once from the shared pool at startup and split between memtable and block
+     cache. Startup refuses with a clear error if it does not fit.
+   - The store is a disposable cache: no fsync, rebuilt from Iceberg at every startup with
+     a bulk load. Reusing it across restarts was considered and set aside, because entries
+     for mutable rows that Kafka replays would need extra bookkeeping; revisit only if
+     rebuild time is a problem.
+   - Validity bitmaps stay in memory and are counted against the pool (grown, never
+     refused).
+   - RocksDB was rejected because it is C++ (pure-Rust policy). The sister project Koral
+     (`~/repos/koral`) plans RocksDB state; whether fjall suits it depends on fjall's
+     checkpoint/restore support, a question for Koral's own backlog.
+   - Tickets: FLA-250 (spike: per-row cost cached and spilled, rebuild time, disk per key,
+     no `-sys` crates) and FLA-251 (the switch). Phase 3 is not done until FLA-251 lands.
 5. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
    puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
 6. **Partial state when DataFusion's state type is narrower or unsigned.** FLA-199
