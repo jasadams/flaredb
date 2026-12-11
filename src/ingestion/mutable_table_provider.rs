@@ -155,6 +155,7 @@ impl MutableTableProvider {
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Result<Self> {
         let seed = Self::seed_snapshot(&immutable_table, &mutable_segments)?;
+        drop(immutable_table);
         Ok(Self {
             schema,
             seal_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -229,6 +230,7 @@ impl MutableTableProvider {
                 segment.validity_snapshot()?,
             ));
         }
+        drop(segments);
         Ok(Arc::from(views))
     }
 
@@ -433,12 +435,7 @@ impl MutableTableProvider {
         &self,
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
-    ) -> Result<(
-        String,
-        Arc<[crate::catalog::SegmentMetadata]>,
-        Arc<[Arc<crate::parquet_segment::ParquetSegment>]>,
-        Option<crate::read_lifetime::ReaderPolicy>,
-    )> {
+    ) -> Result<SealedGeneration> {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -622,6 +619,15 @@ impl MutableTableProvider {
         }))
     }
 }
+
+/// One sealed generation: the table generation, its catalog metadata, the
+/// Parquet segments and the reader policy the segments carry.
+type SealedGeneration = (
+    String,
+    Arc<[crate::catalog::SegmentMetadata]>,
+    Arc<[Arc<crate::parquet_segment::ParquetSegment>]>,
+    Option<crate::read_lifetime::ReaderPolicy>,
+);
 
 /// Segment metadata carried by a snapshot, in catalog order.
 fn table_meta_segments(

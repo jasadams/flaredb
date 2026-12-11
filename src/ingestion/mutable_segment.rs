@@ -2737,13 +2737,14 @@ impl MutableSegment {
                 .fetch_add(batch_bytes, Ordering::Relaxed);
 
             if let Some(ref bitmap_lock) = self.valid_doc_ids {
-                let mut guard = bitmap_lock
+                let mut bitmap_guard = bitmap_lock
                     .write()
                     .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on append: {e}"))?;
-                let bitmap = Arc::make_mut(&mut guard);
+                let bitmap = Arc::make_mut(&mut bitmap_guard);
                 for i in 0..row_count {
                     bitmap.insert(start + u32::try_from(i).context("row index overflow")?);
                 }
+                drop(bitmap_guard);
             }
 
             guard.maybe_freeze_active()?;
@@ -2763,11 +2764,12 @@ impl MutableSegment {
     pub fn invalidate_row(&self, row_index: u32) -> Result<()> {
         if let Some(ref bitmap_lock) = self.valid_doc_ids {
             {
-                let mut guard = bitmap_lock.write().map_err(|e| {
+                let mut bitmap_guard = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}")
                 })?;
-                let bitmap = Arc::make_mut(&mut guard);
+                let bitmap = Arc::make_mut(&mut bitmap_guard);
                 bitmap.remove(row_index);
+                drop(bitmap_guard);
             }
             self.snapshot_generation.fetch_add(1, Ordering::Release);
         }
@@ -2782,11 +2784,12 @@ impl MutableSegment {
     pub fn mark_row_valid(&self, row_index: u32) -> Result<()> {
         if let Some(ref bitmap_lock) = self.valid_doc_ids {
             {
-                let mut guard = bitmap_lock.write().map_err(|e| {
+                let mut bitmap_guard = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on mark_valid: {e}")
                 })?;
-                let bitmap = Arc::make_mut(&mut guard);
+                let bitmap = Arc::make_mut(&mut bitmap_guard);
                 bitmap.insert(row_index);
+                drop(bitmap_guard);
             }
             self.snapshot_generation.fetch_add(1, Ordering::Release);
         }

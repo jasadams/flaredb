@@ -406,6 +406,7 @@ async fn publish_loaded(
                 .write()
                 .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
             cat.add_segment(table_name, segment)?;
+            drop(cat);
             Ok(())
         };
         if let Some(provider) = target.provider {

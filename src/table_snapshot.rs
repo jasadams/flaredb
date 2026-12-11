@@ -94,7 +94,7 @@ impl std::fmt::Debug for MutableSegmentView {
             .field("partition", &self.segment.partition())
             .field("visible_rows", &self.visible_rows)
             .field("upsert", &self.segment.is_upsert())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -121,13 +121,13 @@ impl std::fmt::Debug for TableSnapshot {
             .field("sealed_segments", &self.sealed.len())
             .field("mutable_segments", &self.mutable.len())
             .field("validity_segments", &self.validity.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl TableSnapshot {
     #[must_use]
-    pub(crate) fn new(
+    pub(crate) const fn new(
         table_uuid: Option<String>,
         sealed_metadata: Arc<[SegmentMetadata]>,
         sealed: Arc<[Arc<ParquetSegment>]>,
@@ -354,7 +354,8 @@ impl MaterializationGate {
     }
 }
 
-/// A cheap handle a reader holds on a table's snapshot cell and its gate.///
+/// A cheap handle a reader holds on a table's snapshot cell and its gate.
+///
 /// Taking the cell lock is only long enough to clone one `Arc`; the read permit
 /// then keeps a seal from retiring the rows this reader copies.
 #[derive(Clone, Debug)]

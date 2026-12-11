@@ -1703,15 +1703,14 @@ impl IngestionTask {
                     .map_err(|error| (index, error))?;
             }
         }
-        for (index, ctx) in contexts.iter().enumerate() {
+        for ctx in contexts {
             if ctx.stats.flush_failed() {
                 continue;
             }
             if ctx.mutable_segment.num_rows() > 0
                 && crate::segment_query::Segment::row_count(ctx.mutable_segment.as_ref()) == Some(0)
             {
-                let result = Self::complete_flush(ctx, ctx.mutable_segment.latest_offset());
-                result.map_err(|error| (index, error))?;
+                Self::complete_flush(ctx, ctx.mutable_segment.latest_offset());
             }
         }
         Ok(())
@@ -2005,7 +2004,7 @@ impl IngestionTask {
         Self::inject_failure(ctx, 5)?;
         #[cfg(test)]
         Self::inject_failure(ctx, 6)?;
-        Self::complete_flush(ctx, latest_offset)?;
+        Self::complete_flush(ctx, latest_offset);
         #[cfg(test)]
         Self::inject_failure(ctx, 7)?;
         Ok(())
@@ -2032,20 +2031,17 @@ impl IngestionTask {
                     .any(|segment| segment.id == segment_id)
             });
         if published {
-            Self::complete_flush(ctx, latest_offset)?;
+            Self::complete_flush(ctx, latest_offset);
         }
         Ok(())
     }
 
-    /// Publication is last: local catalog and all required validity stores
-    /// precede the atomic immutable/mutable visibility change. The durable
-    /// offset is the one the seal's Iceberg commit recorded.
-    fn complete_flush(ctx: &LoopContext, latest_offset: i64) -> Result<()> {
+    /// Advance the durable offset and flush count after a committed publication.
+    fn complete_flush(ctx: &LoopContext, latest_offset: i64) {
         ctx.stats
             .durable_offset
             .store(latest_offset, Ordering::Relaxed);
         ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Prepare storage input before entering the bounded publication section.

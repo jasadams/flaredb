@@ -321,32 +321,29 @@ impl OlapSchema {
         // One snapshot for sealed membership, hot rows and validity. A streaming
         // table publishes its own; a table with no writer takes the catalog and
         // registry once.
-        let (sealed, hot_batches, validity) = match mutable {
-            Some(provider) => {
-                let reader = provider.reader();
-                let (sealed, hot, validity) = reader.read(|snapshot| {
-                    if let Some(uuid) = snapshot.table_uuid()
-                        && uuid != table.table_uuid()
-                    {
-                        return Err(anyhow::anyhow!(
-                            "native table generation changed before admission"
-                        ));
-                    }
-                    Ok((
-                        snapshot.sealed_metadata().to_vec(),
-                        snapshot.materialize_mutable(None)?,
-                        snapshot.validity().cloned(),
-                    ))
-                })?;
-                (sealed, hot, validity)
-            }
-            None => {
-                let validity = crate::bitmap_registry::current_table_validity(
-                    self.bitmap_registry.as_ref(),
-                    name,
-                )?;
-                (table.segments().to_vec(), Vec::new(), validity)
-            }
+        let (sealed, hot_batches, validity) = if let Some(provider) = mutable {
+            let reader = provider.reader();
+            let (sealed, hot, validity) = reader.read(|snapshot| {
+                if let Some(uuid) = snapshot.table_uuid()
+                    && uuid != table.table_uuid()
+                {
+                    return Err(anyhow::anyhow!(
+                        "native table generation changed before admission"
+                    ));
+                }
+                Ok((
+                    snapshot.sealed_metadata().to_vec(),
+                    snapshot.materialize_mutable(None)?,
+                    snapshot.validity().cloned(),
+                ))
+            })?;
+            (sealed, hot, validity)
+        } else {
+            let validity = crate::bitmap_registry::current_table_validity(
+                self.bitmap_registry.as_ref(),
+                name,
+            )?;
+            (table.segments().to_vec(), Vec::new(), validity)
         };
         if table.upsert_config().is_some() && !sealed.is_empty() {
             let validity = validity

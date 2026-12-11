@@ -12,9 +12,7 @@ use std::sync::{Arc, RwLock};
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use roaring::RoaringBitmap;
-use rust_olap::bitmap_registry::{
-    invalidate_rows, new_bitmap_registry, register_bitmap,
-};
+use rust_olap::bitmap_registry::{invalidate_rows, new_bitmap_registry, register_bitmap};
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
@@ -22,11 +20,7 @@ use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_provider::SegmentTable;
 
 fn schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![Field::new(
-        "id",
-        DataType::Int64,
-        false,
-    )]))
+    Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
 }
 
 fn batch(ids: &[i64]) -> RecordBatch {
@@ -98,15 +92,13 @@ fn captured_snapshot_keeps_sealed_validity_and_hot_rows_together() {
     let before = provider.reader().snapshot().unwrap();
     assert_eq!(before.sealed_metadata().len(), 1);
     assert_eq!(
-        before
-            .validity()
-            .unwrap()
-            .segment("sealed")
-            .unwrap()
-            .len(),
+        before.validity().unwrap().segment("sealed").unwrap().len(),
         2
     );
-    assert_eq!(ids(&before.materialize_mutable(None).unwrap()), vec![10, 20]);
+    assert_eq!(
+        ids(&before.materialize_mutable(None).unwrap()),
+        vec![10, 20]
+    );
 
     // One writer batch appends a new hot row and invalidates both the first hot
     // row and the first sealed row. It publishes exactly one next snapshot.
@@ -120,26 +112,19 @@ fn captured_snapshot_keeps_sealed_validity_and_hot_rows_together() {
     // The captured snapshot is unchanged: old sealed validity, old hot validity
     // and only the rows visible when it was taken.
     assert_eq!(
-        before
-            .validity()
-            .unwrap()
-            .segment("sealed")
-            .unwrap()
-            .len(),
+        before.validity().unwrap().segment("sealed").unwrap().len(),
         2
     );
-    assert_eq!(ids(&before.materialize_mutable(None).unwrap()), vec![10, 20]);
+    assert_eq!(
+        ids(&before.materialize_mutable(None).unwrap()),
+        vec![10, 20]
+    );
 
     // A fresh snapshot sees the whole writer batch: the sealed invalidation, the
     // hot invalidation and the new row together.
     let after = provider.reader().snapshot().unwrap();
     assert_eq!(
-        after
-            .validity()
-            .unwrap()
-            .segment("sealed")
-            .unwrap()
-            .len(),
+        after.validity().unwrap().segment("sealed").unwrap().len(),
         1
     );
     assert_eq!(ids(&after.materialize_mutable(None).unwrap()), vec![20, 30]);

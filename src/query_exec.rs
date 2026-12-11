@@ -1692,11 +1692,13 @@ impl SegmentQueryPlanner {
             let table = catalog
                 .get_table(name)
                 .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
-            (
+            let captured = (
                 table.table_uuid().to_owned(),
                 table.segments().to_vec(),
                 table.reader_policy().cloned(),
-            )
+            );
+            drop(catalog);
+            captured
         };
         let validity =
             crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)
@@ -1810,20 +1812,22 @@ impl SegmentQueryPlanner {
                 }
                 Ok(segments)
             };
-        match reader {
-            Some(reader) => {
+        reader.map_or_else(
+            || {
+                build(snapshot).map_err(|error| match error.downcast::<DataFusionError>() {
+                    Ok(error) => error,
+                    Err(error) => DataFusionError::External(error.into()),
+                })
+            },
+            |reader| {
                 reader
                     .read(build)
                     .map_err(|error| match error.downcast::<DataFusionError>() {
                         Ok(error) => error,
                         Err(error) => DataFusionError::External(error.into()),
                     })
-            }
-            None => build(snapshot).map_err(|error| match error.downcast::<DataFusionError>() {
-                Ok(error) => error,
-                Err(error) => DataFusionError::External(error.into()),
-            }),
-        }
+            },
+        )
     }
 
     async fn capture_owned_query_segments(
