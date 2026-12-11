@@ -533,25 +533,14 @@ impl<'a> Admission<'a> {
     }
 
     /// Fail here when the task's tests selected failure point `point`.
-    // Outside test builds there is no failure point to consult, so the stage is a
-    // no-op the call sites keep (they name where a test can fail the admission).
-    #[cfg_attr(
-        not(test),
-        allow(
-            clippy::unused_self,
-            clippy::unnecessary_wraps,
-            clippy::missing_const_for_fn
-        )
-    )]
+    #[cfg(test)]
     fn stage(&self, point: u8) -> Result<()> {
-        #[cfg(test)]
         if let Some(selected) = self.fail_point {
             anyhow::ensure!(
                 selected.load(std::sync::atomic::Ordering::Relaxed) != point,
                 "injected ingestion stage failure {point}"
             );
         }
-        let _ = point;
         Ok(())
     }
 
@@ -568,6 +557,7 @@ impl<'a> Admission<'a> {
     /// bitmap for a prior row, or a failed append.
     pub fn append(&self, batch: &RecordBatch, offset: i64) -> Result<()> {
         let prepared = self.segment.prepare_append(batch.clone(), offset)?;
+        #[cfg(test)]
         self.stage(1)?;
         let publication = self
             .publication_fence
@@ -596,6 +586,7 @@ impl<'a> Admission<'a> {
             self.validate_prior_validity(manager, hashes)?;
         }
         let start_row = self.segment.append_prepared_unfenced(prepared)?;
+        #[cfg(test)]
         if let Err(error) = self.stage(2) {
             self.segment
                 .rollback_append_unfenced(start_row, previous_offset)?;
@@ -645,7 +636,11 @@ impl<'a> Admission<'a> {
                 SegmentRef::Mutable(Arc::clone(self.segment)),
                 start_row + u32::try_from(row)?,
             );
-            let result = self.stage(3).and_then(|()| {
+            #[cfg(test)]
+            let injected = self.stage(3);
+            #[cfg(not(test))]
+            let injected: Result<()> = Ok(());
+            let result = injected.and_then(|()| {
                 previous.as_ref().map_or_else(
                     || Ok(()),
                     |previous| match &previous.segment_ref {
