@@ -1,6 +1,7 @@
 //! Production ingestion overlap without a broker or scheduler timing.
 use super::acceptance::{local_runtime, pipeline};
 use super::*;
+use crate::upsert::manager::SegmentRef;
 use datafusion::arrow::array::Int64Array;
 use datafusion::prelude::SessionContext;
 use std::sync::RwLock;

@@ -9,6 +9,7 @@ use crate::memory_config::{
     DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
     ValueSources, resolve_profile,
 };
+use crate::upsert::manager::SegmentRef;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};

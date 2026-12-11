@@ -50,42 +50,7 @@ use super::mutable_segment::MutableSegment;
 use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
-use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
-
-/// Build the all-valid initial validity bitmap for a new segment before publication,
-/// while the caller holds the upsert manager. A segment already in the catalog (a
-/// replay) keeps the live registry bitmap, so this returns `None` for it.
-fn prepare_initial_validity(
-    catalog: &Arc<std::sync::RwLock<Catalog>>,
-    table_name: &str,
-    native_uuid: &str,
-    segment_id: &str,
-    flushed_row_count: usize,
-) -> Result<Option<roaring::RoaringBitmap>> {
-    let catalog = catalog.read().map_err(|error| {
-        anyhow::anyhow!("catalog lock poisoned before bitmap preparation: {error}")
-    })?;
-    let table = catalog
-        .get_table(table_name)
-        .context("ingestion table closed before bitmap preparation")?;
-    anyhow::ensure!(
-        table.table_uuid() == native_uuid,
-        "ingestion table generation closed before bitmap preparation"
-    );
-    if table
-        .segments()
-        .iter()
-        .any(|segment| segment.id == segment_id)
-    {
-        return Ok(None);
-    }
-    drop(catalog);
-    let mut bitmap = roaring::RoaringBitmap::new();
-    let flushed_u32 = u32::try_from(flushed_row_count)
-        .context("segment row count exceeds u32::MAX for validity bitmap")?;
-    bitmap.insert_range(0..flushed_u32);
-    Ok(Some(bitmap))
-}
+use crate::upsert::manager::PartitionUpsertManager;
 
 /// Maximum number of attempts for `seal_segment()` (initial + retries).
 /// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
@@ -1830,148 +1795,20 @@ impl IngestionTask {
             }
             .into());
         }
-        let prepared = ctx.mutable_segment.prepare_append(batch.clone(), offset)?;
+        let admission = crate::upsert::manager::Admission::new(
+            ctx.table_provider.publication_fence(),
+            &ctx.mutable_segment,
+            ctx.upsert_manager.as_deref(),
+            &ctx.bitmap_registry,
+            &ctx.config.table_name,
+        );
         #[cfg(test)]
-        Self::inject_failure(ctx, 1)?;
-        let publication = ctx
-            .table_provider
-            .publication_fence()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("publication fence poisoned: {e}"))?;
-        let previous_offset = ctx.mutable_segment.latest_offset();
-        let mut manager = ctx
-            .upsert_manager
-            .as_ref()
-            .map(|mutex| {
-                mutex
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))
-            })
-            .transpose()?;
-        // Validate PK extraction and prior validity access before publishing any
-        // append. One record is processed per lane; the finite scratch below is
-        // transient decoder/storage workspace rather than retained input.
-        let hashes = manager
-            .as_ref()
-            .map(|mgr| {
-                (0..batch.num_rows())
-                    .map(|row| mgr.hash_primary_key(&batch, row))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?;
-        if let (Some(manager), Some(hashes)) = (manager.as_ref(), hashes.as_ref()) {
-            Self::validate_prior_validity(ctx, manager, hashes)?;
-        }
-        let start_row = ctx.mutable_segment.append_prepared_unfenced(prepared)?;
-        #[cfg(test)]
-        if let Err(error) = Self::inject_failure(ctx, 2) {
-            ctx.mutable_segment
-                .rollback_append_unfenced(start_row, previous_offset)?;
-            return Err(error);
-        }
-        if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
-            Self::publish_upsert_rows(ctx, manager, hashes, start_row, previous_offset)?;
-        }
-        drop(manager);
-        drop(publication);
+        let admission = admission.with_fail_point(&ctx.fail_point);
+        admission.append(&batch, offset)?;
         ctx.stats
             .rows_ingested
             .fetch_add(u64::try_from(batch.num_rows())?, Ordering::Relaxed);
         Self::update_health(ctx, |h| "consuming".clone_into(&mut h.status));
-        Ok(())
-    }
-
-    fn validate_prior_validity(
-        ctx: &LoopContext,
-        manager: &crate::upsert::manager::PartitionUpsertManager,
-        hashes: &[u64],
-    ) -> Result<()> {
-        for hash in hashes {
-            if let Some(old) = manager.lookup(*hash)
-                && let SegmentRef::Immutable { segment_id } = &old.segment_ref
-            {
-                let bitmap = crate::bitmap_registry::get_bitmap(
-                    &ctx.bitmap_registry,
-                    &ctx.config.table_name,
-                    segment_id,
-                )
-                .context("prior row bitmap missing")?;
-                drop(
-                    bitmap
-                        .read()
-                        .map_err(|error| anyhow::anyhow!("prior bitmap poisoned: {error}"))?,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn publish_upsert_rows(
-        ctx: &LoopContext,
-        mgr: &mut crate::upsert::manager::PartitionUpsertManager,
-        hashes: Vec<u64>,
-        start_row: u32,
-        previous_offset: i64,
-    ) -> Result<()> {
-        let mut undo: Vec<(u64, Option<crate::upsert::manager::RecordLocation>)> = Vec::new();
-        for (row, hash) in hashes.into_iter().enumerate() {
-            let previous = mgr.add_record(
-                hash,
-                SegmentRef::Mutable(Arc::clone(&ctx.mutable_segment)),
-                start_row + u32::try_from(row)?,
-            );
-            #[cfg(test)]
-            let injected = Self::inject_failure(ctx, 3);
-            #[cfg(not(test))]
-            let injected: Result<()> = Ok(());
-            let result = injected.and_then(|()| {
-                previous.as_ref().map_or_else(
-                    || Ok(()),
-                    |previous| match &previous.segment_ref {
-                        SegmentRef::Mutable(segment) => {
-                            segment.invalidate_row_unfenced(previous.doc_id)
-                        }
-                        SegmentRef::Immutable { segment_id } => {
-                            crate::bitmap_registry::invalidate_row(
-                                &ctx.bitmap_registry,
-                                &ctx.config.table_name,
-                                segment_id,
-                                previous.doc_id,
-                            )
-                        }
-                    },
-                )
-            });
-            if let Err(error) = result {
-                mgr.restore_record(hash, previous);
-                for (hash, old) in undo.into_iter().rev() {
-                    if let Some(old) = &old {
-                        match &old.segment_ref {
-                            SegmentRef::Mutable(segment) => {
-                                segment.restore_row_unfenced(old.doc_id)?;
-                            }
-                            SegmentRef::Immutable { segment_id } => {
-                                let bitmap = crate::bitmap_registry::get_bitmap(
-                                    &ctx.bitmap_registry,
-                                    &ctx.config.table_name,
-                                    segment_id,
-                                )
-                                .context("rollback bitmap missing")?;
-                                bitmap
-                                    .write()
-                                    .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?
-                                    .insert(old.doc_id);
-                            }
-                        }
-                    }
-                    mgr.restore_record(hash, old);
-                }
-                ctx.mutable_segment
-                    .rollback_append_unfenced(start_row, previous_offset)?;
-                return Err(error.context("unpublished upsert rolled back"));
-            }
-            undo.push((hash, previous));
-        }
         Ok(())
     }
 
@@ -2197,119 +2034,30 @@ impl IngestionTask {
         std::fs::File::open(&segment_dir)?.sync_all()?;
         std::fs::File::open(&table_dir)?.sync_all()?;
         std::fs::File::open(ctx.data_dir.join("tables"))?.sync_all()?;
-        if ctx.upsert_manager.is_none() {
-            return Ok(None);
-        }
-        let columns = ctx
-            .catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
-            .get_table(&ctx.config.table_name)
-            .and_then(|table| table.upsert_config())
-            .context("upsert configuration disappeared during seal")?
-            .primary_key_columns
-            .clone();
-        let view = ctx
-            .iceberg_sink
-            .capture_committed_snapshot(&ctx.config.table_name)
-            .await?
-            .context("committed table missing during PK publication")?;
-        let file = view
-            .data_files
-            .iter()
-            .find(|file| file.segment_id == meta.id)
-            .context("sealed segment missing from committed generation")?;
-        let batches = view.read_pk_batches(file, &columns).await?;
-        Ok(Some(batches))
+        Self::sealed_publication(ctx)
+            .read_sealed_keys(&ctx.iceberg_sink, meta)
+            .await
     }
 
-    /// Update catalog, upsert index, offset checkpoint, and table provider
-    /// after a successful flush.
-    #[allow(clippy::too_many_lines)]
+    fn sealed_publication(ctx: &LoopContext) -> super::publish::SealedPublication<'_> {
+        super::publish::SealedPublication {
+            provider: &ctx.table_provider,
+            catalog: &ctx.catalog,
+            bitmaps: &ctx.bitmap_registry,
+            manager: ctx.upsert_manager.as_deref(),
+            segment: &ctx.mutable_segment,
+            table_name: &ctx.config.table_name,
+            table_uuid: &ctx.native_uuid,
+        }
+    }
+
+    /// Publish the sealed segment to the catalog, validity and key index.
     fn post_flush_updates(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         pk_batches: Option<&[RecordBatch]>,
     ) -> Result<()> {
-        let _publication = ctx
-            .table_provider
-            .publication_fence()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("publication fence poisoned during seal: {e}"))?;
-        let new_segment_id = meta.id.clone();
-        ctx.table_provider
-            .stage_flush_unfenced(ctx.mutable_segment.as_ref(), &new_segment_id)?;
-        let flushed_row_count = meta.row_count;
-        // Admission sees flush membership, validity and hot removal as one
-        // manager-serialized publication.
-        let mut publication_manager = ctx
-            .upsert_manager
-            .as_ref()
-            .map(|manager| {
-                manager.lock().map_err(|error| {
-                    anyhow::anyhow!("upsert manager poisoned during flush publication: {error}")
-                })
-            })
-            .transpose()?;
-
-        // Prepare initial validity before exposing catalog membership.
-        // Readers must acquire one coherent membership/live-mask
-        // generation; bitmap publication uses the catalog -> registry order.
-        let initial_bitmap = if publication_manager.is_some() {
-            prepare_initial_validity(
-                &ctx.catalog,
-                &ctx.config.table_name,
-                &ctx.native_uuid,
-                &new_segment_id,
-                flushed_row_count,
-            )?
-        } else {
-            None
-        };
-        crate::bitmap_registry::publish_segment(
-            &ctx.catalog,
-            &ctx.bitmap_registry,
-            &ctx.config.table_name,
-            &ctx.native_uuid,
-            meta,
-            initial_bitmap,
-        )?;
-
-        // Initial membership and live validity are now visible together. Keep
-        // the manager guard through PK remapping and mutable-row removal.
-        if let Some(ref mut mgr) = publication_manager {
-            // Manager precedes catalog, matching admission.
-            let pk_max_entries = {
-                let cat = ctx
-                    .catalog
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-                let uc = cat
-                    .get_table(&ctx.config.table_name)
-                    .and_then(|t| t.upsert_config());
-                let resolved = uc.and_then(|uc| uc.max_entries);
-                drop(cat);
-                resolved
-            };
-
-            mgr.remap_source_to_immutable(&ctx.mutable_segment, &new_segment_id);
-
-            mgr.rebuild_segment_index_from_batches(
-                &new_segment_id,
-                pk_batches.context("prepared PK storage input missing")?,
-                None,
-            )
-            .context("failed to publish sealed PK index")?;
-
-            // Evict PK index entries for the oldest segments if the index
-            // exceeds the configured cap.
-            mgr.enforce_max_entries(pk_max_entries, &ctx.config.table_name);
-        }
-
-        // Keep the manager through publication.
-        drop(publication_manager);
-
-        Ok(())
+        Self::sealed_publication(ctx).publish(meta, pk_batches)
     }
 
     /// Seal the frozen batches with exponential backoff.
@@ -2396,6 +2144,7 @@ mod overlap;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingestion::publish::prepare_initial_validity;
 
     #[test]
     fn initial_validity_replay_preserves_live_registry_invalidations() -> Result<()> {

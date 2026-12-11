@@ -483,6 +483,218 @@ fn append_timestamp(
     }
 }
 
+/// What one record's admission works on: the table's publication fence, the live
+/// mutable segment, the key index (`None` for an append-only table), and the
+/// validity registry.
+pub struct Admission<'a> {
+    pub publication_fence: &'a std::sync::Mutex<()>,
+    pub segment: &'a Arc<MutableSegment>,
+    pub manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
+    pub bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
+    pub table_name: &'a str,
+    /// The ingestion task's numbered failure points, which its tests use to
+    /// prove each stage rolls back. Exists only in test builds.
+    #[cfg(test)]
+    pub(crate) fail_point: Option<&'a std::sync::atomic::AtomicU8>,
+}
+
+impl std::fmt::Debug for Admission<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission")
+            .field("table_name", &self.table_name)
+            .field("upsert", &self.manager.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Admission<'a> {
+    pub const fn new(
+        publication_fence: &'a std::sync::Mutex<()>,
+        segment: &'a Arc<MutableSegment>,
+        manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
+        bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
+        table_name: &'a str,
+    ) -> Self {
+        Self {
+            publication_fence,
+            segment,
+            manager,
+            bitmaps,
+            table_name,
+            #[cfg(test)]
+            fail_point: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_fail_point(mut self, point: &'a std::sync::atomic::AtomicU8) -> Self {
+        self.fail_point = Some(point);
+        self
+    }
+
+    /// Fail here when the task's tests selected failure point `point`.
+    // Outside test builds there is no failure point to consult, so the stage is a
+    // no-op the call sites keep (they name where a test can fail the admission).
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn
+        )
+    )]
+    fn stage(&self, point: u8) -> Result<()> {
+        #[cfg(test)]
+        if let Some(selected) = self.fail_point {
+            anyhow::ensure!(
+                selected.load(std::sync::atomic::Ordering::Relaxed) != point,
+                "injected ingestion stage failure {point}"
+            );
+        }
+        let _ = point;
+        Ok(())
+    }
+
+    /// Admit one record: append it and invalidate any earlier row with its key.
+    ///
+    /// For an upsert table this is one step under the table's publication
+    /// fence, and it is the admission the ingestion task runs for every record.
+    /// A reader that takes the fence sees the new row and the invalidated old
+    /// row together or neither. On any failure the append and the index changes
+    /// are rolled back.
+    ///
+    /// # Errors
+    /// A poisoned lock, a primary key that cannot be hashed, a missing validity
+    /// bitmap for a prior row, or a failed append.
+    pub fn append(&self, batch: &RecordBatch, offset: i64) -> Result<()> {
+        let prepared = self.segment.prepare_append(batch.clone(), offset)?;
+        self.stage(1)?;
+        let publication = self
+            .publication_fence
+            .lock()
+            .map_err(|e| anyhow::anyhow!("publication fence poisoned: {e}"))?;
+        let previous_offset = self.segment.latest_offset();
+        let mut manager = self
+            .manager
+            .map(|mutex| {
+                mutex
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))
+            })
+            .transpose()?;
+        // Validate PK extraction and prior validity access before publishing any
+        // append.
+        let hashes = manager
+            .as_ref()
+            .map(|mgr| {
+                (0..batch.num_rows())
+                    .map(|row| mgr.hash_primary_key(batch, row))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        if let (Some(manager), Some(hashes)) = (manager.as_ref(), hashes.as_ref()) {
+            self.validate_prior_validity(manager, hashes)?;
+        }
+        let start_row = self.segment.append_prepared_unfenced(prepared)?;
+        if let Err(error) = self.stage(2) {
+            self.segment
+                .rollback_append_unfenced(start_row, previous_offset)?;
+            return Err(error);
+        }
+        if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
+            self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?;
+        }
+        drop(manager);
+        drop(publication);
+        Ok(())
+    }
+
+    fn validate_prior_validity(
+        &self,
+        manager: &PartitionUpsertManager,
+        hashes: &[u64],
+    ) -> Result<()> {
+        for hash in hashes {
+            if let Some(old) = manager.lookup(*hash)
+                && let SegmentRef::Immutable { segment_id } = &old.segment_ref
+            {
+                let bitmap =
+                    crate::bitmap_registry::get_bitmap(self.bitmaps, self.table_name, segment_id)
+                        .context("prior row bitmap missing")?;
+                drop(
+                    bitmap
+                        .read()
+                        .map_err(|error| anyhow::anyhow!("prior bitmap poisoned: {error}"))?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_upsert_rows(
+        &self,
+        mgr: &mut PartitionUpsertManager,
+        hashes: Vec<u64>,
+        start_row: u32,
+        previous_offset: i64,
+    ) -> Result<()> {
+        let mut undo: Vec<(u64, Option<RecordLocation>)> = Vec::new();
+        for (row, hash) in hashes.into_iter().enumerate() {
+            let previous = mgr.add_record(
+                hash,
+                SegmentRef::Mutable(Arc::clone(self.segment)),
+                start_row + u32::try_from(row)?,
+            );
+            let result = self.stage(3).and_then(|()| {
+                previous.as_ref().map_or_else(
+                    || Ok(()),
+                    |previous| match &previous.segment_ref {
+                        SegmentRef::Mutable(old) => old.invalidate_row_unfenced(previous.doc_id),
+                        SegmentRef::Immutable { segment_id } => {
+                            crate::bitmap_registry::invalidate_row(
+                                self.bitmaps,
+                                self.table_name,
+                                segment_id,
+                                previous.doc_id,
+                            )
+                        }
+                    },
+                )
+            });
+            if let Err(error) = result {
+                mgr.restore_record(hash, previous);
+                for (hash, old) in undo.into_iter().rev() {
+                    if let Some(old) = &old {
+                        match &old.segment_ref {
+                            SegmentRef::Mutable(old_segment) => {
+                                old_segment.restore_row_unfenced(old.doc_id)?;
+                            }
+                            SegmentRef::Immutable { segment_id } => {
+                                let bitmap = crate::bitmap_registry::get_bitmap(
+                                    self.bitmaps,
+                                    self.table_name,
+                                    segment_id,
+                                )
+                                .context("rollback bitmap missing")?;
+                                bitmap
+                                    .write()
+                                    .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?
+                                    .insert(old.doc_id);
+                            }
+                        }
+                    }
+                    mgr.restore_record(hash, old);
+                }
+                self.segment
+                    .rollback_append_unfenced(start_row, previous_offset)?;
+                return Err(error.context("unpublished upsert rolled back"));
+            }
+            undo.push((hash, previous));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 impl PartitionUpsertManager {
     /// Remove all entries pointing at a given immutable segment.
