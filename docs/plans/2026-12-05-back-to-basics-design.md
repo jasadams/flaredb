@@ -367,6 +367,8 @@ Done when also checks ingest throughput (about 120k rows per minute per table at
 - Introduce `SegmentIndex`; move stats, bloom, inverted and range pruning behind it.
 - Replace `SegmentQueryExec` with the partial-state star-tree source and DataFusion's
   final aggregate. Delete the listed consequences.
+- Star-tree nodes store DataFusion partial-aggregate state built by DataFusion's own
+  accumulators (open decision 6); delete the star-tree's own aggregate code.
 
 Done when: every `assert_uses_index` case passes, the benchmark is within noise of the
 Phase 0 baseline or better, and `query_exec.rs` no longer exists in its current form.
@@ -710,17 +712,27 @@ These are flagged, not resolved here.
      no `-sys` crates) and FLA-251 (the switch). Phase 3 is not done until FLA-251 lands.
 5. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
    puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
-6. **Partial state when DataFusion's state type is narrower or unsigned.** FLA-199
-   found that `MIN`/`MAX` keep the source type in DataFusion's state (`Int8`/`Int16`/
-   `Int32`/`UInt8`/`UInt16`/`UInt32`/`UInt64`/`Float32`), while the star-tree widens
-   every integer to `Int64` and every float to `Float64`; and that `SUM` over
-   `UInt8`/`UInt16`/`UInt32` is coerced to `UInt64`, which the star-tree's `Int64`
-   also cannot supply. Phase 4 either records the source type per metric (or stores
-   the value in it), which costs one small field in the index format, or restricts
-   index eligibility to `Int64`/`Float64` metric columns, which costs coverage on
-   narrower and unsigned columns but keeps the format unchanged. The second storage
-   gap FLA-199 found — `SUM`/`MIN`/`MAX` nodes that saw only NULLs — is not a choice:
-   it needs a per-metric "saw a non-NULL value" bit either way.
+6. **Partial state when DataFusion's state type is narrower or unsigned. Decided
+   2026-12-12 (Jason): the star-tree stores DataFusion's own partial-aggregate state.**
+   FLA-199 found the star-tree's private value system (every integer widened to `Int64`,
+   every float to `Float64`, sums seeded with `0`, its own adding code in
+   `star_tree/aggregate.rs`) disagrees with DataFusion's partial state for `MIN`/`MAX` on
+   narrow, unsigned and `Float32` columns, for `SUM` on unsigned columns, and for all-NULL
+   groups. Rather than map or cast between the two, the star-tree drops its own system:
+   each node's metrics are computed at build time by DataFusion's own accumulators (the
+   ones the query engine uses), and the node stores their partial state as-is, in the
+   types DataFusion chose. Consequences:
+   - Types, NULL handling and overflow behaviour match the query engine by construction;
+     no per-metric "saw a value" bit, no casting, no excluded column types (`UInt64`
+     included).
+   - Any function DataFusion can aggregate in partial form can be served, for example
+     `AVG` (count and sum); HLL already works this way.
+   - `star_tree/aggregate.rs` and the star-tree's separate value types are deleted.
+   - The index format changes; all star-trees are rebuilt (no backward compatibility).
+   - Build time may be slower than the hand-written loop. Jason accepts a performance
+     cost for the simplicity, and upstream DataFusion improvements then speed up star-tree
+     builds too. Phase 4 records build time against today's, but it does not gate the
+     change.
 7. **Where the live object identity for DataFusion's file metadata cache comes from.**
    `CachedFileMetadataEntry::is_valid_for` compares only size and `last_modified`
    (`cache_manager.rs:284-287`), and the footer offset is taken from
