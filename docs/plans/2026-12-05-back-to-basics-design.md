@@ -59,6 +59,15 @@ Measured at `b64066f`. Line splits between production and inline tests are appro
    freely; no migration code, legacy readers or compatibility switches. Existing legacy
    handling (for example the old transform enum format and legacy star-tree artifact
    semantics) is deleted, not preserved.
+9. **Iceberg interoperability is the overarching requirement** (Jason, 2026-12-12). Any
+   Iceberg engine must read the tables FlareDB writes correctly, and FlareDB must read the
+   Iceberg tables other engines write. FlareDB's extras (star-tree and other index
+   sidecars, `flaredb.*` table properties) may be invisible to other engines, but they must
+   never be needed to read the data correctly. Laptop mode's file catalog is for testing and
+   simple setups and need not be discoverable by other engines; sharing goes through a REST
+   catalog. Checked by FLA-253. Known gap: upsert tables, whose replaced rows are marked
+   invalid only in FlareDB's memory, so other engines see every version (FLA-254 spikes
+   writing Iceberg position deletes).
 
 ## Target architecture
 
@@ -733,27 +742,22 @@ These are flagged, not resolved here.
      cost for the simplicity, and upstream DataFusion improvements then speed up star-tree
      builds too. Phase 4 records build time against today's, but it does not gate the
      change.
-7. **Where the live object identity for DataFusion's file metadata cache comes from.**
-   `CachedFileMetadataEntry::is_valid_for` compares only size and `last_modified`
-   (`cache_manager.rs:284-287`), and the footer offset is taken from
-   `PartitionedFile.object_meta.size` (`metadata.rs:293`, `reader.rs:273`). Today's
-   native S3 path keeps a footer correct across a same-key replacement only because
-   the hand-written cache does a live `HEAD` on a cold load
-   (`parquet_metadata_cache.rs:258-268,446-489`), and FLA-196's prototype showed that
-   removing it fails `tests/fla120_s3_footer_size_drift_e2e.rs`. After Phase 2 there is
-   one seal path (Iceberg), and Iceberg data files are immutable and uniquely named, so
-   the storage provider can supply both fields with no HEAD: the file size from the
-   manifest, and a fixed `last_modified`, which is sound precisely because a file is
-   never rewritten in place. Options: (a) provider-supplied `ObjectMeta` and no HEAD,
-   valid only once the Iceberg-only storage rule holds; (b) keep one bounded `HEAD`
-   per file per planned
-   scan in the storage provider, costing one round trip per file against today's zero
-   — about 19 serial rounds for 300 segments at the 16-way scan cap
-   (`query_exec.rs:124`, removed in Phase 4); (c) keep the hand-written cache if
-   neither is acceptable. Also unresolved here: the cross-bucket collision, whose only
-   mitigation is one cache per store authority or authority-qualified paths, and
-   whether a same-size same-second rewrite needs the explicit invalidation call that
-   this replacement removes.
+7. **Where the live object identity for DataFusion's file metadata cache comes from.
+   Decided 2026-12-12 (Jason): Iceberg-native.** DataFusion's cache keys a footer by path
+   and trusts it while size and `last_modified` match (`cache_manager.rs:284-287`). After
+   Phase 2 every sealed file is an immutable Iceberg data file, so:
+   - The scan's `PartitionedFile` takes its size from the Iceberg manifest
+     (`file_size_in_bytes`) and a fixed `last_modified`; no per-query `HEAD`.
+   - **Data files are named by Iceberg's own convention, unique per write**, so a path is
+     never reused. FlareDB used to pass its segment id as the file name prefix, which made
+     paths deterministic: dropping and recreating a table under the same name reproduced
+     the same paths with different contents, so a running server could serve a stale
+     footer. FLA-252 fixes this now; the segment id lives only in the commit metadata
+     (`flaredb.segment_id`). Unique names also remove the cross-bucket collision concern
+     in practice, since standard Iceberg writers use unique names too.
+   - `parquet_metadata_cache.rs` is deleted in Phase 4 in favour of DataFusion's cache,
+     keeping the thin factory that requests page indexes for filtered scans (FLA-196 step
+     2) and the Iceberg reader hook storing into the same cache (step 4).
 
 ## Backlog disposition
 
