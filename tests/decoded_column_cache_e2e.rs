@@ -1889,3 +1889,530 @@ async fn initially_indexed_plan_falls_back_to_admission_after_invalidation_and_p
 {
     admitted_segment_query_survives_production_mutation("drop", false, true).await;
 }
+
+/// FLA-202 fixtures: `FILES` segments of two `Int64` columns (about 512 KiB
+/// decoded per file) under `root`, one directory each.
+const FLA202_ROWS: usize = 4 * 8192;
+/// Fits three files and a little more, not four.
+const FLA202_LIMIT: usize = 1700 * 1024;
+const FLA202_SUM: &str = "SELECT SUM(id), SUM(value) FROM events";
+
+fn fla202_segments(root: &Path, files: usize) -> Vec<Arc<ParquetSegment>> {
+    (0..files)
+        .map(|file| {
+            let dir = root.join(file.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            write_pressure_file(&dir, FLA202_ROWS, 64);
+            local_segment_with_rows(&dir, None, FLA202_ROWS)
+        })
+        .collect()
+}
+
+fn fla202_context(
+    tables: Vec<(&str, Vec<Arc<ParquetSegment>>)>,
+    cache: &Arc<DecodedColumnCache>,
+) -> SessionContext {
+    fla202_context_with_partitions(tables, cache, 1)
+}
+
+fn fla202_context_with_partitions(
+    tables: Vec<(&str, Vec<Arc<ParquetSegment>>)>,
+    cache: &Arc<DecodedColumnCache>,
+    partitions: usize,
+) -> SessionContext {
+    let config = rust_olap::default_session_config()
+        .with_target_partitions(partitions)
+        .with_extension(Arc::clone(cache));
+    let pool = cache.memory_pool().expect("shared pool");
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .build_arc()
+        .unwrap();
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    for (name, segments) in tables {
+        ctx.register_table(
+            name,
+            Arc::new(SegmentTable::new(
+                schema(),
+                segments,
+                Arc::new(ParquetMetadataCache::new(64)),
+            )),
+        )
+        .unwrap();
+    }
+    ctx
+}
+
+/// Run one scan and return how much the cache changed during it.
+async fn fla202_run(
+    ctx: &SessionContext,
+    cache: &DecodedColumnCache,
+    sql: &str,
+    expected: &[Vec<String>],
+) -> (
+    rust_olap::column_cache::ColumnCacheStats,
+    rust_olap::column_cache::ColumnCacheStats,
+) {
+    let before = cache.stats();
+    assert_eq!(rows(ctx, sql).await, expected, "{sql}");
+    (before, cache.stats())
+}
+
+async fn fla202_expected(segments: &[Arc<ParquetSegment>], sql: &str) -> Vec<Vec<String>> {
+    let uncached = Arc::new(DecodedColumnCache::new(0));
+    rows(
+        &context_with_partitions(segments.to_vec(), &uncached, 1),
+        sql,
+    )
+    .await
+}
+
+/// FLA-202: a scan larger than the cache must not decode and discard the whole
+/// table on every run. Q46 (`SELECT ... ORDER BY event_time DESC LIMIT 100`
+/// over 19 segments) did exactly that under a 6 GiB container limit: the shared
+/// pool stayed at its limit while every run evicted and re-decoded all columns
+/// (a hit rate near zero), and the process grew by hundreds of MiB per run until
+/// the kernel killed it.
+async fn scan_larger_than_cache_keeps_a_stable_subset(budget: usize, pool_limit: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let segments = fla202_segments(tmp.path(), 6);
+    let expected = fla202_expected(&segments, FLA202_SUM).await;
+    let pool = Arc::new(SharedCacheMemoryPool::new(pool_limit));
+    let cache = DecodedColumnCache::with_memory_pool(budget, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = fla202_context(vec![("events", segments)], &cache);
+    for run in 0..5 {
+        let (before, after) = fla202_run(&ctx, &cache, FLA202_SUM, &expected).await;
+        assert_eq!(
+            after.evictions, 0,
+            "run {run}: an equally popular fill must not evict a cached column"
+        );
+        assert!(
+            after.bytes > 0 && after.bytes <= budget,
+            "run {run}: the cache must hold a non-empty subset within its budget"
+        );
+        assert!(
+            pool.peak_reserved_bytes() <= pool_limit,
+            "run {run}: pool reservations must stay within the shared limit"
+        );
+        if run == 0 {
+            assert!(after.decoded_rows > before.decoded_rows);
+        } else {
+            assert_eq!(
+                after.decoded_rows, before.decoded_rows,
+                "run {run}: refused fills decode nothing in the cache, and the \
+                 retained subset is not decoded again"
+            );
+            assert!(after.hits > before.hits, "run {run}: the subset must hit");
+        }
+    }
+}
+
+#[tokio::test]
+async fn scan_larger_than_cache_retains_a_stable_subset_instead_of_churning() {
+    scan_larger_than_cache_keeps_a_stable_subset(FLA202_LIMIT, FLA202_LIMIT).await;
+}
+
+#[tokio::test]
+async fn scan_larger_than_a_cache_budget_below_the_pool_limit_never_decodes_then_drops() {
+    // The retention budget is the binding limit; the pool has plenty of room.
+    scan_larger_than_cache_keeps_a_stable_subset(FLA202_LIMIT, FLA202_LIMIT * 4).await;
+}
+
+/// FLA-202: the stable subset must not freeze the cache. When the working set
+/// changes, the new hot table is admitted and the idle entries leave.
+#[tokio::test]
+async fn working_set_change_caches_the_new_hot_table_and_evicts_the_idle_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let table_a = fla202_segments(&tmp.path().join("a"), 3);
+    let table_b = fla202_segments(&tmp.path().join("b"), 3);
+    let sum_a = "SELECT SUM(id), SUM(value) FROM a";
+    let sum_b = "SELECT SUM(id), SUM(value) FROM b";
+    let expected_a = fla202_expected(&table_a, FLA202_SUM).await;
+    let expected_b = fla202_expected(&table_b, FLA202_SUM).await;
+    let pool = Arc::new(SharedCacheMemoryPool::new(FLA202_LIMIT));
+    let cache =
+        DecodedColumnCache::with_memory_pool(FLA202_LIMIT, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = fla202_context(vec![("a", table_a), ("b", table_b)], &cache);
+
+    for _ in 0..3 {
+        fla202_run(&ctx, &cache, sum_a, &expected_a).await;
+    }
+    assert_eq!(cache.stats().entries, 6, "table A fills the cache");
+    assert_eq!(cache.stats().evictions, 0);
+
+    let mut runs_until_cached = None;
+    for run in 1..=8 {
+        let (before, after) = fla202_run(&ctx, &cache, sum_b, &expected_b).await;
+        if after.misses == before.misses && after.decoded_rows == before.decoded_rows {
+            runs_until_cached = Some(run);
+            break;
+        }
+    }
+    let runs_until_cached = runs_until_cached.expect("the new hot table must become cached");
+    assert!(
+        runs_until_cached > 1,
+        "a first access must not displace a table that was read three times"
+    );
+    assert_eq!(
+        cache.stats().evictions,
+        6,
+        "every idle entry of table A was displaced"
+    );
+    assert_eq!(cache.stats().entries, 6, "only table B remains cached");
+    assert!(cache.stats().bytes <= FLA202_LIMIT);
+    assert!(pool.peak_reserved_bytes() <= FLA202_LIMIT);
+}
+
+/// FLA-202: entries whose file was rewritten (new size and modification time,
+/// so a new key) are never read again; they must age out for the new version.
+#[tokio::test]
+async fn entries_of_a_rewritten_file_are_displaced_by_its_new_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let before_rewrite = fla202_segments(tmp.path(), 3);
+    let expected = fla202_expected(&before_rewrite, FLA202_SUM).await;
+    let pool = Arc::new(SharedCacheMemoryPool::new(FLA202_LIMIT));
+    let cache =
+        DecodedColumnCache::with_memory_pool(FLA202_LIMIT, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = fla202_context(vec![("events", before_rewrite)], &cache);
+    for _ in 0..3 {
+        fla202_run(&ctx, &cache, FLA202_SUM, &expected).await;
+    }
+    assert_eq!(cache.stats().entries, 6);
+
+    // Rewrite every file in place with different content and a later mtime.
+    for file in 0..3 {
+        let dir = tmp.path().join(file.to_string());
+        write_pressure_file(&dir, FLA202_ROWS, 32);
+        std::fs::File::open(dir.join("data.parquet"))
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2)),
+            )
+            .unwrap();
+    }
+    let after_rewrite: Vec<_> = (0..3)
+        .map(|file| local_segment_with_rows(&tmp.path().join(file.to_string()), None, FLA202_ROWS))
+        .collect();
+    let expected = fla202_expected(&after_rewrite, FLA202_SUM).await;
+    let rewritten = fla202_context(vec![("events", after_rewrite)], &cache);
+    let mut cached = false;
+    for _ in 0..8 {
+        let (before, after) = fla202_run(&rewritten, &cache, FLA202_SUM, &expected).await;
+        if after.misses == before.misses && after.decoded_rows == before.decoded_rows {
+            cached = true;
+            break;
+        }
+    }
+    assert!(cached, "the new version must become cached");
+    assert_eq!(
+        cache.stats().evictions,
+        6,
+        "all stale entries were displaced"
+    );
+    assert_eq!(cache.stats().entries, 6);
+    assert!(pool.peak_reserved_bytes() <= FLA202_LIMIT);
+}
+
+/// A file whose `label` column is `width` bytes per row and unique per row.
+fn write_wide_file(directory: &Path, rows: usize, width: usize) -> Arc<ParquetSegment> {
+    std::fs::create_dir_all(directory).unwrap();
+    let ids: Vec<i64> = (0..rows).map(|row| i64::try_from(row).unwrap()).collect();
+    let labels: Vec<String> = (0..rows).map(|row| format!("{row:0>width$}")).collect();
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(labels)),
+        ],
+    )
+    .unwrap();
+    let path = directory.join("data.parquet");
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    local_segment_with_rows(directory, None, rows)
+}
+
+/// FLA-202: a wide column among narrow cached ones. Sizing a fill from the
+/// average cached column let a file with a 1.6 MB string column pass as ~0.5 MB:
+/// it was decoded, then dropped for lack of room, and streamed again, every run.
+/// The size now comes from the file's own Parquet metadata, so the fill is
+/// refused before decoding.
+#[tokio::test]
+async fn wide_column_that_cannot_be_admitted_is_refused_before_decoding() {
+    const LIMIT: usize = 2400 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let narrow = fla202_segments(&tmp.path().join("narrow"), 3);
+    let wide = vec![write_wide_file(&tmp.path().join("wide"), 8192, 200)];
+    let sum_narrow = "SELECT SUM(id), SUM(value) FROM narrow";
+    let sum_wide = "SELECT SUM(id), SUM(length(label)) FROM wide";
+    let expected_narrow = fla202_expected(&narrow, FLA202_SUM).await;
+    let expected_wide = {
+        let uncached = Arc::new(DecodedColumnCache::new(0));
+        let ctx = context_with_partitions(wide.clone(), &uncached, 1);
+        rows(&ctx, "SELECT SUM(id), SUM(length(label)) FROM events").await
+    };
+    // The retention budget binds; the pool has room for the wide fill.
+    let pool = Arc::new(SharedCacheMemoryPool::new(LIMIT * 4));
+    let cache = DecodedColumnCache::with_memory_pool(LIMIT, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = fla202_context(vec![("narrow", narrow), ("wide", wide)], &cache);
+    for _ in 0..3 {
+        fla202_run(&ctx, &cache, sum_narrow, &expected_narrow).await;
+    }
+    assert_eq!(cache.stats().entries, 6, "the narrow table is cached");
+    for run in 0..3 {
+        let (before, after) = fla202_run(&ctx, &cache, sum_wide, &expected_wide).await;
+        assert_eq!(
+            after.decoded_rows, before.decoded_rows,
+            "run {run}: a refused wide fill must not be decoded and dropped"
+        );
+        assert_eq!(after.evictions, 0, "run {run}");
+    }
+    assert_eq!(cache.stats().entries, 6);
+}
+
+/// FLA-202: one file too big for the budget must not poison the cache for
+/// small files. With a cache-wide average as the size estimate, a half-inserted
+/// big file left a large average and every later fill was refused forever.
+#[tokio::test]
+async fn a_file_larger_than_the_budget_does_not_freeze_admission_of_small_ones() {
+    // The big file's two Int64 columns are 256 KiB each: 512 KiB against 400 KiB.
+    const LIMIT: usize = 400 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let big = fla202_segments(&tmp.path().join("big"), 1);
+    let small_dir = tmp.path().join("small");
+    std::fs::create_dir_all(&small_dir).unwrap();
+    write_pressure_file(&small_dir, 1024, 8);
+    let small = vec![local_segment_with_rows(&small_dir, None, 1024)];
+    let sum_big = "SELECT SUM(id), SUM(value) FROM big";
+    let sum_small = "SELECT SUM(id), SUM(value) FROM small";
+    let expected_big = fla202_expected(&big, FLA202_SUM).await;
+    let expected_small = fla202_expected(&small, FLA202_SUM).await;
+    let pool = Arc::new(SharedCacheMemoryPool::new(LIMIT * 4));
+    let cache = DecodedColumnCache::with_memory_pool(LIMIT, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = fla202_context(vec![("big", big), ("small", small)], &cache);
+    for run in 0..2 {
+        let (before, after) = fla202_run(&ctx, &cache, sum_big, &expected_big).await;
+        assert_eq!(
+            after.decoded_rows, before.decoded_rows,
+            "run {run}: a file larger than the budget is refused, not decoded and dropped"
+        );
+    }
+    assert_eq!(cache.stats().entries, 0);
+    fla202_run(&ctx, &cache, sum_small, &expected_small).await;
+    assert_eq!(
+        cache.stats().entries,
+        2,
+        "the small file is admitted after the big one was refused"
+    );
+    let (before, after) = fla202_run(&ctx, &cache, sum_small, &expected_small).await;
+    assert!(after.hits > before.hits);
+    assert_eq!(after.decoded_rows, before.decoded_rows);
+}
+
+/// FLA-202: many partitions fill concurrently. Each admitted fill is granted
+/// room that the next one sees as taken, so nothing is decoded only to be
+/// dropped and no entry is evicted for a fill that does not happen.
+#[tokio::test]
+async fn concurrent_fills_are_granted_room_that_others_see_as_taken() {
+    const FILES: usize = 8;
+    let tmp = tempfile::tempdir().unwrap();
+    let segments = fla202_segments(tmp.path(), FILES);
+    let expected = fla202_expected(&segments, FLA202_SUM).await;
+    // The retention budget binds; the pool has room for every file.
+    let pool = Arc::new(SharedCacheMemoryPool::new(FLA202_LIMIT * 8));
+    let cache = DecodedColumnCache::with_memory_pool(
+        FLA202_LIMIT,
+        Arc::clone(&pool),
+        NonZeroUsize::new(4).unwrap(),
+    );
+    let ctx = fla202_context_with_partitions(vec![("events", segments)], &cache, 4);
+    let rows_per_file = u64::try_from(FLA202_ROWS).unwrap();
+    for run in 0..4 {
+        let (before, after) = fla202_run(&ctx, &cache, FLA202_SUM, &expected).await;
+        assert_eq!(after.evictions, 0, "run {run}");
+        assert!(after.bytes <= FLA202_LIMIT, "run {run}");
+        assert!(pool.peak_reserved_bytes() <= FLA202_LIMIT * 8, "run {run}");
+        if run == 0 {
+            let cached_files = u64::try_from(after.entries / 2).unwrap();
+            assert_eq!(
+                after.decoded_rows - before.decoded_rows,
+                cached_files * rows_per_file,
+                "the first run decodes exactly the files it keeps"
+            );
+            assert!(cached_files >= 1);
+        } else {
+            assert_eq!(after.decoded_rows, before.decoded_rows, "run {run}");
+        }
+    }
+}
+
+/// A file whose `label` column is dictionary encoded: `distinct` values of
+/// `width` bytes each, so its pages hold only the dictionary and small indices.
+fn write_dictionary_file(
+    directory: &Path,
+    rows: usize,
+    distinct: usize,
+    width: usize,
+    statistics: bool,
+) -> Arc<ParquetSegment> {
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    std::fs::create_dir_all(directory).unwrap();
+    let ids: Vec<i64> = (0..rows).map(|row| i64::try_from(row).unwrap()).collect();
+    let labels: Vec<String> = (0..rows)
+        .map(|row| format!("{:0>width$}", row % distinct))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(labels)),
+        ],
+    )
+    .unwrap();
+    let properties = WriterProperties::builder()
+        .set_statistics_enabled(if statistics {
+            EnabledStatistics::Chunk
+        } else {
+            EnabledStatistics::None
+        })
+        .build();
+    let path = directory.join("data.parquet");
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        schema(),
+        Some(properties),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    local_segment_with_rows(directory, None, rows)
+}
+
+/// FLA-202: a low-cardinality string column (event_type, device_type, browser,
+/// country in Q46) is dictionary encoded, so its pages are tiny and a footer
+/// estimate undercounts it, while the decoded column is large. With the
+/// retention budget equal to the pool limit (the default `auto`), the pool
+/// refuses the fill part way through. The size must still be learned from that
+/// one decode, and later runs must be refused before decoding anything.
+#[tokio::test]
+async fn dictionary_encoded_strings_are_measured_once_when_the_pool_refuses_them() {
+    // Decoded: 32768 rows x (60 + 4) bytes = 2 MiB for the label column alone.
+    const LIMIT: usize = 1024 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let dictionary = vec![write_dictionary_file(
+        &tmp.path().join("d"),
+        FLA202_ROWS,
+        8,
+        60,
+        false,
+    )];
+    let sql = "SELECT SUM(id), SUM(length(label)) FROM d";
+    let expected = {
+        let uncached = Arc::new(DecodedColumnCache::new(0));
+        let ctx = context_with_partitions(dictionary.clone(), &uncached, 1);
+        rows(&ctx, "SELECT SUM(id), SUM(length(label)) FROM events").await
+    };
+    let pool = Arc::new(SharedCacheMemoryPool::new(LIMIT));
+    let cache = DecodedColumnCache::with_memory_pool(LIMIT, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = fla202_context(vec![("d", dictionary)], &cache);
+    let rows_per_file = u64::try_from(FLA202_ROWS).unwrap();
+    for run in 0..4 {
+        let (before, after) = fla202_run(&ctx, &cache, sql, &expected).await;
+        let decoded = after.decoded_rows - before.decoded_rows;
+        if run == 0 {
+            assert_eq!(
+                decoded, rows_per_file,
+                "the first run decodes the file once"
+            );
+        } else {
+            assert_eq!(
+                decoded, 0,
+                "run {run}: the measured size refuses the fill before it decodes"
+            );
+        }
+        assert!(
+            pool.peak_reserved_bytes() <= LIMIT,
+            "run {run}: the pool limit holds"
+        );
+    }
+    assert_eq!(cache.stats().entries, 0);
+}
+
+/// The same column with chunk statistics is sized from the footer alone: the
+/// fill is refused before the first decode.
+#[tokio::test]
+async fn dictionary_encoded_strings_with_statistics_are_sized_from_the_footer() {
+    const LIMIT: usize = 1024 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let dictionary = vec![write_dictionary_file(
+        &tmp.path().join("d"),
+        FLA202_ROWS,
+        8,
+        60,
+        true,
+    )];
+    let sql = "SELECT SUM(id), SUM(length(label)) FROM d";
+    let expected = {
+        let uncached = Arc::new(DecodedColumnCache::new(0));
+        let ctx = context_with_partitions(dictionary.clone(), &uncached, 1);
+        rows(&ctx, "SELECT SUM(id), SUM(length(label)) FROM events").await
+    };
+    let pool = Arc::new(SharedCacheMemoryPool::new(LIMIT));
+    let cache = DecodedColumnCache::with_memory_pool(LIMIT, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = fla202_context(vec![("d", dictionary)], &cache);
+    for run in 0..3 {
+        let (before, after) = fla202_run(&ctx, &cache, sql, &expected).await;
+        assert_eq!(
+            after.decoded_rows, before.decoded_rows,
+            "run {run}: sized from the footer, refused before any decode"
+        );
+    }
+}
+
+/// FLA-202: sizing a fill reads the file's footer. For a remote object that
+/// must reuse the identity the scan already verified with one HEAD, not add a
+/// request of its own.
+#[tokio::test]
+async fn cold_remote_fill_estimates_without_an_extra_object_store_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("bucket");
+    write_file(&directory, 1);
+    let bytes = std::fs::read(directory.join("data.parquet")).unwrap();
+    let len = bytes.len() as u64;
+    let store = Arc::new(common::CountingObjectStore::in_memory());
+    store
+        .put(&ObjectPath::from("one/data.parquet"), bytes.into())
+        .await
+        .unwrap();
+    std::fs::remove_file(directory.join("data.parquet")).unwrap();
+    let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
+        directory,
+        schema(),
+        None,
+        None,
+        3,
+        Arc::new(StarTreeIndexCache::new(0)),
+        None,
+        None,
+        None,
+        "s3://bucket/one/data.parquet".to_owned(),
+        len,
+    ));
+    let cache = Arc::new(DecodedColumnCache::new(1 << 20));
+    let ctx = context(vec![segment], &cache);
+    ctx.runtime_env()
+        .register_object_store(&url::Url::parse("s3://bucket/").unwrap(), store.clone());
+    assert_eq!(rows(&ctx, "SELECT id FROM events").await.len(), 3);
+    assert_eq!(cache.stats().misses, 1, "a cold cached fill");
+    assert_eq!(
+        store.heads(),
+        1,
+        "one HEAD verifies the object; sizing the fill must not repeat it"
+    );
+}

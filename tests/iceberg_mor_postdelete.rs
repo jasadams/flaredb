@@ -1151,18 +1151,24 @@ async fn decoded_two_file_budget(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() {
-    use datafusion::catalog::TableProvider;
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
     use futures::StreamExt as _;
     use rust_olap::column_cache::DecodedColumnCache;
-    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
     use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
     let tmp = tempfile::tempdir().expect("first fixture");
     let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), false).await;
     let metadata = Arc::new(ParquetMetadataCache::new(64));
     let two_file_budget = decoded_two_file_budget(&table, &metadata).await;
-    let decoded = Arc::new(DecodedColumnCache::new(two_file_budget));
-    let (ctx, hooks) = worker_cache_context(&metadata, &decoded);
+    let pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
+        two_file_budget * 4,
+    ));
+    let decoded = DecodedColumnCache::with_memory_pool(
+        two_file_budget,
+        Arc::clone(&pool),
+        std::num::NonZeroUsize::new(16).expect("fill limit"),
+    );
+    let (_ctx, hooks) = worker_cache_context(&metadata, &decoded);
     let scan = table
         .scan()
         .snapshot_id(1)
@@ -1190,36 +1196,22 @@ async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() 
         3,
         "three physical columns admitted"
     );
-    let cold_decoded_rows = decoded.stats().decoded_rows;
 
-    // Fill the very same bounded cache through other real Iceberg scans, rather
-    // than injecting cache entries or retaining an entire-file result ourselves.
-    let mut roots = Vec::new();
-    for _ in 0..8 {
-        let root = tempfile::tempdir().expect("competing fixture");
-        let competing = snapshot_with_deletes(root.path().to_str().expect("path"), false).await;
-        let competing =
-            IcebergScanProvider::new(competing, SnapshotId(1)).expect("competing provider");
-        let plan = competing
-            .scan(&ctx.state(), None, &[], None)
-            .await
-            .expect("competing scan");
-        let batches: Vec<RecordBatch> = plan
-            .execute(0, ctx.task_ctx())
-            .expect("competing stream")
-            .try_collect()
-            .await
-            .expect("competing rows");
-        assert_eq!(duration_values(&batches, 2), vec![10, 20, 30, 40, 50, 60]);
-        roots.push(root);
-    }
+    // Reclaim the cached columns the way a query operator does: a reservation
+    // needing the whole pool evicts every idle cache entry.
+    let operator_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let operator = MemoryConsumer::new("eviction-pressure").register(&operator_pool);
+    // The emitted first batch still pins a few bytes, so the request itself is
+    // refused after every idle entry has been evicted; only the eviction matters.
+    let refused = operator.try_grow(pool.limit_bytes());
+    assert!(refused.is_err());
+    operator.free();
     assert!(
         decoded.stats().evictions >= 3,
-        "actual bounded column cache evicts all oldest file columns"
+        "operator memory pressure evicts all idle physical columns"
     );
-    let before_resume = decoded.stats().decoded_rows;
+    assert_eq!(decoded.stats().entries, 0);
     let before_resume_io = scan_metrics.bytes_read();
-    assert!(before_resume > cold_decoded_rows);
     let rest: Vec<RecordBatch> = stream.try_collect().await.expect("resume evicted stream");
     let mut values = duration_values(&[first], 2);
     values.extend(duration_values(&rest, 2));
@@ -1232,7 +1224,6 @@ async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() 
         scan_metrics.bytes_read() > before_resume_io,
         "original stream performs new physical range IO after decoded eviction"
     );
-    drop(roots);
 }
 
 fn renamed_snapshot(table: &iceberg::table::Table) -> iceberg::table::Table {
