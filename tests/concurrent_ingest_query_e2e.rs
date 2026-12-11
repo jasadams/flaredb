@@ -73,7 +73,7 @@ impl Kind {
         }
     }
 
-    fn expected_total(self) -> i64 {
+    const fn expected_total(self) -> i64 {
         match self {
             Self::Append => TOTAL_ROWS,
             Self::Upsert => KEYS,
@@ -151,7 +151,7 @@ impl Rig {
             TABLE,
             &schema,
             rust_olap::table_settings::TableSettings {
-                upsert: (kind == Kind::Upsert).then(|| upsert_config()),
+                upsert: (kind == Kind::Upsert).then(upsert_config),
                 ..Default::default()
             },
         )
