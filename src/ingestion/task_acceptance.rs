@@ -613,7 +613,7 @@ async fn permanent_oversize_preserves_offset_and_backing_then_smaller_record_sea
         capacity_error(&error).unwrap().kind,
         CapacityErrorKind::Oversized
     );
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().num_rows(), 0);
     assert_eq!(runtime.budget.try_snapshot().unwrap().used, before);
     assert_eq!(ctx.stats.durable_offset(), -1);
     IngestionTask::process_record(ctx, br#"{"city":"small","country":"US","population":1}"#, 0)
@@ -654,10 +654,10 @@ async fn unpublished_append_and_pk_failures_restore_prior_winner() {
             .is_err()
         );
         assert_eq!(
-            crate::segment_query::Segment::row_count(ctx.mutable_segment.as_ref()),
+            crate::segment_query::Segment::row_count(ctx.mutable_segment().as_ref()),
             Some(1)
         );
-        assert_eq!(ctx.mutable_segment.latest_offset(), 0);
+        assert_eq!(ctx.mutable_segment().latest_offset(), 0);
         assert_eq!(ctx.stats.rows_ingested(), 1);
         let batch = deserialize_json_batch(&[first.as_slice()], &ctx.deser_schema)
             .unwrap()
@@ -668,7 +668,7 @@ async fn unpublished_append_and_pk_failures_restore_prior_winner() {
             .unwrap();
         assert_eq!(old.doc_id, 0);
         assert!(
-            matches!(&old.segment_ref, SegmentRef::Mutable(segment) if Arc::ptr_eq(segment, &ctx.mutable_segment))
+            matches!(&old.segment_ref, SegmentRef::Mutable(segment) if Arc::ptr_eq(segment, &ctx.mutable_segment()))
         );
         drop(manager);
         ctx.fail_point.store(0, Ordering::Relaxed);
@@ -704,7 +704,7 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
     let first = br#"{"city":"same","country":"US","population":1}"#;
     IngestionTask::process_record(ctx, first, 0).unwrap();
     IngestionTask::flush_segment(ctx).await.unwrap();
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().num_rows(), 0);
     assert_eq!(ctx.stats.durable_offset(), 0);
 
     let segment_id = catalog
@@ -743,14 +743,14 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
     ctx.fail_point.store(0, Ordering::Relaxed);
 
     assert_eq!(
-        ctx.mutable_segment.num_rows(),
+        ctx.mutable_segment().num_rows(),
         0,
         "the failed append must be rolled back"
     );
     assert_eq!(
-        ctx.mutable_segment.latest_offset(),
-        0,
-        "the failed append must not advance the mutable offset"
+        ctx.mutable_segment().latest_offset(),
+        1,
+        "the failed append must not advance the successor's starting offset"
     );
     assert_eq!(ctx.stats.rows_ingested(), 1);
     {
@@ -772,7 +772,7 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
     // The record is still admissible once the failure is cleared.
     IngestionTask::process_record(ctx, br#"{"city":"same","country":"US","population":2}"#, 1)
         .unwrap();
-    assert_eq!(ctx.mutable_segment.num_rows(), 1);
+    assert_eq!(ctx.mutable_segment().num_rows(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -801,7 +801,7 @@ async fn seal_publication_stage_failures_remain_replayable() {
         assert!(IngestionTask::flush_segment(ctx).await.is_err());
         // Publication is one step: the segment is visible and the rows it took
         // are gone before the later bookkeeping failure points run.
-        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert_eq!(ctx.mutable_segment().num_rows(), 0);
         assert_eq!(ctx.stats.durable_offset(), -1);
         // The Iceberg commit already happened: it is what makes the offset durable,
         // and a restart rebuilds the segment, its validity and the key index from it.
@@ -825,7 +825,7 @@ async fn seal_publication_stage_failures_remain_replayable() {
         ctx.fail_point.store(0, Ordering::Relaxed);
         IngestionTask::flush_segment(ctx).await.unwrap();
         assert_eq!(ctx.stats.durable_offset(), 0);
-        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert_eq!(ctx.mutable_segment().num_rows(), 0);
     }
 }
 
@@ -869,7 +869,7 @@ async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
     )
     .unwrap();
     assert_eq!(
-        crate::segment_query::Segment::row_count(contexts[1].mutable_segment.as_ref()),
+        crate::segment_query::Segment::row_count(contexts[1].mutable_segment().as_ref()),
         Some(1)
     );
     IngestionTask::flush_segment(&contexts[1]).await.unwrap();
@@ -1375,10 +1375,14 @@ async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
     .expect("the flush must not wait for the lock")
     .unwrap();
     assert!(!deferred, "a busy seal lock defers the flush");
-    assert_eq!(ctx.mutable_segment.num_rows(), 1, "the rows stay buffered");
+    assert_eq!(
+        ctx.mutable_segment().num_rows(),
+        1,
+        "the rows stay buffered"
+    );
     drop(load);
     assert!(IngestionTask::try_flush_segment(&ctx).await.unwrap());
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().num_rows(), 0);
     assert_eq!(ctx.stats.durable_offset(), 0);
 }
 
@@ -1726,7 +1730,7 @@ async fn failure_after_checkpoint_retains_one_durable_published_winner() {
         .unwrap();
     ctx.fail_point.store(7, Ordering::Relaxed);
     assert!(IngestionTask::flush_segment(ctx).await.is_err());
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().num_rows(), 0);
     assert_eq!(ctx.stats.durable_offset(), 0);
     assert_eq!(
         committed_offset(&pipeline.sink, "published", 0).await,

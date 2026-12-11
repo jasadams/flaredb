@@ -2487,10 +2487,15 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         let mut catalog = h.catalog.write().unwrap();
         catalog.add_segment("events", metadata).unwrap();
     }
+    let retired_rows = source.num_rows();
     provider
         .publish_sealed(&h.catalog, "events", source)
         .unwrap();
-    assert_eq!(source.num_rows(), 0);
+    assert_eq!(
+        source.num_rows(),
+        retired_rows,
+        "the retired mutable segment keeps its rows for older snapshots"
+    );
     let plan = query.plan(df).await.unwrap();
     // Admission captured before the flush published: guard the bound plan
     // directly (FLA-201).

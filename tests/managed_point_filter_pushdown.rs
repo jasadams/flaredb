@@ -695,10 +695,13 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         let mut catalog = h.catalog.write().unwrap();
         catalog.add_segment("events", metadata).unwrap();
     }
+    let retired_rows = h.source.num_rows();
     h.provider
         .publish_sealed(&h.catalog, "events", &h.source)
         .unwrap();
-    assert_eq!(h.source.num_rows(), 0);
+    // The sealed snapshot no longer lists the mutable source; the old segment
+    // keeps its rows for readers that captured the previous snapshot.
+    assert_eq!(h.source.num_rows(), retired_rows);
     assert_eq!(
         rows(&query.collect(aliases).await.unwrap()),
         vec![vec!["hot-target", "hot-target"]]

@@ -507,6 +507,22 @@ impl std::fmt::Debug for Admission<'_> {
     }
 }
 
+/// Add one hot row to its segment's batched invalidation list.
+fn push_hot_invalidation(
+    invalidations: &mut Vec<(Arc<MutableSegment>, Vec<u32>)>,
+    segment: &Arc<MutableSegment>,
+    doc_id: u32,
+) {
+    if let Some((_, rows)) = invalidations
+        .iter_mut()
+        .find(|(candidate, _)| Arc::ptr_eq(candidate, segment))
+    {
+        rows.push(doc_id);
+    } else {
+        invalidations.push((Arc::clone(segment), vec![doc_id]));
+    }
+}
+
 impl<'a> Admission<'a> {
     pub const fn new(
         provider: &'a crate::ingestion::mutable_table_provider::MutableTableProvider,
@@ -629,6 +645,8 @@ impl<'a> Admission<'a> {
         // copied once no matter how many rows of the batch touch it.
         let mut invalidations: std::collections::HashMap<String, RoaringBitmap> =
             std::collections::HashMap::new();
+        // The same batching for hot rows: one copy per touched mutable segment.
+        let mut hot_invalidations: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
         for (row, hash) in hashes.into_iter().enumerate() {
             let previous = mgr.add_record(
                 hash,
@@ -643,7 +661,10 @@ impl<'a> Admission<'a> {
                 previous
                     .as_ref()
                     .map_or(Ok(()), |previous| match &previous.segment_ref {
-                        SegmentRef::Mutable(old) => old.invalidate_row(previous.doc_id),
+                        SegmentRef::Mutable(old) => {
+                            push_hot_invalidation(&mut hot_invalidations, old, previous.doc_id);
+                            Ok(())
+                        }
                         SegmentRef::Immutable { segment_id } => {
                             invalidations
                                 .entry(segment_id.clone())
@@ -655,15 +676,25 @@ impl<'a> Admission<'a> {
             });
             if let Err(error) = result {
                 mgr.restore_record(hash, previous);
-                self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+                self.rollback_admission(mgr, undo, &[], start_row, previous_offset)?;
                 return Err(error.context("unpublished upsert rolled back"));
             }
             undo.push((hash, previous));
         }
         #[cfg(test)]
         if let Err(error) = self.stage(8) {
-            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+            self.rollback_admission(mgr, undo, &[], start_row, previous_offset)?;
             return Err(error);
+        }
+        // The whole batch's hot invalidations: at most one bitmap copy per
+        // touched segment.
+        let mut applied_hot: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
+        for (segment, rows) in hot_invalidations {
+            if let Err(error) = segment.invalidate_rows(&rows) {
+                self.rollback_admission(mgr, undo, &applied_hot, start_row, previous_offset)?;
+                return Err(error.context("unpublished upsert validity rolled back"));
+            }
+            applied_hot.push((segment, rows));
         }
         // Publish the whole batch's sealed-segment invalidations as one
         // generation, so a reader sees all of them or none.
@@ -674,14 +705,14 @@ impl<'a> Admission<'a> {
                 &invalidations,
             )
         {
-            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+            self.rollback_admission(mgr, undo, &applied_hot, start_row, previous_offset)?;
             return Err(error.context("unpublished upsert validity rolled back"));
         }
         Ok(())
     }
 
-    /// Undo an unpublished admission batch: restore the mutable-tier rows the
-    /// batch invalidated and the key-index winners, then roll back the append.
+    /// Undo an unpublished admission batch: restore the hot rows the batch
+    /// invalidated and the key-index winners, then roll back the append.
     ///
     /// Sealed-segment validity needs no undo: the batch's invalidations are only
     /// published after every row succeeded, in one generation.
@@ -689,15 +720,14 @@ impl<'a> Admission<'a> {
         &self,
         mgr: &mut PartitionUpsertManager,
         undo: Vec<(u64, Option<RecordLocation>)>,
+        applied_hot: &[(Arc<MutableSegment>, Vec<u32>)],
         start_row: u32,
         previous_offset: i64,
     ) -> Result<()> {
+        for (segment, rows) in applied_hot {
+            segment.mark_rows_valid(rows)?;
+        }
         for (hash, old) in undo.into_iter().rev() {
-            if let Some(old) = &old
-                && let SegmentRef::Mutable(old_segment) = &old.segment_ref
-            {
-                old_segment.mark_row_valid(old.doc_id)?;
-            }
             mgr.restore_record(hash, old);
         }
         self.segment.rollback_append(start_row, previous_offset)?;

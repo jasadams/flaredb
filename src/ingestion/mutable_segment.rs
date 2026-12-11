@@ -2651,6 +2651,33 @@ impl MutableSegment {
         self.valid_doc_ids.is_some()
     }
 
+    /// A fresh, empty segment for the same partition.
+    ///
+    /// A seal switches the live partition source to this segment and publishes a
+    /// snapshot without the old one; readers holding an older snapshot keep the
+    /// old segment's `Arc` (and its rows) alive until they drop it. Managed
+    /// segments share their budget class with the successor.
+    ///
+    /// # Errors
+    /// The managed budget refuses the successor's baseline, or a segment lock is
+    /// poisoned.
+    pub(crate) fn empty_successor(&self, start_offset: i64) -> Result<Arc<Self>> {
+        let successor = match self.managed_budget()? {
+            Some(budget) => Self::new_managed(
+                Arc::clone(&self.schema),
+                self.partition,
+                start_offset,
+                budget,
+                self.is_upsert(),
+            )?,
+            None if self.is_upsert() => {
+                Self::new_with_upsert(Arc::clone(&self.schema), self.partition, start_offset)
+            }
+            None => Self::new(Arc::clone(&self.schema), self.partition, start_offset),
+        };
+        Ok(Arc::new(successor))
+    }
+
     /// The current validity bitmap, shared rather than copied.
     ///
     /// A reader that keeps this `Arc` sees exactly the rows valid at the moment
@@ -2762,13 +2789,22 @@ impl MutableSegment {
     /// Called by the partition upsert manager when a newer record supersedes
     /// this row. No-op if the segment is append-only (no bitmap).
     pub fn invalidate_row(&self, row_index: u32) -> Result<()> {
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+        self.invalidate_rows(&[row_index])
+    }
+
+    /// Clear several hot rows' validity bits with at most one bitmap copy.
+    pub(crate) fn invalidate_rows(&self, row_indices: &[u32]) -> Result<()> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids
+            && !row_indices.is_empty()
+        {
             {
                 let mut bitmap_guard = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}")
                 })?;
                 let bitmap = Arc::make_mut(&mut bitmap_guard);
-                bitmap.remove(row_index);
+                for row_index in row_indices {
+                    bitmap.remove(*row_index);
+                }
                 drop(bitmap_guard);
             }
             self.snapshot_generation.fetch_add(1, Ordering::Release);
@@ -2782,13 +2818,22 @@ impl MutableSegment {
     /// appending a single record that was already added to the batch buffer).
     /// No-op if the segment is append-only (no bitmap).
     pub fn mark_row_valid(&self, row_index: u32) -> Result<()> {
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+        self.mark_rows_valid(&[row_index])
+    }
+
+    /// Restore several hot rows' validity bits with at most one bitmap copy.
+    pub(crate) fn mark_rows_valid(&self, row_indices: &[u32]) -> Result<()> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids
+            && !row_indices.is_empty()
+        {
             {
                 let mut bitmap_guard = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on mark_valid: {e}")
                 })?;
                 let bitmap = Arc::make_mut(&mut bitmap_guard);
-                bitmap.insert(row_index);
+                for row_index in row_indices {
+                    bitmap.insert(*row_index);
+                }
                 drop(bitmap_guard);
             }
             self.snapshot_generation.fetch_add(1, Ordering::Release);

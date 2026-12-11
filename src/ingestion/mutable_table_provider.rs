@@ -33,8 +33,7 @@ use crate::index_cache::{
 };
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::table_snapshot::{
-    MaterializationGate, MutableSegmentView, TableSnapshot, TableSnapshotReader,
-    next_mutable_snapshot,
+    MutableSegmentView, TableSnapshot, TableSnapshotReader, next_mutable_snapshot,
 };
 
 /// Shared registry mapping `table_name → live MutableTableProvider`.
@@ -96,9 +95,6 @@ pub struct MutableTableProvider {
     /// live state and publishes the next snapshot, so no two writers can
     /// interleave a clone-build-swap.
     publication: Mutex<()>,
-    /// Readers hold a permit while they copy a snapshot's mutable rows; a seal
-    /// takes the seal permit while it retires the rows it sealed.
-    materialization: Arc<MaterializationGate>,
     snapshot: Arc<RwLock<Arc<TableSnapshot>>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
@@ -160,7 +156,6 @@ impl MutableTableProvider {
             schema,
             seal_lock: Arc::new(tokio::sync::Mutex::new(())),
             publication: Mutex::new(()),
-            materialization: MaterializationGate::new(),
             snapshot: Arc::new(RwLock::new(Arc::new(seed))),
             mutable_segments,
             parquet_metadata_cache,
@@ -199,7 +194,7 @@ impl MutableTableProvider {
         } else {
             (Arc::from(Vec::new()), Arc::from(Vec::new()), None, None)
         };
-        let mutable = Self::mutable_views(mutable_segments, None)?;
+        let mutable = Self::mutable_views(mutable_segments)?;
         Ok(TableSnapshot::new(
             None,
             sealed_metadata,
@@ -212,21 +207,15 @@ impl MutableTableProvider {
 
     fn mutable_views(
         mutable_segments: &Arc<RwLock<Vec<Arc<MutableSegment>>>>,
-        retired: Option<&Arc<MutableSegment>>,
     ) -> Result<Arc<[MutableSegmentView]>> {
         let segments = mutable_segments
             .read()
             .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?;
         let mut views = Vec::with_capacity(segments.len());
         for segment in segments.iter() {
-            let visible_rows = if retired.is_some_and(|retired| Arc::ptr_eq(retired, segment)) {
-                0
-            } else {
-                segment.num_rows()
-            };
             views.push(MutableSegmentView::new(
                 Arc::clone(segment),
-                visible_rows,
+                segment.num_rows(),
                 segment.validity_snapshot()?,
             ));
         }
@@ -241,13 +230,10 @@ impl MutableTableProvider {
         Arc::clone(&self.seal_lock)
     }
 
-    /// A reader handle on this table's snapshot cell and materialization gate.
+    /// A reader handle on this table's snapshot cell.
     #[must_use]
     pub fn reader(&self) -> TableSnapshotReader {
-        TableSnapshotReader::new(
-            Arc::clone(&self.snapshot),
-            Arc::clone(&self.materialization),
-        )
+        TableSnapshotReader::new(Arc::clone(&self.snapshot))
     }
 
     /// The current snapshot. The lock is held only to clone the `Arc`.
@@ -289,7 +275,6 @@ impl MutableTableProvider {
     /// The partition already has a source, or a lock is poisoned.
     pub fn add_partition(&self, table_name: &str, segment: &Arc<MutableSegment>) -> Result<()> {
         let _writer = self.publication_writer()?;
-        let _seal = self.materialization.seal();
         anyhow::ensure!(
             !self
                 .mutable_segments
@@ -318,7 +303,6 @@ impl MutableTableProvider {
     /// A lock is poisoned or a validity bitmap is unavailable.
     pub fn publish_current(&self, table_name: &str) -> Result<()> {
         let _writer = self.publication_writer()?;
-        let _seal = self.materialization.seal();
         self.publish_mutable_locked(table_name)
     }
 
@@ -336,12 +320,20 @@ impl MutableTableProvider {
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
         flushed: &Arc<MutableSegment>,
-    ) -> Result<()> {
+    ) -> Result<Arc<MutableSegment>> {
+        let successor = flushed.empty_successor(
+            flushed
+                .latest_offset()
+                .checked_add(1)
+                .context("segment start offset overflow")?,
+        )?;
         let _writer = self.publication_writer()?;
-        self.publish_sealed_locked(catalog, table_name, flushed)
+        self.publish_sealed_locked(catalog, table_name, flushed, successor.clone())?;
+        Ok(successor)
     }
 
-    /// Rebuild the sealed segment set from the catalog and publish it.    ///
+    /// Rebuild the sealed segment set from the catalog and publish it.
+    ///
     /// Called after any operation that changes a table's segment set outside
     /// the flush path (index build, `.load`, startup recovery), so queries stop
     /// referencing removed segment files.
@@ -354,8 +346,7 @@ impl MutableTableProvider {
         table_name: &str,
     ) -> Result<()> {
         let _writer = self.publication_writer()?;
-        let _seal = self.materialization.seal();
-        self.publish_from_catalog_locked(catalog, table_name, None)
+        self.publish_from_catalog_locked(catalog, table_name)
     }
 
     /// Remove every mutable source (ingestion stopped) and publish the empty
@@ -365,7 +356,6 @@ impl MutableTableProvider {
     /// A lock is poisoned.
     pub fn clear_mutable(&self, table_name: &str) -> Result<()> {
         let _writer = self.publication_writer()?;
-        let _seal = self.materialization.seal();
         self.mutable_segments
             .write()
             .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
@@ -379,12 +369,11 @@ impl MutableTableProvider {
         &self,
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
-        retired: Option<&Arc<MutableSegment>>,
     ) -> Result<()> {
         let (table_uuid, sealed_metadata, sealed, reader_policy) =
             self.build_sealed_from_catalog(catalog, table_name)?;
         let validity = self.capture_validity(table_name)?;
-        let mutable = Self::mutable_views(&self.mutable_segments, retired)?;
+        let mutable = Self::mutable_views(&self.mutable_segments)?;
         self.publish(TableSnapshot::new(
             Some(table_uuid),
             sealed_metadata,
@@ -407,9 +396,8 @@ impl MutableTableProvider {
         change: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let _writer = self.publication_writer()?;
-        let _seal = self.materialization.seal();
         let result = change()?;
-        self.publish_from_catalog_locked(catalog, table_name, None)?;
+        self.publish_from_catalog_locked(catalog, table_name)?;
         Ok(result)
     }
 
@@ -418,7 +406,7 @@ impl MutableTableProvider {
     pub(crate) fn publish_mutable_locked(&self, table_name: &str) -> Result<()> {
         let current = self.snapshot()?;
         let validity = self.capture_validity(table_name)?;
-        let mutable = Self::mutable_views(&self.mutable_segments, None)?;
+        let mutable = Self::mutable_views(&self.mutable_segments)?;
         self.publish(next_mutable_snapshot(&current, mutable, validity))
     }
 
@@ -516,23 +504,36 @@ impl MutableTableProvider {
         ))
     }
 
-    /// Publish a newly committed segment and retire the mutable rows it took,
+    /// Publish a newly committed segment and retire the mutable segment it took,
     /// as one snapshot.
     ///
     /// The caller holds the writer lock and has already made the segment
-    /// durable in the catalog and its validity generation visible. The rows
-    /// stay readable until the write side of the materialization gate closes,
-    /// then the flushed buffer is cleared.
+    /// durable in the catalog and its validity generation visible. The live
+    /// list switches to `successor` (empty, same partition) in the same swap:
+    /// new readers see the sealed segment and no hot rows from the old one,
+    /// while readers holding an older snapshot keep the old segment's `Arc` and
+    /// its rows alive until they drop it. Nothing a reader can reference is
+    /// mutated.
     pub(crate) fn publish_sealed_locked(
         &self,
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
         flushed: &Arc<MutableSegment>,
+        successor: Arc<MutableSegment>,
     ) -> Result<()> {
-        let _seal = self.materialization.seal();
-        self.publish_from_catalog_locked(catalog, table_name, Some(flushed))?;
-        flushed.drop_flushed()?;
-        Ok(())
+        {
+            let mut segments = self
+                .mutable_segments
+                .write()
+                .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?;
+            let slot = segments
+                .iter_mut()
+                .find(|segment| Arc::ptr_eq(segment, flushed))
+                .context("sealed segment is not the live partition source")?;
+            *slot = successor;
+            drop(segments);
+        }
+        self.publish_from_catalog_locked(catalog, table_name)
     }
 
     /// Attach an S3 object storage config so immutable segments rebuilt from the
@@ -948,22 +949,17 @@ mod tests {
             .unwrap()
             .add_segment("cities", meta)
             .unwrap();
-        // The sealed segment and the retired mutable rows become visible in one
-        // snapshot; a reader that materializes before the swap sees the mutable
-        // rows, never both.
-        let before = provider.reader();
-        let old_rows = before
-            .read(|snapshot| Ok(snapshot.materialize_mutable(None)?))
+        // The snapshot before the seal keeps the mutable rows even after the
+        // seal retires the segment; the writer continues on an empty successor.
+        let old_snapshot = provider.snapshot().unwrap();
+        let successor = provider
+            .publish_sealed(&catalog, "cities", &source)
             .unwrap();
-        assert_eq!(old_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-        {
-            let _writer = provider.publication_writer().unwrap();
-            provider
-                .publish_sealed_locked(&catalog, "cities", &source)
-                .unwrap();
-        }
         assert_eq!(count_via_scan(&provider, "cities").await, 1);
-        assert!(source.snapshot_projected(None).unwrap().is_empty());
+        assert_eq!(source.num_rows(), 1, "the retired segment is never mutated");
+        assert_eq!(successor.num_rows(), 0, "the successor starts empty");
+        let old_rows = old_snapshot.materialize_mutable(None).unwrap();
+        assert_eq!(old_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let after = provider.reader();
         assert!(
             after
@@ -971,6 +967,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(after.snapshot().unwrap().mutable()[0].visible_rows(), 0);
     }
 
     #[tokio::test]

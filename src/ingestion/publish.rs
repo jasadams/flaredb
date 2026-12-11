@@ -117,17 +117,30 @@ impl SealedPublication<'_> {
     }
 
     /// Make the sealed segment visible to the catalog, the key index and the
-    /// readers' snapshot. `key_batches` is [`Self::read_sealed_keys`]' result.
+    /// readers' snapshot, and switch the live partition to an empty successor.
+    /// `key_batches` is [`Self::read_sealed_keys`]' result.
+    ///
+    /// # Returns
+    /// The empty successor segment the ingestion task continues with.
     ///
     /// # Errors
-    /// A poisoned lock, a closed table generation, a conflicting replay, or a
-    /// failed key-index rebuild.
+    /// A poisoned lock, a closed table generation, a conflicting replay, a
+    /// failed key-index rebuild, or a refused successor baseline.
     pub fn publish(
         &self,
         meta: SegmentMetadata,
         key_batches: Option<&[RecordBatch]>,
-    ) -> Result<()> {
+    ) -> Result<Arc<MutableSegment>> {
         let writer = self.provider.publication_writer()?;
+        // Build the successor before anything durable changes: if its managed
+        // baseline is refused, the seal fails with the rows still live and the
+        // catalog untouched.
+        let successor = self.segment.empty_successor(
+            self.segment
+                .latest_offset()
+                .checked_add(1)
+                .context("segment start offset overflow")?,
+        )?;
         let new_segment_id = meta.id.clone();
         let flushed_row_count = meta.row_count;
         // Admission sees flush membership, validity and hot removal as one
@@ -199,14 +212,18 @@ impl SealedPublication<'_> {
         // Keep the manager through publication.
         drop(publication_manager);
 
-        // One snapshot: the committed segment is present and the rows it took
-        // are gone. Readers that took the previous snapshot finish copying its
-        // rows before the buffer is cleared.
-        self.provider
-            .publish_sealed_locked(self.catalog, self.table_name, self.segment)?;
+        // One snapshot: the committed segment is present and the old mutable
+        // segment is no longer in the live list; readers of the previous
+        // snapshot still own its rows.
+        self.provider.publish_sealed_locked(
+            self.catalog,
+            self.table_name,
+            self.segment,
+            successor.clone(),
+        )?;
         drop(writer);
 
-        Ok(())
+        Ok(successor)
     }
 }
 

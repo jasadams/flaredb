@@ -11,7 +11,7 @@
 //! materialization gate keeps a seal from dropping flushed mutable rows while a
 //! reader that took the previous snapshot is still copying them out.
 
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::record_batch::RecordBatch;
 use roaring::RoaringBitmap;
@@ -252,128 +252,24 @@ pub(crate) fn next_mutable_snapshot(
     )
 }
 
-/// Serially opens and closes a reader observation of a snapshot.
+/// A cheap handle a reader holds on a table's snapshot cell.
 ///
-/// Readers hold a read permit while they copy a snapshot's mutable rows, and a
-/// seal holds the write permit while it retires the rows it sealed. Unlike the
-/// publication fence this replaces, it never fails or asks for a retry: it only
-/// keeps already-captured rows alive until every reader that took them is done.
-#[derive(Debug, Default)]
-pub struct MaterializationGate {
-    state: Mutex<GateState>,
-    drained: Condvar,
-}
-
-#[derive(Debug, Default)]
-struct GateState {
-    readers: usize,
-    writing: bool,
-}
-
-/// One reader holding the gate open. Dropping it lets a waiting seal proceed.
-#[derive(Debug)]
-pub struct MaterializationPermit {
-    gate: Arc<MaterializationGate>,
-}
-
-impl Drop for MaterializationPermit {
-    fn drop(&mut self) {
-        let mut state = self
-            .gate
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.readers = state.readers.saturating_sub(1);
-        drop(state);
-        self.gate.drained.notify_all();
-    }
-}
-
-/// One seal waiting for every reader to finish copying its rows.
-#[derive(Debug)]
-pub struct SealPermit<'a> {
-    gate: &'a MaterializationGate,
-    state: Option<std::sync::MutexGuard<'a, GateState>>,
-}
-
-impl Drop for SealPermit<'_> {
-    fn drop(&mut self) {
-        if let Some(mut state) = self.state.take() {
-            state.writing = false;
-            drop(state);
-            self.gate.drained.notify_all();
-        }
-    }
-}
-
-impl MaterializationGate {
-    #[must_use]
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Take a read permit. Blocks only while a seal retires flushed rows.
-    #[must_use]
-    pub fn read(self: &Arc<Self>) -> MaterializationPermit {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while state.writing {
-            state = self
-                .drained
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        state.readers += 1;
-        drop(state);
-        MaterializationPermit {
-            gate: Arc::clone(self),
-        }
-    }
-
-    /// Wait for every current reader, then keep new readers out until the guard
-    /// drops.
-    #[must_use]
-    pub fn seal(&self) -> SealPermit<'_> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.writing = true;
-        while state.readers > 0 {
-            state = self
-                .drained
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        SealPermit {
-            gate: self,
-            state: Some(state),
-        }
-    }
-}
-
-/// A cheap handle a reader holds on a table's snapshot cell and its gate.
-///
-/// Taking the cell lock is only long enough to clone one `Arc`; the read permit
-/// then keeps a seal from retiring the rows this reader copies.
+/// Taking the cell lock is only long enough to clone one `Arc`. The snapshot's
+/// mutable views own the segments (and their rows) they were captured with, so
+/// a seal that retires a segment publishes a list without it while readers of
+/// older snapshots keep the old `Arc` alive until they drop it.
 #[derive(Clone, Debug)]
 pub struct TableSnapshotReader {
     cell: Arc<RwLock<Arc<TableSnapshot>>>,
-    gate: Arc<MaterializationGate>,
 }
 
 impl TableSnapshotReader {
     #[must_use]
-    pub(crate) const fn new(
-        cell: Arc<RwLock<Arc<TableSnapshot>>>,
-        gate: Arc<MaterializationGate>,
-    ) -> Self {
-        Self { cell, gate }
+    pub(crate) const fn new(cell: Arc<RwLock<Arc<TableSnapshot>>>) -> Self {
+        Self { cell }
     }
 
-    /// The snapshot as it is now, without taking the materialization permit.
+    /// The snapshot as it is now.
     ///
     /// # Errors
     /// The snapshot lock is poisoned.
@@ -384,7 +280,7 @@ impl TableSnapshotReader {
             .map_err(|error| anyhow::anyhow!("table snapshot lock poisoned: {error}"))
     }
 
-    /// Run `read` against the current snapshot while holding a read permit.
+    /// Run `read` against the current snapshot.
     ///
     /// # Errors
     /// The snapshot lock is poisoned, or `read` fails.
@@ -392,7 +288,6 @@ impl TableSnapshotReader {
         &self,
         read: impl FnOnce(&TableSnapshot) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let _permit = self.gate.read();
         let snapshot = self.snapshot()?;
         read(&snapshot)
     }
@@ -469,35 +364,5 @@ mod tests {
             })
             .collect();
         assert_eq!(fresh_ids, vec![20, 30]);
-    }
-
-    #[test]
-    fn a_seal_waits_for_an_in_flight_reader_before_it_can_retire_rows() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let gate = MaterializationGate::new();
-        let permit = gate.read();
-        let sealed = Arc::new(AtomicBool::new(false));
-        let seal_gate = Arc::clone(&gate);
-        let seal_flag = Arc::clone(&sealed);
-        let writer = std::thread::spawn(move || {
-            let _seal = seal_gate.seal();
-            seal_flag.store(true, Ordering::Release);
-        });
-        for _ in 0..10_000 {
-            if sealed.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(
-            !sealed.load(Ordering::Acquire),
-            "a seal must not retire rows while a reader holds the gate"
-        );
-        drop(permit);
-        writer.join().unwrap();
-        assert!(sealed.load(Ordering::Acquire));
-        // A reader that starts after the seal is released proceeds.
-        drop(gate.read());
     }
 }

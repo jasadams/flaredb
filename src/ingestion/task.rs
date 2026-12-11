@@ -25,8 +25,8 @@ use rdkafka::consumer::stream_consumer::StreamPartitionQueue;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -169,7 +169,9 @@ struct LoopContext {
     native_uuid: String,
     schema: SchemaRef,
     deser_schema: SchemaRef,
-    mutable_segment: Arc<MutableSegment>,
+    /// The live partition source. A seal switches this to a fresh empty
+    /// successor and retires the old segment from the published snapshot.
+    segment: RwLock<Arc<MutableSegment>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
     partition: i32,
@@ -195,6 +197,26 @@ struct LoopContext {
     /// The Iceberg sink every seal commits through: the one durable copy of a
     /// sealed segment.
     iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
+}
+
+impl LoopContext {
+    /// The partition's current mutable source.
+    fn mutable_segment(&self) -> Arc<MutableSegment> {
+        self.segment
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Continue the partition with an empty successor after a seal retired the
+    /// previous segment from the published snapshot.
+    fn set_mutable_segment(&self, next: Arc<MutableSegment>) -> Result<()> {
+        *self
+            .segment
+            .write()
+            .map_err(|error| anyhow::anyhow!("mutable segment slot poisoned: {error}"))? = next;
+        Ok(())
+    }
 }
 
 impl Drop for LoopContext {
@@ -867,7 +889,7 @@ fn build_native_group(
             assignment.add_partition_offset(
                 &config.topic,
                 partition.partition,
-                Offset::Offset(partition.mutable_segment.start_offset()),
+                Offset::Offset(partition.mutable_segment().start_offset()),
             )?;
         }
         consumer.assign(&assignment)?;
@@ -1088,7 +1110,7 @@ impl IngestionTask {
             native_uuid,
             schema,
             deser_schema,
-            mutable_segment,
+            segment: RwLock::new(mutable_segment),
             catalog,
             data_dir,
             partition,
@@ -1517,7 +1539,7 @@ impl IngestionTask {
         if emergency {
             Self::pause(ctx, consumer, true);
             Self::update_health(ctx, |h| "node_emergency".clone_into(&mut h.status));
-            if ctx.mutable_segment.num_rows() > 0
+            if ctx.mutable_segment().num_rows() > 0
                 && let Err(error) = Self::try_flush_segment(ctx).await
             {
                 Self::fail(ctx, "persistence_failed", &error);
@@ -1648,7 +1670,7 @@ impl IngestionTask {
             // serially before classifying a reader pin.
             if contexts
                 .iter()
-                .any(|other| other.mutable_segment.num_rows() > 0)
+                .any(|other| other.mutable_segment().num_rows() > 0)
             {
                 if let Err((failed, seal_error)) = Self::drain_all(contexts).await {
                     Self::fail(&contexts[failed], "persistence_failed", &seal_error);
@@ -1695,8 +1717,8 @@ impl IngestionTask {
             if ctx.stats.flush_failed() {
                 continue;
             }
-            if crate::segment_query::Segment::row_count(ctx.mutable_segment.as_ref()) != Some(0)
-                && ctx.mutable_segment.num_rows() > 0
+            if crate::segment_query::Segment::row_count(ctx.mutable_segment().as_ref()) != Some(0)
+                && ctx.mutable_segment().num_rows() > 0
             {
                 Self::flush_segment(ctx)
                     .await
@@ -1707,10 +1729,11 @@ impl IngestionTask {
             if ctx.stats.flush_failed() {
                 continue;
             }
-            if ctx.mutable_segment.num_rows() > 0
-                && crate::segment_query::Segment::row_count(ctx.mutable_segment.as_ref()) == Some(0)
+            if ctx.mutable_segment().num_rows() > 0
+                && crate::segment_query::Segment::row_count(ctx.mutable_segment().as_ref())
+                    == Some(0)
             {
-                Self::complete_flush(ctx, ctx.mutable_segment.latest_offset());
+                Self::complete_flush(ctx, ctx.mutable_segment().latest_offset());
             }
         }
         Ok(())
@@ -1739,16 +1762,16 @@ impl IngestionTask {
     }
 
     fn flush_due(ctx: &LoopContext) -> bool {
-        ctx.mutable_segment.num_rows() > 0
-            && (ctx.mutable_segment.num_rows() >= ctx.config.max_rows_per_segment
+        ctx.mutable_segment().num_rows() > 0
+            && (ctx.mutable_segment().num_rows() >= ctx.config.max_rows_per_segment
                 || ctx
                     .config
                     .max_segment_duration
-                    .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d)
+                    .is_some_and(|d| ctx.mutable_segment().created_at().elapsed() >= d)
                 || ctx
                     .config
                     .max_segment_bytes
-                    .is_some_and(|max| ctx.mutable_segment.estimated_bytes() >= max))
+                    .is_some_and(|max| ctx.mutable_segment().estimated_bytes() >= max))
     }
 
     #[cfg(test)]
@@ -1777,12 +1800,12 @@ impl IngestionTask {
                 |transforms| apply_transforms(&batch, transforms),
             )
             .map_err(MalformedInput)?;
-        let required = ctx
-            .mutable_segment
+        let segment = ctx.mutable_segment();
+        let required = segment
             .required_append_peak(&batch)?
             .checked_add(ctx.fixed_bytes_at_admission)
             .context("record input/capture/startup peak overflow")?;
-        if let Some(budget) = ctx.mutable_segment.ingestion_budget()?
+        if let Some(budget) = segment.ingestion_budget()?
             && required > budget.limit()
         {
             return Err(crate::memory_budget::CapacityError {
@@ -1796,7 +1819,7 @@ impl IngestionTask {
         }
         let admission = crate::upsert::manager::Admission::new(
             &ctx.table_provider,
-            &ctx.mutable_segment,
+            &segment,
             ctx.upsert_manager.as_deref(),
             &ctx.bitmap_registry,
             &ctx.config.table_name,
@@ -1857,8 +1880,9 @@ impl IngestionTask {
 
     /// The caller holds the table's seal lock.
     async fn flush_segment_locked(ctx: &LoopContext) -> Result<()> {
-        // Capture estimated bytes before drop_flushed zeroes the counter.
-        let estimated_bytes = ctx.mutable_segment.estimated_bytes();
+        let segment = ctx.mutable_segment();
+        // Capture estimated bytes before the seal retires this segment.
+        let estimated_bytes = segment.estimated_bytes();
 
         // FLA-118: capture the rows for the durable write WITHOUT dropping them
         // from the queryable snapshot. They stay countable through the Parquet
@@ -1866,8 +1890,7 @@ impl IngestionTask {
         // only AFTER the new immutable segment is visible (see
         // `post_flush_updates`). On a flush failure we never drop, so the rows
         // remain in the mutable buffer for the retry.
-        let (frozen, latest_offset) = ctx
-            .mutable_segment
+        let (frozen, latest_offset) = segment
             .freeze_capture()
             .context("failed to capture mutable segment for flush")?;
 
@@ -1949,7 +1972,7 @@ impl IngestionTask {
         let segment_meta = Self::record_flush_outcome(ctx, segment_meta)?;
 
         if let Some(meta) = segment_meta {
-            Self::finalize_committed_segment(ctx, meta, latest_offset).await?;
+            Self::finalize_committed_segment(ctx, meta, latest_offset, &segment).await?;
         }
 
         Self::record_segment_count_gauge(ctx);
@@ -1995,9 +2018,10 @@ impl IngestionTask {
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         latest_offset: i64,
+        segment: &Arc<MutableSegment>,
     ) -> Result<()> {
-        let pk_batches = Self::prepare_post_flush_pk(ctx, &meta).await?;
-        Self::post_flush_updates(ctx, meta, pk_batches.as_deref())?;
+        let pk_batches = Self::prepare_post_flush_pk(ctx, &meta, segment).await?;
+        Self::post_flush_updates(ctx, meta, pk_batches.as_deref(), segment)?;
         #[cfg(test)]
         Self::inject_failure(ctx, 4)?;
         #[cfg(test)]
@@ -2013,25 +2037,35 @@ impl IngestionTask {
     /// Advance the durable offset for an empty mutable buffer when the catalog
     /// already holds the segment a previous flush committed for this offset.
     fn complete_published_empty(ctx: &LoopContext) -> Result<()> {
-        let latest_offset = ctx.mutable_segment.latest_offset();
-        let segment_id = super::flush::streaming_segment_id(
-            &ctx.config.table_name,
-            ctx.partition,
-            latest_offset,
-        );
-        let published = ctx
-            .catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-            .get_table(&ctx.config.table_name)
-            .is_some_and(|table| {
-                table
-                    .segments()
-                    .iter()
-                    .any(|segment| segment.id == segment_id)
-            });
-        if published {
-            Self::complete_flush(ctx, latest_offset);
+        let latest_offset = ctx.mutable_segment().latest_offset();
+        // A fresh successor starts one past the offset its predecessor sealed,
+        // so the committed segment may carry either this offset (retry on the
+        // same segment) or the previous one (retry after rotation).
+        let mut published = None;
+        for candidate in [latest_offset, latest_offset.saturating_sub(1)] {
+            let segment_id = super::flush::streaming_segment_id(
+                &ctx.config.table_name,
+                ctx.partition,
+                candidate,
+            );
+            let exists = ctx
+                .catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+                .get_table(&ctx.config.table_name)
+                .is_some_and(|table| {
+                    table
+                        .segments()
+                        .iter()
+                        .any(|segment| segment.id == segment_id)
+                });
+            if exists {
+                published = Some(candidate);
+                break;
+            }
+        }
+        if let Some(offset) = published {
+            Self::complete_flush(ctx, offset);
         }
         Ok(())
     }
@@ -2048,6 +2082,7 @@ impl IngestionTask {
     async fn prepare_post_flush_pk(
         ctx: &LoopContext,
         meta: &crate::catalog::SegmentMetadata,
+        segment: &Arc<MutableSegment>,
     ) -> Result<Option<Vec<RecordBatch>>> {
         // Persist local directory links before the catalog/checkpoint can name
         // the sealed files. This storage barrier runs outside publication.
@@ -2056,18 +2091,21 @@ impl IngestionTask {
         std::fs::File::open(&segment_dir)?.sync_all()?;
         std::fs::File::open(&table_dir)?.sync_all()?;
         std::fs::File::open(ctx.data_dir.join("tables"))?.sync_all()?;
-        Self::sealed_publication(ctx)
+        Self::sealed_publication(ctx, segment)
             .read_sealed_keys(&ctx.iceberg_sink, meta)
             .await
     }
 
-    fn sealed_publication(ctx: &LoopContext) -> super::publish::SealedPublication<'_> {
+    fn sealed_publication<'a>(
+        ctx: &'a LoopContext,
+        segment: &'a Arc<MutableSegment>,
+    ) -> super::publish::SealedPublication<'a> {
         super::publish::SealedPublication {
             provider: &ctx.table_provider,
             catalog: &ctx.catalog,
             bitmaps: &ctx.bitmap_registry,
             manager: ctx.upsert_manager.as_deref(),
-            segment: &ctx.mutable_segment,
+            segment,
             table_name: &ctx.config.table_name,
             table_uuid: &ctx.native_uuid,
         }
@@ -2078,8 +2116,10 @@ impl IngestionTask {
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         pk_batches: Option<&[RecordBatch]>,
+        segment: &Arc<MutableSegment>,
     ) -> Result<()> {
-        Self::sealed_publication(ctx).publish(meta, pk_batches)
+        let successor = Self::sealed_publication(ctx, segment).publish(meta, pk_batches)?;
+        ctx.set_mutable_segment(successor)
     }
 
     /// Seal the frozen batches with exponential backoff.
