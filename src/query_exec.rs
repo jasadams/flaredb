@@ -4311,3 +4311,157 @@ mod tests {
         result.expect("production planning/execution must not deadlock a single blocking worker");
     }
 }
+
+#[cfg(test)]
+mod mutable_gap_regression {
+    //! FLA-239: an admitted segment-query plan captures one validity generation
+    //! and never reads the live mutable segment afterwards. The red evidence on
+    //! 254ad5d (a cfg(test) pause between the validity capture and the old live
+    //! append) produced count 2 for the one surviving row; this asserts 1 without
+    //! any test-only hook because the live read no longer exists.
+
+    use super::*;
+    use crate::bitmap_registry::{invalidate_rows, new_bitmap_registry, register_bitmap};
+    use crate::catalog::Catalog;
+    use crate::read_lifetime::ReadLifetime;
+    use crate::schema_provider::OlapSchema;
+    use crate::table_settings::TableSettings;
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_plan::collect;
+    use roaring::RoaringBitmap;
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+
+    fn table_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("country", DataType::Utf8, true),
+        ]))
+    }
+
+    fn hot_batch(schema: &datafusion::arrow::datatypes::SchemaRef) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["US"])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admitted_plan_ignores_live_mutable_appends_after_validity_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let csv = data_dir.join("rows.csv");
+        std::fs::write(&csv, "id,country\n1,US\n").unwrap();
+        let (schema, metadata) = crate::test_utils::seal_csv_segment(
+            data_dir,
+            "events",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            crate::iceberg_sink::SegmentWriteConfig::default(),
+        )
+        .await;
+
+        let mut catalog = Catalog::new(data_dir);
+        catalog
+            .create_table_with_settings(
+                "events",
+                schema.as_ref(),
+                TableSettings {
+                    upsert: Some(crate::upsert::UpsertConfig {
+                        mode: crate::upsert::UpsertMode::Full,
+                        primary_key_columns: vec!["id".to_owned()],
+                        comparison_column: None,
+                        max_entries: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        catalog.add_segment("events", metadata.clone()).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let bitmaps = new_bitmap_registry();
+        register_bitmap(
+            &bitmaps,
+            "events",
+            &metadata.id,
+            RoaringBitmap::from_iter([0]),
+        )
+        .unwrap();
+        let hot = Arc::new(
+            crate::ingestion::mutable_segment::MutableSegment::new_with_upsert(
+                Arc::clone(&schema),
+                0,
+                0,
+            ),
+        );
+        let list = Arc::new(RwLock::new(vec![Arc::clone(&hot)]));
+        let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
+            std::collections::HashMap::from([("events".to_owned(), list)]),
+        ));
+        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
+        let planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog),
+            data_dir.to_path_buf(),
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+            Arc::clone(&sink),
+        )
+        .with_mutable_segments(mutable_registry)
+        .with_bitmap_registry(Arc::clone(&bitmaps));
+        let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
+        let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let lifetime = ReadLifetime::new(Duration::from_secs(30)).unwrap();
+        let mut parts = crate::session::SessionParts::new(optimizer, query_planner, sink);
+        parts.config = crate::default_session_config()
+            .with_target_partitions(1)
+            .with_extension(Arc::clone(&lifetime));
+        let ctx = crate::session::build_session(parts).unwrap();
+        let olap = OlapSchema::new(
+            Arc::clone(&catalog),
+            Arc::new(crate::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(crate::index_cache::BloomFilterCache::new(0)),
+            None,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        )
+        .with_bitmap_registry(Arc::clone(&bitmaps));
+        ctx.catalog("datafusion")
+            .unwrap()
+            .register_schema("public", Arc::new(olap))
+            .unwrap();
+
+        let sql = "SELECT COUNT(*) FROM events";
+        let df = ctx.sql(sql).await.unwrap();
+        let plan = df.create_physical_plan().await.unwrap();
+
+        // A writer batch lands after the plan captured its validity: one new hot
+        // row and the sealed row it supersedes. The plan keeps the generation it
+        // was admitted with, so it sees exactly one row.
+        hot.append(hot_batch(&schema), 1).unwrap();
+        let mut invalidations = std::collections::HashMap::new();
+        invalidations.insert(metadata.id.clone(), RoaringBitmap::from_iter([0]));
+        invalidate_rows(&bitmaps, "events", &invalidations).unwrap();
+
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let count = batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0)
+            })
+            .sum::<i64>();
+        assert_eq!(count, 1, "the plan must not see the later live mutable row");
+    }
+}
