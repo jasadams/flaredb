@@ -356,22 +356,24 @@ pub struct IngestionRuntime {
 /// [`native_queue_settings`], in KiB.
 const NATIVE_QUEUE_KIB: usize = 256;
 
-/// Heap bytes librdkafka holds per queued message beyond its value: the
-/// message's op struct and small keys and headers. Measured by the FLA-214
-/// review at about 1 KiB. librdkafka's byte limit counts values only, so this
-/// is charged per message in [`native_queue_worst_case_bytes`].
+/// Heap bytes librdkafka holds per queued message beyond its value, charged
+/// as 1 KiB: the fetch op (320 B as allocated), the message's share of its
+/// response's overhead (a 512 B `rd_kafka_buf_t`, two 72 B segments and the
+/// protocol and batch headers) and its framing and key up to about 500 B. Keys
+/// are not separate allocations. librdkafka's byte limit counts values only,
+/// so this is charged per message in [`native_queue_worst_case_bytes`].
 const NATIVE_MESSAGE_OVERHEAD_BYTES: usize = 1024;
 
 /// Smallest record, framing included, the admitted figure holds for. Below it
 /// a fetch response carries more messages than the overhead charged here, and
-/// the remainder is FLA-248's: tiny values, large keys, compressed batches
+/// the remainder is FLA-248's: records under 300 B, large keys, compressed batches
 /// (decompressed after the broker's limit) and a producer batch larger than
 /// the fetch limit, which the broker returns whole.
 const NATIVE_RECORD_FLOOR_BYTES: usize = 300;
 
 /// Most messages queued before librdkafka stops fetching
 /// (`queued.min.messages`). The byte limit below is reached first by records
-/// of about 700 B or more, so this cap binds for smaller ones.
+/// of about 590 B or more (47,000 / 80), so this cap binds for smaller ones.
 const NATIVE_QUEUE_MAX_MESSAGES: usize = 80;
 
 /// Largest fetch response for one partition, in bytes. A message larger than
@@ -403,8 +405,8 @@ const NATIVE_FETCH_BACKOFF_MS: &str = "1";
 ///
 /// For records of at least [`NATIVE_RECORD_FLOOR_BYTES`] what the queue can
 /// hold is [`native_queue_worst_case_bytes`], within the admitted
-/// [`NATIVE_QUEUE_KIB`]. Not bounded by any consumer setting (FLA-248): tiny
-/// values, large keys, compressed batches and a producer batch larger than the
+/// [`NATIVE_QUEUE_KIB`]. Not bounded by any consumer setting (FLA-248): records
+/// under 300 B, large keys, compressed batches and a producer batch larger than the
 /// fetch limit.
 fn native_queue_settings() -> [(&'static str, String); 6] {
     let fetch_bytes = NATIVE_FETCH_BYTES.to_string();
@@ -423,7 +425,7 @@ fn native_queue_settings() -> [(&'static str, String); 6] {
 }
 
 /// What a partition's queue holds at the record floor: queued value bytes, the
-/// overhead of the queued messages and of a full response, the response, and
+/// 1 KiB overhead of each queued message and of each message of a full response, the response, and
 /// one partly consumed response buffer pinned by its queued messages.
 #[cfg(test)]
 const fn native_queue_worst_case_bytes() -> usize {
@@ -2458,8 +2460,9 @@ mod tests {
             worst_case <= NATIVE_QUEUE_KIB * 1024,
             "queue worst case {worst_case} B exceeds the admitted {NATIVE_QUEUE_KIB} KiB"
         );
-        // The count cap is finite and does not throttle: it stays above what
-        // one response delivers, so a refetch is always in flight.
+        // The count cap is a real bound, and more than a quarter of the
+        // messages one response carries at the floor, so it is not so small
+        // that it starves the lane.
         assert!(number("queued.min.messages") > response_messages / 4);
         assert_eq!(number("fetch.max.bytes"), number("fetch.message.max.bytes"));
         assert!(
@@ -2467,8 +2470,8 @@ mod tests {
             "librdkafka rejects fetch.max.bytes below message.max.bytes"
         );
         // Fetching again must not wait out librdkafka's 1000 ms default once the
-        // queue has hit its limit, and must not wake the fetch thread hundreds
-        // of times a second while a queue sits full.
+        // queue has hit its limit, and must wake the fetch thread no more than
+        // about 1000 times a second per full queue.
         assert!((1..=2).contains(&number("fetch.queue.backoff.ms")));
         // The settings are accepted by librdkafka.
         let mut client = ClientConfig::new();

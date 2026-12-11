@@ -43,7 +43,7 @@ against a 21 GB log, and the ratio is the result. Before, the process was idle 7
 time. After, it uses one full core, the limit for a single partition (one lane decodes and
 appends): the benchmark is CPU-bound.
 
-Timing: the run starts when `/health` first answers and ends when the partition's
+Timing: the run starts when the partition's `latest_offset` first appears in `/health` (the first record) and ends when the partition's
 `latest_offset` reaches the last record, polled every 0.05 s plus the cost of one `curl`
 (about 0.1 s in all, under 1% of a 12 s run).
 
@@ -52,7 +52,7 @@ queues sit full and unpaused while the lane serves one, ran 30 s at 104% of one 
 ingested about 890,000 rows in 38 s, 44 us of CPU per row against 40 us for one table: the 1 ms
 backoff adds no measurable CPU.
 
-With the first (5 ms backoff, 48-message) settings the lane still ran dry about 15% of the time
+With the intermediate (160-message, 5 ms backoff) settings the lane still ran dry about 15% of the time
 (about 60 empty-queue sleeps per second, 0.7-0.8 s of every 5 s) and the real topic reached only
 74% of a core. The 1 ms backoff and the 80-message queue brought the empty-queue sleeps to
 100-150 per 5 s.
@@ -87,14 +87,14 @@ an empty queue, so every fetch cycle left the ingest task idle.
 `native_queue_settings` (`src/ingestion/task.rs`) sets `fetch.queue.backoff.ms=1`, a queue of at
 most 80 messages and 47,000 value bytes, and 24 KiB fetch responses. For records of 300 B or more
 a partition's librdkafka queue then holds at most 47,000 value bytes, plus 80 queued messages and
-one response of up to 82 messages at about 1 KiB of overhead each (the op struct and small keys;
-librdkafka counts only value bytes against its byte limit, and the 1 KiB is the review's
-measurement), plus the response and one partly consumed response buffer that stays pinned by its
+one response of up to 82 messages at 1 KiB of overhead each (the 320 B fetch op, the message's share of its response's
+buffer and headers, and its framing and key up to about 500 B; librdkafka counts only value bytes
+against its byte limit, and the figure is the review's), plus the response and one partly consumed response buffer that stays pinned by its
 queued messages: 262,040 bytes, within the 256 KiB (262,144 bytes) the partition admits. Before, a
 1 MiB response could land in a queue admitted at 256 KiB.
 
-Not bounded by any consumer setting, the same before and after and smaller after (FLA-248 charges
-it at real size on the pool): tiny values (about 100 B), large keys, compressed batches (decompressed
+Not bounded by any consumer setting, existed before this change (the old 1 MiB fetch limit bounded them less; FLA-248 charges
+them at real size on the pool): records under 300 B, large keys, compressed batches (decompressed
 after the broker's limit) and a producer batch larger than the fetch limit, which the broker returns
 whole. A record larger than a response is still delivered whole (tested with 200 KB, 900 KB, 3 MiB
 and 9 MiB records).

@@ -2116,7 +2116,7 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
 }
 
 /// FLA-214: the native queue is a quarter-megabyte, so a single record can be
-/// many times larger than the 32 KiB fetch limit. Each one must still be delivered
+/// many times larger than the 24 KiB fetch limit. Each one must still be delivered
 /// whole, in order, with the small records around it.
 pub(super) async fn large_record_fixture() {
     const SMALL_BEFORE: usize = 200;
