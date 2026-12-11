@@ -329,6 +329,8 @@ Tickets, run one at a time in this order (most touch `task.rs`, `query_exec.rs`,
    `managed_*.rs` and their flags.
 10. FLA-246: remove the numbered fail-points and move the `*_acceptance.rs` test modules
     out of `src/`, keeping every durability case as a default-run test under `tests/`.
+11. FLA-247: count Parquet decode memory in the pool so FlareDB stays inside its container by
+    default (after FLA-244).
 12. FLA-248 (after FLA-244): charge at real size on the pool the native Kafka memory consumer
     settings cannot bound: records under 300 B, large keys, compressed batches
     (decompressed after the broker's limit) and a producer batch larger than the fetch limit.
@@ -340,6 +342,9 @@ stays unaccounted (open decision 4).
 Done when: FLA-237's tests pass with no `#[ignore]`, FLA-244's test shows ingestion memory
 stays within the configured pool under load, and none of the deleted modules remain.
 
+FLA-200 baseline ([`benchmarks/baselines/2026-12-back-to-basics.md`](../../benchmarks/baselines/2026-12-back-to-basics.md)):
+Done when also checks ingest throughput (about 120k rows per minute per table at about 4% CPU) and that macOS needs no explicit memory flags. FLA-202 found that Q46 repeated under a 6 GiB container limit crashed FlareDB because the decoded-column LRU cache thrashed (about 6.3 GB decoded per run against a 3 GiB pool) and process memory grew 2867, 4635, 4979, 5190 and 5429 MB over five runs; FLA-202 fixed the churn (its PR records the post-fix run), and the remaining out-of-pool decode memory of about 1.5 GB is FLA-247.
+
 ### Phase 4: One query path
 
 - Merge `SegmentTable` and `MutableTableProvider` into one provider over `TableSnapshot`.
@@ -349,6 +354,8 @@ stays within the configured pool under load, and none of the deleted modules rem
 
 Done when: every `assert_uses_index` case passes, the benchmark is within noise of the
 Phase 0 baseline or better, and `query_exec.rs` no longer exists in its current form.
+
+FLA-200 baseline: Done when also checks Q35 and Q36 (tenant event list, about 9.1 s) and the other DataFusion-scan queries (Q12, Q16, Q20, Q24, Q30, Q31, Q33, Q37 to Q41, Q46, Q47 and Q48) against it.
 
 ### Phase 5: Maintenance and crates
 

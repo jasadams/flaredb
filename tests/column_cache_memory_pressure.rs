@@ -9,6 +9,11 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
 use rust_olap::column_cache::DecodedColumnCache;
 
+fn estimate() -> std::collections::HashMap<usize, usize> {
+    // What one decoded batch charges the pool.
+    std::collections::HashMap::from([(0, allocation_bytes())])
+}
+
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
         "value",
@@ -52,7 +57,9 @@ fn allocation_bytes() -> usize {
 
 async fn fill(cache: &DecodedColumnCache, key: &str) -> Vec<RecordBatch> {
     cache
-        .get_or_load(key, schema(), &[0], |_| async { Ok(vec![batch()]) })
+        .get_or_load(key, schema(), &[0], &estimate(), |_| async {
+            Ok(vec![batch()])
+        })
         .await
         .unwrap()
 }
@@ -130,7 +137,9 @@ async fn operator_reservations_and_fills_compete_for_the_same_limit() {
     let reservation = query(&pool);
     reservation.try_grow(limit).unwrap();
     let failed = cache
-        .get_or_load("blocked", schema(), &[0], |_| async { Ok(vec![batch()]) })
+        .get_or_load("blocked", schema(), &[0], &estimate(), |_| async {
+            Ok(vec![batch()])
+        })
         .await;
     assert!(failed.is_err());
     assert_eq!(pool.reserved(), limit);
@@ -163,7 +172,9 @@ async fn simultaneous_operator_growth_and_fill_cannot_overcommit() {
         tokio::spawn(async move {
             barrier.wait().await;
             cache
-                .get_or_load("racing", schema(), &[0], |_| async { Ok(vec![batch()]) })
+                .get_or_load("racing", schema(), &[0], &estimate(), |_| async {
+                    Ok(vec![batch()])
+                })
                 .await
         })
     };
@@ -193,7 +204,9 @@ async fn concurrent_distinct_file_fills_obey_the_shared_limit() {
         tokio::spawn(async move {
             barrier.wait().await;
             cache
-                .get_or_load("first", schema(), &[0], |_| async { Ok(vec![batch()]) })
+                .get_or_load("first", schema(), &[0], &estimate(), |_| async {
+                    Ok(vec![batch()])
+                })
                 .await
         })
     };
@@ -202,7 +215,9 @@ async fn concurrent_distinct_file_fills_obey_the_shared_limit() {
         tokio::spawn(async move {
             barrier.wait().await;
             cache
-                .get_or_load("second", schema(), &[0], |_| async { Ok(vec![batch()]) })
+                .get_or_load("second", schema(), &[0], &estimate(), |_| async {
+                    Ok(vec![batch()])
+                })
                 .await
         })
     };
@@ -232,7 +247,7 @@ async fn cancelled_loader_releases_claimed_buffers_and_allows_retry() {
         let started = Arc::clone(&started);
         tokio::spawn(async move {
             cache
-                .get_or_load("cancelled", schema(), &[0], |_| async {
+                .get_or_load("cancelled", schema(), &[0], &estimate(), |_| async {
                     let charged = cache.claim_batch(batch())?;
                     started.notify_one();
                     futures::future::pending::<()>().await;
@@ -257,7 +272,7 @@ async fn failed_loader_releases_claimed_buffers_and_allows_retry() {
     let limit = allocation_bytes();
     let (pool, cache) = cache(limit);
     let result = cache
-        .get_or_load("error", schema(), &[0], |_| async {
+        .get_or_load("error", schema(), &[0], &estimate(), |_| async {
             let _charged = cache.claim_batch(batch())?;
             Err(datafusion::common::DataFusionError::Execution(
                 "injected storage read failure".into(),

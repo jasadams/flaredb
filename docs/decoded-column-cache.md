@@ -6,6 +6,34 @@ memory. When a query reservation needs space, the pool evicts least-recently-use
 cached columns before returning an allocation error that can trigger operator
 spilling. Operators keep their existing fair spill allocation policy.
 
+A fill that fits in free retention budget and free pool memory is admitted. A fill that
+does not fit is admitted only if its columns have been accessed more often than the least
+recently used entries it would displace; those entries are then evicted before decoding.
+Entries a running query still holds are never displaced, because that frees no pool memory.
+Otherwise the fill is refused before any decoding and the scan streams the file uncached.
+The size of a fill is taken from the file's own Parquet footer, which the scan already
+holds (the metadata cache or a preloaded footer; for a remote object the identity the scan
+verified, so no extra request), plus one validity bit per row. Booleans take one bit per row
+and fixed-width columns their exact width. A variable-width column takes its uncompressed
+column-chunk bytes (the value plus a 4-byte length per row, close to the Arrow data plus
+offsets) and at least 4 bytes per row; a dictionary-encoded chunk, whose pages hold only the
+dictionary and indices, takes at least its row count times (4 plus the mean length of the
+chunk's minimum and maximum). Chunks without statistics, mixed encodings, view types and
+nested types stay approximate. Whenever a decode finishes, including one the pool refused
+part way, the cache records each column's real decoded size and uses it instead of the
+estimate. A refused decode runs on to its end, retaining nothing, only when some size of the
+fill was still an estimate; if every size was already measured it stops at the first
+refusal. Measured sizes are kept in their own table, which does not decay with the access
+counts and is bounded (the least recently measured is forgotten), so a wrong estimate costs
+at most one decode per column while its measured size is held. An admitted fill holds its
+room until its columns are stored, and the room shrinks as each column is stored; a fill
+that fails or is cancelled returns all of it. The part of a grant a fill has already charged
+to the pool is counted once. Concurrent fills never share free space, and a column that
+turns out larger than estimated can only take room that was not granted to another fill. Access counts include misses, are kept for columns that are not cached, and are
+halved periodically so old popularity decays. A scan larger than the cache therefore keeps
+a stable subset instead of decoding and discarding the whole table on every run, and a
+newly hot table displaces entries nobody reads any more.
+
 Caching is enabled by default. `--column-cache-size auto` (also
 `FLAREDB_COLUMN_CACHE_SIZE=auto`) sets the retention ceiling to the shared
 memory limit. Cached data borrows otherwise unused managed memory; query
@@ -34,7 +62,7 @@ The writer engine installs the memory policy. Legacy local
 aggregation contexts inherit the worker runtime or the shared pool; they do not
 create an independent query-memory budget.
 
-Storage owns immutable data identity, buffer accounting and LRU retirement. The
+Storage owns immutable data identity, buffer accounting and the admission and eviction policy above. The
 worker-local memory policy arbitrates reservations; DataFusion operators own
 local execution and spilling. Cluster scheduling and network exchanges do not
 belong to either layer.

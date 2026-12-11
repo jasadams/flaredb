@@ -557,11 +557,17 @@ impl CachedScan {
         } else {
             let scan = Arc::clone(&self);
             let raw_file = file.clone();
+            let estimates = self.decoded_estimates(&file).await?;
             let batches = self
                 .cache
-                .get_or_load_at(&location, &key, schema, &self.projection, |missing| {
-                    scan.load_missing(raw_file, missing)
-                })
+                .get_or_load_at(
+                    &location,
+                    &key,
+                    schema,
+                    &self.projection,
+                    &estimates,
+                    |missing| scan.load_missing(raw_file, key.clone(), missing),
+                )
                 .await?;
             let rows = batches.iter().map(RecordBatch::num_rows).sum();
             // The execution stream holds only the file identity and row count.
@@ -636,6 +642,106 @@ impl CachedScan {
         ))
     }
 
+    /// Expected decoded size in bytes of each projected column, from the file's
+    /// own Parquet metadata, so that cache admission knows the size of a fill
+    /// before decoding it. The footer comes from the scan's own reader factory
+    /// (the metadata cache or a preloaded footer), so this adds no read there.
+    ///
+    /// Booleans and fixed-width columns are exact (plus validity). Variable
+    /// width columns use the uncompressed column-chunk bytes (value plus a
+    /// 4-byte length per row, which matches the Arrow data plus offsets); a
+    /// dictionary-encoded chunk is sized from its row count and the mean length
+    /// of its minimum and maximum, because its pages hold only the dictionary
+    /// and indices. Chunks without statistics, mixed encodings and nested types
+    /// remain approximate. A decoded size measured by the cache replaces the
+    /// estimate for that column.
+    async fn decoded_estimates(
+        &self,
+        file: &PartitionedFile,
+    ) -> Result<std::collections::HashMap<usize, usize>> {
+        let parquet = self.source.downcast_ref::<ParquetSource>().ok_or_else(|| {
+            DataFusionError::Execution("decoded cache requires a Parquet source".into())
+        })?;
+        let factory = self.reader_factory(parquet, file);
+        let mut reader = factory.create_reader(
+            self.partition,
+            file.clone(),
+            None,
+            &ExecutionPlanMetricsSet::new(),
+        )?;
+        let metadata = reader
+            .get_metadata(None)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let descriptor = metadata.file_metadata().schema_descr();
+        let schema = self.source.table_schema().table_schema();
+        let mut rows = 0usize;
+        for group in metadata.row_groups() {
+            rows += to_usize(group.num_rows())?;
+        }
+        let mut estimates = std::collections::HashMap::new();
+        for &index in &self.projection {
+            let field = schema.field(index);
+            let root = descriptor
+                .root_schema()
+                .get_fields()
+                .iter()
+                .position(|root| root.name() == field.name())
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "column {} is not in the Parquet file schema",
+                        field.name()
+                    ))
+                })?;
+            let mut chunk_bytes = 0usize;
+            for group in metadata.row_groups() {
+                let group_rows = to_usize(group.num_rows())?;
+                for (leaf, column) in group.columns().iter().enumerate() {
+                    if descriptor.get_column_root_idx(leaf) == root {
+                        chunk_bytes += chunk_decoded_bytes(column, group_rows)?;
+                    }
+                }
+            }
+            estimates.insert(
+                index,
+                decoded_estimate(field.data_type(), rows, chunk_bytes),
+            );
+        }
+        Ok(estimates)
+    }
+
+    /// The reader factory for `file`. A remote object with a metadata cache
+    /// gets the cache-backed factory bound to the identity `file_identity` has
+    /// just verified, so reading its footer repeats no HEAD; anything else
+    /// uses the source's own factory (an Iceberg preloaded footer, or the
+    /// local metadata cache), and a plain reader only when it has none.
+    fn reader_factory(
+        &self,
+        parquet: &ParquetSource,
+        file: &PartitionedFile,
+    ) -> Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> {
+        if !self.store_authority.starts_with("file:")
+            && let Some(cache) = self.metadata_cache.as_ref()
+        {
+            return Arc::new(
+                crate::parquet_metadata_cache::CachedParquetFileReaderFactory::new_versioned(
+                    Arc::clone(cache),
+                    Arc::clone(&self.store),
+                    self.store_authority.clone(),
+                )
+                .with_verified_metadata(file.object_meta.clone()),
+            );
+        }
+        parquet.parquet_file_reader_factory().map_or_else(
+            || {
+                Arc::new(DefaultParquetFileReaderFactory::new(Arc::clone(
+                    &self.store,
+                )))
+            },
+            Arc::clone,
+        )
+    }
+
     fn raw_source(&self, missing: &[usize], file: &PartitionedFile) -> Result<Arc<dyn FileSource>> {
         let position_by_index: std::collections::HashMap<_, _> = self
             .projection
@@ -667,20 +773,7 @@ impl CachedScan {
         let parquet = raw_source.downcast_ref::<ParquetSource>().ok_or_else(|| {
             DataFusionError::Execution("decoded cache requires a Parquet source".into())
         })?;
-        let factory: Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> =
-            match self.metadata_cache.as_ref() {
-                Some(cache) => Arc::new(
-                    crate::parquet_metadata_cache::CachedParquetFileReaderFactory::new_versioned(
-                        Arc::clone(cache),
-                        Arc::clone(&self.store),
-                        self.store_authority.clone(),
-                    )
-                    .with_verified_metadata(file.object_meta.clone()),
-                ),
-                None => Arc::new(DefaultParquetFileReaderFactory::new(Arc::clone(
-                    &self.store,
-                ))),
-            };
+        let factory = self.reader_factory(parquet, file);
         Ok(Arc::new(
             parquet.clone().with_parquet_file_reader_factory(factory),
         ))
@@ -711,6 +804,7 @@ impl CachedScan {
     async fn load_missing(
         self: Arc<Self>,
         file: PartitionedFile,
+        key: String,
         missing: Vec<usize>,
     ) -> Result<Vec<RecordBatch>> {
         let raw_source = self.raw_source(&missing, &file)?;
@@ -721,8 +815,82 @@ impl CachedScan {
         raw_config.preserve_order = true;
         let morselizer =
             raw_source.create_morselizer(Arc::clone(&self.store), &raw_config, self.partition)?;
-        collect_ordered_morsels(morselizer.plan_file(file)?, Some(&self.cache)).await
+        // The rest of a refused decode is worth running only to learn sizes
+        // that no earlier decode has measured.
+        let collector = FillCollector::new(
+            &self.cache,
+            &key,
+            &missing,
+            missing
+                .iter()
+                .any(|&index| !self.cache.is_measured(&key, index)),
+        );
+        collect_ordered_morsels(morselizer.plan_file(file)?, Some(collector)).await
     }
+}
+
+/// Bytes of a 32-bit offset (or Parquet length prefix) per variable-width value.
+const OFFSET_BYTES: usize = 4;
+/// Bytes of one `Utf8View`/`BinaryView` view.
+const VIEW_BYTES: usize = 16;
+
+fn to_usize(value: i64) -> Result<usize> {
+    usize::try_from(value).map_err(|error| DataFusionError::External(Box::new(error)))
+}
+
+/// Bytes one column chunk is expected to take once decoded, for a variable-width
+/// column: its uncompressed bytes, or for a dictionary-encoded chunk with
+/// statistics at least `rows * (4 + mean of the min and max length)`.
+fn chunk_decoded_bytes(
+    column: &parquet::file::metadata::ColumnChunkMetaData,
+    rows: usize,
+) -> Result<usize> {
+    use parquet::basic::Encoding;
+
+    let uncompressed = to_usize(column.uncompressed_size())?;
+    let dictionary = column.encodings().any(|encoding| {
+        matches!(
+            encoding,
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+        )
+    });
+    let lengths = column
+        .statistics()
+        .and_then(|stats| Some((stats.min_bytes_opt()?.len(), stats.max_bytes_opt()?.len())));
+    Ok(match lengths {
+        Some((min, max)) if dictionary => {
+            uncompressed.max(rows.saturating_mul(OFFSET_BYTES + (min + max).div_ceil(2)))
+        }
+        _ => uncompressed,
+    })
+}
+
+/// Expected decoded Arrow size of a column of `rows` rows whose chunks sum to
+/// `chunk_bytes` (see `chunk_decoded_bytes`), including the validity bitmap.
+fn decoded_estimate(
+    data_type: &datafusion::arrow::datatypes::DataType,
+    rows: usize,
+    chunk_bytes: usize,
+) -> usize {
+    use datafusion::arrow::datatypes::DataType;
+
+    let values = match data_type {
+        DataType::Boolean => rows.div_ceil(8),
+        DataType::Utf8 | DataType::Binary => chunk_bytes.max(rows.saturating_mul(OFFSET_BYTES)),
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            chunk_bytes.max(rows.saturating_mul(OFFSET_BYTES)) + rows.saturating_mul(OFFSET_BYTES)
+        }
+        // 16-byte views plus the string bytes (chunk bytes less the lengths).
+        DataType::Utf8View | DataType::BinaryView => {
+            rows.saturating_mul(VIEW_BYTES)
+                + chunk_bytes.saturating_sub(rows.saturating_mul(OFFSET_BYTES))
+        }
+        other => other.primitive_width().map_or_else(
+            || chunk_bytes.max(rows.saturating_mul(OFFSET_BYTES)),
+            |width| rows.saturating_mul(width),
+        ),
+    };
+    values + rows.div_ceil(8)
 }
 
 enum StreamWork {
@@ -776,15 +944,92 @@ enum OrderedWork {
     Pending(PendingMorselPlanner),
 }
 
+/// Collects the batches of one cache fill and claims them for the pool.
+///
+/// When the pool refuses a batch the fill cannot be kept. If the fill's sizes
+/// were only estimated (`keep_measuring`) the decode still runs to its end,
+/// retaining nothing, so every column's real decoded size is recorded and the
+/// next admission need not guess it. If every size was already measured there
+/// is nothing to learn and the first refusal ends the decode.
+struct FillCollector<'a> {
+    cache: &'a DecodedColumnCache,
+    file_key: &'a str,
+    missing: &'a [usize],
+    keep_measuring: bool,
+    batches: Vec<RecordBatch>,
+    refused: Option<DataFusionError>,
+    rows: usize,
+    column_bytes: Vec<usize>,
+}
+
+impl<'a> FillCollector<'a> {
+    fn new(
+        cache: &'a DecodedColumnCache,
+        file_key: &'a str,
+        missing: &'a [usize],
+        keep_measuring: bool,
+    ) -> Self {
+        Self {
+            cache,
+            file_key,
+            missing,
+            keep_measuring,
+            batches: Vec::new(),
+            refused: None,
+            rows: 0,
+            column_bytes: vec![0; missing.len()],
+        }
+    }
+
+    /// Take one decoded batch. An error ends the decode.
+    fn push(&mut self, batch: RecordBatch) -> Result<()> {
+        self.rows += batch.num_rows();
+        for (size, column) in self.column_bytes.iter_mut().zip(batch.columns()) {
+            *size += column.get_array_memory_size();
+        }
+        if self.refused.is_some() {
+            return Ok(());
+        }
+        match self.cache.claim_fill_batch(self.file_key, batch) {
+            Ok(batch) => self.batches.push(batch),
+            Err(error) if is_cache_admission_denied(&error) && self.keep_measuring => {
+                // Release the charge first: for an instant the pool then looks
+                // fuller than it is, which can only under-admit.
+                self.cache.forget_charge(self.file_key);
+                self.batches.clear();
+                self.refused = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// The claimed batches, or the refusal after recording what was measured.
+    fn finish(self) -> Result<Vec<RecordBatch>> {
+        if let Some(error) = self.refused {
+            let measured: Vec<_> = self
+                .missing
+                .iter()
+                .copied()
+                .zip(self.column_bytes)
+                .collect();
+            self.cache
+                .record_decode_sizes(self.file_key, self.rows, &measured)?;
+            return Err(error);
+        }
+        Ok(self.batches)
+    }
+}
+
 /// Drive the raw reader in its documented logical order: emitted morsels,
 /// then ready child planners, then its pending continuation. This collector is
 /// exclusively for complete physical column fills, never predicate scans.
 async fn collect_ordered_morsels(
     planner: Box<dyn MorselPlanner>,
-    cache: Option<&DecodedColumnCache>,
+    mut fill: Option<FillCollector<'_>>,
 ) -> Result<Vec<RecordBatch>> {
     let mut work = vec![OrderedWork::Ready(planner)];
-    let mut batches = Vec::new();
+    let mut collected = Vec::new();
     while let Some(next) = work.pop() {
         let planner = match next {
             OrderedWork::Ready(planner) => planner,
@@ -805,15 +1050,14 @@ async fn collect_ordered_morsels(
         for morsel in plan.take_morsels() {
             let mut stream = morsel.into_stream();
             while let Some(batch) = stream.try_next().await? {
-                let batch = match cache {
-                    Some(cache) => cache.claim_batch(batch)?,
-                    None => batch,
-                };
-                batches.push(batch);
+                match fill.as_mut() {
+                    Some(fill) => fill.push(batch)?,
+                    None => collected.push(batch),
+                }
             }
         }
     }
-    Ok(batches)
+    fill.map_or_else(|| Ok(collected), FillCollector::finish)
 }
 
 #[cfg(test)]
@@ -822,6 +1066,134 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::execution::object_store::ObjectStoreUrl;
+
+    fn int_batch(rows: usize) -> RecordBatch {
+        use datafusion::arrow::array::Int64Array;
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from_iter_values(
+                (0..rows).map(|row| i64::try_from(row).unwrap()),
+            ))],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_refused_fill_releases_what_it_charged_to_the_pool() {
+        use crate::cache_memory_pool::SharedCacheMemoryPool;
+        use std::collections::HashMap;
+        use std::num::NonZeroUsize;
+
+        // The pool takes one 100-row batch (about 800 bytes) but not two.
+        let pool = Arc::new(SharedCacheMemoryPool::new(1000));
+        let cache = DecodedColumnCache::with_memory_pool(1 << 20, pool, NonZeroUsize::MIN);
+        let _grant = cache
+            .admit("fill", &[0], &HashMap::from([(0, 800)]))
+            .unwrap();
+        let mut collector = FillCollector::new(&cache, "fill", &[0], true);
+        collector.push(int_batch(100)).unwrap();
+        assert!(
+            cache.fill_charge("fill").unwrap() >= 800,
+            "the claimed batch is charged to the fill"
+        );
+        collector.push(int_batch(100)).unwrap();
+        assert_eq!(
+            cache.fill_charge("fill"),
+            Some(0),
+            "once the pool refuses, the fill has nothing charged"
+        );
+        assert!(collector.finish().is_err());
+    }
+
+    #[test]
+    fn refused_fill_with_measured_sizes_stops_at_the_first_refusal() {
+        use crate::cache_memory_pool::SharedCacheMemoryPool;
+        use std::num::NonZeroUsize;
+
+        let pool = Arc::new(SharedCacheMemoryPool::new(16));
+        let cache = DecodedColumnCache::with_memory_pool(1 << 20, pool, NonZeroUsize::MIN);
+        // Every size was measured by an earlier decode: nothing left to learn.
+        let mut measured = FillCollector::new(&cache, "measured", &[0], false);
+        let error = measured.push(int_batch(100)).unwrap_err();
+        assert!(is_cache_admission_denied(&error));
+        assert!(!cache.is_measured("measured", 0));
+
+        // A size that was only estimated is learned by decoding on to the end.
+        let mut estimated = FillCollector::new(&cache, "estimated", &[0], true);
+        estimated.push(int_batch(100)).unwrap();
+        estimated.push(int_batch(50)).unwrap();
+        let error = estimated.finish().unwrap_err();
+        assert!(is_cache_admission_denied(&error));
+        assert!(cache.is_measured("estimated", 0));
+        assert_eq!(cache.stats().decoded_rows, 150);
+    }
+
+    #[test]
+    fn footer_estimates_track_the_decoded_size_of_booleans_and_dictionary_strings() {
+        use datafusion::arrow::array::{BooleanArray, Int64Array, StringArray};
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        const ROWS: usize = 20_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Boolean, false),
+            Field::new("n", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(BooleanArray::from_iter(
+                    (0..ROWS).map(|row| Some(row % 3 == 0)),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..ROWS).map(|row| i64::try_from(row).unwrap()),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|row| format!("{:0>40}", row % 5)),
+                )),
+            ],
+        )
+        .unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let bytes = bytes::Bytes::from(file);
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        let metadata = Arc::clone(reader.metadata());
+        let mut decoded = [0usize; 3];
+        for batch in reader.build().unwrap() {
+            for (size, column) in decoded.iter_mut().zip(batch.unwrap().columns()) {
+                *size += column.get_array_memory_size();
+            }
+        }
+        for (index, field) in schema.fields().iter().enumerate() {
+            let mut chunk_bytes = 0;
+            for group in metadata.row_groups() {
+                chunk_bytes += chunk_decoded_bytes(
+                    group.column(index),
+                    usize::try_from(group.num_rows()).unwrap(),
+                )
+                .unwrap();
+            }
+            let estimate = decoded_estimate(field.data_type(), ROWS, chunk_bytes);
+            let actual = decoded[index];
+            // Within a factor of two either way, never the 32x of a 4-byte-per-row boolean.
+            assert!(
+                estimate * 2 >= actual && estimate <= actual * 2,
+                "{}: estimated {estimate}, decoded {actual}",
+                field.name()
+            );
+        }
+        assert_eq!(
+            decoded_estimate(&DataType::Boolean, 1000, 123),
+            2 * 125,
+            "a boolean is one bit per row plus one bit of validity"
+        );
+    }
 
     #[tokio::test]
     async fn sort_pushdown_preserves_reverse_row_groups_and_bypasses_cache() {

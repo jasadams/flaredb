@@ -21,6 +21,9 @@ use datafusion::execution::memory_pool::{
 
 use crate::column_cache::DecodedColumnCache;
 
+/// Consumer name of the reservations that hold decoded column buffers.
+const CACHE_FILL_CONSUMER: &str = "decoded-column-buffers";
+
 /// Retains spill fairness and consumer diagnostics while enforcing the total
 /// across both spillable query reservations and unspillable decoded buffers.
 #[derive(Debug)]
@@ -51,6 +54,12 @@ impl SharedCacheMemoryPool {
         self.limit
     }
 
+    /// Memory the pool can still grant without reclaiming anything.
+    #[must_use]
+    pub fn free_bytes(&self) -> usize {
+        self.limit.saturating_sub(self.reserved())
+    }
+
     #[must_use]
     pub fn peak_reserved_bytes(&self) -> usize {
         self.peak.load(Ordering::Relaxed)
@@ -76,7 +85,7 @@ impl SharedCacheMemoryPool {
     /// claims share existing reservations, including slices and nested arrays.
     ///
     /// # Errors
-    /// Returns an admission error if decoded buffers cannot fit after eviction,
+    /// Returns an admission error if the decoded buffers do not fit in free pool memory,
     /// or an Arrow error if reconstructing the unchanged data layout fails.
     pub fn claim_batch(self: &Arc<Self>, batch: RecordBatch) -> Result<RecordBatch> {
         let columns = batch
@@ -198,7 +207,7 @@ impl SharedCacheMemoryPool {
 
     fn reserve_buffer(self: &Arc<Self>, key: usize, buffer: &Buffer) -> Result<Arc<BufferLease>> {
         let pool: Arc<dyn MemoryPool> = Arc::clone(self) as Arc<dyn MemoryPool>;
-        let reservation = MemoryConsumer::new("decoded-column-buffers").register(&pool);
+        let reservation = MemoryConsumer::new(CACHE_FILL_CONSUMER).register(&pool);
         reservation
             .try_grow(buffer.capacity().max(buffer.len()))
             .map_err(|error| DataFusionError::External(Box::new(CacheAdmissionDenied(error))))?;
@@ -290,7 +299,11 @@ impl MemoryPool for SharedCacheMemoryPool {
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    if !self.reclaim_one() {
+                    // Admission already made room for a cache fill by evicting
+                    // less popular entries (see `DecodedColumnCache::admit`). A
+                    // fill that still does not fit is denied rather than
+                    // evicting more: only query operators reclaim on demand.
+                    if reservation.consumer().name() == CACHE_FILL_CONSUMER || !self.reclaim_one() {
                         return Err(error);
                     }
                 }
@@ -351,6 +364,13 @@ impl AsRef<[u8]> for BufferOwner {
     fn as_ref(&self) -> &[u8] {
         self.buffer.as_slice()
     }
+}
+
+/// The error for a cache fill that must stream uncached instead.
+pub(crate) fn admission_denied(reason: impl Into<String>) -> DataFusionError {
+    DataFusionError::External(Box::new(CacheAdmissionDenied(
+        DataFusionError::ResourcesExhausted(reason.into()),
+    )))
 }
 
 /// A cache-fill admission failure, distinguishable from errors in the reader.

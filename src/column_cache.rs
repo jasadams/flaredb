@@ -8,8 +8,15 @@
 //! entire file in physical row order. Filters, validity and limits belong AFTER
 //! this cache. The retention cap is separate from the shared memory pool: buffer
 //! reservations survive eviction until the final Arrow reference is released.
+//!
+//! A fill that does not fit in free budget and free pool memory is admitted
+//! only if its columns have been accessed more often than the least recently
+//! used entries it would displace (frequency-based admission, as in `TinyLFU`);
+//! otherwise it is refused before any decoding and the caller streams the file
+//! uncached. A scan larger than the cache therefore keeps a stable subset
+//! instead of decoding and discarding the whole table on every run.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Weak};
@@ -22,12 +29,70 @@ use crate::cache_memory_pool::SharedCacheMemoryPool;
 
 type ColumnKey = (String, usize);
 
+/// Counts are halved every `DECAY_ACCESSES_PER_ENTRY * max(entries,
+/// MIN_DECAY_ENTRIES)` accesses, so that old popularity decays and the access
+/// table holds only the keys seen in the last two windows.
+const DECAY_ACCESSES_PER_ENTRY: usize = 10;
+const MIN_DECAY_ENTRIES: usize = 64;
+
+/// Decoded sizes measured by finished decodes. They do not decay with the
+/// access counts (a column read rarely is not measured again each cycle) but
+/// are bounded: the least recently measured is forgotten beyond
+/// `DECAY_ACCESSES_PER_ENTRY * max(entries, MIN_DECAY_ENTRIES)` keys.
+#[derive(Debug, Default)]
+struct Measured {
+    sizes: HashMap<ColumnKey, (usize, u64)>,
+    order: BTreeMap<u64, ColumnKey>,
+    tick: u64,
+}
+
+impl Measured {
+    fn get(&self, key: &ColumnKey) -> Option<usize> {
+        self.sizes.get(key).map(|(bytes, _)| *bytes)
+    }
+
+    fn record(&mut self, key: ColumnKey, bytes: usize, capacity: usize) {
+        if let Some((_, tick)) = self.sizes.remove(&key) {
+            self.order.remove(&tick);
+        }
+        self.tick += 1;
+        self.order.insert(self.tick, key.clone());
+        self.sizes.insert(key, (bytes, self.tick));
+        while self.sizes.len() > capacity {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.sizes.remove(&oldest);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Column {
     arrays: Vec<ArrayRef>,
     row_ends: Vec<usize>,
     rows: usize,
     bytes: usize,
+}
+
+impl Column {
+    /// True while a running query still holds one of the column's buffers, so
+    /// evicting the entry would not free any pool memory.
+    fn is_pinned(&self) -> bool {
+        fn data_pinned(data: &datafusion::arrow::array::ArrayData) -> bool {
+            // `to_data` took one reference of its own, so the cache alone is two.
+            data.buffers()
+                .iter()
+                .any(|buffer| buffer.strong_count() > 2)
+                || data
+                    .nulls()
+                    .is_some_and(|nulls| nulls.buffer().strong_count() > 2)
+                || data.child_data().iter().any(data_pinned)
+        }
+        self.arrays
+            .iter()
+            .any(|array| data_pinned(&array.to_data()))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -43,12 +108,28 @@ pub struct ColumnCacheStats {
     pub decoded_bytes: u64,
 }
 
+/// What one fill in flight was granted and has used.
+#[derive(Debug, Default, Clone, Copy)]
+struct FillAccount {
+    /// Room granted and not yet stored.
+    remaining: usize,
+    /// Bytes this fill has charged to the shared pool, so already out of the
+    /// pool's own free figure, and not yet stored.
+    charged: usize,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     columns: HashMap<ColumnKey, Arc<Column>>,
     lru: BTreeSet<(u64, ColumnKey)>,
     access_ticks: HashMap<ColumnKey, u64>,
     tick: u64,
+    /// Decayed access counts by column, including columns not resident.
+    seen: HashMap<ColumnKey, u32>,
+    measured: Measured,
+    accesses_since_decay: usize,
+    /// Fills in flight, by file key.
+    fills: HashMap<String, FillAccount>,
     loads: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
     files: HashMap<String, FileState>,
     locations: HashMap<String, LocationState>,
@@ -76,6 +157,81 @@ impl Inner {
         self.tick = self.tick.saturating_add(1);
         self.access_ticks.insert(key.clone(), self.tick);
         self.lru.insert((self.tick, key));
+    }
+
+    /// Count one access (hit or miss) of `key`.
+    fn record_access(&mut self, key: &ColumnKey) {
+        let count = self.seen.entry(key.clone()).or_default();
+        *count = count.saturating_add(1);
+        self.accesses_since_decay += 1;
+        if self.accesses_since_decay >= self.window() {
+            self.accesses_since_decay = 0;
+            self.seen.retain(|_, count| {
+                *count /= 2;
+                *count > 0
+            });
+        }
+    }
+
+    fn frequency_of(&self, key: &ColumnKey) -> u32 {
+        self.seen.get(key).copied().unwrap_or(0)
+    }
+
+    /// Entries after which the decaying tables turn over.
+    fn window(&self) -> usize {
+        DECAY_ACCESSES_PER_ENTRY * self.columns.len().max(MIN_DECAY_ENTRIES)
+    }
+
+    fn measured_capacity(&self) -> usize {
+        self.window()
+    }
+
+    /// Room granted to fills that have not stored it yet.
+    fn pending_total(&self) -> usize {
+        self.fills.values().map(|fill| fill.remaining).sum()
+    }
+
+    /// Room the pool still owes to fills in flight: per fill, what it was
+    /// granted beyond what it has already charged. A fill that outgrew its grant
+    /// owes nothing and must not hide another fill's grant.
+    fn pool_owed(&self) -> usize {
+        self.fills
+            .values()
+            .map(|fill| fill.remaining.saturating_sub(fill.charged))
+            .sum()
+    }
+
+    /// Evict least recently used entries of other files that are strictly
+    /// less popular than the candidate until `shortfall` bytes are freed.
+    /// Entries a running query still pins are skipped: evicting them frees no
+    /// pool memory. Nothing is evicted unless the whole shortfall can be freed.
+    fn displace(&mut self, file_key: &str, shortfall: usize, candidate: u32) -> bool {
+        let mut victims = Vec::new();
+        let mut freed = 0usize;
+        for (_, key) in &self.lru {
+            if freed >= shortfall {
+                break;
+            }
+            let Some(column) = self.columns.get(key) else {
+                continue;
+            };
+            if key.0 == file_key || column.is_pinned() {
+                continue;
+            }
+            if self.frequency_of(key) >= candidate {
+                return false;
+            }
+            freed += column.bytes;
+            victims.push(key.clone());
+        }
+        if freed < shortfall {
+            return false;
+        }
+        for key in victims {
+            self.remove_column(&key);
+            self.stats.evictions += 1;
+        }
+        true
     }
 
     fn prune_location(&mut self, location: &str) {
@@ -116,6 +272,45 @@ impl Inner {
         for index in indices {
             self.remove_column(&(key.to_owned(), index));
         }
+    }
+}
+
+/// Room granted to one fill, released as its columns are stored and, for
+/// whatever remains, when the fill ends, fails or is cancelled.
+pub(crate) struct Admission<'a> {
+    cache: &'a DecodedColumnCache,
+    file_key: String,
+}
+
+impl Admission<'_> {
+    /// Room this fill was granted and has not stored yet.
+    fn remaining(&self, inner: &Inner) -> usize {
+        inner
+            .fills
+            .get(&self.file_key)
+            .map_or(0, |fill| fill.remaining)
+    }
+
+    /// A column of `bytes` now counts in the cache's own accounting (or was
+    /// dropped): take that much out of the grant, and out of what the fill has
+    /// charged to the pool, so it is not counted twice. Runs under the cache
+    /// lock the caller already holds.
+    fn settle(&self, inner: &mut Inner, bytes: usize) {
+        if let Some(fill) = inner.fills.get_mut(&self.file_key) {
+            fill.remaining = fill.remaining.saturating_sub(bytes);
+            fill.charged = fill.charged.saturating_sub(bytes);
+        }
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut inner = self
+            .cache
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.fills.remove(&self.file_key);
     }
 }
 
@@ -304,6 +499,7 @@ impl DecodedColumnCache {
             for &index in projection {
                 let key = (file_key.to_owned(), index);
                 inner.stats.hits += 1;
+                inner.record_access(&key);
                 inner.touch(key);
             }
             ordered
@@ -336,8 +532,10 @@ impl DecodedColumnCache {
             rows = Some(column.rows);
         }
         for &index in projection {
+            let key = (file_key.to_owned(), index);
             inner.stats.hits += 1;
-            inner.touch((file_key.to_owned(), index));
+            inner.record_access(&key);
+            inner.touch(key);
         }
         drop(inner);
         Ok(rows)
@@ -455,19 +653,32 @@ impl DecodedColumnCache {
         file_key: &str,
         schema: SchemaRef,
         projection: &[usize],
+        estimated_bytes: &HashMap<usize, usize>,
         loader: F,
     ) -> Result<Vec<RecordBatch>>
     where
         F: FnOnce(Vec<usize>) -> Fut,
         Fut: Future<Output = Result<Vec<RecordBatch>>>,
     {
-        self.get_or_load_at(file_key, file_key, schema, projection, loader)
-            .await
+        self.get_or_load_at(
+            file_key,
+            file_key,
+            schema,
+            projection,
+            estimated_bytes,
+            loader,
+        )
+        .await
     }
 
     /// Load a version fingerprint associated with its logical storage location.
     /// Lifecycle invalidation uses the location; ordinary lookups use the
     /// immutable version fingerprint and retain per-column reuse.
+    ///
+    /// `estimated_bytes` maps a column index to its expected decoded size
+    /// (from the file's own metadata). Admission uses it, or the size measured
+    /// the last time the column was decoded, to decide before decoding whether
+    /// the fill may enter the cache; a column with neither is an internal error.
     ///
     /// # Errors
     /// Propagates loader errors and rejects mismatched schemas or row counts.
@@ -477,6 +688,7 @@ impl DecodedColumnCache {
         file_key: &str,
         schema: SchemaRef,
         projection: &[usize],
+        estimated_bytes: &HashMap<usize, usize>,
         loader: F,
     ) -> Result<Vec<RecordBatch>>
     where
@@ -501,13 +713,23 @@ impl DecodedColumnCache {
             let permit = self.fills.acquire().await.map_err(|error| {
                 DataFusionError::Execution(format!("column cache fill semaphore closed: {error}"))
             })?;
+            // Held until the columns are stored (or the fill fails or is
+            // cancelled), so concurrent fills see what this one was granted.
+            let admission = self.admit(file_key, &missing, estimated_bytes)?;
             let batches = loader(missing.clone())
                 .await?
                 .into_iter()
                 .map(|batch| self.claim_batch(batch))
                 .collect::<Result<Vec<_>>>()?;
             drop(permit);
-            self.store_missing(&schema, &missing, &batches, &mut columns, &lease)?;
+            self.store_missing(
+                &schema,
+                &missing,
+                &batches,
+                &mut columns,
+                &lease,
+                &admission,
+            )?;
         }
         drop(schema);
         let ordered: Vec<_> = projection
@@ -515,6 +737,91 @@ impl DecodedColumnCache {
             .map(|index| Arc::clone(&columns[index]))
             .collect();
         assemble(&projected_schema, &ordered)
+    }
+
+    /// Decide, before decoding anything, whether a fill of `missing` columns
+    /// may enter the cache, and grant it the room it needs.
+    ///
+    /// A fill that fits in free retention budget and free pool memory (less
+    /// what other admitted fills were already granted) is admitted. Otherwise
+    /// it must have been accessed more often, before this access, than every
+    /// least recently used entry it would displace; those entries are evicted
+    /// now. Entries a running query pins are not displaced, because that frees
+    /// no pool memory. A refused fill returns an admission denial, so the
+    /// caller streams the file once instead of decoding it twice.
+    ///
+    /// Sizes come from the size measured when the column was last decoded,
+    /// else from `estimated_bytes`; a column with neither is an error.
+    pub(crate) fn admit(
+        &self,
+        file_key: &str,
+        missing: &[usize],
+        estimated_bytes: &HashMap<usize, usize>,
+    ) -> Result<Admission<'_>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needed: usize = missing
+            .iter()
+            .map(|&index| {
+                inner
+                    .measured
+                    .get(&(file_key.to_owned(), index))
+                    .or_else(|| estimated_bytes.get(&index).copied())
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "no decoded size estimate for column {index}"
+                        ))
+                    })
+            })
+            .sum::<Result<usize>>()?;
+        if needed > self.budget {
+            return Err(crate::cache_memory_pool::admission_denied(
+                "the file's columns are larger than the cache budget",
+            ));
+        }
+        let pending = inner.pending_total();
+        // Only what the pool still owes to fills counts against its free
+        // memory: the rest of a grant is already out of that figure.
+        let owed = inner.pool_owed();
+        let pool_free = self
+            .memory_pool
+            .as_ref()
+            .map_or(usize::MAX, |pool| pool.free_bytes().saturating_sub(owed));
+        let budget_free = self.budget.saturating_sub(inner.stats.bytes + pending);
+        let free = budget_free.min(pool_free);
+        if needed > free {
+            // The access that led here is already counted; the candidate
+            // competes on its earlier accesses, so equal popularity never
+            // displaces and a cyclic scan keeps a stable subset.
+            let candidate = missing
+                .iter()
+                .map(|&index| {
+                    inner
+                        .frequency_of(&(file_key.to_owned(), index))
+                        .saturating_sub(1)
+                })
+                .max()
+                .unwrap_or(0);
+            if !inner.displace(file_key, needed - free, candidate) {
+                return Err(crate::cache_memory_pool::admission_denied(
+                    "the cache is full of columns that are at least as popular",
+                ));
+            }
+        }
+        inner.fills.insert(
+            file_key.to_owned(),
+            FillAccount {
+                remaining: needed,
+                charged: 0,
+            },
+        );
+        drop(inner);
+        Ok(Admission {
+            cache: self,
+            file_key: file_key.to_owned(),
+        })
     }
 
     fn begin_load<'a>(&'a self, location: &str, file_key: &str) -> FileLoadLease<'a> {
@@ -555,6 +862,7 @@ impl DecodedColumnCache {
                 continue;
             }
             let key = (file_key.to_owned(), index);
+            inner.record_access(&key);
             if let Some(column) = inner.columns.get(&key).cloned() {
                 inner.stats.hits += 1;
                 inner.touch(key);
@@ -575,6 +883,7 @@ impl DecodedColumnCache {
         batches: &[RecordBatch],
         columns: &mut HashMap<usize, Arc<Column>>,
         lease: &FileLoadLease<'_>,
+        admission: &Admission<'_>,
     ) -> Result<()> {
         let expected_schema = schema.project(missing)?;
         if batches
@@ -591,7 +900,7 @@ impl DecodedColumnCache {
                 "column cache file identity changed: physical row counts differ".into(),
             ));
         }
-        let mut decoded_bytes = 0usize;
+        let mut built = Vec::with_capacity(missing.len());
         for (position, &index) in missing.iter().enumerate() {
             let arrays: Vec<_> = batches
                 .iter()
@@ -607,7 +916,17 @@ impl DecodedColumnCache {
                     )
                 })
                 .sum();
-            decoded_bytes += bytes;
+            built.push((index, arrays, bytes));
+        }
+        self.record_decode_sizes(
+            &lease.key,
+            rows,
+            &built
+                .iter()
+                .map(|(index, _, bytes)| (*index, *bytes))
+                .collect::<Vec<_>>(),
+        )?;
+        for (index, arrays, bytes) in built {
             let mut end = 0;
             let row_ends = arrays
                 .iter()
@@ -622,31 +941,138 @@ impl DecodedColumnCache {
                 rows,
                 bytes,
             });
-            self.insert((lease.key.clone(), index), Arc::clone(&column), lease);
+            self.insert((lease.key.clone(), index), &column, lease, admission);
             columns.insert(index, column);
         }
+        Ok(())
+    }
+
+    /// True if a finished decode has measured this column's decoded size.
+    pub(crate) fn is_measured(&self, file_key: &str, index: usize) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .measured
+            .get(&(file_key.to_owned(), index))
+            .is_some()
+    }
+
+    /// Claim a decoded batch for the fill of `file_key` and count what it
+    /// charged to the pool against that fill's grant, so admission does not
+    /// count the same bytes as both granted and already used.
+    ///
+    /// # Errors
+    /// Returns an admission error if the pool cannot take the batch.
+    pub(crate) fn claim_fill_batch(
+        &self,
+        file_key: &str,
+        batch: RecordBatch,
+    ) -> Result<RecordBatch> {
+        let claimed = self.claim_batch(batch)?;
+        if let Some(pool) = &self.memory_pool {
+            let charged: usize = claimed
+                .columns()
+                .iter()
+                .map(|array| pool.array_memory_size(array.as_ref()))
+                .sum();
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(fill) = inner.fills.get_mut(file_key) {
+                fill.charged += charged;
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Bytes `file_key`'s fill in flight has charged to the pool and not stored.
+    #[cfg(test)]
+    pub(crate) fn fill_charge(&self, file_key: &str) -> Option<usize> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fills
+            .get(file_key)
+            .map(|fill| fill.charged)
+    }
+
+    /// A refused fill dropped every batch it had claimed: they no longer charge
+    /// the pool, so the fill's charge returns to zero.
+    pub(crate) fn forget_charge(&self, file_key: &str) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.stats.decoded_rows +=
+        if let Some(fill) = inner.fills.get_mut(file_key) {
+            fill.charged = 0;
+        }
+    }
+
+    /// Count a finished decode and remember each column's decoded size, so
+    /// that a wrong estimate costs at most one decode per column.
+    pub(crate) fn record_decode_sizes(
+        &self,
+        file_key: &str,
+        rows: usize,
+        sizes: &[(usize, usize)],
+    ) -> Result<()> {
+        let rows =
             u64::try_from(rows).map_err(|error| DataFusionError::External(Box::new(error)))?;
-        inner.stats.decoded_bytes += u64::try_from(decoded_bytes)
+        let total = u64::try_from(sizes.iter().map(|(_, bytes)| bytes).sum::<usize>())
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let capacity = inner.measured_capacity();
+        for &(index, bytes) in sizes {
+            inner
+                .measured
+                .record((file_key.to_owned(), index), bytes, capacity);
+        }
+        inner.stats.decoded_rows += rows;
+        inner.stats.decoded_bytes += total;
         drop(inner);
         Ok(())
     }
 
-    fn insert(&self, key: ColumnKey, column: Arc<Column>, lease: &FileLoadLease<'_>) {
-        // An oversized column is usable for this query but must not displace
-        // the working set when it cannot be retained itself.
-        if column.rows == 0 || column.bytes > self.budget {
-            return;
-        }
+    fn insert(
+        &self,
+        key: ColumnKey,
+        column: &Arc<Column>,
+        lease: &FileLoadLease<'_>,
+        admission: &Admission<'_>,
+    ) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Room granted to other fills is theirs; this fill's own grant is free
+        // for its own columns.
+        let others = inner
+            .pending_total()
+            .saturating_sub(admission.remaining(&inner));
+        self.store_column(&mut inner, key, column, lease, others);
+        // Stored or dropped, the column leaves the grant in the same critical
+        // section, so no other fill ever sees it counted twice.
+        admission.settle(&mut inner, column.bytes);
+        drop(inner);
+    }
+
+    fn store_column(
+        &self,
+        inner: &mut Inner,
+        key: ColumnKey,
+        column: &Arc<Column>,
+        lease: &FileLoadLease<'_>,
+        others: usize,
+    ) {
+        // Admission normally rules this out before decoding; this guards a
+        // column that turned out larger than its estimate or than the budget.
+        if column.rows == 0 || column.bytes > self.budget {
+            return;
+        }
         if !inner
             .locations
             .get(&lease.location)
@@ -654,12 +1080,17 @@ impl DecodedColumnCache {
         {
             return;
         }
-        while column.bytes > self.budget - inner.stats.bytes {
-            let Some((_, old_key)) = inner.lru.pop_first() else {
-                break;
-            };
-            inner.remove_column(&old_key);
-            inner.stats.evictions += 1;
+        // If the real size does not fit, the same popularity rule decides; the
+        // measured size is already remembered, so the next run is refused
+        // before decoding.
+        let free = self
+            .budget
+            .saturating_sub(inner.stats.bytes.saturating_add(others));
+        if column.bytes > free {
+            let candidate = inner.frequency_of(&key).saturating_sub(1);
+            if !inner.displace(&key.0, column.bytes - free, candidate) {
+                return;
+            }
         }
         inner
             .files
@@ -674,7 +1105,7 @@ impl DecodedColumnCache {
             state.files.insert(key.0.clone());
         }
         inner.stats.bytes += column.bytes;
-        inner.columns.insert(key.clone(), column);
+        inner.columns.insert(key.clone(), Arc::clone(column));
         inner.touch(key);
     }
 }
@@ -736,6 +1167,10 @@ mod tests {
             Field::new("b", DataType::Int64, false),
         ]))
     }
+    /// A generous size estimate for each of `indices`.
+    fn est(indices: &[usize]) -> HashMap<usize, usize> {
+        indices.iter().map(|&index| (index, 4096)).collect()
+    }
     fn data(indices: &[usize], count: usize) -> Vec<RecordBatch> {
         let arrays = indices
             .iter()
@@ -752,18 +1187,24 @@ mod tests {
     async fn shares_columns_between_different_projections_and_chunk_boundaries() {
         let cache = DecodedColumnCache::new(1 << 20);
         cache
-            .get_or_load("file", schema(), &[0], |missing| async move {
+            .get_or_load("file", schema(), &[0], &est(&[0]), |missing| async move {
                 assert_eq!(missing, vec![0]);
                 Ok(data(&missing, 10))
             })
             .await
             .unwrap();
         let result = cache
-            .get_or_load("file", schema(), &[1, 0], |missing| async move {
-                assert_eq!(missing, vec![1]);
-                let batch = data(&missing, 10).remove(0);
-                Ok(vec![batch.slice(0, 3), batch.slice(3, 7)])
-            })
+            .get_or_load(
+                "file",
+                schema(),
+                &[1, 0],
+                &est(&[1, 0]),
+                |missing| async move {
+                    assert_eq!(missing, vec![1]);
+                    let batch = data(&missing, 10).remove(0);
+                    Ok(vec![batch.slice(0, 3), batch.slice(3, 7)])
+                },
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -830,30 +1271,345 @@ mod tests {
         );
     }
 
+    /// Load column 0 of `key` with its decoded size estimated up front.
+    async fn load_column_zero(
+        cache: &DecodedColumnCache,
+        key: &str,
+        rows: usize,
+        estimate: usize,
+    ) -> Result<Vec<RecordBatch>> {
+        cache
+            .get_or_load_at(
+                key,
+                key,
+                schema(),
+                &[0],
+                &HashMap::from([(0, estimate)]),
+                |missing| async move { Ok(data(&missing, rows)) },
+            )
+            .await
+    }
+
     #[tokio::test]
-    async fn evicts_lru_and_bypasses_oversized_columns() {
+    async fn full_cache_refuses_an_equally_popular_fill_before_decoding() {
         let one_column_bytes = data(&[0], 8)[0].column(0).get_array_memory_size();
         let cache = DecodedColumnCache::new(one_column_bytes);
-        for key in ["old", "new"] {
-            cache
-                .get_or_load(key, schema(), &[0], |missing| async move {
-                    Ok(data(&missing, 8))
-                })
-                .await
-                .unwrap();
-        }
-        assert_eq!(cache.stats().entries, 1);
-        assert_eq!(cache.stats().evictions, 1);
-        cache
-            .get_or_load("huge", schema(), &[0], |missing| async move {
-                Ok(data(&missing, 1000))
-            })
+        load_column_zero(&cache, "old", 8, one_column_bytes)
             .await
             .unwrap();
+        let refused = cache
+            .get_or_load_at(
+                "new",
+                "new",
+                schema(),
+                &[0],
+                &HashMap::from([(0, one_column_bytes)]),
+                |_| async move {
+                    Err(DataFusionError::Internal(
+                        "a refused fill must not decode".into(),
+                    ))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(crate::cache_memory_pool::is_cache_admission_denied(
+            &refused
+        ));
         assert_eq!(cache.stats().entries, 1);
-        assert!(cache.stats().bytes <= one_column_bytes);
-        cache.remove_file("new");
+        assert_eq!(cache.stats().evictions, 0);
+        assert!(cache.get_cached("old", &schema(), &[0]).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn more_popular_fill_displaces_the_least_recently_used_entry() {
+        let one_column_bytes = data(&[0], 8)[0].column(0).get_array_memory_size();
+        let cache = DecodedColumnCache::new(one_column_bytes);
+        load_column_zero(&cache, "old", 8, one_column_bytes)
+            .await
+            .unwrap();
+        // Each refused attempt counts as an access of "new" and "old" is idle.
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(
+                attempts < 10,
+                "a repeatedly requested file must be admitted"
+            );
+            if load_column_zero(&cache, "new", 8, one_column_bytes)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            attempts, 3,
+            "admitted once its earlier accesses exceed the victim's"
+        );
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.get_cached("old", &schema(), &[0]).unwrap().is_none());
+        assert!(cache.get_cached("new", &schema(), &[0]).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_pinned_entry_is_not_displaced() {
+        let one_column_bytes = data(&[0], 8)[0].column(0).get_array_memory_size();
+        let cache = DecodedColumnCache::new(one_column_bytes);
+        let pinned = load_column_zero(&cache, "old", 8, one_column_bytes)
+            .await
+            .unwrap();
+        // The loaded batches still reference the cached buffers, so evicting
+        // them would free no memory: the fill is refused however popular.
+        for _ in 0..8 {
+            let result = load_column_zero(&cache, "new", 8, one_column_bytes).await;
+            assert!(result.is_err());
+        }
+        assert_eq!(cache.stats().evictions, 0);
+        drop(pinned);
+        let mut admitted = false;
+        for _ in 0..3 {
+            admitted |= load_column_zero(&cache, "new", 8, one_column_bytes)
+                .await
+                .is_ok();
+        }
+        assert!(admitted, "once unpinned the popular fill displaces it");
+    }
+
+    #[test]
+    fn measured_sizes_survive_decay_and_stay_bounded() {
+        let mut inner = Inner::default();
+        let rare = ("rare".to_owned(), 0);
+        let capacity = inner.measured_capacity();
+        inner.measured.record(rare.clone(), 123, capacity);
+        inner.record_access(&rare);
+        // A whole decay window of other accesses drops the access count...
+        let hot = ("hot".to_owned(), 0);
+        for _ in 0..DECAY_ACCESSES_PER_ENTRY * MIN_DECAY_ENTRIES {
+            inner.record_access(&hot);
+        }
+        assert_eq!(inner.frequency_of(&rare), 0);
+        // ...but not the measured size, so the column is not measured again.
+        assert_eq!(inner.measured.get(&rare), Some(123));
+        // The table is bounded: the least recently measured key goes first.
+        for index in 0..capacity + 10 {
+            inner
+                .measured
+                .record((format!("file{index}"), 0), 1, capacity);
+        }
+        assert_eq!(inner.measured.sizes.len(), capacity);
+        assert_eq!(inner.measured.order.len(), capacity);
+        assert_eq!(inner.measured.get(&rare), None);
+        assert_eq!(inner.measured.get(&("file0".to_owned(), 0)), None);
+        assert_eq!(
+            inner.measured.get(&(format!("file{}", capacity + 9), 0)),
+            Some(1)
+        );
+    }
+
+    fn pending(cache: &DecodedColumnCache) -> usize {
+        cache.inner.lock().unwrap().pending_total()
+    }
+
+    #[tokio::test]
+    async fn one_fills_overcharge_does_not_hide_another_fills_grant() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(4000));
+        let cache =
+            DecodedColumnCache::with_memory_pool(4000, Arc::clone(&pool), NonZeroUsize::MIN);
+        // A was granted 100 but its decode charges about 800 to the pool.
+        let _first = cache.admit("a", &[0], &HashMap::from([(0, 100)])).unwrap();
+        let _claimed = cache
+            .claim_fill_batch("a", data(&[0], 100).remove(0))
+            .unwrap();
+        let charged = pool.limit_bytes() - pool.free_bytes();
+        assert!((800..=900).contains(&charged), "charged {charged}");
+        // B was granted 1500 and has charged nothing yet.
+        let _second = cache.admit("b", &[0], &HashMap::from([(0, 1500)])).unwrap();
+        // The pool really has 4000 - charged - 1500 left for a third fill; A's
+        // overcharge must not be netted against B's grant.
+        let free = 4000 - charged - 1500;
+        assert!(
+            cache
+                .admit("c", &[0], &HashMap::from([(0, free + 1)]))
+                .is_err(),
+            "one byte more than is really free is refused"
+        );
+        assert!(
+            cache.admit("c", &[0], &HashMap::from([(0, free)])).is_ok(),
+            "exactly what is really free is admitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_fills_charge_returns_to_zero() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(4000));
+        let cache =
+            DecodedColumnCache::with_memory_pool(4000, Arc::clone(&pool), NonZeroUsize::MIN);
+        let _fill = cache.admit("a", &[0], &HashMap::from([(0, 800)])).unwrap();
+        let claimed = cache
+            .claim_fill_batch("a", data(&[0], 100).remove(0))
+            .unwrap();
+        assert!(cache.inner.lock().unwrap().fills["a"].charged > 0);
+        drop(claimed);
+        cache.forget_charge("a");
+        assert_eq!(cache.inner.lock().unwrap().fills["a"].charged, 0);
+        assert_eq!(cache.inner.lock().unwrap().pool_owed(), 800);
+    }
+
+    #[tokio::test]
+    async fn bytes_a_fill_already_charged_to_the_pool_are_not_counted_twice() {
+        // 100 Int64 rows charge about 800 bytes to a pool of 4000.
+        let pool = Arc::new(SharedCacheMemoryPool::new(4000));
+        let cache =
+            DecodedColumnCache::with_memory_pool(4000, Arc::clone(&pool), NonZeroUsize::MIN);
+        let first = cache.admit("a", &[0], &HashMap::from([(0, 800)])).unwrap();
+        // The fill decodes and charges its whole grant to the pool.
+        let claimed = cache
+            .claim_fill_batch("a", data(&[0], 100).remove(0))
+            .unwrap();
+        let charged = pool.limit_bytes() - pool.free_bytes();
+        assert!((800..=900).contains(&charged), "charged {charged}");
+        // 3000 is free in the pool and in the budget. Counting the first grant
+        // against the pool a second time would leave only 2200, so this fill
+        // would have to displace someone; there is no one, so it would fail.
+        let second = cache.admit("b", &[0], &HashMap::from([(0, 3000)])).unwrap();
+        assert_eq!(cache.stats().evictions, 0);
+        drop((first, second, claimed));
+        assert_eq!(pending(&cache), 0);
+        assert!(cache.inner.lock().unwrap().fills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fills_grant_is_returned_on_every_outcome() {
+        let col = data(&[0], 8)[0].column(0).get_array_memory_size();
+        let estimate = HashMap::from([(0, col)]);
+        let cache = DecodedColumnCache::new(col * 8);
+
+        load_column_zero(&cache, "stored", 8, col).await.unwrap();
+        assert_eq!(pending(&cache), 0, "after a stored fill");
+
+        let failed = cache
+            .get_or_load_at("failed", "failed", schema(), &[0], &estimate, |_| async {
+                Err(DataFusionError::Internal("loader failed".into()))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(pending(&cache), 0, "after a loader error");
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            cache.get_or_load_at("cancelled", "cancelled", schema(), &[0], &estimate, |_| {
+                assert_eq!(pending(&cache), col, "the grant is held while decoding");
+                std::future::pending::<Result<Vec<RecordBatch>>>()
+            }),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the fill was still decoding");
+        assert_eq!(pending(&cache), 0, "after a cancelled fill");
+    }
+
+    #[tokio::test]
+    async fn a_second_admission_sees_exactly_the_room_the_first_left() {
+        let col = data(&[0], 8)[0].column(0).get_array_memory_size();
+        let cache = DecodedColumnCache::new(col * 3);
+        load_column_zero(&cache, "resident", 8, col).await.unwrap();
+        for _ in 0..3 {
+            assert!(
+                cache
+                    .get_cached("resident", &schema(), &[0])
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        // Two columns fit in the two free slots; a third would need the
+        // resident, which is more popular than either newcomer.
+        let first = cache
+            .admit("a", &[0], &HashMap::from([(0, col * 2)]))
+            .unwrap();
+        assert_eq!(pending(&cache), col * 2);
+        assert!(cache.admit("b", &[0], &HashMap::from([(0, col)])).is_err());
+        assert_eq!(
+            cache.stats().evictions,
+            0,
+            "no entry is evicted for nothing"
+        );
+        drop(first);
+        assert_eq!(pending(&cache), 0);
+        assert!(cache.admit("b", &[0], &HashMap::from([(0, col)])).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_underestimated_fill_does_not_take_room_granted_to_another() {
+        let col = data(&[0], 8)[0].column(0).get_array_memory_size();
+        let cache = DecodedColumnCache::new(col * 3);
+        let granted = cache
+            .admit("granted", &[0], &HashMap::from([(0, col * 2)]))
+            .unwrap();
+        // Estimated at one column, it decodes to three: only one column of room
+        // is not promised to the other fill, so it is dropped, not stored.
+        let served = load_column_zero(&cache, "wide", 24, col).await.unwrap();
+        assert_eq!(served[0].num_rows(), 24);
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(pending(&cache), col * 2, "the other grant is untouched");
+        drop(granted);
+        assert_eq!(pending(&cache), 0);
+    }
+
+    #[test]
+    fn access_counts_decay_and_the_table_stays_bounded() {
+        let mut inner = Inner::default();
+        let idle = ("idle".to_owned(), 0);
+        let hot = ("hot".to_owned(), 0);
+        inner.record_access(&idle);
+        let window = DECAY_ACCESSES_PER_ENTRY * MIN_DECAY_ENTRIES;
+        for _ in 0..window - 2 {
+            inner.record_access(&hot);
+        }
+        assert_eq!(inner.frequency_of(&hot), u32::try_from(window - 2).unwrap());
+        assert_eq!(inner.seen.len(), 2);
+        // The access that completes the window halves every count.
+        inner.record_access(&hot);
+        assert_eq!(
+            inner.frequency_of(&idle),
+            0,
+            "an idle key's count decays to zero"
+        );
+        assert!(!inner.seen.contains_key(&idle), "and the key is dropped");
+        assert_eq!(
+            inner.frequency_of(&hot),
+            u32::try_from((window - 1) / 2).unwrap()
+        );
+        assert_eq!(inner.seen.len(), 1);
+        assert_eq!(inner.accesses_since_decay, 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_column_is_served_but_never_retained() {
+        let one_column_bytes = data(&[0], 8)[0].column(0).get_array_memory_size();
+        let cache = DecodedColumnCache::new(one_column_bytes);
+        // Estimated to fit, it decodes larger than the whole budget: it is
+        // served to the query but cannot be retained.
+        let huge = load_column_zero(&cache, "huge", 1000, one_column_bytes)
+            .await
+            .unwrap();
+        assert_eq!(huge[0].num_rows(), 1000);
+        assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.stats().bytes, 0);
+        // Its measured size is remembered, so the next request is refused
+        // before decoding.
+        let refused = cache
+            .get_or_load_at(
+                "huge",
+                "huge",
+                schema(),
+                &[0],
+                &HashMap::from([(0, one_column_bytes)]),
+                |_| async move { Err(DataFusionError::Internal("must not decode".into())) },
+            )
+            .await
+            .unwrap_err();
+        assert!(crate::cache_memory_pool::is_cache_admission_denied(
+            &refused
+        ));
     }
 
     #[tokio::test]
@@ -866,7 +1622,7 @@ mod tests {
             let loads = Arc::clone(&loads);
             tasks.push(tokio::spawn(async move {
                 cache
-                    .get_or_load("file", schema(), &[0], |missing| async move {
+                    .get_or_load("file", schema(), &[0], &est(&[0]), |missing| async move {
                         loads.fetch_add(1, Ordering::SeqCst);
                         tokio::task::yield_now().await;
                         Ok(data(&missing, 10))
@@ -888,7 +1644,7 @@ mod tests {
         let cache = DecodedColumnCache::new(0);
         for _ in 0..2 {
             cache
-                .get_or_load("file", schema(), &[0], |missing| async move {
+                .get_or_load("file", schema(), &[0], &est(&[0]), |missing| async move {
                     Ok(data(&missing, 10))
                 })
                 .await
@@ -902,15 +1658,19 @@ mod tests {
     async fn rejects_changed_physical_row_counts_without_caching_misaligned_columns() {
         let cache = DecodedColumnCache::new(1 << 20);
         cache
-            .get_or_load("file", schema(), &[0], |missing| async move {
+            .get_or_load("file", schema(), &[0], &est(&[0]), |missing| async move {
                 Ok(data(&missing, 10))
             })
             .await
             .unwrap();
         let result = cache
-            .get_or_load("file", schema(), &[0, 1], |missing| async move {
-                Ok(data(&missing, 9))
-            })
+            .get_or_load(
+                "file",
+                schema(),
+                &[0, 1],
+                &est(&[0, 1]),
+                |missing| async move { Ok(data(&missing, 9)) },
+            )
             .await;
         assert!(result.is_err());
         assert!(!cache.contains_columns("file", &[1]));
@@ -927,7 +1687,7 @@ mod tests {
             let started = Arc::clone(&started);
             tokio::spawn(async move {
                 cache
-                    .get_or_load("file", schema(), &[0], |_| async move {
+                    .get_or_load("file", schema(), &[0], &est(&[0]), |_| async move {
                         started.notify_one();
                         futures::future::pending::<Result<Vec<RecordBatch>>>().await
                     })
@@ -941,7 +1701,7 @@ mod tests {
         assert_eq!(cache.fills.available_permits(), available);
         assert!(cache.inner.lock().unwrap().loads.is_empty());
         cache
-            .get_or_load("file", schema(), &[0], |missing| async move {
+            .get_or_load("file", schema(), &[0], &est(&[0]), |missing| async move {
                 Ok(data(&missing, 10))
             })
             .await
@@ -952,15 +1712,23 @@ mod tests {
     async fn rejects_mismatched_disjoint_cached_projections_without_panicking() {
         let cache = DecodedColumnCache::new(1 << 20);
         cache
-            .get_or_load("bad-identity", schema(), &[0], |missing| async move {
-                Ok(data(&missing, 10))
-            })
+            .get_or_load(
+                "bad-identity",
+                schema(),
+                &[0],
+                &est(&[0]),
+                |missing| async move { Ok(data(&missing, 10)) },
+            )
             .await
             .unwrap();
         cache
-            .get_or_load("bad-identity", schema(), &[1], |missing| async move {
-                Ok(data(&missing, 9))
-            })
+            .get_or_load(
+                "bad-identity",
+                schema(),
+                &[1],
+                &est(&[1]),
+                |missing| async move { Ok(data(&missing, 9)) },
+            )
             .await
             .unwrap();
         assert!(
@@ -979,9 +1747,14 @@ mod tests {
             ("/live.parquet", "other"),
         ] {
             cache
-                .get_or_load_at(location, key, schema(), &[0], |missing| async move {
-                    Ok(data(&missing, 10))
-                })
+                .get_or_load_at(
+                    location,
+                    key,
+                    schema(),
+                    &[0],
+                    &est(&[0]),
+                    |missing| async move { Ok(data(&missing, 10)) },
+                )
                 .await
                 .unwrap();
         }
@@ -996,7 +1769,7 @@ mod tests {
     async fn empty_files_emit_no_batches_and_retain_no_entries() {
         let cache = DecodedColumnCache::new(1 << 20);
         let batches = cache
-            .get_or_load("empty", schema(), &[0], |missing| async move {
+            .get_or_load("empty", schema(), &[0], &est(&[0]), |missing| async move {
                 Ok(data(&missing, 0))
             })
             .await
@@ -1023,6 +1796,7 @@ mod tests {
                         "v1",
                         schema(),
                         &[0],
+                        &est(&[0]),
                         |missing| async move {
                             started.notify_one();
                             finish.notified().await;
