@@ -384,15 +384,17 @@ Phase 0 baseline or better, and `query_exec.rs` no longer exists in its current 
 
 FLA-200 baseline: Done when also checks Q35 and Q36 (tenant event list, about 9.1 s) and the other DataFusion-scan queries (Q12, Q16, Q20, Q24, Q30, Q31, Q33, Q37 to Q41, Q46, Q47 and Q48) against it.
 
-### Phase 5: Maintenance and crates
+### Phase 5: Crates
 
-- Compaction and retention as Iceberg rewrite and snapshot expiry, with index coverage
-  restored after a rewrite. Because expiry only rewrites metadata (see "Storage" above),
-  retention also needs a physical cleanup that removes files no live snapshot reaches.
 - Split into the three crates.
+- Compaction, retention and snapshot expiry are **not** in this phase (open decision 2,
+  decided 2026-12-12: wait for upstream iceberg-rust). Until then a table's data files,
+  snapshots and, once FLA-254 lands, delete files grow without bound. A user who needs
+  maintenance sooner can run it from another Iceberg engine (for example Spark's
+  `rewrite_data_files` and `expire_snapshots`) through a REST catalog, which principle 9
+  already requires FlareDB to tolerate.
 
-Done when: `cargo tree -p flaredb-engine` shows no `rdkafka`, and a table under continuous
-ingest holds a bounded number of data files.
+Done when: `cargo tree -p flaredb-engine` shows no `rdkafka`.
 
 ## To verify in Phase 0
 
@@ -686,14 +688,21 @@ These are flagged, not resolved here.
    the REST catalog. Rejected: the `iceberg-rust` SQL catalog, because it uses SQLite through
    `sqlx` (C code, against the pure-Rust policy); and REST only, because it breaks a single
    binary on a laptop. Built in Phase 2 (FLA-224 and FLA-226).
-2. **Compaction mechanism.** The pinned revision has `fast_append` and `expire_snapshots`
-   (the action is upstream, not part of our patch), and no rewrite or overwrite action.
-   Phase 5 needs either an upstream release that has one or a narrow addition to the fork.
-   It also needs physical file cleanup: `ExpireSnapshotsAction` removes no files, so
-   reclaiming space is a second mechanism that must honour snapshot reachability (for
-   example orphan-file removal). The unmerged branch `feature/fla-150-iceberg-maintenance`
-   holds a metadata-only rewrite action worth reviewing as input. See the vendored-patch
-   answer above for what upstream has since shipped.
+2. **Compaction mechanism. Decided 2026-12-12 (Jason): wait for upstream.** The pinned
+   iceberg-rust has `fast_append` and `expire_snapshots` (metadata only; it removes no
+   files) but no released rewrite, overwrite or delete commit action; upstream's rewrite
+   commit (PR #3046) is unmerged. FlareDB will not add one to its vendored fork for now,
+   and will add it later only if table growth becomes a real problem. Options considered:
+   a narrow rewrite/replace commit in the fork, run in-process (rejected for now as early
+   machinery); maintenance by an external Iceberg engine (always possible under principle
+   9). When this is revisited, three points from the 2026-12-12 discussion still apply:
+   snapshot expiry can be bounded by the query timeout (FLA-243), so files older than the
+   timeout plus a margin are safe to remove without reader-retirement machinery; index
+   sidecars for rewritten files are rebuilt, not migrated, as Pinot's merge tasks do; and a
+   rewrite only replaces old files while streaming only adds new ones, so Iceberg's
+   optimistic commit lets both proceed. The unmerged branch
+   `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite action worth
+   reviewing then.
 3. **Read replica. Decided 2026-12-09 (Jason):** removed in Phase 2 (FLA-225), with
    its CLI mode, code and tests. It is restored after Phase 3, on the snapshot model.
 4. **Upsert primary-key and validity memory. Decided 2026-12-12 (Jason): in scope, end of
