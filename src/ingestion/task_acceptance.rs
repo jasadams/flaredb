@@ -2191,7 +2191,7 @@ pub(super) async fn large_record_fixture() {
     assert_eq!(
         run.tasks[0].stats().source_offset(),
         i64::try_from(total).unwrap() - 1,
-        "the last record, behind three oversized ones, was consumed"
+        "the last record, behind four oversized ones, was consumed"
     );
     assert_eq!(run.segments[0].num_rows(), total);
     run.tasks[0].request_shutdown();

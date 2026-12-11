@@ -20,7 +20,7 @@
 set -euo pipefail
 
 ROWS=300000
-BIN=target/release/rust-olap
+BIN=
 SEGMENT_ROWS=100000
 COPY_FROM=
 RT=${CONTAINER_RT:-docker}
@@ -37,9 +37,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$BIN" in /*) ;; *) BIN="$PWD/$BIN" ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$HERE")
+BIN=${BIN:-$ROOT/target/release/rust-olap}
+case "$BIN" in /*) ;; *) BIN="$PWD/$BIN" ;; esac
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/fla214bench.XXXXXX")
 SERVER_PID=""
 cleanup() {
@@ -115,7 +116,7 @@ T0=$(python3 -c 'import time;print(time.time())'); C0=$(cpu_seconds)
 DEADLINE=$(( $(date +%s) + 1800 ))
 while [ "$(rows_now)" -lt $((ROWS - 1)) ]; do
   [ "$(date +%s)" -lt "$DEADLINE" ] || { echo "timed out" >&2; exit 1; }
-  sleep 0.5
+  sleep 0.05
 done
 T1=$(python3 -c 'import time;print(time.time())'); C1=$(cpu_seconds)
 python3 - "$ROWS" "$T0" "$T1" "$C0" "$C1" <<'PY'

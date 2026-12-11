@@ -156,13 +156,15 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   has no fixed registry: its dispatcher starts with the first table and takes sources as they
   are activated, each partition admitting its registry slot and baseline from the ingestion
   budget and returning them when it stops. Each partition also admits a fixed 256 KiB native
-  receive queue against the node's native queue allowance, `min(64 MiB, ingestion cap / 4)`.
-  The 256 KiB is what `native_queue_settings` (`src/ingestion/task.rs`) lets librdkafka hold:
-  at most 65,000 value bytes, at most 160 queued messages at about 1 KiB of overhead each, and
-  one 32 KiB fetch response; `fetch.queue.backoff.ms` is 5. Not bounded by those settings: the
-  message count of one response of tiny values, the decompressed size of a compressed batch, and a
-  producer batch larger than the fetch limit, which the broker returns whole. That gives 64 partitions per node at the 64 MiB minimum
-  budget, rising with `--memory-ingestion` to 256 at 256 MiB or more. A source that does not fit is
+  receive queue against the node's native queue allowance, `min(64 MiB, ingestion cap / 4)`:
+  64 partitions per node at the 64 MiB minimum budget, rising with `--memory-ingestion` to
+  256 at 256 MiB or more. The 256 KiB is what `native_queue_settings`
+  (`src/ingestion/task.rs`) lets librdkafka hold for records of 300 B or more: 47,000 queued
+  value bytes, at most 80 queued messages, one 24 KiB fetch response (up to 82 messages) and the
+  pinned buffer of a partly consumed response, with about 1 KiB of overhead per message (its
+  op struct and small keys); 262,040 bytes in all. `fetch.queue.backoff.ms` is 1. Not bounded
+  by consumer settings (FLA-248): tiny values, large keys, compressed batches and a producer
+  batch larger than the fetch limit. A source that does not fit is
   refused with "ingestion source cannot fit" and retried. A missing topic shows in `/health` and `.status`
   as `waiting_for_topic`; a broker or capacity failure shows as `error` and is retried on the
   next refresh. One table's state never affects another's. FlareDB never creates the topic.

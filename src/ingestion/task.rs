@@ -357,47 +357,55 @@ pub struct IngestionRuntime {
 const NATIVE_QUEUE_KIB: usize = 256;
 
 /// Heap bytes librdkafka holds per queued message beyond its value: the
-/// message's op struct, key and headers. Measured by the FLA-214 review at
-/// about 1 KiB. librdkafka's byte limit counts values only, so this is charged
-/// per message through [`NATIVE_QUEUE_MAX_MESSAGES`].
+/// message's op struct and small keys and headers. Measured by the FLA-214
+/// review at about 1 KiB. librdkafka's byte limit counts values only, so this
+/// is charged per message in [`native_queue_worst_case_bytes`].
 const NATIVE_MESSAGE_OVERHEAD_BYTES: usize = 1024;
 
-/// Most messages librdkafka queues per partition before it stops fetching
-/// (`queued.min.messages`). It bounds the per-message overhead of tiny values,
-/// which never reach the byte limit, and it is above the count a realistic
-/// record size reaches under that limit (about 120 at 550 B), so it does not
-/// throttle them.
-const NATIVE_QUEUE_MAX_MESSAGES: usize = 160;
+/// Smallest record, framing included, the admitted figure holds for. Below it
+/// a fetch response carries more messages than the overhead charged here, and
+/// the remainder is FLA-248's: tiny values, large keys, compressed batches
+/// (decompressed after the broker's limit) and a producer batch larger than
+/// the fetch limit, which the broker returns whole.
+const NATIVE_RECORD_FLOOR_BYTES: usize = 300;
+
+/// Most messages queued before librdkafka stops fetching
+/// (`queued.min.messages`). The byte limit below is reached first by records
+/// of about 700 B or more, so this cap binds for smaller ones.
+const NATIVE_QUEUE_MAX_MESSAGES: usize = 80;
 
 /// Largest fetch response for one partition, in bytes. A message larger than
 /// this is still delivered whole by the broker.
-const NATIVE_FETCH_BYTES: usize = 32 * 1024;
+const NATIVE_FETCH_BYTES: usize = 24 * 1024;
+
+/// Messages one response can carry at the record floor.
+const NATIVE_RESPONSE_MAX_MESSAGES: usize = NATIVE_FETCH_BYTES.div_ceil(NATIVE_RECORD_FLOOR_BYTES);
 
 /// Value bytes librdkafka queues before it stops fetching
 /// (`queued.max.messages.kbytes`, which librdkafka counts in units of 1000
-/// bytes). It is what remains of the admitted [`NATIVE_QUEUE_KIB`] after the
-/// per-message overhead of a full queue and one fetch response.
+/// bytes): what remains of the admitted [`NATIVE_QUEUE_KIB`] after the
+/// overhead of a full queue plus a full response, the response itself and the
+/// partly consumed response buffer that stays pinned by its queued messages.
 const NATIVE_QUEUE_VALUE_KB: usize = (NATIVE_QUEUE_KIB * 1024
-    - NATIVE_FETCH_BYTES
-    - NATIVE_QUEUE_MAX_MESSAGES * NATIVE_MESSAGE_OVERHEAD_BYTES)
+    - 2 * NATIVE_FETCH_BYTES
+    - (NATIVE_QUEUE_MAX_MESSAGES + NATIVE_RESPONSE_MAX_MESSAGES) * NATIVE_MESSAGE_OVERHEAD_BYTES)
     / 1000;
 
 /// Pause, in ms, before librdkafka fetches again after a partition's queue hit
-/// its limit. The default is 1000 ms; with a queue this small every fetch hits
-/// the limit, so the default throttled ingest to a few thousand records per
-/// second however fast decode and append were (FLA-214). It stays well under
-/// the time the ingest lane takes to drain a full queue (about 5 ms at the
-/// measured rate), and short enough not to wake the fetch thread more than
-/// 200 times a second while a queue sits full.
-const NATIVE_FETCH_BACKOFF_MS: &str = "5";
+/// its limit. The default is 1000 ms, which with a queue this small throttled
+/// ingest to a few thousand records per second (FLA-214). A full queue drains
+/// in about 2-5 ms at the measured rate, so the pause must stay well under
+/// that or the ingest lane runs dry; 1 ms wakes the fetch thread at most 1000
+/// times a second per full queue.
+const NATIVE_FETCH_BACKOFF_MS: &str = "1";
 
 /// librdkafka settings that size a partition's native queue and its fetches.
 ///
-/// Bounded: value bytes queued, messages queued (so their overhead), and one
-/// fetch response, within the admitted [`NATIVE_QUEUE_KIB`]. Not bounded by
-/// any consumer setting: the number of messages in one response of tiny
-/// values, the decompressed size of a compressed batch, and a producer batch
-/// larger than the fetch limit, which the broker returns whole.
+/// For records of at least [`NATIVE_RECORD_FLOOR_BYTES`] what the queue can
+/// hold is [`native_queue_worst_case_bytes`], within the admitted
+/// [`NATIVE_QUEUE_KIB`]. Not bounded by any consumer setting (FLA-248): tiny
+/// values, large keys, compressed batches and a producer batch larger than the
+/// fetch limit.
 fn native_queue_settings() -> [(&'static str, String); 6] {
     let fetch_bytes = NATIVE_FETCH_BYTES.to_string();
     [
@@ -412,6 +420,15 @@ fn native_queue_settings() -> [(&'static str, String); 6] {
         // librdkafka requires fetch.max.bytes >= message.max.bytes.
         ("message.max.bytes", fetch_bytes),
     ]
+}
+
+/// What a partition's queue holds at the record floor: queued value bytes, the
+/// overhead of the queued messages and of a full response, the response, and
+/// one partly consumed response buffer pinned by its queued messages.
+const fn native_queue_worst_case_bytes() -> usize {
+    NATIVE_QUEUE_VALUE_KB * 1000
+        + (NATIVE_QUEUE_MAX_MESSAGES + NATIVE_RESPONSE_MAX_MESSAGES) * NATIVE_MESSAGE_OVERHEAD_BYTES
+        + 2 * NATIVE_FETCH_BYTES
 }
 
 /// The node's native queue allowance: `min(64 MiB, cap / 4)`. Each partition
@@ -2428,23 +2445,21 @@ mod tests {
         let settings: std::collections::HashMap<_, _> =
             native_queue_settings().into_iter().collect();
         let number = |key: &str| -> usize { settings[key].parse().unwrap() };
-        // Value bytes (librdkafka counts kbytes as 1000 bytes), per-message
-        // overhead of a full queue, and one response fit the admitted figure.
+        // At the record floor: queued value bytes (librdkafka counts a kbyte
+        // as 1000 bytes), the overhead of the queued messages and of a full
+        // response, the response, and one pinned response buffer.
+        let response_messages = number("fetch.max.bytes").div_ceil(NATIVE_RECORD_FLOOR_BYTES);
         let worst_case = number("queued.max.messages.kbytes") * 1000
-            + number("queued.min.messages") * NATIVE_MESSAGE_OVERHEAD_BYTES
-            + number("fetch.max.bytes");
+            + (number("queued.min.messages") + response_messages) * NATIVE_MESSAGE_OVERHEAD_BYTES
+            + 2 * number("fetch.max.bytes");
+        assert_eq!(worst_case, native_queue_worst_case_bytes());
         assert!(
             worst_case <= NATIVE_QUEUE_KIB * 1024,
             "queue worst case {worst_case} B exceeds the admitted {NATIVE_QUEUE_KIB} KiB"
         );
-        // The count cap is finite, and a full queue of 550-byte records
-        // (the benchmark's events) reaches the byte limit first, so the cap
-        // only binds for tiny values.
-        assert!(number("queued.min.messages") > 1);
-        assert!(
-            number("queued.max.messages.kbytes") * 1000 / 550 < number("queued.min.messages"),
-            "the count cap would throttle realistic records"
-        );
+        // The count cap is finite and does not throttle: it stays above what
+        // one response delivers, so a refetch is always in flight.
+        assert!(number("queued.min.messages") > response_messages / 4);
         assert_eq!(number("fetch.max.bytes"), number("fetch.message.max.bytes"));
         assert!(
             number("fetch.max.bytes") >= number("message.max.bytes"),
@@ -2453,7 +2468,7 @@ mod tests {
         // Fetching again must not wait out librdkafka's 1000 ms default once the
         // queue has hit its limit, and must not wake the fetch thread hundreds
         // of times a second while a queue sits full.
-        assert!((2..=10).contains(&number("fetch.queue.backoff.ms")));
+        assert!((1..=2).contains(&number("fetch.queue.backoff.ms")));
         // The settings are accepted by librdkafka.
         let mut client = ClientConfig::new();
         for (key, value) in native_queue_settings() {
