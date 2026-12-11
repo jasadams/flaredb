@@ -303,12 +303,18 @@ impl OlapSchema {
                 .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
         });
         lifetime.check()?;
-        let catalog = self
-            .catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-        let Some(mut table) = catalog.get_table(name).cloned() else {
-            return Ok(None);
+        // Snapshot the catalog's table and data directory, then release the
+        // catalog lock: a seal holds the materialization gate while it reads the
+        // catalog, so a reader must never wait for the gate while holding it.
+        let (mut table, data_dir) = {
+            let catalog = self
+                .catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+            let Some(table) = catalog.get_table(name).cloned() else {
+                return Ok(None);
+            };
+            (table, catalog.data_dir().to_path_buf())
         };
         if let Some(policy) = table.reader_policy() {
             policy.validate_timeout(timeout)?;
@@ -358,13 +364,13 @@ impl OlapSchema {
             }
         }
         // Keep the table's own settings, but plan only the snapshot's segments.
-        table = Self::with_segments(table, name, &sealed, catalog.data_dir())?;
+        table = Self::with_segments(table, name, &sealed, &data_dir)?;
 
         lifetime.check()?;
         let mut view = self.capture_pinned_native(NativeCapture {
             name,
             table: &table,
-            data_dir: catalog.data_dir(),
+            data_dir: &data_dir,
             lifetime,
             override_provider,
             pins: HashMap::new(),
@@ -377,7 +383,6 @@ impl OlapSchema {
         // tail is filtered against that same cold capture, so no row is counted
         // twice.
         view.owned_table = Self::load_matching_owned(name, &table, lifetime, sink)?;
-        drop(catalog);
         lifetime.check()?;
         Ok(Some(view))
     }
