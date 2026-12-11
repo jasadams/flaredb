@@ -158,7 +158,14 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   budget and returning them when it stops. Each partition also admits a fixed 256 KiB native
   receive queue against the node's native queue allowance, `min(64 MiB, ingestion cap / 4)`:
   64 partitions per node at the 64 MiB minimum budget, rising with `--memory-ingestion` to
-  256 at 256 MiB or more. A source that does not fit is
+  256 at 256 MiB or more. The 256 KiB is what `native_queue_settings`
+  (`src/ingestion/task.rs`) lets librdkafka hold for records of 300 B or more: 47,000 queued
+  value bytes, at most 80 queued messages, one 24 KiB fetch response (up to 82 messages) and the
+  pinned buffer of a partly consumed response, with 1 KiB of overhead per message (the 320 B
+  fetch op, its share of the response buffer and headers, and framing and key up to about 500 B);
+  262,040 bytes in all. `fetch.queue.backoff.ms` is 1. Not bounded
+  by consumer settings (FLA-248): records under 300 B, large keys, compressed batches and a producer
+  batch larger than the fetch limit. A source that does not fit is
   refused with "ingestion source cannot fit" and retried. A missing topic shows in `/health` and `.status`
   as `waiting_for_topic`; a broker or capacity failure shows as `error` and is retried on the
   next refresh. One table's state never affects another's. FlareDB never creates the topic.

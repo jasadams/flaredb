@@ -24,6 +24,14 @@ catalog with an `s3://` warehouse in the in-memory object store, so they run in 
 `cargo test` with no container runtime. `iceberg_sink_e2e` includes a restart (a sink reopened
 over the same directory).
 
+### Kafka ingest throughput
+
+`benchmarks/ingest_throughput.sh` (about a minute; needs a container runtime, `docker` by default or
+`CONTAINER_RT=podman`, and a release build) measures
+rows per minute and CPU for one single-partition topic. Its method and committed numbers are
+in `benchmarks/baselines/2026-12-ingest-throughput.md`; re-run it after any change to the
+ingestion loop, the consumer settings or the mutable segment.
+
 ### Ignored tests (need an external service)
 
 These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service exists.
@@ -35,7 +43,7 @@ These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service e
 | `tests/iceberg_startree_e2e.rs` (`startree_refuses_deletion_vector_table`) | Blocked upstream: iceberg-rust cannot commit a deletion vector |
 | `tests/reader_lifetime_e2e.rs` | Container runtime: isolated MinIO + shared REST catalog |
 | `tests/s3_upsert_concurrent_e2e.rs` (`real_minio_streaming_overlaps_latency_and_is_correct`) | A real MinIO endpoint and credentials |
-| `src/recovery_acceptance.rs`, `src/ingestion/task.rs` | Container runtime: isolated Redpanda |
+| `src/recovery_acceptance.rs`, `src/ingestion/task.rs` (including `records_larger_than_the_native_fetch_limit_are_delivered_in_order`) | Container runtime: isolated Redpanda |
 | `src/ingestion/task_polling_acceptance.rs` | An external, owned Kafka broker |
 
 ## Manual REPL Testing

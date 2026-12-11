@@ -256,7 +256,9 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
     .expect("acceptance progress deadline");
 }
 
-pub(super) async fn broker_fixture() {
+/// An isolated Redpanda container that accepts messages up to 128 MiB, and the
+/// port its Kafka listener is published on.
+async fn start_redpanda() -> (testcontainers::ContainerAsync<GenericImage>, u16) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -281,6 +283,11 @@ pub(super) async fn broker_fixture() {
         .start()
         .await
         .expect("isolated Redpanda acceptance broker");
+    (broker, port)
+}
+
+pub(super) async fn broker_fixture() {
+    let (broker, port) = start_redpanda().await;
     let brokers = format!("127.0.0.1:{port}");
     let topic = "retained-input-acceptance";
     let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
@@ -2106,4 +2113,91 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
     drop(again);
     live.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
+}
+
+/// FLA-214: the native queue is a quarter-megabyte, so a single record can be
+/// many times larger than the 24 KiB fetch limit. Each one must still be delivered
+/// whole, in order, with the small records around it.
+pub(super) async fn large_record_fixture() {
+    const SMALL_BEFORE: usize = 200;
+    const SMALL_AFTER: usize = 200;
+    const LARGE: [usize; 4] = [200_000, 900_000, 3 * 1024 * 1024, 9 * 1024 * 1024];
+    let (broker, port) = start_redpanda().await;
+    let brokers = format!("127.0.0.1:{port}");
+    let topic = "native-queue-large-records";
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    admin
+        .create_topics(
+            &[NewTopic::new(topic, 1, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .set("message.max.bytes", "134217728")
+        .set("message.timeout.ms", "30000")
+        .create()
+        .unwrap();
+    let mut payloads: Vec<String> = (0..SMALL_BEFORE)
+        .map(|row| format!("{{\"city\":\"s{row}\",\"country\":\"US\",\"population\":{row}}}"))
+        .collect();
+    payloads.extend(LARGE.iter().map(|size| {
+        format!(
+            "{{\"city\":\"{}\",\"country\":\"US\",\"population\":{size}}}",
+            "L".repeat(*size)
+        )
+    }));
+    payloads.extend(
+        (0..SMALL_AFTER)
+            .map(|row| format!("{{\"city\":\"t{row}\",\"country\":\"CA\",\"population\":{row}}}")),
+    );
+    for payload in &payloads {
+        producer
+            .send(
+                FutureRecord::to(topic)
+                    .partition(0)
+                    .key("k")
+                    .payload(payload),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+    }
+    let total = payloads.len();
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(64 * 1024 * 1024);
+    let mut run = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        &brokers,
+        topic,
+        "large",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    runtime.start().unwrap();
+    wait_until(|| run.tasks[0].stats().rows_ingested() == total as u64).await;
+    assert_eq!(run.tasks[0].stats().errors(), 0);
+    assert_eq!(
+        run.tasks[0].stats().source_offset(),
+        i64::try_from(total).unwrap() - 1,
+        "the last record, behind four oversized ones, was consumed"
+    );
+    assert_eq!(run.segments[0].num_rows(), total);
+    run.tasks[0].request_shutdown();
+    run.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    drop(producer);
+    drop(admin);
+    drop(broker);
 }
