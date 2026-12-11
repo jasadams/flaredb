@@ -170,11 +170,9 @@ struct LoopContext {
     schema: SchemaRef,
     deser_schema: SchemaRef,
     /// The live partition source. A seal switches this to a fresh empty
-    /// successor and retires the old segment from the published snapshot.
+    /// successor and retires the old segment from the published snapshot. The
+    /// successor's managed baseline is charged on its first append.
     segment: RwLock<Arc<MutableSegment>>,
-    /// One empty successor pre-created while the budget had room, so a seal
-    /// never has to reserve a fresh managed baseline under pressure.
-    spare: Mutex<Option<Arc<MutableSegment>>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
     partition: i32,
@@ -219,38 +217,6 @@ impl LoopContext {
             .write()
             .map_err(|error| anyhow::anyhow!("mutable segment slot poisoned: {error}"))? = next;
         Ok(())
-    }
-
-    fn take_spare(&self) -> Result<Option<Arc<MutableSegment>>> {
-        Ok(self
-            .spare
-            .lock()
-            .map_err(|error| anyhow::anyhow!("spare segment slot poisoned: {error}"))?
-            .take())
-    }
-
-    fn set_spare(&self, spare: Arc<MutableSegment>) -> Result<()> {
-        *self
-            .spare
-            .lock()
-            .map_err(|error| anyhow::anyhow!("spare segment slot poisoned: {error}"))? =
-            Some(spare);
-        Ok(())
-    }
-
-    /// Replenish the spare while the budget has room; a refusal is retried on a
-    /// later record and never fails the record or the seal.
-    fn ensure_spare(&self) {
-        let present = self.spare.lock().map_or(true, |spare| spare.is_some());
-        if present {
-            return;
-        }
-        let Ok(segment) = self.mutable_segment() else {
-            return;
-        };
-        if let Ok(spare) = segment.next_empty_successor() {
-            let _ = self.set_spare(spare);
-        }
     }
 }
 
@@ -648,9 +614,7 @@ impl IngestionRuntime {
     /// and the source baseline this partition added.
     fn admit_partition(&self, ctx: &LoopContext) -> Result<(usize, usize)> {
         let source_baseline =
-            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?
-                .checked_mul(2)
-                .context("partition baseline overflow")?;
+            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
         let minimum_capture =
             crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
                 &ctx.schema,
@@ -716,9 +680,7 @@ impl IngestionRuntime {
             crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
         self.check_registration(
             1,
-            baseline
-                .checked_mul(2)
-                .context("partition baseline overflow")?,
+            baseline,
             crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
                 &ctx.schema,
             )?,
@@ -1102,9 +1064,6 @@ impl IngestionTask {
         shutdown: &Arc<AtomicBool>,
         runtime: &Arc<IngestionRuntime>,
     ) -> Result<Self> {
-        // Reserve the seal successor while the budget has room; a full budget
-        // must never be the reason a seal cannot retire memory.
-        let spare = mutable_segment.next_empty_successor()?;
         // Retain the generation selected when this task was created. A queued
         // seal cannot adopt a later DROP/recreate generation at publication.
         let native_uuid = catalog
@@ -1155,7 +1114,6 @@ impl IngestionTask {
             schema,
             deser_schema,
             segment: RwLock::new(mutable_segment),
-            spare: Mutex::new(Some(spare)),
             catalog,
             data_dir,
             partition,
@@ -1880,7 +1838,6 @@ impl IngestionTask {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        ctx.ensure_spare();
         let batch = ctx
             .transforms
             .as_ref()
@@ -2205,25 +2162,8 @@ impl IngestionTask {
         pk_batches: Option<&[RecordBatch]>,
         segment: &Arc<MutableSegment>,
     ) -> Result<()> {
-        let spare = ctx.take_spare()?;
-        let successor = match Self::sealed_publication(ctx, segment).publish_with_successor(
-            meta,
-            pk_batches,
-            spare.clone(),
-        ) {
-            Ok(successor) => successor,
-            Err(error) => {
-                if let Some(spare) = spare {
-                    ctx.set_spare(spare)?;
-                }
-                return Err(error);
-            }
-        };
-        ctx.set_mutable_segment(Arc::clone(&successor))?;
-        if let Ok(next) = successor.next_empty_successor() {
-            ctx.set_spare(next)?;
-        }
-        Ok(())
+        let successor = Self::sealed_publication(ctx, segment).publish(meta, pk_batches)?;
+        ctx.set_mutable_segment(successor)
     }
 
     /// Seal the frozen batches with exponential backoff.

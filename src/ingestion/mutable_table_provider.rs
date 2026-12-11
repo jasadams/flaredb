@@ -357,7 +357,11 @@ impl MutableTableProvider {
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
     ) -> Result<()> {
-        let snapshot = TableSnapshot::from_catalog(&self.catalog_inputs(catalog, table_name))?;
+        // Capture under the catalog guard, then build every ParquetSegment
+        // after releasing it: a table with no live writer must not parse every
+        // footer while holding the catalog read lock.
+        let capture = TableSnapshot::capture_catalog(&self.catalog_inputs(catalog, table_name))?;
+        let snapshot = capture.into_snapshot()?;
         let mutable = Self::mutable_views(&self.mutable_segments)?;
         self.publish(snapshot.with_mutable(mutable))
     }

@@ -348,7 +348,7 @@ impl OlapSchema {
             // per-segment metadata (including index state) and the registry
             // generation read under the same catalog guard.
             let star_tree = Arc::new(StarTreeIndexCache::new(0));
-            let snapshot = crate::table_snapshot::TableSnapshot::from_catalog(
+            let snapshot = crate::table_snapshot::TableSnapshot::capture_catalog(
                 &crate::table_snapshot::SnapshotCatalog {
                     catalog: &self.catalog,
                     bitmaps: self.bitmap_registry.as_ref(),
@@ -360,7 +360,8 @@ impl OlapSchema {
                     metadata_cache: &self.parquet_metadata_cache,
                     object_store: self.object_store_config.as_ref(),
                 },
-            )?;
+            )?
+            .into_metadata_snapshot();
             if let Some(uuid) = snapshot.table_uuid()
                 && uuid != table.table_uuid()
             {
@@ -402,9 +403,10 @@ impl OlapSchema {
         })?;
         // No maintenance gate here: the native snapshot is self-contained and
         // the owned cold view is loaded atomically by the catalog. A commit that
-        // lands between them can only make the cold side newer, and the hybrid
-        // tail is filtered against that same cold capture, so no row is counted
-        // twice.
+        // lands between them can only make the cold side newer; the admitted
+        // split compares the committed segment ids with the snapshot's sealed
+        // ids and keeps everything local until the snapshot catches up, so a
+        // row cannot be counted both cold and hot.
         view.owned_table = Self::load_matching_owned(name, &table, lifetime, sink)?;
         lifetime.check()?;
         Ok(Some(view))

@@ -316,8 +316,31 @@ impl PartitionUpsertManager {
         batches: &[RecordBatch],
         bitmap: Option<&RoaringBitmap>,
     ) -> Result<()> {
+        let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
+        self.apply_staged_segment_index(segment_id, staged);
+        Ok(())
+    }
+
+    /// Build one immutable segment's index entries without changing the live
+    /// index.
+    ///
+    /// A seal stages the entries before catalog membership, then applies them
+    /// after membership succeeds, so a failed publication cannot leave the key
+    /// index pointing at a segment the catalog does not contain. Doc ids are
+    /// assigned by row position in file order across the batches; rows whose
+    /// bit is cleared in `bitmap` are skipped.
+    ///
+    /// # Errors
+    /// A primary key column is missing or a row cannot be hashed.
+    pub fn stage_segment_index(
+        &self,
+        segment_id: &str,
+        batches: &[RecordBatch],
+        bitmap: Option<&RoaringBitmap>,
+    ) -> Result<HashMap<u64, RecordLocation>> {
         // Track the global row offset across batches within this segment.
         let mut global_row: u32 = 0;
+        let mut staged = HashMap::new();
 
         for batch in batches {
             let num_rows = batch.num_rows();
@@ -342,7 +365,7 @@ impl PartitionUpsertManager {
 
                 // Insert (or overwrite) — newer segments are processed later
                 // so their entries naturally win.
-                self.pk_index.insert(
+                staged.insert(
                     pk_hash,
                     RecordLocation {
                         segment_ref: SegmentRef::Immutable {
@@ -360,7 +383,22 @@ impl PartitionUpsertManager {
                 .context("global row offset overflow in rebuild")?;
         }
 
-        Ok(())
+        Ok(staged)
+    }
+
+    /// Replace one immutable segment's live index entries with the staged set.
+    ///
+    /// Infallible: everything that can fail (hashing, columns) happened in
+    /// [`Self::stage_segment_index`].
+    pub fn apply_staged_segment_index(
+        &mut self,
+        segment_id: &str,
+        staged: HashMap<u64, RecordLocation>,
+    ) {
+        self.pk_index.retain(|_, loc| {
+            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
+        });
+        self.pk_index.extend(staged);
     }
 }
 

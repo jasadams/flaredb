@@ -141,11 +141,6 @@ impl TableSnapshot {
     }
 
     #[must_use]
-    pub fn sealed_segments(&self) -> &[Arc<ParquetSegment>] {
-        &self.sealed
-    }
-
-    #[must_use]
     pub fn mutable(&self) -> &[MutableSegmentView] {
         &self.mutable
     }
@@ -227,45 +222,77 @@ impl std::fmt::Debug for SnapshotCatalog<'_> {
     }
 }
 
-impl TableSnapshot {
-    /// Build the sealed generation of a table from the catalog.
+/// A cheap reader-side capture of one table's sealed membership.
+///
+/// Everything here is a clone of catalog state (metadata, schema, reader
+/// policy, index configuration and validity) plus the process caches needed to
+/// construct [`ParquetSegment`]s later. [`TableSnapshot::capture_catalog`]
+/// reads all of it under one catalog guard; nothing that opens a segment's
+/// index directory or parses a footer happens while the guard is held.
+pub struct CatalogCapture {
+    table_name: String,
+    table_uuid: Option<String>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    sealed_metadata: Vec<SegmentMetadata>,
+    data_dir: std::path::PathBuf,
+    inverted_columns: Option<Arc<[String]>>,
+    bloom_columns: Arc<[String]>,
+    index_catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
+    validity: Option<Arc<TableValidity>>,
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
+    star_tree_cache: Arc<crate::index_cache::StarTreeIndexCache>,
+    inverted_cache: Option<Arc<crate::index_cache::InvertedIndexCache>>,
+    bloom_cache: Option<Arc<crate::index_cache::BloomFilterCache>>,
+    range_cache: Option<Arc<crate::index_cache::RangeIndexCache>>,
+    metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    object_store: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+}
+
+impl std::fmt::Debug for CatalogCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogCapture")
+            .field("table_uuid", &self.table_uuid)
+            .field("sealed_segments", &self.sealed_metadata.len())
+            .field("validity_segments", &self.validity.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CatalogCapture {
+    /// A snapshot for a reader that only needs membership and validity.
     ///
-    /// Catalog membership and the registry generation are captured together
-    /// (writers publish catalog first, then registry), and the per-segment
-    /// catalog metadata - including its index state - is carried unchanged so
-    /// admitted views do not lose sidecar index knowledge. The result has no
-    /// mutable views; callers add their own with [`Self::with_mutable`].
+    /// Its sealed segment list is empty; it must not be used to scan sealed
+    /// data. The provider builds the scan-capable snapshot with
+    /// [`Self::into_snapshot`] after releasing the catalog guard.
+    #[must_use]
+    pub fn into_metadata_snapshot(self) -> TableSnapshot {
+        TableSnapshot::new(
+            self.table_uuid,
+            Arc::from(self.sealed_metadata),
+            Arc::from(Vec::new()),
+            Arc::from(Vec::new()),
+            self.validity,
+            self.reader_policy,
+        )
+    }
+
+    /// Build the sealed generation and its [`ParquetSegment`] handles.
+    ///
+    /// Call this after the catalog guard is released: constructing a segment
+    /// opens its index directory, reads the generation and parses its footer.
     ///
     /// # Errors
-    /// The table or one of its segments is missing, or a lock is poisoned.
-    pub fn from_catalog(input: &SnapshotCatalog<'_>) -> anyhow::Result<Self> {
-        let catalog = input
-            .catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-        let table = catalog
-            .get_table(input.table_name)
-            .with_context(|| format!("table '{}' not found in catalog", input.table_name))?;
-        let table_uuid = table.table_uuid().to_owned();
-        let reader_policy = table.reader_policy().cloned();
-        let schema = Arc::clone(table.schema());
-        let sealed_metadata = table.segments().to_vec();
-        let data_dir = catalog.data_dir().to_path_buf();
-        let inverted_columns = table.inverted_index_columns().map(Arc::<[String]>::from);
-        let bloom_columns = Arc::<[String]>::from(table.bloom_filter_column_names());
-        let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
-            crate::index_catalog::ManifestIndexCatalog::from_table(input.table_name, table),
-        );
-        let validity =
-            crate::bitmap_registry::current_table_validity(input.bitmaps, input.table_name)
-                .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
-                .map(Arc::new);
-        let sealed: Vec<Arc<ParquetSegment>> = sealed_metadata
+    /// A segment cannot be constructed.
+    pub fn into_snapshot(self) -> anyhow::Result<TableSnapshot> {
+        let schema = Arc::clone(&self.schema);
+        let sealed: Vec<Arc<ParquetSegment>> = self
+            .sealed_metadata
             .iter()
             .map(|segment| {
-                let seg_dir = data_dir
+                let seg_dir = self
+                    .data_dir
                     .join("tables")
-                    .join(input.table_name)
+                    .join(&self.table_name)
                     .join(&segment.id);
                 let ps = ParquetSegment::with_index_cache_and_location(
                     seg_dir,
@@ -273,15 +300,15 @@ impl TableSnapshot {
                     None,
                     None,
                     segment.row_count,
-                    Arc::clone(input.star_tree_cache),
-                    input.inverted_cache.map(Arc::clone),
-                    input.bloom_cache.map(Arc::clone),
-                    input.range_cache.map(Arc::clone),
+                    Arc::clone(&self.star_tree_cache),
+                    self.inverted_cache.as_ref().map(Arc::clone),
+                    self.bloom_cache.as_ref().map(Arc::clone),
+                    self.range_cache.as_ref().map(Arc::clone),
                     segment.parquet_location.clone(),
                     segment.size_bytes,
                 );
                 let ps = if segment.parquet_location.starts_with("s3://") {
-                    if let Some(object_store) = input.object_store {
+                    if let Some(object_store) = &self.object_store {
                         ps.with_object_store_config(Arc::clone(object_store))
                     } else {
                         ps
@@ -289,22 +316,71 @@ impl TableSnapshot {
                 } else {
                     ps
                 };
-                let ps = ps.with_metadata_cache(Arc::clone(input.metadata_cache));
-                let ps = ps
-                    .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
-                let ps = ps.with_index_catalog(Arc::clone(&index_catalog), input.table_name);
+                let ps = ps.with_metadata_cache(Arc::clone(&self.metadata_cache));
+                let ps = ps.with_index_columns(
+                    self.inverted_columns.clone(),
+                    Some(Arc::clone(&self.bloom_columns)),
+                );
+                let ps = ps.with_index_catalog(Arc::clone(&self.index_catalog), &self.table_name);
                 Ok(Arc::new(ps))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        drop(catalog);
-        Ok(Self::new(
-            Some(table_uuid),
-            Arc::from(sealed_metadata),
+        Ok(TableSnapshot::new(
+            self.table_uuid,
+            Arc::from(self.sealed_metadata),
             Arc::from(sealed),
             Arc::from(Vec::new()),
-            validity,
-            reader_policy,
+            self.validity,
+            self.reader_policy,
         ))
+    }
+}
+
+impl TableSnapshot {
+    /// Capture one table's sealed membership, validity and reader policy under
+    /// a single catalog read.
+    ///
+    /// The capture is cheap clones; [`CatalogCapture::into_snapshot`] builds
+    /// the scan-capable sealed list afterwards, with no catalog lock held.
+    ///
+    /// # Errors
+    /// The table is missing or a lock is poisoned.
+    pub fn capture_catalog(input: &SnapshotCatalog<'_>) -> anyhow::Result<CatalogCapture> {
+        let catalog = input
+            .catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        let table = catalog
+            .get_table(input.table_name)
+            .with_context(|| format!("table '{}' not found in catalog", input.table_name))?;
+        let capture = CatalogCapture {
+            table_name: input.table_name.to_owned(),
+            table_uuid: Some(table.table_uuid().to_owned()),
+            schema: Arc::clone(table.schema()),
+            sealed_metadata: table.segments().to_vec(),
+            data_dir: catalog.data_dir().to_path_buf(),
+            inverted_columns: table.inverted_index_columns().map(Arc::<[String]>::from),
+            bloom_columns: Arc::from(table.bloom_filter_column_names()),
+            index_catalog: Arc::new(crate::index_catalog::ManifestIndexCatalog::from_table(
+                input.table_name,
+                table,
+            )),
+            validity: crate::bitmap_registry::current_table_validity(
+                input.bitmaps,
+                input.table_name,
+            )
+            .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
+            .map(Arc::new),
+            reader_policy: table.reader_policy().cloned(),
+            star_tree_cache: Arc::clone(input.star_tree_cache),
+            inverted_cache: input.inverted_cache.map(Arc::clone),
+            bloom_cache: input.bloom_cache.map(Arc::clone),
+            range_cache: input.range_cache.map(Arc::clone),
+            metadata_cache: Arc::clone(input.metadata_cache),
+            object_store: input.object_store.map(Arc::clone),
+        };
+        drop(catalog);
+        Ok(capture)
     }
 
     /// Attach the mutable views a publication captured.

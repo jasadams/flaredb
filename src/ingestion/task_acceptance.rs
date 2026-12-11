@@ -776,16 +776,17 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn seal_uses_the_successor_reserved_at_admission_when_the_budget_is_full() {
+async fn successive_seals_charge_each_successor_on_its_first_append() {
     use datafusion::arrow::array::{Int64Array, StringArray};
 
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
     let schema = fixture_schema(false);
     let baseline = MutableSegment::managed_baseline_bytes(&schema).unwrap();
-    // Room for two baselines (live + spare), the completion workspace and data.
-    let runtime = local_runtime(baseline * 4 + 4 * 1024 * 1024);
-    let _pipeline = pipeline(
+    // One live managed segment plus room for data; a seal must not need a
+    // second baseline while the retired segment is still held by a reader.
+    let runtime = local_runtime(baseline + 4 * 1024 * 1024);
+    let mut pipeline = pipeline(
         &runtime,
         &catalog,
         dir.path(),
@@ -797,47 +798,108 @@ async fn seal_uses_the_successor_reserved_at_admission_when_the_budget_is_full()
         false,
         false,
     );
+    // The pipeline's construction list is not a reader; keep only the provider.
+    pipeline.segments.clear();
     let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
     let ctx = &contexts[0];
     let budget = runtime.budget();
     let limit = budget.limit();
-    let segment = ctx.mutable_segment().unwrap();
 
-    let mut offset = 0_i64;
-    loop {
+    for seal in 0..3_i64 {
+        // Fill the live segment until the budget refuses another batch.
+        let segment = ctx.mutable_segment().unwrap();
+        let mut offset = ctx.stats.durable_offset() + 1;
+        loop {
+            let rows = 64;
+            let city: Vec<&str> = (0..rows).map(|_| "Tokyo").collect();
+            let country: Vec<&str> = (0..rows).map(|_| "Japan").collect();
+            let population: Vec<i64> = (0..rows).map(|_| seal).collect();
+            let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(city)),
+                    Arc::new(StringArray::from(country)),
+                    Arc::new(Int64Array::from(population)),
+                ],
+            )
+            .unwrap();
+            if segment.append(batch, offset).is_err() {
+                break;
+            }
+            offset += 64;
+        }
         let used = budget.try_snapshot().unwrap().used;
-        if limit.saturating_sub(used) < baseline {
-            break;
-        }
-        let rows = 64;
-        let city: Vec<&str> = (0..rows).map(|_| "Tokyo").collect();
-        let country: Vec<&str> = (0..rows).map(|_| "Japan").collect();
-        let population: Vec<i64> = (0..rows).map(|_| 1).collect();
-        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(city)),
-                Arc::new(StringArray::from(country)),
-                Arc::new(Int64Array::from(population)),
-            ],
-        )
-        .unwrap();
-        if segment.append(batch, offset).is_err() {
-            break;
-        }
-        offset += 64;
-    }
-    let used = budget.try_snapshot().unwrap().used;
-    assert!(
-        limit.saturating_sub(used) < baseline,
-        "the test must fill the budget to within one baseline: used={used} limit={limit} baseline={baseline}"
-    );
+        assert!(
+            limit.saturating_sub(used) < baseline,
+            "round {seal} must fill the budget: used={used} limit={limit} baseline={baseline}"
+        );
 
-    // A fresh successor baseline would not fit; the spare reserved at
-    // admission must let the seal retire the rows anyway.
+        drop(segment);
+        // A reader pins the retired segment across the seal, so the budget stays
+        // full when the successor is created.
+        let reader = pipeline.provider.snapshot().unwrap();
+        IngestionTask::flush_segment(ctx).await.unwrap();
+        let successor = ctx.mutable_segment().unwrap();
+        assert_eq!(successor.num_rows(), 0);
+        assert_eq!(successor.latest_offset(), ctx.stats.durable_offset() + 1);
+
+        // The deferred baseline is refused while the reader holds the retired
+        // segment: ordinary append backpressure, not a failed seal.
+        let record = format!(r#"{{"city":"post-seal-{seal}","country":"JP","population":1}}"#);
+        let error = IngestionTask::process_record(ctx, record.as_bytes(), offset).unwrap_err();
+        assert!(
+            capacity_error(&error).is_some(),
+            "round {seal}: a full budget must backpressure the first successor append, got {error:#}"
+        );
+        assert_eq!(successor.num_rows(), 0);
+
+        // Once the reader drops the retired segment the deferred baseline fits
+        // and the same append succeeds.
+        drop(reader);
+        IngestionTask::process_record(ctx, record.as_bytes(), offset).unwrap();
+        assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seal_successor_takes_its_created_at_at_seal_time() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let _pipeline = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "age",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_duration = Some(Duration::from_millis(200));
+    let ctx = &contexts[0];
+
+    IngestionTask::process_record(ctx, br#"{"city":"a","country":"US","population":1}"#, 0)
+        .unwrap();
+    // The live segment is due; sealing it creates the successor now.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(IngestionTask::flush_due(ctx).unwrap());
     IngestionTask::flush_segment(ctx).await.unwrap();
-    assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
-    assert_eq!(ctx.stats.durable_offset(), offset - 64);
+
+    // The successor's clock starts at the seal, so a record appended right
+    // after adoption does not make the segment immediately due (a spare
+    // reserved at admission would).
+    IngestionTask::process_record(ctx, br#"{"city":"b","country":"US","population":1}"#, 1)
+        .unwrap();
+    assert!(
+        !IngestionTask::flush_due(ctx).unwrap(),
+        "a fresh successor must not inherit the sealed segment's age"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
