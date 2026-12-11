@@ -99,7 +99,7 @@ fn build_provider(
     schema: &datafusion::arrow::datatypes::SchemaRef,
     inverted_cache: Option<Arc<InvertedIndexCache>>,
 ) -> Arc<MutableTableProvider> {
-    // Empty initial immutable table — refresh_immutable_from_catalog rebuilds it
+    // Empty initial immutable table — refresh_from_catalog rebuilds it
     // from the catalog using the wired-in caches, exactly like production.
     let immutable: Arc<dyn TableProvider> = Arc::new(rust_olap::table_provider::SegmentTable::new(
         Arc::clone(schema),
@@ -138,7 +138,7 @@ fn build_provider(
     );
 
     provider
-        .refresh_immutable_from_catalog(catalog, "cities")
+        .refresh_from_catalog(catalog, "cities")
         .expect("refresh immutable snapshot from catalog");
 
     Arc::new(provider)

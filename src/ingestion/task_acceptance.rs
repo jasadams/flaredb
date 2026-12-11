@@ -203,9 +203,7 @@ pub(super) fn pipeline(
         .unwrap()
         .with_bitmap_registry(Arc::clone(&bitmaps)),
     );
-    provider
-        .refresh_immutable_from_catalog(catalog, table)
-        .unwrap();
+    provider.refresh_from_catalog(catalog, table).unwrap();
     let health = Arc::new(RwLock::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let tasks = partitions
@@ -801,7 +799,9 @@ async fn seal_publication_stage_failures_remain_replayable() {
             .unwrap();
         ctx.fail_point.store(point, Ordering::Relaxed);
         assert!(IngestionTask::flush_segment(ctx).await.is_err());
-        assert_eq!(ctx.mutable_segment.num_rows(), 1);
+        // Publication is one step: the segment is visible and the rows it took
+        // are gone before the later bookkeeping failure points run.
+        assert_eq!(ctx.mutable_segment.num_rows(), 0);
         assert_eq!(ctx.stats.durable_offset(), -1);
         // The Iceberg commit already happened: it is what makes the offset durable,
         // and a restart rebuilds the segment, its validity and the key index from it.
@@ -811,14 +811,16 @@ async fn seal_publication_stage_failures_remain_replayable() {
         );
         pipeline
             .provider
-            .refresh_immutable_from_catalog(&catalog, "stages")
+            .refresh_from_catalog(&catalog, "stages")
             .unwrap();
-        assert!(
+        assert_eq!(
             pipeline
                 .provider
-                .published_segment_ids_unfenced()
+                .snapshot()
                 .unwrap()
-                .is_empty()
+                .sealed_metadata()
+                .len(),
+            1
         );
         ctx.fail_point.store(0, Ordering::Relaxed);
         IngestionTask::flush_segment(ctx).await.unwrap();
@@ -1038,7 +1040,7 @@ async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
         .with_bitmap_registry(Arc::clone(&bitmaps)),
     );
     provider
-        .refresh_immutable_from_catalog(&restarted_catalog, "people")
+        .refresh_from_catalog(&restarted_catalog, "people")
         .unwrap();
     let restarted = SessionContext::new();
     restarted.register_table("people", provider).unwrap();
@@ -1179,9 +1181,7 @@ async fn restarted_rows(
         .unwrap()
         .with_bitmap_registry(Arc::clone(&bitmaps)),
     );
-    provider
-        .refresh_immutable_from_catalog(&catalog, table)
-        .unwrap();
+    provider.refresh_from_catalog(&catalog, table).unwrap();
     let ctx = SessionContext::new();
     ctx.register_table(table, provider).unwrap();
     city_rows(&ctx, &format!("SELECT * FROM {table} ORDER BY city")).await
@@ -1735,8 +1735,9 @@ async fn failure_after_checkpoint_retains_one_durable_published_winner() {
     assert_eq!(
         pipeline
             .provider
-            .published_segment_ids_unfenced()
+            .snapshot()
             .unwrap()
+            .sealed_metadata()
             .len(),
         1
     );

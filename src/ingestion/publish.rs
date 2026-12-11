@@ -3,11 +3,10 @@
 //!
 //! The ingestion task and the concurrent ingest/query contract test both run
 //! [`SealedPublication::publish`], so the order the readers see is one piece of
-//! code. Under the table's publication fence it stages the flush, makes the
-//! segment's catalog membership and (for an upsert table) its all-valid bitmap
-//! visible together, and moves the key index from the mutable segment to the
-//! sealed one. [`MutableTableProvider::finish_flush`] then swaps the readers'
-//! view and drops the flushed rows.
+//! code. It makes the segment's catalog membership and its validity generation
+//! visible, moves the key index from the mutable segment to the sealed one, and
+//! then publishes one [`crate::table_snapshot::TableSnapshot`] in which the new
+//! segment is present and the rows it took from the mutable buffer are gone.
 
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -117,9 +116,8 @@ impl SealedPublication<'_> {
         Ok(Some(view.read_pk_batches(file, &columns).await?))
     }
 
-    /// Make the sealed segment visible to the catalog and the key index, under
-    /// the publication fence. `key_batches` is [`Self::read_sealed_keys`]'s
-    /// result.
+    /// Make the sealed segment visible to the catalog, the key index and the
+    /// readers' snapshot. `key_batches` is [`Self::read_sealed_keys`]' result.
     ///
     /// # Errors
     /// A poisoned lock, a closed table generation, a conflicting replay, or a
@@ -129,14 +127,8 @@ impl SealedPublication<'_> {
         meta: SegmentMetadata,
         key_batches: Option<&[RecordBatch]>,
     ) -> Result<()> {
-        let _publication = self
-            .provider
-            .publication_fence()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("publication fence poisoned during seal: {e}"))?;
+        let writer = self.provider.publication_writer()?;
         let new_segment_id = meta.id.clone();
-        self.provider
-            .stage_flush_unfenced(self.segment.as_ref(), &new_segment_id)?;
         let flushed_row_count = meta.row_count;
         // Admission sees flush membership, validity and hot removal as one
         // manager-serialized publication.
@@ -206,6 +198,13 @@ impl SealedPublication<'_> {
 
         // Keep the manager through publication.
         drop(publication_manager);
+
+        // One snapshot: the committed segment is present and the rows it took
+        // are gone. Readers that took the previous snapshot finish copying its
+        // rows before the buffer is cleared.
+        self.provider
+            .publish_sealed_locked(self.catalog, self.table_name, self.segment)?;
+        drop(writer);
 
         Ok(())
     }

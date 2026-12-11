@@ -3,10 +3,9 @@
 //! One writer appends rows to a live mutable segment and seals it into a local
 //! file-backed Iceberg warehouse many times, in the order the Kafka task's flush
 //! uses (`IngestionTask::flush_segment_locked`): take the table's seal lock,
-//! `freeze_capture`, `seal_segment`, publish the sealed segment, then
-//! `finish_flush` (refresh the immutable side and drop the flushed mutable
-//! rows). Several readers query the table through `ManagedQuery`, the entry the
-//! HTTP API uses, the whole time.
+//! `freeze_capture`, `seal_segment`, then publish the sealed segment, which
+//! retires the flushed mutable rows in the same snapshot. Several readers query
+//! the table through `ManagedQuery`, the entry the HTTP API uses, the whole time.
 //!
 //! Two tables run the same way: an append-only one, and an upsert one whose
 //! writer repeats keys. Both writers admit every batch through
@@ -190,11 +189,10 @@ impl Rig {
         let provider = Arc::new(
             MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
                 .expect("mutable table provider")
-                .with_upsert_registry(pk_registry)
                 .with_bitmap_registry(Arc::clone(&bitmaps)),
         );
         provider
-            .refresh_immutable_from_catalog(&catalog, TABLE)
+            .refresh_from_catalog(&catalog, TABLE)
             .expect("refresh immutable snapshot");
         ctx.register_table(
             format!("public.{TABLE}"),
@@ -222,7 +220,7 @@ impl Rig {
         let rows = batch(self.kind, first_row, BATCH_ROWS);
         let offset = first_row + BATCH_ROWS - 1;
         Admission::new(
-            self.provider.publication_fence(),
+            &self.provider,
             &self.segment,
             self.manager.as_deref(),
             &self.bitmaps,
@@ -277,10 +275,6 @@ impl Rig {
         publication
             .publish(meta, keys.as_deref())
             .expect("publish sealed segment");
-        pace.wait().await;
-        self.provider
-            .finish_flush(&self.catalog, TABLE, &self.segment)
-            .expect("finish flush");
         pace.wait().await;
     }
 }

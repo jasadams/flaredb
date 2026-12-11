@@ -2323,6 +2323,13 @@ async fn fla189_managed_snapshot_aliases_append_and_expiry() {
         "event_hour,event_type,duration_ms,session\n2026-10-29 13,click,999,new\n",
     );
     segment.append(appended, 1).unwrap();
+    // The writer publishes the new hot rows; the query bound above keeps the
+    // snapshot it planned with.
+    h.mutable_provider
+        .as_ref()
+        .expect("the harness registers its live provider")
+        .publish_current("events")
+        .unwrap();
     let plan = query.plan(df).await.unwrap();
     // An admission bound before an append: the harness cannot replay it, so
     // guard the bound plan directly (FLA-201).
@@ -2477,12 +2484,12 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
     )
     .await;
     {
-        let _publication = provider.publication_fence().lock().unwrap();
-        provider.stage_flush_unfenced(source, &metadata.id).unwrap();
         let mut catalog = h.catalog.write().unwrap();
         catalog.add_segment("events", metadata).unwrap();
     }
-    provider.finish_flush(&h.catalog, "events", source).unwrap();
+    provider
+        .publish_sealed(&h.catalog, "events", source)
+        .unwrap();
     assert_eq!(source.num_rows(), 0);
     let plan = query.plan(df).await.unwrap();
     // Admission captured before the flush published: guard the bound plan
@@ -2559,6 +2566,11 @@ async fn fla189_managed_nullable_count_and_mutable_invalidation() {
         .unwrap()
         .invalidate_row(0)
         .unwrap();
+    h.mutable_provider
+        .as_ref()
+        .expect("the harness registers its live provider")
+        .publish_current("events")
+        .unwrap();
     let plan = query.plan(df).await.unwrap();
     // Admitted before the row invalidation: guard the bound plan directly
     // (FLA-201).
@@ -2608,6 +2620,11 @@ async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
         roaring::RoaringBitmap::from_iter([0, 1]),
     )
     .unwrap();
+    h.mutable_provider
+        .as_ref()
+        .expect("the harness registers its live provider")
+        .publish_current("events")
+        .unwrap();
     let plan = query.plan(df).await.unwrap();
     // Admitted before the later registry bitmap: guard the bound plan directly
     // (FLA-201).

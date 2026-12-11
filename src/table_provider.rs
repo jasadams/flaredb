@@ -209,6 +209,19 @@ impl SegmentTable {
     pub fn segments(&self) -> &[Arc<ParquetSegment>] {
         &self.segments
     }
+
+    /// The validity generation this table's live source currently holds.
+    pub(crate) fn validity_generation(
+        &self,
+    ) -> anyhow::Result<Option<crate::bitmap_registry::TableValidity>> {
+        self.current_validity()
+    }
+
+    /// The reader policy this table enforces, if any.
+    #[must_use]
+    pub(crate) const fn reader_policy(&self) -> Option<&crate::read_lifetime::ReaderPolicy> {
+        self.reader_policy.as_ref()
+    }
 }
 
 #[allow(clippy::too_many_lines)]

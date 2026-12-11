@@ -824,10 +824,12 @@ impl HarnessBuilder {
                 SegmentTable::new(Arc::clone(&full_schema), Vec::new(), Arc::clone(&pq_cache)),
             );
             let provider = Arc::new(
-                MutableTableProvider::new(full_schema, empty_immutable, list, pq_cache).unwrap(),
+                MutableTableProvider::new(full_schema, empty_immutable, list, pq_cache)
+                    .unwrap()
+                    .with_bitmap_registry(Arc::clone(&bitmaps)),
             );
             provider
-                .refresh_immutable_from_catalog(&catalog, &self.table_name)
+                .refresh_from_catalog(&catalog, &self.table_name)
                 .expect("refresh immutable snapshot from catalog");
             mutable_provider = Some(Arc::clone(&provider));
             ctx.register_table(
@@ -1559,10 +1561,13 @@ pub async fn build_sealed_fixture(
             Vec::new(),
             Arc::clone(&cache),
         ));
-        let provider =
-            Arc::new(MutableTableProvider::new(Arc::clone(&schema), empty, list, cache).unwrap());
+        let provider = Arc::new(
+            MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
+                .unwrap()
+                .with_bitmap_registry(Arc::clone(&bitmaps)),
+        );
         provider
-            .refresh_immutable_from_catalog(&catalog, table)
+            .refresh_from_catalog(&catalog, table)
             .expect("refresh immutable snapshot from catalog");
         mutable_provider = Some(Arc::clone(&provider));
         ctx.register_table(

@@ -1796,7 +1796,7 @@ impl IngestionTask {
             .into());
         }
         let admission = crate::upsert::manager::Admission::new(
-            ctx.table_provider.publication_fence(),
+            &ctx.table_provider,
             &ctx.mutable_segment,
             ctx.upsert_manager.as_deref(),
             &ctx.bitmap_registry,
@@ -1873,6 +1873,11 @@ impl IngestionTask {
             .context("failed to capture mutable segment for flush")?;
 
         if frozen.is_empty() {
+            // A previous attempt may have committed and published this offset
+            // before a later bookkeeping step failed. The catalog's committed
+            // segment is the durable truth: advancing the resume offset from it
+            // makes the retry idempotent instead of replaying the records.
+            Self::complete_published_empty(ctx)?;
             return Ok(());
         }
         #[cfg(test)]
@@ -2006,15 +2011,36 @@ impl IngestionTask {
         Ok(())
     }
 
+    /// Advance the durable offset for an empty mutable buffer when the catalog
+    /// already holds the segment a previous flush committed for this offset.
+    fn complete_published_empty(ctx: &LoopContext) -> Result<()> {
+        let latest_offset = ctx.mutable_segment.latest_offset();
+        let segment_id = super::flush::streaming_segment_id(
+            &ctx.config.table_name,
+            ctx.partition,
+            latest_offset,
+        );
+        let published = ctx
+            .catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+            .get_table(&ctx.config.table_name)
+            .is_some_and(|table| {
+                table
+                    .segments()
+                    .iter()
+                    .any(|segment| segment.id == segment_id)
+            });
+        if published {
+            Self::complete_flush(ctx, latest_offset)?;
+        }
+        Ok(())
+    }
+
     /// Publication is last: local catalog and all required validity stores
     /// precede the atomic immutable/mutable visibility change. The durable
     /// offset is the one the seal's Iceberg commit recorded.
     fn complete_flush(ctx: &LoopContext, latest_offset: i64) -> Result<()> {
-        ctx.table_provider.finish_flush(
-            &ctx.catalog,
-            &ctx.config.table_name,
-            &ctx.mutable_segment,
-        )?;
         ctx.stats
             .durable_offset
             .store(latest_offset, Ordering::Relaxed);

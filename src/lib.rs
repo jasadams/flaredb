@@ -53,6 +53,7 @@ pub mod storage_drop;
 pub mod table_config;
 pub mod table_provider;
 pub mod table_settings;
+pub mod table_snapshot;
 pub mod udaf;
 pub mod upsert;
 

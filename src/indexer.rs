@@ -89,7 +89,7 @@ pub struct BackgroundIndexer {
 }
 
 impl BackgroundIndexer {
-    /// Refresh active table providers under their existing publication fence.
+    /// Refresh active table providers through the shared snapshot publication.
     #[must_use]
     pub fn with_provider_registry(
         mut self,
@@ -538,63 +538,59 @@ fn clear_deleted_star_tree(
     let provider = providers.and_then(|registry| {
         crate::ingestion::mutable_table_provider::get_table_provider(registry, &job.table_name)
     });
-    let _fence = provider
-        .as_ref()
-        .map(|provider| {
-            provider
-                .publication_fence()
-                .lock()
-                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
-        })
-        .transpose()?;
-    let mut cat = catalog
-        .write()
-        .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-    let table = cat
-        .get_table(&job.table_name)
-        .context("index table missing")?;
-    if !action_matches(table, &job.action) {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        table
-            .segments()
-            .iter()
-            .any(|segment| segment.id == job.segment_id),
-        "index segment missing"
-    );
-    let unmanaged_index = table.reader_policy().is_none().then(|| {
-        cat.data_dir()
-            .join("tables")
-            .join(&job.table_name)
-            .join(&job.segment_id)
-            .join(STAR_TREE_INDEX_FILENAME)
-    });
-    cat.set_segment_index(
-        &job.table_name,
-        &job.segment_id,
-        SidecarKind::StarTree,
-        None,
-    )?;
-    if let Some(path) = unmanaged_index {
-        // Local reader generations retain hardlinks under the same barrier.
-        // Retiring the canonical name cannot remove their captured bytes.
-        crate::file_lifetime::with_local_mutation(|| {
-            anyhow::ensure!(
-                cat.get_table(&job.table_name)
-                    .is_some_and(|table| action_matches(table, &job.action)),
-                "index configuration changed before deletion"
-            );
-            match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error).context("retire unmanaged star-tree index"),
-            }
-        })?;
-    }
-    drop(cat);
+    let change = || -> anyhow::Result<()> {
+        let mut cat = catalog
+            .write()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        let table = cat
+            .get_table(&job.table_name)
+            .context("index table missing")?;
+        if !action_matches(table, &job.action) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            table
+                .segments()
+                .iter()
+                .any(|segment| segment.id == job.segment_id),
+            "index segment missing"
+        );
+        let unmanaged_index = table.reader_policy().is_none().then(|| {
+            cat.data_dir()
+                .join("tables")
+                .join(&job.table_name)
+                .join(&job.segment_id)
+                .join(STAR_TREE_INDEX_FILENAME)
+        });
+        cat.set_segment_index(
+            &job.table_name,
+            &job.segment_id,
+            SidecarKind::StarTree,
+            None,
+        )?;
+        if let Some(path) = unmanaged_index {
+            // Local reader generations retain hardlinks under the same barrier.
+            // Retiring the canonical name cannot remove their captured bytes.
+            crate::file_lifetime::with_local_mutation(|| {
+                anyhow::ensure!(
+                    cat.get_table(&job.table_name)
+                        .is_some_and(|table| action_matches(table, &job.action)),
+                    "index configuration changed before deletion"
+                );
+                match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error).context("retire unmanaged star-tree index"),
+                }
+            })?;
+        }
+        drop(cat);
+        Ok(())
+    };
     if let Some(provider) = provider.as_ref() {
-        provider.refresh_immutable_from_catalog_unfenced(catalog, &job.table_name)?;
+        provider.with_publication(catalog, &job.table_name, change)?;
+    } else {
+        change()?;
     }
     // Managed artifacts remain with their owning generation until retirement.
     Ok(())
@@ -802,43 +798,39 @@ fn attach_staged_index(
     let provider = provider_registry.and_then(|registry| {
         crate::ingestion::mutable_table_provider::get_table_provider(registry, &job.table_name)
     });
-    let _publication = provider
-        .as_ref()
-        .map(|provider| {
-            provider
-                .publication_fence()
-                .lock()
-                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
-        })
-        .transpose()?;
-    let mut cat = catalog
-        .write()
-        .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-    let Some(table) = cat.get_table(&job.table_name).cloned() else {
-        return Ok(false);
-    };
-    if !source.matches(&table, job)? {
-        return Ok(false);
-    }
-    // Catalog-first storage-barrier order matches reader capture.
-    let attached = crate::file_lifetime::with_local_mutation(|| {
+    let change = || -> anyhow::Result<bool> {
+        let mut cat = catalog
+            .write()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        let Some(table) = cat.get_table(&job.table_name).cloned() else {
+            return Ok(false);
+        };
         if !source.matches(&table, job)? {
             return Ok(false);
         }
-        let (kind, state) = built_index(&job.action, index_size);
-        let filenames = staged_filenames(&job.action);
-        let promoted = promote_index_files(directory, staging, &filenames)?;
-        if let Err(error) = cat.set_segment_index(&job.table_name, &job.segment_id, kind, state) {
-            restore_index_files(directory, staging, &promoted)?;
-            return Err(error).context("publish index record");
-        }
-        Ok(true)
-    })?;
-    drop(cat);
-    if attached && let Some(provider) = provider.as_ref() {
-        provider.refresh_immutable_from_catalog_unfenced(catalog, &job.table_name)?;
+        // Catalog-first storage-barrier order matches reader capture.
+        let attached = crate::file_lifetime::with_local_mutation(|| {
+            if !source.matches(&table, job)? {
+                return Ok(false);
+            }
+            let (kind, state) = built_index(&job.action, index_size);
+            let filenames = staged_filenames(&job.action);
+            let promoted = promote_index_files(directory, staging, &filenames)?;
+            if let Err(error) = cat.set_segment_index(&job.table_name, &job.segment_id, kind, state)
+            {
+                restore_index_files(directory, staging, &promoted)?;
+                return Err(error).context("publish index record");
+            }
+            Ok(true)
+        })?;
+        drop(cat);
+        Ok(attached)
+    };
+    if let Some(provider) = provider.as_ref() {
+        provider.with_publication(catalog, &job.table_name, change)
+    } else {
+        change()
     }
-    Ok(attached)
 }
 
 // ---------------------------------------------------------------------------

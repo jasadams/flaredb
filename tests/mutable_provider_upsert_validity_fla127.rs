@@ -14,7 +14,7 @@
 //! `MutableTableProvider` as the `public.<table>` override, so it — not
 //! `OlapSchema`'s `SegmentTable` — serves the query. `OlapSchema` resolves each
 //! committed segment's `valid_doc_ids` from the registry, but
-//! `MutableTableProvider::refresh_immutable_from_catalog` used to build every immutable `ParquetSegment` with
+//! `MutableTableProvider::refresh_from_catalog` used to build every immutable `ParquetSegment` with
 //! `valid_doc_ids = None` and held no registry. On a fresh node
 //! (validity lives in the hydrated in-memory registry), committed upsert segments
 //! therefore served with no validity → `SELECT COUNT(*) WHERE first_seen IS NOT NULL` returned the
@@ -118,7 +118,7 @@ fn write_committed_segment(data_dir: &Path, segment_id: &str) -> (SchemaRef, u64
 }
 
 /// Build a catalog that knows about the committed segment so
-/// `refresh_immutable_from_catalog` can rebuild the immutable `SegmentTable`.
+/// `refresh_from_catalog` can rebuild the immutable `SegmentTable`.
 fn build_catalog(
     data_dir: &Path,
     schema: &SchemaRef,
@@ -177,8 +177,8 @@ fn build_provider(
         .with_bitmap_registry(Arc::clone(registry)),
     );
     provider
-        .refresh_immutable_from_catalog(catalog, TABLE)
-        .expect("refresh_immutable_from_catalog");
+        .refresh_from_catalog(catalog, TABLE)
+        .expect("refresh_from_catalog");
     provider
 }
 

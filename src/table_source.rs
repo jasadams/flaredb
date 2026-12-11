@@ -238,7 +238,10 @@ impl LiveSource {
                 &spec.runtime,
             )
             .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
-            if let Err(error) = spec.provider.add_partition(&segment) {
+            if let Err(error) = spec
+                .provider
+                .add_partition(&spec.config.table_name, &segment)
+            {
                 // The partition is registered but readers cannot see it: take
                 // it back so a retry builds it afresh.
                 spec.runtime

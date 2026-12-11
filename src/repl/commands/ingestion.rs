@@ -228,15 +228,7 @@ pub async fn handle_stop(
     )
     .context("published ingestion provider missing during stop")?;
     {
-        let _publication = provider
-            .publication_fence()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("publication fence poisoned during stop: {e}"))?;
-        active
-            .mutable_segments
-            .write()
-            .map_err(|e| anyhow::anyhow!("mutable registry poisoned during stop: {e}"))?
-            .clear();
+        provider.clear_mutable(table_name)?;
     }
 
     repl_state

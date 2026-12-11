@@ -13,8 +13,7 @@
 //! Validity is copy-on-write. A segment's bitmap is an immutable
 //! `Arc<RoaringBitmap>`; the writer never clears bits in place. A reader takes
 //! one [`TableValidity`] generation ([`table_validity`]) and keeps the `Arc`s it
-//! was given for its whole query, so it needs no copy under the publication
-//! fence. The writer builds the next generation for a whole admission batch and
+//! was given for its whole query, so it needs no copy and holds no lock. The writer builds the next generation for a whole admission batch and
 //! installs every segment's touched bitmap under one registry write lock
 //! ([`invalidate_rows`]), so a reader sees all of a batch's invalidations or
 //! none.

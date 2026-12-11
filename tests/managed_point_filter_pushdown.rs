@@ -281,9 +281,7 @@ impl Fixture {
                 None,
             ),
         );
-        provider
-            .refresh_immutable_from_catalog(&catalog, "events")
-            .unwrap();
+        provider.refresh_from_catalog(&catalog, "events").unwrap();
         ctx.register_table("public.events", provider.clone() as Arc<dyn TableProvider>)
             .unwrap();
         let io = config.as_ref().map(|config| {
@@ -657,6 +655,7 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         [0, 2, 3].into_iter().collect(),
     )
     .unwrap();
+    h.provider.publish_current("events").unwrap();
     let plan = query.plan(old).await.unwrap();
     assert_eq!(
         rows(&collect(&query, plan).await),
@@ -686,10 +685,6 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
     )
     .await;
     {
-        let _publication = h.provider.publication_fence().lock().unwrap();
-        h.provider
-            .stage_flush_unfenced(&h.source, &metadata.id)
-            .unwrap();
         bitmap_registry::register_bitmap(
             &h.bitmaps,
             "events",
@@ -701,7 +696,7 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         catalog.add_segment("events", metadata).unwrap();
     }
     h.provider
-        .finish_flush(&h.catalog, "events", &h.source)
+        .publish_sealed(&h.catalog, "events", &h.source)
         .unwrap();
     assert_eq!(h.source.num_rows(), 0);
     assert_eq!(

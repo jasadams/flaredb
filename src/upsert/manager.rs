@@ -251,8 +251,8 @@ impl PartitionUpsertManager {
         total_evicted
     }
 
-    /// Restore an unpublished update while the table publication fence and
-    /// manager lock are held. Authoritative PK backing remains storage-owned.
+    /// Restore an unpublished update while the table writer lock and manager
+    /// lock are held. Authoritative PK backing remains storage-owned.
     pub(crate) fn restore_record(&mut self, pk_hash: u64, previous: Option<RecordLocation>) {
         if let Some(previous) = previous {
             self.pk_index.insert(pk_hash, previous);
@@ -483,11 +483,11 @@ fn append_timestamp(
     }
 }
 
-/// What one record's admission works on: the table's publication fence, the live
-/// mutable segment, the key index (`None` for an append-only table), and the
-/// validity registry.
+/// What one record's admission works on: the table's live mutable segment, the
+/// key index (`None` for an append-only table), the validity registry, and the
+/// provider whose snapshot this batch publishes.
 pub struct Admission<'a> {
-    publication_fence: &'a std::sync::Mutex<()>,
+    provider: &'a crate::ingestion::mutable_table_provider::MutableTableProvider,
     segment: &'a Arc<MutableSegment>,
     manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
     bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
@@ -509,14 +509,14 @@ impl std::fmt::Debug for Admission<'_> {
 
 impl<'a> Admission<'a> {
     pub const fn new(
-        publication_fence: &'a std::sync::Mutex<()>,
+        provider: &'a crate::ingestion::mutable_table_provider::MutableTableProvider,
         segment: &'a Arc<MutableSegment>,
         manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
         bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
         table_name: &'a str,
     ) -> Self {
         Self {
-            publication_fence,
+            provider,
             segment,
             manager,
             bitmaps,
@@ -546,23 +546,23 @@ impl<'a> Admission<'a> {
 
     /// Admit one record: append it and invalidate any earlier row with its key.
     ///
-    /// For an upsert table this is one step under the table's publication
-    /// fence, and it is the admission the ingestion task runs for every record.
-    /// A reader that takes the fence sees the new row and the invalidated old
-    /// row together or neither. On any failure the append and the index changes
-    /// are rolled back.
+    /// For an upsert table the append, the invalidated rows and the published
+    /// snapshot are one step under the table's writer lock, and it is the
+    /// admission the ingestion task runs for every record. A reader sees the new
+    /// row and the invalidated old row together or neither. On any failure the
+    /// append and the index changes are rolled back.
     ///
     /// # Errors
     /// A poisoned lock, a primary key that cannot be hashed, a missing validity
     /// bitmap for a prior row, or a failed append.
     pub fn append(&self, batch: &RecordBatch, offset: i64) -> Result<()> {
+        // One writer at a time per table: an append can never interleave with a
+        // seal's row retirement, and every successful batch publishes one
+        // snapshot with its rows and the validity they superseded.
+        let writer = self.provider.publication_writer()?;
         let prepared = self.segment.prepare_append(batch.clone(), offset)?;
         #[cfg(test)]
         self.stage(1)?;
-        let publication = self
-            .publication_fence
-            .lock()
-            .map_err(|e| anyhow::anyhow!("publication fence poisoned: {e}"))?;
         let previous_offset = self.segment.latest_offset();
         let mut manager = self
             .manager
@@ -585,18 +585,18 @@ impl<'a> Admission<'a> {
         if let (Some(manager), Some(hashes)) = (manager.as_ref(), hashes.as_ref()) {
             self.validate_prior_validity(manager, hashes)?;
         }
-        let start_row = self.segment.append_prepared_unfenced(prepared)?;
+        let start_row = self.segment.append_prepared(prepared)?;
         #[cfg(test)]
         if let Err(error) = self.stage(2) {
-            self.segment
-                .rollback_append_unfenced(start_row, previous_offset)?;
+            self.segment.rollback_append(start_row, previous_offset)?;
             return Err(error);
         }
         if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
             self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?;
         }
+        self.provider.publish_mutable_locked(self.table_name)?;
         drop(manager);
-        drop(publication);
+        drop(writer);
         Ok(())
     }
 
@@ -643,7 +643,7 @@ impl<'a> Admission<'a> {
                 previous
                     .as_ref()
                     .map_or(Ok(()), |previous| match &previous.segment_ref {
-                        SegmentRef::Mutable(old) => old.invalidate_row_unfenced(previous.doc_id),
+                        SegmentRef::Mutable(old) => old.invalidate_row(previous.doc_id),
                         SegmentRef::Immutable { segment_id } => {
                             invalidations
                                 .entry(segment_id.clone())
@@ -696,12 +696,11 @@ impl<'a> Admission<'a> {
             if let Some(old) = &old
                 && let SegmentRef::Mutable(old_segment) = &old.segment_ref
             {
-                old_segment.restore_row_unfenced(old.doc_id)?;
+                old_segment.mark_row_valid(old.doc_id)?;
             }
             mgr.restore_record(hash, old);
         }
-        self.segment
-            .rollback_append_unfenced(start_row, previous_offset)?;
+        self.segment.rollback_append(start_row, previous_offset)?;
         Ok(())
     }
 }
