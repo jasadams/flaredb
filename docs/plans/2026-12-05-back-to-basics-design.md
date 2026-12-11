@@ -59,6 +59,15 @@ Measured at `b64066f`. Line splits between production and inline tests are appro
    freely; no migration code, legacy readers or compatibility switches. Existing legacy
    handling (for example the old transform enum format and legacy star-tree artifact
    semantics) is deleted, not preserved.
+9. **Iceberg interoperability is the overarching requirement** (Jason, 2026-12-12). Any
+   Iceberg engine must read the tables FlareDB writes correctly, and FlareDB must read the
+   Iceberg tables other engines write. FlareDB's extras (star-tree and other index
+   sidecars, `flaredb.*` table properties) may be invisible to other engines, but they must
+   never be needed to read the data correctly. Laptop mode's file catalog is for testing and
+   simple setups and need not be discoverable by other engines; sharing goes through a REST
+   catalog. Checked by FLA-253. Known gap: upsert tables, whose replaced rows are marked
+   invalid only in FlareDB's memory, so other engines see every version (FLA-254 spikes
+   writing Iceberg position deletes).
 
 ## Target architecture
 
@@ -323,21 +332,37 @@ Tickets, run one at a time in this order (most touch `task.rs`, `query_exec.rs`,
    with cancellation on drop; delete `managed_query.rs`, `read_lifetime.rs`,
    `deadline_storage.rs` and `LifetimeExec`; re-home `admit_current_table` so a query sees
    one snapshot of a foreign table.
-8. FLA-244: ingestion reserves from the shared DataFusion pool, buffers in Arrow
-   builders, seals then pauses on refusal; FLA-236's queue admission moves to the pool.
+8. FLA-244: ingestion buffers in Arrow builders and reserves its worst case,
+   `partitions × (max_segment_bytes + per-partition queue)`, from the shared DataFusion
+   pool once when a table starts; a table that does not fit refuses to start with a clear
+   error. No per-batch accounting, pause or retry (decided 2026-12-12: the segment size
+   limit already bounds ingestion, so a fixed reservation keeps the container limit honest
+   without new machinery).
 9. FLA-245: delete `memory_budget.rs`, `memory_config*`, the extra memory detectors,
    `managed_*.rs` and their flags.
 10. FLA-246: remove the numbered fail-points and move the `*_acceptance.rs` test modules
     out of `src/`, keeping every durability case as a default-run test under `tests/`.
 11. FLA-247: count Parquet decode memory in the pool so FlareDB stays inside its container by
     default (after FLA-244).
-12. FLA-248 (after FLA-244): charge at real size on the pool the native Kafka memory consumer
-    settings cannot bound: records under 300 B, large keys, compressed batches
-    (decompressed after the broker's limit) and a producer batch larger than the fetch limit.
+12. FLA-248 (after FLA-244): FlareDB never reads blindly off a topic. librdkafka reads
+    ahead only a small fixed amount per partition, set by `--kafka-read-ahead` with a
+    per-table override; its worst-case native size (measured for tiny records, large keys
+    and large compressed batches) goes into FLA-244's fixed reservation. When FlareDB is
+    slow, the queue and read-ahead fill and fetching stops; messages wait in Kafka.
+13. FLA-249 (after FLA-239): publishing an upsert batch copies only the validity of the
+    segments it touched.
+14. FLA-250: spike measuring fjall for the upsert primary-key map (open decision 4).
+15. FLA-251 (after FLA-250 and FLA-246): the upsert primary-key map moves into fjall within
+    `--upsert-key-memory`.
 
 The vendored-patch re-evaluation is folded into FLA-241 and FLA-242, which delete the hooks
 that lose their callers and record the patch size. Upsert primary-key and validity memory
-stays unaccounted (open decision 4).
+is resolved by open decision 4 (FLA-250, FLA-251).
+
+Considered and dropped on 2026-12-12: letting ingestion continue into a new segment while
+the previous one seals. Rows are queryable as soon as they are appended, so it does not make
+data visible sooner; it only removes a freshness delay and idle time equal to the seal
+duration. Revisit only if measured seal time is large compared with segment fill time.
 
 Done when: FLA-237's tests pass with no `#[ignore]`, FLA-244's test shows ingestion memory
 stays within the configured pool under load, and none of the deleted modules remain.
@@ -351,21 +376,25 @@ Done when also checks ingest throughput (about 120k rows per minute per table at
 - Introduce `SegmentIndex`; move stats, bloom, inverted and range pruning behind it.
 - Replace `SegmentQueryExec` with the partial-state star-tree source and DataFusion's
   final aggregate. Delete the listed consequences.
+- Star-tree nodes store DataFusion partial-aggregate state built by DataFusion's own
+  accumulators (open decision 6); delete the star-tree's own aggregate code.
 
 Done when: every `assert_uses_index` case passes, the benchmark is within noise of the
 Phase 0 baseline or better, and `query_exec.rs` no longer exists in its current form.
 
 FLA-200 baseline: Done when also checks Q35 and Q36 (tenant event list, about 9.1 s) and the other DataFusion-scan queries (Q12, Q16, Q20, Q24, Q30, Q31, Q33, Q37 to Q41, Q46, Q47 and Q48) against it.
 
-### Phase 5: Maintenance and crates
+### Phase 5: Crates
 
-- Compaction and retention as Iceberg rewrite and snapshot expiry, with index coverage
-  restored after a rewrite. Because expiry only rewrites metadata (see "Storage" above),
-  retention also needs a physical cleanup that removes files no live snapshot reaches.
 - Split into the three crates.
+- Compaction, retention and snapshot expiry are **not** in this phase (open decision 2,
+  decided 2026-12-12: wait for upstream iceberg-rust). Until then a table's data files,
+  snapshots and, once FLA-254 lands, delete files grow without bound. A user who needs
+  maintenance sooner can run it from another Iceberg engine (for example Spark's
+  `rewrite_data_files` and `expire_snapshots`) through a REST catalog, which principle 9
+  already requires FlareDB to tolerate.
 
-Done when: `cargo tree -p flaredb-engine` shows no `rdkafka`, and a table under continuous
-ingest holds a bounded number of data files.
+Done when: `cargo tree -p flaredb-engine` shows no `rdkafka`.
 
 ## To verify in Phase 0
 
@@ -659,53 +688,90 @@ These are flagged, not resolved here.
    the REST catalog. Rejected: the `iceberg-rust` SQL catalog, because it uses SQLite through
    `sqlx` (C code, against the pure-Rust policy); and REST only, because it breaks a single
    binary on a laptop. Built in Phase 2 (FLA-224 and FLA-226).
-2. **Compaction mechanism.** The pinned revision has `fast_append` and `expire_snapshots`
-   (the action is upstream, not part of our patch), and no rewrite or overwrite action.
-   Phase 5 needs either an upstream release that has one or a narrow addition to the fork.
-   It also needs physical file cleanup: `ExpireSnapshotsAction` removes no files, so
-   reclaiming space is a second mechanism that must honour snapshot reachability (for
-   example orphan-file removal). The unmerged branch `feature/fla-150-iceberg-maintenance`
-   holds a metadata-only rewrite action worth reviewing as input. See the vendored-patch
-   answer above for what upstream has since shipped.
+2. **Compaction mechanism. Decided 2026-12-12 (Jason): wait for upstream.** The pinned
+   iceberg-rust has `fast_append` and `expire_snapshots` (metadata only; it removes no
+   files) but no released rewrite, overwrite or delete commit action; upstream's rewrite
+   commit (PR #3046) is unmerged. FlareDB will not add one to its vendored fork for now,
+   and will add it later only if table growth becomes a real problem. Options considered:
+   a narrow rewrite/replace commit in the fork, run in-process (rejected for now as early
+   machinery); maintenance by an external Iceberg engine (always possible under principle
+   9). When this is revisited, three points from the 2026-12-12 discussion still apply:
+   snapshot expiry can be bounded by the query timeout (FLA-243), so files older than the
+   timeout plus a margin are safe to remove without reader-retirement machinery; index
+   sidecars for rewritten files are rebuilt, not migrated, as Pinot's merge tasks do; and a
+   rewrite only replaces old files while streaming only adds new ones, so Iceberg's
+   optimistic commit lets both proceed. The unmerged branch
+   `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite action worth
+   reviewing then.
 3. **Read replica. Decided 2026-12-09 (Jason):** removed in Phase 2 (FLA-225), with
    its CLI mode, code and tests. It is restored after Phase 3, on the snapshot model.
-4. **Upsert primary-key and validity memory.** Phase 3 bounds ingestion buffers, but the
-   upsert PK index and validity bitmaps still grow with history (the requirement behind
-   cancelled FLA-170). In scope for the reset or not.
-5. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
-   puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
-6. **Partial state when DataFusion's state type is narrower or unsigned.** FLA-199
-   found that `MIN`/`MAX` keep the source type in DataFusion's state (`Int8`/`Int16`/
-   `Int32`/`UInt8`/`UInt16`/`UInt32`/`UInt64`/`Float32`), while the star-tree widens
-   every integer to `Int64` and every float to `Float64`; and that `SUM` over
-   `UInt8`/`UInt16`/`UInt32` is coerced to `UInt64`, which the star-tree's `Int64`
-   also cannot supply. Phase 4 either records the source type per metric (or stores
-   the value in it), which costs one small field in the index format, or restricts
-   index eligibility to `Int64`/`Float64` metric columns, which costs coverage on
-   narrower and unsigned columns but keeps the format unchanged. The second storage
-   gap FLA-199 found — `SUM`/`MIN`/`MAX` nodes that saw only NULLs — is not a choice:
-   it needs a per-metric "saw a non-NULL value" bit either way.
-7. **Where the live object identity for DataFusion's file metadata cache comes from.**
-   `CachedFileMetadataEntry::is_valid_for` compares only size and `last_modified`
-   (`cache_manager.rs:284-287`), and the footer offset is taken from
-   `PartitionedFile.object_meta.size` (`metadata.rs:293`, `reader.rs:273`). Today's
-   native S3 path keeps a footer correct across a same-key replacement only because
-   the hand-written cache does a live `HEAD` on a cold load
-   (`parquet_metadata_cache.rs:258-268,446-489`), and FLA-196's prototype showed that
-   removing it fails `tests/fla120_s3_footer_size_drift_e2e.rs`. After Phase 2 there is
-   one seal path (Iceberg), and Iceberg data files are immutable and uniquely named, so
-   the storage provider can supply both fields with no HEAD: the file size from the
-   manifest, and a fixed `last_modified`, which is sound precisely because a file is
-   never rewritten in place. Options: (a) provider-supplied `ObjectMeta` and no HEAD,
-   valid only once the Iceberg-only storage rule holds; (b) keep one bounded `HEAD`
-   per file per planned
-   scan in the storage provider, costing one round trip per file against today's zero
-   — about 19 serial rounds for 300 segments at the 16-way scan cap
-   (`query_exec.rs:124`, removed in Phase 4); (c) keep the hand-written cache if
-   neither is acceptable. Also unresolved here: the cross-bucket collision, whose only
-   mitigation is one cache per store authority or authority-qualified paths, and
-   whether a same-size same-second rewrite needs the explicit invalidation call that
-   this replacement removes.
+4. **Upsert primary-key and validity memory. Decided 2026-12-12 (Jason): in scope, end of
+   Phase 3.** The primary-key map (hashed key to segment and row of the latest version)
+   grows with every distinct key ever written and cannot be freed by sealing, so it is a
+   scaling limit, and `--memory-limit` exists so FlareDB runs in a container without being
+   OOM-killed. The map therefore moves into **fjall**, a pure-Rust LSM store: hot keys stay
+   in its memtable and block cache, the rest on local disk, and its per-file bloom filters
+   make lookups of new keys cheap. fjall manages memory against disk itself; FlareDB adds no
+   cache or bloom filter of its own in front of it.
+   - One store per process under the data directory, one keyspace per upsert table.
+   - Memory: `--upsert-key-memory`, default 10% of `--memory-limit` with a 64 MiB minimum,
+     reserved once from the shared pool at startup and split between memtable and block
+     cache. Startup refuses with a clear error if it does not fit.
+   - The store is a disposable cache: no fsync, rebuilt from Iceberg at every startup with
+     a bulk load. Reusing it across restarts was considered and set aside, because entries
+     for mutable rows that Kafka replays would need extra bookkeeping; revisit only if
+     rebuild time is a problem.
+   - Validity bitmaps stay in memory and are counted against the pool (grown, never
+     refused).
+   - RocksDB was rejected because it is C++ (pure-Rust policy). The sister project Koral
+     (`~/repos/koral`) plans RocksDB state; whether fjall suits it depends on fjall's
+     checkpoint/restore support, a question for Koral's own backlog.
+   - Tickets: FLA-250 (spike: per-row cost cached and spilled, rebuild time, disk per key,
+     no `-sys` crates) and FLA-251 (the switch). Phase 3 is not done until FLA-251 lands.
+5. **Server crate granularity. Decided 2026-12-12 (Jason): keep the crate count low until
+   there is a reason.** Three crates as above: `flaredb-engine`, `flaredb-kafka` and one
+   `flaredb-server` holding HTTP, Flight SQL and the REPL as modules, each behind a Cargo
+   feature (`http`, `flight`, `repl`) so a build can leave out a transport's dependencies.
+   The engine/server boundary is the one that matters, because it lets another project
+   (for example Koral) embed `flaredb-engine` as a library. Per-transport crates (FLA-154's
+   request) wait until compile times or a real embedding need call for them.
+6. **Partial state when DataFusion's state type is narrower or unsigned. Decided
+   2026-12-12 (Jason): the star-tree stores DataFusion's own partial-aggregate state.**
+   FLA-199 found the star-tree's private value system (every integer widened to `Int64`,
+   every float to `Float64`, sums seeded with `0`, its own adding code in
+   `star_tree/aggregate.rs`) disagrees with DataFusion's partial state for `MIN`/`MAX` on
+   narrow, unsigned and `Float32` columns, for `SUM` on unsigned columns, and for all-NULL
+   groups. Rather than map or cast between the two, the star-tree drops its own system:
+   each node's metrics are computed at build time by DataFusion's own accumulators (the
+   ones the query engine uses), and the node stores their partial state as-is, in the
+   types DataFusion chose. Consequences:
+   - Types, NULL handling and overflow behaviour match the query engine by construction;
+     no per-metric "saw a value" bit, no casting, no excluded column types (`UInt64`
+     included).
+   - Any function DataFusion can aggregate in partial form can be served, for example
+     `AVG` (count and sum); HLL already works this way.
+   - `star_tree/aggregate.rs` and the star-tree's separate value types are deleted.
+   - The index format changes; all star-trees are rebuilt (no backward compatibility).
+   - Build time may be slower than the hand-written loop. Jason accepts a performance
+     cost for the simplicity, and upstream DataFusion improvements then speed up star-tree
+     builds too. Phase 4 records build time against today's, but it does not gate the
+     change.
+7. **Where the live object identity for DataFusion's file metadata cache comes from.
+   Decided 2026-12-12 (Jason): Iceberg-native.** DataFusion's cache keys a footer by path
+   and trusts it while size and `last_modified` match (`cache_manager.rs:284-287`). After
+   Phase 2 every sealed file is an immutable Iceberg data file, so:
+   - The scan's `PartitionedFile` takes its size from the Iceberg manifest
+     (`file_size_in_bytes`) and a fixed `last_modified`; no per-query `HEAD`.
+   - **Data files are named by Iceberg's own convention, unique per write**, so a path is
+     never reused. FlareDB used to pass its segment id as the file name prefix, which made
+     paths deterministic: dropping and recreating a table under the same name reproduced
+     the same paths with different contents, so a running server could serve a stale
+     footer. FLA-252 fixes this now; the segment id lives only in the commit metadata
+     (`flaredb.segment_id`). Unique names also remove the cross-bucket collision concern
+     in practice, since standard Iceberg writers use unique names too.
+   - `parquet_metadata_cache.rs` is deleted in Phase 4 in favour of DataFusion's cache,
+     keeping the thin factory that requests page indexes for filtered scans (FLA-196 step
+     2) and the Iceberg reader hook storing into the same cache (step 4).
 
 ## Backlog disposition
 
