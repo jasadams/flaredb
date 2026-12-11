@@ -394,11 +394,10 @@ const NATIVE_FETCH_BACKOFF_MS: &str = "5";
 /// librdkafka settings that size a partition's native queue and its fetches.
 ///
 /// Bounded: value bytes queued, messages queued (so their overhead), and one
-/// fetch response: [`native_queue_worst_case_bytes`], within the admitted
-/// [`NATIVE_QUEUE_KIB`]. Not bounded by any consumer setting: the number of
-/// messages in one response of tiny values, decompressed size of a compressed
-/// batch, and a producer batch larger than the fetch limit, which the broker
-/// returns whole.
+/// fetch response, within the admitted [`NATIVE_QUEUE_KIB`]. Not bounded by
+/// any consumer setting: the number of messages in one response of tiny
+/// values, the decompressed size of a compressed batch, and a producer batch
+/// larger than the fetch limit, which the broker returns whole.
 fn native_queue_settings() -> [(&'static str, String); 6] {
     let fetch_bytes = NATIVE_FETCH_BYTES.to_string();
     [
@@ -413,14 +412,6 @@ fn native_queue_settings() -> [(&'static str, String); 6] {
         // librdkafka requires fetch.max.bytes >= message.max.bytes.
         ("message.max.bytes", fetch_bytes),
     ]
-}
-
-/// What a partition's queue can hold under [`native_queue_settings`]: queued
-/// value bytes, the overhead of the most messages queued, and one response.
-const fn native_queue_worst_case_bytes() -> usize {
-    NATIVE_QUEUE_VALUE_KB * 1000
-        + NATIVE_QUEUE_MAX_MESSAGES * NATIVE_MESSAGE_OVERHEAD_BYTES
-        + NATIVE_FETCH_BYTES
 }
 
 /// The node's native queue allowance: `min(64 MiB, cap / 4)`. Each partition
@@ -2442,7 +2433,6 @@ mod tests {
         let worst_case = number("queued.max.messages.kbytes") * 1000
             + number("queued.min.messages") * NATIVE_MESSAGE_OVERHEAD_BYTES
             + number("fetch.max.bytes");
-        assert_eq!(worst_case, native_queue_worst_case_bytes());
         assert!(
             worst_case <= NATIVE_QUEUE_KIB * 1024,
             "queue worst case {worst_case} B exceeds the admitted {NATIVE_QUEUE_KIB} KiB"
