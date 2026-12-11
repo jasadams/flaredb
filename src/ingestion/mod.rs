@@ -11,5 +11,6 @@ pub(crate) mod managed_primitive;
 pub mod memory_pressure;
 pub mod mutable_segment;
 pub mod mutable_table_provider;
+pub mod publish;
 pub mod task;
 pub mod transform;
