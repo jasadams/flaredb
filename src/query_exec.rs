@@ -1685,25 +1685,29 @@ impl SegmentQueryPlanner {
         &self,
         name: &str,
     ) -> Result<Arc<crate::table_snapshot::TableSnapshot>> {
-        let (table_uuid, segments, reader_policy) = {
+        let (table_uuid, segments, reader_policy, validity) = {
             let catalog = self.catalog.read().map_err(|error| {
                 DataFusionError::Execution(format!("catalog poisoned: {error}"))
             })?;
             let table = catalog
                 .get_table(name)
                 .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
+            // Catalog and registry are read under one catalog guard: writers
+            // publish catalog membership before registry validity, so this view
+            // cannot straddle a publication.
+            let validity =
+                crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)
+                    .map_err(|error| DataFusionError::External(error.into()))?
+                    .map(Arc::new);
             let captured = (
                 table.table_uuid().to_owned(),
                 table.segments().to_vec(),
                 table.reader_policy().cloned(),
+                validity,
             );
             drop(catalog);
             captured
         };
-        let validity =
-            crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)
-                .map_err(|error| DataFusionError::External(error.into()))?
-                .map(Arc::new);
         let sources = self.mutable_query_sources(name)?;
         let mut views = Vec::with_capacity(sources.len());
         for segment in &sources {

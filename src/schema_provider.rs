@@ -345,11 +345,28 @@ impl OlapSchema {
             })?;
             (sealed, hot, validity)
         } else {
+            // No live provider: capture membership and validity under one
+            // catalog read (writers publish catalog first, then registry), so a
+            // concurrent publication cannot be seen half-applied.
+            let catalog = self
+                .catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+            let Some(current) = catalog.get_table(name).cloned() else {
+                return Ok(None);
+            };
+            anyhow::ensure!(
+                current.table_uuid() == table.table_uuid(),
+                "native table generation changed before admission"
+            );
             let validity = crate::bitmap_registry::current_table_validity(
                 self.bitmap_registry.as_ref(),
                 name,
             )?;
-            (table.segments().to_vec(), Vec::new(), validity)
+            let sealed = current.segments().to_vec();
+            drop(catalog);
+            table = current;
+            (sealed, Vec::new(), validity)
         };
         if table.upsert_config().is_some() && !sealed.is_empty() {
             let validity = validity
