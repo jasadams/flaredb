@@ -1595,8 +1595,8 @@ struct OwnedQueryInputs {
     indexes: Arc<dyn crate::index_catalog::IndexCatalog>,
 }
 struct HybridSelection {
-    /// Present when a live writer publishes this table; its materialization gate
-    /// keeps the snapshot's hot rows alive while they are copied.
+    /// Present when a live writer publishes this table; its snapshot views keep
+    /// the hot rows captured at publication alive while they are copied.
     reader: Option<crate::table_snapshot::TableSnapshotReader>,
     /// The one view this plan is built from: sealed segments, hot rows and
     /// validity, all captured together.

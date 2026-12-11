@@ -304,8 +304,8 @@ impl OlapSchema {
         });
         lifetime.check()?;
         // Snapshot the catalog's table and data directory, then release the
-        // catalog lock: a seal holds the materialization gate while it reads the
-        // catalog, so a reader must never wait for the gate while holding it.
+        // catalog lock; the admitted view is built from owned copies so no
+        // writer lock is held across the capture.
         let (mut table, data_dir) = {
             let catalog = self
                 .catalog

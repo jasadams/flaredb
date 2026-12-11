@@ -7,9 +7,9 @@
 //! segment with a bitmap from a different publication.
 //!
 //! The snapshot holds no lock while a reader uses it. The provider's snapshot
-//! lock is held only long enough to clone or replace the `Arc`; a separate
-//! materialization gate keeps a seal from dropping flushed mutable rows while a
-//! reader that took the previous snapshot is still copying them out.
+//! lock is held only long enough to clone or replace the `Arc`. A seal retires a
+//! segment by publishing a list without it; readers of older snapshots keep the
+//! old segment's `Arc` (and its rows) alive until they drop it.
 
 use std::sync::{Arc, RwLock};
 
