@@ -728,8 +728,13 @@ These are flagged, not resolved here.
      checkpoint/restore support, a question for Koral's own backlog.
    - Tickets: FLA-250 (spike: per-row cost cached and spilled, rebuild time, disk per key,
      no `-sys` crates) and FLA-251 (the switch). Phase 3 is not done until FLA-251 lands.
-5. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
-   puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
+5. **Server crate granularity. Decided 2026-12-12 (Jason): keep the crate count low until
+   there is a reason.** Three crates as above: `flaredb-engine`, `flaredb-kafka` and one
+   `flaredb-server` holding HTTP, Flight SQL and the REPL as modules, each behind a Cargo
+   feature (`http`, `flight`, `repl`) so a build can leave out a transport's dependencies.
+   The engine/server boundary is the one that matters, because it lets another project
+   (for example Koral) embed `flaredb-engine` as a library. Per-transport crates (FLA-154's
+   request) wait until compile times or a real embedding need call for them.
 6. **Partial state when DataFusion's state type is narrower or unsigned. Decided
    2026-12-12 (Jason): the star-tree stores DataFusion's own partial-aggregate state.**
    FLA-199 found the star-tree's private value system (every integer widened to `Int64`,
