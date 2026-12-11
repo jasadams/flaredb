@@ -61,16 +61,13 @@ fn write_file(directory: &Path, start: i64) -> u64 {
     std::fs::metadata(path).unwrap().len()
 }
 
-fn local_segment(
-    directory: &Path,
-    bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
-) -> Arc<ParquetSegment> {
+fn local_segment(directory: &Path, bitmap: Option<Arc<RoaringBitmap>>) -> Arc<ParquetSegment> {
     local_segment_with_rows(directory, bitmap, 3)
 }
 
 fn local_segment_with_rows(
     directory: &Path,
-    bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
+    bitmap: Option<Arc<RoaringBitmap>>,
     row_count: usize,
 ) -> Arc<ParquetSegment> {
     Arc::new(ParquetSegment::with_index_cache_and_location(
@@ -621,7 +618,7 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
         vec![vec!["33".to_owned()]]
     );
     assert_eq!(cache.stats().misses, 1);
-    let bitmap = Arc::new(RwLock::new((0u32..3).collect::<RoaringBitmap>()));
+    let bitmap: Arc<RoaringBitmap> = Arc::new((0u32..3).collect::<RoaringBitmap>());
     let validity_segment = ParquetSegment::with_index_cache_and_location(
         tmp.path().to_owned(),
         schema(),
@@ -659,7 +656,11 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
         batch_rows(&[validity_segment.query_async(&request).await.unwrap()]),
         vec![vec!["33".to_owned()]]
     );
-    bitmap.write().unwrap().remove(1);
+    // A writer publishes a new generation; the next query binds it.
+    let invalidated: Arc<RoaringBitmap> =
+        Arc::new((0u32..3).filter(|doc| *doc != 1).collect::<RoaringBitmap>());
+    let validity_segment = validity_segment.with_validity(Some(Arc::clone(&invalidated)));
+    let validity_disabled = validity_disabled.with_validity(Some(Arc::clone(&invalidated)));
     let before_invalidated_scan = cache.stats();
     assert_eq!(
         batch_rows(&[validity_segment.query_async(&request).await.unwrap()]),
@@ -876,7 +877,7 @@ async fn separate_projection_fills_preserve_alignment_across_physical_row_groups
 async fn warm_raw_columns_do_not_hide_new_upsert_invalidations() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
-    let bitmap = Arc::new(RwLock::new((0u32..3).collect::<RoaringBitmap>()));
+    let bitmap: Arc<RoaringBitmap> = Arc::new((0u32..3).collect::<RoaringBitmap>());
     let cache = Arc::new(DecodedColumnCache::new(1 << 20));
     let raw = context(vec![local_segment(tmp.path(), None)], &cache);
     assert_eq!(rows(&raw, "SELECT id FROM events").await.len(), 3);
@@ -884,13 +885,14 @@ async fn warm_raw_columns_do_not_hide_new_upsert_invalidations() {
         cache.stats().entries > 0,
         "warm the same immutable file's raw columns"
     );
-    let ctx = context(
-        vec![local_segment(tmp.path(), Some(Arc::clone(&bitmap)))],
-        &cache,
-    );
+    let ctx = context(vec![local_segment(tmp.path(), Some(bitmap))], &cache);
     assert_eq!(rows(&ctx, "SELECT id FROM events").await.len(), 3);
     let before = cache.stats();
-    bitmap.write().unwrap().remove(1);
+    // A writer publishes a new generation; the next query binds it while the
+    // decoded column cache still holds the same file's raw columns.
+    let invalidated: Arc<RoaringBitmap> =
+        Arc::new((0u32..3).filter(|doc| *doc != 1).collect::<RoaringBitmap>());
+    let ctx = context(vec![local_segment(tmp.path(), Some(invalidated))], &cache);
     assert_eq!(
         rows(&ctx, "SELECT id FROM events").await,
         vec![vec!["1".to_owned()], vec!["3".to_owned()]]
@@ -1602,7 +1604,7 @@ async fn optimized_retirement_context(
     cache: &Arc<DecodedColumnCache>,
     base: &SessionContext,
     lifetime: Arc<rust_olap::read_lifetime::ReadLifetime>,
-) -> (SessionContext, Arc<RwLock<RoaringBitmap>>) {
+) -> (SessionContext, rust_olap::bitmap_registry::BitmapRegistry) {
     use rust_olap::query_exec::SegmentQueryPlanner;
     use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
@@ -1642,7 +1644,7 @@ async fn optimized_retirement_context(
         None,
         Arc::new(ParquetMetadataCache::new(16)),
     )
-    .with_bitmap_registry(registry);
+    .with_bitmap_registry(Arc::clone(&registry));
     let sink = common::local_warehouse_sink(data_dir).await;
     let admitted = Arc::new(
         storage
@@ -1677,7 +1679,7 @@ async fn optimized_retirement_context(
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.register_table("events", Arc::clone(&admitted.provider))
         .unwrap();
-    (ctx, bitmap)
+    (ctx, registry)
 }
 
 async fn wait_for_scan_alias_cleanup(root: &Path) {
@@ -1736,7 +1738,7 @@ async fn admitted_segment_query_survives_production_mutation(
         .unwrap();
     }
     let (lifetime, reader_clock) = retirement_lifetime();
-    let (ctx, bitmap) = optimized_retirement_context(
+    let (ctx, registry) = optimized_retirement_context(
         temporary.path(),
         &directory,
         ROWS,
@@ -1758,10 +1760,14 @@ async fn admitted_segment_query_survives_production_mutation(
         usize::from(indexed)
     );
     if indexed {
-        bitmap
-            .write()
-            .unwrap()
-            .remove(u32::try_from(ROWS - 1).unwrap());
+        // A writer publishes the last row as invalid after this plan captured
+        // its all-live generation.
+        let mut invalidations = std::collections::HashMap::new();
+        invalidations.insert(
+            "segment".to_owned(),
+            std::iter::once(u32::try_from(ROWS - 1).unwrap()).collect(),
+        );
+        rust_olap::bitmap_registry::invalidate_rows(&registry, "events", &invalidations).unwrap();
     }
     let operator_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
     let pressure = MemoryConsumer::new("paused-segment-query-eviction").register(&operator_pool);

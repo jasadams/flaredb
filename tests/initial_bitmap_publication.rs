@@ -202,11 +202,14 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     let raw = ctx.sql("SELECT id FROM events").await?.collect().await?;
     assert_eq!(raw.iter().map(RecordBatch::num_rows).sum::<usize>(), ROWS);
     let live = get_bitmap(&registry, "events", "segment").context("published initial bitmap")?;
-    live.write().unwrap().remove_range(0..50);
+    let mut invalidations = std::collections::HashMap::new();
+    invalidations.insert("segment".to_owned(), (0..50u32).collect());
+    rust_olap::bitmap_registry::invalidate_rows(&registry, "events", &invalidations)?;
+    let invalidated = get_bitmap(&registry, "events", "segment").unwrap();
     assert_eq!(
         count(&ctx).await?,
         1950,
-        "cached segment must retain the live registry Arc"
+        "a later query captures the invalidated registry generation"
     );
     let grouped = ctx
         .sql("SELECT country, COUNT(*) FROM events GROUP BY country ORDER BY country")
@@ -257,10 +260,10 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     )?;
     let replayed = get_bitmap(&registry, "events", "segment").context("replayed bitmap")?;
     assert!(
-        Arc::ptr_eq(&live, &replayed),
-        "idempotent replay must retain the invalidated live Arc"
+        Arc::ptr_eq(&invalidated, &replayed),
+        "an idempotent replay retains the invalidated generation"
     );
-    assert_eq!(replayed.read().unwrap().len(), 1950);
+    assert_eq!(replayed.len(), 1950);
     assert_eq!(
         count(&ctx).await?,
         1950,
@@ -281,7 +284,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         .is_err(),
         "replay cannot change committed physical identity"
     );
-    assert_eq!(live.read().unwrap().len(), 1950);
+    assert_eq!(invalidated.len(), 1950);
 
     // A replay of the committed segment changes nothing: the original live bitmap
     // and its invalidations survive and membership is unchanged.
@@ -294,8 +297,8 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         Some(all_valid),
     )?;
     let after_replay = get_bitmap(&registry, "events", "segment").context("bitmap after replay")?;
-    assert!(Arc::ptr_eq(&live, &after_replay));
-    assert_eq!(after_replay.read().unwrap().len(), 1950);
+    assert!(Arc::ptr_eq(&invalidated, &after_replay));
+    assert_eq!(after_replay.len(), 1950);
     assert_eq!(
         catalog
             .read()

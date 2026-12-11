@@ -45,6 +45,12 @@ pub struct SegmentTable {
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     admitted_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
+    /// Live validity source for a provider that outlives writer batches (the
+    /// streaming `MutableTableProvider`'s immutable snapshot). A scan or a
+    /// publication snapshot resolves one [`TableValidity`] generation from it and
+    /// binds every segment to that generation. `None` keeps the validity the
+    /// segments were built with (the admitted/frozen view).
+    validity_source: Option<(crate::bitmap_registry::BitmapRegistry, String)>,
 }
 
 /// Query options shared by each homogeneous storage group.
@@ -82,6 +88,30 @@ impl SegmentTable {
             reader_policy: None,
             admitted_lifetime: None,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
+            validity_source: None,
+        }
+    }
+
+    /// Resolve validity from the registry on every scan/publication snapshot,
+    /// e.g. the streaming provider whose immutable segments outlive batches.
+    #[must_use]
+    pub fn with_validity_source(
+        mut self,
+        registry: crate::bitmap_registry::BitmapRegistry,
+        table_name: String,
+    ) -> Self {
+        self.validity_source = Some((registry, table_name));
+        self
+    }
+
+    /// The table's validity generation right now, when this provider has a live
+    /// source. `None` means the segments' bound validity is authoritative.
+    fn current_validity(&self) -> anyhow::Result<Option<crate::bitmap_registry::TableValidity>> {
+        match &self.validity_source {
+            Some((registry, table_name)) => {
+                crate::bitmap_registry::table_validity(registry, table_name)
+            }
+            None => Ok(None),
         }
     }
 
@@ -109,12 +139,25 @@ impl SegmentTable {
         self
     }
 
-    /// Capture all immutable validity versions under the caller's table fence.
+    /// Capture the validity generation of every segment under the caller's table
+    /// fence. The bitmaps are shared `Arc`s; nothing is copied. The result is
+    /// frozen: it keeps no live validity source.
     pub(crate) fn publication_snapshot(&self) -> anyhow::Result<Self> {
+        let validity = self.current_validity()?;
         let segments = self
             .segments
             .iter()
-            .map(|segment| segment.publication_snapshot().map(Arc::new))
+            .map(|segment| {
+                let mut snapshot = segment.publication_snapshot()?;
+                if let Some(validity) = &validity {
+                    snapshot = snapshot.with_validity(
+                        segment
+                            .catalog_segment_id()
+                            .and_then(|id| validity.segment(id)),
+                    );
+                }
+                Ok(Arc::new(snapshot))
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Self {
             schema: Arc::clone(&self.schema),
@@ -124,6 +167,7 @@ impl SegmentTable {
             reader_policy: self.reader_policy.clone(),
             admitted_lifetime: self.admitted_lifetime.clone(),
             scan_policy: self.scan_policy,
+            validity_source: None,
         })
     }
 
@@ -267,6 +311,12 @@ impl TableProvider for SegmentTable {
         // not registered fails here rather than falling back, because the scan
         // config built below resolves the same URL from the same registry.
         let plan_stores = self.resolve_plan_stores(state)?;
+        // One validity generation for this scan. A provider with a live registry
+        // source (the streaming immutable snapshot) binds every segment to it, so
+        // a batch's invalidations are either all visible or none.
+        let validity = self
+            .current_validity()
+            .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
         let acquisitions: Vec<_> = self
             .segments
             .iter()
@@ -281,6 +331,13 @@ impl TableProvider for SegmentTable {
                             .get_extension::<crate::read_lifetime::ReadLifetime>(),
                     )
                     .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
+                if let Some(validity) = &validity {
+                    snapshot = snapshot.with_validity(
+                        segment
+                            .catalog_segment_id()
+                            .and_then(|id| validity.segment(id)),
+                    );
+                }
                 if let Some(store) = plan_store {
                     snapshot = snapshot.with_scan_store(store);
                 }
@@ -331,12 +388,12 @@ impl TableProvider for SegmentTable {
             let validity =
                 validity.filter(|bitmap| physical_rows == 0 || bitmap.len() < physical_rows);
             let effective = match (match_bitmap, validity) {
-                (Some(matches), Some(valid)) => Some(matches & valid),
-                (Some(matches), None) => Some(matches),
+                (Some(matches), Some(valid)) => Some(Arc::new(&matches & &*valid)),
+                (Some(matches), None) => Some(Arc::new(matches)),
                 (None, Some(valid)) => Some(valid),
                 (None, None) => None,
             };
-            if effective.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            if effective.as_ref().is_some_and(|bitmap| bitmap.is_empty()) {
                 continue;
             }
             let original_source = if url.starts_with("s3://") {
@@ -1115,14 +1172,14 @@ pub(crate) fn url_to_object_store_path(url: &str) -> String {
 type NativeScanFile = (
     String,
     u64,
-    Option<RoaringBitmap>,
+    Option<Arc<RoaringBitmap>>,
     Option<std::path::PathBuf>,
 );
 
 type NativeScanSnapshot = (
     Arc<crate::file_lifetime::FileLease>,
     ParquetSegment,
-    Option<RoaringBitmap>,
+    Option<Arc<RoaringBitmap>>,
     Option<RoaringBitmap>,
     String,
 );
@@ -1341,7 +1398,7 @@ mod tests {
             seg_dir,
             Arc::clone(&schema),
             None,
-            Some(Arc::new(std::sync::RwLock::new(valid))),
+            Some(Arc::new(valid)),
             meta.row_count,
             Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
             None,

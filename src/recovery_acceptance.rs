@@ -309,7 +309,7 @@ impl Startup {
     fn assert_validity(&self, table: &str, id: &str, expected: &[u32]) {
         let bitmap = rust_olap::bitmap_registry::get_bitmap(&self.state.bitmap_registry, table, id)
             .expect("production recovery installed segment validity");
-        assert_eq!(bitmap.read().unwrap().iter().collect::<Vec<_>>(), expected);
+        assert_eq!(bitmap.iter().collect::<Vec<_>>(), expected);
     }
 
     fn assert_start_offsets(&self, table: &str, expected: &[(i32, i64)]) {

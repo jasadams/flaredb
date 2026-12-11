@@ -533,8 +533,6 @@ async fn restart_serves_the_same_data_with_the_indexes_it_already_has() {
     let valid = |segment: &SegmentMetadata| -> Vec<u32> {
         get_bitmap(&restarted.bitmaps, "accounts", &segment.id)
             .unwrap()
-            .read()
-            .unwrap()
             .iter()
             .collect()
     };
@@ -636,8 +634,6 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
     );
     let valid = |segment: &SegmentMetadata| -> Vec<u32> {
         get_bitmap(&restarted.bitmaps, "accounts", &segment.id)
-            .unwrap()
-            .read()
             .unwrap()
             .iter()
             .collect()

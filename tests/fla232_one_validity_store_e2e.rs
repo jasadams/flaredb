@@ -354,7 +354,10 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
         .segments()[1]
         .id
         .clone();
-    rust_olap::bitmap_registry::invalidate_row(&server.bitmaps, "accounts", &second, 0).unwrap();
+    let mut invalidations = std::collections::HashMap::new();
+    invalidations.insert(second.clone(), std::iter::once(0u32).collect());
+    rust_olap::bitmap_registry::invalidate_rows(&server.bitmaps, "accounts", &invalidations)
+        .unwrap();
     let with_mutable = ["1,l1", "2,m2", "3,b3", "4,l4", "5,d5", "6,m6"];
     assert_winners(&live, &with_mutable, 4).await;
 

@@ -752,27 +752,19 @@ async fn bitmap_registry_invalidation_across_segments() {
         "bob should be at doc_id 1 in segment 1 (row order: alice=0, bob=1, carol=2)"
     );
 
-    // ── Step 8: Flip the bitmap bit — simulate upsert invalidation ───
-    // Access the bitmap through the registry's public type alias and flip
-    // bob's bit to mark the old row as invalidated. No validity
+    // ── Step 8: Publish the invalidation as a new generation ─────────
+    // Clear bob's bit to mark the old row invalid. No validity
     // file is written to disk — the registry is the sole source of truth.
-    let bitmap1_lock = {
-        let reg = bitmap_registry.read().expect("registry read lock");
-        let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
-        Arc::clone(
-            table_bitmaps
-                .get(&seg1_id)
-                .expect("segment bitmap should exist in registry"),
-        )
-    };
-    bitmap1_lock
-        .write()
-        .expect("bitmap write lock")
-        .remove(bob_doc_id);
+    let mut invalidations = std::collections::HashMap::new();
+    invalidations.insert(seg1_id.clone(), std::iter::once(bob_doc_id).collect());
+    bitmap_registry::invalidate_rows(&bitmap_registry, table_name, &invalidations)
+        .expect("publish invalidation should succeed");
+    let bitmap1 = bitmap_registry::get_bitmap(&bitmap_registry, table_name, &seg1_id)
+        .expect("segment bitmap should exist in registry");
 
     // ── Step 9: Verify the bitmap state ──────────────────────────────
     {
-        let bm = bitmap1_lock.read().expect("bitmap read lock");
+        let bm = &bitmap1;
         assert!(bm.contains(0), "alice (doc_id 0) should still be valid");
         assert!(!bm.contains(1), "bob (doc_id 1) should be invalidated");
         assert!(bm.contains(2), "carol (doc_id 2) should still be valid");
@@ -833,22 +825,14 @@ async fn bitmap_registry_invalidation_across_segments() {
 
     // Segment 1: read raw Parquet, filter by the registry bitmap.
     let seg1_batches = read_parquet_batches(&seg1_file);
-    let seg1_bitmap = bitmap1_lock.read().expect("bitmap read lock").clone();
+    let seg1_bitmap = bitmap1;
     let seg1_filtered =
         filter_batches_by_bitmap(&seg1_batches, &seg1_bitmap).expect("filter should succeed");
 
     // Segment 2: read raw Parquet; all rows valid.
     let seg2_batches = read_parquet_batches(&seg2_file);
-    let seg2_bitmap_lock = {
-        let reg = bitmap_registry.read().expect("registry read lock");
-        let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
-        Arc::clone(
-            table_bitmaps
-                .get(&seg2_id)
-                .expect("segment 2 bitmap should exist in registry"),
-        )
-    };
-    let seg2_bitmap = seg2_bitmap_lock.read().expect("bitmap read lock").clone();
+    let seg2_bitmap = bitmap_registry::get_bitmap(&bitmap_registry, table_name, &seg2_id)
+        .expect("segment 2 bitmap should exist in registry");
     let seg2_filtered =
         filter_batches_by_bitmap(&seg2_batches, &seg2_bitmap).expect("filter should succeed");
 
@@ -1067,21 +1051,18 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         .expect("register bitmap for seg2 should succeed");
 
     // ── Step 6: Invalidate id=1 in segment 1's bitmap ────────────────
-    // id=1 is row 0 in segment 1. Flip its bit to mark it dead.
-    let bitmap1_lock = {
-        let reg = bitmap_registry.read().expect("registry read lock");
-        let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
-        Arc::clone(
-            table_bitmaps
-                .get(&seg1_id)
-                .expect("segment bitmap should exist in registry"),
-        )
-    };
-    bitmap1_lock.write().expect("bitmap write lock").remove(0); // Remove id=1 (row 0) from validity bitmap.
+    // id=1 is row 0 in segment 1; publish the invalidation as a new
+    // generation so a reader that started earlier keeps its version.
+    let mut invalidations = std::collections::HashMap::new();
+    invalidations.insert(seg1_id.clone(), std::iter::once(0u32).collect());
+    bitmap_registry::invalidate_rows(&bitmap_registry, table_name, &invalidations)
+        .expect("publish invalidation should succeed");
 
     // Verify bitmap state: rows 1 and 2 valid, row 0 dead.
     {
-        let bm = bitmap1_lock.read().expect("bitmap read lock");
+        let bitmap1 = bitmap_registry::get_bitmap(&bitmap_registry, table_name, &seg1_id)
+            .expect("segment bitmap should exist in registry");
+        let bm = &bitmap1;
         assert!(
             !bm.contains(0),
             "id=1 (row 0) should be invalidated in segment 1"

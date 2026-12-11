@@ -15,7 +15,9 @@ use roaring::RoaringBitmap;
 
 mod common;
 
-use rust_olap::bitmap_registry::{get_bitmap, new_bitmap_registry, register_bitmap};
+use rust_olap::bitmap_registry::{
+    BitmapRegistry, get_bitmap, new_bitmap_registry, register_bitmap,
+};
 use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
@@ -57,9 +59,21 @@ fn schema() -> SchemaRef {
 #[derive(Debug)]
 struct InvalidateAfterScan {
     inner: SegmentTable,
-    bitmap: Arc<RwLock<RoaringBitmap>>,
+    registry: BitmapRegistry,
+    segment: String,
     scans: AtomicUsize,
     projections: std::sync::Mutex<Vec<Option<Vec<usize>>>>,
+}
+
+fn publish_invalidation(
+    registry: &BitmapRegistry,
+    table: &str,
+    segment: &str,
+    docs: impl IntoIterator<Item = u32>,
+) {
+    let mut invalidations = std::collections::HashMap::new();
+    invalidations.insert(segment.to_owned(), docs.into_iter().collect());
+    rust_olap::bitmap_registry::invalidate_rows(registry, table, &invalidations).unwrap();
 }
 
 #[async_trait::async_trait]
@@ -80,7 +94,9 @@ impl TableProvider for InvalidateAfterScan {
         self.projections.lock().unwrap().push(projection.cloned());
         let captured = self.inner.scan(state, projection, filters, limit).await?;
         if self.scans.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.bitmap.write().unwrap().remove(1);
+            // The writer publishes a new generation after this scan captured
+            // the one it started with.
+            publish_invalidation(&self.registry, "events", &self.segment, [1]);
         }
         Ok(captured)
     }
@@ -122,7 +138,9 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
     let directory = tmp.path().join("tables/events/segment");
     std::fs::create_dir_all(&directory).unwrap();
     let schema = write_wide_mixed_fixture(&directory);
-    let bitmap = Arc::new(RwLock::new((0u32..2).collect::<RoaringBitmap>()));
+    let registry = new_bitmap_registry();
+    register_bitmap(&registry, "events", "segment", (0u32..2).collect()).unwrap();
+    let bitmap = get_bitmap(&registry, "events", "segment").unwrap();
     let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
         directory.clone(),
         Arc::clone(&schema),
@@ -139,13 +157,16 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
             .into_owned(),
         std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
     ));
+    let inner = SegmentTable::new(
+        schema,
+        vec![Arc::clone(&segment)],
+        Arc::new(ParquetMetadataCache::new(16)),
+    )
+    .with_validity_source(Arc::clone(&registry), "events".to_owned());
     let provider = Arc::new(InvalidateAfterScan {
-        inner: SegmentTable::new(
-            schema,
-            vec![Arc::clone(&segment)],
-            Arc::new(ParquetMetadataCache::new(16)),
-        ),
-        bitmap: Arc::clone(&bitmap),
+        inner,
+        registry: Arc::clone(&registry),
+        segment: "segment".to_owned(),
         scans: AtomicUsize::new(0),
         projections: std::sync::Mutex::new(Vec::new()),
     });
@@ -185,9 +206,9 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
         "HLL must agree with SUM even though validity changed between planning and execution"
     );
     assert_eq!(
-        bitmap.read().unwrap().len(),
+        get_bitmap(&registry, "events", "segment").unwrap().len(),
         1,
-        "fixture must invalidate after storage planning"
+        "the writer published the invalidation after storage planning"
     );
     let projections = provider.projections.lock().unwrap();
     assert_eq!(projections.len(), 1);
@@ -269,7 +290,7 @@ fn sealed_segment(
     id: &str,
     schema: SchemaRef,
     star_tree: Option<StarTreeConfig>,
-    bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
+    bitmap: Option<Arc<RoaringBitmap>>,
     star_tree_cache: Arc<StarTreeIndexCache>,
 ) -> ParquetSegment {
     let metadata = sealed_metadata(catalog, id);
@@ -304,7 +325,7 @@ fn indexed_config() -> StarTreeConfig {
 async fn mixed_index_fixture() -> (
     tempfile::TempDir,
     SessionContext,
-    Arc<RwLock<RoaringBitmap>>,
+    BitmapRegistry,
     std::path::PathBuf,
     Arc<rust_olap::column_cache::DecodedColumnCache>,
     Arc<RwLock<Catalog>>,
@@ -364,7 +385,7 @@ async fn mixed_index_fixture() -> (
         None,
         Arc::clone(&planner_sink),
     )
-    .with_bitmap_registry(registry)
+    .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&cache));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
@@ -385,12 +406,13 @@ async fn mixed_index_fixture() -> (
     )
     .unwrap();
     let directory = root.join("tables/events").join(indexed);
-    (tmp, ctx, bitmap, directory, cache, catalog)
+    (tmp, ctx, registry, directory, cache, catalog)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn index_becoming_invalid_after_planning_remains_in_mixed_fallback_total() {
-    let (_tmp, ctx, bitmap, _directory, cache, _catalog) = mixed_index_fixture().await;
+async fn late_validity_publication_does_not_change_the_started_plan() {
+    let (_tmp, ctx, registry, directory, cache, _catalog) = mixed_index_fixture().await;
+    let indexed_id = directory.file_name().unwrap().to_str().unwrap().to_owned();
     let plan = ctx
         .sql("SELECT SUM(v) FROM events")
         .await
@@ -412,19 +434,19 @@ async fn index_becoming_invalid_after_planning_remains_in_mixed_fallback_total()
         path.scan_segments, 1,
         "unindexed B must enter prepared batched fallback"
     );
-    bitmap.write().unwrap().remove(1);
+    publish_invalidation(&registry, "events", &indexed_id, [1]);
     let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
         .unwrap();
     assert_eq!(
         integer_result(&batches[0], 0),
         100,
-        "late invalidation falls back to the admitted all-live snapshot: A30 plus B70"
+        "the started plan keeps its all-live generation: index A30 plus fallback B70"
     );
     assert_eq!(
         cache.stats().decoded_rows,
-        4,
-        "both segments actually used raw fallback"
+        2,
+        "only the unindexed segment decodes rows for the started plan"
     );
     let fresh = ctx
         .sql("SELECT SUM(v) FROM events")
@@ -628,7 +650,8 @@ async fn catalog_constructor_binds_bitmap_before_generation_publication_can_adva
 }
 
 async fn uncached_index_change_uses_admitted_generation(replace: bool) {
-    let (tmp, ctx, bitmap, directory, cache, catalog) = mixed_index_fixture().await;
+    let (tmp, ctx, registry, directory, cache, catalog) = mixed_index_fixture().await;
+    let indexed_id = directory.file_name().unwrap().to_str().unwrap().to_owned();
     let plan = ctx
         .sql("SELECT SUM(v) FROM events")
         .await
@@ -662,7 +685,7 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
                 .clone(),
         ),
         Some(indexed_config()),
-        Some(Arc::clone(&bitmap)),
+        get_bitmap(&registry, "events", &indexed_id),
         Arc::new(StarTreeIndexCache::new(0)),
     );
     assert!(rust_olap::segment_query::Segment::can_use_index(
@@ -694,7 +717,7 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         "mutation between index classification and acquisition must not reopen live raw data"
     );
     assert_eq!(
-        bitmap.read().unwrap().len(),
+        get_bitmap(&registry, "events", &indexed_id).unwrap().len(),
         2,
         "no validity mutation triggers fallback"
     );
@@ -721,7 +744,7 @@ async fn sidecar_directory_replacement_after_planning_uses_admitted_raw_fallback
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unchanged_genuine_index_stays_indexed_after_raw_admission() {
-    let (_tmp, ctx, _bitmap, _directory, cache, _catalog) = mixed_index_fixture().await;
+    let (_tmp, ctx, _registry, _directory, cache, _catalog) = mixed_index_fixture().await;
     let plan = ctx
         .sql("SELECT SUM(v) FROM events")
         .await
@@ -745,7 +768,8 @@ async fn unchanged_genuine_index_stays_indexed_after_raw_admission() {
 struct RemoteIndexedFixture {
     _temporary: tempfile::TempDir,
     ctx: SessionContext,
-    bitmap: Arc<RwLock<RoaringBitmap>>,
+    registry: BitmapRegistry,
+    segment_id: String,
     location: String,
     retirement_key: String,
     decoded: Arc<rust_olap::column_cache::DecodedColumnCache>,
@@ -822,7 +846,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         None,
         Arc::clone(&planner_sink),
     )
-    .with_bitmap_registry(registry)
+    .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&decoded))
     .with_object_store_config(Arc::clone(&config));
     let mut parts = rust_olap::session::SessionParts::new(
@@ -864,7 +888,8 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     RemoteIndexedFixture {
         _temporary: temporary,
         ctx,
-        bitmap,
+        registry,
+        segment_id: id,
         location,
         retirement_key,
         decoded,
@@ -887,12 +912,15 @@ async fn assert_native_remote_retirement(location: &str, expected: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn indexed_native_remote_plan_admits_zero_grace_retirement_before_execute_and_late_fallback()
-{
+async fn invalidated_remote_plan_reads_the_admitted_object_before_retirement() {
     use futures::TryStreamExt as _;
 
     for cancel in [false, true] {
         let fixture = remote_indexed_fixture().await;
+        // Publish the invalidation before planning: the captured generation
+        // cannot use the star-tree, so execution must scan the admitted remote
+        // object and the retirement accounting covers that read.
+        publish_invalidation(&fixture.registry, "events", &fixture.segment_id, [1]);
         let plan = fixture
             .ctx
             .sql("SELECT SUM(v) FROM events")
@@ -902,11 +930,9 @@ async fn indexed_native_remote_plan_admits_zero_grace_retirement_before_execute_
             .await
             .unwrap();
         assert_eq!(extract_query_path(&plan).path, QueryPath::SegmentQuery);
-        assert_eq!(extract_query_path(&plan).indexed_segments, 1);
+        assert_eq!(extract_query_path(&plan).indexed_segments, 0);
+        assert_eq!(extract_query_path(&plan).scan_segments, 1);
         assert_native_remote_retirement(&fixture.retirement_key, false).await;
-        // Late invalidation forces raw fallback, but its admitted visibility
-        // must still include both rows and use the original immutable object.
-        fixture.bitmap.write().unwrap().remove(1);
         let mut stream =
             datafusion::physical_plan::execute_stream(Arc::clone(&plan), fixture.ctx.task_ctx())
                 .unwrap();
@@ -916,11 +942,11 @@ async fn indexed_native_remote_plan_admits_zero_grace_retirement_before_execute_
             drop(stream);
         } else {
             let batch = stream.try_next().await.unwrap().unwrap();
-            assert_eq!(integer_result(&batch, 0), 30);
+            assert_eq!(integer_result(&batch, 0), 10);
             assert_eq!(
                 fixture.decoded.stats().decoded_rows,
-                2,
-                "late index invalidation actually scans admitted rows"
+                0,
+                "a validity row selection scans selectively instead of reusing complete cached columns"
             );
             assert!(stream.try_next().await.unwrap().is_none());
             assert_native_remote_retirement(&fixture.retirement_key, true).await;
@@ -1018,6 +1044,9 @@ async fn dropping_active_native_aggregate_cancels_pending_remote_io_and_releases
     use futures::TryStreamExt as _;
 
     let fixture = remote_indexed_fixture().await;
+    // The captured generation cannot use the index, so execution must read the
+    // remote object that this test pauses.
+    publish_invalidation(&fixture.registry, "events", &fixture.segment_id, [1]);
     let plan = fixture
         .ctx
         .sql("SELECT SUM(v) FROM events")
@@ -1026,7 +1055,6 @@ async fn dropping_active_native_aggregate_cancels_pending_remote_io_and_releases
         .create_physical_plan()
         .await
         .unwrap();
-    fixture.bitmap.write().unwrap().remove(1);
     let mut authority = url::Url::parse(&fixture.location).unwrap();
     authority.set_path("/");
     let store = Arc::new(PausedNativeStore {
@@ -1098,7 +1126,8 @@ async fn mutable_sealed_upsert_fixture() -> (
     tempfile::TempDir,
     SessionContext,
     Arc<rust_olap::ingestion::mutable_segment::MutableSegment>,
-    Arc<RwLock<RoaringBitmap>>,
+    BitmapRegistry,
+    String,
 ) {
     use rust_olap::ingestion::mutable_segment::MutableSegment;
     use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
@@ -1164,22 +1193,21 @@ async fn mutable_sealed_upsert_fixture() -> (
     let metadata = Arc::new(ParquetMetadataCache::new(16));
     let provider = MutableTableProvider::new(
         Arc::clone(&schema),
-        Arc::new(SegmentTable::new(
-            schema,
-            vec![immutable],
-            Arc::clone(&metadata),
-        )),
+        Arc::new(
+            SegmentTable::new(schema, vec![immutable], Arc::clone(&metadata))
+                .with_validity_source(Arc::clone(&registry), "events".to_owned()),
+        ),
         list,
         metadata,
     )
     .unwrap();
     ctx.register_table("events", Arc::new(provider)).unwrap();
-    (temporary, ctx, mutable, bitmap)
+    (temporary, ctx, mutable, registry, sealed)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admitted_mutable_and_sealed_snapshot_survives_completed_primary_key_replacement() {
-    let (_temporary, ctx, mutable, sealed_bitmap) = mutable_sealed_upsert_fixture().await;
+    let (_temporary, ctx, mutable, registry, sealed_id) = mutable_sealed_upsert_fixture().await;
     let sql = "SELECT SUM(v), COUNT(*), DISTINCTCOUNTHLL(id) FROM events";
     let old = ctx
         .sql(sql)
@@ -1195,12 +1223,16 @@ async fn admitted_mutable_and_sealed_snapshot_survives_completed_primary_key_rep
     // are the native append and immutable invalidation operations used by ingestion.
     rust_olap::file_lifetime::with_local_mutation(|| {
         mutable.append(mutable_upsert_batch(Arc::clone(&schema), "key", 20), 2)?;
-        sealed_bitmap.write().unwrap().remove(0);
         Ok(())
     })
     .unwrap();
+    publish_invalidation(&registry, "events", &sealed_id, [0]);
     assert_eq!(mutable.num_rows(), 2);
-    assert!(sealed_bitmap.read().unwrap().is_empty());
+    assert!(
+        get_bitmap(&registry, "events", &sealed_id)
+            .unwrap()
+            .is_empty()
+    );
     let old_rows = datafusion::physical_plan::collect(old, ctx.task_ctx())
         .await
         .unwrap();

@@ -479,8 +479,6 @@ mod tests {
         let valid = |segment: &str| -> Vec<u32> {
             rust_olap::bitmap_registry::get_bitmap(&registries.bitmaps, "keyed", segment)
                 .unwrap()
-                .read()
-                .unwrap()
                 .iter()
                 .collect()
         };

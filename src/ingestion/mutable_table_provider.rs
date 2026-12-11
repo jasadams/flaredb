@@ -602,6 +602,18 @@ impl MutableTableProvider {
         self.refresh_immutable_from_catalog_unfenced(catalog, table_name)
     }
 
+    /// The table's current validity generation, when a registry is attached.
+    fn validity_generation(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<crate::bitmap_registry::TableValidity>> {
+        self.bitmap_registry
+            .as_ref()
+            .map(|registry| crate::bitmap_registry::table_validity(registry, table_name))
+            .transpose()
+            .map(Option::flatten)
+    }
+
     /// Caller holds the table publication fence.
     pub fn refresh_immutable_from_catalog_unfenced(
         &self,
@@ -662,6 +674,10 @@ impl MutableTableProvider {
         let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
             crate::index_catalog::ManifestIndexCatalog::from_table(table_name, table_meta),
         );
+        // One validity generation for the rebuilt snapshot. The segment set is
+        // replaced under the publication fence, so this matches the catalog the
+        // segments come from.
+        let validity = self.validity_generation(table_name)?;
         let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = seg_data
             .iter()
             .map(|(id, row_count, parquet_location, size_bytes)| {
@@ -670,9 +686,9 @@ impl MutableTableProvider {
                 // OlapSchema::table (from the registry)
                 // so the streaming override excludes upsert-invalidated rows. A
                 // registry miss ⇒ None ⇒ all rows valid (append-only).
-                let valid_doc_ids = self.bitmap_registry.as_ref().and_then(|registry| {
-                    crate::bitmap_registry::get_bitmap(registry, table_name, id)
-                });
+                let valid_doc_ids = validity
+                    .as_ref()
+                    .and_then(|generation| generation.segment(id));
                 let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),
@@ -710,6 +726,14 @@ impl MutableTableProvider {
             segments,
             Arc::clone(&self.parquet_metadata_cache),
         );
+        // The immutable snapshot outlives admission batches, so its scans and
+        // publication captures resolve the generation the query starts with from
+        // the shared registry instead of serving the one built here.
+        let new_immutable = if let Some(registry) = &self.bitmap_registry {
+            new_immutable.with_validity_source(Arc::clone(registry), table_name.to_owned())
+        } else {
+            new_immutable
+        };
         let new_immutable = if let Some(policy) = reader_policy {
             new_immutable.with_reader_policy(policy)
         } else {

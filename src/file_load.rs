@@ -488,6 +488,10 @@ fn publish_loaded_upsert(
         segment,
         Some(initial),
     )?;
+    // One batch's invalidations of already-sealed segments, published together
+    // after every winning key has been re-pointed at the loaded segment.
+    let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
+        std::collections::HashMap::new();
     for (hash, doc_id) in winners {
         let previous = manager.add_record(
             hash,
@@ -499,15 +503,13 @@ fn publish_loaded_upsert(
         match previous.map(|previous| (previous.segment_ref, previous.doc_id)) {
             Some((SegmentRef::Mutable(mutable), doc)) => mutable.invalidate_row_unfenced(doc)?,
             Some((SegmentRef::Immutable { segment_id }, doc)) => {
-                crate::bitmap_registry::invalidate_row(
-                    &registries.bitmaps,
-                    table_name,
-                    &segment_id,
-                    doc,
-                )?;
+                invalidations.entry(segment_id).or_default().insert(doc);
             }
             None => {}
         }
+    }
+    if !invalidations.is_empty() {
+        crate::bitmap_registry::invalidate_rows(&registries.bitmaps, table_name, &invalidations)?;
     }
     manager.enforce_max_entries(upsert.max_entries, table_name);
     drop(manager);

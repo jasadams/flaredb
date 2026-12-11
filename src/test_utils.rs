@@ -399,7 +399,7 @@ pub fn sealed_parquet_segment_with(
         segment_dir,
         schema,
         star_tree_config,
-        valid_doc_ids.map(|bitmap| Arc::new(std::sync::RwLock::new(bitmap))),
+        valid_doc_ids.map(Arc::new),
         catalog_row_count,
         Arc::new(StarTreeIndexCache::new(usize::MAX)),
         Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
