@@ -425,6 +425,7 @@ fn native_queue_settings() -> [(&'static str, String); 6] {
 /// What a partition's queue holds at the record floor: queued value bytes, the
 /// overhead of the queued messages and of a full response, the response, and
 /// one partly consumed response buffer pinned by its queued messages.
+#[cfg(test)]
 const fn native_queue_worst_case_bytes() -> usize {
     NATIVE_QUEUE_VALUE_KB * 1000
         + (NATIVE_QUEUE_MAX_MESSAGES + NATIVE_RESPONSE_MAX_MESSAGES) * NATIVE_MESSAGE_OVERHEAD_BYTES
