@@ -572,13 +572,15 @@ impl<'a> Admission<'a> {
     /// A poisoned lock, a primary key that cannot be hashed, a missing validity
     /// bitmap for a prior row, or a failed append.
     pub fn append(&self, batch: &RecordBatch, offset: i64) -> Result<()> {
+        // Expensive batch preparation happens before the table-wide writer
+        // lock; only the owning partition mutates this segment.
+        let prepared = self.segment.prepare_append(batch.clone(), offset)?;
+        #[cfg(test)]
+        self.stage(1)?;
         // One writer at a time per table: an append can never interleave with a
         // seal's row retirement, and every successful batch publishes one
         // snapshot with its rows and the validity they superseded.
         let writer = self.provider.publication_writer()?;
-        let prepared = self.segment.prepare_append(batch.clone(), offset)?;
-        #[cfg(test)]
-        self.stage(1)?;
         let previous_offset = self.segment.latest_offset();
         let mut manager = self
             .manager
@@ -607,10 +609,13 @@ impl<'a> Admission<'a> {
             self.segment.rollback_append(start_row, previous_offset)?;
             return Err(error);
         }
-        if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
-            self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?;
-        }
-        self.provider.publish_mutable_locked(self.table_name)?;
+        let sealed_changed = if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
+            self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?
+        } else {
+            false
+        };
+        self.provider
+            .publish_mutable_locked_with(self.table_name, !sealed_changed)?;
         drop(manager);
         drop(writer);
         Ok(())
@@ -638,7 +643,7 @@ impl<'a> Admission<'a> {
         hashes: Vec<u64>,
         start_row: u32,
         previous_offset: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut undo: Vec<(u64, Option<RecordLocation>)> = Vec::new();
         // One batch's sealed-segment invalidations, published together after
         // every row has been admitted. Keyed by segment so each bitmap is
@@ -708,7 +713,7 @@ impl<'a> Admission<'a> {
             self.rollback_admission(mgr, undo, &applied_hot, start_row, previous_offset)?;
             return Err(error.context("unpublished upsert validity rolled back"));
         }
-        Ok(())
+        Ok(!invalidations.is_empty())
     }
 
     /// Undo an unpublished admission batch: restore the hot rows the batch

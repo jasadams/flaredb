@@ -204,6 +204,7 @@ impl LiveSource {
             added,
             MutableSegment::managed_baseline_bytes(&spec.schema)?
                 .checked_mul(added)
+                .and_then(|bytes| bytes.checked_mul(2))
                 .context("source baseline overflow")?,
             MutableSegment::minimum_managed_input_capture(&spec.schema)?,
         )?;

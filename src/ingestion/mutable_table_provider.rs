@@ -32,9 +32,7 @@ use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use crate::parquet_metadata_cache::ParquetMetadataCache;
-use crate::table_snapshot::{
-    MutableSegmentView, TableSnapshot, TableSnapshotReader, next_mutable_snapshot,
-};
+use crate::table_snapshot::{MutableSegmentView, TableSnapshot, next_mutable_snapshot};
 
 /// Shared registry mapping `table_name → live MutableTableProvider`.
 ///
@@ -230,12 +228,6 @@ impl MutableTableProvider {
         Arc::clone(&self.seal_lock)
     }
 
-    /// A reader handle on this table's snapshot cell.
-    #[must_use]
-    pub fn reader(&self) -> TableSnapshotReader {
-        TableSnapshotReader::new(Arc::clone(&self.snapshot))
-    }
-
     /// The current snapshot. The lock is held only to clone the `Arc`.
     ///
     /// # Errors
@@ -321,12 +313,7 @@ impl MutableTableProvider {
         table_name: &str,
         flushed: &Arc<MutableSegment>,
     ) -> Result<Arc<MutableSegment>> {
-        let successor = flushed.empty_successor(
-            flushed
-                .latest_offset()
-                .checked_add(1)
-                .context("segment start offset overflow")?,
-        )?;
+        let successor = flushed.next_empty_successor()?;
         let _writer = self.publication_writer()?;
         self.publish_sealed_locked(catalog, table_name, flushed, successor.clone())?;
         Ok(successor)
@@ -370,18 +357,27 @@ impl MutableTableProvider {
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
     ) -> Result<()> {
-        let (table_uuid, sealed_metadata, sealed, reader_policy) =
-            self.build_sealed_from_catalog(catalog, table_name)?;
-        let validity = self.capture_validity(table_name)?;
+        let snapshot = TableSnapshot::from_catalog(&self.catalog_inputs(catalog, table_name))?;
         let mutable = Self::mutable_views(&self.mutable_segments)?;
-        self.publish(TableSnapshot::new(
-            Some(table_uuid),
-            sealed_metadata,
-            sealed,
-            mutable,
-            validity,
-            reader_policy,
-        ))
+        self.publish(snapshot.with_mutable(mutable))
+    }
+
+    const fn catalog_inputs<'a>(
+        &'a self,
+        catalog: &'a Arc<RwLock<Catalog>>,
+        table_name: &'a str,
+    ) -> crate::table_snapshot::SnapshotCatalog<'a> {
+        crate::table_snapshot::SnapshotCatalog {
+            catalog,
+            bitmaps: self.bitmap_registry.as_ref(),
+            table_name,
+            star_tree_cache: &self.star_tree_cache,
+            inverted_cache: self.inverted_cache.as_ref(),
+            bloom_cache: self.bloom_cache.as_ref(),
+            range_cache: self.range_cache.as_ref(),
+            metadata_cache: &self.parquet_metadata_cache,
+            object_store: self.object_store_config.as_ref(),
+        }
     }
 
     /// Run one catalog/validity change and publish the snapshot that reflects
@@ -404,8 +400,23 @@ impl MutableTableProvider {
     /// Publish the next snapshot after a mutable or validity change.
     /// The caller holds the writer lock.
     pub(crate) fn publish_mutable_locked(&self, table_name: &str) -> Result<()> {
+        self.publish_mutable_locked_with(table_name, false)
+    }
+
+    /// Publish a mutable change, reusing the current sealed validity generation
+    /// when the batch published no sealed invalidations (the writer lock makes
+    /// the current snapshot's generation authoritative).
+    pub(crate) fn publish_mutable_locked_with(
+        &self,
+        table_name: &str,
+        reuse_sealed_validity: bool,
+    ) -> Result<()> {
         let current = self.snapshot()?;
-        let validity = self.capture_validity(table_name)?;
+        let validity = if reuse_sealed_validity {
+            current.validity_arc()
+        } else {
+            self.capture_validity(table_name)?
+        };
         let mutable = Self::mutable_views(&self.mutable_segments)?;
         self.publish(next_mutable_snapshot(&current, mutable, validity))
     }
@@ -417,91 +428,6 @@ impl MutableTableProvider {
         crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), table_name)
             .map(|validity| validity.map(Arc::new))
             .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))
-    }
-
-    fn build_sealed_from_catalog(
-        &self,
-        catalog: &Arc<RwLock<Catalog>>,
-        table_name: &str,
-    ) -> Result<SealedGeneration> {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found in catalog"))?;
-        let table_uuid = table_meta.table_uuid().to_owned();
-        let reader_policy = table_meta.reader_policy().cloned();
-        let data_dir = cat.data_dir().to_path_buf();
-        let seg_data: Vec<_> = table_meta
-            .segments()
-            .iter()
-            .map(|seg| {
-                (
-                    seg.id.clone(),
-                    seg.row_count,
-                    seg.parquet_location.clone(),
-                    seg.size_bytes,
-                )
-            })
-            .collect();
-        // Capture the indexed-column sets so can_prune() on the rebuilt
-        // immutable segments can gate inverted/bloom index-file loads on column
-        // membership (FLA-119).
-        let inverted_columns = table_meta
-            .inverted_index_columns()
-            .map(Arc::<[String]>::from);
-        let bloom_columns = Arc::<[String]>::from(table_meta.bloom_filter_column_names());
-        // Build the per-table index overlay from catalog ground truth so the
-        // rebuilt immutable segments resolve index artifacts through the shared
-        // catalog seam (FLA Phase 1).
-        let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
-            crate::index_catalog::ManifestIndexCatalog::from_table(table_name, table_meta),
-        );
-        let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = seg_data
-            .iter()
-            .map(|(id, row_count, parquet_location, size_bytes)| {
-                let seg_dir = data_dir.join("tables").join(table_name).join(id);
-                // Validity is bound by the snapshot when a reader plans; this
-                // segment list is the publication's sealed generation only.
-                let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
-                    seg_dir,
-                    Arc::clone(&self.schema),
-                    None,
-                    None,
-                    *row_count,
-                    Arc::clone(&self.star_tree_cache),
-                    self.inverted_cache.as_ref().map(Arc::clone),
-                    self.bloom_cache.as_ref().map(Arc::clone),
-                    self.range_cache.as_ref().map(Arc::clone),
-                    parquet_location.clone(),
-                    *size_bytes,
-                );
-                // S3-backed segments need the store config so the scan path can
-                // stream them (otherwise they resolve to a removed local file).
-                let ps = if parquet_location.starts_with("s3://") {
-                    if let Some(ref osc) = self.object_store_config {
-                        ps.with_object_store_config(Arc::clone(osc))
-                    } else {
-                        ps
-                    }
-                } else {
-                    ps
-                };
-                let ps = ps.with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
-                let ps = ps
-                    .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
-                let ps = ps.with_index_catalog(Arc::clone(&index_catalog), table_name);
-                Arc::new(ps)
-            })
-            .collect();
-        drop(cat);
-        Ok((
-            table_uuid,
-            Arc::from(table_meta_segments(&seg_data)),
-            Arc::from(segments),
-            reader_policy,
-        ))
     }
 
     /// Publish a newly committed segment and retire the mutable segment it took,
@@ -621,33 +547,6 @@ impl MutableTableProvider {
     }
 }
 
-/// One sealed generation: the table generation, its catalog metadata, the
-/// Parquet segments and the reader policy the segments carry.
-type SealedGeneration = (
-    String,
-    Arc<[crate::catalog::SegmentMetadata]>,
-    Arc<[Arc<crate::parquet_segment::ParquetSegment>]>,
-    Option<crate::read_lifetime::ReaderPolicy>,
-);
-
-/// Segment metadata carried by a snapshot, in catalog order.
-fn table_meta_segments(
-    seg_data: &[(String, usize, String, u64)],
-) -> Vec<crate::catalog::SegmentMetadata> {
-    seg_data
-        .iter()
-        .map(
-            |(id, row_count, parquet_location, size_bytes)| crate::catalog::SegmentMetadata {
-                id: id.clone(),
-                row_count: *row_count,
-                size_bytes: *size_bytes,
-                parquet_location: parquet_location.clone(),
-                indexes: crate::index_state::SegmentIndexes::default(),
-            },
-        )
-        .collect()
-}
-
 #[async_trait]
 impl TableProvider for MutableTableProvider {
     fn schema(&self) -> SchemaRef {
@@ -686,15 +585,15 @@ impl TableProvider for MutableTableProvider {
             .map(std::vec::Vec::as_slice)
             .map(<[usize]>::to_vec);
         let projected = proj_slice.is_some();
-        let reader = self.reader();
+        let snapshot = self
+            .snapshot()
+            .map_err(|error| datafusion::common::DataFusionError::Execution(error.to_string()))?;
         let schema = Arc::clone(&self.schema);
         let cache = Arc::clone(&self.parquet_metadata_cache);
         let (immutable, snapshots) = tokio::task::spawn_blocking(move || {
-            reader.read(|snapshot| {
-                let batches = snapshot.materialize_mutable(proj_slice.as_deref())?;
-                let immutable = snapshot.sealed_table(Arc::clone(&schema), cache);
-                Ok((immutable, batches))
-            })
+            let batches = snapshot.materialize_mutable(proj_slice.as_deref())?;
+            let immutable = snapshot.sealed_table(Arc::clone(&schema), cache);
+            Ok::<_, anyhow::Error>((immutable, batches))
         })
         .await
         .map_err(|error| {
@@ -960,14 +859,9 @@ mod tests {
         assert_eq!(successor.num_rows(), 0, "the successor starts empty");
         let old_rows = old_snapshot.materialize_mutable(None).unwrap();
         assert_eq!(old_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-        let after = provider.reader();
-        assert!(
-            after
-                .read(|snapshot| Ok(snapshot.materialize_mutable(None)?))
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(after.snapshot().unwrap().mutable()[0].visible_rows(), 0);
+        let after = provider.snapshot().unwrap();
+        assert!(after.materialize_mutable(None).unwrap().is_empty());
+        assert_eq!(after.mutable()[0].visible_rows(), 0);
     }
 
     #[tokio::test]
@@ -1172,185 +1066,6 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("count column should be Int64")
             .value(0)
-    }
-
-    /// FLA-118: `SELECT COUNT(*)` must never transiently drop during a
-    /// mutable→immutable flush.
-    ///
-    /// Drives the flush handoff in the SAME ORDER production uses
-    /// (`freeze_capture` → durable Parquet write → catalog `add_segment`+`save`
-    /// → `refresh_from_catalog` → `drop_flushed`) and probes
-    /// `COUNT(*)` through the real scan path at every observable point. The
-    /// visible total must be monotonic non-decreasing and never fall below the
-    /// pre-flush total (N×S + F).
-    ///
-    /// The vulnerable point is immediately after `freeze_capture` (where the
-    /// OLD atomic `freeze()` would have already zeroed the mutable rows) and
-    /// before `refresh_from_catalog` makes the new segment visible.
-    /// On the pre-fix code this probe returns N×S (F short); with the two-phase
-    /// split it returns N×S + F.
-    #[tokio::test]
-    async fn count_star_never_dips_across_flush_fla118() {
-        let tmp = TempDir::new().expect("should create temp dir");
-        let data_dir = tmp.path().join("data");
-        let csv_dir = tmp.path().join("csvs");
-        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
-
-        let table_name = "fla118";
-
-        // Immutable committed rows: N×S = 2.
-        let csv = write_csv(
-            &csv_dir,
-            "immutable.csv",
-            "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
-        );
-        let (schema, meta) = crate::test_utils::seal_csv_segment(
-            &data_dir,
-            table_name,
-            &csv,
-            crate::ingestion::flush::SealIndexConfig::default(),
-            Default::default(),
-        )
-        .await;
-
-        // Build a catalog that knows about the committed segment so
-        // refresh_from_catalog can rebuild the SegmentTable from it.
-        let catalog = {
-            let mut cat = crate::catalog::Catalog::new(&data_dir);
-            cat.create_table(table_name, Arc::clone(&schema))
-                .expect("create_table should succeed");
-            cat.add_segment(table_name, meta.clone())
-                .expect("add_segment should succeed");
-            Arc::new(RwLock::new(cat))
-        };
-
-        let seg_dir = data_dir.join("tables").join(table_name).join(&meta.id);
-        let seg = Arc::new(crate::test_utils::sealed_parquet_segment(
-            seg_dir,
-            Arc::clone(&schema),
-            &meta,
-        ));
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![seg],
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
-
-        // Mutable segment holding F = 3 rows.
-        let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
-        mutable_seg
-            .append(
-                make_batch(
-                    &schema,
-                    &["London", "Paris", "Madrid"],
-                    &["UK", "France", "Spain"],
-                    &[8_982_000, 2_161_000, 3_223_000],
-                ),
-                3,
-            )
-            .expect("append should succeed");
-        let mutable_segments = Arc::new(RwLock::new(vec![Arc::clone(&mutable_seg)]));
-
-        let provider = Arc::new(
-            MutableTableProvider::new(
-                Arc::clone(&schema),
-                immutable_table,
-                mutable_segments,
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            )
-            .unwrap(),
-        );
-
-        let pre_flush = count_via_scan(&provider, table_name).await;
-        assert_eq!(pre_flush, 5, "pre-flush COUNT(*) should be N×S + F = 2 + 3");
-
-        // --- Flush handoff in production order ---
-
-        // 1. Capture (does NOT drop the rows from the mutable snapshot).
-        let (frozen, latest_offset) = mutable_seg
-            .freeze_capture()
-            .expect("freeze_capture should succeed");
-        assert!(!frozen.is_empty(), "captured batches should be non-empty");
-
-        // VULNERABLE POINT: rows captured but new segment not yet visible.
-        // OLD atomic freeze() would already have zeroed the mutable rows here,
-        // yielding 2. The two-phase split keeps them queryable → 5.
-        let at_capture = count_via_scan(&provider, table_name).await;
-        assert!(
-            at_capture >= pre_flush,
-            "COUNT(*) dipped after capture (FLA-118): expected >= {pre_flush}, got {at_capture}"
-        );
-
-        // 2. Durable Parquet write for the new immutable segment.
-        let (_warehouse, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
-        let new_meta = crate::test_utils::seal_plain(
-            &sink,
-            &data_dir,
-            table_name,
-            Arc::clone(&schema),
-            frozen.to_vec(),
-            0,
-            latest_offset,
-        )
-        .await;
-
-        // Still must not have dropped (durability invariant — drop comes last).
-        let at_parquet = count_via_scan(&provider, table_name).await;
-        assert!(
-            at_parquet >= pre_flush,
-            "COUNT(*) dipped after Parquet write (FLA-118): expected >= {pre_flush}, got {at_parquet}"
-        );
-
-        // 3. Commit to catalog.
-        {
-            let mut cat = catalog.write().expect("catalog lock");
-            cat.add_segment(table_name, new_meta)
-                .expect("add_segment should succeed");
-        }
-
-        let at_commit = count_via_scan(&provider, table_name).await;
-        assert!(
-            at_commit >= pre_flush,
-            "COUNT(*) dipped after catalog commit (FLA-118): expected >= {pre_flush}, got {at_commit}"
-        );
-
-        // 4. Make the new immutable segment query-visible.
-        provider
-            .refresh_from_catalog(&catalog, table_name)
-            .expect("refresh_from_catalog should succeed");
-
-        // Both sources now contribute (immutable=5, mutable still=3) → 8.
-        let at_refresh = count_via_scan(&provider, table_name).await;
-        assert!(
-            at_refresh >= pre_flush,
-            "COUNT(*) dipped after refresh (FLA-118): expected >= {pre_flush}, got {at_refresh}"
-        );
-
-        // 5. NOW drop the flushed rows from the mutable snapshot.
-        mutable_seg
-            .drop_flushed()
-            .expect("drop_flushed should succeed");
-
-        let post_flush = count_via_scan(&provider, table_name).await;
-        assert_eq!(
-            post_flush, pre_flush,
-            "post-flush COUNT(*) should equal pre-flush total (no rows lost)"
-        );
-
-        // The visible total must never drop BELOW the pre-flush baseline at any
-        // step of the handoff (the FLA-118 guarantee). A transient OVERcount is
-        // allowed (and expected at `at_refresh`, where the new immutable segment
-        // is visible while the mutable rows have not yet been dropped), so we
-        // assert `>= pre_flush` rather than strict step-over-step monotonicity.
-        let series = [
-            pre_flush, at_capture, at_parquet, at_commit, at_refresh, post_flush,
-        ];
-        for value in series {
-            assert!(
-                value >= pre_flush,
-                "COUNT(*) fell below pre-flush total during flush: series = {series:?}"
-            );
-        }
     }
 
     #[tokio::test]

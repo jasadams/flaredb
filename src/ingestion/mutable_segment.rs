@@ -657,6 +657,7 @@ impl MutableStats {
             }
         }
     }
+    #[cfg(test)]
     fn clear(&mut self) {
         match self {
             Self::Unmanaged(stats) => stats.clear(),
@@ -1762,111 +1763,6 @@ impl SegmentBuffer {
         Ok(out)
     }
 
-    /// Assemble only live physical windows; keep original doc IDs until filtering.
-    /// This avoids constructing dictionary/key arrays for dead chunks and trims
-    /// dead prefixes/suffixes before Arrow filtering or dictionary casts.
-    fn raw_live_batches(&self, bitmap: &RoaringBitmap) -> Result<Vec<RecordBatch>> {
-        if bitmap.is_empty() || self.is_empty() {
-            return Ok(Vec::new());
-        }
-        let dict_values: Vec<ArrayRef> = self
-            .dicts
-            .iter()
-            .map(DictColumn::try_values_array)
-            .collect::<Result<Vec<_>>>()?;
-        let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
-        let mut offset = 0usize;
-        for (index, &len) in self.frozen_lens.iter().enumerate() {
-            let ns_cols: &[ArrayRef] = if self.ns_builders.is_empty() {
-                &[]
-            } else {
-                self.ns_frozen
-                    .get(index)
-                    .context("missing frozen primitive chunk in mutable snapshot")?
-                    .columns()
-            };
-            if let Some(batch) =
-                self.assemble_live_window(ns_cols, offset, len, bitmap, &dict_values)?
-            {
-                out.push(batch);
-            }
-            offset += len;
-        }
-        if self.active_rows > 0 {
-            let end =
-                u32::try_from(offset + self.active_rows).context("mutable row count overflow")?;
-            let start = u32::try_from(offset).context("mutable row offset overflow")?;
-            if bitmap.range_cardinality(start..end) > 0 {
-                let ns_cols: Vec<ArrayRef> = self
-                    .ns_builders
-                    .iter()
-                    .map(PrimitiveBuilder::snapshot)
-                    .collect::<Result<Vec<_>>>()?;
-                if let Some(batch) = self.assemble_live_window(
-                    &ns_cols,
-                    offset,
-                    self.active_rows,
-                    bitmap,
-                    &dict_values,
-                )? {
-                    out.push(batch);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn assemble_live_window(
-        &self,
-        ns_cols: &[ArrayRef],
-        offset: usize,
-        len: usize,
-        bitmap: &RoaringBitmap,
-        dict_values: &[ArrayRef],
-    ) -> Result<Option<RecordBatch>> {
-        let start = u32::try_from(offset).context("mutable row offset overflow")?;
-        let end = u32::try_from(offset + len).context("mutable row count overflow")?;
-        let mut live = bitmap.range(start..end);
-        let Some(first) = live.next() else {
-            return Ok(None);
-        };
-        let last = live.next_back().unwrap_or(first);
-        let window_len = usize::try_from(last - first).context("live window overflow")? + 1;
-        let local_offset = usize::try_from(first - start).context("live window offset overflow")?;
-        let columns: Vec<ArrayRef> = ns_cols
-            .iter()
-            .map(|column| column.slice(local_offset, window_len))
-            .collect();
-        let batch = self.assemble(
-            &columns,
-            usize::try_from(first).context("live doc ID overflow")?,
-            window_len,
-            dict_values,
-        )?;
-        if bitmap.range_cardinality(first..=last) == u64::try_from(window_len)? {
-            return Ok(Some(batch));
-        }
-        let keep: datafusion::arrow::array::BooleanArray = (first..=last)
-            .map(|doc_id| Some(bitmap.contains(doc_id)))
-            .collect();
-        Ok(Some(
-            datafusion::arrow::compute::filter_record_batch(&batch, &keep)
-                .context("failed to filter mutable live window")?,
-        ))
-    }
-
-    /// Build aggregation-specific batches directly from storage, bypassing
-    /// `raw_batches()`.
-    ///
-    /// `emit_plan` describes how each output column should be emitted:
-    /// - `DictAsInt32`: reads `keys_slice` directly — O(rows), no values array.
-    /// - `DictAsUtf8`: builds values once, creates `DictionaryArray`, casts to Utf8.
-    /// - `Primitive`: same as `raw_batches()` (from `ns_frozen` / active builders).
-    ///
-    /// Returns the batches plus a `values_map` for each `DictAsInt32` column
-    /// (keyed by column name from `out_schema`) — built once via
-    /// `DictColumn::values_array()` for the final ID→string mapping on the
-    /// (small) result.
     fn aggregation_batches(
         &self,
         emit_plan: &[AggColEmit],
@@ -2040,6 +1936,7 @@ impl SegmentBuffer {
     }
 
     /// Reset to empty after a freeze/flush.
+    #[cfg(test)]
     fn reset(&mut self) -> Result<()> {
         self.ns_frozen.clear();
         self.frozen_lens.clear();
@@ -2657,6 +2554,20 @@ impl MutableSegment {
     /// snapshot without the old one; readers holding an older snapshot keep the
     /// old segment's `Arc` (and its rows) alive until they drop it. Managed
     /// segments share their budget class with the successor.
+    pub(crate) fn next_empty_successor(&self) -> Result<Arc<Self>> {
+        self.empty_successor(
+            self.latest_offset()
+                .checked_add(1)
+                .context("segment start offset overflow")?,
+        )
+    }
+
+    /// Adjust an empty successor's resume offset when it is adopted after a seal.
+    pub(crate) fn set_latest_offset(&self, offset: i64) {
+        self.latest_offset.store(offset, Ordering::Relaxed);
+    }
+
+    /// A fresh, empty segment for the same partition at `start_offset`.
     ///
     /// # Errors
     /// The managed budget refuses the successor's baseline, or a segment lock is
@@ -2944,17 +2855,19 @@ impl MutableSegment {
         #[cfg(test)]
         self.snapshot_build_counter.fetch_add(1, Ordering::Relaxed);
 
-        let filtered_batches = {
+        let batches = {
             let guard = self
                 .buffer
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
-            match validity {
-                Some(validity) => guard.raw_live_batches(validity)?,
-                None => guard.raw_batches()?,
-            }
+            guard.raw_batches()?
         };
-        let filtered_batches = Self::truncate_batches(filtered_batches, rows);
+        let batches = Self::truncate_batches(batches, rows);
+        let filtered_batches = if let Some(validity) = validity {
+            filter_batches_by_bitmap(&batches, validity)?
+        } else {
+            batches
+        };
         let full_batches = self.cast_full_schema(filtered_batches)?;
 
         if at_live_edge {
@@ -3066,27 +2979,22 @@ impl MutableSegment {
     /// Freeze the segment: capture all frozen batches, then drop them, in one
     /// step. Returns the batches and the latest offset.
     ///
-    /// This is the atomic capture+drop convenience used by tests and the
-    /// REPL/bench paths. The production flush loop (FLA-118) instead calls
-    /// [`freeze_capture`](Self::freeze_capture) and
-    /// [`drop_flushed`](Self::drop_flushed) separately so the rows stay
-    /// queryable until the new immutable segment is visible — see those
-    /// methods for the ordering/durability invariant.
+    /// Test-only atomic capture+reset convenience. Production seals capture
+    /// with [`freeze_capture`](Self::freeze_capture) and rotate the partition to
+    /// a fresh successor; they never clear a segment a snapshot may reference.
+    #[cfg(test)]
     pub fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
         let (captured, offset) = self.freeze_capture()?;
         self.drop_flushed()?;
         Ok((captured.to_vec(), offset))
     }
 
-    /// Capture step of a two-phase flush (FLA-118).
+    /// Capture the rows a seal writes to Parquet.
     ///
-    /// Builds the same cast/bitmap-filtered batches that the durable Parquet
-    /// write needs, **without mutating any state**: it does not reset the
-    /// buffer, zero `num_rows`, bump `snapshot_generation`, or clear the
-    /// snapshot cache. The segment therefore keeps reporting its rows through
-    /// the entire flush — readers continue to count them via
-    /// [`snapshot_projected`](Self::snapshot_projected) until
-    /// [`drop_flushed`](Self::drop_flushed) runs.
+    /// Builds the cast/bitmap-filtered batches **without mutating any state**:
+    /// it does not reset the buffer, zero `num_rows`, bump `snapshot_generation`,
+    /// or clear the snapshot cache. The partition later rotates to a fresh
+    /// successor, so the captured segment keeps serving older snapshots.
     ///
     /// Idempotent: ingestion is single-threaded per table, so no rows are
     /// appended between capture and drop. Re-calling (e.g. on a flush retry)
@@ -3124,8 +3032,8 @@ impl MutableSegment {
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on capture: {e}"))?;
 
-            // Snapshot the validity bitmap WITHOUT clearing it — the rows must
-            // stay queryable until drop_flushed.
+            // Snapshot the validity bitmap WITHOUT clearing it — a seal retires
+            // this segment rather than mutating the rows a reader can see.
             let bitmap = if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let bm = bitmap_lock
                     .read()
@@ -3169,21 +3077,14 @@ impl MutableSegment {
         ))
     }
 
-    /// Drop step of a two-phase flush (FLA-118).
+    /// Test-only reset: clear the buffer, validity bitmap and snapshot cache.
     ///
-    /// Clears the buffer, validity bitmap, and snapshot cache, zeroes the row
-    /// counters, and bumps `snapshot_generation` so readers stop counting the
-    /// flushed rows.
-    ///
-    /// **Durability invariant**: the production flush loop must only call this
-    /// AFTER (1) the Parquet segment is durably written, (2) the catalog
-    /// `add_segment`+`save` is committed, and (3) the immutable provider has
-    /// refreshed the new segment in. Until all three hold, a reader counting
-    /// `immutable + mutable` would undercount by these rows. If the flush
-    /// fails before then, this is never called, so the rows remain in the
-    /// mutable buffer for the retry (no data loss on retry).
+    /// Production seals never call this. They capture with [`Self::freeze_capture`]
+    /// and rotate the partition to a fresh successor, so a snapshot that already
+    /// captured this segment keeps its rows and no reader is affected.
     ///
     /// Lock ordering: buffer before `valid_doc_ids` before `snapshot_cache`.
+    #[cfg(test)]
     #[allow(clippy::significant_drop_tightening)]
     pub fn drop_flushed(&self) -> Result<()> {
         {

@@ -89,7 +89,7 @@ fn captured_snapshot_keeps_sealed_validity_and_hot_rows_together() {
 
     // A reader takes one snapshot: the sealed segment is valid at both rows and
     // the hot tier has two upsert rows.
-    let before = provider.reader().snapshot().unwrap();
+    let before = provider.snapshot().unwrap();
     assert_eq!(before.sealed_metadata().len(), 1);
     assert_eq!(
         before.validity().unwrap().segment("sealed").unwrap().len(),
@@ -122,7 +122,7 @@ fn captured_snapshot_keeps_sealed_validity_and_hot_rows_together() {
 
     // A fresh snapshot sees the whole writer batch: the sealed invalidation, the
     // hot invalidation and the new row together.
-    let after = provider.reader().snapshot().unwrap();
+    let after = provider.snapshot().unwrap();
     assert_eq!(
         after.validity().unwrap().segment("sealed").unwrap().len(),
         1

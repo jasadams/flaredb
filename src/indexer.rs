@@ -826,14 +826,9 @@ fn attach_staged_index(
         drop(cat);
         Ok(attached)
     };
-    #[expect(
-        clippy::redundant_closure,
-        reason = "the FnOnce change is consumed by whichever branch runs"
-    )]
-    provider.as_ref().map_or_else(
-        || change(),
-        |provider| provider.with_publication(catalog, &job.table_name, change),
-    )
+    provider.as_ref().map_or_else(change, |provider| {
+        provider.with_publication(catalog, &job.table_name, change)
+    })
 }
 
 // ---------------------------------------------------------------------------

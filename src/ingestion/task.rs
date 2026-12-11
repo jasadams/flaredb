@@ -172,6 +172,9 @@ struct LoopContext {
     /// The live partition source. A seal switches this to a fresh empty
     /// successor and retires the old segment from the published snapshot.
     segment: RwLock<Arc<MutableSegment>>,
+    /// One empty successor pre-created while the budget had room, so a seal
+    /// never has to reserve a fresh managed baseline under pressure.
+    spare: Mutex<Option<Arc<MutableSegment>>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
     partition: i32,
@@ -201,11 +204,11 @@ struct LoopContext {
 
 impl LoopContext {
     /// The partition's current mutable source.
-    fn mutable_segment(&self) -> Arc<MutableSegment> {
+    fn mutable_segment(&self) -> Result<Arc<MutableSegment>> {
         self.segment
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .map(|segment| Arc::clone(&segment))
+            .map_err(|error| anyhow::anyhow!("mutable segment slot poisoned: {error}"))
     }
 
     /// Continue the partition with an empty successor after a seal retired the
@@ -216,6 +219,38 @@ impl LoopContext {
             .write()
             .map_err(|error| anyhow::anyhow!("mutable segment slot poisoned: {error}"))? = next;
         Ok(())
+    }
+
+    fn take_spare(&self) -> Result<Option<Arc<MutableSegment>>> {
+        Ok(self
+            .spare
+            .lock()
+            .map_err(|error| anyhow::anyhow!("spare segment slot poisoned: {error}"))?
+            .take())
+    }
+
+    fn set_spare(&self, spare: Arc<MutableSegment>) -> Result<()> {
+        *self
+            .spare
+            .lock()
+            .map_err(|error| anyhow::anyhow!("spare segment slot poisoned: {error}"))? =
+            Some(spare);
+        Ok(())
+    }
+
+    /// Replenish the spare while the budget has room; a refusal is retried on a
+    /// later record and never fails the record or the seal.
+    fn ensure_spare(&self) {
+        let present = self.spare.lock().map_or(true, |spare| spare.is_some());
+        if present {
+            return;
+        }
+        let Ok(segment) = self.mutable_segment() else {
+            return;
+        };
+        if let Ok(spare) = segment.next_empty_successor() {
+            let _ = self.set_spare(spare);
+        }
     }
 }
 
@@ -613,7 +648,9 @@ impl IngestionRuntime {
     /// and the source baseline this partition added.
     fn admit_partition(&self, ctx: &LoopContext) -> Result<(usize, usize)> {
         let source_baseline =
-            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
+            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?
+                .checked_mul(2)
+                .context("partition baseline overflow")?;
         let minimum_capture =
             crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
                 &ctx.schema,
@@ -675,9 +712,13 @@ impl IngestionRuntime {
             !assigned.contains(&key),
             "duplicate source partition assignment"
         );
+        let baseline =
+            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
         self.check_registration(
             1,
-            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?,
+            baseline
+                .checked_mul(2)
+                .context("partition baseline overflow")?,
             crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
                 &ctx.schema,
             )?,
@@ -889,7 +930,7 @@ fn build_native_group(
             assignment.add_partition_offset(
                 &config.topic,
                 partition.partition,
-                Offset::Offset(partition.mutable_segment().start_offset()),
+                Offset::Offset(partition.mutable_segment()?.start_offset()),
             )?;
         }
         consumer.assign(&assignment)?;
@@ -1061,6 +1102,9 @@ impl IngestionTask {
         shutdown: &Arc<AtomicBool>,
         runtime: &Arc<IngestionRuntime>,
     ) -> Result<Self> {
+        // Reserve the seal successor while the budget has room; a full budget
+        // must never be the reason a seal cannot retire memory.
+        let spare = mutable_segment.next_empty_successor()?;
         // Retain the generation selected when this task was created. A queued
         // seal cannot adopt a later DROP/recreate generation at publication.
         let native_uuid = catalog
@@ -1111,6 +1155,7 @@ impl IngestionTask {
             schema,
             deser_schema,
             segment: RwLock::new(mutable_segment),
+            spare: Mutex::new(Some(spare)),
             catalog,
             data_dir,
             partition,
@@ -1345,11 +1390,18 @@ impl IngestionTask {
                 continue;
             }
             Self::pause(ctx, consumer, false);
-            if Self::flush_due(ctx)
-                && let Err(error) = Self::try_flush_segment(ctx).await
-            {
-                Self::fail(ctx, "persistence_failed", &error);
-                stop_table(contexts, stopped, &ctx.config.table_name);
+            match Self::flush_due(ctx) {
+                Ok(true) => {
+                    if let Err(error) = Self::try_flush_segment(ctx).await {
+                        Self::fail(ctx, "persistence_failed", &error);
+                        stop_table(contexts, stopped, &ctx.config.table_name);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    Self::fail(ctx, "internal", &error);
+                    stop_table(contexts, stopped, &ctx.config.table_name);
+                }
             }
         }
         processed_data
@@ -1482,11 +1534,18 @@ impl IngestionTask {
                     offset,
                 )
                 .await;
-                if Self::flush_due(ctx)
-                    && let Err(error) = Self::try_flush_segment(ctx).await
-                {
-                    Self::fail(ctx, "persistence_failed", &error);
-                    stop_table(contexts, stopped, &ctx.config.table_name);
+                match Self::flush_due(ctx) {
+                    Ok(true) => {
+                        if let Err(error) = Self::try_flush_segment(ctx).await {
+                            Self::fail(ctx, "persistence_failed", &error);
+                            stop_table(contexts, stopped, &ctx.config.table_name);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        Self::fail(ctx, "internal", &error);
+                        stop_table(contexts, stopped, &ctx.config.table_name);
+                    }
                 }
             }
         } else {
@@ -1539,23 +1598,38 @@ impl IngestionTask {
         if emergency {
             Self::pause(ctx, consumer, true);
             Self::update_health(ctx, |h| "node_emergency".clone_into(&mut h.status));
-            if ctx.mutable_segment().num_rows() > 0
-                && let Err(error) = Self::try_flush_segment(ctx).await
-            {
-                Self::fail(ctx, "persistence_failed", &error);
-                stop_table(contexts, stopped, &ctx.config.table_name);
+            match ctx.mutable_segment() {
+                Ok(segment) if segment.num_rows() > 0 => {
+                    if let Err(error) = Self::try_flush_segment(ctx).await {
+                        Self::fail(ctx, "persistence_failed", &error);
+                        stop_table(contexts, stopped, &ctx.config.table_name);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    Self::fail(ctx, "internal", &error);
+                    stop_table(contexts, stopped, &ctx.config.table_name);
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
             return false;
         }
         Self::pause(ctx, consumer, false);
         // Time-triggered drain must not depend on another Kafka record.
-        if Self::flush_due(ctx)
-            && let Err(error) = Self::try_flush_segment(ctx).await
-        {
-            Self::fail(ctx, "persistence_failed", &error);
-            stop_table(contexts, stopped, &ctx.config.table_name);
-            return false;
+        match Self::flush_due(ctx) {
+            Ok(true) => {
+                if let Err(error) = Self::try_flush_segment(ctx).await {
+                    Self::fail(ctx, "persistence_failed", &error);
+                    stop_table(contexts, stopped, &ctx.config.table_name);
+                    return false;
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                Self::fail(ctx, "internal", &error);
+                stop_table(contexts, stopped, &ctx.config.table_name);
+                return false;
+            }
         }
         true
     }
@@ -1668,10 +1742,22 @@ impl IngestionTask {
             // Source input in another partition can consume
             // this row's capacity; drain all reclaimable input
             // serially before classifying a reader pin.
-            if contexts
-                .iter()
-                .any(|other| other.mutable_segment().num_rows() > 0)
-            {
+            let mut any_rows = false;
+            for other in contexts {
+                match other.mutable_segment() {
+                    Ok(segment) if segment.num_rows() > 0 => {
+                        any_rows = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        Self::fail(other, "internal", &error);
+                        stopped[index] = true;
+                        return false;
+                    }
+                }
+            }
+            if any_rows {
                 if let Err((failed, seal_error)) = Self::drain_all(contexts).await {
                     Self::fail(&contexts[failed], "persistence_failed", &seal_error);
                     stop_table(contexts, stopped, &contexts[failed].config.table_name);
@@ -1717,23 +1803,24 @@ impl IngestionTask {
             if ctx.stats.flush_failed() {
                 continue;
             }
-            if crate::segment_query::Segment::row_count(ctx.mutable_segment().as_ref()) != Some(0)
-                && ctx.mutable_segment().num_rows() > 0
+            let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
+            if crate::segment_query::Segment::row_count(segment.as_ref()) != Some(0)
+                && segment.num_rows() > 0
             {
                 Self::flush_segment(ctx)
                     .await
                     .map_err(|error| (index, error))?;
             }
         }
-        for ctx in contexts {
+        for (index, ctx) in contexts.iter().enumerate() {
             if ctx.stats.flush_failed() {
                 continue;
             }
-            if ctx.mutable_segment().num_rows() > 0
-                && crate::segment_query::Segment::row_count(ctx.mutable_segment().as_ref())
-                    == Some(0)
+            let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
+            if segment.num_rows() > 0
+                && crate::segment_query::Segment::row_count(segment.as_ref()) == Some(0)
             {
-                Self::complete_flush(ctx, ctx.mutable_segment().latest_offset());
+                Self::complete_flush(ctx, segment.latest_offset());
             }
         }
         Ok(())
@@ -1761,17 +1848,18 @@ impl IngestionTask {
         tracing::error!(table=%ctx.config.table_name, partition=ctx.partition, reason, "{error:#}");
     }
 
-    fn flush_due(ctx: &LoopContext) -> bool {
-        ctx.mutable_segment().num_rows() > 0
-            && (ctx.mutable_segment().num_rows() >= ctx.config.max_rows_per_segment
+    fn flush_due(ctx: &LoopContext) -> Result<bool> {
+        let segment = ctx.mutable_segment()?;
+        Ok(segment.num_rows() > 0
+            && (segment.num_rows() >= ctx.config.max_rows_per_segment
                 || ctx
                     .config
                     .max_segment_duration
-                    .is_some_and(|d| ctx.mutable_segment().created_at().elapsed() >= d)
+                    .is_some_and(|d| segment.created_at().elapsed() >= d)
                 || ctx
                     .config
                     .max_segment_bytes
-                    .is_some_and(|max| ctx.mutable_segment().estimated_bytes() >= max))
+                    .is_some_and(|max| segment.estimated_bytes() >= max)))
     }
 
     #[cfg(test)]
@@ -1792,6 +1880,7 @@ impl IngestionTask {
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        ctx.ensure_spare();
         let batch = ctx
             .transforms
             .as_ref()
@@ -1800,7 +1889,7 @@ impl IngestionTask {
                 |transforms| apply_transforms(&batch, transforms),
             )
             .map_err(MalformedInput)?;
-        let segment = ctx.mutable_segment();
+        let segment = ctx.mutable_segment()?;
         let required = segment
             .required_append_peak(&batch)?
             .checked_add(ctx.fixed_bytes_at_admission)
@@ -1880,16 +1969,14 @@ impl IngestionTask {
 
     /// The caller holds the table's seal lock.
     async fn flush_segment_locked(ctx: &LoopContext) -> Result<()> {
-        let segment = ctx.mutable_segment();
+        let segment = ctx.mutable_segment()?;
         // Capture estimated bytes before the seal retires this segment.
         let estimated_bytes = segment.estimated_bytes();
 
-        // FLA-118: capture the rows for the durable write WITHOUT dropping them
-        // from the queryable snapshot. They stay countable through the Parquet
-        // write + catalog commit + immutable refresh; `drop_flushed` clears them
-        // only AFTER the new immutable segment is visible (see
-        // `post_flush_updates`). On a flush failure we never drop, so the rows
-        // remain in the mutable buffer for the retry.
+        // Capture the rows for the durable write. The segment is never cleared:
+        // after the commit, publication switches the partition to a fresh
+        // successor and the captured segment stays queryable for older
+        // snapshots. On a flush failure the same rows remain live for the retry.
         let (frozen, latest_offset) = segment
             .freeze_capture()
             .context("failed to capture mutable segment for flush")?;
@@ -2037,7 +2124,7 @@ impl IngestionTask {
     /// Advance the durable offset for an empty mutable buffer when the catalog
     /// already holds the segment a previous flush committed for this offset.
     fn complete_published_empty(ctx: &LoopContext) -> Result<()> {
-        let latest_offset = ctx.mutable_segment().latest_offset();
+        let latest_offset = ctx.mutable_segment()?.latest_offset();
         // A fresh successor starts one past the offset its predecessor sealed,
         // so the committed segment may carry either this offset (retry on the
         // same segment) or the previous one (retry after rotation).
@@ -2118,8 +2205,25 @@ impl IngestionTask {
         pk_batches: Option<&[RecordBatch]>,
         segment: &Arc<MutableSegment>,
     ) -> Result<()> {
-        let successor = Self::sealed_publication(ctx, segment).publish(meta, pk_batches)?;
-        ctx.set_mutable_segment(successor)
+        let spare = ctx.take_spare()?;
+        let successor = match Self::sealed_publication(ctx, segment).publish_with_successor(
+            meta,
+            pk_batches,
+            spare.clone(),
+        ) {
+            Ok(successor) => successor,
+            Err(error) => {
+                if let Some(spare) = spare {
+                    ctx.set_spare(spare)?;
+                }
+                return Err(error);
+            }
+        };
+        ctx.set_mutable_segment(Arc::clone(&successor))?;
+        if let Ok(next) = successor.next_empty_successor() {
+            ctx.set_spare(next)?;
+        }
+        Ok(())
     }
 
     /// Seal the frozen batches with exponential backoff.

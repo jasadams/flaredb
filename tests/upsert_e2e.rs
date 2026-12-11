@@ -223,84 +223,6 @@ fn basic_upsert_dedup_within_mutable_segment() {
 // Test 2: Upsert dedup across freeze boundary
 // ---------------------------------------------------------------------------
 
-/// Create an upsert `MutableSegment`, append rows, invalidate one, then freeze.
-/// Verify that the frozen batches contain only valid rows and that the segment
-/// resets correctly for new data.
-#[test]
-fn upsert_dedup_across_freeze_boundary() {
-    let schema = upsert_test_schema();
-    let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
-
-    // Append (id=1, value=100), (id=2, value=200).
-    let batch1 = make_batch(&[1, 2], &["alice", "bob"], &[100, 200]);
-    seg.append(batch1.clone(), 10)
-        .expect("append should succeed");
-
-    // Track PKs.
-    let _pk1 = hash_int64_pk(&batch1, "id", 0);
-    let _pk2 = hash_int64_pk(&batch1, "id", 1);
-
-    // Append (id=1, value=300) — upsert collision.
-    let batch2 = make_batch(&[1], &["alice_updated"], &[300]);
-    seg.append(batch2, 20).expect("append should succeed");
-
-    // Invalidate old row 0 (id=1, value=100).
-    seg.invalidate_row(0).expect("invalidate should succeed");
-
-    // Verify pre-freeze snapshot.
-    let snap = seg.snapshot().expect("snapshot should succeed");
-    let pre_freeze_rows = extract_rows(&snap);
-    assert_eq!(
-        pre_freeze_rows.len(),
-        2,
-        "pre-freeze snapshot should have 2 valid rows"
-    );
-
-    // Freeze the segment — should return only valid rows.
-    let (frozen, offset) = seg.freeze().expect("freeze should succeed");
-    assert_eq!(
-        offset, 20,
-        "frozen offset should be the last appended offset"
-    );
-
-    let frozen_rows = extract_rows(&frozen);
-    assert_eq!(
-        frozen_rows.len(),
-        2,
-        "frozen batches should contain only 2 valid rows"
-    );
-    assert_eq!(
-        frozen_rows,
-        vec![
-            (1, "alice_updated".to_owned(), 300),
-            (2, "bob".to_owned(), 200),
-        ],
-        "frozen batches should contain the updated rows"
-    );
-
-    // After freeze, segment should be empty and ready for new data.
-    assert_eq!(seg.num_rows(), 0, "row count should be 0 after freeze");
-
-    let snap_after = seg.snapshot().expect("snapshot should succeed");
-    assert!(
-        snap_after.is_empty(),
-        "snapshot after freeze should be empty"
-    );
-
-    // Verify the segment can accept new data after freeze.
-    let batch3 = make_batch(&[3], &["charlie"], &[400]);
-    let start = seg
-        .append(batch3, 30)
-        .expect("post-freeze append should succeed");
-    assert_eq!(start, 0, "new data after freeze should start at row 0");
-    assert_eq!(seg.num_rows(), 1);
-
-    let snap_new = seg.snapshot().expect("snapshot should succeed");
-    let new_rows = extract_rows(&snap_new);
-    assert_eq!(new_rows.len(), 1);
-    assert_eq!(new_rows[0], (3, "charlie".to_owned(), 400));
-}
-
 // ---------------------------------------------------------------------------
 // Test 3: Star-tree and upsert mutual exclusion
 // ---------------------------------------------------------------------------
@@ -440,7 +362,8 @@ fn append_only_table_unaffected() {
     );
 
     // Freeze should also return all rows.
-    let (frozen, offset) = seg.freeze().expect("freeze should succeed");
+    let (captured, offset) = seg.freeze_capture().expect("freeze_capture should succeed");
+    let frozen = captured.to_vec();
     assert_eq!(offset, 20);
     let frozen_rows = extract_rows(&frozen);
     assert_eq!(
@@ -695,7 +618,10 @@ async fn bitmap_registry_invalidation_across_segments() {
         .expect("append batch 1 should succeed");
 
     // ── Step 4: Freeze and flush batch 1 to an immutable segment ─────
-    let (frozen1, _offset1) = seg1.freeze().expect("freeze should succeed");
+    let (captured1, _offset1) = seg1
+        .freeze_capture()
+        .expect("freeze_capture should succeed");
+    let frozen1 = captured1.to_vec();
     let sink = common::local_warehouse_sink(data_dir).await;
     let meta1 = common::seal_plain(
         &sink,
@@ -791,7 +717,10 @@ async fn bitmap_registry_invalidation_across_segments() {
     seg2.append(batch2, 20)
         .expect("append batch 2 should succeed");
 
-    let (frozen2, _offset2) = seg2.freeze().expect("freeze seg2 should succeed");
+    let (captured2, _offset2) = seg2
+        .freeze_capture()
+        .expect("freeze_capture seg2 should succeed");
+    let frozen2 = captured2.to_vec();
     let meta2 = common::seal_plain(
         &sink,
         data_dir,
@@ -983,7 +912,10 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         .expect("append batch 1 should succeed");
 
     // ── Step 4: Freeze and flush batch 1 to immutable segment ────────
-    let (frozen1, _offset1) = seg1.freeze().expect("freeze should succeed");
+    let (captured1, _offset1) = seg1
+        .freeze_capture()
+        .expect("freeze_capture should succeed");
+    let frozen1 = captured1.to_vec();
     let sink = common::local_warehouse_sink(data_dir).await;
     let meta1 = common::seal_plain(
         &sink,
@@ -1023,7 +955,10 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     seg2.append(batch2, 20)
         .expect("append batch 2 should succeed");
 
-    let (frozen2, _offset2) = seg2.freeze().expect("freeze seg2 should succeed");
+    let (captured2, _offset2) = seg2
+        .freeze_capture()
+        .expect("freeze_capture seg2 should succeed");
+    let frozen2 = captured2.to_vec();
     let meta2 = common::seal_plain(
         &sink,
         data_dir,

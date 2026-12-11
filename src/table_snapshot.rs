@@ -13,6 +13,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use anyhow::Context as _;
 use datafusion::arrow::record_batch::RecordBatch;
 use roaring::RoaringBitmap;
 
@@ -20,7 +21,6 @@ use crate::bitmap_registry::TableValidity;
 use crate::catalog::SegmentMetadata;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
-use crate::segment_query::AggregationRequest;
 
 /// One mutable segment as a snapshot saw it.
 ///
@@ -70,21 +70,6 @@ impl MutableSegmentView {
     pub fn materialize(&self, projection: Option<&[usize]>) -> anyhow::Result<Vec<RecordBatch>> {
         self.segment
             .snapshot_projected_at(projection, self.visible_rows, self.validity.as_ref())
-    }
-
-    /// Materialize this view in the aggregation shape the segment query needs.
-    ///
-    /// # Errors
-    /// A poisoned segment lock or an Arrow build failure.
-    pub fn materialize_aggregation(
-        &self,
-        request: &AggregationRequest,
-    ) -> anyhow::Result<(
-        Vec<RecordBatch>,
-        std::collections::HashMap<String, datafusion::arrow::array::ArrayRef>,
-    )> {
-        self.segment
-            .aggregation_snapshot_at(request, self.visible_rows, self.validity.as_ref())
     }
 }
 
@@ -170,11 +155,13 @@ impl TableSnapshot {
         self.validity.as_deref()
     }
 
+    /// The shared validity generation, for a publication that did not change it.
+    #[must_use]
+    pub(crate) fn validity_arc(&self) -> Option<Arc<TableValidity>> {
+        self.validity.as_ref().map(Arc::clone)
+    }
+
     /// The sealed segments bound to this snapshot's validity generation.
-    ///
-    /// # Errors
-    /// A poisoned validity registry is not read here; segment clones cannot
-    /// fail. Returns `Ok` for callers that prefer uniform error handling.
     pub fn sealed_table(
         &self,
         schema: datafusion::arrow::datatypes::SchemaRef,
@@ -217,19 +204,114 @@ impl TableSnapshot {
         }
         Ok(batches)
     }
+}
 
-    /// Whether a validity bitmap exists for every sealed segment that needs one.
-    #[cfg(test)]
-    #[must_use]
-    pub fn validity_flags(&self) -> Vec<bool> {
-        self.sealed_metadata
+/// The tables, caches and validity registry one snapshot construction reads.
+pub struct SnapshotCatalog<'a> {
+    pub catalog: &'a Arc<RwLock<crate::catalog::Catalog>>,
+    pub bitmaps: Option<&'a crate::bitmap_registry::BitmapRegistry>,
+    pub table_name: &'a str,
+    pub star_tree_cache: &'a Arc<crate::index_cache::StarTreeIndexCache>,
+    pub inverted_cache: Option<&'a Arc<crate::index_cache::InvertedIndexCache>>,
+    pub bloom_cache: Option<&'a Arc<crate::index_cache::BloomFilterCache>>,
+    pub range_cache: Option<&'a Arc<crate::index_cache::RangeIndexCache>>,
+    pub metadata_cache: &'a Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    pub object_store: Option<&'a Arc<crate::object_storage::ObjectStorageConfig>>,
+}
+
+impl std::fmt::Debug for SnapshotCatalog<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotCatalog")
+            .field("table_name", &self.table_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TableSnapshot {
+    /// Build the sealed generation of a table from the catalog.
+    ///
+    /// Catalog membership and the registry generation are captured together
+    /// (writers publish catalog first, then registry), and the per-segment
+    /// catalog metadata - including its index state - is carried unchanged so
+    /// admitted views do not lose sidecar index knowledge. The result has no
+    /// mutable views; callers add their own with [`Self::with_mutable`].
+    ///
+    /// # Errors
+    /// The table or one of its segments is missing, or a lock is poisoned.
+    pub fn from_catalog(input: &SnapshotCatalog<'_>) -> anyhow::Result<Self> {
+        let catalog = input
+            .catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        let table = catalog
+            .get_table(input.table_name)
+            .with_context(|| format!("table '{}' not found in catalog", input.table_name))?;
+        let table_uuid = table.table_uuid().to_owned();
+        let reader_policy = table.reader_policy().cloned();
+        let schema = Arc::clone(table.schema());
+        let sealed_metadata = table.segments().to_vec();
+        let data_dir = catalog.data_dir().to_path_buf();
+        let inverted_columns = table.inverted_index_columns().map(Arc::<[String]>::from);
+        let bloom_columns = Arc::<[String]>::from(table.bloom_filter_column_names());
+        let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
+            crate::index_catalog::ManifestIndexCatalog::from_table(input.table_name, table),
+        );
+        let validity =
+            crate::bitmap_registry::current_table_validity(input.bitmaps, input.table_name)
+                .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
+                .map(Arc::new);
+        let sealed: Vec<Arc<ParquetSegment>> = sealed_metadata
             .iter()
             .map(|segment| {
-                self.validity
-                    .as_ref()
-                    .is_some_and(|validity| validity.segment(&segment.id).is_some())
+                let seg_dir = data_dir
+                    .join("tables")
+                    .join(input.table_name)
+                    .join(&segment.id);
+                let ps = ParquetSegment::with_index_cache_and_location(
+                    seg_dir,
+                    Arc::clone(&schema),
+                    None,
+                    None,
+                    segment.row_count,
+                    Arc::clone(input.star_tree_cache),
+                    input.inverted_cache.map(Arc::clone),
+                    input.bloom_cache.map(Arc::clone),
+                    input.range_cache.map(Arc::clone),
+                    segment.parquet_location.clone(),
+                    segment.size_bytes,
+                );
+                let ps = if segment.parquet_location.starts_with("s3://") {
+                    if let Some(object_store) = input.object_store {
+                        ps.with_object_store_config(Arc::clone(object_store))
+                    } else {
+                        ps
+                    }
+                } else {
+                    ps
+                };
+                let ps = ps.with_metadata_cache(Arc::clone(input.metadata_cache));
+                let ps = ps
+                    .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
+                let ps = ps.with_index_catalog(Arc::clone(&index_catalog), input.table_name);
+                Ok(Arc::new(ps))
             })
-            .collect()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        drop(catalog);
+        Ok(Self::new(
+            Some(table_uuid),
+            Arc::from(sealed_metadata),
+            Arc::from(sealed),
+            Arc::from(Vec::new()),
+            validity,
+            reader_policy,
+        ))
+    }
+
+    /// Attach the mutable views a publication captured.
+    #[must_use]
+    pub(crate) fn with_mutable(mut self, mutable: Arc<[MutableSegmentView]>) -> Self {
+        self.mutable = mutable;
+        self
     }
 }
 
@@ -250,47 +332,6 @@ pub(crate) fn next_mutable_snapshot(
         validity,
         current.reader_policy.clone(),
     )
-}
-
-/// A cheap handle a reader holds on a table's snapshot cell.
-///
-/// Taking the cell lock is only long enough to clone one `Arc`. The snapshot's
-/// mutable views own the segments (and their rows) they were captured with, so
-/// a seal that retires a segment publishes a list without it while readers of
-/// older snapshots keep the old `Arc` alive until they drop it.
-#[derive(Clone, Debug)]
-pub struct TableSnapshotReader {
-    cell: Arc<RwLock<Arc<TableSnapshot>>>,
-}
-
-impl TableSnapshotReader {
-    #[must_use]
-    pub(crate) const fn new(cell: Arc<RwLock<Arc<TableSnapshot>>>) -> Self {
-        Self { cell }
-    }
-
-    /// The snapshot as it is now.
-    ///
-    /// # Errors
-    /// The snapshot lock is poisoned.
-    pub fn snapshot(&self) -> anyhow::Result<Arc<TableSnapshot>> {
-        self.cell
-            .read()
-            .map(|snapshot| Arc::clone(&snapshot))
-            .map_err(|error| anyhow::anyhow!("table snapshot lock poisoned: {error}"))
-    }
-
-    /// Run `read` against the current snapshot.
-    ///
-    /// # Errors
-    /// The snapshot lock is poisoned, or `read` fails.
-    pub fn read<T>(
-        &self,
-        read: impl FnOnce(&TableSnapshot) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let snapshot = self.snapshot()?;
-        read(&snapshot)
-    }
 }
 
 #[cfg(test)]

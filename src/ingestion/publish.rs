@@ -131,16 +131,30 @@ impl SealedPublication<'_> {
         meta: SegmentMetadata,
         key_batches: Option<&[RecordBatch]>,
     ) -> Result<Arc<MutableSegment>> {
+        self.publish_with_successor(meta, key_batches, None)
+    }
+
+    /// As [`Self::publish`], adopting a successor pre-created at partition
+    /// admission so the seal never needs a fresh managed baseline reservation.
+    pub fn publish_with_successor(
+        &self,
+        meta: SegmentMetadata,
+        key_batches: Option<&[RecordBatch]>,
+        successor: Option<Arc<MutableSegment>>,
+    ) -> Result<Arc<MutableSegment>> {
         let writer = self.provider.publication_writer()?;
-        // Build the successor before anything durable changes: if its managed
-        // baseline is refused, the seal fails with the rows still live and the
-        // catalog untouched.
-        let successor = self.segment.empty_successor(
+        // Prefer the spare reserved at admission; fall back to a fresh one when
+        // no spare is available (the retry path).
+        let successor = match successor {
+            Some(successor) => successor,
+            None => self.segment.next_empty_successor()?,
+        };
+        successor.set_latest_offset(
             self.segment
                 .latest_offset()
                 .checked_add(1)
                 .context("segment start offset overflow")?,
-        )?;
+        );
         let new_segment_id = meta.id.clone();
         let flushed_row_count = meta.row_count;
         // Admission sees flush membership, validity and hot removal as one
@@ -154,9 +168,11 @@ impl SealedPublication<'_> {
             })
             .transpose()?;
 
-        // Prepare initial validity before exposing catalog membership.
-        // Readers must acquire one coherent membership/live-mask
-        // generation; bitmap publication uses the catalog -> registry order.
+        // Everything fallible happens before catalog membership: the successor,
+        // the initial bitmap and the whole key-index rebuild. After the commit
+        // below, the only steps are infallible, so membership and the reader
+        // snapshot cannot diverge and a later publication cannot expose both the
+        // sealed segment and its still-hot rows.
         let initial_bitmap = if publication_manager.is_some() {
             prepare_initial_validity(
                 self.catalog,
@@ -168,18 +184,6 @@ impl SealedPublication<'_> {
         } else {
             None
         };
-        crate::bitmap_registry::publish_segment(
-            self.catalog,
-            self.bitmaps,
-            self.table_name,
-            self.table_uuid,
-            meta,
-            initial_bitmap,
-            std::iter::empty(),
-        )?;
-
-        // Initial membership and live validity are now visible together. Keep
-        // the manager guard through PK remapping and mutable-row removal.
         if let Some(ref mut mgr) = publication_manager {
             // Manager precedes catalog, matching admission.
             let pk_max_entries = {
@@ -194,22 +198,33 @@ impl SealedPublication<'_> {
                 drop(cat);
                 resolved
             };
-
-            mgr.remap_source_to_immutable(self.segment, &new_segment_id);
-
             mgr.rebuild_segment_index_from_batches(
                 &new_segment_id,
                 key_batches.context("prepared PK storage input missing")?,
                 None,
             )
             .context("failed to publish sealed PK index")?;
-
-            // Evict PK index entries for the oldest segments if the index
-            // exceeds the configured cap.
             mgr.enforce_max_entries(pk_max_entries, self.table_name);
         }
+        #[cfg(test)]
+        test_failure::inject(1)?;
 
-        // Keep the manager through publication.
+        crate::bitmap_registry::publish_segment(
+            self.catalog,
+            self.bitmaps,
+            self.table_name,
+            self.table_uuid,
+            meta,
+            initial_bitmap,
+            std::iter::empty(),
+        )?;
+
+        // Membership and validity are visible together. The key index now
+        // re-points the sealed rows and the live list moves to the successor;
+        // both are infallible.
+        if let Some(ref mut mgr) = publication_manager {
+            mgr.remap_source_to_immutable(self.segment, &new_segment_id);
+        }
         drop(publication_manager);
 
         // One snapshot: the committed segment is present and the old mutable
@@ -228,8 +243,165 @@ impl SealedPublication<'_> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_failure {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STAGE: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// Make the next publication fail at `stage` (1 = after the key-index
+    /// rebuild, before catalog membership).
+    pub(crate) fn arm(stage: u8) {
+        STAGE.with(|state| state.set(stage));
+    }
+
+    pub(crate) fn inject(stage: u8) -> anyhow::Result<()> {
+        STAGE.with(|state| {
+            if state.get() == stage {
+                state.set(0);
+                anyhow::bail!("injected publication failure at stage {stage}");
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_key_index_rebuild_leaves_membership_and_rotation_in_step() -> Result<()> {
+        use crate::ingestion::mutable_table_provider::MutableTableProvider;
+        use crate::parquet_metadata_cache::ParquetMetadataCache;
+        use crate::table_provider::SegmentTable;
+
+        let root = tempfile::tempdir()?;
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+        let mut catalog = Catalog::new(root.path());
+        catalog.create_table_with_settings(
+            "events",
+            schema.as_ref(),
+            crate::table_settings::TableSettings {
+                upsert: Some(crate::upsert::UpsertConfig {
+                    mode: crate::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ..Default::default()
+            },
+        )?;
+        let catalog = Arc::new(std::sync::RwLock::new(catalog));
+        let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+        let source = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                1,
+            ]))],
+        )?;
+        source.append(batch.clone(), 1)?;
+        let cache = Arc::new(ParquetMetadataCache::new(0));
+        let provider = MutableTableProvider::new(
+            Arc::clone(&schema),
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                Vec::new(),
+                Arc::clone(&cache),
+            )),
+            Arc::new(std::sync::RwLock::new(vec![Arc::clone(&source)])),
+            cache,
+        )?
+        .with_bitmap_registry(Arc::clone(&bitmaps));
+        provider.refresh_from_catalog(&catalog, "events")?;
+        let table_uuid = catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .unwrap()
+            .table_uuid()
+            .to_owned();
+        let manager =
+            std::sync::Mutex::new(crate::upsert::manager::PartitionUpsertManager::new(vec![
+                "id".to_owned(),
+            ]));
+        let (_warehouse, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let meta = crate::test_utils::seal_plain(
+            &sink,
+            root.path(),
+            "events",
+            Arc::clone(&schema),
+            vec![batch],
+            0,
+            1,
+        )
+        .await;
+        let sealed_id = meta.id.clone();
+        let publication = SealedPublication {
+            provider: &provider,
+            catalog: &catalog,
+            bitmaps: &bitmaps,
+            manager: Some(&manager),
+            segment: &source,
+            table_name: "events",
+            table_uuid: &table_uuid,
+        };
+        let keys = publication
+            .read_sealed_keys(&sink, &meta)
+            .await?
+            .context("sealed keys")?;
+
+        test_failure::arm(1);
+        let error = publication
+            .publish(meta.clone(), Some(&keys))
+            .expect_err("the injected key-index failure must fail the seal");
+        assert!(
+            error.to_string().contains("injected publication failure"),
+            "{error:#}"
+        );
+        // Membership is untouched, so a different writer publishing now still
+        // sees only the hot row - no sealed+hot double count.
+        assert!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("events")
+                .unwrap()
+                .segments()
+                .is_empty()
+        );
+        {
+            let _writer = provider.publication_writer()?;
+            provider.publish_from_catalog_locked(&catalog, "events")?;
+        }
+        let snapshot = provider.snapshot()?;
+        assert!(snapshot.sealed_metadata().is_empty());
+        assert_eq!(
+            snapshot
+                .materialize_mutable(None)?
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+
+        // The retry publishes the segment and rotates the hot tier exactly once.
+        let successor = publication.publish(meta, Some(&keys))?;
+        assert_eq!(successor.num_rows(), 0);
+        let snapshot = provider.snapshot()?;
+        assert_eq!(snapshot.sealed_metadata().len(), 1);
+        assert_eq!(snapshot.sealed_metadata()[0].id, sealed_id);
+        assert!(snapshot.materialize_mutable(None)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn initial_validity_replay_preserves_live_registry_invalidations() -> Result<()> {

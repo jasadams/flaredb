@@ -328,45 +328,51 @@ impl OlapSchema {
         // table publishes its own; a table with no writer takes the catalog and
         // registry once.
         let (sealed, hot_batches, validity) = if let Some(provider) = mutable {
-            let reader = provider.reader();
-            let (sealed, hot, validity) = reader.read(|snapshot| {
-                if let Some(uuid) = snapshot.table_uuid()
-                    && uuid != table.table_uuid()
-                {
-                    return Err(anyhow::anyhow!(
-                        "native table generation changed before admission"
-                    ));
-                }
-                Ok((
-                    snapshot.sealed_metadata().to_vec(),
-                    snapshot.materialize_mutable(None)?,
-                    snapshot.validity().cloned(),
-                ))
-            })?;
-            (sealed, hot, validity)
+            let snapshot = provider
+                .snapshot()
+                .map_err(|error| anyhow::anyhow!("table snapshot unavailable: {error}"))?;
+            if let Some(uuid) = snapshot.table_uuid()
+                && uuid != table.table_uuid()
+            {
+                return Err(anyhow::anyhow!(
+                    "native table generation changed before admission"
+                ));
+            }
+            (
+                snapshot.sealed_metadata().to_vec(),
+                snapshot.materialize_mutable(None)?,
+                snapshot.validity().cloned(),
+            )
         } else {
-            // No live provider: capture membership and validity under one
-            // catalog read (writers publish catalog first, then registry), so a
-            // concurrent publication cannot be seen half-applied.
-            let catalog = self
-                .catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-            let Some(current) = catalog.get_table(name).cloned() else {
-                return Ok(None);
-            };
-            anyhow::ensure!(
-                current.table_uuid() == table.table_uuid(),
-                "native table generation changed before admission"
-            );
-            let validity = crate::bitmap_registry::current_table_validity(
-                self.bitmap_registry.as_ref(),
-                name,
+            // No live provider: one catalog snapshot carries membership,
+            // per-segment metadata (including index state) and the registry
+            // generation read under the same catalog guard.
+            let star_tree = Arc::new(StarTreeIndexCache::new(0));
+            let snapshot = crate::table_snapshot::TableSnapshot::from_catalog(
+                &crate::table_snapshot::SnapshotCatalog {
+                    catalog: &self.catalog,
+                    bitmaps: self.bitmap_registry.as_ref(),
+                    table_name: name,
+                    star_tree_cache: &star_tree,
+                    inverted_cache: Some(&self.inverted_cache),
+                    bloom_cache: Some(&self.bloom_cache),
+                    range_cache: self.range_cache.as_ref(),
+                    metadata_cache: &self.parquet_metadata_cache,
+                    object_store: self.object_store_config.as_ref(),
+                },
             )?;
-            let sealed = current.segments().to_vec();
-            drop(catalog);
-            table = current;
-            (sealed, Vec::new(), validity)
+            if let Some(uuid) = snapshot.table_uuid()
+                && uuid != table.table_uuid()
+            {
+                return Err(anyhow::anyhow!(
+                    "native table generation changed before admission"
+                ));
+            }
+            (
+                snapshot.sealed_metadata().to_vec(),
+                Vec::new(),
+                snapshot.validity().cloned(),
+            )
         };
         if table.upsert_config().is_some() && !sealed.is_empty() {
             let validity = validity

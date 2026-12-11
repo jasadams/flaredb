@@ -30,6 +30,77 @@ use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
 
+#[cfg(test)]
+pub(crate) mod selection_hook {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct HookState {
+        armed_table: Option<String>,
+        paused: bool,
+        released: bool,
+    }
+
+    struct Hook {
+        state: Mutex<HookState>,
+        changed: Condvar,
+    }
+
+    pub(crate) fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn hook() -> &'static Hook {
+        static HOOK: OnceLock<Hook> = OnceLock::new();
+        HOOK.get_or_init(|| Hook {
+            state: Mutex::new(HookState::default()),
+            changed: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn arm(table: &str) {
+        let mut state = hook().state.lock().unwrap();
+        state.armed_table = Some(table.to_owned());
+        state.paused = false;
+        state.released = false;
+    }
+
+    /// Test-only pause after `select_hybrid_input` captured its snapshot.
+    pub(crate) fn pause_after_snapshot_capture(table: &str) {
+        let mut state = hook().state.lock().unwrap();
+        if state.armed_table.as_deref() != Some(table) {
+            return;
+        }
+        state.armed_table = None;
+        state.paused = true;
+        hook().changed.notify_all();
+        while !state.released {
+            state = hook().changed.wait(state).unwrap();
+        }
+    }
+
+    pub(crate) fn wait_until_paused() {
+        let state = hook().state.lock().unwrap();
+        let (state, timeout) = hook()
+            .changed
+            .wait_timeout_while(state, std::time::Duration::from_secs(5), |state| {
+                !state.paused
+            })
+            .unwrap();
+        assert!(!timeout.timed_out(), "selection hook never paused");
+        drop(state);
+    }
+
+    pub(crate) fn release() {
+        let mut state = hook().state.lock().unwrap();
+        state.released = true;
+        hook().changed.notify_all();
+    }
+}
+
 /// Preserve a typed capacity refusal while allowing transient ledger
 /// contention to take a bounded fresh-capture path.
 pub(crate) fn capture_admission_error(error: anyhow::Error) -> DataFusionError {
@@ -1595,11 +1666,8 @@ struct OwnedQueryInputs {
     indexes: Arc<dyn crate::index_catalog::IndexCatalog>,
 }
 struct HybridSelection {
-    /// Present when a live writer publishes this table; its snapshot views keep
-    /// the hot rows captured at publication alive while they are copied.
-    reader: Option<crate::table_snapshot::TableSnapshotReader>,
     /// The one view this plan is built from: sealed segments, hot rows and
-    /// validity, all captured together.
+    /// validity, all captured together. Nothing is re-captured after this.
     snapshot: Arc<crate::table_snapshot::TableSnapshot>,
     cold: Vec<Arc<dyn Segment>>,
     local: Vec<crate::catalog::SegmentMetadata>,
@@ -1685,29 +1753,20 @@ impl SegmentQueryPlanner {
         &self,
         name: &str,
     ) -> Result<Arc<crate::table_snapshot::TableSnapshot>> {
-        let (table_uuid, segments, reader_policy, validity) = {
-            let catalog = self.catalog.read().map_err(|error| {
-                DataFusionError::Execution(format!("catalog poisoned: {error}"))
-            })?;
-            let table = catalog
-                .get_table(name)
-                .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
-            // Catalog and registry are read under one catalog guard: writers
-            // publish catalog membership before registry validity, so this view
-            // cannot straddle a publication.
-            let validity =
-                crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)
-                    .map_err(|error| DataFusionError::External(error.into()))?
-                    .map(Arc::new);
-            let captured = (
-                table.table_uuid().to_owned(),
-                table.segments().to_vec(),
-                table.reader_policy().cloned(),
-                validity,
-            );
-            drop(catalog);
-            captured
-        };
+        let snapshot = crate::table_snapshot::TableSnapshot::from_catalog(
+            &crate::table_snapshot::SnapshotCatalog {
+                catalog: &self.catalog,
+                bitmaps: self.bitmap_registry.as_ref(),
+                table_name: name,
+                star_tree_cache: &self.index_cache,
+                inverted_cache: self.inverted_cache.as_ref(),
+                bloom_cache: self.bloom_cache.as_ref(),
+                range_cache: self.range_cache.as_ref(),
+                metadata_cache: &self.metadata_cache,
+                object_store: self.object_store_config.as_ref(),
+            },
+        )
+        .map_err(|error| DataFusionError::External(error.into()))?;
         let sources = self.mutable_query_sources(name)?;
         let mut views = Vec::with_capacity(sources.len());
         for segment in &sources {
@@ -1719,14 +1778,7 @@ impl SegmentQueryPlanner {
                     .map_err(|error| DataFusionError::External(error.into()))?,
             ));
         }
-        Ok(Arc::new(crate::table_snapshot::TableSnapshot::new(
-            Some(table_uuid),
-            Arc::from(segments),
-            Arc::from(Vec::new()),
-            Arc::from(views),
-            validity,
-            reader_policy,
-        )))
+        Ok(Arc::new(snapshot.with_mutable(Arc::from(views))))
     }
 
     async fn select_hybrid_input(&self, name: &str) -> Result<HybridSelection> {
@@ -1735,15 +1787,14 @@ impl SegmentQueryPlanner {
         });
         // One native snapshot: the sealed set is exactly what the provider has
         // published, and the hot rows are the rows visible at that publication.
-        let (reader, snapshot) = match &provider {
-            Some(provider) => (
-                Some(provider.reader()),
-                provider
-                    .snapshot()
-                    .map_err(|error| DataFusionError::External(error.into()))?,
-            ),
-            None => (None, self.snapshot_from_catalog(name)?),
+        let snapshot = match &provider {
+            Some(provider) => provider
+                .snapshot()
+                .map_err(|error| DataFusionError::External(error.into()))?,
+            None => self.snapshot_from_catalog(name)?,
         };
+        #[cfg(test)]
+        selection_hook::pause_after_snapshot_capture(name);
         // The cold tier is pinned from one committed Iceberg capture, so the
         // cold set, the local tail and the scan's snapshot id agree.
         let committed = self
@@ -1751,11 +1802,27 @@ impl SegmentQueryPlanner {
             .capture_committed_snapshot(name)
             .await
             .map_err(|error| DataFusionError::External(error.into()))?;
-        let (cold, local) = self
-            .owned_hybrid_split(name, snapshot.sealed_metadata().to_vec(), committed)
-            .await;
+        // A segment committed to Iceberg but not yet published to this
+        // snapshot is still hot here. Serving it cold as well would count it
+        // twice; serve everything locally until the snapshot catches up.
+        let committed_not_published = committed.as_ref().is_some_and(|captured| {
+            let sealed: std::collections::HashSet<&str> = snapshot
+                .sealed_metadata()
+                .iter()
+                .map(|segment| segment.id.as_str())
+                .collect();
+            captured
+                .data_files
+                .iter()
+                .any(|file| !sealed.contains(file.segment_id.as_str()))
+        });
+        let (cold, local) = if committed_not_published {
+            (Vec::new(), snapshot.sealed_metadata().to_vec())
+        } else {
+            self.owned_hybrid_split(name, snapshot.sealed_metadata().to_vec(), committed)
+                .await
+        };
         Ok(HybridSelection {
-            reader,
             snapshot,
             cold,
             local,
@@ -1787,7 +1854,6 @@ impl SegmentQueryPlanner {
         name: &str,
         request: &AggregationRequest,
         inputs: &OwnedQueryInputs,
-        reader: Option<&crate::table_snapshot::TableSnapshotReader>,
         snapshot: &crate::table_snapshot::TableSnapshot,
         local: &[crate::catalog::SegmentMetadata],
     ) -> Result<Vec<Arc<dyn Segment>>> {
@@ -1797,41 +1863,21 @@ impl SegmentQueryPlanner {
             bloom_columns: inputs.bloom.as_ref(),
             index_catalog: &inputs.indexes,
         };
-        let build =
-            |snapshot: &crate::table_snapshot::TableSnapshot| -> anyhow::Result<Vec<Arc<dyn Segment>>> {
-                let mut segments = self
-                    .build_cached_segments(
-                        name,
-                        local,
-                        &inputs.schema,
-                        &index_inputs,
-                        snapshot.validity(),
-                    )
-                    .map_err(anyhow::Error::new)?;
-                for view in snapshot.mutable() {
-                    segments.push(
-                        view.segment()
-                            .published_snapshot_at(request, view.visible_rows(), view.validity())?,
-                    );
-                }
-                Ok(segments)
-            };
-        reader.map_or_else(
-            || {
-                build(snapshot).map_err(|error| match error.downcast::<DataFusionError>() {
-                    Ok(error) => error,
-                    Err(error) => DataFusionError::External(error.into()),
-                })
-            },
-            |reader| {
-                reader
-                    .read(build)
-                    .map_err(|error| match error.downcast::<DataFusionError>() {
-                        Ok(error) => error,
-                        Err(error) => DataFusionError::External(error.into()),
-                    })
-            },
-        )
+        let mut segments = self.build_cached_segments(
+            name,
+            local,
+            &inputs.schema,
+            &index_inputs,
+            snapshot.validity(),
+        )?;
+        for view in snapshot.mutable() {
+            segments.push(
+                view.segment()
+                    .published_snapshot_at(request, view.visible_rows(), view.validity())
+                    .map_err(|error| DataFusionError::External(error.into()))?,
+            );
+        }
+        Ok(segments)
     }
 
     async fn capture_owned_query_segments(
@@ -1845,19 +1891,12 @@ impl SegmentQueryPlanner {
         let request = node.request().clone();
         tokio::task::spawn_blocking(move || {
             let HybridSelection {
-                reader,
                 snapshot,
                 cold,
                 local,
             } = selection;
-            let mut segments = planner.capture_local_query_input(
-                &name,
-                &request,
-                &inputs,
-                reader.as_ref(),
-                &snapshot,
-                &local,
-            )?;
+            let mut segments =
+                planner.capture_local_query_input(&name, &request, &inputs, &snapshot, &local)?;
             segments.extend(cold);
             Ok(segments)
         })
@@ -2005,6 +2044,16 @@ impl SegmentQueryPlanner {
                 .await
                 .map_err(|error| DataFusionError::External(error.into()))?;
         let committed: HashSet<String> = files.into_iter().map(|file| file.segment_id).collect();
+        // A segment committed before the admitted snapshot published it is
+        // still hot there; serving it cold too would count it twice. Fall back
+        // to the admitted all-local view until the snapshot catches up.
+        let sealed: HashSet<&str> = metas.iter().map(|segment| segment.id.as_str()).collect();
+        if committed
+            .iter()
+            .any(|segment_id| !sealed.contains(segment_id.as_str()))
+        {
+            return Ok((Vec::new(), metas));
+        }
         let tail = crate::iceberg_sink::local_tail_segments(&metas, &committed)
             .into_iter()
             .cloned()
@@ -4462,6 +4511,475 @@ mod mutable_gap_regression {
                     .value(0)
             })
             .sum::<i64>();
+
         assert_eq!(count, 1, "the plan must not see the later live mutable row");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn non_admitted_plan_holds_the_captured_snapshot_across_an_admission() {
+        let _serial = super::selection_hook::serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let csv = data_dir.join("rows.csv");
+        std::fs::write(&csv, "id,country\n1,US\n").unwrap();
+        let (schema, metadata) = crate::test_utils::seal_csv_segment(
+            data_dir,
+            "gap_non_admitted",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            crate::iceberg_sink::SegmentWriteConfig::default(),
+        )
+        .await;
+        let mut catalog = Catalog::new(data_dir);
+        catalog
+            .create_table_with_settings(
+                "gap_non_admitted",
+                schema.as_ref(),
+                TableSettings {
+                    upsert: Some(crate::upsert::UpsertConfig {
+                        mode: crate::upsert::UpsertMode::Full,
+                        primary_key_columns: vec!["id".to_owned()],
+                        comparison_column: None,
+                        max_entries: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        catalog
+            .add_segment("gap_non_admitted", metadata.clone())
+            .unwrap();
+        let catalog = Arc::new(std::sync::RwLock::new(catalog));
+        let bitmaps = new_bitmap_registry();
+        register_bitmap(
+            &bitmaps,
+            "gap_non_admitted",
+            &metadata.id,
+            RoaringBitmap::from_iter([0]),
+        )
+        .unwrap();
+        let hot = Arc::new(
+            crate::ingestion::mutable_segment::MutableSegment::new_with_upsert(
+                Arc::clone(&schema),
+                0,
+                0,
+            ),
+        );
+        let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let provider = Arc::new(
+            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+                Arc::clone(&schema),
+                Arc::new(crate::table_provider::SegmentTable::new(
+                    Arc::clone(&schema),
+                    Vec::new(),
+                    Arc::clone(&cache),
+                )),
+                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&hot)])),
+                cache,
+            )
+            .unwrap()
+            .with_bitmap_registry(Arc::clone(&bitmaps)),
+        );
+        provider
+            .refresh_from_catalog(&catalog, "gap_non_admitted")
+            .unwrap();
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        crate::ingestion::mutable_table_provider::register_table_provider(
+            &providers,
+            "gap_non_admitted",
+            Arc::clone(&provider),
+        )
+        .unwrap();
+        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
+        let planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog),
+            data_dir.to_path_buf(),
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+            Arc::clone(&sink),
+        )
+        .with_table_providers(providers)
+        .with_bitmap_registry(Arc::clone(&bitmaps));
+        let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
+        let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let mut parts = crate::session::SessionParts::new(optimizer, query_planner, sink);
+        parts.config = crate::default_session_config().with_target_partitions(1);
+        let ctx = crate::session::build_session(parts).unwrap();
+        let olap = OlapSchema::new(
+            Arc::clone(&catalog),
+            Arc::new(crate::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(crate::index_cache::BloomFilterCache::new(0)),
+            None,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        )
+        .with_bitmap_registry(Arc::clone(&bitmaps));
+        ctx.catalog("datafusion")
+            .unwrap()
+            .register_schema("public", Arc::new(olap))
+            .unwrap();
+
+        super::selection_hook::arm("gap_non_admitted");
+        let query_ctx = ctx.clone();
+        let query = tokio::spawn(async move {
+            let df = query_ctx
+                .sql("SELECT COUNT(*) FROM gap_non_admitted")
+                .await
+                .unwrap();
+            let plan = df.create_physical_plan().await.unwrap();
+            collect(plan, query_ctx.task_ctx()).await.unwrap()
+        });
+        let paused = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(super::selection_hook::wait_until_paused),
+        )
+        .await;
+        if paused.is_err() {
+            super::selection_hook::release();
+            panic!("planning never reached the selection hook");
+        }
+        paused.unwrap().unwrap();
+
+        // One admission lands after the snapshot was captured.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["US"])),
+            ],
+        )
+        .unwrap();
+        crate::upsert::manager::Admission::new(&provider, &hot, None, &bitmaps, "gap_non_admitted")
+            .append(&batch, 1)
+            .unwrap();
+        super::selection_hook::release();
+
+        let batches = tokio::time::timeout(Duration::from_secs(10), query)
+            .await
+            .expect("query did not finish")
+            .unwrap();
+        let count = batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0)
+            })
+            .sum::<i64>();
+        assert_eq!(
+            count, 1,
+            "the plan must keep the sealed snapshot and not read the later hot admission"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committed_before_published_segment_stays_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("country", DataType::Utf8, true),
+        ]));
+        let catalog = Arc::new(std::sync::RwLock::new(Catalog::new(data_dir)));
+        let sink = Arc::new(crate::test_utils::local_warehouse_sink(data_dir).await);
+        sink.create_table(
+            &catalog,
+            "events",
+            schema.as_ref(),
+            TableSettings::default(),
+        )
+        .await
+        .unwrap();
+        let batch_a = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["US"])),
+            ],
+        )
+        .unwrap();
+        let meta_a = crate::test_utils::seal_plain(
+            &sink,
+            data_dir,
+            "events",
+            Arc::clone(&schema),
+            vec![batch_a],
+            0,
+            0,
+        )
+        .await;
+        catalog
+            .write()
+            .unwrap()
+            .add_segment("events", meta_a.clone())
+            .unwrap();
+        let hot = Arc::new(crate::ingestion::mutable_segment::MutableSegment::new(
+            Arc::clone(&schema),
+            0,
+            0,
+        ));
+        let batch_b = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["US"])),
+            ],
+        )
+        .unwrap();
+        hot.append(batch_b.clone(), 1).unwrap();
+        let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let provider = Arc::new(
+            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+                Arc::clone(&schema),
+                Arc::new(crate::table_provider::SegmentTable::new(
+                    Arc::clone(&schema),
+                    Vec::new(),
+                    Arc::clone(&cache),
+                )),
+                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&hot)])),
+                cache,
+            )
+            .unwrap(),
+        );
+        provider.refresh_from_catalog(&catalog, "events").unwrap();
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        crate::ingestion::mutable_table_provider::register_table_provider(
+            &providers,
+            "events",
+            Arc::clone(&provider),
+        )
+        .unwrap();
+        // Commit the hot row to Iceberg but do not publish it to the snapshot.
+        let meta_b = crate::test_utils::seal_plain(
+            &sink,
+            data_dir,
+            "events",
+            Arc::clone(&schema),
+            vec![batch_b],
+            0,
+            1,
+        )
+        .await;
+        let registry = Arc::new(crate::iceberg_startree::IcebergStarTreeRegistry::new());
+        registry
+            .register_catalog(
+                crate::iceberg_sink::OWNED_CATALOG_NAME,
+                sink.catalog(),
+                None,
+            )
+            .unwrap();
+        let source = Arc::new(crate::iceberg_startree::IcebergSegmentSource::new(
+            registry,
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+            data_dir.join("startree-cache"),
+        ));
+        let planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog),
+            data_dir.to_path_buf(),
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+            Arc::clone(&sink),
+        )
+        .with_table_providers(providers)
+        .with_iceberg_segment_source(source);
+        let selection = planner.select_hybrid_input("events").await.unwrap();
+        assert!(
+            selection.cold.is_empty(),
+            "a segment committed before the snapshot published it must not be served cold"
+        );
+        assert_eq!(selection.local.len(), 1);
+        assert_eq!(selection.local[0].id, meta_a.id);
+        assert_ne!(selection.local[0].id, meta_b.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seal_in_the_selection_window_keeps_the_captured_hot_rows() {
+        let _serial = super::selection_hook::serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("country", DataType::Utf8, true),
+        ]));
+        let catalog = Arc::new(std::sync::RwLock::new(Catalog::new(data_dir)));
+        let sink = Arc::new(crate::test_utils::local_warehouse_sink(data_dir).await);
+        sink.create_table(
+            &catalog,
+            "gap_seal_window",
+            schema.as_ref(),
+            TableSettings::default(),
+        )
+        .await
+        .unwrap();
+        let batch_a = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["US"])),
+            ],
+        )
+        .unwrap();
+        let meta_a = crate::test_utils::seal_plain(
+            &sink,
+            data_dir,
+            "gap_seal_window",
+            Arc::clone(&schema),
+            vec![batch_a],
+            0,
+            0,
+        )
+        .await;
+        catalog
+            .write()
+            .unwrap()
+            .add_segment("gap_seal_window", meta_a.clone())
+            .unwrap();
+        let hot = Arc::new(crate::ingestion::mutable_segment::MutableSegment::new(
+            Arc::clone(&schema),
+            0,
+            0,
+        ));
+        hot.append(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![2])),
+                    Arc::new(StringArray::from(vec!["US"])),
+                ],
+            )
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+        let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let provider = Arc::new(
+            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+                Arc::clone(&schema),
+                Arc::new(crate::table_provider::SegmentTable::new(
+                    Arc::clone(&schema),
+                    Vec::new(),
+                    Arc::clone(&cache),
+                )),
+                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&hot)])),
+                cache,
+            )
+            .unwrap(),
+        );
+        provider
+            .refresh_from_catalog(&catalog, "gap_seal_window")
+            .unwrap();
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        crate::ingestion::mutable_table_provider::register_table_provider(
+            &providers,
+            "gap_seal_window",
+            Arc::clone(&provider),
+        )
+        .unwrap();
+        let bitmaps = new_bitmap_registry();
+
+        super::selection_hook::arm("gap_seal_window");
+        let planner_catalog = Arc::clone(&catalog);
+        let planner_sink = Arc::clone(&sink);
+        let planner_providers = Arc::clone(&providers);
+        let planner_bitmaps = Arc::clone(&bitmaps);
+        let planner_dir = data_dir.to_path_buf();
+        let selection_task = tokio::spawn(async move {
+            let planner = SegmentQueryPlanner::new(
+                planner_catalog,
+                planner_dir,
+                Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+                None,
+                None,
+                None,
+                planner_sink,
+            )
+            .with_table_providers(planner_providers)
+            .with_bitmap_registry(planner_bitmaps);
+            planner
+                .select_hybrid_input("gap_seal_window")
+                .await
+                .unwrap()
+        });
+        let paused = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(super::selection_hook::wait_until_paused),
+        )
+        .await;
+        if paused.is_err() {
+            super::selection_hook::release();
+            panic!("planning never reached the selection hook");
+        }
+        paused.unwrap().unwrap();
+
+        // Seal the hot rows while the selection has only its captured snapshot.
+        let (captured, offset) = hot.freeze_capture().unwrap();
+        let meta_b = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::test_utils::seal_plain(
+                &sink,
+                data_dir,
+                "gap_seal_window",
+                Arc::clone(&schema),
+                captured.to_vec(),
+                0,
+                offset,
+            ),
+        )
+        .await
+        .expect("seal_plain timed out");
+        catalog
+            .write()
+            .unwrap()
+            .add_segment("gap_seal_window", meta_b.clone())
+            .unwrap();
+        let table_uuid = catalog
+            .read()
+            .unwrap()
+            .get_table("gap_seal_window")
+            .unwrap()
+            .table_uuid()
+            .to_owned();
+        crate::ingestion::publish::SealedPublication {
+            provider: &provider,
+            catalog: &catalog,
+            bitmaps: &bitmaps,
+            manager: None,
+            segment: &hot,
+            table_name: "gap_seal_window",
+            table_uuid: &table_uuid,
+        }
+        .publish(meta_b, None)
+        .unwrap();
+        super::selection_hook::release();
+
+        let selection = tokio::time::timeout(Duration::from_secs(10), selection_task)
+            .await
+            .expect("selection did not finish")
+            .unwrap();
+        assert_eq!(
+            selection.local.len(),
+            1,
+            "only the pre-seal segment was local"
+        );
+        assert_eq!(selection.local[0].id, meta_a.id);
+        assert_eq!(
+            selection
+                .snapshot
+                .materialize_mutable(None)
+                .unwrap()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            1,
+            "the captured snapshot must keep the hot row that was sealed during planning"
+        );
     }
 }
