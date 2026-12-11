@@ -156,7 +156,8 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   has no fixed registry: its dispatcher starts with the first table and takes sources as they
   are activated, each partition admitting its registry slot and baseline from the ingestion
   budget and returning them when it stops. Each partition also admits a fixed 256 KiB native
-  receive queue against the node's native queue allowance, `min(64 MiB, ingestion cap / 4)`:
+  receive queue (a 128 KiB prefetch limit plus one 128 KiB fetch response, with
+  `fetch.queue.backoff.ms=1`; `native_queue_settings` in `src/ingestion/task.rs`) against the node's native queue allowance, `min(64 MiB, ingestion cap / 4)`:
   64 partitions per node at the 64 MiB minimum budget, rising with `--memory-ingestion` to
   256 at 256 MiB or more. A source that does not fit is
   refused with "ingestion source cannot fit" and retried. A missing topic shows in `/health` and `.status`

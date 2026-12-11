@@ -354,6 +354,40 @@ pub struct IngestionRuntime {
 /// Native receive queue given to every partition, whenever its source joins.
 const NATIVE_QUEUE_KIB: usize = 256;
 
+/// librdkafka stops fetching while a partition's queue holds this many KiB, and
+/// one fetch response adds at most [`NATIVE_FETCH_KIB`], so a partition never
+/// holds more than the two together, which is [`NATIVE_QUEUE_KIB`]. A single
+/// message larger than a response is still delivered whole by the broker.
+const NATIVE_QUEUE_LIMIT_KIB: usize = NATIVE_QUEUE_KIB / 2;
+
+/// Largest fetch response, in KiB, for one partition.
+const NATIVE_FETCH_KIB: usize = NATIVE_QUEUE_KIB - NATIVE_QUEUE_LIMIT_KIB;
+
+/// Pause, in ms, before librdkafka fetches again after a partition's queue hit
+/// its limit. The default is 1000 ms; with a queue this small every fetch hits
+/// the limit, so the default throttled ingest to a few thousand records per
+/// second however fast decode and append were (FLA-214).
+const NATIVE_FETCH_BACKOFF_MS: &str = "1";
+
+/// librdkafka settings that size a partition's native queue and its fetches.
+fn native_queue_settings() -> [(&'static str, String); 6] {
+    let fetch_bytes = (NATIVE_FETCH_KIB * 1024).to_string();
+    [
+        // Large, so the byte limit is the only prefetch bound and the next
+        // fetch is issued before the queue runs dry.
+        ("queued.min.messages", "100000".to_owned()),
+        (
+            "queued.max.messages.kbytes",
+            NATIVE_QUEUE_LIMIT_KIB.to_string(),
+        ),
+        ("fetch.queue.backoff.ms", NATIVE_FETCH_BACKOFF_MS.to_owned()),
+        ("fetch.message.max.bytes", fetch_bytes.clone()),
+        ("fetch.max.bytes", fetch_bytes.clone()),
+        // librdkafka requires fetch.max.bytes >= message.max.bytes.
+        ("message.max.bytes", fetch_bytes),
+    ]
+}
+
 /// The node's native queue allowance: `min(64 MiB, cap / 4)`. Each partition
 /// admits [`NATIVE_QUEUE_KIB`] against it, so 256 partitions fit an
 /// ingestion budget of 256 MiB or more and 64 fit the 64 MiB minimum.
@@ -799,17 +833,17 @@ fn build_native_group(
             continue;
         }
         let config = contexts[index].config.clone();
-        let consumer: StreamConsumer = ClientConfig::new()
+        let mut client = ClientConfig::new();
+        for (key, value) in native_queue_settings() {
+            client.set(key, value);
+        }
+        let consumer: StreamConsumer = client
             .set("bootstrap.servers", &config.kafka_brokers)
             .set("group.id", &config.group_id)
             .set("enable.auto.commit", "false")
             .set("enable.auto.offset.store", "false")
             .set("auto.offset.reset", "earliest")
             .set("allow.auto.create.topics", "false")
-            .set("queued.min.messages", "1")
-            .set("queued.max.messages.kbytes", NATIVE_QUEUE_KIB.to_string())
-            .set("fetch.message.max.bytes", "1048576")
-            .set("fetch.max.bytes", "1048576")
             .set("fetch.wait.max.ms", "100")
             .create()
             .context("failed to create pooled Kafka consumer")?;
@@ -2363,6 +2397,38 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn native_queue_settings_stay_within_the_admitted_queue_and_never_throttle() {
+        let settings: std::collections::HashMap<_, _> =
+            native_queue_settings().into_iter().collect();
+        let number = |key: &str| -> usize { settings[key].parse().unwrap() };
+        // A partition holds at most the queue limit plus one fetch response.
+        let worst_case = number("queued.max.messages.kbytes") * 1024 + number("fetch.max.bytes");
+        assert!(
+            worst_case <= NATIVE_QUEUE_KIB * 1024,
+            "queue limit + fetch response {worst_case} B exceeds the admitted {NATIVE_QUEUE_KIB} KiB"
+        );
+        assert_eq!(number("fetch.max.bytes"), number("fetch.message.max.bytes"));
+        assert!(
+            number("fetch.max.bytes") >= number("message.max.bytes"),
+            "librdkafka rejects fetch.max.bytes below message.max.bytes"
+        );
+        // Fetching again must not wait out librdkafka's 1000 ms default once the
+        // queue has hit its limit, and must not wait for the queue to run dry.
+        assert!(number("fetch.queue.backoff.ms") <= 1);
+        assert!(number("queued.min.messages") > 1);
+        // The settings are accepted by librdkafka.
+        let mut client = ClientConfig::new();
+        for (key, value) in native_queue_settings() {
+            client.set(key, value);
+        }
+        client
+            .set("bootstrap.servers", "127.0.0.1:1")
+            .set("group.id", "native-queue-settings")
+            .create::<StreamConsumer>()
+            .expect("librdkafka accepts the native queue settings");
+    }
+
     #[test]
     fn shutdown_flag_default_is_false() {
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -2595,5 +2661,11 @@ mod tests {
     #[ignore = "requires isolated Redpanda through testcontainers (Podman/Docker)"]
     async fn multi_partition_ingestion_consumes_all_partitions() {
         acceptance::broker_fixture().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires isolated Redpanda through testcontainers (Podman/Docker)"]
+    async fn records_larger_than_the_native_fetch_limit_are_delivered_in_order() {
+        acceptance::large_record_fixture().await;
     }
 }
