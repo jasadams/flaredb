@@ -1203,10 +1203,6 @@ fn assert_no_validity_files(root: &std::path::Path) {
     if table.exists() {
         for segment in std::fs::read_dir(&table).unwrap() {
             let segment = segment.unwrap().path();
-            if !segment.is_dir() {
-                // The table directory also holds the generation marker.
-                continue;
-            }
             let mut files = Vec::new();
             walk(&segment, &mut files);
             assert!(

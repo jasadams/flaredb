@@ -10,7 +10,7 @@
 //! 3. The table's local directory (index sidecars and any other local state) is
 //!    deleted. A crash between steps 2 and 3 leaves the directory behind;
 //!    startup deletes every local table directory Iceberg does not hold, or one
-//!    whose recorded generation differs from the current table's.
+//!    whose `indexes.json` records name another table generation.
 //!
 //! The catalog's `drop_table` removes the table's pointer only: the data and
 //! metadata files of the dropped table stay in the warehouse for both the file
@@ -79,21 +79,20 @@ impl std::error::Error for DropAfterDurableStep {
 
 /// The per-table in-memory state a DROP releases.
 ///
-/// Every field is optional so a caller that has no such registry (a bare
-/// storage test, or a process without ingestion) can pass
-/// [`DropRegistries::default`].
-#[derive(Debug, Default)]
+/// Every production caller holds these registries; keeping them required means
+/// no release step can be skipped silently. Tests build empty ones.
+#[derive(Debug)]
 pub struct DropRegistries<'a> {
     /// Upsert validity bitmaps; the one validity store.
-    pub bitmaps: Option<&'a BitmapRegistry>,
+    pub bitmaps: &'a BitmapRegistry,
     /// The upsert primary-key index / manager.
-    pub pk_index: Option<&'a PkIndexRegistry>,
+    pub pk_index: &'a PkIndexRegistry,
     /// The published `MutableTableProvider`, including its snapshot cell.
-    pub table_providers: Option<&'a TableProviderRegistry>,
+    pub table_providers: &'a TableProviderRegistry,
     /// The partition-keyed mutable segment lists.
-    pub mutable_segments: Option<&'a MutableSegmentsRegistry>,
+    pub mutable_segments: &'a MutableSegmentsRegistry,
     /// Ingestion health entries (`<table>` and `<table>:p<partition>`).
-    pub health: Option<&'a crate::health::HealthRegistry>,
+    pub health: &'a crate::health::HealthRegistry,
 }
 
 /// Drop `name`: remove it from memory, drop its Iceberg table, then delete its
@@ -214,31 +213,27 @@ async fn targeted_table_is_present(
 }
 
 fn release_in_memory_state(name: &str, registries: &DropRegistries<'_>) -> Result<()> {
-    if let Some(bitmaps) = registries.bitmaps {
-        crate::bitmap_registry::remove_table_bitmaps(bitmaps, name)?;
-    }
-    if let Some(pk_index) = registries.pk_index {
-        pk_index
-            .write()
-            .map_err(|error| anyhow::anyhow!("pk registry poisoned: {error}"))?
-            .remove(name);
-    }
-    if let Some(table_providers) = registries.table_providers {
-        crate::ingestion::mutable_table_provider::deregister_table_provider(table_providers, name)?;
-    }
-    if let Some(mutable_segments) = registries.mutable_segments {
-        mutable_segments
-            .write()
-            .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
-            .remove(name);
-    }
-    if let Some(health) = registries.health {
-        let prefix = format!("{name}:p");
-        health
-            .write()
-            .map_err(|error| anyhow::anyhow!("ingestion health registry poisoned: {error}"))?
-            .retain(|entry, _| entry != name && !entry.starts_with(&prefix));
-    }
+    crate::bitmap_registry::remove_table_bitmaps(registries.bitmaps, name)?;
+    registries
+        .pk_index
+        .write()
+        .map_err(|error| anyhow::anyhow!("pk registry poisoned: {error}"))?
+        .remove(name);
+    crate::ingestion::mutable_table_provider::deregister_table_provider(
+        registries.table_providers,
+        name,
+    )?;
+    registries
+        .mutable_segments
+        .write()
+        .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
+        .remove(name);
+    let prefix = format!("{name}:p");
+    registries
+        .health
+        .write()
+        .map_err(|error| anyhow::anyhow!("ingestion health registry poisoned: {error}"))?
+        .retain(|entry, _| entry != name && !entry.starts_with(&prefix));
     Ok(())
 }
 

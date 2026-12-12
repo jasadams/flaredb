@@ -732,6 +732,7 @@ impl Catalog {
             .join(table_name)
             .join(segment_id);
         let table = self.table_for_mutation(table_name)?;
+        let table_uuid = table.table_uuid().to_owned();
         let segment = table
             .segments
             .iter_mut()
@@ -742,6 +743,7 @@ impl Catalog {
         IndexRecord {
             parquet_location: segment.parquet_location.clone(),
             row_count: segment.row_count,
+            table_uuid: Some(table_uuid),
             indexes: indexes.clone(),
         }
         .write(&segment_dir)?;

@@ -73,14 +73,7 @@ pub async fn handle_drop(
     .await;
     match dropped {
         Ok(locations) => {
-            if let Some(cache) = decoded_column_cache {
-                for location in locations {
-                    cache.invalidate_location(&location);
-                }
-            }
-            // The name may be created again: nothing recorded about the dropped
-            // table (an Unavailable mark and its cause) applies to the new one.
-            rust_olap::health::remove(recovery, table_name)?;
+            cleanup_dropped_table(decoded_column_cache, recovery, table_name, &locations)?;
             println!("Dropped table '{table_name}'");
             Ok(())
         }
@@ -91,16 +84,28 @@ pub async fn handle_drop(
             if let Some(step) =
                 error.downcast_ref::<rust_olap::storage_drop::DropAfterDurableStep>()
             {
-                if let Some(cache) = decoded_column_cache {
-                    for location in &step.locations {
-                        cache.invalidate_location(location);
-                    }
-                }
-                rust_olap::health::remove(recovery, table_name)?;
+                cleanup_dropped_table(decoded_column_cache, recovery, table_name, &step.locations)?;
             }
             Err(error)
         }
     }
+}
+
+/// Drop the name's disposable state: decoded-cache entries for its data files
+/// and its recovery mark. The name may be created again, and nothing recorded
+/// about the dropped table applies to the new one.
+fn cleanup_dropped_table(
+    cache: Option<&rust_olap::column_cache::DecodedColumnCache>,
+    recovery: &rust_olap::health::RecoveryRegistry,
+    table_name: &str,
+    locations: &[String],
+) -> Result<()> {
+    if let Some(cache) = cache {
+        for location in locations {
+            cache.invalidate_location(location);
+        }
+    }
+    rust_olap::health::remove(recovery, table_name)
 }
 
 pub async fn handle_create(
@@ -197,6 +202,37 @@ mod drop_tests {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]))
     }
 
+    /// Empty per-table registries for tests that do not exercise the release.
+    struct TestRegistries {
+        bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
+        pk_index: rust_olap::upsert::PkIndexRegistry,
+        table_providers: rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+        mutable_segments: MutableSegmentsRegistry,
+        health: rust_olap::health::HealthRegistry,
+    }
+
+    impl TestRegistries {
+        fn new() -> Self {
+            Self {
+                bitmaps: rust_olap::bitmap_registry::new_bitmap_registry(),
+                pk_index: rust_olap::upsert::new_pk_index_registry(),
+                table_providers: new_table_provider_registry(),
+                mutable_segments: Arc::new(RwLock::new(std::collections::HashMap::new())),
+                health: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            }
+        }
+
+        fn view(&self) -> DropRegistries<'_> {
+            DropRegistries {
+                bitmaps: &self.bitmaps,
+                pk_index: &self.pk_index,
+                table_providers: &self.table_providers,
+                mutable_segments: &self.mutable_segments,
+                health: &self.health,
+            }
+        }
+    }
+
     /// A file-catalog sink and an in-memory catalog holding table `t`, created in
     /// both.
     async fn fixture(root: &Path) -> Result<(Arc<RwLock<Catalog>>, Arc<IcebergSink>)> {
@@ -251,7 +287,7 @@ mod drop_tests {
         let table_dir = root.path().join("tables").join("t");
         assert!(table_dir.exists(), "the seal wrote local index state");
 
-        drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
+        drop_t(&catalog, root.path(), &sink, TestRegistries::new().view()).await?;
 
         assert!(catalog.read().unwrap().get_table("t").is_none());
         assert!(
@@ -343,11 +379,11 @@ mod drop_tests {
             root.path(),
             &sink,
             DropRegistries {
-                bitmaps: Some(&bitmaps),
-                pk_index: Some(&pk_index),
-                table_providers: Some(&providers),
-                mutable_segments: Some(&mutable_registry),
-                health: Some(&health),
+                bitmaps: &bitmaps,
+                pk_index: &pk_index,
+                table_providers: &providers,
+                mutable_segments: &mutable_registry,
+                health: &health,
             },
         )
         .await?;
@@ -395,9 +431,9 @@ mod drop_tests {
             rust_olap::file_load::load_file(&catalog, root.path(), &csv, "t", &sink, &registries)
         };
 
-        drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
+        drop_t(&catalog, root.path(), &sink, TestRegistries::new().view()).await?;
         assert_eq!(load().await?, 1);
-        drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
+        drop_t(&catalog, root.path(), &sink, TestRegistries::new().view()).await?;
         assert_eq!(load().await?, 1, "the same name loads again after a drop");
         assert_eq!(
             catalog
@@ -413,42 +449,66 @@ mod drop_tests {
     }
 
     /// A query already streaming when its table is dropped uses the production
-    /// layout: the data file is in the Iceberg warehouse and `tables/t` holds
-    /// only sidecars, which DROP deletes mid-scan. The query must finish or fail
-    /// with a clean not-found error, never panic or hang.
+    /// layout (data in the Iceberg warehouse, sidecars under tables/), reads with
+    /// a one-row batch across two segments, and keeps reading after DROP deleted
+    /// the sidecars. It must finish or fail with a clean not-found error, never
+    /// panic or hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_query_running_when_the_table_is_dropped_fails_cleanly() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (catalog, sink) = fixture(root.path()).await?;
-        let csv = root.path().join("rows.csv");
-        std::fs::write(&csv, "id\n7\n8\n9\n")?;
-        assert_eq!(
-            rust_olap::file_load::load_file(
-                &catalog,
-                root.path(),
+        for (index, name) in ["first.csv", "second.csv"].iter().enumerate() {
+            let csv = root.path().join(name);
+            std::fs::write(
                 &csv,
-                "t",
-                &sink,
-                &rust_olap::file_load::LoadRegistries::default(),
-            )
-            .await?,
-            3
-        );
-        let segment = catalog.read().unwrap().get_table("t").unwrap().segments()[0].clone();
-        assert!(
-            Path::new(&segment.parquet_location).starts_with(root.path().join("warehouse")),
-            "the committed data file is in the Iceberg warehouse"
-        );
-        assert!(
-            !Path::new(&segment.parquet_location).starts_with(root.path().join("tables")),
-            "production data is not stored under tables/"
-        );
+                format!(
+                    "id\n{}\n{}\n{}\n",
+                    index * 3 + 1,
+                    index * 3 + 2,
+                    index * 3 + 3
+                ),
+            )?;
+            assert_eq!(
+                rust_olap::file_load::load_file(
+                    &catalog,
+                    root.path(),
+                    &csv,
+                    "t",
+                    &sink,
+                    &rust_olap::file_load::LoadRegistries::default(),
+                )
+                .await?,
+                3
+            );
+        }
+        let segments = catalog
+            .read()
+            .unwrap()
+            .get_table("t")
+            .unwrap()
+            .segments()
+            .to_vec();
+        assert_eq!(segments.len(), 2, "two sealed segments");
+        for segment in &segments {
+            assert!(
+                Path::new(&segment.parquet_location).starts_with(root.path().join("warehouse")),
+                "the committed data file is in the Iceberg warehouse"
+            );
+            assert!(
+                !Path::new(&segment.parquet_location).starts_with(root.path().join("tables")),
+                "production data is not stored under tables/"
+            );
+        }
         assert!(
             root.path().join("tables/t").exists(),
-            "the seal wrote the table's sidecar directory"
+            "the seals wrote the table's sidecar directory"
         );
 
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(1)
+                .with_batch_size(1),
+        );
         ctx.catalog("datafusion")
             .context("datafusion catalog")?
             .register_schema(
@@ -471,25 +531,31 @@ mod drop_tests {
             .await
             .expect("the query starts without hanging")
             .expect("the query yields its first batch")?;
-        assert!(first.num_rows() > 0);
+        assert_eq!(
+            first.num_rows(),
+            1,
+            "the first batch is not the whole result"
+        );
 
-        drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
+        drop_t(&catalog, root.path(), &sink, TestRegistries::new().view()).await?;
         assert!(
             !root.path().join("tables/t").exists(),
             "DROP deleted the sidecars while the query was running"
         );
 
-        let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut rows = first.num_rows();
             while let Some(item) = stream.next().await {
-                if let Err(error) = item {
-                    return Some(error);
+                match item {
+                    Ok(batch) => rows += batch.num_rows(),
+                    Err(error) => return (rows, Some(error)),
                 }
             }
-            None
+            (rows, None)
         })
         .await
         .expect("the running query must finish or fail, never hang");
-        if let Some(error) = error {
+        if let Some(error) = outcome.1 {
             let message = format!("{error:#}").to_lowercase();
             assert!(
                 message.contains("no such file")
@@ -497,6 +563,11 @@ mod drop_tests {
                     || message.contains("resolve immutable file")
                     || message.contains("object store"),
                 "the query failed with a clean not-found error, not: {message}"
+            );
+        } else {
+            assert_eq!(
+                outcome.0, 6,
+                "the query read the remaining rows after the sidecars were deleted"
             );
         }
         Ok(())
@@ -590,7 +661,7 @@ mod drop_tests {
             Some(&cache),
             &sink,
             &recovery,
-            DropRegistries::default(),
+            TestRegistries::new().view(),
         )
         .await
         .expect_err("the local directory cannot be deleted");
@@ -672,7 +743,7 @@ mod drop_tests {
     async fn a_refused_iceberg_drop_restores_the_in_memory_table() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (catalog, sink, _fault) = owned_fixture(root.path()).await?;
-        let error = drop_t(&catalog, root.path(), &sink, DropRegistries::default())
+        let error = drop_t(&catalog, root.path(), &sink, TestRegistries::new().view())
             .await
             .expect_err("the Iceberg drop was refused");
         assert!(
@@ -697,7 +768,7 @@ mod drop_tests {
             "a refused DROP keeps the local directory"
         );
 
-        drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
+        drop_t(&catalog, root.path(), &sink, TestRegistries::new().view()).await?;
         assert!(catalog.read().unwrap().get_table("t").is_none());
         assert!(!root.path().join("tables/t").exists());
         assert!(

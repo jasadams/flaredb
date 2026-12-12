@@ -143,15 +143,6 @@ pub async fn seal_segment(
             segment_dir.display()
         )
     })?;
-    // This local state belongs to the committed generation. The marker lets a
-    // startup sweep tell a reused table name's directory from the dropped
-    // generation's leftovers.
-    if let Some(native_uuid) = native_uuid {
-        crate::committed_recovery::record_table_uuid(
-            &data_dir.join("tables").join(table_name),
-            native_uuid,
-        )?;
-    }
     let built = build_sidecars(merged, indexes, segment_dir.clone()).await?;
     // The record names the committed file the indexes were built over, so a
     // restart can tell they still describe it. A segment with no index has
@@ -160,6 +151,7 @@ pub async fn seal_segment(
         IndexRecord {
             parquet_location: data_file.url.clone(),
             row_count,
+            table_uuid: native_uuid.map(str::to_owned),
             indexes: built.clone(),
         }
         .write(&segment_dir)?;

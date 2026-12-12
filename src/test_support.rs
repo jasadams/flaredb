@@ -1,7 +1,7 @@
 //! Test-only support shared by the binary's test modules.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 
@@ -13,6 +13,8 @@ pub struct FaultCatalog {
     inner: Arc<dyn iceberg::Catalog>,
     pub fail_drop: AtomicBool,
     pub pause_drop: AtomicBool,
+    /// Fail the Nth `load_table` call (1 = the next one); 0 disables the fault.
+    pub loads_before_failure: AtomicUsize,
     pub entered: Notify,
     pub resume: Notify,
 }
@@ -24,6 +26,7 @@ impl FaultCatalog {
             inner,
             fail_drop: AtomicBool::new(false),
             pause_drop: AtomicBool::new(false),
+            loads_before_failure: AtomicUsize::new(0),
             entered: Notify::new(),
             resume: Notify::new(),
         })
@@ -81,6 +84,14 @@ impl iceberg::Catalog for FaultCatalog {
         &self,
         table: &iceberg::TableIdent,
     ) -> iceberg::Result<iceberg::table::Table> {
+        if self.loads_before_failure.load(Ordering::Acquire) > 0
+            && self.loads_before_failure.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "table load refused for test",
+            ));
+        }
         self.inner.load_table(table).await
     }
     async fn purge_table(&self, table: &iceberg::TableIdent) -> iceberg::Result<()> {

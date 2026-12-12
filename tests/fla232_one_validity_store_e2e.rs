@@ -238,10 +238,6 @@ fn assert_only_expected_files(data_dir: &Path) {
     if tables.exists() {
         for segment in std::fs::read_dir(&tables).unwrap() {
             let segment = segment.unwrap().path();
-            if !segment.is_dir() {
-                // The table directory also holds the generation marker.
-                continue;
-            }
             let mut files = Vec::new();
             walk(&segment, &mut files);
             assert!(

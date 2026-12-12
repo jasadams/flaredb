@@ -210,9 +210,13 @@ pub async fn prepare_committed_state(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<()> {
-    let definition_failures =
-        rust_olap::committed_recovery::load_catalog_from_iceberg(catalog, &repl_state.iceberg_sink)
-            .await?;
+    let load = rust_olap::committed_recovery::load_catalog_from_iceberg_with_listing(
+        catalog,
+        &repl_state.iceberg_sink,
+    )
+    .await?;
+    let definition_failures = load.failures;
+    let iceberg_tables = load.iceberg_tables;
     if let Some(dir) = config_dir
         && let Err(e) = crate::table_config_loader::load_table_configs(
             dir,
@@ -241,10 +245,9 @@ pub async fn prepare_committed_state(
         )?;
         record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
     }
-    // A complete Iceberg listing is the authority for which local directories
-    // belong to a table that exists. A failed listing aborts startup here,
-    // before any local state is removed.
-    let iceberg_tables = repl_state.iceberg_sink.list_owned_tables().await?;
+    // The complete Iceberg listing that installed the catalog is the authority
+    // for which local directories belong to a table that exists. A failed
+    // listing already aborted startup; nothing was removed.
     remove_local_tables_absent_from_iceberg(data_dir, catalog, &iceberg_tables)?;
     recover_committed_tables(data_dir, catalog, repl_state).await
 }
@@ -259,10 +262,29 @@ pub async fn prepare_committed_state(
 ///
 /// A directory is kept when its name is in the complete Iceberg listing (even
 /// if its definition could not be installed and it is not in the catalog) or in
-/// the recovered catalog (an `Unavailable` table). A directory with no recorded
-/// UUID cannot be proven stale and is kept; committed recovery writes the
-/// marker and retires any index binding that no longer matches its committed
-/// file.
+/// the recovered catalog (an `Unavailable` table). A directory with no index
+/// record cannot be proven stale and is kept; committed recovery binds or
+/// retires each record by its committed-file identity.
+/// The Iceberg table UUIDs recorded by a local table directory's segment index
+/// records. All records of a directory must agree; an absent record or a record
+/// without a UUID contributes nothing.
+fn local_record_uuids(table_dir: &Path) -> Result<Vec<String>> {
+    let mut uuids = Vec::new();
+    for entry in std::fs::read_dir(table_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(record) = rust_olap::index_state::IndexRecord::read(&entry.path())? else {
+            continue;
+        };
+        if let Some(uuid) = record.table_uuid {
+            uuids.push(uuid);
+        }
+    }
+    Ok(uuids)
+}
+
 fn remove_local_tables_absent_from_iceberg(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -317,19 +339,23 @@ fn remove_local_tables_absent_from_iceberg(
             eprintln!("Deleted local state of '{name}': Iceberg does not hold the table");
             continue;
         };
-        let Some(recorded_uuid) = rust_olap::committed_recovery::read_table_uuid(&path)? else {
-            // No generation recorded (state written before the marker existed):
-            // keep it and let committed recovery bind or retire it.
+        let recorded_uuids = local_record_uuids(&path)?;
+        if recorded_uuids.is_empty() {
+            // No index record names a generation (the table has no sidecars, or
+            // the state predates the field): keep it and let committed recovery
+            // bind or retire it by its committed-file identity.
             continue;
-        };
-        if recorded_uuid != *current_uuid {
+        }
+        if recorded_uuids.iter().any(|uuid| uuid != current_uuid) {
             std::fs::remove_dir_all(&path).with_context(|| {
                 format!(
                     "delete local directory '{}' of a dropped table generation",
                     path.display()
                 )
             })?;
-            eprintln!("Deleted local state of '{name}': it belongs to a dropped table generation");
+            eprintln!(
+                "Deleted local state of '{name}': its index records name another table generation"
+            );
         }
     }
     Ok(())

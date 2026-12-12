@@ -1018,6 +1018,39 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
         && a.group_id == b.group_id
 }
 
+/// How long a table DROP waits for each of its ingestion tasks to finish.
+pub const DROP_TASK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Stop every task of a table being dropped, awaiting all of them.
+///
+/// A task that finished after a persistence failure is stopped (its input
+/// belongs to the table being dropped); the first task that does not finish is
+/// reported together with every other failure.
+///
+/// # Errors
+/// One or more tasks did not finish before the timeout.
+pub async fn shutdown_tasks_for_drop(
+    tasks: &[Arc<IngestionTask>],
+    timeout: Duration,
+) -> Result<()> {
+    let failures = futures::future::join_all(tasks.iter().enumerate().map(
+        |(partition, task)| async move {
+            task.shutdown_for_drop(timeout)
+                .await
+                .err()
+                .map(|error| format!("partition {partition}: {error:#}"))
+        },
+    ))
+    .await;
+    let failures: Vec<String> = failures.into_iter().flatten().collect();
+    anyhow::ensure!(
+        failures.is_empty(),
+        "failed to stop ingestion tasks: {}",
+        failures.join("; ")
+    );
+    Ok(())
+}
+
 /// A streaming ingestion task for a single Kafka partition.
 ///
 /// Created via [`IngestionTask::start`], which registers this partition in the
@@ -1152,6 +1185,23 @@ impl IngestionTask {
             !self.stats.flush_failed(),
             "ingestion shutdown failed to persist admitted input"
         );
+        Ok(())
+    }
+
+    /// Request shutdown for a table DROP and wait for the task to finish.
+    ///
+    /// A task that finished after reporting a persistence failure counts as
+    /// stopped: its unsaved input belongs to the table being dropped. A task
+    /// that does not finish before `timeout` is an error.
+    pub async fn shutdown_for_drop(&self, timeout: Duration) -> Result<()> {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + timeout;
+        while !self.completed.load(Ordering::Acquire) {
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("ingestion task did not finish within {timeout:?} for the DROP");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         Ok(())
     }
 
@@ -2525,6 +2575,60 @@ mod tests {
             result.unwrap(),
             "inner value should be true for successful processing",
         );
+    }
+
+    fn task_stub(completed: bool, flush_failed: bool) -> Arc<IngestionTask> {
+        let stats = IngestionStats::new();
+        if flush_failed {
+            stats.flush_failed.store(true, Ordering::Relaxed);
+        }
+        Arc::new(IngestionTask {
+            manual_flush_requested: Arc::new(AtomicU64::new(0)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(stats),
+            completed: Arc::new(AtomicBool::new(completed)),
+        })
+    }
+
+    /// A DROP treats a finished task that failed to persist as stopped: its
+    /// unsaved input belongs to the table being dropped.
+    #[tokio::test]
+    async fn shutdown_for_drop_accepts_a_finished_task_that_failed_to_persist() {
+        let task = task_stub(true, true);
+        shutdown_tasks_for_drop(&[task], Duration::from_millis(50))
+            .await
+            .expect("a persist failure does not block a DROP");
+    }
+
+    /// Every task is awaited, even when an earlier one reported a persistence
+    /// failure.
+    #[tokio::test]
+    async fn shutdown_tasks_for_drop_awaits_every_task() {
+        let failed = task_stub(true, true);
+        let pending = task_stub(false, false);
+        let completed = Arc::clone(&pending);
+        let flip = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            completed.completed.store(true, Ordering::Release);
+        });
+        shutdown_tasks_for_drop(&[failed, Arc::clone(&pending)], Duration::from_secs(1))
+            .await
+            .expect("both tasks are awaited");
+        flip.await.unwrap();
+        assert!(
+            pending.is_completed(),
+            "the second task finished before the DROP returned"
+        );
+    }
+
+    /// A task that never finishes is a real error for a DROP.
+    #[tokio::test]
+    async fn shutdown_tasks_for_drop_errors_when_a_task_does_not_finish() {
+        let task = task_stub(false, false);
+        let error = shutdown_tasks_for_drop(&[task], Duration::from_millis(20))
+            .await
+            .expect_err("an unfinished task blocks the DROP");
+        assert!(format!("{error:#}").contains("did not finish"), "{error:#}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

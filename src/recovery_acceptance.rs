@@ -665,7 +665,13 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
         None,
         &startup.sink,
         &startup.state.recovery,
-        rust_olap::storage_drop::DropRegistries::default(),
+        rust_olap::storage_drop::DropRegistries {
+            bitmaps: &startup.state.bitmap_registry,
+            pk_index: &startup.state.pk_index_registry,
+            table_providers: &startup.state.table_provider_registry,
+            mutable_segments: &startup.state.mutable_segments_registry,
+            health: &startup.state.health_registry,
+        },
     )
     .await
     .unwrap();
@@ -760,13 +766,52 @@ async fn startup_deletes_local_table_directories_iceberg_does_not_hold() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
     let startup = Startup::new("127.0.0.1:1", &["events"]).await;
-    startup.commit("events", 0, 20, vec![20]).await;
-    startup.recover_committed().await;
-    let table_dir = startup.data.path().join("tables").join("events");
-    assert!(
-        table_dir.exists(),
-        "committed recovery created the local segment directory"
+    startup
+        .sink
+        .update_table_config(&startup.catalog, "events", |settings| {
+            settings.inverted_columns = Some(vec!["id".to_owned()]);
+        })
+        .await
+        .unwrap();
+    let parquet = startup.data.path().join("rows.parquet");
+    let batch = RecordBatch::try_new(
+        Arc::clone(&startup.schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    )
+    .unwrap();
+    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&parquet).unwrap(),
+        Arc::clone(&startup.schema),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    assert_eq!(
+        rust_olap::file_load::load_file(
+            &startup.catalog,
+            startup.data.path(),
+            &parquet,
+            "events",
+            &startup.sink,
+            &startup.state.load_registries(),
+        )
+        .await
+        .unwrap(),
+        2
     );
+    let table_dir = startup.data.path().join("tables").join("events");
+    let segment = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .segments()[0]
+        .clone();
+    let record = rust_olap::index_state::IndexRecord::read(&table_dir.join(&segment.id))
+        .unwrap()
+        .expect("the inverted index wrote a record");
     let current_uuid = startup
         .catalog
         .read()
@@ -776,9 +821,9 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
         .table_uuid()
         .to_owned();
     assert_eq!(
-        rust_olap::committed_recovery::read_table_uuid(&table_dir).unwrap(),
-        Some(current_uuid.clone()),
-        "recovery records the generation the local state belongs to"
+        record.table_uuid.as_deref(),
+        Some(current_uuid.as_str()),
+        "the index record names the generation that wrote it"
     );
 
     // The table is dropped in Iceberg and the name is created again with a
@@ -821,7 +866,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
     );
     assert!(
         !table_dir.exists(),
-        "the dropped generation's local state is deleted, not reused by the replacement table"
+        "index records naming the dropped generation are deleted, not reused"
     );
 }
 
@@ -1459,6 +1504,155 @@ async fn a_refused_drop_restarts_ingestion_and_restores_upsert_validity() {
         event_count(&startup.context).await,
         2,
         "upsert validity survives the refused drop"
+    );
+}
+
+/// FLA-240 round 2: when the post-refusal restart fails, the captured provider
+/// and mutable segments are restored in the session and registries, the table is
+/// marked Failed, and both causes are reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_drop_records_a_failed_restart_and_keeps_the_table_queryable() {
+    use std::sync::atomic::Ordering;
+
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let fault = fault_sink(&mut startup);
+    let config = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone();
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap();
+    let old_source = Arc::clone(&startup.state.active_ingestions["events"].source);
+
+    let parquet = startup.data.path().join("rows.parquet");
+    let batch = RecordBatch::try_new(
+        Arc::clone(&startup.schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 1]))],
+    )
+    .unwrap();
+    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&parquet).unwrap(),
+        Arc::clone(&startup.schema),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    assert_eq!(
+        rust_olap::file_load::load_file(
+            &startup.catalog,
+            startup.data.path(),
+            &parquet,
+            "events",
+            &startup.sink,
+            &startup.state.load_registries(),
+        )
+        .await
+        .unwrap(),
+        3
+    );
+    assert_eq!(event_count(&startup.context).await, 2);
+
+    // The first load is the refusal's still-present check; the second is the
+    // restart's committed-watermark read.
+    fault.fail_drop.store(true, Ordering::SeqCst);
+    fault.loads_before_failure.store(2, Ordering::SeqCst);
+    let error = crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .expect_err("the Iceberg drop is refused and the restart fails");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("still in Iceberg"),
+        "the refusal is part of the error: {message}"
+    );
+    assert!(
+        message.contains("restarting its ingestion failed"),
+        "the restart failure is part of the error: {message}"
+    );
+    assert!(
+        message.contains("table load refused for test"),
+        "the restart cause is part of the error: {message}"
+    );
+
+    assert!(old_source.has_stopped_watching());
+    assert!(
+        startup.state.active_ingestions.get("events").is_none(),
+        "a failed restart leaves no half-started pipeline"
+    );
+    assert!(
+        rust_olap::ingestion::mutable_table_provider::get_table_provider(
+            &startup.state.table_provider_registry,
+            "events"
+        )
+        .is_some(),
+        "the captured provider is restored in the registry"
+    );
+    assert!(
+        startup
+            .state
+            .mutable_segments_registry
+            .read()
+            .unwrap()
+            .contains_key("events"),
+        "the captured mutable segments are restored in the registry"
+    );
+    assert!(
+        startup.context.table_exist("public.events").unwrap(),
+        "the captured provider is restored in the session"
+    );
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        Some(RecoveryStatus::Failed),
+        "the failed restart marks the table Failed"
+    );
+    {
+        let health = startup.state.health_registry.read().unwrap();
+        let entry = health
+            .get("events")
+            .expect("the restart failure is recorded in ingestion health");
+        assert_eq!(entry.status, "error");
+        assert!(
+            entry
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("table load refused for test")),
+            "{entry:?}"
+        );
+    }
+    assert!(
+        startup
+            .sink
+            .catalog()
+            .table_exists(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                "events".to_owned()
+            ))
+            .await
+            .unwrap(),
+        "the refused DROP left the Iceberg table in place"
+    );
+    assert_eq!(
+        event_count(&startup.context).await,
+        2,
+        "the restored provider keeps upsert validity"
     );
 }
 
@@ -2440,6 +2634,77 @@ async fn a_drop_while_ingestion_is_running_stops_it_before_the_iceberg_drop() {
         error.to_string().contains("generation has been dropped"),
         "no seal recreated the dropped table: {error:#}"
     );
+}
+
+/// FLA-240 round 2: DROP succeeds after a partition task reported a
+/// persistence failure. The failure's unsaved input belongs to the table being
+/// dropped, so it must not block the drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Redpanda through testcontainers (Docker)"]
+async fn a_drop_succeeds_after_a_task_failed_to_persist() {
+    let (_broker, brokers) = start_redpanda().await;
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    admin
+        .create_topics(
+            &[NewTopic::new(TOPIC, 1, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    let mut startup = Startup::new(&brokers, &["events"]).await;
+    startup.recover().await;
+    produce(&brokers, TOPIC, 0, 7).await;
+    wait_for_keys(&startup, "events", &[7]).await;
+    let task = Arc::clone(
+        &startup.state.active_ingestions["events"]
+            .source
+            .tasks()
+            .unwrap()[0],
+    );
+
+    // Make the task's next flush fail: its Iceberg table disappears behind it.
+    startup
+        .backend
+        .drop_table(&TableIdent::new(
+            NamespaceIdent::new("recovery".to_owned()),
+            "events".to_owned(),
+        ))
+        .await
+        .unwrap();
+    let _ = task.flush().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !task.stats().flush_failed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the task reports its persistence failure");
+
+    crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .expect("a persistence failure does not block the DROP");
+
+    assert!(startup.state.active_ingestions.get("events").is_none());
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_none()
+    );
+    assert!(!startup.data.path().join("tables/events").exists());
 }
 
 /// FLA-236: a table whose topic does not exist at start-up is created, reports

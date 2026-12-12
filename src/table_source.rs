@@ -59,6 +59,7 @@ pub struct LiveSource {
     partitions: AtomicI32,
     /// Set by the metadata watcher just before it returns, so a test can prove
     /// the watcher task has finished (not merely been asked to stop).
+    #[cfg(test)]
     watcher_stopped: AtomicBool,
 }
 
@@ -71,6 +72,7 @@ impl LiveSource {
             stop_signal: Notify::new(),
             tasks: Mutex::new(Vec::new()),
             partitions: AtomicI32::new(0),
+            #[cfg(test)]
             watcher_stopped: AtomicBool::new(false),
         })
     }
@@ -131,11 +133,13 @@ impl LiveSource {
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
                 () = self.stop_signal.notified() => {
+                    #[cfg(test)]
                     self.watcher_stopped.store(true, Ordering::Release);
                     return;
                 }
             }
             if self.shutdown.load(Ordering::Acquire) {
+                #[cfg(test)]
                 self.watcher_stopped.store(true, Ordering::Release);
                 return;
             }
@@ -146,6 +150,7 @@ impl LiveSource {
             let result = tokio::select! {
                 result = probe => result.map_err(anyhow::Error::from).and_then(|r| r),
                 () = self.stop_signal.notified() => {
+                    #[cfg(test)]
                     self.watcher_stopped.store(true, Ordering::Release);
                     return;
                 }

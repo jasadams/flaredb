@@ -27,40 +27,6 @@ use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
 
-/// Name of the file in a table's local directory that names the Iceberg table
-/// generation its index state belongs to.
-pub const TABLE_UUID_FILENAME: &str = ".flaredb-table-uuid";
-
-/// Record `table_uuid` in a table's local directory.
-///
-/// The write is atomic so a startup sweep never reads half a UUID and mistakes
-/// current local state for a dropped generation's leftovers.
-///
-/// # Errors
-/// The directory cannot be created or the file cannot be written.
-pub fn record_table_uuid(table_dir: &Path, table_uuid: &str) -> Result<()> {
-    std::fs::create_dir_all(table_dir)
-        .with_context(|| format!("create table directory '{}'", table_dir.display()))?;
-    crate::durable_file::write_file_atomically(
-        &table_dir.join(TABLE_UUID_FILENAME),
-        table_uuid.as_bytes(),
-    )
-    .with_context(|| format!("record table generation in '{}'", table_dir.display()))
-}
-
-/// The Iceberg table generation recorded in a local table directory, if any.
-///
-/// # Errors
-/// The marker exists but cannot be read.
-pub fn read_table_uuid(table_dir: &Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(table_dir.join(TABLE_UUID_FILENAME)) {
-        Ok(table_uuid) => Ok(Some(table_uuid)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error)
-            .with_context(|| format!("read table generation of '{}'", table_dir.display())),
-    }
-}
-
 /// The process state the startup step fills or invalidates.
 #[derive(Debug, Clone, Copy)]
 pub struct RecoveryTargets<'a> {
@@ -89,10 +55,20 @@ pub struct TableRecoveryFailure {
 /// against.
 struct TableInputs {
     upsert: Option<UpsertConfig>,
-    uuid: String,
 }
 
-/// Make the in-memory catalog hold exactly the tables Iceberg holds.
+/// The complete Iceberg table listing and the tables whose definitions could
+/// not be installed.
+#[derive(Debug)]
+pub struct CatalogLoad {
+    /// Every table the Iceberg catalog listed. The listing succeeded completely;
+    /// a table here keeps its local state even when its definition failed.
+    pub iceberg_tables: Vec<String>,
+    pub failures: Vec<TableRecoveryFailure>,
+}
+
+/// Make the in-memory catalog hold exactly the tables Iceberg holds, returning
+/// the complete listing for startup's local-state sweep.
 ///
 /// Each table gets the schema and settings its Iceberg table declares. A table
 /// the catalog holds that Iceberg does not is dropped from memory, one line each
@@ -101,14 +77,14 @@ struct TableInputs {
 ///
 /// # Errors
 /// Iceberg cannot be listed or the catalog lock is poisoned.
-pub async fn load_catalog_from_iceberg(
+pub async fn load_catalog_from_iceberg_with_listing(
     catalog: &RwLock<Catalog>,
     sink: &IcebergSink,
-) -> Result<Vec<TableRecoveryFailure>> {
-    let names = sink.list_owned_tables().await?;
+) -> Result<CatalogLoad> {
+    let iceberg_tables = sink.list_owned_tables().await?;
     let mut failures = Vec::new();
     let mut installed = HashSet::new();
-    for name in &names {
+    for name in &iceberg_tables {
         let loaded = async {
             let (schema, settings, uuid) = sink.table_definition_with_uuid(name).await?;
             catalog
@@ -127,7 +103,7 @@ pub async fn load_catalog_from_iceberg(
             }),
         }
     }
-    let held: HashSet<String> = names.into_iter().collect();
+    let held: HashSet<&String> = iceberg_tables.iter().collect();
     let removed = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
@@ -137,7 +113,24 @@ pub async fn load_catalog_from_iceberg(
             "Table '{name}' is in the catalog but not in Iceberg, so it is dropped from memory"
         );
     }
-    Ok(failures)
+    Ok(CatalogLoad {
+        iceberg_tables,
+        failures,
+    })
+}
+
+/// [`load_catalog_from_iceberg_with_listing`], returning only the definition
+/// failures.
+///
+/// # Errors
+/// As [`load_catalog_from_iceberg_with_listing`].
+pub async fn load_catalog_from_iceberg(
+    catalog: &RwLock<Catalog>,
+    sink: &IcebergSink,
+) -> Result<Vec<TableRecoveryFailure>> {
+    Ok(load_catalog_from_iceberg_with_listing(catalog, sink)
+        .await?
+        .failures)
 }
 
 /// Rebuild every table's committed state from Iceberg.
@@ -212,12 +205,6 @@ async fn recover_table(
     for segment in &segments {
         std::fs::create_dir_all(table_dir.join(&segment.id))?;
     }
-    if table_dir.exists() {
-        // The local state now belongs to this Iceberg generation. A startup
-        // sweep compares this marker so a reused table name never inherits the
-        // previous generation's sidecars.
-        record_table_uuid(&table_dir, &inputs.uuid)?;
-    }
 
     if let Some(upsert) = inputs.upsert.as_ref() {
         install_upsert_state(targets, table, upsert, committed.as_ref(), files).await?;
@@ -237,7 +224,6 @@ fn table_inputs(catalog: &Arc<RwLock<Catalog>>, table: &str) -> Result<TableInpu
     let metadata = catalog.get_table(table).context("recovery table missing")?;
     let inputs = TableInputs {
         upsert: metadata.upsert_config().cloned(),
-        uuid: metadata.table_uuid().to_owned(),
     };
     drop(catalog);
     Ok(inputs)

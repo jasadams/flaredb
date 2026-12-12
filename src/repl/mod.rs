@@ -44,6 +44,30 @@ impl ActiveIngestion {
         self.source.partition_count()
     }
 
+    /// Stop for a DROP: wait for every partition task to finish.
+    ///
+    /// A task that finished after reporting a persistence failure counts as
+    /// stopped, because its unsaved input belongs to the table being dropped. A
+    /// task that does not finish is an error, and every task is awaited even
+    /// when an earlier one fails.
+    ///
+    /// # Errors
+    /// A partition task did not finish before the drop deadline or the watcher
+    /// panicked.
+    pub async fn stop_for_drop(&mut self) -> anyhow::Result<()> {
+        self.source.request_shutdown();
+        if let Some(watcher) = self.watcher.take() {
+            watcher.await.context("ingestion watcher panicked")?;
+        }
+        self.source.release_pending()?;
+        let tasks = self.source.tasks()?;
+        rust_olap::ingestion::task::shutdown_tasks_for_drop(
+            &tasks,
+            rust_olap::ingestion::task::DROP_TASK_TIMEOUT,
+        )
+        .await
+    }
+
     /// Stop the watcher and every partition task, and wait for them to finish.
     ///
     /// # Errors
@@ -497,11 +521,23 @@ pub async fn drop_table_command(
     repl_state: &mut ReplState,
 ) -> Result<()> {
     let had_ingestion = repl_state.active_ingestions.contains_key(table_name);
+    // What a refused DROP puts back: the published provider (session and
+    // registry) and the partition mutable-segment list.
+    let provider_handle = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+    );
+    let mutable_segments = repl_state
+        .mutable_segments_registry
+        .read()
+        .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
+        .get(table_name)
+        .cloned();
     stop_ingestion_for_drop(table_name, repl_state).await?;
     // An ingestion-registered provider (OlapSchema override) must not keep the
     // dropped table planable after its catalog entry is gone. Keep it so a
     // refused DROP can put it back.
-    let provider = ctx
+    let session_provider = ctx
         .deregister_table(format!("public.{table_name}"))
         .with_context(|| format!("failed to deregister table '{table_name}' from the session"))?;
     let dropped = commands::table::handle_drop(
@@ -512,73 +548,207 @@ pub async fn drop_table_command(
         &repl_state.iceberg_sink,
         &repl_state.recovery,
         rust_olap::storage_drop::DropRegistries {
-            bitmaps: Some(&repl_state.bitmap_registry),
-            pk_index: Some(&repl_state.pk_index_registry),
-            table_providers: Some(&repl_state.table_provider_registry),
-            mutable_segments: Some(&repl_state.mutable_segments_registry),
-            health: Some(&repl_state.health_registry),
+            bitmaps: &repl_state.bitmap_registry,
+            pk_index: &repl_state.pk_index_registry,
+            table_providers: &repl_state.table_provider_registry,
+            mutable_segments: &repl_state.mutable_segments_registry,
+            health: &repl_state.health_registry,
         },
     )
     .await;
-    let refused = dropped.as_ref().err().is_some_and(|error| {
+    let refusal = dropped.as_ref().err().and_then(|error| {
         error
             .downcast_ref::<rust_olap::storage_drop::DropNotPublished>()
-            .is_some()
+            .map(ToString::to_string)
     });
-    if refused {
+    if let Some(refusal) = refusal {
         restore_after_refused_drop(
-            ctx,
-            catalog,
-            data_dir,
-            table_name,
-            provider,
-            had_ingestion,
+            RefusedDropRestore {
+                ctx,
+                catalog,
+                data_dir,
+                table_name,
+                session_provider,
+                provider_handle,
+                mutable_segments,
+                had_ingestion,
+                refusal: &refusal,
+            },
             repl_state,
-        )
-        .with_context(|| format!("DROP of '{table_name}' was refused"))?;
+        )?;
     }
     dropped
 }
 
-/// Put back what [`drop_table_command`] stopped before a refused Iceberg drop:
-/// the table's ingestion (from its Iceberg configuration, as a normal start
-/// would) or, when it was not ingesting, its previously published provider and
-/// validity snapshot.
-fn restore_after_refused_drop(
-    ctx: &SessionContext,
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    table_name: &str,
-    provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
+/// What [`restore_after_refused_drop`] puts back after a refused Iceberg drop.
+struct RefusedDropRestore<'a> {
+    ctx: &'a SessionContext,
+    catalog: &'a Arc<RwLock<Catalog>>,
+    data_dir: &'a Path,
+    table_name: &'a str,
+    session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
+    provider_handle:
+        Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
+    mutable_segments:
+        Option<Arc<RwLock<Vec<Arc<rust_olap::ingestion::mutable_segment::MutableSegment>>>>>,
     had_ingestion: bool,
+    /// The refusal, so a restart failure reports both causes.
+    refusal: &'a str,
+}
+
+/// Put back what [`drop_table_command`] stopped before a refused Iceberg drop.
+///
+/// An ingesting table restarts through the normal start path from its Iceberg
+/// configuration. When that start fails, its partial registrations are undone,
+/// the captured provider and mutable segments are restored in both the session
+/// and the registries, and the table is marked `Failed` with its error recorded
+/// exactly as a normal start failure does.
+fn restore_after_refused_drop(
+    restore: RefusedDropRestore<'_>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
+    let RefusedDropRestore {
+        ctx,
+        catalog,
+        data_dir,
+        table_name,
+        session_provider,
+        provider_handle,
+        mutable_segments,
+        had_ingestion,
+        refusal,
+    } = restore;
     if had_ingestion {
         let config = catalog
             .read()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
             .get_table(table_name)
             .and_then(|table| table.ingestion_config().cloned());
-        if let Some(config) = config {
-            match crate::recovery::start_ingestion_pipeline(
-                ctx, data_dir, catalog, repl_state, table_name, &config,
-            ) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    // Keep the table queryable even when its ingestion cannot
-                    // resume; the refusal is already an error the caller sees.
-                    if let Some(provider) = provider {
-                        ctx.register_table(format!("public.{table_name}"), provider)?;
-                    }
-                    return Err(error).context("restart the refused table's ingestion");
-                }
+        let Some(config) = config else {
+            restore_captured_provider(
+                ctx,
+                table_name,
+                session_provider,
+                provider_handle,
+                mutable_segments,
+                repl_state,
+            )?;
+            let inconsistency = anyhow::anyhow!(
+                "the table has no ingestion configuration to restart, though it was ingesting"
+            );
+            record_restart_failure(repl_state, table_name, &inconsistency)?;
+            return Err(anyhow::anyhow!(
+                "DROP of '{table_name}' was refused ({refusal}) and the table's ingestion could not be restarted: {inconsistency:#}"
+            ));
+        };
+        match crate::recovery::start_ingestion_pipeline(
+            ctx, data_dir, catalog, repl_state, table_name, &config,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(restart) => {
+                undo_partial_start(ctx, table_name, repl_state);
+                restore_captured_provider(
+                    ctx,
+                    table_name,
+                    session_provider,
+                    provider_handle,
+                    mutable_segments,
+                    repl_state,
+                )?;
+                record_restart_failure(repl_state, table_name, &restart)?;
+                return Err(anyhow::anyhow!(
+                    "DROP of '{table_name}' was refused ({refusal}) and restarting its ingestion failed ({restart:#})"
+                ));
             }
         }
     }
-    if let Some(provider) = provider {
+    restore_captured_provider(
+        ctx,
+        table_name,
+        session_provider,
+        provider_handle,
+        mutable_segments,
+        repl_state,
+    )
+}
+
+/// Remove what a failed restart registered, so the captured pre-drop provider
+/// and segments are the only ones left.
+fn undo_partial_start(ctx: &SessionContext, table_name: &str, repl_state: &mut ReplState) {
+    if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
+        eprintln!("Warning: failed to deregister '{table_name}' after a failed restart: {error}");
+    }
+    if let Err(error) = rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+    ) {
+        eprintln!("Warning: failed to deregister '{table_name}' after a failed restart: {error}");
+    }
+    match repl_state.mutable_segments_registry.write() {
+        Ok(mut registry) => {
+            registry.remove(table_name);
+        }
+        Err(error) => {
+            eprintln!(
+                "Warning: mutable segments registry poisoned after a failed restart: {error}"
+            );
+        }
+    }
+    repl_state.active_ingestions.remove(table_name);
+}
+
+/// Re-register the captured provider and mutable-segment list in the session and
+/// the registries, so they agree with what queries and the planner see.
+fn restore_captured_provider(
+    ctx: &SessionContext,
+    table_name: &str,
+    session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
+    provider_handle: Option<
+        Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>,
+    >,
+    mutable_segments: Option<
+        Arc<RwLock<Vec<Arc<rust_olap::ingestion::mutable_segment::MutableSegment>>>>,
+    >,
+    repl_state: &ReplState,
+) -> Result<()> {
+    if let Some(provider) = provider_handle {
+        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+            &repl_state.table_provider_registry,
+            table_name,
+            Arc::clone(&provider),
+        )?;
+        ctx.register_table(
+            format!("public.{table_name}"),
+            provider as Arc<dyn datafusion::catalog::TableProvider>,
+        )?;
+    } else if let Some(provider) = session_provider {
         ctx.register_table(format!("public.{table_name}"), provider)?;
     }
+    if let Some(segments) = mutable_segments {
+        repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
+            .insert(table_name.to_owned(), segments);
+    }
     Ok(())
+}
+
+/// Record a failed restart the way a normal start failure is recorded: the
+/// recovery mark says `Failed` and the ingestion health entry carries the cause.
+fn record_restart_failure(
+    repl_state: &ReplState,
+    table_name: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    if let Err(mark) = rust_olap::health::mark(
+        &repl_state.recovery,
+        table_name,
+        rust_olap::health::RecoveryStatus::Failed,
+    ) {
+        eprintln!("Warning: failed to mark '{table_name}' failed: {mark}");
+    }
+    crate::recovery::record_ingestion_failure(&repl_state.health_registry, table_name, error)
 }
 
 /// Stop and join the table's ingestion, if it has one. The table's entry stays
@@ -589,7 +759,7 @@ async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) -
     let Some(mut active) = repl_state.active_ingestions.remove(table_name) else {
         return Ok(());
     };
-    if let Err(error) = active.stop().await {
+    if let Err(error) = active.stop_for_drop().await {
         repl_state
             .active_ingestions
             .insert(table_name.to_owned(), active);

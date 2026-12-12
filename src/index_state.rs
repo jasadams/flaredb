@@ -96,6 +96,11 @@ pub struct IndexRecord {
     pub parquet_location: String,
     /// Row count of that file.
     pub row_count: usize,
+    /// The Iceberg UUID of the table generation that wrote this record. Startup
+    /// deletes a table directory whose records name a generation other than the
+    /// current table's, so a reused name never inherits dropped sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_uuid: Option<String>,
     #[serde(flatten)]
     pub indexes: SegmentIndexes,
 }
@@ -141,6 +146,7 @@ mod tests {
         IndexRecord {
             parquet_location: "file:///w/data.parquet".to_owned(),
             row_count: 7,
+            table_uuid: Some("table-generation".to_owned()),
             indexes: SegmentIndexes {
                 star_tree: Some(IndexState::built_now("abc".to_owned(), Some(42))),
                 inverted: Some(IndexState::built_now("def".to_owned(), None)),
