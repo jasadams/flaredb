@@ -199,6 +199,12 @@ impl IcebergScanProvider {
     pub const fn snapshot_id(&self) -> Option<SnapshotId> {
         self.snapshot_id
     }
+
+    /// The loaded table this provider pinned when the statement resolved it.
+    #[must_use]
+    pub const fn table(&self) -> &Arc<iceberg::table::Table> {
+        &self.table
+    }
 }
 
 #[async_trait::async_trait]

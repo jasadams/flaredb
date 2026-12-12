@@ -262,6 +262,42 @@ pub type MutableSegmentsRegistry =
 ///
 /// This node carries no filesystem paths or segment directories — the
 /// physical planner resolves those from the catalog at planning time.
+/// A foreign Iceberg table pinned when the statement resolved it. Physical
+/// planning and execution use exactly this table and snapshot, never a catalog
+/// load or a TTL-cached "current" snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct ForeignPinnedTable {
+    pub(crate) table: Arc<iceberg::table::Table>,
+    pub(crate) snapshot_id: i64,
+}
+
+/// The one table view a statement resolved.
+#[derive(Debug, Clone)]
+pub(crate) enum SegmentCapture {
+    /// Our owned native table snapshot.
+    Native(Arc<crate::table_snapshot::TableSnapshot>),
+    /// A foreign table pinned by our Iceberg scan provider.
+    Foreign(Arc<ForeignPinnedTable>),
+}
+
+impl SegmentCapture {
+    #[must_use]
+    pub(crate) const fn native(&self) -> Option<&Arc<crate::table_snapshot::TableSnapshot>> {
+        match self {
+            Self::Native(snapshot) => Some(snapshot),
+            Self::Foreign(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn foreign(&self) -> Option<&Arc<ForeignPinnedTable>> {
+        match self {
+            Self::Foreign(pinned) => Some(pinned),
+            Self::Native(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SegmentQueryNode {
     table_ref: datafusion::common::TableReference,
@@ -271,7 +307,7 @@ pub(crate) struct SegmentQueryNode {
     /// extension planner builds its segments from this same capture, so a
     /// writer publication cannot give the logical and physical sides different
     /// snapshots and there is no second capture at physical planning.
-    capture: Arc<crate::table_snapshot::TableSnapshot>,
+    capture: SegmentCapture,
 }
 
 impl PartialEq for SegmentQueryNode {
@@ -303,13 +339,29 @@ impl SegmentQueryNode {
             table_ref,
             request,
             schema,
-            capture,
+            capture: SegmentCapture::Native(capture),
+        }
+    }
+
+    /// Create a foreign node from the table and snapshot the scan provider
+    /// pinned at resolution.
+    pub(crate) const fn new_foreign(
+        table_ref: datafusion::common::TableReference,
+        request: AggregationRequest,
+        schema: DFSchemaRef,
+        capture: Arc<ForeignPinnedTable>,
+    ) -> Self {
+        Self {
+            table_ref,
+            request,
+            schema,
+            capture: SegmentCapture::Foreign(capture),
         }
     }
 
     /// The table view captured when this statement resolved the table.
     #[must_use]
-    pub(crate) const fn capture(&self) -> &Arc<crate::table_snapshot::TableSnapshot> {
+    pub(crate) const fn capture(&self) -> &SegmentCapture {
         &self.capture
     }
 
@@ -1820,7 +1872,11 @@ impl SegmentQueryPlanner {
         &self,
         node: &SegmentQueryNode,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        let snapshot = node.capture();
+        let Some(snapshot) = node.capture().native() else {
+            return Err(DataFusionError::Plan(
+                "owned segment planning received a foreign capture".to_owned(),
+            ));
+        };
         let inputs = self.owned_query_inputs(node.table_name(), snapshot)?;
         // One capture per statement: the node carries the view the provider
         // resolved (OlapSchema::table), so both scans of a self-join and the
@@ -2044,14 +2100,35 @@ impl SegmentQueryPlanner {
         if let Some(source) = self.iceberg_segment_source.as_ref()
             && let Some(foreign) = foreign_iceberg_ref(source, query_node.table_ref())
         {
-            // The source loads the table once and resolves every servable
-            // segment against that one snapshot.
-            let segments = source.segments_for(&foreign).await.map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "failed to resolve Iceberg star-tree segments for '{}': {e:#}",
-                    foreign.qualified()
-                ))
-            })?;
+            let Some(pinned) = query_node.capture().foreign() else {
+                return Ok(None);
+            };
+            // The optimizer only rewrites when a Ready artifact is bound to this
+            // exact snapshot. Resolve from the table and snapshot the provider
+            // pinned at resolution; never load the catalog or re-read "current".
+            let mut segments = source
+                .segments_for_snapshot(
+                    &foreign,
+                    pinned.snapshot_id,
+                    Some(Arc::clone(&pinned.table)),
+                )
+                .await
+                .map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "failed to resolve Iceberg star-tree segments for '{}': {e:#}",
+                        foreign.qualified()
+                    ))
+                })?;
+            if segments.is_empty() {
+                // An artifact removed between rewrite and planning must not turn
+                // the statement into an empty aggregate: serve the same pinned
+                // snapshot with the raw Iceberg scan instead.
+                segments = vec![Arc::new(crate::iceberg_startree::IcebergScanSegment::new(
+                    crate::index_catalog::SnapshotId(pinned.snapshot_id),
+                    Arc::from(foreign.qualified().as_str()),
+                    Arc::clone(&pinned.table),
+                )) as Arc<dyn Segment>];
+            }
             let exec = build_local_segment_exec(
                 foreign.qualified(),
                 segments,
