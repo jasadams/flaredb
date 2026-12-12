@@ -9,8 +9,8 @@
 //!    step; a crash before it leaves the table intact.
 //! 3. The table's local directory (index sidecars and any other local state) is
 //!    deleted. A crash between steps 2 and 3 leaves the directory behind;
-//!    startup deletes every local table directory the recovered catalog does not
-//!    contain.
+//!    startup deletes every local table directory Iceberg does not hold, or one
+//!    whose recorded generation differs from the current table's.
 //!
 //! The catalog's `drop_table` removes the table's pointer only: the data and
 //! metadata files of the dropped table stay in the warehouse for both the file

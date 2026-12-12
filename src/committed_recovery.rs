@@ -27,6 +27,40 @@ use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
 
+/// Name of the file in a table's local directory that names the Iceberg table
+/// generation its index state belongs to.
+pub const TABLE_UUID_FILENAME: &str = ".flaredb-table-uuid";
+
+/// Record `table_uuid` in a table's local directory.
+///
+/// The write is atomic so a startup sweep never reads half a UUID and mistakes
+/// current local state for a dropped generation's leftovers.
+///
+/// # Errors
+/// The directory cannot be created or the file cannot be written.
+pub fn record_table_uuid(table_dir: &Path, table_uuid: &str) -> Result<()> {
+    std::fs::create_dir_all(table_dir)
+        .with_context(|| format!("create table directory '{}'", table_dir.display()))?;
+    crate::durable_file::write_file_atomically(
+        &table_dir.join(TABLE_UUID_FILENAME),
+        table_uuid.as_bytes(),
+    )
+    .with_context(|| format!("record table generation in '{}'", table_dir.display()))
+}
+
+/// The Iceberg table generation recorded in a local table directory, if any.
+///
+/// # Errors
+/// The marker exists but cannot be read.
+pub fn read_table_uuid(table_dir: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(table_dir.join(TABLE_UUID_FILENAME)) {
+        Ok(table_uuid) => Ok(Some(table_uuid)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("read table generation of '{}'", table_dir.display())),
+    }
+}
+
 /// The process state the startup step fills or invalidates.
 #[derive(Debug, Clone, Copy)]
 pub struct RecoveryTargets<'a> {
@@ -55,6 +89,7 @@ pub struct TableRecoveryFailure {
 /// against.
 struct TableInputs {
     upsert: Option<UpsertConfig>,
+    uuid: String,
 }
 
 /// Make the in-memory catalog hold exactly the tables Iceberg holds.
@@ -177,6 +212,12 @@ async fn recover_table(
     for segment in &segments {
         std::fs::create_dir_all(table_dir.join(&segment.id))?;
     }
+    if table_dir.exists() {
+        // The local state now belongs to this Iceberg generation. A startup
+        // sweep compares this marker so a reused table name never inherits the
+        // previous generation's sidecars.
+        record_table_uuid(&table_dir, &inputs.uuid)?;
+    }
 
     if let Some(upsert) = inputs.upsert.as_ref() {
         install_upsert_state(targets, table, upsert, committed.as_ref(), files).await?;
@@ -196,6 +237,7 @@ fn table_inputs(catalog: &Arc<RwLock<Catalog>>, table: &str) -> Result<TableInpu
     let metadata = catalog.get_table(table).context("recovery table missing")?;
     let inputs = TableInputs {
         upsert: metadata.upsert_config().cloned(),
+        uuid: metadata.table_uuid().to_owned(),
     };
     drop(catalog);
     Ok(inputs)

@@ -241,21 +241,32 @@ pub async fn prepare_committed_state(
         )?;
         record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
     }
-    recover_committed_tables(data_dir, catalog, repl_state).await?;
-    remove_local_tables_absent_from_catalog(data_dir, catalog)
+    // A complete Iceberg listing is the authority for which local directories
+    // belong to a table that exists. A failed listing aborts startup here,
+    // before any local state is removed.
+    let iceberg_tables = repl_state.iceberg_sink.list_owned_tables().await?;
+    remove_local_tables_absent_from_iceberg(data_dir, catalog, &iceberg_tables)?;
+    recover_committed_tables(data_dir, catalog, repl_state).await
 }
 
-/// Delete every local table directory whose table is not in the recovered
-/// catalog.
+/// Delete local table directories that belong to no table that exists, and
+/// directories still bound to a dropped generation of a reused table name.
 ///
 /// A DROP deletes the Iceberg table first (the durable step) and then the local
-/// table directory. A crash between the two leaves the directory behind; the
-/// recovered catalog no longer holds the table, so the directory is garbage and
-/// is removed here. A directory that still belongs to a catalog table is never
-/// touched: its index sidecars are rebuilt or reused by committed recovery.
-fn remove_local_tables_absent_from_catalog(
+/// table directory. A crash between the two leaves the directory behind; a
+/// table of that name no longer exists, or its Iceberg UUID differs from the
+/// one the directory records, so the directory is garbage and is removed here.
+///
+/// A directory is kept when its name is in the complete Iceberg listing (even
+/// if its definition could not be installed and it is not in the catalog) or in
+/// the recovered catalog (an `Unavailable` table). A directory with no recorded
+/// UUID cannot be proven stale and is kept; committed recovery writes the
+/// marker and retires any index binding that no longer matches its committed
+/// file.
+fn remove_local_tables_absent_from_iceberg(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
+    iceberg_tables: &[String],
 ) -> Result<()> {
     let tables_dir = data_dir.join("tables");
     let entries = match std::fs::read_dir(&tables_dir) {
@@ -267,30 +278,59 @@ fn remove_local_tables_absent_from_catalog(
             });
         }
     };
-    let known: std::collections::HashSet<String> = catalog
-        .read()
-        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-        .list_tables()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let catalog_tables: std::collections::HashMap<String, String> = {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        catalog
+            .list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                catalog
+                    .get_table(name)
+                    .map(|table| (name.to_owned(), table.table_uuid().to_owned()))
+            })
+            .collect()
+    };
+    let iceberg_tables: std::collections::HashSet<&str> =
+        iceberg_tables.iter().map(String::as_str).collect();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if known.contains(&name) {
-            continue;
-        }
         let path = entry.path();
-        std::fs::remove_dir_all(&path).with_context(|| {
-            format!(
-                "delete local directory '{}' of a table the catalog does not hold",
-                path.display()
-            )
-        })?;
-        eprintln!("Deleted local state of '{name}': the recovered catalog does not hold the table");
+        let Some(current_uuid) = catalog_tables.get(&name) else {
+            if iceberg_tables.contains(name.as_str()) {
+                // Iceberg holds the table but its definition could not be
+                // installed: keep its local state rather than delete a live
+                // table's directory.
+                continue;
+            }
+            std::fs::remove_dir_all(&path).with_context(|| {
+                format!(
+                    "delete local directory '{}' of a table Iceberg does not hold",
+                    path.display()
+                )
+            })?;
+            eprintln!("Deleted local state of '{name}': Iceberg does not hold the table");
+            continue;
+        };
+        let Some(recorded_uuid) = rust_olap::committed_recovery::read_table_uuid(&path)? else {
+            // No generation recorded (state written before the marker existed):
+            // keep it and let committed recovery bind or retire it.
+            continue;
+        };
+        if recorded_uuid != *current_uuid {
+            std::fs::remove_dir_all(&path).with_context(|| {
+                format!(
+                    "delete local directory '{}' of a dropped table generation",
+                    path.display()
+                )
+            })?;
+            eprintln!("Deleted local state of '{name}': it belongs to a dropped table generation");
+        }
     }
     Ok(())
 }

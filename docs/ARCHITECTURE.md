@@ -269,8 +269,8 @@ when a `Ready` artifact exists for the current snapshot. Merge-on-read tables ar
 This is two catalogs of truth (Iceberg and `IcebergStarTreeRegistry`). Tables, their
 configuration, segments and resume offsets come from Iceberg at start; `DROP TABLE` is durable
 once the Iceberg table is dropped, then deletes the table's local directory. Startup deletes
-local table directories the recovered catalog does not hold, which finishes a DROP that crashed
-between those two steps.
+local table directories Iceberg does not hold (and directories recorded for a different
+generation of a reused table name), which finishes a DROP that crashed between those two steps.
 
 File lifetime for readers is a separate layer: query leases hold hardlinked generations of
 local files (`src/file_lifetime.rs`), and an owned retirement journal gates deletion

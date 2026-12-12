@@ -12,7 +12,7 @@ use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::{CatalogBuilder, NamespaceIdent, TableIdent};
+use iceberg::{Catalog as _, CatalogBuilder, NamespaceIdent, TableIdent};
 use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
@@ -81,6 +81,8 @@ struct Startup {
     _warehouse: tempfile::TempDir,
     schema: SchemaRef,
     sink: Arc<IcebergSink>,
+    /// The writable catalog behind the sink (the sink's `catalog()` is read-only).
+    backend: Arc<dyn iceberg::Catalog>,
     catalog: Arc<RwLock<Catalog>>,
     state: ReplState,
     context: SessionContext,
@@ -102,7 +104,8 @@ impl Startup {
             )
             .await
             .unwrap();
-        let sink = Arc::new(IcebergSink::with_catalog(Arc::new(memory), "recovery"));
+        let memory: Arc<dyn iceberg::Catalog> = Arc::new(memory);
+        let sink = Arc::new(IcebergSink::with_catalog(Arc::clone(&memory), "recovery"));
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let catalog = Arc::new(RwLock::new(Catalog::new(data.path())));
         for table in tables {
@@ -154,6 +157,7 @@ impl Startup {
             _warehouse: warehouse,
             schema,
             sink,
+            backend: memory,
             catalog,
             state,
             context: SessionContext::new(),
@@ -726,11 +730,11 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
     startup.shutdown().await;
 }
 
-/// FLA-240: a local table directory with no table in the recovered catalog is
-/// left over from a DROP that crashed between the Iceberg drop and the local
-/// delete; startup removes it and keeps the local state of catalog tables.
+/// FLA-240: a local table directory with no table in Iceberg is left over from a
+/// DROP that crashed between the Iceberg drop and the local delete; startup
+/// removes it and keeps the local state of catalog tables.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_deletes_local_table_directories_the_catalog_does_not_hold() {
+async fn startup_deletes_local_table_directories_iceberg_does_not_hold() {
     let startup = Startup::new("127.0.0.1:1", &["kept"]).await;
     let tables = startup.data.path().join("tables");
     std::fs::create_dir_all(tables.join("stray/segment")).unwrap();
@@ -747,6 +751,163 @@ async fn startup_deletes_local_table_directories_the_catalog_does_not_hold() {
     assert!(
         tables.join("kept/keep.txt").exists(),
         "a catalog table keeps its local state"
+    );
+}
+
+/// FLA-240: a local directory records the Iceberg UUID its index state belongs
+/// to. When a dropped table's name is reused, the leftover directory must not be
+/// treated as the new generation's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 20, vec![20]).await;
+    startup.recover_committed().await;
+    let table_dir = startup.data.path().join("tables").join("events");
+    assert!(
+        table_dir.exists(),
+        "committed recovery created the local segment directory"
+    );
+    let current_uuid = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+    assert_eq!(
+        rust_olap::committed_recovery::read_table_uuid(&table_dir).unwrap(),
+        Some(current_uuid.clone()),
+        "recovery records the generation the local state belongs to"
+    );
+
+    // A directory left by the dropped generation of a reused name.
+    std::fs::write(
+        table_dir.join(rust_olap::committed_recovery::TABLE_UUID_FILENAME),
+        "dropped-generation",
+    )
+    .unwrap();
+    std::fs::create_dir_all(table_dir.join("stale-segment")).unwrap();
+
+    // The restart.
+    *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
+    startup.recover_committed().await;
+
+    assert!(
+        !table_dir.join("stale-segment").exists(),
+        "a reused name must not inherit the dropped generation's index state"
+    );
+    assert_eq!(
+        rust_olap::committed_recovery::read_table_uuid(&table_dir).unwrap(),
+        Some(current_uuid),
+        "recovery records the current generation after the sweep"
+    );
+}
+
+/// FLA-240: a table that is in the catalog but whose committed state cannot be
+/// rebuilt is `Unavailable`; its local directory is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_that_fails_committed_recovery_keeps_its_local_directory() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 20, vec![20]).await;
+    startup.recover_committed().await;
+    let table_dir = startup.data.path().join("tables").join("events");
+    assert!(table_dir.exists());
+    startup.delete_committed_file("events").await;
+    std::fs::write(table_dir.join("kept-by-failed-recovery"), b"keep").unwrap();
+
+    startup.recover_committed().await;
+
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        Some(RecoveryStatus::Unavailable)
+    );
+    assert!(
+        table_dir.join("kept-by-failed-recovery").exists(),
+        "an Unavailable table's local directory is not swept"
+    );
+}
+
+/// FLA-240: the crash window between the Iceberg drop (the durable step) and the
+/// local delete. Startup finishes the DROP by deleting the directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_deletes_local_state_left_by_a_drop_that_crashed_before_the_local_delete() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    startup.commit("events", 0, 20, vec![20]).await;
+    startup.recover_committed().await;
+    let table_dir = startup.data.path().join("tables").join("events");
+    assert!(table_dir.exists());
+
+    // Step 2 of a DROP completed; step 3 did not.
+    startup
+        .backend
+        .drop_table(&TableIdent::new(
+            NamespaceIdent::new("recovery".to_owned()),
+            "events".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        table_dir.exists(),
+        "the crash left the local directory behind"
+    );
+
+    // The restart.
+    *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
+    startup.recover_committed().await;
+
+    assert!(
+        !table_dir.exists(),
+        "startup finishes a DROP that crashed before deleting the local directory"
+    );
+}
+
+/// FLA-240: a failed or partial Iceberg listing must never authorize a sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_does_not_sweep_when_the_iceberg_listing_fails() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
+    let file_sink = Arc::new(
+        IcebergSink::open_writer_warehouse(startup.data.path(), None, "flaredb", None)
+            .await
+            .unwrap(),
+    );
+    file_sink
+        .create_table(
+            &startup.catalog,
+            "events",
+            &startup.schema,
+            rust_olap::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap();
+    startup.sink = Arc::clone(&file_sink);
+    startup.state.iceberg_sink = file_sink;
+    let table_dir = startup.data.path().join("tables").join("events");
+    std::fs::create_dir_all(table_dir.join("keep")).unwrap();
+    std::fs::write(table_dir.join("keep/indexes.json"), b"{}").unwrap();
+
+    // Corrupt every table pointer so the Iceberg listing fails.
+    let pointers = startup.data.path().join("iceberg_catalog").join("tables");
+    let mut corrupted = 0;
+    for pointer in std::fs::read_dir(&pointers).unwrap() {
+        std::fs::write(pointer.unwrap().path(), b"not a catalog pointer").unwrap();
+        corrupted += 1;
+    }
+    assert!(corrupted > 0, "the fixture wrote a table pointer");
+
+    let error = crate::recovery::prepare_committed_state(
+        None,
+        None,
+        startup.data.path(),
+        &startup.catalog,
+        &startup.state,
+    )
+    .await;
+    assert!(error.is_err(), "a failed listing fails startup");
+    assert!(
+        table_dir.join("keep/indexes.json").exists(),
+        "a failed listing must not delete local state"
     );
 }
 
@@ -870,6 +1031,178 @@ async fn a_drop_stops_active_ingestion_and_releases_its_registrations() {
         !startup.data.path().join("tables/events").exists(),
         "the local table directory is deleted"
     );
+}
+
+/// FLA-240 default-run coverage: ingestion is active, an in-process writer
+/// seals through the production seal path, then DROP runs. DROP joins the
+/// ingestion source and fences the generation, so no later seal commits into
+/// the dropped Iceberg table and no task is left running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_stops_active_ingestion_and_fences_later_seals() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let config = IngestionConfig::new(
+        "127.0.0.1:1".to_owned(),
+        TOPIC.to_owned(),
+        "events".to_owned(),
+        "drop-race".to_owned(),
+    );
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap();
+    let native_uuid = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let sink = Arc::clone(&startup.sink);
+        let catalog = Arc::clone(&startup.catalog);
+        let schema = Arc::clone(&startup.schema);
+        let data_dir = startup.data.path().to_path_buf();
+        let stop = Arc::clone(&stop);
+        async move {
+            let mut seals = 0_i64;
+            while !stop.load(Ordering::SeqCst) {
+                let Some(uuid) = catalog
+                    .read()
+                    .unwrap()
+                    .get_table("events")
+                    .map(|table| table.table_uuid().to_owned())
+                else {
+                    break;
+                };
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![seals]))],
+                )
+                .unwrap();
+                let watermark =
+                    rust_olap::iceberg_sink::OffsetWatermark::new(TOPIC, vec![(0, seals)]);
+                let sealed = rust_olap::ingestion::flush::seal_segment(
+                    &sink,
+                    rust_olap::ingestion::flush::SealInput {
+                        batches: vec![batch],
+                        table_name: "events",
+                        data_dir: &data_dir,
+                        schema: Arc::clone(&schema),
+                        indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+                        segment_id: rust_olap::ingestion::flush::streaming_segment_id(
+                            "events", 0, seals,
+                        ),
+                        watermark: &watermark,
+                        native_uuid: Some(&uuid),
+                        write_config: SegmentWriteConfig::default(),
+                    },
+                )
+                .await;
+                if let Ok(Some(segment)) = sealed {
+                    let _ = catalog.write().unwrap().add_segment("events", segment);
+                }
+                seals += 1;
+                tokio::task::yield_now().await;
+            }
+            seals
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let count = startup
+                .catalog
+                .read()
+                .unwrap()
+                .get_table("events")
+                .map_or(0, |table| table.segments().len());
+            if count > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the in-process writer seals at least one segment");
+
+    // Stop the in-process writer first, as `stop_ingestion_for_drop` joins a
+    // real partition task before the local directory is removed.
+    stop.store(true, Ordering::SeqCst);
+    let seals = writer.await.unwrap();
+    assert!(seals > 0, "the writer sealed into the live table");
+
+    crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        startup.state.active_ingestions.get("events").is_none(),
+        "DROP joined the ingestion source"
+    );
+    assert!(
+        startup.state.ingestion_runtime.is_none(),
+        "DROP shut down the ingestion runtime"
+    );
+    assert!(
+        startup
+            .state
+            .table_provider_registry
+            .read()
+            .unwrap()
+            .get("events")
+            .is_none()
+    );
+    assert!(!startup.data.path().join("tables/events").exists());
+    assert!(
+        !startup
+            .sink
+            .catalog()
+            .table_exists(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                "events".to_owned()
+            ))
+            .await
+            .unwrap()
+    );
+
+    // A seal of the dropped generation cannot recreate the table.
+    let watermark = rust_olap::iceberg_sink::OffsetWatermark::new(TOPIC, vec![(0, 99)]);
+    let error = rust_olap::ingestion::flush::seal_segment(
+        &startup.sink,
+        rust_olap::ingestion::flush::SealInput {
+            batches: vec![startup.batch(vec![9])],
+            table_name: "events",
+            data_dir: startup.data.path(),
+            schema: Arc::clone(&startup.schema),
+            indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+            segment_id: "events__p0__o99".to_owned(),
+            watermark: &watermark,
+            native_uuid: Some(&native_uuid),
+            write_config: SegmentWriteConfig::default(),
+        },
+    )
+    .await
+    .expect_err("the dropped generation cannot seal");
+    assert!(
+        format!("{error:#}").contains("generation has been dropped"),
+        "no seal recreated the dropped table: {error:#}"
+    );
+    assert!(!startup.data.path().join("tables/events").exists());
 }
 
 /// A table that `--load-tables` registered on an earlier start and whose commits

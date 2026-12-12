@@ -337,6 +337,36 @@ mod drop_tests {
         Ok(())
     }
 
+    /// `.load t`, `.drop t`, `.load t` in one session: the dropped generation is
+    /// fenced and the table the second load creates has a generation of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_loads_after_a_drop_of_the_same_name_in_one_session() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (catalog, sink) = fixture(root.path()).await?;
+        let csv = root.path().join("rows.csv");
+        std::fs::write(&csv, "id\n7\n")?;
+        let registries = rust_olap::file_load::LoadRegistries::default();
+        let load = || {
+            rust_olap::file_load::load_file(&catalog, root.path(), &csv, "t", &sink, &registries)
+        };
+
+        drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
+        assert_eq!(load().await?, 1);
+        drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
+        assert_eq!(load().await?, 1, "the same name loads again after a drop");
+        assert_eq!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("t")
+                .unwrap()
+                .segments()
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
     fn write_local_segment(
         dir: &Path,
         schema: &Arc<Schema>,
