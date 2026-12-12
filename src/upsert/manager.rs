@@ -404,9 +404,13 @@ impl PartitionUpsertManager {
         segment_id: &str,
         staged: HashMap<u64, RecordLocation>,
     ) {
+        #[cfg(test)]
         let mut visited = 0_u64;
         self.pk_index.retain(|_, loc| {
-            visited += 1;
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
             !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
         });
         #[cfg(test)]

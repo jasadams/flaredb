@@ -280,7 +280,6 @@ impl CatalogCapture {
     ///
     /// Call this after the catalog guard is released: constructing a segment
     /// opens its index directory, reads the generation and parses its footer.
-    ///
     #[must_use]
     pub fn into_snapshot(self) -> TableSnapshot {
         let schema = Arc::clone(&self.schema);
