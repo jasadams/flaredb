@@ -80,16 +80,6 @@ pub struct RawParquetScan {
 /// `read_raw` may decline by returning `None`; Iceberg then builds its original
 /// configured stream. Hooks do not replace Iceberg's schema transformer.
 pub trait ParquetReadHooks: Debug + Send + Sync {
-    /// Admit immutable data/delete tasks before exposing a physical scan plan.
-    /// Guards stay with the prepared plan and every resulting stream.
-    fn admit_tasks<'a>(
-        &'a self,
-        _tasks: &'a [FileScanTask],
-        _file_io: &'a FileIO,
-    ) -> BoxFuture<'a, Result<Vec<Arc<dyn ScanLease>>>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
     /// Wrap the configured range reader before footer loading, including delete files.
     fn wrap_reader(
         &self,
@@ -118,10 +108,6 @@ pub trait ParquetReadHooks: Debug + Send + Sync {
         Box::pin(async { Ok(None) })
     }
 }
-
-/// Opaque storage ownership retained by an admitted scan.
-pub trait ScanLease: Debug + Send + Sync {}
-impl<T: Debug + Send + Sync> ScanLease for T {}
 
 impl Debug for ParquetReadContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -593,20 +593,10 @@ impl CachedScan {
             let path = std::path::PathBuf::from(format!("/{}", file.object_meta.location));
             let metadata = tokio::fs::metadata(&path).await?;
             file.object_meta.size = metadata.len();
-            // Canonicalization prevents aliases from retaining duplicate data.
+            // Canonicalization prevents aliases from retaining duplicate data;
+            // the canonical path is also the invalidation identity because the
+            // committed file is immutable and never replaced in place.
             let canonical = tokio::fs::canonicalize(&path).await?;
-            // Invalidation follows the original storage location, while the
-            // cache key below remains bound to the leased immutable generation.
-            let lookup_path = canonical.clone();
-            let location = tokio::task::spawn_blocking(move || {
-                crate::file_lifetime::original_location(&lookup_path)
-            })
-            .await
-            .map_err(|error| DataFusionError::External(error.into()))?
-            .map_err(|error| DataFusionError::External(error.into()))?
-            .unwrap_or_else(|| canonical.clone())
-            .to_string_lossy()
-            .into_owned();
             (
                 format!(
                     "local|{}|{}|{:?}",
@@ -614,7 +604,7 @@ impl CachedScan {
                     metadata.len(),
                     metadata.modified()?
                 ),
-                location,
+                canonical.to_string_lossy().into_owned(),
             )
         } else {
             // Catalog metadata lacks ETags and can retain an outdated size.

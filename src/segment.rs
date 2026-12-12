@@ -21,7 +21,6 @@ use crate::catalog::BloomFilterColumnConfig;
 use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
-use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
 /// Build `WriterProperties` with bloom filter settings for the given columns.
 ///
@@ -225,6 +224,7 @@ pub fn build_star_tree_from_batches(
     raw_batches: Vec<datafusion::arrow::array::RecordBatch>,
     config: &StarTreeConfig,
     transforms: Option<&[TransformConfig]>,
+    file_name: &str,
 ) -> Result<u64> {
     if raw_batches.is_empty() {
         // Empty segment — nothing to index.
@@ -267,8 +267,8 @@ pub fn build_star_tree_from_batches(
     })?;
 
     // Write atomically: write to a temporary file, then rename to the final path.
-    let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-    let tmp_path = segment_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+    let idx_path = segment_dir.join(file_name);
+    let tmp_path = segment_dir.join(format!("{file_name}.tmp"));
 
     index
         .write_to(&tmp_path)
@@ -416,9 +416,10 @@ mod tests {
         let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
         // Before: no star-tree index.
+        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, 1);
         assert!(
-            !segment_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
-            "startree.idx should not exist before build"
+            !segment_dir.join(&filename).exists(),
+            "no star-tree index should exist before build"
         );
 
         let config = StarTreeConfig {
@@ -435,12 +436,16 @@ mod tests {
             read_sealed_batches(&metadata),
             &config,
             None,
+            &filename,
         )
         .expect("build_star_tree_from_batches should succeed");
 
         // After: star-tree index exists and is non-empty.
-        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        assert!(idx_path.exists(), "startree.idx should exist after build");
+        let idx_path = segment_dir.join(&filename);
+        assert!(
+            idx_path.exists(),
+            "the recorded index should exist after build"
+        );
         assert!(index_size > 0, "returned index size should be non-zero");
         assert_eq!(
             std::fs::metadata(&idx_path).unwrap().len(),
@@ -485,24 +490,26 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
+        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, 2);
         let index_size = build_star_tree_from_batches(
             &segment_dir,
             read_sealed_batches(&metadata),
             &config,
             None,
+            &filename,
         )
         .expect("build_star_tree_from_batches should succeed");
 
         // The temporary file must not remain after a successful build.
-        let tmp_path = segment_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+        let tmp_path = segment_dir.join(format!("{filename}.tmp"));
         assert!(
             !tmp_path.exists(),
-            "startree.idx.tmp should not remain after successful build"
+            "no temporary index file should remain after a successful build"
         );
 
         // The final index file must exist.
-        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        assert!(idx_path.exists(), "startree.idx should exist after build");
+        let idx_path = segment_dir.join(&filename);
+        assert!(idx_path.exists(), "the index should exist after build");
 
         // The returned size must match the actual file size on disk.
         let actual_size = std::fs::metadata(&idx_path)

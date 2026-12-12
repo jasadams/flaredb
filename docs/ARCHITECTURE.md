@@ -117,9 +117,9 @@ and described in the catalog by a config hash so a config change triggers a rebu
 
 | Index | Code | File | Used for |
 |---|---|---|---|
-| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version 6 in `format.rs` (`VERSION`); an older file fails to load with an error naming both versions. |
-| Inverted | `src/inverted_index.rs` | `inverted.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
-| Range | `src/range_bitmap.rs` | `range_{column}.idx` (one per column) | Bit-sliced index for range predicates. |
+| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version 6 in `format.rs` (`VERSION`); an older file fails to load with an error naming both versions. |
+| Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
+| Range | `src/range_bitmap.rs` | `range_{column}.{generation}.idx` (one per column) | Bit-sliced index for range predicates. |
 | Bloom | `src/bloom_filter.rs` | inside the segment's Iceberg data file | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
 
 Where they are built:
@@ -235,11 +235,18 @@ Two mechanisms record sealed segments, and one small local file records what was
   `src/index_state.rs`): the only local state. It names the committed data file the indexes were
   built over, the Iceberg UUID of the table generation that wrote it (so startup can delete a
   dropped generation's directory when a name is reused) and, per index kind (star-tree,
-  inverted, range), the config hash, size and build time. It is written atomically by whatever
-  builds an index (the seal and the background indexer, through `Catalog::set_segment_index`)
-  and read at start. It is a cache of the index
+  inverted, range), the config hash, size, build time, build generation and the index file
+  names. Every build names its sidecars `startree.{generation}.idx`,
+  `inverted.{generation}.idx` and `range_{column}.{generation}.idx`; a rebuild publishes a new
+  generation instead of replacing a file a running query may have resolved. The record is
+  written atomically by whatever builds an index (the seal and the background indexer, through
+  `Catalog::set_segment_index`) and read at start; startup removes the index files an existing
+  record does not reference (they are superseded generations or partial files). It is a cache
+  of the index
   files beside it: when it is missing or does not describe the committed file, the segment's
-  indexes are rebuilt from Iceberg data. The segment list itself is never stored locally: a
+  indexes are rebuilt from Iceberg data. A record written by an older server carries an older
+  format version and is rebuilt under generation names; an unreadable record is retired like a
+  missing one. The segment list itself is never stored locally: a
   segment's data is the Iceberg data file named by `parquet_location`.
 - **Iceberg sink** (`src/iceberg_sink.rs`, always present in a writer): each seal is a
   `fast_append` commit to an owned Iceberg table, stamped with the Kafka offset watermark and
@@ -274,14 +281,17 @@ once the Iceberg table is dropped, then deletes the table's local directory. Sta
 local table directories Iceberg does not hold, and directories whose `indexes.json` records name
 a different Iceberg UUID than the current table of that name; this finishes a DROP that crashed
 between those two steps. Startup also deletes the local `reader-retirement/` and
-`reader-pending-drops/` directories left by older writers, which nothing reads any more.
+`reader-pending-drops/` directories left by older writers, which nothing reads any more, and
+any `.index-builds/` staging directory a rebuild killed before its rename left behind.
 
-File lifetime for readers is still a separate layer: query leases hold hardlinked generations
-of local files (`src/file_lifetime.rs`), and read deadlines come from `src/read_lifetime.rs`
-and `src/managed_query.rs`. The retirement journal and FlareDB's own exact-id snapshot expiry
-are gone ([Phase 3](plans/2026-12-05-back-to-basics-design.md#phase-3-replace-the-october-machinery));
-FLA-242 and FLA-243 replace the leases and deadlines with DataFusion cancellation and Iceberg
-snapshot pinning. Nothing in production expires an Iceberg snapshot or deletes a committed
+File lifetime for readers is now Iceberg's own immutability: a committed data file is never
+rewritten or deleted, and an index rebuild writes a new generation under a new name recorded
+in the segment's `indexes.json` instead of replacing a file a running query may have
+resolved. The superseded index files are removed at startup, when no query can be running.
+Read deadlines still come from `src/read_lifetime.rs` and `src/managed_query.rs`;
+[Phase 3](plans/2026-12-05-back-to-basics-design.md#phase-3-replace-the-october-machinery)
+replaces them with DataFusion cancellation and Iceberg snapshot pinning (FLA-243). Nothing in
+production expires an Iceberg snapshot or deletes a committed
 data file: snapshot expiry and physical cleanup on Iceberg's model are Phase 5.
 
 ## 9. Upsert validity

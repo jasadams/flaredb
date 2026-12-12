@@ -57,6 +57,7 @@ use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::file_load::load_file;
+use rust_olap::index_state::SidecarKind;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
 use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
@@ -69,26 +70,24 @@ use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 // Plan rendering, normalisation, and snapshots (FLA-194, FLA-201)
 // ---------------------------------------------------------------------------
 
-/// The only run-specific text a rendered plan can contain: the local
-/// scan-lease path of a Parquet file
-/// (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`).
-/// The `{generation}` basename is a hash over source path + length + mtime +
-/// inode (`generation_identity` in `src/file_lifetime.rs`), so it changes on
-/// every run and machine — the whole lease path token becomes a placeholder.
-/// Stable basenames stay visible; the S3-backed segment path
+/// The only run-specific text a rendered plan can contain: a local Iceberg
+/// data file under the test warehouse
+/// (`{tmp}/data/warehouse/{catalog}/{table}/data/{write-id}-{count}.parquet`).
+/// The temp directory and the write id change on every run and machine, so the
+/// whole token becomes a placeholder. The S3-backed segment path
 /// (`tables/{table}/{segment_id}/data.parquet`) is deterministic and passes
 /// through untouched, so a pruning change that scans the wrong segment shows
 /// up in the diff.
-const SCAN_LEASE_PATH_FILTER: &str = r"[^\s\[\],]*\.flaredb-scan-leases/[^\s\[\],]*\.parquet";
-const SCAN_LEASE_PLACEHOLDER: &str = "<SCAN_FILE>";
+const LOCAL_SCAN_PATH_FILTER: &str = r"[^\s\[\],]*/warehouse/[^\s\[\],]*\.parquet";
+const SCAN_FILE_PLACEHOLDER: &str = "<SCAN_FILE>";
 
-/// The insta settings every plan snapshot runs under — the single
-/// scan-lease filter. Both the harness recorder and
-/// `tests/plan_baseline.rs`'s named snapshots use this one builder, so a
-/// filter change cannot make one of them normalise differently.
+/// The insta settings every plan snapshot runs under — the single local-data
+/// path filter. Both the harness recorder and `tests/plan_baseline.rs`'s named
+/// snapshots use this one builder, so a filter change cannot make one of them
+/// normalise differently.
 pub fn plan_snapshot_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
-    settings.add_filter(SCAN_LEASE_PATH_FILTER, SCAN_LEASE_PLACEHOLDER);
+    settings.add_filter(LOCAL_SCAN_PATH_FILTER, SCAN_FILE_PLACEHOLDER);
     settings
 }
 
@@ -108,12 +107,10 @@ pub fn render_plan(plan: &dyn ExecutionPlan) -> String {
 /// `repartition_file_scans`, so the same session can render a different
 /// grouping on two runs.
 ///
-/// Nothing else is normalised, including the scan-lease paths: both sessions
-/// here share one data directory, and the lease namespace is a process-wide
-/// `OnceLock` (`src/file_lifetime.rs:484-487`), so the lease path is already
-/// identical between them. Operator names, tree order, `fetch`/`skip`, sort
-/// expressions, projections, predicates and per-node properties compare
-/// verbatim.
+/// Nothing else is normalised: both sessions here share one data directory and
+/// therefore the same immutable data-file paths. Operator names, tree order,
+/// `fetch`/`skip`, sort expressions, projections, predicates and per-node
+/// properties compare verbatim.
 pub fn render_plan_for_comparison(plan: &dyn ExecutionPlan) -> String {
     normalise_plan_text(&render_plan(plan))
 }
@@ -947,8 +944,47 @@ pub async fn build_star_tree_for_sealed_segment(
         .expect("build reader")
         .collect::<Result<Vec<_>, _>>()
         .expect("read the sealed data file");
-    rust_olap::segment::build_star_tree_from_batches(segment_dir, batches, config, transforms)
-        .expect("star-tree build should succeed")
+    let current = catalog
+        .read()
+        .expect("catalog read")
+        .get_table(table)
+        .expect("table in catalog")
+        .segments()
+        .iter()
+        .find(|segment| segment.id == segment_id)
+        .and_then(|segment| segment.indexes.star_tree.clone());
+    let generation = rust_olap::index_state::next_generation(
+        segment_dir,
+        SidecarKind::StarTree,
+        current.as_ref(),
+    );
+    let filename = SidecarKind::StarTree.file_name(None, generation);
+    let size = rust_olap::segment::build_star_tree_from_batches(
+        segment_dir,
+        batches,
+        config,
+        transforms,
+        &filename,
+    )
+    .expect("star-tree build should succeed");
+    // Record the generation exactly as the background indexer does, so catalog
+    // resolution finds this file.
+    catalog
+        .write()
+        .expect("catalog write")
+        .set_segment_index(
+            table,
+            segment_id,
+            SidecarKind::StarTree,
+            Some(rust_olap::index_state::IndexState::built_now(
+                config.config_hash(),
+                Some(size),
+                generation,
+                vec![filename],
+            )),
+        )
+        .expect("record the star-tree generation");
+    size
 }
 
 /// A [`ParquetSegment`](rust_olap::parquet_segment::ParquetSegment) over a
@@ -1442,8 +1478,32 @@ pub fn sealed_segment(
             Some(Arc::new(RangeIndexCache::new(usize::MAX))),
             meta.parquet_location.clone(),
             meta.size_bytes,
+        )
+        .with_index_catalog(
+            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            table,
+            meta.indexes.clone(),
         ),
     )
+}
+
+/// The sidecar path `indexes.json` records for `kind` in a sealed segment.
+pub fn recorded_index_path(
+    data_dir: &Path,
+    table: &str,
+    meta: &rust_olap::catalog::SegmentMetadata,
+    kind: rust_olap::index_state::SidecarKind,
+    column: Option<&str>,
+) -> std::path::PathBuf {
+    let state = meta
+        .indexes
+        .get(kind)
+        .expect("the fixture records this index kind");
+    data_dir
+        .join("tables")
+        .join(table)
+        .join(&meta.id)
+        .join(kind.file_name(column, state.generation))
 }
 
 /// The indexes a sealed fixture table is configured with. They are set on the
@@ -2135,17 +2195,42 @@ pub fn fla90_star_tree_config() -> StarTreeConfig {
 /// Shared by `query_path_e2e.rs`, `plan_baseline.rs`, and
 /// [`build_fla90_scan_harness`] (FLA-194 round-2 finding 4: the copies had
 /// drifted into three places).
+/// Remove every segment's star-tree index and clear the recorded state, so a
+/// later plan takes the scan fallback.
 pub fn delete_star_tree_indexes(h: &OptimizationTestHarness, table: &str) {
-    for entry in std::fs::read_dir(h.tmp_dir.path().join("data").join("tables").join(table))
-        .expect("read segment dirs")
-    {
-        let idx = entry
-            .expect("dir entry")
+    let segments = h
+        .catalog
+        .read()
+        .expect("catalog read")
+        .get_table(table)
+        .expect("fixture table")
+        .segments()
+        .to_vec();
+    for segment in segments {
+        let seg_dir = h
+            .tmp_dir
             .path()
-            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
-        if idx.exists() {
-            std::fs::remove_file(idx).expect("remove star-tree index");
+            .join("data/tables")
+            .join(table)
+            .join(&segment.id);
+        if let Some(state) = segment.indexes.star_tree.as_ref() {
+            for file in &state.files {
+                let path = seg_dir.join(file);
+                if path.exists() {
+                    std::fs::remove_file(path).expect("remove star-tree index");
+                }
+            }
         }
+        h.catalog
+            .write()
+            .expect("catalog write")
+            .set_segment_index(
+                table,
+                &segment.id,
+                rust_olap::index_state::SidecarKind::StarTree,
+                None,
+            )
+            .expect("clear recorded star-tree");
     }
 }
 
@@ -2463,15 +2548,18 @@ pub fn fla191_fixture(name: &str) -> PathBuf {
 /// native COUNT over a legacy index must scan, other metrics stay
 /// accelerated. Shared with the plan baseline (FLA-194 round-2 finding 4).
 pub fn install_legacy_star_tree_index(h: &OptimizationTestHarness) {
-    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-        .id
-        .clone();
+    let segment = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0].clone();
+    let state = segment
+        .indexes
+        .star_tree
+        .as_ref()
+        .expect("the harness built and recorded a star-tree");
     let path = h
         .tmp_dir
         .path()
         .join("data/tables/t")
-        .join(id)
-        .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
+        .join(&segment.id)
+        .join(&state.files[0]);
     std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
 }
 
@@ -2480,27 +2568,30 @@ pub fn install_legacy_star_tree_index(h: &OptimizationTestHarness) {
 /// the other
 /// (`fla191_mixed_legacy_files_do_not_share_nonnull_proof`).
 pub fn install_mixed_legacy_indexes(h: &OptimizationTestHarness) {
-    let ids: Vec<_> = h
+    let segments = h
         .catalog
         .read()
         .unwrap()
         .get_table("t")
         .unwrap()
         .segments()
-        .iter()
-        .map(|segment| segment.id.clone())
-        .collect();
-    for (id, fixture) in ids
+        .to_vec();
+    for (segment, fixture) in segments
         .iter()
         .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
     {
+        let state = segment
+            .indexes
+            .star_tree
+            .as_ref()
+            .expect("the harness built and recorded a star-tree");
         std::fs::copy(
             fla191_fixture(fixture),
             h.tmp_dir
                 .path()
                 .join("data/tables/t")
-                .join(id)
-                .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+                .join(&segment.id)
+                .join(&state.files[0]),
         )
         .unwrap();
     }
@@ -2919,11 +3010,9 @@ mod comparison_rendering_tests {
     #[test]
     fn unrelated_plan_differences_survive() {
         let fetch_three = "SortPreservingMergeExec: [v@0 ASC], fetch=3\n\
-                           \x20 LeaseExec: files=2\n\
                            \x20   SortExec: TopK(fetch=3), expr=[v@0 ASC], preserve_partitioning=[true]\n\
                            \x20     DataSourceExec: file_groups={2 groups: [[a.parquet, b.parquet]]}";
         let fetch_four = "SortPreservingMergeExec: [v@0 ASC], fetch=4\n\
-                          \x20 LeaseExec: files=2\n\
                           \x20   SortExec: TopK(fetch=4), expr=[v@0 ASC], preserve_partitioning=[true]\n\
                           \x20     DataSourceExec: file_groups={2 groups: [[a.parquet, b.parquet]]}";
         assert_ne!(
@@ -2940,8 +3029,8 @@ mod comparison_rendering_tests {
         );
 
         // The one layout difference it DOES erase, it erases across lines too.
-        let groups_ab = "LeaseExec: files=2\n  DataSourceExec: file_groups={2 groups: [[a.parquet], [b.parquet]]}";
-        let groups_ba = "LeaseExec: files=2\n  DataSourceExec: file_groups={2 groups: [[b.parquet], [a.parquet]]}";
+        let groups_ab = "DataSourceExec: file_groups={2 groups: [[a.parquet], [b.parquet]]}";
+        let groups_ba = "DataSourceExec: file_groups={2 groups: [[b.parquet], [a.parquet]]}";
         assert_eq!(
             normalise_plan_text(groups_ab),
             normalise_plan_text(groups_ba)

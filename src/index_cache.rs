@@ -416,7 +416,6 @@ mod tests {
     use super::*;
     use crate::ingestion::flush::SealIndexConfig;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-    use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
     fn test_star_tree_config() -> StarTreeConfig {
         StarTreeConfig {
@@ -474,10 +473,18 @@ mod tests {
         )
         .await;
 
-        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
-
-        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        assert!(idx_path.exists(), "star-tree index file should exist");
+        let idx_path = crate::test_utils::recorded_index_file(
+            &data_dir,
+            "cities",
+            &seg_meta,
+            crate::index_state::SidecarKind::StarTree,
+            None,
+        )
+        .expect("the seal records its star-tree");
+        assert!(
+            idx_path.exists(),
+            "the recorded star-tree index should exist"
+        );
 
         (tmp, idx_path)
     }
@@ -738,9 +745,14 @@ mod tests {
             Default::default(),
         )
         .await;
-        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
-
-        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        let idx_path = crate::test_utils::recorded_index_file(
+            &data_dir,
+            "cities",
+            &seg_meta,
+            crate::index_state::SidecarKind::StarTree,
+            None,
+        )
+        .expect("the seal records its star-tree");
 
         let cache = StarTreeIndexCache::new(usize::MAX);
         cache.get_or_load(&idx_path).expect("load should succeed");
@@ -827,10 +839,18 @@ mod tests {
         )
         .await;
 
-        let segment_dir = crate::test_utils::segment_dir(&data_dir, "countries", &seg_meta);
-
-        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        assert!(idx_path.exists(), "star-tree index file should exist");
+        let idx_path = crate::test_utils::recorded_index_file(
+            &data_dir,
+            "countries",
+            &seg_meta,
+            crate::index_state::SidecarKind::StarTree,
+            None,
+        )
+        .expect("the seal records its star-tree");
+        assert!(
+            idx_path.exists(),
+            "the recorded star-tree index should exist"
+        );
 
         (tmp, idx_path)
     }
@@ -942,8 +962,6 @@ mod tests {
 
     // ─── InvertedIndexCache tests ──────────────────────────────────────
 
-    use crate::inverted_index::INVERTED_INDEX_FILENAME;
-
     /// Set up a segment directory with a Parquet file and an inverted index.
     /// Returns (tmp_dir_guard, inverted_index_file_path).
     async fn setup_inverted_indexed_segment() -> (TempDir, PathBuf) {
@@ -966,9 +984,18 @@ mod tests {
         )
         .await;
 
-        let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
-        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-        assert!(idx_path.exists(), "inverted index file should exist");
+        let idx_path = crate::test_utils::recorded_index_file(
+            &data_dir,
+            "cities",
+            &seg_meta,
+            crate::index_state::SidecarKind::Inverted,
+            None,
+        )
+        .expect("the seal records its inverted index");
+        assert!(
+            idx_path.exists(),
+            "the recorded inverted index should exist"
+        );
 
         (tmp, idx_path)
     }
@@ -995,9 +1022,18 @@ mod tests {
         )
         .await;
 
-        let segment_dir = crate::test_utils::segment_dir(&data_dir, "countries", &seg_meta);
-        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-        assert!(idx_path.exists(), "inverted index file should exist");
+        let idx_path = crate::test_utils::recorded_index_file(
+            &data_dir,
+            "countries",
+            &seg_meta,
+            crate::index_state::SidecarKind::Inverted,
+            None,
+        )
+        .expect("the seal records its inverted index");
+        assert!(
+            idx_path.exists(),
+            "the recorded inverted index should exist"
+        );
 
         (tmp, idx_path)
     }

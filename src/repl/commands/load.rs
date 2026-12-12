@@ -197,8 +197,15 @@ mod tests {
         let table = sink.load_owned_table("events").await.unwrap();
         assert_eq!(table.metadata().snapshots().count(), 1, "one commit");
         let segment_dir = data_dir.join("tables/events").join(&segment.id);
-        assert!(segment_dir.join("startree.idx").exists());
-        assert!(segment_dir.join("inverted.idx").exists());
+        for state in [
+            segment.indexes.star_tree.as_ref(),
+            segment.indexes.inverted.as_ref(),
+        ] {
+            let state = state.expect("the load records the index it built");
+            for file in &state.files {
+                assert!(segment_dir.join(file).exists(), "built {file}");
+            }
+        }
         assert!(!segment_dir.join("data.parquet").exists());
         assert!(!data_dir.join("tables/events/data.parquet").exists());
     }

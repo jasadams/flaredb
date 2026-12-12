@@ -3,5 +3,4 @@ source: tests/common/mod.rs
 description: SELECT * FROM t LIMIT 5
 expression: text
 ---
-LeaseExec: files=1
-  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, device, browser, page_url, duration_ms], limit=5, file_type=parquet
+DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, device, browser, page_url, duration_ms], limit=5, file_type=parquet

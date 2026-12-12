@@ -582,9 +582,17 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
             "COUNT fallback must use shared S3 raw reader, no local copy"
         );
         if legacy {
+            // Replace the sealed generation's bytes with the legacy artifact: the
+            // record still names that file, but its bytes lack nullable COUNT.
+            let recorded = rust_olap::index_state::IndexRecord::read(&directory)
+                .unwrap()
+                .expect("the seal records its indexes")
+                .indexes
+                .star_tree
+                .expect("star-tree state");
             std::fs::copy(
                 fixtures.join("legacy-star-tree.idx"),
-                directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+                directory.join(&recorded.files[0]),
             )
             .unwrap();
         }

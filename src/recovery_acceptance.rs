@@ -2147,14 +2147,25 @@ fn startup_index_recovery_queues_range_index_rebuilds() {
         size_bytes: 1,
         parquet_location: format!("/data/events/{id}/data.parquet"),
         indexes: rust_olap::index_state::SegmentIndexes {
-            range: hash.map(|hash| rust_olap::index_state::IndexState::built_now(hash, None)),
+            range: hash.map(|hash| {
+                let generation = 1;
+                rust_olap::index_state::IndexState::built_now(
+                    hash,
+                    None,
+                    generation,
+                    vec![
+                        rust_olap::index_state::SidecarKind::Range
+                            .file_name(Some("id"), generation),
+                    ],
+                )
+            }),
             ..Default::default()
         },
     };
     let columns = vec!["id".to_owned()];
     let hash = rust_olap::catalog::compute_range_index_hash(&columns);
     std::fs::create_dir_all(dir.path().join("current")).unwrap();
-    std::fs::write(dir.path().join("current/range_id.idx"), b"index").unwrap();
+    std::fs::write(dir.path().join("current/range_id.1.idx"), b"index").unwrap();
     std::fs::create_dir_all(dir.path().join("lost")).unwrap();
     let info = TableIndexInfo {
         name: "events".to_owned(),

@@ -499,11 +499,8 @@ fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<Str
             for file in group.iter() {
                 let location = file.object_meta.location.as_ref();
                 let path = PathBuf::from(format!("/{}", location.trim_start_matches('/')));
-                let original = rust_olap::file_lifetime::original_location(&path)
-                    .unwrap()
-                    .unwrap_or(path);
                 // Sealed data files are named `{segment_id}-{count}.parquet`.
-                let stem = original.file_stem().unwrap().to_str().unwrap();
+                let stem = path.file_stem().unwrap().to_str().unwrap();
                 ids.push(stem.rsplit_once('-').unwrap().0.to_owned());
             }
         }

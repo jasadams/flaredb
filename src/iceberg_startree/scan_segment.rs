@@ -321,26 +321,18 @@ impl TableProvider for IcebergScanProvider {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        let context = state.task_ctx();
-        let hooks = visibility_hooks(
-            storage_hooks(&context),
-            self.validity.as_ref().map(Arc::clone),
-            lifetime.clone(),
-        );
         let columns = schema.fields().iter().map(|field| field.name().clone());
-        let prepared = self
+        let scan = self
             .table
             .scan()
             .snapshot_id(self.snapshot_id.0)
             .with_batch_size(Some(state.config().batch_size()))
             .select(columns)
             .build()
-            .map_err(|error| DataFusionError::External(Box::new(error)))?
-            .prepare_with_hooks(hooks)
-            .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        check_frozen_visibility(&scan, self.validity.as_deref()).await?;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(IcebergScanExec {
-            prepared: Arc::new(prepared),
+            scan: Arc::new(scan),
             validity: self.validity.as_ref().map(Arc::clone),
             lifetime: lifetime.clone(),
             snapshot_id: self.snapshot_id,
@@ -355,10 +347,38 @@ impl TableProvider for IcebergScanProvider {
     }
 }
 
+/// The frozen upsert visibility is captured with the snapshot: every file the
+/// scan can ever read from it must have its row positions. Checking the planned
+/// tasks keeps that proof with the plan that uses it.
+async fn check_frozen_visibility(
+    scan: &iceberg::scan::TableScan,
+    validity: Option<&std::collections::HashMap<String, roaring::RoaringBitmap>>,
+) -> DataFusionResult<()> {
+    let Some(validity) = validity else {
+        return Ok(());
+    };
+    let tasks = scan
+        .plan_files()
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    for task in &tasks {
+        if !validity.contains_key(task.data_file_path()) {
+            return Err(DataFusionError::Plan(format!(
+                "frozen upsert visibility missing immutable file: {}",
+                task.data_file_path()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Worker-local stream leaf; no query-wide batch collection or `MemTable`.
 #[derive(Debug)]
 pub struct IcebergScanExec {
-    prepared: Arc<iceberg::scan::PreparedTableScan>,
+    scan: Arc<iceberg::scan::TableScan>,
     validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
     lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     snapshot_id: SnapshotId,
@@ -415,12 +435,12 @@ impl ExecutionPlan for IcebergScanExec {
             self.validity.as_ref().map(Arc::clone),
             self.lifetime.clone(),
         );
-        let prepared = Arc::clone(&self.prepared);
+        let scan = Arc::clone(&self.scan);
         let source_schema = Arc::clone(&self.source_schema);
         // Iceberg's reader loads equality-delete keys independently of the
         // output projection, then applies deletes before returning batches.
         let stream = futures::stream::once(async move {
-            let stream = prepared
+            let stream = scan
                 .to_arrow_with_hooks(hooks)
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -462,41 +482,6 @@ fn visibility_hooks(
     }
 }
 impl iceberg::arrow::ParquetReadHooks for VisibilityHooks {
-    fn admit_tasks<'a>(
-        &'a self,
-        tasks: &'a [iceberg::scan::FileScanTask],
-        file_io: &'a iceberg::io::FileIO,
-    ) -> futures::future::BoxFuture<'a, iceberg::Result<Vec<Arc<dyn iceberg::arrow::ScanLease>>>>
-    {
-        Box::pin(async move {
-            if let Some(token) = &self.lifetime {
-                token.check().map_err(|error| {
-                    iceberg::Error::new(iceberg::ErrorKind::Unexpected, "reader lifetime")
-                        .with_source(error)
-                })?;
-            }
-            for task in tasks {
-                if !self.validity.contains_key(task.data_file_path()) {
-                    return Err(iceberg::Error::new(
-                        iceberg::ErrorKind::DataInvalid,
-                        "frozen upsert visibility missing immutable file",
-                    )
-                    .with_context("file", task.data_file_path()));
-                }
-            }
-            if let Some(token) = &self.lifetime {
-                token
-                    .run(self.inner.admit_tasks(tasks, file_io))
-                    .await
-                    .map_err(|error| {
-                        iceberg::Error::new(iceberg::ErrorKind::Unexpected, "reader lifetime")
-                            .with_source(error)
-                    })?
-            } else {
-                self.inner.admit_tasks(tasks, file_io).await
-            }
-        })
-    }
     fn wrap_reader(
         &self,
         context: iceberg::arrow::ParquetReadContext,

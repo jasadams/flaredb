@@ -7,5 +7,4 @@ ProjectionExec: expr=[page_url@0 as page_url, count(Int64(1))@1 as count(*)]
   AggregateExec: mode=FinalPartitioned, gby=[page_url@0 as page_url], aggr=[count(Int64(1))]
     RepartitionExec: partitioning=Hash([page_url@0], 4), input_partitions=1
       AggregateExec: mode=Partial, gby=[page_url@0 as page_url], aggr=[count(Int64(1))]
-        LeaseExec: files=1
-          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[page_url], file_type=parquet
+        DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[page_url], file_type=parquet

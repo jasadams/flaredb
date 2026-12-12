@@ -8,7 +8,8 @@
 //! An inverted index maps each distinct value of a column to a `RoaringBitmap`
 //! of row indices where that value appears. Multiple column indexes are stored
 //! together in a single `InvertedIndex`, which can be serialized to and read
-//! from a compact binary file (`inverted.idx`) alongside segment Parquet data.
+//! from a compact binary file (`inverted.{generation}.idx`) alongside segment
+//! Parquet data.
 //!
 //! The index is built during segment creation for columns specified in the
 //! table's `inverted_index_columns` catalog config.
@@ -380,16 +381,17 @@ fn read_length_prefixed_string<R: Read>(reader: &mut R) -> Result<String> {
 ///
 /// This is the canonical entry point for constructing and persisting an
 /// inverted index during segment creation (both the offline segment writer
-/// and the streaming ingestion flush path). The index file is written to
-/// `{segment_dir}/inverted.idx`.
+/// and the streaming ingestion flush path). `file_name` is the generation's
+/// recorded sidecar name inside `segment_dir`.
 pub fn build_and_write(
     segment_dir: &std::path::Path,
     batches: &[RecordBatch],
     columns: &[String],
+    file_name: &str,
 ) -> Result<()> {
     let index = InvertedIndex::build(batches, columns)?;
-    let final_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-    let tmp_path = segment_dir.join(format!("{INVERTED_INDEX_FILENAME}.tmp"));
+    let final_path = segment_dir.join(file_name);
+    let tmp_path = segment_dir.join(format!("{file_name}.tmp"));
     let mut file = std::fs::File::create(&tmp_path).with_context(|| {
         format!(
             "failed to create temp inverted index file: {}",

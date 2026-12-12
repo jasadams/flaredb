@@ -22,7 +22,7 @@ use crate::iceberg_sink::{CommittedDataFile, CommittedSnapshot, IcebergSink};
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use crate::index_state::{INDEXES_FILENAME, IndexRecord, SegmentIndexes};
+use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexRecordState, SegmentIndexes};
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
@@ -168,12 +168,31 @@ pub async fn recover_committed_tables(
         .map(str::to_owned)
         .collect();
     let mut failures = Vec::new();
+    remove_interrupted_index_builds(data_dir)?;
     for name in names {
         if let Err(error) = recover_committed_table(data_dir, catalog, targets, &name).await {
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }
     Ok(failures)
+}
+
+/// Remove index-build staging directories a crashed rebuild left behind.
+///
+/// The background indexer also cleans this at start; startup owns it so a
+/// query can never be served while a staging directory from the previous
+/// process is still on disk.
+fn remove_interrupted_index_builds(data_dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(data_dir.join(".index-builds")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "remove interrupted index builds in {}",
+                data_dir.join(".index-builds").display()
+            )
+        }),
+    }
 }
 
 async fn recover_table(
@@ -190,14 +209,32 @@ async fn recover_table(
     let mut segments = Vec::with_capacity(files.len());
     for file in files {
         let segment_dir = table_dir.join(&file.segment_id);
-        let indexes = match IndexRecord::read(&segment_dir)? {
-            Some(record)
+        let indexes = match IndexRecord::read_state(&segment_dir)? {
+            IndexRecordState::Current(record)
                 if record.parquet_location == file.url
                     && u64::try_from(record.row_count)? == file.record_count =>
             {
+                // No query can be running yet: remove the generations this
+                // record superseded and any partial file a crashed build left.
+                crate::index_state::remove_unreferenced_index_files(&segment_dir, &record.indexes)?;
                 record.indexes
             }
-            _ => {
+            IndexRecordState::Legacy(_) => {
+                // A record from an older server names no generation. Its index
+                // files are cache: remove them now and let the startup index
+                // plan rebuild the segment under new names. There is no
+                // migration of the old record.
+                crate::index_state::remove_unreferenced_index_files(
+                    &segment_dir,
+                    &SegmentIndexes::default(),
+                )?;
+                SegmentIndexes::default()
+            }
+            // Exactly the pre-FLA-242 behaviour for a missing, corrupt or
+            // mismatched record: retire every sidecar and rebuild.
+            IndexRecordState::Current(_)
+            | IndexRecordState::Missing
+            | IndexRecordState::Unreadable => {
                 retire_sidecars(targets, &segment_dir)?;
                 SegmentIndexes::default()
             }

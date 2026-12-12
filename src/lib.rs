@@ -12,7 +12,6 @@ pub mod column_cache;
 pub mod committed_recovery;
 pub mod deadline_storage;
 mod durable_file;
-pub mod file_lifetime;
 pub mod file_load;
 pub mod health;
 pub mod hll;

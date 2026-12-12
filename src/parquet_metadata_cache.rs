@@ -70,8 +70,6 @@ struct CacheEntry {
     /// `Some((size, mtime))` for local entries (validated on lookup); `None`
     /// for object-store entries (keyed per-URL, not re-validated on lookup).
     validation: Option<(u64, SystemTime)>,
-    /// Original segment path, retained only with this bounded LRU entry.
-    original_source: Option<PathBuf>,
 }
 
 impl fmt::Debug for ParquetMetadataCache {
@@ -132,15 +130,6 @@ impl ParquetMetadataCache {
         key: &CacheKey,
         validation: Option<(u64, SystemTime)>,
     ) -> Option<Arc<ParquetMetaData>> {
-        self.get_if_valid_key_for_source(key, validation, None)
-    }
-
-    fn get_if_valid_key_for_source(
-        &self,
-        key: &CacheKey,
-        validation: Option<(u64, SystemTime)>,
-        original_source: Option<&Path>,
-    ) -> Option<Arc<ParquetMetaData>> {
         let mut inner = self
             .inner
             .lock()
@@ -156,9 +145,6 @@ impl ParquetMetadataCache {
                 _ => return None,
             }
         }
-        if let Some(original) = original_source {
-            entry.original_source = Some(original.to_path_buf());
-        }
         let arc = Arc::clone(&entry.metadata);
         touch_access_order(&mut inner.access_order, key);
         drop(inner);
@@ -172,7 +158,6 @@ impl ParquetMetadataCache {
             CacheKey::Local(path.to_path_buf()),
             metadata,
             Some((file_size, mtime)),
-            None,
         );
     }
 
@@ -185,7 +170,6 @@ impl ParquetMetadataCache {
         key: CacheKey,
         metadata: Arc<ParquetMetaData>,
         validation: Option<(u64, SystemTime)>,
-        original_source: Option<PathBuf>,
     ) {
         let Ok(mut inner) = self.inner.lock().map_err(|e| {
             tracing::warn!("parquet metadata cache lock poisoned on put: {e}");
@@ -221,7 +205,6 @@ impl ParquetMetadataCache {
             CacheEntry {
                 metadata,
                 validation,
-                original_source,
             },
         );
     }
@@ -250,7 +233,7 @@ impl ParquetMetadataCache {
         }
         self.miss_count.fetch_add(1, Ordering::Relaxed);
         let metadata = load().await?;
-        self.put_key(cache_key, Arc::clone(&metadata), None, None);
+        self.put_key(cache_key, Arc::clone(&metadata), None);
         Ok(metadata)
     }
 
@@ -339,31 +322,13 @@ impl ParquetMetadataCache {
         store: &Arc<dyn ObjectStore>,
         path: &Path,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
-        self.get_or_load_local(store, path, None).await
-    }
-
-    /// Load a leased local generation tagged with its original segment path.
-    ///
-    /// Reads/cache identity use `path`; invalidating `original_source` also removes
-    /// this generation. The tag is inserted atomically with the bounded entry.
-    ///
-    /// # Errors
-    /// Propagates filesystem and footer read failures.
-    pub async fn get_or_load_for_source(
-        &self,
-        store: &Arc<dyn ObjectStore>,
-        path: &Path,
-        original_source: &Path,
-    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
-        self.get_or_load_local(store, path, Some(original_source))
-            .await
+        self.get_or_load_local(store, path).await
     }
 
     async fn get_or_load_local(
         &self,
         store: &Arc<dyn ObjectStore>,
         path: &Path,
-        original_source: Option<&Path>,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
         let stat_path = path.to_path_buf();
         let (current_size, mtime) = tokio::task::spawn_blocking(move || {
@@ -381,16 +346,7 @@ impl ParquetMetadataCache {
         .await
         .map_err(|error| ParquetError::General(format!("local footer stat worker: {error}")))??;
 
-        let cached = original_source.map_or_else(
-            || self.get_if_valid(path, current_size, mtime),
-            |original| {
-                self.get_if_valid_key_for_source(
-                    &CacheKey::Local(path.to_path_buf()),
-                    Some((current_size, mtime)),
-                    Some(original),
-                )
-            },
-        );
+        let cached = self.get_if_valid(path, current_size, mtime);
         if let Some(cached) = cached {
             return Ok(cached);
         }
@@ -413,15 +369,7 @@ impl ParquetMetadataCache {
             })?;
         let arc = Arc::new(metadata);
 
-        match original_source {
-            Some(original) => self.put_key(
-                CacheKey::Local(path.to_path_buf()),
-                Arc::clone(&arc),
-                Some((current_size, mtime)),
-                Some(original.to_path_buf()),
-            ),
-            None => self.put(path, Arc::clone(&arc), current_size, mtime),
-        }
+        self.put(path, Arc::clone(&arc), current_size, mtime);
 
         Ok(arc)
     }
@@ -483,7 +431,7 @@ impl ParquetMetadataCache {
             })?;
         let arc = Arc::new(metadata);
 
-        self.put_key(cache_key, Arc::clone(&arc), None, None);
+        self.put_key(cache_key, Arc::clone(&arc), None);
 
         Ok(arc)
     }
@@ -495,9 +443,7 @@ impl ParquetMetadataCache {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        inner.entries.retain(|entry_key, entry| {
-            entry_key != &key && entry.original_source.as_deref() != Some(path)
-        });
+        inner.entries.retain(|entry_key, _| entry_key != &key);
         let CacheInner {
             entries,
             access_order,
@@ -551,8 +497,6 @@ pub struct CachedParquetFileReaderFactory {
     /// Empty for [`ReaderMode::Local`] (the local path keys by absolute path,
     /// which is already globally unique); set for [`ReaderMode::Immutable`].
     store_authority: String,
-    /// Query-owned alias mapping; never retained outside the provider factory.
-    local_sources: HashMap<PathBuf, PathBuf>,
     /// Set only after an actual storage HEAD, never from catalog metadata.
     verified_metadata: Option<object_store::ObjectMeta>,
     /// Native selective readers cache index coverage before `DataFusion`'s deferred loader.
@@ -583,17 +527,9 @@ impl CachedParquetFileReaderFactory {
             store,
             mode: ReaderMode::Local,
             store_authority: String::new(),
-            local_sources: HashMap::new(),
             verified_metadata: None,
             page_index_prefetch: false,
         }
-    }
-
-    /// Bind local immutable aliases to their original segment invalidation path.
-    #[must_use]
-    pub fn with_local_sources(mut self, sources: HashMap<PathBuf, PathBuf>) -> Self {
-        self.local_sources = sources;
-        self
     }
 
     /// Immutable object-store mode (S3/GCS/Azure): footer reads are keyed by
@@ -613,7 +549,6 @@ impl CachedParquetFileReaderFactory {
             store,
             mode: ReaderMode::Immutable,
             store_authority,
-            local_sources: HashMap::new(),
             verified_metadata: None,
             page_index_prefetch: false,
         }
@@ -671,11 +606,7 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
                     "/{}",
                     partitioned_file.object_meta.location.as_ref()
                 ));
-                let original_source = self.local_sources.get(&path).cloned();
-                ReaderKey::Local {
-                    path,
-                    original_source,
-                }
+                ReaderKey::Local { path }
             }
             // Immutable object-store: read from the bucket-relative object
             // path, but key the cache by the store authority composed with
@@ -720,10 +651,7 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
 /// created, so `get_metadata` dispatches to the matching cache path.
 enum ReaderKey {
     /// Local file: absolute path used for stat-validated cache lookup.
-    Local {
-        path: PathBuf,
-        original_source: Option<PathBuf>,
-    },
+    Local { path: PathBuf },
     /// Immutable object-store file: object-store path to read from plus the
     /// stable URL used as the (never-validated) cache key.
     Immutable {
@@ -757,7 +685,7 @@ impl fmt::Debug for CachedParquetReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut dbg = f.debug_struct("CachedParquetReader");
         match &self.key {
-            ReaderKey::Local { path, .. } => {
+            ReaderKey::Local { path } => {
                 dbg.field("path", path);
             }
             ReaderKey::Immutable { location_key, .. } => {
@@ -804,18 +732,9 @@ impl AsyncFileReader for CachedParquetReader {
         let cache = Arc::clone(&self.cache);
         let store = Arc::clone(&self.store);
         match &self.key {
-            ReaderKey::Local {
-                path,
-                original_source,
-            } => {
+            ReaderKey::Local { path } => {
                 let path = path.clone();
-                let original_source = original_source.clone();
-                async move {
-                    cache
-                        .get_or_load_local(&store, &path, original_source.as_deref())
-                        .await
-                }
-                .boxed()
+                async move { cache.get_or_load_local(&store, &path).await }.boxed()
             }
             ReaderKey::Immutable { path, location_key } => {
                 let path = path.clone();
@@ -1079,100 +998,6 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &pq_meta),
             "cache must return the stored Arc"
-        );
-    }
-
-    #[tokio::test]
-    async fn tagged_local_generations_share_footer_and_invalidate_without_source_lookup() {
-        let tmp = TempDir::new().expect("fixture");
-        let original = write_test_parquet(tmp.path(), "original.parquet");
-        let other = write_test_parquet(tmp.path(), "other.parquet");
-        let aliases: Vec<_> = ["alias-1.parquet", "alias-2.parquet"]
-            .into_iter()
-            .map(|name| tmp.path().join(name))
-            .collect();
-        for alias in &aliases {
-            std::fs::hard_link(&original, alias).expect("immutable alias");
-        }
-        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
-        let cache = Arc::new(ParquetMetadataCache::new(2));
-        let untagged = cache
-            .get_or_load(&store, &aliases[0])
-            .await
-            .expect("pre-existing untagged footer");
-        let held = cache
-            .get_or_load_for_source(&store, &aliases[0], &original)
-            .await
-            .expect("cold tagged footer");
-        assert!(
-            Arc::ptr_eq(&untagged, &held),
-            "tagging a cache hit keeps the same footer Arc"
-        );
-        let factory = CachedParquetFileReaderFactory::new(cache.clone(), store.clone())
-            .with_local_sources(HashMap::from([(aliases[0].clone(), original.clone())]));
-        let file = PartitionedFile::new(
-            aliases[0].to_string_lossy().into_owned(),
-            std::fs::metadata(&aliases[0]).expect("alias size").len(),
-        );
-        let mut reader = factory
-            .create_reader(0, file, None, &ExecutionPlanMetricsSet::new())
-            .expect("configured factory reader");
-        let warm = reader
-            .get_metadata(None)
-            .await
-            .expect("execution reuses planning footer");
-        assert!(Arc::ptr_eq(&held, &warm));
-        assert_eq!(cache.miss_count(), 1);
-        cache
-            .get_or_load_for_source(&store, &aliases[1], &original)
-            .await
-            .expect("second leased generation");
-        cache
-            .get_or_load(&store, &other)
-            .await
-            .expect("unrelated segment causes LRU eviction");
-        assert_eq!(cache.entry_count(), 2);
-        std::fs::remove_file(&original).expect("source removed before invalidation");
-        cache.invalidate(&original);
-        assert_eq!(
-            cache.entry_count(),
-            1,
-            "only matching original-source tags removed"
-        );
-        assert_eq!(
-            held.file_metadata().num_rows(),
-            5,
-            "active footer Arc survives eviction/invalidation"
-        );
-        let misses = cache.miss_count();
-        cache
-            .get_or_load(&store, &other)
-            .await
-            .expect("unrelated footer retained");
-        assert_eq!(cache.miss_count(), misses);
-    }
-
-    #[tokio::test]
-    async fn tagged_source_retention_is_disabled_with_zero_entry_budget() {
-        let tmp = TempDir::new().expect("fixture");
-        let original = write_test_parquet(tmp.path(), "original.parquet");
-        let alias = tmp.path().join("alias.parquet");
-        std::fs::hard_link(&original, &alias).expect("immutable alias");
-        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
-        let cache = ParquetMetadataCache::new(0);
-        for _ in 0..2 {
-            cache
-                .get_or_load_for_source(&store, &alias, &original)
-                .await
-                .expect("uncached tagged footer");
-        }
-        assert_eq!(cache.miss_count(), 2);
-        assert_eq!(cache.entry_count(), 0);
-        cache.invalidate(&original);
-        assert_eq!(
-            cache.entry_count(),
-            0,
-            "tags have no separate retained alias registry"
         );
     }
 

@@ -6,5 +6,4 @@ expression: text
 AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[sum(t.amount)]
   RepartitionExec: partitioning=Hash([region@0], 4), input_partitions=2
     AggregateExec: mode=Partial, gby=[region@0 as region], aggr=[sum(t.amount)]
-      LeaseExec: files=2
-        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[region, amount], file_type=parquet
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[region, amount], file_type=parquet

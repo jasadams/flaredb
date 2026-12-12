@@ -36,7 +36,7 @@ const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
 mod file_reader;
 mod hooks;
-pub use hooks::{ParquetReadContext, ParquetReadHooks, RawParquetScan, ScanLease};
+pub use hooks::{ParquetReadContext, ParquetReadHooks, RawParquetScan};
 mod options;
 mod pipeline;
 mod positional_deletes;

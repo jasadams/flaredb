@@ -403,11 +403,8 @@ impl TableProvider for SegmentTable {
         let total_segments = self.segments.len();
         // (url_or_path, size_bytes, bitmap)
         let mut surviving = Vec::with_capacity(self.segments.len());
-        // Leases of the segments that survive pruning. A pruned segment's
-        // lease is dropped as soon as the loop moves past it.
-        let mut leases = Vec::with_capacity(self.segments.len());
         let mut total_rows = Some(0usize);
-        for (lease, segment, validity, match_bitmap, url) in snapshots {
+        for (segment, validity, match_bitmap, url) in snapshots {
             let size = segment.parquet_size_bytes().ok_or_else(|| {
                 datafusion::common::DataFusionError::Execution(
                     "native scan missing file size".to_owned(),
@@ -434,13 +431,7 @@ impl TableProvider for SegmentTable {
             if effective.as_ref().is_some_and(|bitmap| bitmap.is_empty()) {
                 continue;
             }
-            let original_source = if url.starts_with("s3://") {
-                None
-            } else {
-                segment.parquet_path().map(std::path::PathBuf::from)
-            };
-            leases.push(lease);
-            surviving.push((url, size, effective, original_source));
+            surviving.push((url, size, effective));
         }
         let prune_us = t_prune.elapsed().as_micros();
         let after_prune = surviving.len();
@@ -545,7 +536,6 @@ impl TableProvider for SegmentTable {
         } else {
             datafusion::physical_plan::union::UnionExec::try_new(group_plans)?
         };
-        let plan = crate::file_lifetime::LeaseExec::wrap(plan, leases);
         Ok(match lifetime {
             Some(lifetime) => Arc::new(crate::read_lifetime::LifetimeExec::new(plan, lifetime))
                 as Arc<dyn ExecutionPlan>,
@@ -561,23 +551,14 @@ impl SegmentTable {
         store: &Arc<dyn object_store::ObjectStore>,
         store_url: &ObjectStoreUrl,
         is_local: bool,
-        files: &[&NativeScanFile],
+        _files: &[&NativeScanFile],
         page_index_prefetch: bool,
     ) -> Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> {
         if is_local {
-            let sources = files
-                .iter()
-                .filter_map(|(alias, _, _, original)| {
-                    original
-                        .as_ref()
-                        .map(|original| (std::path::PathBuf::from(alias), original.clone()))
-                })
-                .collect();
             let factory = CachedParquetFileReaderFactory::new(
                 Arc::clone(&self.parquet_metadata_cache),
                 Arc::clone(store),
-            )
-            .with_local_sources(sources);
+            );
             Arc::new(factory)
         } else {
             let factory = CachedParquetFileReaderFactory::new_versioned(
@@ -644,21 +625,11 @@ impl SegmentTable {
         is_local: bool,
         url: &str,
         obj_path: &str,
-        original_source: Option<&std::path::PathBuf>,
     ) -> datafusion::common::Result<Arc<parquet::file::metadata::ParquetMetaData>> {
         let metadata = if is_local {
-            match original_source {
-                Some(original) => {
-                    self.parquet_metadata_cache
-                        .get_or_load_for_source(store, Path::new(url), original)
-                        .await
-                }
-                None => {
-                    self.parquet_metadata_cache
-                        .get_or_load(store, Path::new(url))
-                        .await
-                }
-            }
+            self.parquet_metadata_cache
+                .get_or_load(store, Path::new(url))
+                .await
         } else {
             let key = object_store::path::Path::from(obj_path);
             // Access-plan row counts need only a generation-qualified
@@ -724,7 +695,7 @@ impl SegmentTable {
             && self.scan_policy
                 == crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
             && options.limit.is_none()
-            && files.iter().all(|(_, _, bitmap, _)| bitmap.is_none());
+            && files.iter().all(|(_, _, bitmap)| bitmap.is_none());
         let mut source = ParquetSource::new(Arc::clone(&self.schema))
             .with_bloom_filter_on_read(options.bloom_policy.on_read)
             .with_reorder_filters(state.config_options().execution.parquet.reorder_filters)
@@ -798,7 +769,7 @@ impl SegmentTable {
         );
         let mut builder = FileScanConfigBuilder::new(store_url.clone(), source);
 
-        for (url, file_size, bitmap, original_source) in files {
+        for (url, file_size, bitmap) in files {
             // For local paths, strip the leading "/" so the object store path
             // doesn't double up the slash. For S3 URLs, strip the
             // "s3://bucket/" prefix — the object store path is relative to
@@ -818,14 +789,7 @@ impl SegmentTable {
             // per-URL immutable cache (footer offset from a live-size HEAD).
             if let Some(bm) = bitmap {
                 let metadata = self
-                    .load_scan_footer(
-                        &store,
-                        store_url,
-                        is_local,
-                        url,
-                        &obj_path,
-                        original_source.as_ref(),
-                    )
+                    .load_scan_footer(&store, store_url, is_local, url, &obj_path)
                     .await?;
                 let access_plan = checked_bitmap_access_plan(&metadata, bm, url)?;
                 file = file.with_extension(access_plan);
@@ -1207,15 +1171,9 @@ pub(crate) fn url_to_object_store_path(url: &str) -> String {
 // Tests
 // ---------------------------------------------------------------------------
 
-type NativeScanFile = (
-    String,
-    u64,
-    Option<Arc<RoaringBitmap>>,
-    Option<std::path::PathBuf>,
-);
+type NativeScanFile = (String, u64, Option<Arc<RoaringBitmap>>);
 
 type NativeScanSnapshot = (
-    Arc<crate::file_lifetime::FileLease>,
     ParquetSegment,
     Option<Arc<RoaringBitmap>>,
     Option<RoaringBitmap>,
@@ -1237,38 +1195,17 @@ async fn acquire_scan_snapshot(
             return Ok(None);
         };
         let remote = location.starts_with("s3://");
-        let snapshot = |lease: &crate::file_lifetime::FileLease| {
-            segment.check_lifetime()?;
-            segment.validate_file_lease(lease)?;
-            let (indexes, validity) = segment.scan_visibility_snapshot()?;
-            let bitmap = if remote || !index_pushdown {
-                None
-            } else {
-                indexes.scan_index_bitmap(&initial_request)
-            };
-            Ok((indexes, validity, bitmap))
-        };
-        let (lease, (indexes, validity, bitmap)) = if let Some(lease) = segment.admission_lease() {
-            let captured = snapshot(&lease)?;
-            (lease, captured)
-        } else if remote {
-            let key = segment.remote_lease_key(&location)?;
-            if let Some(token) = segment.read_lifetime() {
-                crate::file_lifetime::acquire_remote_snapshot_managed(&key, &token, snapshot)?
-            } else {
-                crate::file_lifetime::acquire_remote_snapshot(&key, snapshot)?
-            }
+        let (indexes, validity) = segment.scan_visibility_snapshot()?;
+        let bitmap = if remote || !index_pushdown {
+            None
         } else {
-            crate::file_lifetime::acquire_local_snapshot(Path::new(&location), snapshot)?
+            indexes.scan_index_bitmap(&initial_request)
         };
-        let location = lease
-            .path()
-            .map_or(location, |path| path.to_string_lossy().into_owned());
-        Ok(Some((lease, indexes, validity, bitmap, location)))
+        Ok(Some((indexes, validity, bitmap, location)))
     })
     .await
     .map_err(|error| anyhow::anyhow!("native snapshot acquisition task failed: {error}"))??;
-    let Some((lease, indexes, validity, bitmap, location)) = captured else {
+    let Some((indexes, validity, bitmap, location)) = captured else {
         return Ok(None);
     };
     if !index_pushdown
@@ -1277,23 +1214,18 @@ async fn acquire_scan_snapshot(
             && request.range_predicates.is_empty()
             && request.exclusion_predicates.is_empty())
     {
-        return Ok(Some((lease, indexes, validity, bitmap, location)));
+        return Ok(Some((indexes, validity, bitmap, location)));
     }
-    // The immutable object is already leased. Footer pruning can await IO;
-    // sidecar row positions are then captured under the replacement barrier,
-    // only when their original directory generation still exists.
+    // Footer pruning can await IO before the sidecar row positions are captured.
     indexes.ensure_column_stats().await?;
     if plan_time_bloom {
         indexes.ensure_bloom(&request.predicates).await?;
     }
     tokio::task::spawn_blocking(move || {
         indexes.check_lifetime()?;
-        crate::file_lifetime::with_local_mutation(|| {
-            indexes.check_lifetime()?;
-            let bitmap = indexes.scan_index_bitmap(&request);
-            indexes.check_lifetime()?;
-            Ok(Some((lease, indexes, validity, bitmap, location)))
-        })
+        let bitmap = indexes.scan_index_bitmap(&request);
+        indexes.check_lifetime()?;
+        Ok(Some((indexes, validity, bitmap, location)))
     })
     .await
     .map_err(|error| anyhow::anyhow!("native index acquisition task failed: {error}"))?

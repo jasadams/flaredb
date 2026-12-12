@@ -406,7 +406,6 @@ pub(crate) struct SegmentQueryExec {
 struct ScanContext {
     ctx: datafusion::prelude::SessionContext,
     view_name: String,
-    _leases: Vec<Arc<crate::file_lifetime::FileLease>>,
 }
 
 impl fmt::Debug for SegmentQueryExec {
@@ -1100,7 +1099,6 @@ impl SegmentQueryExec {
         Ok(ScanContext {
             ctx,
             view_name: "_batched_scan".to_owned(),
-            _leases: Vec::new(),
         })
     }
 
@@ -1600,8 +1598,6 @@ pub struct SegmentQueryPlanner {
     mutable_segments: Option<MutableSegmentsRegistry>,
     admitted_hot_batches: Option<(SchemaRef, Arc<Vec<RecordBatch>>)>,
     read_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-    admission_leases:
-        std::collections::HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
     table_providers: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
     /// In-memory bitmap registry for upsert invalidation bitmaps.
     /// The one validity store.
@@ -1706,7 +1702,6 @@ impl SegmentQueryPlanner {
             mutable_segments: None,
             admitted_hot_batches: None,
             read_lifetime: None,
-            admission_leases: std::collections::HashMap::new(),
             table_providers: None,
             bitmap_registry: None,
             segment_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -2099,7 +2094,7 @@ impl SegmentQueryPlanner {
 
     /// Whether any of `segment_metas` has a locally-built star-tree index on
     /// disk. The writer builds one per sealed segment at flush, so its committed
-    /// (single-copy Iceberg) segments retain a local `startree.idx` even though
+    /// (single-copy Iceberg) segments retain a local star-tree sidecar even though
     /// their data lives only in Iceberg; a reader with no local config has no local
     /// segment dirs and so returns `false` (keeping the cold-scan fallback).
     /// Used to route committed append-only serving through the per-segment
@@ -2111,10 +2106,12 @@ impl SegmentQueryPlanner {
     ) -> bool {
         let table_dir = self.data_dir.join("tables").join(table_name);
         segment_metas.iter().any(|m| {
-            table_dir
-                .join(&m.id)
-                .join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME)
-                .exists()
+            m.indexes.star_tree.as_ref().is_some_and(|state| {
+                state
+                    .files
+                    .iter()
+                    .any(|file| table_dir.join(&m.id).join(file).is_file())
+            })
         })
     }
 
@@ -2259,11 +2256,6 @@ impl SegmentQueryPlanner {
         admitted_planner.read_lifetime = session
             .config()
             .get_extension::<crate::read_lifetime::ReadLifetime>();
-        if let Some(view) = &native_view {
-            admitted_planner
-                .admission_leases
-                .clone_from(&view.local_leases);
-        }
         Ok(admitted_planner)
     }
 
@@ -2495,14 +2487,7 @@ impl SegmentQueryPlanner {
                 segment_id = %seg.id,
                 "segment cache miss — creating lazy-loaded segment"
             );
-            let mut ps = self.create_cached_segment(table_name, seg, table_schema, index_inputs)?;
-            let local_path = seg.local_parquet_path();
-            if let Some(lease) = local_path
-                .as_ref()
-                .and_then(|path| self.admission_leases.get(path))
-            {
-                ps = ps.with_admission_lease(Arc::clone(lease));
-            }
+            let ps = self.create_cached_segment(table_name, seg, table_schema, index_inputs)?;
             if let Some(token) = &self.read_lifetime {
                 token.check()?;
             }
@@ -2597,7 +2582,7 @@ impl SegmentQueryPlanner {
         let ps = ps.with_index_columns(inverted_columns.cloned(), bloom_columns.cloned());
         // Route index artifact resolution through the shared index catalog
         // seam (FLA Phase 1).
-        let ps = ps.with_index_catalog(Arc::clone(index_catalog), table_name);
+        let ps = ps.with_index_catalog(Arc::clone(index_catalog), table_name, seg.indexes.clone());
         Ok(ps)
     }
 }
@@ -3686,8 +3671,21 @@ mod tests {
         }
     }
 
+    /// A committed segment that records one local star-tree file.
+    fn seg_meta_with_star_file(id: &str, generation: u64) -> crate::catalog::SegmentMetadata {
+        let mut meta = seg_meta(id);
+        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, generation);
+        meta.indexes.star_tree = Some(crate::index_state::IndexState::built_now(
+            "config".to_owned(),
+            Some(1),
+            generation,
+            vec![filename],
+        ));
+        meta
+    }
+
     #[tokio::test]
-    async fn optimized_local_committed_scan_reuses_original_admission_pin_without_s3() {
+    async fn optimized_local_committed_scan_reuses_cached_segment_without_s3() {
         let directory = tempfile::tempdir().unwrap();
         let physical = directory.path().join("committed.parquet");
         let schema = raw_table_schema();
@@ -3713,9 +3711,6 @@ mod tests {
         let token =
             crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
         planner.read_lifetime = Some(Arc::clone(&token));
-        let (pin, ()) =
-            crate::file_lifetime::acquire_local_snapshot(&physical, |_| Ok(())).unwrap();
-        planner.admission_leases.insert(physical.clone(), pin);
         let indexes: Arc<dyn crate::index_catalog::IndexCatalog> =
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty());
         let segments = planner
@@ -3733,7 +3728,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(planner.segment_cache.read().unwrap().len(), 1);
-        std::fs::remove_file(&physical).unwrap();
         let result = segments[0]
             .query_async(&AggregationRequest {
                 group_by: vec![],
@@ -3790,7 +3784,7 @@ mod tests {
         assert_eq!(fresh.sealed_metadata().len(), 2);
     }
 
-    /// The single-copy writer builds a per-segment `startree.idx` on local disk
+    /// The single-copy writer builds a per-segment star-tree on local disk
     /// even though the data copy lives only in Iceberg. `has_local_star_tree`
     /// must detect that file so committed serving routes through the per-segment
     /// star-tree path (`ParquetSegment`) instead of the star-tree-less cold scan.
@@ -3799,23 +3793,24 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let data_dir = tmp.path().to_path_buf();
 
-        // Materialize tables/events/<seg>/startree.idx (no local data.parquet —
+        // Materialize the recorded tables/events/<seg>/star-tree file (no local data.parquet —
         // this is the single-copy layout).
         let seg_dir = data_dir
             .join("tables")
             .join("events")
             .join("events__p0__o100");
         std::fs::create_dir_all(&seg_dir).expect("seg dir");
+        let meta = seg_meta_with_star_file("events__p0__o100", 1);
         std::fs::write(
-            seg_dir.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+            seg_dir.join(&meta.indexes.star_tree.as_ref().unwrap().files[0]),
             b"startree-bytes",
         )
-        .expect("write startree.idx");
+        .expect("write the recorded star-tree");
 
         let (_sink_dir, planner) = planner_at(data_dir);
         assert!(
-            planner.has_local_star_tree("events", &[seg_meta("events__p0__o100")]),
-            "a present per-segment startree.idx must be detected (route to star-tree path)"
+            planner.has_local_star_tree("events", &[meta]),
+            "a recorded per-segment star-tree must be detected (route to star-tree path)"
         );
     }
 
@@ -3848,18 +3843,16 @@ mod tests {
             .join("events")
             .join("events__p0__o100");
         std::fs::create_dir_all(&with_idx).expect("seg dir");
+        let indexed = seg_meta_with_star_file("events__p0__o100", 1);
         std::fs::write(
-            with_idx.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+            with_idx.join(&indexed.indexes.star_tree.as_ref().unwrap().files[0]),
             b"startree-bytes",
         )
-        .expect("write startree.idx");
+        .expect("write the recorded star-tree");
 
         let (_sink_dir, planner) = planner_at(data_dir);
         assert!(
-            planner.has_local_star_tree(
-                "events",
-                &[seg_meta("events__p0__o100"), seg_meta("events__p0__o200")],
-            ),
+            planner.has_local_star_tree("events", &[indexed, seg_meta("events__p0__o200")],),
             "any segment with a local star-tree must route the table to the star-tree path"
         );
     }
@@ -4141,7 +4134,13 @@ mod tests {
         .unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
-        crate::inverted_index::build_and_write(dir, &[batch], &["id".to_owned()]).unwrap();
+        crate::inverted_index::build_and_write(
+            dir,
+            &[batch],
+            &["id".to_owned()],
+            crate::inverted_index::INVERTED_INDEX_FILENAME,
+        )
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4207,13 +4206,9 @@ mod tests {
         );
         let warm_misses = inverted.miss_count();
         assert_eq!(warm_misses, 1);
-        crate::file_lifetime::with_local_mutation(|| {
-            std::fs::rename(&directory, tmp.path().join("old"))?;
-            std::fs::create_dir(&directory)?;
-            write_inverted_count_fixture(&directory, Arc::clone(&schema), vec!["a", "a", "a"]);
-            Ok(())
-        })
-        .unwrap();
+        std::fs::rename(&directory, tmp.path().join("old")).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        write_inverted_count_fixture(&directory, Arc::clone(&schema), vec!["a", "a", "a"]);
         let current = Arc::new(
             SegmentQueryExec::new(
                 "events".to_owned(),

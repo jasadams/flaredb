@@ -12,7 +12,6 @@ use crate::catalog::Catalog;
 use crate::index_state::{IndexState, SidecarKind};
 use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
-use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -296,19 +295,14 @@ impl BackgroundIndexer {
 ///
 /// Index builds are best-effort: a failure for one segment should not prevent
 /// other segments from being indexed. Errors are logged to stderr.
-/// A build pins exactly one immutable data generation until attachment finishes.
+/// A build reads exactly the immutable data file the catalog holds for the job.
 struct IndexSource {
     table: crate::catalog::TableMetadata,
     segment: crate::catalog::SegmentMetadata,
-    lease: Arc<crate::file_lifetime::FileLease>,
 }
 
 impl IndexSource {
-    fn capture(
-        catalog: &RwLock<Catalog>,
-        job: &IndexJob,
-        remote_authority: Option<&str>,
-    ) -> anyhow::Result<Self> {
+    fn capture(catalog: &RwLock<Catalog>, job: &IndexJob) -> anyhow::Result<Self> {
         let cat = catalog
             .read()
             .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
@@ -322,29 +316,11 @@ impl IndexSource {
             .find(|segment| segment.id == job.segment_id)
             .context("index segment missing")?
             .clone();
-        let lease = if let Some(path) = segment.local_parquet_path() {
-            crate::file_lifetime::acquire_local(&path)?
-        } else {
-            let authority =
-                remote_authority.context("remote index job requires storage authority")?;
-            crate::file_lifetime::acquire_remote(&crate::file_lifetime::scoped_remote_key(
-                authority,
-                &segment.parquet_location,
-            ))?
-        };
         drop(cat);
-        Ok(Self {
-            table,
-            segment,
-            lease,
-        })
+        Ok(Self { table, segment })
     }
 
-    fn matches(
-        &self,
-        table: &crate::catalog::TableMetadata,
-        job: &IndexJob,
-    ) -> anyhow::Result<bool> {
+    fn matches(&self, table: &crate::catalog::TableMetadata, job: &IndexJob) -> bool {
         if table.table_uuid() != self.table.table_uuid()
             || table.reader_policy() != self.table.reader_policy()
             || table.transform_configs() != self.table.transform_configs()
@@ -352,25 +328,16 @@ impl IndexSource {
             || table.no_dictionary_columns() != self.table.no_dictionary_columns()
             || !action_matches(table, &job.action)
         {
-            return Ok(false);
+            return false;
         }
         let Some(segment) = table
             .segments()
             .iter()
             .find(|segment| segment.id == job.segment_id)
         else {
-            return Ok(false);
+            return false;
         };
-        if segment.parquet_location != self.segment.parquet_location {
-            return Ok(false);
-        }
-        if let Some(path) = segment.local_parquet_path() {
-            return Ok(
-                Some(crate::file_lifetime::local_generation(&path)?.as_str())
-                    == self.lease.generation(),
-            );
-        }
-        Ok(true)
+        segment.parquet_location == self.segment.parquet_location
     }
 }
 
@@ -467,17 +434,18 @@ async fn run_index_job(
     // The blocking task owns all publication guards; none cross an await.
     let capture_catalog = Arc::clone(catalog);
     let capture_job = job.clone();
-    let authority = object_store_config
-        .map(crate::file_lifetime::remote_store_config_authority)
-        .transpose()?;
-    let source = tokio::task::spawn_blocking(move || {
-        IndexSource::capture(&capture_catalog, &capture_job, authority.as_deref())
-    })
-    .await
-    .context("index source capture panicked")??;
+    let source =
+        tokio::task::spawn_blocking(move || IndexSource::capture(&capture_catalog, &capture_job))
+            .await
+            .context("index source capture panicked")??;
     if !action_matches(&source.table, &job.action) {
         return Ok(());
     }
+    let generation = crate::index_state::next_generation(
+        &directory,
+        sidecar_kind(&job.action),
+        source.segment.indexes.get(sidecar_kind(&job.action)),
+    );
     let staging = IndexStaging(
         data_dir
             .join(".index-builds")
@@ -489,11 +457,14 @@ async fn run_index_job(
     let batches = load_index_source_batches(&source, object_store_config, &job.action).await?;
     let build_job = job.clone();
     let build_table = source.table.clone();
-    let build_lease = Arc::clone(&source.lease);
     let (staging, index_size) = tokio::task::spawn_blocking(move || {
-        // A cancelled waiter cannot remove files while this worker builds them.
-        let _source_lease = build_lease;
-        let size = build_staged_index(&staging.0, &build_job.action, &build_table, batches)?;
+        let size = build_staged_index(
+            &staging.0,
+            &build_job.action,
+            &build_table,
+            batches,
+            generation,
+        )?;
         Ok::<_, anyhow::Error>((staging, size))
     })
     .await
@@ -514,6 +485,7 @@ async fn run_index_job(
             &source,
             IndexAttachOptions {
                 index_size,
+                generation,
                 provider_registry: providers.as_ref(),
             },
         )
@@ -555,34 +527,35 @@ fn clear_deleted_star_tree(
                 .any(|segment| segment.id == job.segment_id),
             "index segment missing"
         );
-        let unmanaged_index = table.reader_policy().is_none().then(|| {
-            cat.data_dir()
-                .join("tables")
-                .join(&job.table_name)
-                .join(&job.segment_id)
-                .join(STAR_TREE_INDEX_FILENAME)
-        });
+        let recorded: Vec<String> = table
+            .segments()
+            .iter()
+            .find(|segment| segment.id == job.segment_id)
+            .and_then(|segment| segment.indexes.star_tree.as_ref())
+            .map(|state| state.files.clone())
+            .unwrap_or_default();
         cat.set_segment_index(
             &job.table_name,
             &job.segment_id,
             SidecarKind::StarTree,
             None,
         )?;
-        if let Some(path) = unmanaged_index {
-            // Local reader generations retain hardlinks under the same barrier.
-            // Retiring the canonical name cannot remove their captured bytes.
-            crate::file_lifetime::with_local_mutation(|| {
-                anyhow::ensure!(
-                    cat.get_table(&job.table_name)
-                        .is_some_and(|table| action_matches(table, &job.action)),
-                    "index configuration changed before deletion"
-                );
-                match std::fs::remove_file(&path) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error).context("retire unmanaged star-tree index"),
+        // The record is cleared first: new queries resolve no star-tree. Any
+        // reader that resolved the old file keeps its bytes until it is done.
+        for filename in recorded {
+            let path = cat
+                .data_dir()
+                .join("tables")
+                .join(&job.table_name)
+                .join(&job.segment_id)
+                .join(filename);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).context("retire unmanaged star-tree index");
                 }
-            })?;
+            }
         }
         drop(cat);
         Ok(())
@@ -603,18 +576,12 @@ async fn load_index_source_batches(
 ) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
     if matches!(action, IndexAction::DeleteStarTree) {
         Ok(Vec::new())
-    } else if source.lease.path().is_some() {
-        let lease = Arc::clone(&source.lease);
-        Ok(tokio::task::spawn_blocking(move || {
-            read_segment_batches_from_path(
-                lease
-                    .path()
-                    .context("local index source lease missing path")?,
-            )
-            .map(|(_, batches)| batches)
+    } else if let Some(path) = source.segment.local_parquet_path() {
+        tokio::task::spawn_blocking(move || {
+            read_segment_batches_from_path(&path).map(|(_, batches)| batches)
         })
         .await
-        .context("index data read panicked")??)
+        .context("index data read panicked")?
     } else {
         let config =
             object_store_config.context("remote index job requires object storage config")?;
@@ -636,15 +603,20 @@ fn build_staged_index(
     action: &IndexAction,
     table: &crate::catalog::TableMetadata,
     batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+    generation: u64,
 ) -> anyhow::Result<Option<u64>> {
     match action {
-        IndexAction::StarTree { config, .. } => crate::segment::build_star_tree_from_batches(
-            directory,
-            batches,
-            config,
-            table.transform_configs(),
-        )
-        .map(Some),
+        IndexAction::StarTree { config, .. } => {
+            let filename = SidecarKind::StarTree.file_name(None, generation);
+            crate::segment::build_star_tree_from_batches(
+                directory,
+                batches,
+                config,
+                table.transform_configs(),
+                &filename,
+            )
+            .map(Some)
+        }
         IndexAction::InvertedIndex { columns, .. } => {
             let schema = batches
                 .first()
@@ -655,12 +627,17 @@ fn build_staged_index(
                     .index_of(column)
                     .with_context(|| format!("inverted column {column} absent from source"))?;
             }
-            inverted_index::build_and_write(directory, &batches, columns)?;
+            inverted_index::build_and_write(
+                directory,
+                &batches,
+                columns,
+                &SidecarKind::Inverted.file_name(None, generation),
+            )?;
             Ok(None)
         }
         IndexAction::RangeIndex { columns, .. } => {
             crate::ingestion::flush::build_range_indexes_from_batches(
-                &batches, directory, columns,
+                &batches, directory, columns, generation,
             )?;
             Ok(None)
         }
@@ -668,51 +645,82 @@ fn build_staged_index(
     }
 }
 
-fn staged_filenames(action: &IndexAction) -> Vec<String> {
+/// The index kind a job builds.
+const fn sidecar_kind(action: &IndexAction) -> SidecarKind {
     match action {
-        IndexAction::StarTree { .. } => vec![STAR_TREE_INDEX_FILENAME.to_owned()],
-        IndexAction::InvertedIndex { .. } => {
-            vec![inverted_index::INVERTED_INDEX_FILENAME.to_owned()]
+        IndexAction::StarTree { .. } | IndexAction::DeleteStarTree => SidecarKind::StarTree,
+        IndexAction::InvertedIndex { .. } => SidecarKind::Inverted,
+        IndexAction::RangeIndex { .. } => SidecarKind::Range,
+    }
+}
+
+/// The files a job's generation writes, relative to the segment directory.
+fn staged_filenames(action: &IndexAction, generation: u64) -> Vec<String> {
+    match action {
+        IndexAction::StarTree { .. } => {
+            vec![SidecarKind::StarTree.file_name(None, generation)]
         }
-        IndexAction::RangeIndex { columns, .. } => columns
-            .iter()
-            .map(|column| format!("range_{column}.idx"))
-            .collect(),
+        IndexAction::InvertedIndex { .. } => {
+            vec![SidecarKind::Inverted.file_name(None, generation)]
+        }
+        IndexAction::RangeIndex { columns, .. } => {
+            SidecarKind::Range.file_names(columns, generation)
+        }
         IndexAction::DeleteStarTree => Vec::new(),
     }
 }
 
 /// The index kind a job builds and the state to record for it once built.
-fn built_index(action: &IndexAction, index_size: Option<u64>) -> (SidecarKind, Option<IndexState>) {
+fn built_index(
+    action: &IndexAction,
+    index_size: Option<u64>,
+    generation: u64,
+    files: Vec<String>,
+) -> (SidecarKind, Option<IndexState>) {
     match action {
         IndexAction::StarTree { config_hash, .. } => (
             SidecarKind::StarTree,
-            Some(IndexState::built_now(config_hash.clone(), index_size)),
+            Some(IndexState::built_now(
+                config_hash.clone(),
+                index_size,
+                generation,
+                files,
+            )),
         ),
         IndexAction::DeleteStarTree => (SidecarKind::StarTree, None),
         IndexAction::InvertedIndex { config_hash, .. } => (
             SidecarKind::Inverted,
-            Some(IndexState::built_now(config_hash.clone(), None)),
+            Some(IndexState::built_now(
+                config_hash.clone(),
+                None,
+                generation,
+                files,
+            )),
         ),
         IndexAction::RangeIndex { config_hash, .. } => (
             SidecarKind::Range,
-            Some(IndexState::built_now(config_hash.clone(), None)),
+            Some(IndexState::built_now(
+                config_hash.clone(),
+                None,
+                generation,
+                files,
+            )),
         ),
     }
 }
 
-fn restore_index_files(
-    directory: &Path,
-    staging: &Path,
-    promoted: &[String],
-) -> anyhow::Result<()> {
-    for filename in promoted.iter().rev() {
-        let backup = staging.join(format!("{filename}.previous"));
-        if backup.exists() {
-            // Restore atomically: interruption must never remove live raw data.
-            std::fs::rename(backup, directory.join(filename))?;
-        } else {
-            std::fs::remove_file(directory.join(filename))?;
+/// Remove files published by a failed attachment. They were never recorded, so
+/// no reader can hold them; the next rebuild reuses a fresh generation.
+fn remove_published_files(directory: &Path, filenames: &[String]) -> anyhow::Result<()> {
+    for filename in filenames {
+        let path = directory.join(filename);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("remove unpublished index file {}", path.display()));
+            }
         }
     }
     Ok(())
@@ -732,46 +740,41 @@ fn index_publication_checkpoint(stage: u8) {
     });
 }
 
+/// Publish a staged generation under names it has never used before.
+///
+/// The whole set is validated first; each file is then renamed into place. A new
+/// generation never overwrites a file a reader may have resolved, so there is no
+/// backup or restore step: a failure removes only the files this call published.
 fn promote_index_files(
     directory: &Path,
     staging: &Path,
     filenames: &[String],
 ) -> anyhow::Result<Vec<String>> {
-    // Validate the whole set before touching any live artifact.
     for filename in filenames {
         anyhow::ensure!(
             staging.join(filename).is_file(),
             "missing staged index artifact {filename}"
         );
+        anyhow::ensure!(
+            !directory.join(filename).exists(),
+            "refusing to overwrite published index artifact {filename}"
+        );
     }
     let mut promoted = Vec::new();
     for filename in filenames {
-        let live = directory.join(filename);
-        let backup = staging.join(format!("{filename}.previous"));
-        if live.exists()
-            && let Err(error) = std::fs::hard_link(&live, &backup)
-        {
-            restore_index_files(directory, staging, &promoted)?;
-            return Err(error).context("back up previous index artifact");
-        }
-        #[cfg(test)]
-        index_publication_checkpoint(1);
-        if let Err(error) = std::fs::rename(staging.join(filename), &live) {
-            if backup.exists() {
-                std::fs::rename(&backup, &live)?;
-            }
-            restore_index_files(directory, staging, &promoted)?;
+        if let Err(error) = std::fs::rename(staging.join(filename), directory.join(filename)) {
+            remove_published_files(directory, &promoted)?;
             return Err(error).context("publish staged index artifact");
         }
         #[cfg(test)]
-        index_publication_checkpoint(2);
+        index_publication_checkpoint(1);
         promoted.push(filename.clone());
     }
     if !promoted.is_empty()
         && let Err(error) =
             std::fs::File::open(directory).and_then(|directory| directory.sync_all())
     {
-        restore_index_files(directory, staging, &promoted)?;
+        remove_published_files(directory, &promoted)?;
         return Err(error).context("sync published index artifacts before catalog commit");
     }
     Ok(promoted)
@@ -780,6 +783,7 @@ fn promote_index_files(
 #[derive(Clone, Copy, Default)]
 struct IndexAttachOptions<'a> {
     index_size: Option<u64>,
+    generation: u64,
     provider_registry: Option<&'a crate::ingestion::mutable_table_provider::TableProviderRegistry>,
 }
 
@@ -793,6 +797,7 @@ fn attach_staged_index(
 ) -> anyhow::Result<bool> {
     let IndexAttachOptions {
         index_size,
+        generation,
         provider_registry,
     } = options;
     let provider = provider_registry.and_then(|registry| {
@@ -805,26 +810,23 @@ fn attach_staged_index(
         let Some(table) = cat.get_table(&job.table_name).cloned() else {
             return Ok(false);
         };
-        if !source.matches(&table, job)? {
+        if !source.matches(&table, job) {
             return Ok(false);
         }
-        // Catalog-first storage-barrier order matches reader capture.
-        let attached = crate::file_lifetime::with_local_mutation(|| {
-            if !source.matches(&table, job)? {
-                return Ok(false);
-            }
-            let (kind, state) = built_index(&job.action, index_size);
-            let filenames = staged_filenames(&job.action);
-            let promoted = promote_index_files(directory, staging, &filenames)?;
-            if let Err(error) = cat.set_segment_index(&job.table_name, &job.segment_id, kind, state)
-            {
-                restore_index_files(directory, staging, &promoted)?;
-                return Err(error).context("publish index record");
-            }
-            Ok(true)
-        })?;
+        let (kind, state) = built_index(
+            &job.action,
+            index_size,
+            generation,
+            staged_filenames(&job.action, generation),
+        );
+        let filenames = staged_filenames(&job.action, generation);
+        let promoted = promote_index_files(directory, staging, &filenames)?;
+        if let Err(error) = cat.set_segment_index(&job.table_name, &job.segment_id, kind, state) {
+            remove_published_files(directory, &promoted)?;
+            return Err(error).context("publish index record");
+        }
         drop(cat);
-        Ok(attached)
+        Ok(true)
     };
     provider.as_ref().map_or_else(change, |provider| {
         provider.with_publication(catalog, &job.table_name, change)
@@ -1279,11 +1281,17 @@ mod tests {
         }
         indexer.shutdown().await;
 
-        // Verify the inverted index file was created.
-        let idx_path = seg_dir.join(crate::inverted_index::INVERTED_INDEX_FILENAME);
+        // Verify the recorded inverted index file was created.
+        let recorded = crate::index_state::IndexRecord::read(&seg_dir)
+            .expect("read index record")
+            .expect("index record written with the index")
+            .indexes
+            .inverted
+            .expect("inverted index recorded");
+        let idx_path = seg_dir.join(&recorded.files[0]);
         assert!(
             idx_path.exists(),
-            "inverted.idx should exist after build job"
+            "the recorded inverted index should exist after the build job"
         );
 
         // Verify the catalog was updated with the hash.
@@ -1348,7 +1356,12 @@ mod tests {
                         .to_string_lossy()
                         .into_owned(),
                     indexes: crate::index_state::SegmentIndexes {
-                        inverted: Some(IndexState::built_now(config_hash.clone(), None)),
+                        inverted: Some(IndexState::built_now(
+                            config_hash.clone(),
+                            None,
+                            1,
+                            vec![SidecarKind::Inverted.file_name(None, 1)],
+                        )),
                         ..Default::default()
                     },
                 },
@@ -1442,64 +1455,30 @@ mod tests {
         directory: &Path,
         source: &IndexSource,
         job: &IndexJob,
+        generation: u64,
     ) -> tempfile::TempDir {
         let staging = tempfile::TempDir::new_in(directory.parent().expect("table directory"))
             .expect("staging");
-        let (_, batches) =
-            read_segment_batches_from_path(source.lease.path().expect("local source"))
-                .expect("source rows");
-        build_staged_index(staging.path(), &job.action, &source.table, batches)
-            .expect("build staged index");
+        let (_, batches) = read_segment_batches_from_path(
+            &source.segment.local_parquet_path().expect("local source"),
+        )
+        .expect("source rows");
+        build_staged_index(
+            staging.path(),
+            &job.action,
+            &source.table,
+            batches,
+            generation,
+        )
+        .expect("build staged index");
         staging
-    }
-
-    #[test]
-    fn stale_index_job_cannot_attach_after_data_generation_replacement() {
-        let (_temp, catalog, directory, job) = staged_inverted_fixture();
-        let source = IndexSource::capture(&catalog, &job, None).expect("pin source");
-        let staging = stage_inverted_fixture(&directory, &source, &job);
-        let live_index = directory.join(inverted_index::INVERTED_INDEX_FILENAME);
-        std::fs::write(&live_index, b"new generation index").expect("current artifact");
-        let replacement = directory.join("replacement.parquet");
-        write_test_parquet_with_strings(&replacement);
-        crate::file_lifetime::with_local_mutation(|| {
-            std::fs::rename(replacement, directory.join("data.parquet"))?;
-            Ok(())
-        })
-        .expect("replace generation");
-        assert!(
-            !attach_staged_index(
-                &catalog,
-                &directory,
-                staging.path(),
-                &job,
-                &source,
-                IndexAttachOptions::default()
-            )
-            .expect("reject stale build")
-        );
-        assert_eq!(
-            std::fs::read(live_index).expect("live artifact"),
-            b"new generation index"
-        );
-        assert!(
-            catalog
-                .read()
-                .expect("catalog")
-                .get_table("cities")
-                .expect("table")
-                .segments()[0]
-                .indexes
-                .inverted
-                .is_none()
-        );
     }
 
     #[test]
     fn changed_config_rejects_staged_index_without_stamping_hash() {
         let (_temp, catalog, directory, job) = staged_inverted_fixture();
-        let source = IndexSource::capture(&catalog, &job, None).expect("pin source");
-        let staging = stage_inverted_fixture(&directory, &source, &job);
+        let source = IndexSource::capture(&catalog, &job).expect("pin source");
+        let staging = stage_inverted_fixture(&directory, &source, &job, 1);
         catalog
             .write()
             .expect("catalog")
@@ -1514,24 +1493,26 @@ mod tests {
                 staging.path(),
                 &job,
                 &source,
-                IndexAttachOptions::default()
+                IndexAttachOptions {
+                    generation: 1,
+                    ..IndexAttachOptions::default()
+                }
             )
             .expect("reject changed config")
         );
         assert!(
             !directory
-                .join(inverted_index::INVERTED_INDEX_FILENAME)
+                .join(SidecarKind::Inverted.file_name(None, 1))
                 .exists()
         );
     }
 
     #[test]
-    fn a_failed_index_record_write_restores_previous_index_and_metadata() {
+    fn a_failed_index_record_write_publishes_nothing() {
         let (_temp, catalog, directory, job) = staged_inverted_fixture();
-        let source = IndexSource::capture(&catalog, &job, None).expect("pin source");
-        let staging = stage_inverted_fixture(&directory, &source, &job);
-        let live_index = directory.join(inverted_index::INVERTED_INDEX_FILENAME);
-        std::fs::write(&live_index, b"previous index").expect("previous artifact");
+        let source = IndexSource::capture(&catalog, &job).expect("pin source");
+        let staging = stage_inverted_fixture(&directory, &source, &job, 1);
+        let live_index = directory.join(SidecarKind::Inverted.file_name(None, 1));
         // A directory where the record belongs makes publishing the record fail.
         std::fs::create_dir(directory.join(crate::index_state::INDEXES_FILENAME))
             .expect("force the index record write to fail");
@@ -1542,13 +1523,16 @@ mod tests {
                 staging.path(),
                 &job,
                 &source,
-                IndexAttachOptions::default()
+                IndexAttachOptions {
+                    generation: 1,
+                    ..IndexAttachOptions::default()
+                }
             )
             .is_err()
         );
-        assert_eq!(
-            std::fs::read(live_index).expect("restored artifact"),
-            b"previous index"
+        assert!(
+            !live_index.exists(),
+            "an unrecorded generation is removed again"
         );
         assert!(
             catalog
@@ -1581,36 +1565,52 @@ mod tests {
             .get_table(&job.table_name)
             .expect("table")
             .clone();
-        assert!(build_staged_index(staging.path(), &action, &table, batches).is_err());
+        assert!(build_staged_index(staging.path(), &action, &table, batches, 1).is_err());
         assert!(
             !staging
                 .path()
-                .join(inverted_index::INVERTED_INDEX_FILENAME)
+                .join(SidecarKind::Inverted.file_name(None, 1))
                 .exists()
         );
     }
     #[test]
-    fn partial_artifact_promotion_restores_every_previous_file() {
+    fn promotion_refuses_to_overwrite_a_published_file() {
         let live = tempfile::TempDir::new().expect("live directory");
         let staging = tempfile::TempDir::new().expect("staging directory");
-        for filename in ["one.idx", "two.idx"] {
-            std::fs::write(live.path().join(filename), b"old artifact").expect("old artifact");
-            std::fs::write(staging.path().join(filename), b"new artifact").expect("new artifact");
-        }
-        std::fs::create_dir(staging.path().join("two.idx.previous")).expect("block second backup");
+        let filename = SidecarKind::Inverted.file_name(None, 1);
+        std::fs::write(live.path().join(&filename), b"published").expect("published artifact");
+        std::fs::write(staging.path().join(&filename), b"staged").expect("staged artifact");
         assert!(
-            promote_index_files(
-                live.path(),
-                staging.path(),
-                &["one.idx".to_owned(), "two.idx".to_owned()]
-            )
-            .is_err()
+            promote_index_files(live.path(), staging.path(), &[filename.clone()]).is_err(),
+            "a rebuild must never replace a name a reader may have resolved"
         );
-        for filename in ["one.idx", "two.idx"] {
-            assert_eq!(
-                std::fs::read(live.path().join(filename)).expect("restored live artifact"),
-                b"old artifact"
-            );
-        }
+        assert_eq!(
+            std::fs::read(live.path().join(&filename)).expect("published artifact"),
+            b"published"
+        );
+        assert!(
+            staging.path().join(&filename).exists(),
+            "the refused staged file is kept"
+        );
+    }
+
+    #[test]
+    fn promotion_publishes_new_names_without_touching_the_previous_generation() {
+        let live = tempfile::TempDir::new().expect("live directory");
+        let staging = tempfile::TempDir::new().expect("staging directory");
+        let previous = SidecarKind::Inverted.file_name(None, 1);
+        let next = SidecarKind::Inverted.file_name(None, 2);
+        std::fs::write(live.path().join(&previous), b"previous").expect("previous artifact");
+        std::fs::write(staging.path().join(&next), b"next").expect("next artifact");
+        promote_index_files(live.path(), staging.path(), &[next.clone()])
+            .expect("publish next generation");
+        assert_eq!(
+            std::fs::read(live.path().join(&previous)).expect("previous artifact"),
+            b"previous"
+        );
+        assert_eq!(
+            std::fs::read(live.path().join(&next)).expect("next artifact"),
+            b"next"
+        );
     }
 }

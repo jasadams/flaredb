@@ -124,7 +124,7 @@ impl TableProvider for IcebergTableProvider {
 
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -137,18 +137,14 @@ impl TableProvider for IcebergTableProvider {
             .map_err(to_datafusion_error)?;
 
         // Create scan with fresh metadata (always use current snapshot)
-        Ok(Arc::new(
-            IcebergTableScan::new(
-                state,
-                table,
-                None, // Always use current snapshot for catalog-backed provider
-                self.schema.clone(),
-                projection,
-                filters,
-                limit,
-            )
-            .await?,
-        ))
+        Ok(Arc::new(IcebergTableScan::new(
+            table,
+            None, // Always use current snapshot for catalog-backed provider
+            self.schema.clone(),
+            projection,
+            filters,
+            limit,
+        )))
     }
 
     fn supports_filters_pushdown(
@@ -311,24 +307,20 @@ impl TableProvider for IcebergStaticTableProvider {
 
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         // Use cached table (no refresh)
-        Ok(Arc::new(
-            IcebergTableScan::new(
-                state,
-                self.table.clone(),
-                self.snapshot_id,
-                self.schema.clone(),
-                projection,
-                filters,
-                limit,
-            )
-            .await?,
-        ))
+        Ok(Arc::new(IcebergTableScan::new(
+            self.table.clone(),
+            self.snapshot_id,
+            self.schema.clone(),
+            projection,
+            filters,
+            limit,
+        )))
     }
 
     fn supports_filters_pushdown(

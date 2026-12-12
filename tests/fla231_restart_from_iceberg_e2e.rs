@@ -22,7 +22,9 @@ use rust_olap::committed_recovery::{
     RecoveryTargets, load_catalog_from_iceberg, recover_committed_tables,
 };
 use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
-use rust_olap::index_state::{INDEXES_FILENAME, IndexRecord, SegmentIndexes};
+use rust_olap::index_state::{
+    INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind,
+};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -691,8 +693,12 @@ async fn a_record_for_another_file_is_reset_and_its_old_sidecars_retired() {
     let data_dir = sealed.data_dir();
     let (stale, kept) = (&sealed.sales[0], &sealed.sales[1]);
     let stale_dir = data_dir.join("tables/sales").join(&stale.id);
-    let startree = stale_dir.join("startree.idx");
-    let inverted_file = stale_dir.join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME);
+    let aged = IndexRecord::read(&stale_dir)
+        .unwrap()
+        .expect("the seal records its indexes")
+        .indexes;
+    let startree = stale_dir.join(&aged.star_tree.as_ref().unwrap().files[0]);
+    let inverted_file = stale_dir.join(&aged.inverted.as_ref().unwrap().files[0]);
     assert!(startree.exists() && inverted_file.exists());
     assert!(stale.indexes.star_tree.is_some() && stale.indexes.inverted.is_some());
 
@@ -732,9 +738,25 @@ async fn a_record_for_another_file_is_reset_and_its_old_sidecars_retired() {
         assert_eq!(segments[1], *kept, "a matching record is kept as it was");
     }
 
-    // The restart rebuilds what was retired from the committed file.
+    assert!(
+        !startree.exists() && !inverted_file.exists(),
+        "startup retired the superseded files before anything was served"
+    );
+    // The restart rebuilds what was retired from the committed file as the
+    // segment's first generation.
     let harness = serve(&restarted, &data_dir, sealed.tmp, 3).await;
-    assert!(startree.exists() && inverted_file.exists());
+    let rebuilt = IndexRecord::read(&stale_dir)
+        .unwrap()
+        .expect("the rebuild records its indexes")
+        .indexes;
+    for file in rebuilt
+        .star_tree
+        .iter()
+        .chain(rebuilt.inverted.iter())
+        .flat_map(|state| state.files.iter())
+    {
+        assert!(stale_dir.join(file).exists(), "rebuilt file {file} exists");
+    }
     harness
         .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
         .await;
@@ -904,6 +926,176 @@ async fn a_deleted_index_record_rebuilds_exactly_that_segments_indexes() {
         "nothing left to rebuild after a restart that found every record"
     );
     drop(tmp_dir);
+}
+
+/// Superseded index generations left by rebuilds are removed at startup, when
+/// no query can be running; the generation `indexes.json` names is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_removes_superseded_index_generations_and_keeps_the_current_one() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let segment = &sealed.sales[0];
+    let directory = data_dir.join("tables/sales").join(&segment.id);
+    let record = IndexRecord::read(&directory)
+        .unwrap()
+        .expect("the seal records its indexes");
+    let current = record.indexes.star_tree.as_ref().expect("star-tree state");
+    let current_file = directory.join(&current.files[0]);
+
+    // The state a completed rebuild leaves: a new generation recorded, its
+    // predecessor still on disk until the next startup.
+    let generation = current.generation + 1;
+    let next_file = SidecarKind::StarTree.file_name(None, generation);
+    std::fs::copy(&current_file, directory.join(&next_file)).unwrap();
+    let mut rebuilt = record.clone();
+    rebuilt.indexes.star_tree = Some(IndexState::built_now(
+        current.config_hash.clone(),
+        current.size_bytes,
+        generation,
+        vec![next_file.clone()],
+    ));
+    rebuilt.write(&directory).unwrap();
+    let staged = directory.join(format!(
+        "{}.tmp",
+        SidecarKind::Inverted.file_name(None, generation)
+    ));
+    std::fs::write(&staged, b"partial build").unwrap();
+    // The crash window after the rename but before `indexes.json` is written:
+    // the new-name files exist while the record still names the old generation.
+    let orphan = directory.join(SidecarKind::StarTree.file_name(None, generation + 1));
+    std::fs::copy(&current_file, &orphan).unwrap();
+    std::fs::write(&orphan, b"renamed but unrecorded").unwrap();
+    let staging = data_dir.join(".index-builds/crashed");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("startree.9.idx"), b"partial").unwrap();
+
+    let restarted = restart(&data_dir).await;
+    assert!(
+        !current_file.exists(),
+        "the superseded generation is removed at startup"
+    );
+    assert!(
+        directory.join(&next_file).exists(),
+        "the recorded generation is kept"
+    );
+    assert!(!staged.exists(), "a staging leftover is removed");
+    assert!(
+        !orphan.exists(),
+        "an unrecorded renamed file is removed, the record still names the intact generation"
+    );
+    assert!(
+        !data_dir.join(".index-builds").exists(),
+        "a crashed build's staging directory is removed at startup"
+    );
+    assert!(
+        !directory
+            .join(SidecarKind::StarTree.file_name(None, generation + 1))
+            .exists(),
+        "nothing new is invented"
+    );
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let rebuilt_segment = &catalog.get_table("sales").unwrap().segments()[0];
+        assert_eq!(rebuilt_segment.indexes, rebuilt.indexes);
+    }
+}
+
+/// A pre-generation `indexes.json` (no generation, no file names) is a cache
+/// miss: the segment's indexes are rebuilt at startup, and the old fixed-name
+/// files are retired. There is no migration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_generation_index_record_is_rebuilt_instead_of_read() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let segment = &sealed.sales[0];
+    let directory = data_dir.join("tables/sales").join(&segment.id);
+    let record = IndexRecord::read(&directory)
+        .unwrap()
+        .expect("the seal records its indexes");
+    let current = record.indexes.star_tree.as_ref().expect("star-tree state");
+    let old_file = directory.join(&current.files[0]);
+    assert!(old_file.exists());
+
+    // The exact shape a pre-FLA-242 server wrote: no generation, no file names.
+    let old = serde_json::json!({
+        "parquet_location": record.parquet_location,
+        "row_count": record.row_count,
+        "table_uuid": record.table_uuid,
+        "star_tree": {
+            "config_hash": current.config_hash,
+            "size_bytes": current.size_bytes,
+            "built_at": current.built_at.to_rfc3339(),
+        },
+    });
+    std::fs::write(
+        directory.join(INDEXES_FILENAME),
+        serde_json::to_vec_pretty(&old).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        IndexRecord::read(&directory).unwrap(),
+        None,
+        "a pre-generation record is a cache miss"
+    );
+
+    let restarted = restart(&data_dir).await;
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let reset = &catalog.get_table("sales").unwrap().segments()[0];
+        assert_eq!(reset.indexes, SegmentIndexes::default());
+    }
+    assert!(!old_file.exists(), "old fixed-name files are retired");
+
+    // The startup index plan rebuilds that segment under generation names.
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 3).await;
+    let rebuilt = IndexRecord::read(&directory)
+        .unwrap()
+        .expect("the rebuild records its indexes");
+    let rebuilt = rebuilt.indexes.star_tree.as_ref().expect("star-tree state");
+    assert_eq!(rebuilt.generation, 1);
+    for file in &rebuilt.files {
+        assert!(directory.join(file).exists(), "rebuilt file {file} exists");
+    }
+    harness
+        .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
+        .await;
+}
+
+/// A corrupt `indexes.json` keeps the pre-FLA-242 behaviour: the record and
+/// the segment's index files are retired, and the indexes are rebuilt. It is
+/// not read as a legacy record and never trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupt_index_record_is_retired_like_before() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let segment = &sealed.sales[0];
+    let directory = data_dir.join("tables/sales").join(&segment.id);
+    let record = IndexRecord::read(&directory)
+        .unwrap()
+        .expect("the seal records its indexes");
+    let current = record.indexes.star_tree.as_ref().expect("star-tree state");
+    let old_file = directory.join(&current.files[0]);
+    assert!(old_file.exists());
+    std::fs::write(directory.join(INDEXES_FILENAME), b"{not json").unwrap();
+    assert!(matches!(
+        IndexRecord::read_state(&directory).unwrap(),
+        rust_olap::index_state::IndexRecordState::Unreadable
+    ));
+
+    let restarted = restart(&data_dir).await;
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let reset = &catalog.get_table("sales").unwrap().segments()[0];
+        assert_eq!(reset.indexes, SegmentIndexes::default());
+    }
+    assert!(
+        !old_file.exists(),
+        "a corrupt record retires the segment's sidecars as before"
+    );
+    assert!(
+        !directory.join(INDEXES_FILENAME).exists(),
+        "the unreadable record itself is removed"
+    );
 }
 
 // ---------------------------------------------------------------------------

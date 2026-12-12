@@ -21,7 +21,6 @@ use std::vec;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use datafusion::catalog::Session;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::Result as DFResult;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -60,8 +59,6 @@ impl std::fmt::Debug for IcebergParquetReadHooksFactory {
 pub struct IcebergTableScan {
     /// A table in the catalog.
     table: Table,
-    /// Metadata-only admitted tasks and their storage ownership.
-    prepared: Option<Arc<iceberg::scan::PreparedTableScan>>,
     /// Snapshot of the table to scan.
     snapshot_id: Option<i64>,
     /// Stores certain, often expensive to compute,
@@ -77,15 +74,14 @@ pub struct IcebergTableScan {
 
 impl IcebergTableScan {
     /// Creates a new [`IcebergTableScan`] object.
-    pub(crate) async fn new(
-        state: &dyn Session,
+    pub(crate) fn new(
         table: Table,
         snapshot_id: Option<i64>,
         schema: ArrowSchemaRef,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
-    ) -> DFResult<Self> {
+    ) -> Self {
         let output_schema = match projection {
             None => schema.clone(),
             Some(projection) => Arc::new(schema.project(projection).unwrap()),
@@ -94,35 +90,14 @@ impl IcebergTableScan {
         let projection = get_column_names(schema.clone(), projection);
         let predicates = convert_filters_to_predicate(filters);
 
-        let context = state.task_ctx();
-        let hooks = context
-            .session_config()
-            .get_extension::<IcebergParquetReadHooksFactory>()
-            .map(|factory| (factory.0)(&context))
-            .or_else(|| {
-                context
-                    .session_config()
-                    .get_extension::<IcebergParquetReadHooks>()
-                    .map(|hooks| hooks.0.clone())
-            });
-        let prepared = match hooks {
-            Some(hooks) => Some(Arc::new(
-                build_table_scan(&table, snapshot_id, projection.clone(), predicates.clone())?
-                    .prepare_with_hooks(hooks)
-                    .await
-                    .map_err(to_datafusion_error)?,
-            )),
-            None => None,
-        };
-        Ok(Self {
+        Self {
             table,
-            prepared,
             snapshot_id,
             plan_properties,
             projection,
             predicates,
             limit,
-        })
+        }
     }
 
     pub fn table(&self) -> &Table {
@@ -202,7 +177,6 @@ impl ExecutionPlan for IcebergTableScan {
             });
         let fut = get_batch_stream(
             self.table.clone(),
-            self.prepared.clone(),
             self.snapshot_id,
             self.projection.clone(),
             self.predicates.clone(),
@@ -267,21 +241,11 @@ impl DisplayAs for IcebergTableScan {
 /// and then converts it into a stream of Arrow [`RecordBatch`]es.
 async fn get_batch_stream(
     table: Table,
-    prepared: Option<Arc<iceberg::scan::PreparedTableScan>>,
     snapshot_id: Option<i64>,
     column_names: Option<Vec<String>>,
     predicates: Option<Predicate>,
     hooks: Option<Arc<IcebergParquetReadHooks>>,
 ) -> DFResult<Pin<Box<dyn Stream<Item = DFResult<RecordBatch>> + Send>>> {
-    if let Some(prepared) = prepared {
-        let stream = match hooks {
-            Some(hooks) => prepared.to_arrow_with_hooks(hooks.0.clone()).await,
-            None => prepared.to_arrow().await,
-        }
-        .map_err(to_datafusion_error)?
-        .map_err(to_datafusion_error);
-        return Ok(Box::pin(stream));
-    }
     let table_scan = build_table_scan(&table, snapshot_id, column_names, predicates)?;
     let stream = match hooks {
         Some(hooks) => table_scan.to_arrow_with_hooks(hooks.0.clone()).await,

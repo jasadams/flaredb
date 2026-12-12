@@ -16,6 +16,5 @@ LifetimeExec
                     UnionExec
                       LifetimeExec
                         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
-                          LeaseExec: files=2
-                            DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[event_hour, event_type], file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
+                          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[event_hour, event_type], file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
                       DataSourceExec: partitions=1, partition_sizes=[1]

@@ -3,6 +3,5 @@ source: tests/common/mod.rs
 description: "SELECT country, duration_ms FROM t ORDER BY duration_ms"
 expression: text
 ---
-LeaseExec: files=1
-  SortExec: expr=[duration_ms@1 ASC NULLS LAST], preserve_partitioning=[false]
-    DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, duration_ms], file_type=parquet, sort_order_for_reorder=[duration_ms@1 ASC NULLS LAST]
+SortExec: expr=[duration_ms@1 ASC NULLS LAST], preserve_partitioning=[false]
+  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, duration_ms], file_type=parquet, sort_order_for_reorder=[duration_ms@1 ASC NULLS LAST]

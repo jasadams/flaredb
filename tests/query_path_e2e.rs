@@ -3266,22 +3266,34 @@ fn fla189_fixture_file_hashes(h: &OptimizationTestHarness) -> Vec<(String, Optio
         .map(|segment| segment.id.clone())
         .collect();
     let mut files = Vec::new();
-    for id in ids {
-        for name in [
-            "data.parquet",
-            rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME,
-            "metadata.json",
-        ] {
-            let path = h
-                .tmp_dir
-                .path()
-                .join("data/tables/events")
-                .join(&id)
-                .join(name);
+    let segments = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .segments()
+        .to_vec();
+    for segment in segments {
+        let dir = h
+            .tmp_dir
+            .path()
+            .join("data/tables/events")
+            .join(&segment.id);
+        let mut names = vec!["data.parquet".to_owned(), "metadata.json".to_owned()];
+        names.extend(
+            segment
+                .indexes
+                .star_tree
+                .iter()
+                .flat_map(|state| state.files.clone()),
+        );
+        for name in names {
+            let path = dir.join(&name);
             let hash = path
                 .exists()
                 .then(|| format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())));
-            files.push((format!("{id}/{name}"), hash));
+            files.push((format!("{}/{}", segment.id, name), hash));
         }
     }
     files.sort();

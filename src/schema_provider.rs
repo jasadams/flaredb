@@ -56,7 +56,6 @@ pub struct OlapSchema {
     /// deployments (no upsert table ever registers a bitmap). The registry is the
     /// one validity store.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
-    admission_leases: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
     admission_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
@@ -81,7 +80,6 @@ pub struct NativeAdmittedTable {
         Arc<Vec<datafusion::arrow::record_batch::RecordBatch>>,
     )>,
     pub owned_table: Option<Arc<iceberg::table::Table>>,
-    pub local_leases: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
 }
 impl fmt::Debug for NativeAdmittedTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -153,7 +151,6 @@ struct NativeCapture<'a> {
     data_dir: &'a std::path::Path,
     lifetime: &'a Arc<crate::read_lifetime::ReadLifetime>,
     override_provider: Option<Arc<dyn TableProvider>>,
-    pins: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
     hot_batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     validity: Option<crate::bitmap_registry::TableValidity>,
 }
@@ -194,7 +191,6 @@ impl OlapSchema {
             object_store_config: None,
             recovery_registry: None,
             bitmap_registry: None,
-            admission_leases: HashMap::new(),
             admission_lifetime: None,
         }
     }
@@ -230,7 +226,6 @@ impl OlapSchema {
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
-            admission_leases: HashMap::new(),
             admission_lifetime: None,
         };
         let name = name.to_owned();
@@ -391,13 +386,12 @@ impl OlapSchema {
         table = Self::with_segments(table, name, &sealed, &data_dir)?;
 
         lifetime.check()?;
-        let mut view = self.capture_pinned_native(NativeCapture {
+        let mut view = self.capture_native_contents(NativeCapture {
             name,
             table: &table,
             data_dir: &data_dir,
             lifetime,
             override_provider,
-            pins: HashMap::new(),
             hot_batches,
             validity,
         })?;
@@ -429,28 +423,6 @@ impl OlapSchema {
             .context("captured native table disappeared")
     }
 
-    fn capture_pinned_native(
-        &self,
-        mut capture: NativeCapture<'_>,
-    ) -> anyhow::Result<NativeAdmittedTable> {
-        let paths: Vec<_> = capture
-            .table
-            .segments()
-            .iter()
-            .filter_map(crate::catalog::SegmentMetadata::local_parquet_path)
-            .collect();
-        let (_, view) = crate::file_lifetime::acquire_local_snapshots(&paths, |leases| {
-            capture.lifetime.check()?;
-            capture.pins = paths
-                .iter()
-                .cloned()
-                .zip(leases.iter().map(Arc::clone))
-                .collect();
-            self.capture_native_contents(capture)
-        })?;
-        Ok(view)
-    }
-
     fn capture_native_contents(
         &self,
         capture: NativeCapture<'_>,
@@ -462,7 +434,6 @@ impl OlapSchema {
             data_dir,
             lifetime,
             override_provider,
-            pins,
             hot_batches,
             validity,
         } = capture;
@@ -480,7 +451,6 @@ impl OlapSchema {
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: Some(Arc::clone(&bitmaps)),
-            admission_leases: pins.clone(),
             admission_lifetime: Some(Arc::clone(lifetime)),
         };
         let immutable = admitted_storage
@@ -527,7 +497,6 @@ impl OlapSchema {
             provider,
             segment_cache: Arc::new(RwLock::new(HashMap::new())),
             has_mutable_override,
-            local_leases: pins,
         })
     }
 
@@ -649,7 +618,6 @@ impl SchemaProvider for OlapSchema {
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
-            admission_leases: self.admission_leases.clone(),
             admission_lifetime: self.admission_lifetime.as_ref().map(Arc::clone),
         };
         let name = name.to_owned();
@@ -779,19 +747,11 @@ impl OlapSchema {
                 } else {
                     ps
                 };
-                let ps = if let Some(lease) = seg
-                    .local_parquet_path()
-                    .as_ref()
-                    .and_then(|path| self.admission_leases.get(path))
-                {
-                    ps.with_admission_lease(Arc::clone(lease))
-                } else {
-                    ps
-                };
                 let ps = ps.with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
                 let ps = ps
                     .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
-                let ps = ps.with_index_catalog(Arc::clone(&index_catalog), name);
+                let ps =
+                    ps.with_index_catalog(Arc::clone(&index_catalog), name, seg.indexes.clone());
                 if let Some(lifetime) = &self.admission_lifetime {
                     lifetime.check()?;
                 }
@@ -883,7 +843,6 @@ mod tests {
             Default::default(),
         )
         .await;
-        let source = crate::test_utils::sealed_data_file(&metadata);
         let mut catalog = Catalog::new(directory.path());
         catalog.create_table("items", arrow_schema).unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
@@ -931,15 +890,11 @@ mod tests {
             roaring::RoaringBitmap::from_iter([1]),
         )
         .unwrap();
-        {
-            let mut writer = catalog.write().unwrap();
-            crate::file_lifetime::with_local_mutation(|| {
-                writer.remove_segment("items", &metadata.id)?;
-                std::fs::remove_file(&source)?;
-                Ok(())
-            })
+        catalog
+            .write()
+            .unwrap()
+            .remove_segment("items", &metadata.id)
             .unwrap();
-        }
         assert_eq!(
             admitted
                 .catalog
@@ -958,7 +913,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0]
         );
-        assert_eq!(admitted.local_leases.len(), 1);
         let ctx =
             SessionContext::new_with_config(crate::default_session_config().with_extension(token));
         ctx.register_table("items", admitted.provider).unwrap();

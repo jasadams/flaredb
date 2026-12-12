@@ -524,6 +524,21 @@ impl SegmentIndexes {
         }
     }
 
+    /// Whether a resolved star-tree sidecar currently exists on disk, without
+    /// loading its bytes. Availability is the recorded generation's file, never a
+    /// fixed name.
+    pub fn star_tree_file_is_present(&self) -> bool {
+        self.resolve_local(IndexKind::StarTree, None)
+            .ok()
+            .flatten()
+            .is_some_and(|path| path.is_file())
+    }
+
+    /// The resolved star-tree sidecar path of the recorded generation.
+    pub fn star_tree_path(&self) -> Result<Option<PathBuf>> {
+        self.resolve_local(IndexKind::StarTree, None)
+    }
+
     /// Return the inverted index for this segment, loading it through the
     /// shared cache on first access.
     ///
@@ -572,8 +587,8 @@ impl SegmentIndexes {
     /// Return the range index for a specific column, loading it through the
     /// shared cache on first access.
     ///
-    /// Range index files are stored as `range_{column}.idx` in the segment
-    /// directory.
+    /// Range index files are stored as `range_{column}.{generation}.idx` in the
+    /// segment directory, as `indexes.json` records.
     ///
     /// Returns `Ok(None)` when no range cache is configured or the range
     /// index file does not exist on disk.
@@ -1022,9 +1037,7 @@ mod tests {
 
     use super::*;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
-    use crate::inverted_index::INVERTED_INDEX_FILENAME;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-    use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
     fn test_star_tree_config() -> StarTreeConfig {
         StarTreeConfig {
@@ -1083,9 +1096,18 @@ mod tests {
         .await;
 
         let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
-
-        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        assert!(idx_path.exists(), "star-tree index file should exist");
+        let idx_path = crate::test_utils::recorded_index_file(
+            &data_dir,
+            "cities",
+            &seg_meta,
+            crate::index_state::SidecarKind::StarTree,
+            None,
+        )
+        .expect("the seal records its star-tree");
+        assert!(
+            idx_path.exists(),
+            "the recorded star-tree index should exist"
+        );
 
         let data_file = crate::test_utils::sealed_data_file(&seg_meta);
         (tmp, segment_dir, data_file)
@@ -1114,8 +1136,18 @@ mod tests {
         .await;
 
         let segment_dir = crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta);
-        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-        assert!(idx_path.exists(), "inverted index file should exist");
+        let idx_path = crate::test_utils::recorded_index_file(
+            &data_dir,
+            "cities",
+            &seg_meta,
+            crate::index_state::SidecarKind::Inverted,
+            None,
+        )
+        .expect("the seal records its inverted index");
+        assert!(
+            idx_path.exists(),
+            "the recorded inverted index should exist"
+        );
 
         (tmp, segment_dir)
     }
@@ -1237,6 +1269,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn star_tree_returns_some_when_cache_and_file_exist() {
         let (_tmp, segment_dir, _data_file) = setup_indexed_segment().await;
+        let record = crate::index_state::IndexRecord::read(&segment_dir)
+            .unwrap()
+            .expect("the seal records its indexes")
+            .indexes;
+        let binding =
+            DataBinding::local(Arc::from("cities"), segment_dir.clone()).with_indexes(record);
 
         let cache = Arc::new(StarTreeIndexCache::new(100 * 1024 * 1024));
         let indexes = SegmentIndexes::new(
@@ -1246,7 +1284,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .with_catalog(Arc::new(ManifestIndexCatalog::empty()), binding);
 
         let result = indexes.star_tree().expect("should not error");
         assert!(
@@ -1270,6 +1309,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inverted_returns_some_when_cache_and_file_exist() {
         let (_tmp, segment_dir) = setup_inverted_indexed_segment().await;
+        let record = crate::index_state::IndexRecord::read(&segment_dir)
+            .unwrap()
+            .expect("the seal records its indexes")
+            .indexes;
+        let binding =
+            DataBinding::local(Arc::from("cities"), segment_dir.clone()).with_indexes(record);
 
         let cache = Arc::new(InvertedIndexCache::new(100 * 1024 * 1024));
         let indexes = SegmentIndexes::new(
@@ -1279,7 +1324,8 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+        .with_catalog(Arc::new(ManifestIndexCatalog::empty()), binding);
 
         let result = indexes.inverted().expect("should not error");
         assert!(

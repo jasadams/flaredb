@@ -7,5 +7,4 @@ AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
   CoalescePartitionsExec
     AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
-        LeaseExec: files=2
-          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=region@0 = 9 AND region@0 > 9 AND region@0 = 9 AND region@0 > 9, pruning_predicate=region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1 AND region_null_count@2 != row_count@3 AND region_max@1 > 9 AND region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1 AND region_null_count@2 != row_count@3 AND region_max@1 > 9, required_guarantees=[region in (9)]
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=region@0 = 9 AND region@0 > 9 AND region@0 = 9 AND region@0 > 9, pruning_predicate=region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1 AND region_null_count@2 != row_count@3 AND region_max@1 > 9 AND region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1 AND region_null_count@2 != row_count@3 AND region_max@1 > 9, required_guarantees=[region in (9)]

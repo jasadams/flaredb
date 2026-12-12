@@ -741,6 +741,7 @@ impl Catalog {
         let mut indexes = segment.indexes.clone();
         indexes.set(kind, state);
         IndexRecord {
+            version: crate::index_state::INDEX_RECORD_VERSION,
             parquet_location: segment.parquet_location.clone(),
             row_count: segment.row_count,
             table_uuid: Some(table_uuid),
@@ -2547,7 +2548,12 @@ mod tests {
     fn set_segment_index_updates_memory_and_the_segment_record() {
         let directory = tempfile::tempdir().unwrap();
         let mut catalog = catalog_with_segment(&directory);
-        let state = IndexState::built_now("hash-a".to_owned(), Some(64));
+        let state = IndexState::built_now(
+            "hash-a".to_owned(),
+            Some(64),
+            1,
+            vec![SidecarKind::StarTree.file_name(None, 1)],
+        );
         catalog
             .set_segment_index(
                 "events",
@@ -2582,7 +2588,12 @@ mod tests {
                     "events",
                     "seg-1",
                     kind,
-                    Some(IndexState::built_now(hash.to_owned(), None)),
+                    Some(IndexState::built_now(
+                        hash.to_owned(),
+                        None,
+                        1,
+                        vec![kind.file_name(None, 1)],
+                    )),
                 )
                 .unwrap();
         }
@@ -2604,7 +2615,12 @@ mod tests {
     fn set_segment_index_for_a_missing_table_or_segment_errors_and_writes_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let mut catalog = catalog_with_segment(&directory);
-        let state = Some(IndexState::built_now("h".to_owned(), None));
+        let state = Some(IndexState::built_now(
+            "h".to_owned(),
+            None,
+            1,
+            vec![SidecarKind::Range.file_name(Some("id"), 1)],
+        ));
         assert!(
             catalog
                 .set_segment_index("nope", "seg-1", SidecarKind::Range, state.clone())
@@ -2636,7 +2652,12 @@ mod tests {
                 "events",
                 "seg-1",
                 SidecarKind::Range,
-                Some(IndexState::built_now("h".to_owned(), None)),
+                Some(IndexState::built_now(
+                    "h".to_owned(),
+                    None,
+                    1,
+                    vec![SidecarKind::Range.file_name(Some("id"), 1)],
+                )),
             )
             .unwrap_err();
         assert!(!error.to_string().is_empty());
