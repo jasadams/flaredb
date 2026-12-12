@@ -23,7 +23,7 @@ fn mutation_rejected(operation: &str) -> Error {
     Error::new(
         ErrorKind::FeatureUnsupported,
         format!(
-            "Owned catalog {operation} rejected: use IcebergSink serialized maintenance APIs; direct catalog mutations bypass bounded reader admission and retirement"
+            "Owned catalog {operation} rejected: use IcebergSink serialized maintenance APIs; direct catalog mutations bypass bounded reader admission"
         ),
     )
 }

@@ -273,7 +273,8 @@ configuration, segments and resume offsets come from Iceberg at start; `DROP TAB
 once the Iceberg table is dropped, then deletes the table's local directory. Startup deletes
 local table directories Iceberg does not hold, and directories whose `indexes.json` records name
 a different Iceberg UUID than the current table of that name; this finishes a DROP that crashed
-between those two steps.
+between those two steps. Startup also deletes the local `reader-retirement/` and
+`reader-pending-drops/` directories left by older writers, which nothing reads any more.
 
 File lifetime for readers is still a separate layer: query leases hold hardlinked generations
 of local files (`src/file_lifetime.rs`), and read deadlines come from `src/read_lifetime.rs`
