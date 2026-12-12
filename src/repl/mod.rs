@@ -496,12 +496,15 @@ pub async fn drop_table_command(
     table_name: &str,
     repl_state: &mut ReplState,
 ) -> Result<()> {
+    let had_ingestion = repl_state.active_ingestions.contains_key(table_name);
     stop_ingestion_for_drop(table_name, repl_state).await?;
     // An ingestion-registered provider (OlapSchema override) must not keep the
-    // dropped table planable after its catalog entry is gone.
-    ctx.deregister_table(format!("public.{table_name}"))
+    // dropped table planable after its catalog entry is gone. Keep it so a
+    // refused DROP can put it back.
+    let provider = ctx
+        .deregister_table(format!("public.{table_name}"))
         .with_context(|| format!("failed to deregister table '{table_name}' from the session"))?;
-    commands::table::handle_drop(
+    let dropped = commands::table::handle_drop(
         catalog,
         data_dir,
         table_name,
@@ -513,21 +516,86 @@ pub async fn drop_table_command(
             pk_index: Some(&repl_state.pk_index_registry),
             table_providers: Some(&repl_state.table_provider_registry),
             mutable_segments: Some(&repl_state.mutable_segments_registry),
+            health: Some(&repl_state.health_registry),
         },
     )
-    .await
+    .await;
+    let refused = dropped.as_ref().err().is_some_and(|error| {
+        error
+            .downcast_ref::<rust_olap::storage_drop::DropNotPublished>()
+            .is_some()
+    });
+    if refused {
+        restore_after_refused_drop(
+            ctx,
+            catalog,
+            data_dir,
+            table_name,
+            provider,
+            had_ingestion,
+            repl_state,
+        )
+        .with_context(|| format!("DROP of '{table_name}' was refused"))?;
+    }
+    dropped
 }
 
-/// Stop and join the table's ingestion, if it has one. The Iceberg ingestion
-/// configuration is not rewritten: the table is about to be dropped.
+/// Put back what [`drop_table_command`] stopped before a refused Iceberg drop:
+/// the table's ingestion (from its Iceberg configuration, as a normal start
+/// would) or, when it was not ingesting, its previously published provider and
+/// validity snapshot.
+fn restore_after_refused_drop(
+    ctx: &SessionContext,
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    table_name: &str,
+    provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
+    had_ingestion: bool,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    if had_ingestion {
+        let config = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+            .get_table(table_name)
+            .and_then(|table| table.ingestion_config().cloned());
+        if let Some(config) = config {
+            match crate::recovery::start_ingestion_pipeline(
+                ctx, data_dir, catalog, repl_state, table_name, &config,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    // Keep the table queryable even when its ingestion cannot
+                    // resume; the refusal is already an error the caller sees.
+                    if let Some(provider) = provider {
+                        ctx.register_table(format!("public.{table_name}"), provider)?;
+                    }
+                    return Err(error).context("restart the refused table's ingestion");
+                }
+            }
+        }
+    }
+    if let Some(provider) = provider {
+        ctx.register_table(format!("public.{table_name}"), provider)?;
+    }
+    Ok(())
+}
+
+/// Stop and join the table's ingestion, if it has one. The table's entry stays
+/// visible until its tasks have finished; a failed join puts it back. The
+/// Iceberg ingestion configuration is not rewritten: the table is about to be
+/// dropped.
 async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) -> Result<()> {
     let Some(mut active) = repl_state.active_ingestions.remove(table_name) else {
         return Ok(());
     };
-    active
-        .stop()
-        .await
-        .with_context(|| format!("failed to stop ingestion for table '{table_name}'"))?;
+    if let Err(error) = active.stop().await {
+        repl_state
+            .active_ingestions
+            .insert(table_name.to_owned(), active);
+        return Err(error)
+            .with_context(|| format!("failed to stop ingestion for table '{table_name}'"));
+    }
     if repl_state.active_ingestions.is_empty()
         && let Some(runtime) = repl_state.ingestion_runtime.take()
     {

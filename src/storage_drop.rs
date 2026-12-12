@@ -28,6 +28,55 @@ use crate::ingestion::mutable_table_provider::TableProviderRegistry;
 use crate::query_exec::MutableSegmentsRegistry;
 use crate::upsert::PkIndexRegistry;
 
+/// The Iceberg drop was refused while the targeted table was still present.
+///
+/// The in-memory catalog entry and the generation fence were restored; nothing
+/// was dropped. The command handler re-registers the session provider and
+/// restarts the table's ingestion.
+#[derive(Debug)]
+pub struct DropNotPublished {
+    pub error: anyhow::Error,
+}
+
+impl std::fmt::Display for DropNotPublished {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "DROP not published; the table is still in Iceberg: {:#}",
+            self.error
+        )
+    }
+}
+
+impl std::error::Error for DropNotPublished {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
+/// The table left memory and its Iceberg table is gone or its outcome is unknown.
+///
+/// Local cleanup was attempted; `locations` are the dropped table's segment data
+/// files so the caller can invalidate caches that key on them. The caller also
+/// clears the table's health entries.
+#[derive(Debug)]
+pub struct DropAfterDurableStep {
+    pub error: anyhow::Error,
+    pub locations: Vec<String>,
+}
+
+impl std::fmt::Display for DropAfterDurableStep {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for DropAfterDurableStep {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
 /// The per-table in-memory state a DROP releases.
 ///
 /// Every field is optional so a caller that has no such registry (a bare
@@ -43,6 +92,8 @@ pub struct DropRegistries<'a> {
     pub table_providers: Option<&'a TableProviderRegistry>,
     /// The partition-keyed mutable segment lists.
     pub mutable_segments: Option<&'a MutableSegmentsRegistry>,
+    /// Ingestion health entries (`<table>` and `<table>:p<partition>`).
+    pub health: Option<&'a crate::health::HealthRegistry>,
 }
 
 /// Drop `name`: remove it from memory, drop its Iceberg table, then delete its
@@ -109,7 +160,7 @@ pub async fn drop_table(
                         .write()
                         .map_err(|poison| anyhow::anyhow!("catalog poisoned: {poison}"))?
                         .insert_table_snapshot(name.clone(), table)?;
-                    return Err(error).context("DROP not published; the table is still in Iceberg");
+                    return Err(anyhow::Error::new(DropNotPublished { error }));
                 }
                 Ok(false) => {}
                 Err(check) => {
@@ -124,10 +175,26 @@ pub async fn drop_table(
     drop(publication);
     drop(maintenance);
 
-    release_in_memory_state(&name, &registries)?;
-    remove_local_directory(&data_dir.join("tables").join(&name)).await?;
+    if let Err(error) = release_in_memory_state(&name, &registries) {
+        return Err(anyhow::Error::new(DropAfterDurableStep {
+            error,
+            locations,
+        }));
+    }
+    if let Err(error) = remove_local_directory(&data_dir.join("tables").join(&name)).await {
+        return Err(anyhow::Error::new(DropAfterDurableStep {
+            error,
+            locations,
+        }));
+    }
 
-    error.map_or_else(|| Ok(locations), Err)
+    if let Some(error) = error {
+        return Err(anyhow::Error::new(DropAfterDurableStep {
+            error,
+            locations,
+        }));
+    }
+    Ok(locations)
 }
 
 /// Whether the very table the DROP targeted is still in Iceberg, so the DROP
@@ -164,6 +231,13 @@ fn release_in_memory_state(name: &str, registries: &DropRegistries<'_>) -> Resul
             .write()
             .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
             .remove(name);
+    }
+    if let Some(health) = registries.health {
+        let prefix = format!("{name}:p");
+        health
+            .write()
+            .map_err(|error| anyhow::anyhow!("ingestion health registry poisoned: {error}"))?
+            .retain(|entry, _| entry != name && !entry.starts_with(&prefix));
     }
     Ok(())
 }

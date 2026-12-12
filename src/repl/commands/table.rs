@@ -63,25 +63,44 @@ pub async fn handle_drop(
     recovery: &rust_olap::health::RecoveryRegistry,
     registries: rust_olap::storage_drop::DropRegistries<'_>,
 ) -> Result<()> {
-    let locations = rust_olap::storage_drop::drop_table(
+    let dropped = rust_olap::storage_drop::drop_table(
         Arc::clone(catalog),
         data_dir.to_owned(),
         table_name.to_owned(),
         Arc::clone(sink),
         registries,
     )
-    .await?;
-    if let Some(cache) = decoded_column_cache {
-        for location in locations {
-            cache.invalidate_location(&location);
+    .await;
+    match dropped {
+        Ok(locations) => {
+            if let Some(cache) = decoded_column_cache {
+                for location in locations {
+                    cache.invalidate_location(&location);
+                }
+            }
+            // The name may be created again: nothing recorded about the dropped
+            // table (an Unavailable mark and its cause) applies to the new one.
+            rust_olap::health::remove(recovery, table_name)?;
+            println!("Dropped table '{table_name}'");
+            Ok(())
+        }
+        Err(error) => {
+            // The table has left memory and its Iceberg table is gone or its
+            // outcome is unknown: the name is no longer served, so its cache
+            // entries and recovery mark must not outlive it either.
+            if let Some(step) =
+                error.downcast_ref::<rust_olap::storage_drop::DropAfterDurableStep>()
+            {
+                if let Some(cache) = decoded_column_cache {
+                    for location in &step.locations {
+                        cache.invalidate_location(location);
+                    }
+                }
+                rust_olap::health::remove(recovery, table_name)?;
+            }
+            Err(error)
         }
     }
-
-    // The name may be created again: nothing recorded about the dropped table
-    // (an Unavailable mark and its cause) applies to the new one.
-    rust_olap::health::remove(recovery, table_name)?;
-    println!("Dropped table '{table_name}'");
-    Ok(())
 }
 
 pub async fn handle_create(
@@ -160,11 +179,11 @@ pub(super) fn extract_single_quoted(s: &str) -> Option<(String, &str)> {
 #[cfg(test)]
 mod drop_tests {
     use super::*;
-    use datafusion::arrow::array::Int64Array;
+    use crate::test_support::FaultCatalog;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::prelude::{SessionConfig, SessionContext};
-    use rust_olap::catalog::{Catalog, SegmentMetadata};
+    use futures::StreamExt as _;
+    use rust_olap::catalog::Catalog;
     use rust_olap::iceberg_sink::IcebergSink;
     use rust_olap::ingestion::mutable_table_provider::{
         MutableTableProvider, get_table_provider, new_table_provider_registry,
@@ -304,6 +323,20 @@ mod drop_tests {
         let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
             std::collections::HashMap::from([("t".to_owned(), mutable_segments)]),
         ));
+        let health_entry = || rust_olap::health::TableHealth {
+            status: "consuming".to_owned(),
+            last_flush_at: None,
+            flush_count: 0,
+            latest_offset: None,
+            partition: None,
+            error: None,
+        };
+        let health: rust_olap::health::HealthRegistry =
+            Arc::new(RwLock::new(std::collections::HashMap::from([
+                ("t".to_owned(), health_entry()),
+                ("t:p0".to_owned(), health_entry()),
+                ("other".to_owned(), health_entry()),
+            ])));
 
         drop_t(
             &catalog,
@@ -314,6 +347,7 @@ mod drop_tests {
                 pk_index: Some(&pk_index),
                 table_providers: Some(&providers),
                 mutable_segments: Some(&mutable_registry),
+                health: Some(&health),
             },
         )
         .await?;
@@ -334,6 +368,17 @@ mod drop_tests {
             mutable_registry.read().unwrap().get("t").is_none(),
             "the mutable segment lists must be released"
         );
+        {
+            let health = health.read().unwrap();
+            assert!(
+                !health.contains_key("t") && !health.contains_key("t:p0"),
+                "the dropped table's ingestion health entries must not outlive it"
+            );
+            assert!(
+                health.contains_key("other"),
+                "another table's ingestion health is untouched"
+            );
+        }
         Ok(())
     }
 
@@ -367,55 +412,42 @@ mod drop_tests {
         Ok(())
     }
 
-    fn write_local_segment(
-        dir: &Path,
-        schema: &Arc<Schema>,
-        start: i64,
-        rows: usize,
-    ) -> Result<SegmentMetadata> {
-        std::fs::create_dir_all(dir)?;
-        let ids: Vec<i64> = (0..i64::try_from(rows)?).map(|row| start + row).collect();
-        let batch =
-            RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(ids))])?;
-        let file = dir.join("data.parquet");
-        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&file)?,
-            Arc::clone(schema),
-            None,
-        )?;
-        writer.write(&batch)?;
-        writer.close()?;
-        Ok(SegmentMetadata {
-            id: dir
-                .file_name()
-                .context("segment directory has a name")?
-                .to_string_lossy()
-                .into_owned(),
-            row_count: rows,
-            size_bytes: std::fs::metadata(&file)?.len(),
-            parquet_location: file.to_string_lossy().into_owned(),
-            indexes: rust_olap::index_state::SegmentIndexes::default(),
-        })
-    }
-
-    /// A query accepted before its table is dropped may fail while it scans,
-    /// but only with a clean not-found: never a panic or a hang.
+    /// A query already streaming when its table is dropped uses the production
+    /// layout: the data file is in the Iceberg warehouse and `tables/t` holds
+    /// only sidecars, which DROP deletes mid-scan. The query must finish or fail
+    /// with a clean not-found error, never panic or hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_query_running_when_the_table_is_dropped_fails_cleanly() -> Result<()> {
-        const ROWS: usize = 4096;
         let root = tempfile::tempdir()?;
         let (catalog, sink) = fixture(root.path()).await?;
-        let schema = schema();
-        let table_dir = root.path().join("tables").join("t");
-        for (index, name) in ["first", "second"].iter().enumerate() {
-            let segment = write_local_segment(
-                &table_dir.join(name),
-                &schema,
-                i64::try_from(index)? * 1_000_000,
-                ROWS,
-            )?;
-            catalog.write().unwrap().add_segment("t", segment)?;
-        }
+        let csv = root.path().join("rows.csv");
+        std::fs::write(&csv, "id\n7\n8\n9\n")?;
+        assert_eq!(
+            rust_olap::file_load::load_file(
+                &catalog,
+                root.path(),
+                &csv,
+                "t",
+                &sink,
+                &rust_olap::file_load::LoadRegistries::default(),
+            )
+            .await?,
+            3
+        );
+        let segment = catalog.read().unwrap().get_table("t").unwrap().segments()[0].clone();
+        assert!(
+            Path::new(&segment.parquet_location).starts_with(root.path().join("warehouse")),
+            "the committed data file is in the Iceberg warehouse"
+        );
+        assert!(
+            !Path::new(&segment.parquet_location).starts_with(root.path().join("tables")),
+            "production data is not stored under tables/"
+        );
+        assert!(
+            root.path().join("tables/t").exists(),
+            "the seal wrote the table's sidecar directory"
+        );
+
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
         ctx.catalog("datafusion")
             .context("datafusion catalog")?
@@ -429,132 +461,169 @@ mod drop_tests {
                     Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16)),
                 )),
             )?;
+        let plan = ctx
+            .sql("SELECT id FROM t")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let mut stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?;
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("the query starts without hanging")
+            .expect("the query yields its first batch")?;
+        assert!(first.num_rows() > 0);
 
-        // The query is accepted while `t` exists; its physical scan runs after
-        // the drop deleted the table's local directory.
-        let running = ctx.sql("SELECT id FROM t").await?;
         drop_t(&catalog, root.path(), &sink, DropRegistries::default()).await?;
         assert!(
-            !root.path().join("tables/t/first/data.parquet").exists(),
-            "the segment input is gone before the scan starts"
+            !root.path().join("tables/t").exists(),
+            "DROP deleted the sidecars while the query was running"
         );
-        let error = tokio::time::timeout(std::time::Duration::from_secs(5), running.collect())
-            .await
-            .expect("the query must finish or fail, never hang")
-            .expect_err("the scan of a deleted input must fail");
-        let message = format!("{error:#}").to_lowercase();
-        assert!(
-            message.contains("no such file")
-                || message.contains("not found")
-                || message.contains("resolve immutable file")
-                || message.contains("object store"),
-            "the query failed with a clean not-found error, not: {message}"
-        );
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(item) = stream.next().await {
+                if let Err(error) = item {
+                    return Some(error);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the running query must finish or fail, never hang");
+        if let Some(error) = error {
+            let message = format!("{error:#}").to_lowercase();
+            assert!(
+                message.contains("no such file")
+                    || message.contains("not found")
+                    || message.contains("resolve immutable file")
+                    || message.contains("object store"),
+                "the query failed with a clean not-found error, not: {message}"
+            );
+        }
         Ok(())
     }
 
-    /// An Iceberg catalog whose `drop_table` can be made to fail once before
-    /// changing anything.
-    #[derive(Debug)]
-    struct FaultCatalog {
-        inner: Arc<dyn iceberg::Catalog>,
-        fail_drop: std::sync::atomic::AtomicBool,
-    }
+    /// DROP that failed after the Iceberg table was dropped still clears the
+    /// name's recovery mark and decoded-cache entries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_local_delete_still_clears_health_and_cache() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
 
-    #[async_trait::async_trait]
-    impl iceberg::Catalog for FaultCatalog {
-        async fn list_namespaces(
-            &self,
-            parent: Option<&iceberg::NamespaceIdent>,
-        ) -> iceberg::Result<Vec<iceberg::NamespaceIdent>> {
-            self.inner.list_namespaces(parent).await
-        }
-        async fn create_namespace(
-            &self,
-            namespace: &iceberg::NamespaceIdent,
-            properties: std::collections::HashMap<String, String>,
-        ) -> iceberg::Result<iceberg::Namespace> {
-            self.inner.create_namespace(namespace, properties).await
-        }
-        async fn get_namespace(
-            &self,
-            namespace: &iceberg::NamespaceIdent,
-        ) -> iceberg::Result<iceberg::Namespace> {
-            self.inner.get_namespace(namespace).await
-        }
-        async fn namespace_exists(
-            &self,
-            namespace: &iceberg::NamespaceIdent,
-        ) -> iceberg::Result<bool> {
-            self.inner.namespace_exists(namespace).await
-        }
-        async fn update_namespace(
-            &self,
-            namespace: &iceberg::NamespaceIdent,
-            properties: std::collections::HashMap<String, String>,
-        ) -> iceberg::Result<()> {
-            self.inner.update_namespace(namespace, properties).await
-        }
-        async fn drop_namespace(&self, namespace: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
-            self.inner.drop_namespace(namespace).await
-        }
-        async fn list_tables(
-            &self,
-            namespace: &iceberg::NamespaceIdent,
-        ) -> iceberg::Result<Vec<iceberg::TableIdent>> {
-            self.inner.list_tables(namespace).await
-        }
-        async fn create_table(
-            &self,
-            namespace: &iceberg::NamespaceIdent,
-            creation: iceberg::TableCreation,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            self.inner.create_table(namespace, creation).await
-        }
-        async fn load_table(
-            &self,
-            table: &iceberg::TableIdent,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            self.inner.load_table(table).await
-        }
-        async fn purge_table(&self, table: &iceberg::TableIdent) -> iceberg::Result<()> {
-            self.inner.purge_table(table).await
-        }
-        async fn table_exists(&self, table: &iceberg::TableIdent) -> iceberg::Result<bool> {
-            self.inner.table_exists(table).await
-        }
-        async fn rename_table(
-            &self,
-            src: &iceberg::TableIdent,
-            dest: &iceberg::TableIdent,
-        ) -> iceberg::Result<()> {
-            self.inner.rename_table(src, dest).await
-        }
-        async fn register_table(
-            &self,
-            table: &iceberg::TableIdent,
-            metadata_location: String,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            self.inner.register_table(table, metadata_location).await
-        }
-        async fn update_table(
-            &self,
-            commit: iceberg::TableCommit,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            self.inner.update_table(commit).await
-        }
-        async fn drop_table(&self, table: &iceberg::TableIdent) -> iceberg::Result<()> {
-            if self
-                .fail_drop
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err(iceberg::Error::new(
-                    iceberg::ErrorKind::Unexpected,
-                    "DROP refused before any change",
-                ));
+        struct RestorePermissions(std::path::PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
             }
-            self.inner.drop_table(table).await
         }
+
+        let root = tempfile::tempdir()?;
+        let (catalog, sink) = fixture(root.path()).await?;
+        let csv = root.path().join("rows.csv");
+        std::fs::write(&csv, "id\n7\n8\n")?;
+        assert_eq!(
+            rust_olap::file_load::load_file(
+                &catalog,
+                root.path(),
+                &csv,
+                "t",
+                &sink,
+                &rust_olap::file_load::LoadRegistries::default(),
+            )
+            .await?,
+            2
+        );
+        let mut segment = catalog.read().unwrap().get_table("t").unwrap().segments()[0].clone();
+        let canonical = std::fs::canonicalize(&segment.parquet_location)?
+            .to_string_lossy()
+            .into_owned();
+        segment.parquet_location.clone_from(&canonical);
+        {
+            let mut catalog = catalog.write().unwrap();
+            catalog.remove_segment("t", &segment.id)?;
+            catalog.add_segment("t", segment.clone())?;
+        }
+
+        let cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(1 << 20));
+        let table_dir = root.path().join("tables").join("t");
+        let parquet = Arc::new(
+            rust_olap::parquet_segment::ParquetSegment::new(
+                table_dir.join(&segment.id),
+                canonical,
+                schema(),
+                None,
+                None,
+                segment.row_count,
+            )
+            .with_column_cache(Arc::clone(&cache)),
+        );
+        let ctx = SessionContext::new_with_config(SessionConfig::new());
+        ctx.register_table(
+            "t",
+            Arc::new(SegmentTable::new(
+                schema(),
+                vec![parquet],
+                Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16)),
+            )),
+        )?;
+        let rows = ctx.sql("SELECT id FROM t").await?.collect().await?;
+        assert_eq!(
+            rows.iter()
+                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            2
+        );
+        assert!(
+            cache.stats().entries > 0,
+            "the native scan warmed the decoded cache"
+        );
+
+        let recovery = rust_olap::health::new_recovery_registry();
+        rust_olap::health::mark(&recovery, "t", rust_olap::health::RecoveryStatus::Ready)?;
+        // A read-only table directory makes the local delete fail after the
+        // Iceberg drop has already happened.
+        let restore = RestorePermissions(table_dir.clone());
+        std::fs::set_permissions(&table_dir, std::fs::Permissions::from_mode(0o555))?;
+
+        let error = handle_drop(
+            &catalog,
+            root.path(),
+            "t",
+            Some(&cache),
+            &sink,
+            &recovery,
+            DropRegistries::default(),
+        )
+        .await
+        .expect_err("the local directory cannot be deleted");
+        assert!(
+            format!("{error:#}").contains("delete local table directory"),
+            "{error:#}"
+        );
+        assert!(catalog.read().unwrap().get_table("t").is_none());
+        assert!(
+            !sink
+                .catalog()
+                .table_exists(&iceberg::TableIdent::new(
+                    sink.namespace().clone(),
+                    "t".into()
+                ))
+                .await?
+        );
+        assert_eq!(
+            rust_olap::health::status_nonblocking(&recovery, "t"),
+            None,
+            "the dropped table's recovery mark is cleared after a failed local delete"
+        );
+        assert_eq!(
+            cache.stats().entries,
+            0,
+            "the dropped table's decoded cache entries are invalidated"
+        );
+        assert!(
+            table_dir.exists(),
+            "the failed delete leaves the directory for the startup sweep"
+        );
+        drop(restore);
+        Ok(())
     }
 
     async fn owned_fixture(
@@ -578,10 +647,10 @@ mod drop_tests {
             std::collections::HashMap::new(),
         )
         .await?;
-        let fault = Arc::new(FaultCatalog {
-            inner: Arc::new(memory),
-            fail_drop: true.into(),
-        });
+        let fault = FaultCatalog::new(Arc::new(memory));
+        fault
+            .fail_drop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let sink = Arc::new(IcebergSink::with_catalog(fault.clone(), "owned"));
         let table = sink
             .create_iceberg_table("t", &schema(), &TableSettings::default(), "native-uuid")

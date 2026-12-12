@@ -57,6 +57,9 @@ pub struct LiveSource {
     stop_signal: Notify,
     tasks: Mutex<Vec<Arc<IngestionTask>>>,
     partitions: AtomicI32,
+    /// Set by the metadata watcher just before it returns, so a test can prove
+    /// the watcher task has finished (not merely been asked to stop).
+    watcher_stopped: AtomicBool,
 }
 
 impl LiveSource {
@@ -68,12 +71,21 @@ impl LiveSource {
             stop_signal: Notify::new(),
             tasks: Mutex::new(Vec::new()),
             partitions: AtomicI32::new(0),
+            watcher_stopped: AtomicBool::new(false),
         })
     }
 
     #[must_use]
     pub fn partition_count(&self) -> i32 {
         self.partitions.load(Ordering::Acquire)
+    }
+
+    /// Whether the metadata watcher task has returned. `ActiveIngestion::stop`
+    /// awaits it, so a stopped table reports `true` here.
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_stopped_watching(&self) -> bool {
+        self.watcher_stopped.load(Ordering::Acquire)
     }
 
     /// The partition tasks that exist now.
@@ -118,9 +130,13 @@ impl LiveSource {
         loop {
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
-                () = self.stop_signal.notified() => return,
+                () = self.stop_signal.notified() => {
+                    self.watcher_stopped.store(true, Ordering::Release);
+                    return;
+                }
             }
             if self.shutdown.load(Ordering::Acquire) {
+                self.watcher_stopped.store(true, Ordering::Release);
                 return;
             }
             let probe = {
@@ -129,7 +145,10 @@ impl LiveSource {
             };
             let result = tokio::select! {
                 result = probe => result.map_err(anyhow::Error::from).and_then(|r| r),
-                () = self.stop_signal.notified() => return,
+                () = self.stop_signal.notified() => {
+                    self.watcher_stopped.store(true, Ordering::Release);
+                    return;
+                }
             };
             self.apply_probe(result);
         }

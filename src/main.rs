@@ -5,6 +5,8 @@ mod recovery;
 mod repl;
 mod table_config_loader;
 mod table_source;
+#[cfg(test)]
+mod test_support;
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -491,7 +493,7 @@ async fn main() -> Result<()> {
         println!("  .tables                                      — list registered tables");
         println!("  .schema <table_name>                         — show table schema");
         println!(
-            "  .drop <table_name>                           — drop a table and delete its data"
+            "  .drop <table_name>                           — drop a table and delete its local state"
         );
         println!(
             "  .index <table> set '<json>'                  — set star-tree index config on a table"

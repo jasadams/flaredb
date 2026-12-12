@@ -25,10 +25,6 @@ use rust_olap::segment_query::{
 };
 use rust_olap::table_provider::SegmentTable;
 
-#[path = "../src/repl/commands/table.rs"]
-#[allow(dead_code, clippy::redundant_pub_crate)]
-mod production_table_commands;
-
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),

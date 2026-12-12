@@ -12,7 +12,7 @@ use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::{Catalog as _, CatalogBuilder, NamespaceIdent, TableIdent};
+use iceberg::{CatalogBuilder, NamespaceIdent, TableIdent};
 use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewPartitions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
@@ -759,7 +759,7 @@ async fn startup_deletes_local_table_directories_iceberg_does_not_hold() {
 /// treated as the new generation's state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
-    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let startup = Startup::new("127.0.0.1:1", &["events"]).await;
     startup.commit("events", 0, 20, vec![20]).await;
     startup.recover_committed().await;
     let table_dir = startup.data.path().join("tables").join("events");
@@ -829,7 +829,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
 /// rebuilt is `Unavailable`; its local directory is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_that_fails_committed_recovery_keeps_its_local_directory() {
-    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let startup = Startup::new("127.0.0.1:1", &["events"]).await;
     startup.commit("events", 0, 20, vec![20]).await;
     startup.recover_committed().await;
     let table_dir = startup.data.path().join("tables").join("events");
@@ -853,7 +853,7 @@ async fn a_table_that_fails_committed_recovery_keeps_its_local_directory() {
 /// local delete. Startup finishes the DROP by deleting the directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_deletes_local_state_left_by_a_drop_that_crashed_before_the_local_delete() {
-    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let startup = Startup::new("127.0.0.1:1", &["events"]).await;
     startup.commit("events", 0, 20, vec![20]).await;
     startup.recover_committed().await;
     let table_dir = startup.data.path().join("tables").join("events");
@@ -1023,6 +1023,7 @@ async fn a_drop_stops_active_ingestion_and_releases_its_registrations() {
     )
     .unwrap();
     assert!(startup.state.active_ingestions.contains_key("events"));
+    let source = Arc::clone(&startup.state.active_ingestions["events"].source);
     assert!(
         startup
             .state
@@ -1121,6 +1122,19 @@ async fn a_drop_stops_active_ingestion_and_releases_its_registrations() {
     assert!(
         !startup.data.path().join("tables/events").exists(),
         "the local table directory is deleted"
+    );
+    assert!(
+        source.has_stopped_watching(),
+        "DROP joined the table's ingestion watcher"
+    );
+    assert!(
+        !startup
+            .state
+            .health_registry
+            .read()
+            .unwrap()
+            .contains_key("events"),
+        "the dropped table's ingestion health entry is removed"
     );
 }
 
@@ -1294,6 +1308,286 @@ async fn a_drop_stops_active_ingestion_and_fences_later_seals() {
         "no seal recreated the dropped table: {error:#}"
     );
     assert!(!startup.data.path().join("tables/events").exists());
+}
+
+/// Replace the fixture's sink with one whose Iceberg catalog can refuse or pause
+/// a `drop_table`, and return the fault handle.
+fn fault_sink(startup: &mut Startup) -> Arc<crate::test_support::FaultCatalog> {
+    let fault = crate::test_support::FaultCatalog::new(Arc::clone(&startup.backend));
+    let sink = Arc::new(IcebergSink::with_catalog(fault.clone(), "recovery"));
+    startup.state.iceberg_sink = Arc::clone(&sink);
+    startup.sink = sink;
+    fault
+}
+
+async fn event_count(context: &SessionContext) -> i64 {
+    let batches = context
+        .sql("SELECT COUNT(*) FROM public.events")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0)
+}
+
+/// FLA-240 review item 1: a refused Iceberg drop restores the table's session
+/// provider and restarts its ingestion, so an upsert table keeps its validity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_drop_restarts_ingestion_and_restores_upsert_validity() {
+    use std::sync::atomic::Ordering;
+
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let fault = fault_sink(&mut startup);
+    let config = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone();
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap();
+    let old_source = Arc::clone(&startup.state.active_ingestions["events"].source);
+
+    // Three loaded rows for two keys: the last write of key 1 wins.
+    let parquet = startup.data.path().join("rows.parquet");
+    let batch = RecordBatch::try_new(
+        Arc::clone(&startup.schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 1]))],
+    )
+    .unwrap();
+    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&parquet).unwrap(),
+        Arc::clone(&startup.schema),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    assert_eq!(
+        rust_olap::file_load::load_file(
+            &startup.catalog,
+            startup.data.path(),
+            &parquet,
+            "events",
+            &startup.sink,
+            &startup.state.load_registries(),
+        )
+        .await
+        .unwrap(),
+        3
+    );
+    assert_eq!(event_count(&startup.context).await, 2);
+
+    fault.fail_drop.store(true, Ordering::SeqCst);
+    let error = crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .expect_err("the Iceberg drop is refused");
+    assert!(
+        format!("{error:#}").contains("still in Iceberg"),
+        "the error names the refusal: {error:#}"
+    );
+
+    assert!(
+        old_source.has_stopped_watching(),
+        "the refused drop stopped the old ingestion"
+    );
+    assert!(
+        startup.state.active_ingestions.contains_key("events"),
+        "the refused drop restarted the table's ingestion"
+    );
+    assert!(
+        !startup.state.active_ingestions["events"]
+            .source
+            .has_stopped_watching(),
+        "the restarted ingestion source is running"
+    );
+    assert!(
+        startup
+            .state
+            .table_provider_registry
+            .read()
+            .unwrap()
+            .contains_key("events"),
+        "the refused drop restored the published provider"
+    );
+    assert!(
+        startup.context.table_exist("public.events").unwrap(),
+        "the refused drop restored the session provider"
+    );
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_some()
+    );
+    assert!(
+        startup
+            .sink
+            .catalog()
+            .table_exists(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                "events".to_owned()
+            ))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        event_count(&startup.context).await,
+        2,
+        "upsert validity survives the refused drop"
+    );
+}
+
+/// FLA-240 review item 2: a seal queued while DROP holds the sink is fenced
+/// after the Iceberg table is gone; the table's watcher has finished and DROP
+/// does not hang.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_joins_the_watcher_and_fences_a_queued_seal() {
+    use std::sync::atomic::Ordering;
+
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let fault = fault_sink(&mut startup);
+    let config = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone();
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap();
+    let old_source = Arc::clone(&startup.state.active_ingestions["events"].source);
+    let native_uuid = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+
+    fault.pause_drop.store(true, Ordering::SeqCst);
+    let (seal_tx, seal_rx) = tokio::sync::oneshot::channel();
+    let queued = tokio::spawn({
+        let fault = Arc::clone(&fault);
+        let sink = Arc::clone(&startup.sink);
+        let schema = Arc::clone(&startup.schema);
+        let data_dir = startup.data.path().to_path_buf();
+        let native_uuid = native_uuid.clone();
+        async move {
+            fault.entered.notified().await;
+            let seal = tokio::spawn(async move {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![9]))],
+                )
+                .unwrap();
+                let watermark = rust_olap::iceberg_sink::OffsetWatermark::new(TOPIC, vec![(0, 9)]);
+                rust_olap::ingestion::flush::seal_segment(
+                    &sink,
+                    rust_olap::ingestion::flush::SealInput {
+                        batches: vec![batch],
+                        table_name: "events",
+                        data_dir: &data_dir,
+                        schema: Arc::clone(&schema),
+                        indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+                        segment_id: "events__p0__o9".to_owned(),
+                        watermark: &watermark,
+                        native_uuid: Some(&native_uuid),
+                        write_config: SegmentWriteConfig::default(),
+                    },
+                )
+                .await
+            });
+            // The seal waits on the sink maintenance the paused DROP holds.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            fault.resume.notify_one();
+            let _ = seal_tx.send(seal.await.expect("queued seal task joins"));
+        }
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::repl::drop_table_command(
+            &startup.context,
+            &startup.catalog,
+            startup.data.path(),
+            "events",
+            &mut startup.state,
+        ),
+    )
+    .await
+    .expect("DROP must not hang")
+    .unwrap();
+    queued.await.unwrap();
+    let seal = seal_rx.await.unwrap();
+    let error = seal.expect_err("the queued seal is fenced");
+    assert!(
+        format!("{error:#}").contains("generation has been dropped"),
+        "no seal recreated the dropped table: {error:#}"
+    );
+
+    assert!(
+        old_source.has_stopped_watching(),
+        "DROP joined the table's metadata watcher"
+    );
+    assert!(old_source.tasks().unwrap().is_empty());
+    assert!(startup.state.active_ingestions.get("events").is_none());
+    assert!(startup.state.ingestion_runtime.is_none());
+    assert!(!startup.data.path().join("tables/events").exists());
+    assert!(
+        !startup
+            .sink
+            .catalog()
+            .table_exists(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                "events".to_owned()
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(
+        startup
+            .sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is committed to the dropped Iceberg table after DROP"
+    );
 }
 
 /// A table that `--load-tables` registered on an earlier start and whose commits
@@ -1994,13 +2288,9 @@ async fn a_drop_while_ingestion_is_running_stops_it_before_the_iceberg_drop() {
         .unwrap()
         .table_uuid()
         .to_owned();
-    assert!(
-        !startup.state.active_ingestions["events"]
-            .source
-            .tasks()
-            .unwrap()
-            .is_empty()
-    );
+    let source = Arc::clone(&startup.state.active_ingestions["events"].source);
+    let tasks = source.tasks().unwrap();
+    assert!(!tasks.is_empty());
 
     crate::repl::drop_table_command(
         &startup.context,
@@ -2013,6 +2303,23 @@ async fn a_drop_while_ingestion_is_running_stops_it_before_the_iceberg_drop() {
     .unwrap();
 
     assert!(startup.state.active_ingestions.get("events").is_none());
+    assert!(
+        source.has_stopped_watching(),
+        "DROP joined the table's metadata watcher"
+    );
+    assert!(
+        tasks.iter().all(|task| task.is_completed()),
+        "every partition task of the dropped table has finished"
+    );
+    assert!(
+        !startup
+            .state
+            .health_registry
+            .read()
+            .unwrap()
+            .contains_key("events"),
+        "the dropped table's ingestion health entry is removed"
+    );
     assert!(
         startup
             .catalog

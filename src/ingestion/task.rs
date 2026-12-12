@@ -1172,6 +1172,12 @@ impl IngestionTask {
         Ok(())
     }
 
+    /// Whether the partition task has finished (after a shutdown request).
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.completed.load(Ordering::Acquire)
+    }
+
     /// Read-only access to ingestion statistics.
     pub fn stats(&self) -> &IngestionStats {
         &self.stats
