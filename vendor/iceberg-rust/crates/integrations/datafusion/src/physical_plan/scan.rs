@@ -246,22 +246,6 @@ async fn get_batch_stream(
     predicates: Option<Predicate>,
     hooks: Option<Arc<IcebergParquetReadHooks>>,
 ) -> DFResult<Pin<Box<dyn Stream<Item = DFResult<RecordBatch>> + Send>>> {
-    let table_scan = build_table_scan(&table, snapshot_id, column_names, predicates)?;
-    let stream = match hooks {
-        Some(hooks) => table_scan.to_arrow_with_hooks(hooks.0.clone()).await,
-        None => table_scan.to_arrow().await,
-    }
-    .map_err(to_datafusion_error)?
-    .map_err(to_datafusion_error);
-    Ok(Box::pin(stream))
-}
-
-fn build_table_scan(
-    table: &Table,
-    snapshot_id: Option<i64>,
-    column_names: Option<Vec<String>>,
-    predicates: Option<Predicate>,
-) -> DFResult<iceberg::scan::TableScan> {
     let scan_builder = match snapshot_id {
         Some(snapshot_id) => table.scan().snapshot_id(snapshot_id),
         None => table.scan(),
@@ -274,7 +258,15 @@ fn build_table_scan(
     if let Some(pred) = predicates {
         scan_builder = scan_builder.with_filter(pred);
     }
-    scan_builder.build().map_err(to_datafusion_error)
+    let table_scan = scan_builder.build().map_err(to_datafusion_error)?;
+
+    let stream = match hooks {
+        Some(hooks) => table_scan.to_arrow_with_hooks(hooks.0.clone()).await,
+        None => table_scan.to_arrow().await,
+    }
+    .map_err(to_datafusion_error)?
+    .map_err(to_datafusion_error);
+    Ok(Box::pin(stream))
 }
 
 fn get_column_names(

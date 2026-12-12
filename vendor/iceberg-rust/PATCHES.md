@@ -83,9 +83,12 @@ TaskContext configuration/runtime, rather than capturing worker startup options.
 Prepared admission and its opaque storage guards were deleted in FLA-242: leases
 no longer exist, so a scan is re-planned per execution directly from the pinned
 Iceberg snapshot. That deletion also removed `admit_tasks`, `ScanLease` and the
-DataFusion prepared-admission half. Measured against the same upstream commit,
-the production patch is now 373 added lines (239 in the changed files plus the
-134-line `hooks.rs`); see the parent design document.
+DataFusion prepared-admission half; `TableScan::read_tasks` and the DataFusion
+`build_table_scan` helper return to their upstream shape. Measured against the
+same upstream commit by diffing each changed file and counting added lines
+outside the first top-level `#[cfg(test)] mod tests` block (the whole new
+`hooks.rs` counts), the production patch is now 356 added lines (222 in the
+changed files plus the 134-line `hooks.rs`), down 148 from 504 before FLA-242.
 
 `admit_current_table` (`datafusion/src/table/mod.rs`) stays: FLA-243 re-homes
 its one caller so a query sees one snapshot of a foreign table. It is not part

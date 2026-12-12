@@ -494,38 +494,11 @@ impl TableScan {
 
     /// Returns an [`ArrowRecordBatchStream`].
     pub async fn to_arrow(&self) -> Result<ArrowRecordBatchStream> {
-        self.to_arrow_internal(None).await
-    }
-
-    /// Reads through embedding storage hooks, retaining Iceberg snapshot/delete semantics.
-    pub async fn to_arrow_with_hooks(
-        &self,
-        hooks: Arc<dyn crate::arrow::ParquetReadHooks>,
-    ) -> Result<ArrowRecordBatchStream> {
-        self.to_arrow_internal(Some(hooks)).await
-    }
-
-    async fn to_arrow_internal(
-        &self,
-        hooks: Option<Arc<dyn crate::arrow::ParquetReadHooks>>,
-    ) -> Result<ArrowRecordBatchStream> {
-        self.read_tasks(self.plan_files().await?, hooks).await
-    }
-
-    async fn read_tasks(
-        &self,
-        tasks: FileScanTaskStream,
-        hooks: Option<Arc<dyn crate::arrow::ParquetReadHooks>>,
-    ) -> Result<ArrowRecordBatchStream> {
         let mut arrow_reader_builder =
             ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
                 .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
                 .with_row_group_filtering_enabled(self.row_group_filtering_enabled)
                 .with_row_selection_enabled(self.row_selection_enabled);
-
-        if let Some(hooks) = hooks {
-            arrow_reader_builder = arrow_reader_builder.with_parquet_read_hooks(hooks);
-        }
 
         if let Some(batch_size) = self.batch_size {
             arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
@@ -533,7 +506,29 @@ impl TableScan {
 
         arrow_reader_builder
             .build()
-            .read(tasks)
+            .read(self.plan_files().await?)
+            .map(|result| result.stream())
+    }
+
+    /// Reads through embedding storage hooks, retaining Iceberg snapshot/delete semantics.
+    pub async fn to_arrow_with_hooks(
+        &self,
+        hooks: Arc<dyn crate::arrow::ParquetReadHooks>,
+    ) -> Result<ArrowRecordBatchStream> {
+        let mut arrow_reader_builder =
+            ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
+                .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
+                .with_row_group_filtering_enabled(self.row_group_filtering_enabled)
+                .with_row_selection_enabled(self.row_selection_enabled)
+                .with_parquet_read_hooks(hooks);
+
+        if let Some(batch_size) = self.batch_size {
+            arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
+        }
+
+        arrow_reader_builder
+            .build()
+            .read(self.plan_files().await?)
             .map(|result| result.stream())
     }
 
