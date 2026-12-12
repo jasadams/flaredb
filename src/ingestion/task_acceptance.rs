@@ -78,6 +78,7 @@ pub(super) struct Pipeline {
     pub(super) segments: Vec<Arc<MutableSegment>>,
     pub(super) provider: Arc<super::super::mutable_table_provider::MutableTableProvider>,
     pub(super) bitmaps: crate::bitmap_registry::BitmapRegistry,
+    pub(super) health: crate::health::HealthRegistry,
 }
 
 /// The offset `partition` of `table` last committed to Iceberg, which is where
@@ -242,6 +243,7 @@ pub(super) fn pipeline(
         segments,
         provider,
         bitmaps,
+        health,
     }
 }
 
@@ -2317,7 +2319,7 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
 
     // Stopping the table that never activated returns its admission and does
     // not wait for a dispatcher that never saw it.
-    runtime.unregister_pending_source(&stuck_config).unwrap();
+    runtime.unregister_pending_source(&stuck_config);
     tokio::time::timeout(Duration::from_secs(5), stuck.tasks[0].shutdown())
         .await
         .expect("a never-activated source completes when given back")
@@ -2338,7 +2340,7 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
         false,
     );
     assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 2);
-    runtime.unregister_pending_source(&stuck_config).unwrap();
+    runtime.unregister_pending_source(&stuck_config);
     drop(again);
     live.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
@@ -2431,23 +2433,28 @@ pub(super) async fn large_record_fixture() {
     drop(broker);
 }
 
-/// FLA-240 round 6: a DROP of a table whose unsaved rows saturate the shared
-/// budget must not spin while another table is blocked on admission. The
-/// aborted table is not drainable work: the blocked record is rewound, the
-/// dispatcher retires the aborted table and releases its memory, and the record
-/// is then ingested exactly once. Under critical pressure the same record must
-/// defer before the pressure loop starts.
+/// FLA-240 round 7: a DROP of a table whose unsaved rows saturate the shared
+/// budget must not spin while another table is blocked. The aborted table is
+/// not drainable work: the blocked record is rewound, the dispatcher retires
+/// the aborted table and releases its memory, and the record is then ingested
+/// exactly once (a second record proves the stream continues once). Under
+/// Critical pressure the blocked table is already at the emergency check when
+/// the abort arrives, so the abort check there must hand control back to the
+/// dispatcher; without it the DROP hangs.
+///
+/// A third mode fails the rewind through a fail point: the partition must stop
+/// with its committed offset still replayable instead of dropping the record.
 ///
 /// The admission barrier pauses the second table after its record was delivered
-/// and before admission, so the abort is set inside one dispatcher sweep: that
-/// is the only window in which the retired context is still counted by the old
-/// `any_rows`/`drain_all` pair.
+/// and before the emergency check/admission, so the abort is set inside one
+/// dispatcher sweep: that is the only window in which the retired context is
+/// still counted by the old `any_rows`/`drain_all` pair.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drop_of_a_saturated_table_retires_it_and_the_blocked_table_ingests_once() {
     use rdkafka::mocking::MockCluster;
     use rdkafka::producer::FutureRecord;
 
-    for critical in [false, true] {
+    for (critical, rewind_fails) in [(false, false), (true, false), (false, true)] {
         tokio::time::timeout(Duration::from_secs(30), async {
             let mock = MockCluster::new(1).unwrap();
             mock.create_topic("topic-a", 1, 1).unwrap();
@@ -2494,8 +2501,20 @@ async fn a_drop_of_a_saturated_table_retires_it_and_the_blocked_table_ingests_on
                     .iter()
                     .position(|ctx| ctx.config.table_name == "blocked")
                     .expect("blocked context is registered");
-                *contexts[blocked_index].admission_barrier.lock().unwrap() =
-                    Some(Arc::clone(&barrier));
+                if critical {
+                    *contexts[blocked_index].emergency_barrier.lock().unwrap() =
+                        Some(Arc::clone(&barrier));
+                } else {
+                    *contexts[blocked_index].admission_barrier.lock().unwrap() =
+                        Some(Arc::clone(&barrier));
+                }
+                if rewind_fails {
+                    // Fail the deferred record's seek once, so the partition
+                    // must stop rather than skip the record.
+                    contexts[blocked_index]
+                        .fail_point
+                        .store(9, Ordering::Release);
+                }
                 let pressure = Arc::clone(&contexts[blocked_index].memory_pressure);
                 let mut rows = 0_i64;
                 loop {
@@ -2544,7 +2563,7 @@ async fn a_drop_of_a_saturated_table_retires_it_and_the_blocked_table_ingests_on
                 )
                 .await
                 .unwrap();
-            // The record is delivered and paused immediately before admission.
+            // The record is delivered and paused before the emergency check.
             tokio::time::timeout(Duration::from_secs(10), barrier.entered.notified())
                 .await
                 .expect("the blocked table receives its record");
@@ -2580,25 +2599,75 @@ async fn a_drop_of_a_saturated_table_retires_it_and_the_blocked_table_ingests_on
 
             // The DROP releases the table's provider and mutable segments.
             drop(saturated);
-            wait_until(|| blocked.tasks[0].stats().rows_ingested() == 1).await;
-            assert_eq!(
-                blocked.tasks[0].stats().rows_ingested(),
-                1,
-                "the rewound record is ingested exactly once"
-            );
-            assert!(
-                blocked.tasks[0].stats().capacity_pauses() > 0,
-                "the blocked table did hit admission"
-            );
+            if rewind_fails {
+                wait_until(|| blocked.tasks[0].is_completed()).await;
+                assert!(
+                    blocked.tasks[0].stats().flush_failed(),
+                    "a failed rewind stops the partition"
+                );
+                assert_eq!(
+                    blocked.tasks[0].stats().durable_offset(),
+                    -1,
+                    "the record stays replayable from the committed position"
+                );
+                assert_eq!(blocked.tasks[0].stats().rows_ingested(), 0);
+                let health = blocked.health.read().unwrap();
+                assert_eq!(health["blocked:p0"].status, "rewind_failed");
+            } else {
+                wait_until(|| blocked.tasks[0].stats().rows_ingested() == 1).await;
+                assert_eq!(
+                    blocked.tasks[0].stats().rows_ingested(),
+                    1,
+                    "the rewound record is ingested exactly once"
+                );
+                if critical {
+                    assert_eq!(
+                        blocked.tasks[0].stats().capacity_pauses(),
+                        0,
+                        "the emergency check deferred before admission"
+                    );
+                } else {
+                    assert!(
+                        blocked.tasks[0].stats().capacity_pauses() > 0,
+                        "the blocked table did hit admission"
+                    );
+                }
+                // The stream continues: one more record makes exactly two.
+                let next_payload = format!(
+                    r#"{{"city":"after{}","country":"US","population":1}}"#,
+                    "R".repeat(16 * 1024)
+                );
+                producer
+                    .send(
+                        FutureRecord::to("topic-b")
+                            .partition(0)
+                            .key("after")
+                            .payload(&next_payload),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap();
+                wait_until(|| blocked.tasks[0].stats().rows_ingested() == 2).await;
+                assert_eq!(
+                    blocked.tasks[0].stats().rows_ingested(),
+                    2,
+                    "the deferred record was replayed once and the next one once"
+                );
+            }
 
             blocked.tasks[0].request_shutdown();
-            blocked.tasks[0].shutdown().await.unwrap();
+            if blocked.tasks[0].shutdown().await.is_err() {
+                assert!(
+                    rewind_fails,
+                    "the healthy blocked table shuts down cleanly"
+                );
+            }
             runtime.shutdown().await.unwrap();
         })
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "DROP of a saturated table hung while another table was blocked (critical={critical})"
+                "DROP of a saturated table hung while another table was blocked (critical={critical}, rewind_fails={rewind_fails})"
             )
         });
     }

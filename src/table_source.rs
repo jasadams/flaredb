@@ -90,28 +90,23 @@ impl LiveSource {
         self.watcher_stopped.load(Ordering::Acquire)
     }
 
-    /// The partition tasks that exist now.
-    ///
-    /// # Errors
-    /// The task list lock is poisoned.
-    pub fn tasks(&self) -> Result<Vec<Arc<IngestionTask>>> {
-        Ok(self
-            .tasks
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion tasks lock poisoned: {e}"))?
-            .clone())
+    /// The partition tasks that exist now. A poisoned lock still exposes its
+    /// intact list: every task must be abortable and awaitable, so a DROP never
+    /// loses track of one because of a panic elsewhere.
+    pub fn tasks(&self) -> Vec<Arc<IngestionTask>> {
+        match self.tasks.lock() {
+            Ok(tasks) => tasks.clone(),
+            Err(poison) => poison.into_inner().clone(),
+        }
     }
 
     /// Give back the partitions that were registered with the runtime but never
     /// activated (an activation that kept failing), so stopping the table has
     /// nothing left to wait for.
-    ///
-    /// # Errors
-    /// The runtime registry is poisoned.
-    pub fn release_pending(&self) -> Result<()> {
+    pub fn release_pending(&self) {
         self.spec
             .runtime
-            .unregister_pending_source(&self.spec.config)
+            .unregister_pending_source(&self.spec.config);
     }
 
     /// Ask the watcher and every partition task to stop, without waiting.
@@ -270,7 +265,7 @@ impl LiveSource {
                 // The partition is registered but readers cannot see it: take
                 // it back so a retry builds it afresh.
                 spec.runtime
-                    .unregister_pending_partition(&spec.config, partition)?;
+                    .unregister_pending_partition(&spec.config, partition);
                 return Err(error);
             }
             println!(

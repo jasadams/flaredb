@@ -454,7 +454,6 @@ async fn recover_committed_history(brokers: &str) {
             let rows: u64 = startup.state.active_ingestions["mirror"]
                 .source
                 .tasks()
-                .unwrap()
                 .iter()
                 .map(|task| task.stats().rows_ingested())
                 .sum();
@@ -470,7 +469,6 @@ async fn recover_committed_history(brokers: &str) {
         startup.state.active_ingestions["events"]
             .source
             .tasks()
-            .unwrap()
             .iter()
             .all(|task| task.stats().rows_ingested() == 0)
     );
@@ -1388,10 +1386,10 @@ async fn event_count(context: &SessionContext) -> i64 {
         .value(0)
 }
 
-/// FLA-240 round 6: a panicked watcher has ended, but the stop error is a real
-/// failure: the DROP fails before the Iceberg drop and names the cause.
+/// FLA-240 round 7: a panicked watcher counts as ended. The DROP logs the
+/// panic and continues; it does not fail before the Iceberg drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_drop_reports_a_panicked_watcher() {
+async fn a_drop_completes_after_a_panicked_watcher() {
     let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
     let config = startup
         .catalog
@@ -1419,7 +1417,7 @@ async fn a_drop_reports_a_panicked_watcher() {
         .unwrap()
         .watcher = Some(panicking);
 
-    let error = crate::repl::drop_table_command(
+    crate::repl::drop_table_command(
         &startup.context,
         &startup.catalog,
         startup.data.path(),
@@ -1427,27 +1425,20 @@ async fn a_drop_reports_a_panicked_watcher() {
         &mut startup.state,
     )
     .await
-    .expect_err("a panicked watcher is a stop failure");
-    assert!(
-        format!("{error:#}").contains("ingestion watcher panicked"),
-        "the stop cause is named: {error:#}"
-    );
+    .expect("a panicked watcher is logged and does not block the DROP");
 
-    assert!(
-        startup.state.active_ingestions.get("events").is_none(),
-        "the stopped source is not left registered"
-    );
+    assert!(startup.state.active_ingestions.get("events").is_none());
     assert!(
         startup
             .catalog
             .read()
             .unwrap()
             .get_table("events")
-            .is_some(),
-        "the aborted DROP left the in-memory table"
+            .is_none()
     );
+    assert!(!startup.data.path().join("tables/events").exists());
     assert!(
-        startup
+        !startup
             .sink
             .catalog()
             .table_exists(&TableIdent::new(
@@ -1455,9 +1446,53 @@ async fn a_drop_reports_a_panicked_watcher() {
                 "events".to_owned()
             ))
             .await
-            .unwrap(),
-        "the aborted DROP left the Iceberg table"
+            .unwrap()
     );
+}
+
+/// FLA-240 round 5: a task with unsaved input at shutdown ends because the abort
+/// branch skips its final drain. Without it, the drain would seal and block in
+/// the paused commit below, so this DROP would hang. The dispatcher now also
+/// marks an aborted context stopped before release/retire, which this covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_skips_an_aborted_tasks_final_drain() {
+    use std::sync::atomic::Ordering;
+
+    let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+    mock.create_topic(TOPIC, 1, 1).unwrap();
+    let brokers = mock.bootstrap_servers();
+    let mut startup = Startup::new_append_only(&brokers, &["events"]).await;
+    let fault = fault_sink(&mut startup);
+    startup.recover().await;
+    produce(&brokers, TOPIC, 0, 7).await;
+    wait_for_keys(&startup, "events", &[7]).await;
+    // The row is still in the mutable segment: a shutdown drain would seal it.
+    fault.pause_update.store(true, Ordering::SeqCst);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::repl::drop_table_command(
+            &startup.context,
+            &startup.catalog,
+            startup.data.path(),
+            "events",
+            &mut startup.state,
+        ),
+    )
+    .await
+    .expect("DROP must not wait for the aborted task's final drain")
+    .expect("DROP completes");
+
+    assert!(startup.state.active_ingestions.get("events").is_none());
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_none()
+    );
+    assert!(!startup.data.path().join("tables/events").exists());
 }
 
 /// FLA-240 round 5: a refused Iceberg drop rebuilds from Iceberg and restarts
@@ -1478,7 +1513,7 @@ async fn a_refused_drop_restarts_append_only_ingestion_at_the_committed_offset()
     wait_for_keys(&startup, "events", &[7]).await;
 
     // Commit the row so the restart's committed watermark is 0.
-    let task = Arc::clone(&old_source.tasks().unwrap()[0]);
+    let task = Arc::clone(&old_source.tasks()[0]);
     task.flush().await.expect("the row seals");
     assert_eq!(
         startup
@@ -1620,7 +1655,7 @@ async fn split_metadata_proxy(
     (address, first_response)
 }
 
-/// FLA-240 round 6: a refused drop whose restart can register only some of the
+/// FLA-240 round 7: a refused drop whose restart can register only some of the
 /// topic's partitions leaves no task running, restores the captured provider and
 /// records the failure. Unlike an unreachable broker, the restart here really
 /// registers and activates partition 0 against the one-partition probe cluster;
@@ -1650,6 +1685,37 @@ async fn a_refused_drop_whose_restart_cannot_register_records_the_failure() {
         2,
         "the initial source consumes the two-partition topic"
     );
+
+    // The captured provider must keep its upsert validity across the refused
+    // DROP: three loaded rows with two distinct keys.
+    let parquet = startup.data.path().join("rows.parquet");
+    let batch = RecordBatch::try_new(
+        Arc::clone(&startup.schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 1]))],
+    )
+    .unwrap();
+    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&parquet).unwrap(),
+        Arc::clone(&startup.schema),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    assert_eq!(
+        rust_olap::file_load::load_file(
+            &startup.catalog,
+            startup.data.path(),
+            &parquet,
+            "events",
+            &startup.sink,
+            &startup.state.load_registries(),
+        )
+        .await
+        .unwrap(),
+        3
+    );
+    assert_eq!(event_count(&startup.context).await, 2);
 
     let (proxy, first_response) = split_metadata_proxy(
         single.bootstrap_servers(),
@@ -1734,11 +1800,7 @@ async fn a_refused_drop_whose_restart_cannot_register_records_the_failure() {
 
     assert!(source.has_stopped_watching());
     assert!(
-        source
-            .tasks()
-            .unwrap()
-            .iter()
-            .all(|task| task.is_completed()),
+        source.tasks().iter().all(|task| task.is_completed()),
         "the initial source's tasks completed"
     );
     assert!(
@@ -1788,6 +1850,11 @@ async fn a_refused_drop_whose_restart_cannot_register_records_the_failure() {
             .await
             .unwrap(),
         "the refused DROP left the Iceberg table in place"
+    );
+    assert_eq!(
+        event_count(&startup.context).await,
+        2,
+        "the restored provider keeps upsert validity"
     );
 }
 
@@ -1973,7 +2040,7 @@ async fn a_drop_joins_the_watcher_and_fences_a_queued_seal() {
         old_source.has_stopped_watching(),
         "DROP joined the table's metadata watcher"
     );
-    assert!(old_source.tasks().unwrap().is_empty());
+    assert!(old_source.tasks().is_empty());
     assert!(startup.state.active_ingestions.get("events").is_none());
     assert!(startup.state.ingestion_runtime.is_none());
     assert!(!startup.data.path().join("tables/events").exists());
@@ -2451,7 +2518,6 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
         while startup.state.active_ingestions["events"]
             .source
             .tasks()
-            .unwrap()
             .iter()
             .map(|task| task.stats().rows_ingested())
             .sum::<u64>()
@@ -2698,7 +2764,7 @@ async fn a_drop_while_ingestion_is_running_stops_it_before_the_iceberg_drop() {
         .table_uuid()
         .to_owned();
     let source = Arc::clone(&startup.state.active_ingestions["events"].source);
-    let tasks = source.tasks().unwrap();
+    let tasks = source.tasks();
     assert!(!tasks.is_empty());
 
     crate::repl::drop_table_command(
@@ -2795,12 +2861,7 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
     startup.recover().await;
     produce(&brokers, TOPIC, 0, 7).await;
     wait_for_keys(&startup, "events", &[7]).await;
-    let task = Arc::clone(
-        &startup.state.active_ingestions["events"]
-            .source
-            .tasks()
-            .unwrap()[0],
-    );
+    let task = Arc::clone(&startup.state.active_ingestions["events"].source.tasks()[0]);
 
     // Make the task's next flush fail: its Iceberg table disappears behind it.
     startup
@@ -2856,7 +2917,7 @@ async fn a_drop_aborts_a_real_task_and_waits_without_a_deadline() {
     let fault = fault_sink(&mut startup);
     startup.recover().await;
     let source = Arc::clone(&startup.state.active_ingestions["events"].source);
-    let tasks = source.tasks().unwrap();
+    let tasks = source.tasks();
     assert_eq!(tasks.len(), 1, "the mock topic registered one partition");
     let old_task = Arc::clone(&tasks[0]);
 

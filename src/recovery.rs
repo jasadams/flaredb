@@ -482,14 +482,20 @@ pub fn record_ingestion_start_failure(
     table_name: &str,
     error: &anyhow::Error,
 ) -> Result<()> {
-    if let Err(mark) = rust_olap::health::mark(
+    let marked = rust_olap::health::mark(
         &repl_state.recovery,
         table_name,
         rust_olap::health::RecoveryStatus::Failed,
-    ) {
-        eprintln!("Warning: failed to mark '{table_name}' failed: {mark}");
+    );
+    let recorded = record_ingestion_failure(&repl_state.health_registry, table_name, error);
+    match (marked, recorded) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(mark), Ok(())) => Err(mark),
+        (Ok(()), Err(record)) => Err(record),
+        (Err(mark), Err(record)) => Err(anyhow::anyhow!(
+            "marking '{table_name}' failed: {mark:#}; recording the failure failed: {record:#}"
+        )),
     }
-    record_ingestion_failure(&repl_state.health_registry, table_name, error)
 }
 
 pub fn record_ingestion_failure(

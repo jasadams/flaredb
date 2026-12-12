@@ -151,6 +151,10 @@ impl PersistenceBarrier {
 struct LoopContext {
     #[cfg(test)]
     persistence_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
+    /// Pause the next delivered record before the emergency check, so a test
+    /// can enter it with Critical pressure and another table aborted.
+    #[cfg(test)]
+    emergency_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
     /// Pause the next delivered record before its admission, so a test can set
     /// another table's abort while this partition is inside the sweep.
     #[cfg(test)]
@@ -709,21 +713,19 @@ impl IngestionRuntime {
     ///
     /// # Errors
     /// The registry is poisoned.
-    pub fn unregister_pending_partition(
-        &self,
-        config: &IngestionConfig,
-        partition: i32,
-    ) -> Result<()> {
+    pub fn unregister_pending_partition(&self, config: &IngestionConfig, partition: i32) {
         self.remove_pending(|context| {
             same_replay_source(&context.config, config) && context.partition == partition
-        })
+        });
     }
 
-    fn remove_pending(&self, matches: impl Fn(&LoopContext) -> bool) -> Result<()> {
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|error| anyhow::anyhow!("ingestion registry poisoned: {error}"))?;
+    fn remove_pending(&self, matches: impl Fn(&LoopContext) -> bool) {
+        // A panic may have poisoned the lock; the list itself is intact and
+        // these contexts must still be released so their tasks can complete.
+        let mut pending = match self.pending.lock() {
+            Ok(pending) => pending,
+            Err(poison) => poison.into_inner(),
+        };
         let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
             .into_iter()
             .partition(|context| matches(context));
@@ -732,16 +734,12 @@ impl IngestionRuntime {
         for context in &removed {
             self.release_partition(context);
         }
-        Ok(())
     }
 
     /// Remove a table's sources that were registered but never activated, so
     /// a stopping table leaves nothing behind.
-    ///
-    /// # Errors
-    /// The registry is poisoned.
-    pub fn unregister_pending_source(&self, config: &IngestionConfig) -> Result<()> {
-        self.remove_pending(|context| same_replay_source(&context.config, config))
+    pub fn unregister_pending_source(&self, config: &IngestionConfig) {
+        self.remove_pending(|context| same_replay_source(&context.config, config));
     }
 
     /// Activate every registered source (see [`Self::start_source`] for one
@@ -1121,6 +1119,8 @@ impl IngestionTask {
         let ctx = LoopContext {
             #[cfg(test)]
             persistence_barrier: Mutex::new(None),
+            #[cfg(test)]
+            emergency_barrier: Mutex::new(None),
             #[cfg(test)]
             admission_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1693,17 +1693,39 @@ impl IngestionTask {
     fn defer_to_retirement(contexts: &[LoopContext], index: usize, stopped: &[bool]) -> bool {
         !stopped[index]
             && !contexts[index].shutdown.load(Ordering::Acquire)
+            && !contexts[index].abort.load(Ordering::Acquire)
             && contexts.iter().any(|ctx| ctx.abort.load(Ordering::Acquire))
     }
 
-    /// Test-only: pause one delivered record before admission so another
-    /// table's DROP can abort while this partition is inside the sweep.
+    /// Test-only: pause one delivered record before the emergency check so a
+    /// test can set Critical pressure and another table's abort before it.
+    #[cfg(test)]
+    async fn hold_before_emergency(ctx: &LoopContext) {
+        let barrier = ctx
+            .emergency_barrier
+            .lock()
+            .expect("emergency barrier poisoned")
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.entered.notify_one();
+            barrier
+                .release
+                .acquire()
+                .await
+                .expect("emergency barrier closed")
+                .forget();
+        }
+    }
+
+    /// Test-only: pause one delivered record after the emergency check and
+    /// before admission so another table's DROP can abort mid-sweep.
     #[cfg(test)]
     async fn hold_before_admission(ctx: &LoopContext) {
         let barrier = ctx
             .admission_barrier
             .lock()
-            .map_or(None, |mut slot| slot.take());
+            .expect("admission barrier poisoned")
+            .take();
         if let Some(barrier) = barrier {
             barrier.entered.notify_one();
             barrier
@@ -1716,20 +1738,44 @@ impl IngestionTask {
     }
 
     /// Rewind a deferred record so the next sweep re-reads it after aborted
-    /// contexts have been retired and their reservations released.
-    fn rewind_record(ctx: &LoopContext, consumer: &StreamConsumer, offset: i64) {
-        if let Err(error) = consumer.seek(
-            &ctx.config.topic,
-            ctx.partition,
-            Offset::Offset(offset),
-            Duration::from_secs(5),
-        ) {
-            tracing::warn!(
-                table = %ctx.config.table_name,
-                partition = ctx.partition,
-                offset,
-                "failed to rewind a deferred Kafka record: {error}"
+    /// contexts have been retired and their reservations released. A seek
+    /// failure fails the partition: its committed offset stays replayable
+    /// rather than dropping the delivered record and advancing past it.
+    fn rewind_record(
+        ctx: &LoopContext,
+        consumer: &StreamConsumer,
+        offset: i64,
+        stopped: &mut [bool],
+        index: usize,
+    ) {
+        // An aborted table is recreated from its committed position; it must
+        // not seek its own in-memory record.
+        if ctx.abort.load(Ordering::Acquire) {
+            stopped[index] = true;
+            return;
+        }
+        #[cfg(test)]
+        if let Err(error) = Self::inject_failure(ctx, 9) {
+            Self::fail(ctx, "rewind_failed", &error);
+            stopped[index] = true;
+            return;
+        }
+        let topic = ctx.config.topic.clone();
+        let partition = ctx.partition;
+        let seek = tokio::task::block_in_place(|| {
+            consumer.seek(
+                &topic,
+                partition,
+                Offset::Offset(offset),
+                Duration::from_secs(5),
+            )
+        });
+        if let Err(error) = seek {
+            let failure = anyhow::anyhow!(
+                "failed to rewind topic={topic} partition={partition} offset={offset}: {error}"
             );
+            Self::fail(ctx, "rewind_failed", &failure);
+            stopped[index] = true;
             return;
         }
         Self::pause(ctx, consumer, true);
@@ -1745,12 +1791,18 @@ impl IngestionTask {
     ) {
         let ctx = &contexts[index];
         loop {
+            // Test-only: pause here before the emergency check, so a test can
+            // enter it with Critical pressure and another table aborted.
+            #[cfg(test)]
+            Self::hold_before_emergency(ctx).await;
             if !Self::wait_for_emergency_clear(contexts, index, consumer, stopped).await {
                 if Self::defer_to_retirement(contexts, index, stopped) {
-                    Self::rewind_record(ctx, consumer, offset);
+                    Self::rewind_record(ctx, consumer, offset, stopped, index);
                 }
                 break;
             }
+            // Test-only: pause before admission, so a test can abort another
+            // table after this one passed the emergency check.
             #[cfg(test)]
             Self::hold_before_admission(ctx).await;
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1768,7 +1820,7 @@ impl IngestionTask {
                             // The record was not admitted; the loop retries it.
                             AdmissionOutcome::Retry => {}
                             AdmissionOutcome::Defer => {
-                                Self::rewind_record(ctx, consumer, offset);
+                                Self::rewind_record(ctx, consumer, offset, stopped, index);
                                 break;
                             }
                             AdmissionOutcome::Stopped => break,
@@ -1870,22 +1922,10 @@ impl IngestionTask {
         ctx.stats.capacity_pauses.fetch_add(1, Ordering::Relaxed);
         Self::pause(ctx, consumer, true);
         Self::update_health(ctx, |h| "ingestion_capacity".clone_into(&mut h.status));
-        if capacity.kind == CapacityErrorKind::Oversized {
-            let failure = anyhow::anyhow!(
-                "record cannot fit topic={} partition={} offset={} required={} cap={}: {error:#}",
-                ctx.config.topic,
-                ctx.partition,
-                offset,
-                capacity.requested,
-                capacity.limit
-            );
-            Self::fail(ctx, "record_cannot_fit", &failure);
-            stopped[index] = true;
-            return AdmissionOutcome::Stopped;
-        }
         // Source input in another partition can consume this row's capacity;
         // drain every reclaimable, non-aborted source serially before
-        // classifying a reader pin. An aborted table is not drainable work.
+        // classifying an oversized record or a reader pin. An aborted table is
+        // not drainable work.
         let mut any_rows = false;
         for other in contexts {
             if other.abort.load(Ordering::Acquire) || other.stats.flush_failed() {
@@ -1911,10 +1951,27 @@ impl IngestionTask {
                 stopped[index] = true;
                 return AdmissionOutcome::Stopped;
             }
-            // Capacity was released; retry the record now.
-            return AdmissionOutcome::Retry;
+            if capacity.kind != CapacityErrorKind::Oversized {
+                // Capacity was released; retry the record now. An oversized
+                // record still cannot fit and is failed below, after the
+                // partition's earlier admitted rows were sealed.
+                return AdmissionOutcome::Retry;
+            }
         }
         if stopped[index] {
+            return AdmissionOutcome::Stopped;
+        }
+        if capacity.kind == CapacityErrorKind::Oversized {
+            let failure = anyhow::anyhow!(
+                "record cannot fit topic={} partition={} offset={} required={} cap={}: {error:#}",
+                ctx.config.topic,
+                ctx.partition,
+                offset,
+                capacity.requested,
+                capacity.limit
+            );
+            Self::fail(ctx, "record_cannot_fit", &failure);
+            stopped[index] = true;
             return AdmissionOutcome::Stopped;
         }
         if contexts

@@ -261,7 +261,7 @@ pub async fn handle_flush(
         .active_ingestions
         .get(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
-    for task in active.source.tasks()? {
+    for task in active.source.tasks() {
         task.flush().await?;
     }
     println!("Flushed admitted rows for '{table_name}'");
@@ -285,13 +285,7 @@ pub fn handle_status(repl_state: &ReplState) {
         let mut total_rows: u64 = 0;
         let mut total_errors: u64 = 0;
         let mut total_flushes: u64 = 0;
-        let tasks = match active.source.tasks() {
-            Ok(tasks) => tasks,
-            Err(error) => {
-                eprintln!("  {table_name}: {error:#}");
-                continue;
-            }
-        };
+        let tasks = active.source.tasks();
         for task in &tasks {
             let stats = task.stats();
             total_rows += stats.rows_ingested();
