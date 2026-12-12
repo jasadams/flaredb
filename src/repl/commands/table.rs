@@ -307,8 +307,9 @@ mod drop_tests {
 
         // The restart: nothing in memory; Iceberg alone decides what exists.
         let restarted = Arc::new(RwLock::new(Catalog::new(root.path())));
-        let failures =
-            rust_olap::committed_recovery::load_catalog_from_iceberg(&restarted, &sink).await?;
+        let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&restarted, &sink)
+            .await?
+            .failures;
         assert!(failures.is_empty(), "{failures:?}");
         assert!(
             restarted.read().unwrap().get_table("t").is_none(),

@@ -295,7 +295,8 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
     let bloom = rust_olap::index_cache::BloomFilterCache::new(1 << 20);
     let definitions = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog2, &sink2)
         .await
-        .expect("load the tables Iceberg holds");
+        .expect("load the tables Iceberg holds")
+        .failures;
     assert!(definitions.is_empty(), "{definitions:?}");
     let failures = rust_olap::committed_recovery::recover_committed_tables(
         &data_dir,

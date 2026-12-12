@@ -210,11 +210,9 @@ pub async fn prepare_committed_state(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<()> {
-    let load = rust_olap::committed_recovery::load_catalog_from_iceberg_with_listing(
-        catalog,
-        &repl_state.iceberg_sink,
-    )
-    .await?;
+    let load =
+        rust_olap::committed_recovery::load_catalog_from_iceberg(catalog, &repl_state.iceberg_sink)
+            .await?;
     let definition_failures = load.failures;
     let iceberg_tables = load.iceberg_tables;
     if let Some(dir) = config_dir
@@ -252,22 +250,8 @@ pub async fn prepare_committed_state(
     recover_committed_tables(data_dir, catalog, repl_state).await
 }
 
-/// Delete local table directories that belong to no table that exists, and
-/// directories still bound to a dropped generation of a reused table name.
-///
-/// A DROP deletes the Iceberg table first (the durable step) and then the local
-/// table directory. A crash between the two leaves the directory behind; a
-/// table of that name no longer exists, or its Iceberg UUID differs from the
-/// one the directory records, so the directory is garbage and is removed here.
-///
-/// A directory is kept when its name is in the complete Iceberg listing (even
-/// if its definition could not be installed and it is not in the catalog) or in
-/// the recovered catalog (an `Unavailable` table). A directory with no index
-/// record cannot be proven stale and is kept; committed recovery binds or
-/// retires each record by its committed-file identity.
-/// The Iceberg table UUIDs recorded by a local table directory's segment index
-/// records. All records of a directory must agree; an absent record or a record
-/// without a UUID contributes nothing.
+/// Returns every table UUID recorded by the directory's segment index records,
+/// in directory order; records without a UUID contribute nothing.
 fn local_record_uuids(table_dir: &Path) -> Result<Vec<String>> {
     let mut uuids = Vec::new();
     for entry in std::fs::read_dir(table_dir)? {
@@ -285,6 +269,19 @@ fn local_record_uuids(table_dir: &Path) -> Result<Vec<String>> {
     Ok(uuids)
 }
 
+/// Delete local table directories that belong to no table that exists, and
+/// directories still bound to a dropped generation of a reused table name.
+///
+/// A DROP deletes the Iceberg table first (the durable step) and then the local
+/// table directory. A crash between the two leaves the directory behind; a
+/// table of that name no longer exists, or its Iceberg UUID differs from the
+/// one the directory records, so the directory is garbage and is removed here.
+///
+/// A directory is kept when its name is in the complete Iceberg listing (even
+/// if its definition could not be installed and it is not in the catalog) or in
+/// the recovered catalog (an `Unavailable` table). A directory with no index
+/// record cannot be proven stale and is kept; committed recovery binds or
+/// retires each record by its committed-file identity.
 fn remove_local_tables_absent_from_iceberg(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -459,14 +456,9 @@ pub fn recover_ingestions_tracked(
             }
             Err(e) => {
                 eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
-                if let Err(me) = rust_olap::health::mark(
-                    recovery_registry,
-                    &table_name,
-                    rust_olap::health::RecoveryStatus::Failed,
-                ) {
-                    eprintln!("Warning: failed to mark '{table_name}' failed: {me}");
+                if let Err(me) = record_ingestion_start_failure(repl_state, &table_name, &e) {
+                    eprintln!("Warning: failed to record the failure for '{table_name}': {me:#}");
                 }
-                record_ingestion_failure(&repl_state.health_registry, &table_name, &e)?;
                 failures += 1;
             }
         }
@@ -477,6 +469,26 @@ pub fn recover_ingestions_tracked(
     }
 
     Ok(())
+}
+
+/// Record a failed ingestion start exactly as startup does: mark the table
+/// `Failed` and record the cause in the shared ingestion health registry.
+///
+/// # Errors
+/// The health registry lock is poisoned.
+pub fn record_ingestion_start_failure(
+    repl_state: &ReplState,
+    table_name: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    if let Err(mark) = rust_olap::health::mark(
+        &repl_state.recovery,
+        table_name,
+        rust_olap::health::RecoveryStatus::Failed,
+    ) {
+        eprintln!("Warning: failed to mark '{table_name}' failed: {mark}");
+    }
+    record_ingestion_failure(&repl_state.health_registry, table_name, error)
 }
 
 pub fn record_ingestion_failure(

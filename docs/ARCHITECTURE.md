@@ -235,8 +235,9 @@ Two mechanisms record sealed segments, and one small local file records what was
   `src/index_state.rs`): the only local state. It names the committed data file the indexes were
   built over, the Iceberg UUID of the table generation that wrote it (so startup can delete a
   dropped generation's directory when a name is reused) and, per index kind (star-tree,
-  inverted, range), the config hash, size and build time. It is written atomically by whatever builds an index (the seal and the background
-  indexer, through `Catalog::set_segment_index`) and read at start. It is a cache of the index
+  inverted, range), the config hash, size and build time. It is written atomically by whatever
+  builds an index (the seal and the background indexer, through `Catalog::set_segment_index`)
+  and read at start. It is a cache of the index
   files beside it: when it is missing or does not describe the committed file, the segment's
   indexes are rebuilt from Iceberg data. The segment list itself is never stored locally: a
   segment's data is the Iceberg data file named by `parquet_location`.

@@ -77,7 +77,7 @@ pub struct CatalogLoad {
 ///
 /// # Errors
 /// Iceberg cannot be listed or the catalog lock is poisoned.
-pub async fn load_catalog_from_iceberg_with_listing(
+pub async fn load_catalog_from_iceberg(
     catalog: &RwLock<Catalog>,
     sink: &IcebergSink,
 ) -> Result<CatalogLoad> {
@@ -117,20 +117,6 @@ pub async fn load_catalog_from_iceberg_with_listing(
         iceberg_tables,
         failures,
     })
-}
-
-/// [`load_catalog_from_iceberg_with_listing`], returning only the definition
-/// failures.
-///
-/// # Errors
-/// As [`load_catalog_from_iceberg_with_listing`].
-pub async fn load_catalog_from_iceberg(
-    catalog: &RwLock<Catalog>,
-    sink: &IcebergSink,
-) -> Result<Vec<TableRecoveryFailure>> {
-    Ok(load_catalog_from_iceberg_with_listing(catalog, sink)
-        .await?
-        .failures)
 }
 
 /// Rebuild every table's committed state from Iceberg.

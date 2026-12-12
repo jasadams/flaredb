@@ -252,7 +252,10 @@ async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
     let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
-    let definitions = load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
+    let definitions = load_catalog_from_iceberg(&catalog, &sink)
+        .await
+        .unwrap()
+        .failures;
     assert!(definitions.is_empty(), "{definitions:?}");
     let failures = recover_committed_tables(
         data_dir,
@@ -783,7 +786,10 @@ async fn a_startup_policy_that_differs_from_a_tables_properties_refuses_the_tabl
             .unwrap(),
     );
     let catalog = RwLock::new(Catalog::new(&data_dir));
-    let failures = load_catalog_from_iceberg(&catalog, &sink).await.unwrap();
+    let failures = load_catalog_from_iceberg(&catalog, &sink)
+        .await
+        .unwrap()
+        .failures;
     assert_eq!(failures.len(), 2, "{failures:?}");
     assert!(
         failures

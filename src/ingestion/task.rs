@@ -1019,6 +1019,11 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
 }
 
 /// How long a table DROP waits for each of its ingestion tasks to finish.
+///
+/// The bound covers the final drain and seal a task runs on shutdown, which
+/// shares the ingestion runtime with every other table; a slow seal elsewhere can
+/// delay it. A DROP that times out changes no table state: it aborts and restarts
+/// the table's ingestion, so retrying the DROP is safe.
 pub const DROP_TASK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stop every task of a table being dropped, awaiting all of them.
@@ -1176,16 +1181,26 @@ impl IngestionTask {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.request_shutdown();
+        if self.wait_until_completed(None).await? {
+            anyhow::bail!("ingestion shutdown failed to persist admitted input");
+        }
+        Ok(())
+    }
 
+    /// Wait for the task loop to finish. Returns whether it reported a
+    /// persistence failure. With a deadline, a task that has not finished is an
+    /// error instead of an unbounded wait.
+    async fn wait_until_completed(&self, deadline: Option<tokio::time::Instant>) -> Result<bool> {
         while !self.completed.load(Ordering::Acquire) {
+            if let Some(deadline) = deadline
+                && tokio::time::Instant::now() >= deadline
+            {
+                anyhow::bail!("ingestion task did not finish before its deadline");
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        anyhow::ensure!(
-            !self.stats.flush_failed(),
-            "ingestion shutdown failed to persist admitted input"
-        );
-        Ok(())
+        Ok(self.stats.flush_failed())
     }
 
     /// Request shutdown for a table DROP and wait for the task to finish.
@@ -1194,14 +1209,9 @@ impl IngestionTask {
     /// stopped: its unsaved input belongs to the table being dropped. A task
     /// that does not finish before `timeout` is an error.
     pub async fn shutdown_for_drop(&self, timeout: Duration) -> Result<()> {
-        self.shutdown.store(true, Ordering::Relaxed);
-        let deadline = tokio::time::Instant::now() + timeout;
-        while !self.completed.load(Ordering::Acquire) {
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("ingestion task did not finish within {timeout:?} for the DROP");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        self.request_shutdown();
+        self.wait_until_completed(Some(tokio::time::Instant::now() + timeout))
+            .await?;
         Ok(())
     }
 

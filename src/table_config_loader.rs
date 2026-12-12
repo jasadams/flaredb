@@ -421,7 +421,8 @@ mod tests {
         let catalog = Arc::new(RwLock::new(Catalog::new(dir)));
         let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
             .await
-            .unwrap();
+            .unwrap()
+            .failures;
         assert!(failures.is_empty(), "{failures:?}");
         (catalog, sink)
     }
@@ -744,7 +745,8 @@ mod tests {
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
             .await
-            .unwrap();
+            .unwrap()
+            .failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "a");
         let unreadable = failures.iter().map(|f| f.table.clone()).collect();
@@ -806,7 +808,8 @@ mod tests {
         let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
         let failures = rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, &sink)
             .await
-            .unwrap();
+            .unwrap()
+            .failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].table, "old");
         let message = format!("{:#}", failures[0].error);

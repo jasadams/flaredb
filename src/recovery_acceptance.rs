@@ -1507,6 +1507,312 @@ async fn a_refused_drop_restarts_ingestion_and_restores_upsert_validity() {
     );
 }
 
+/// FLA-240 round 3: the sweep keeps an indexed directory whose records name the
+/// current UUID, whose records have no UUID, and whose records mix both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_keeps_current_older_and_mixed_index_records() {
+    let startup = Startup::new("127.0.0.1:1", &["current", "legacy", "mixed"]).await;
+    for table in ["current", "legacy", "mixed"] {
+        startup
+            .sink
+            .update_table_config(&startup.catalog, table, |settings| {
+                settings.inverted_columns = Some(vec!["id".to_owned()]);
+            })
+            .await
+            .unwrap();
+    }
+    let first = startup.data.path().join("first.parquet");
+    let second = startup.data.path().join("second.parquet");
+    for (path, ids) in [(&first, vec![1, 2]), (&second, vec![3, 4])] {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&startup.schema),
+            vec![Arc::new(Int64Array::from(ids))],
+        )
+        .unwrap();
+        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(path).unwrap(),
+            Arc::clone(&startup.schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    let load = |table: &str, path: &std::path::Path| {
+        let catalog = Arc::clone(&startup.catalog);
+        let sink = Arc::clone(&startup.sink);
+        let registries = startup.state.load_registries();
+        let table = table.to_owned();
+        let path = path.to_owned();
+        let data_dir = startup.data.path().to_owned();
+        async move {
+            rust_olap::file_load::load_file(&catalog, &data_dir, &path, &table, &sink, &registries)
+                .await
+                .unwrap();
+        }
+    };
+    load("current", &first).await;
+    load("legacy", &first).await;
+    load("mixed", &first).await;
+    load("mixed", &second).await;
+
+    let segments: Vec<(String, String, std::path::PathBuf)> = {
+        let catalog = startup.catalog.read().unwrap();
+        ["current", "legacy", "mixed"]
+            .iter()
+            .flat_map(|table| {
+                catalog
+                    .get_table(table)
+                    .unwrap()
+                    .segments()
+                    .iter()
+                    .map(|segment| {
+                        (
+                            (*table).to_owned(),
+                            segment.id.clone(),
+                            startup
+                                .data
+                                .path()
+                                .join("tables")
+                                .join(table)
+                                .join(&segment.id),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    assert_eq!(segments.len(), 4);
+
+    // legacy: no UUID in its single record; mixed: one current, one without.
+    let legacy_dir = segments
+        .iter()
+        .find(|(table, _, _)| table == "legacy")
+        .unwrap()
+        .2
+        .clone();
+    let mut record = rust_olap::index_state::IndexRecord::read(&legacy_dir)
+        .unwrap()
+        .expect("legacy record");
+    record.table_uuid = None;
+    record.write(&legacy_dir).unwrap();
+    let mixed_dir = segments
+        .iter()
+        .find(|(table, _, _)| table == "mixed")
+        .unwrap()
+        .2
+        .clone();
+    let mut record = rust_olap::index_state::IndexRecord::read(&mixed_dir)
+        .unwrap()
+        .expect("mixed record");
+    record.table_uuid = None;
+    record.write(&mixed_dir).unwrap();
+
+    // The restart: a fresh catalog, then the production startup step.
+    *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
+    startup.recover_committed().await;
+
+    for (table, segment, dir) in &segments {
+        assert!(
+            dir.join(rust_olap::index_state::INDEXES_FILENAME).exists(),
+            "{table}/{segment} keeps its index record ({table})"
+        );
+        assert!(
+            rust_olap::index_state::IndexRecord::read(dir)
+                .unwrap()
+                .is_some(),
+            "{table}/{segment} record still parses"
+        );
+    }
+}
+
+/// FLA-240 round 3: a failed ingestion stop (the watcher join fails) aborts the
+/// DROP before any table state changes and restarts the table's ingestion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_whose_ingestion_stop_fails_restarts_ingestion() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let config = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone();
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap();
+    // Make the watcher join fail: stop_for_drop awaits a panicked task.
+    let panicking = tokio::spawn(async { panic!("deliberate watcher panic") });
+    startup
+        .state
+        .active_ingestions
+        .get_mut("events")
+        .unwrap()
+        .watcher = Some(panicking);
+
+    let error = crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .expect_err("a failed ingestion stop aborts the DROP");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("failed to stop ingestion"),
+        "the stop failure is reported: {message}"
+    );
+    assert!(
+        message.contains("ingestion was restarted"),
+        "the restart succeeded: {message}"
+    );
+
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_some(),
+        "the aborted DROP left the in-memory table"
+    );
+    assert!(
+        startup
+            .sink
+            .catalog()
+            .table_exists(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                "events".to_owned()
+            ))
+            .await
+            .unwrap(),
+        "the aborted DROP left the Iceberg table"
+    );
+    assert!(
+        startup.state.active_ingestions.contains_key("events"),
+        "the table's ingestion is running again"
+    );
+    assert!(
+        !startup.state.active_ingestions["events"]
+            .source
+            .has_stopped_watching(),
+        "the restarted source is running"
+    );
+    assert!(
+        startup.context.table_exist("public.events").unwrap(),
+        "the restarted provider is registered in the session"
+    );
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        Some(RecoveryStatus::Ready),
+        "a successful restart leaves the table Ready"
+    );
+}
+
+/// FLA-240 round 3: when the stop and the restart both fail, the restart failure
+/// is recorded like a normal start failure and both causes are reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_whose_stop_and_restart_fail_records_the_restart_failure() {
+    use std::sync::atomic::Ordering;
+
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let fault = fault_sink(&mut startup);
+    let config = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .ingestion_config()
+        .unwrap()
+        .clone();
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap();
+    let panicking = tokio::spawn(async { panic!("deliberate watcher panic") });
+    startup
+        .state
+        .active_ingestions
+        .get_mut("events")
+        .unwrap()
+        .watcher = Some(panicking);
+    // The restart's first table load fails.
+    fault.loads_before_failure.store(1, Ordering::SeqCst);
+
+    let error = crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .expect_err("the stop and restart both fail");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("failed to stop ingestion"),
+        "the stop failure is part of the error: {message}"
+    );
+    assert!(
+        message.contains("restarting its ingestion failed"),
+        "the restart failure is part of the error: {message}"
+    );
+    assert!(
+        message.contains("table load refused for test"),
+        "the restart cause is part of the error: {message}"
+    );
+    assert!(
+        startup.state.active_ingestions.get("events").is_none(),
+        "no half-started ingestion remains"
+    );
+    assert!(
+        rust_olap::ingestion::mutable_table_provider::get_table_provider(
+            &startup.state.table_provider_registry,
+            "events"
+        )
+        .is_some(),
+        "the captured provider is restored in the registry"
+    );
+    assert!(
+        startup.context.table_exist("public.events").unwrap(),
+        "the captured provider is restored in the session"
+    );
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        Some(RecoveryStatus::Failed),
+        "the failed restart marks the table Failed"
+    );
+    {
+        let health = startup.state.health_registry.read().unwrap();
+        let entry = health
+            .get("events")
+            .expect("the restart failure is recorded in ingestion health");
+        assert!(
+            entry
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("table load refused for test")),
+            "{entry:?}"
+        );
+    }
+}
+
 /// FLA-240 round 2: when the post-refusal restart fails, the captured provider
 /// and mutable segments are restored in the session and registries, the table is
 /// marked Failed, and both causes are reported.
