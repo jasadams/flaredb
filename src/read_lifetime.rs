@@ -26,6 +26,33 @@ use std::{
 };
 
 const PREFIX: &str = "flaredb.reader-lifetime.";
+
+/// The identity `reader-v1-<max>-<hold>` is what servers before FLA-241 wrote,
+/// when the policy still carried a retirement hold. The hold has no meaning any
+/// more, so a table that still advertises it is the same policy: it is read (and
+/// written) in the current `reader-v1-<max>` form. The stored property is left
+/// untouched, because reader-lifetime properties are only written when a table is
+/// created. Any other identity, including one whose `<max>` differs from the
+/// policy's `max-query-ms`, is kept verbatim and so still fails a policy match.
+fn normalize_policy_id(policy_id: String, max_query_ms: u64) -> String {
+    let normalized = (|| {
+        let rest = policy_id.strip_prefix("reader-v1-")?;
+        let mut parts = rest.split('-');
+        let (Some(max), Some(hold), None) = (parts.next(), parts.next(), parts.next()) else {
+            return None;
+        };
+        let (Ok(max_ms), Ok(hold_ms)) = (max.parse::<u64>(), hold.parse::<u64>()) else {
+            return None;
+        };
+        // Only the exact identity the old constructor wrote is the same policy: a
+        // different maximum, a leading zero or any other spelling stays unmatched
+        // (and so still fails the policy check).
+        (max_ms == max_query_ms && max_ms.to_string() == max && hold_ms.to_string() == hold)
+            .then(|| format!("reader-v1-{max_ms}"))
+    })();
+    normalized.unwrap_or(policy_id)
+}
+
 /// Immutable policy shared by every reader and collector for a table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReaderPolicy {
@@ -37,7 +64,7 @@ impl ReaderPolicy {
     pub fn new(policy_id: String, max_query_ms: u64) -> anyhow::Result<Self> {
         let policy = Self {
             version: 1,
-            policy_id,
+            policy_id: normalize_policy_id(policy_id, max_query_ms),
             max_query_ms,
         };
         policy.validate()?;
@@ -85,10 +112,11 @@ impl ReaderPolicy {
                 .get(&format!("{PREFIX}{key}"))
                 .with_context(|| format!("missing reader lifetime property {key}"))
         };
+        let max_query_ms = get("max-query-ms")?.parse()?;
         let policy = Self {
             version: get("version")?.parse()?,
-            policy_id: get("policy-id")?.clone(),
-            max_query_ms: get("max-query-ms")?.parse()?,
+            policy_id: normalize_policy_id(get("policy-id")?.clone(), max_query_ms),
+            max_query_ms,
         };
         policy.validate()?;
         Ok(policy)
@@ -443,6 +471,33 @@ mod tests {
         assert!(ReaderPolicy::new("test".into(), 30_000).is_ok());
         assert!(ReaderPolicy::from_properties(&HashMap::new()).is_err());
         assert!(policy.validate_timeout(Duration::from_secs(31)).is_err());
+    }
+
+    /// FLA-241 removed the retirement hold from the policy identity. A table
+    /// created by an older server must still load: `reader-v1-<max>-<hold>` and
+    /// `reader-v1-<max>` are the same policy. Nothing else is rewritten.
+    #[test]
+    fn legacy_policy_identity_is_the_same_policy() {
+        let current = ReaderPolicy::production_defaults("reader-v1-30000".into()).unwrap();
+        let read_policy = |policy_id: &str| {
+            let mut properties = current.to_properties();
+            properties.insert(format!("{PREFIX}policy-id"), policy_id.to_owned());
+            // The old server also wrote the hold; it is ignored, not required.
+            properties.insert(format!("{PREFIX}retirement-hold-ms"), "3600000".to_owned());
+            ReaderPolicy::from_properties(&properties).unwrap()
+        };
+
+        assert_eq!(read_policy("reader-v1-30000-3600000"), current);
+        assert_eq!(
+            ReaderPolicy::new("reader-v1-30000-3600000".into(), 30_000).unwrap(),
+            current,
+            "the constructor writes the current identity"
+        );
+        assert_ne!(read_policy("reader-v1-20000-3600000"), current);
+        assert_ne!(read_policy("reader-v1-30000-not-a-hold"), current);
+        assert_ne!(read_policy("reader-v1-30000-3600000-extra"), current);
+        assert_ne!(read_policy("reader-v1-030000-3600000"), current);
+        assert_ne!(read_policy("reader-v1-30000-03600000"), current);
     }
     #[test]
     fn deadline_is_absolute_and_permanent() {
