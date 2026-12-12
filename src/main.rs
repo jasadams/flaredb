@@ -813,9 +813,7 @@ fn run_background_recovery(
     repl_state: &mut ReplState,
     recovery_registry: &rust_olap::health::RecoveryRegistry,
 ) {
-    if let Err(e) =
-        recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, recovery_registry)
-    {
+    if let Err(e) = recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state) {
         record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
     }
     if let Err(e) = seed_unstarted_tables(recovery_registry, catalog) {

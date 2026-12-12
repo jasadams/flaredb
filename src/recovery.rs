@@ -414,7 +414,6 @@ pub fn recover_ingestions_tracked(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
-    recovery_registry: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
     let mut tables_to_recover: Vec<(String, IngestionConfig)> = {
         let cat = catalog
@@ -431,7 +430,7 @@ pub fn recover_ingestions_tracked(
     };
     // A table whose committed state could not be rebuilt starts no ingestion.
     tables_to_recover.retain(|(name, _)| {
-        rust_olap::health::status_nonblocking(recovery_registry, name)
+        rust_olap::health::status_nonblocking(&repl_state.recovery, name)
             != Some(rust_olap::health::RecoveryStatus::Unavailable)
     });
 
@@ -447,7 +446,7 @@ pub fn recover_ingestions_tracked(
         match resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, &config) {
             Ok(()) => {
                 if let Err(e) = rust_olap::health::mark(
-                    recovery_registry,
+                    &repl_state.recovery,
                     &table_name,
                     rust_olap::health::RecoveryStatus::Ready,
                 ) {
@@ -456,9 +455,7 @@ pub fn recover_ingestions_tracked(
             }
             Err(e) => {
                 eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
-                if let Err(me) = record_ingestion_start_failure(repl_state, &table_name, &e) {
-                    eprintln!("Warning: failed to record the failure for '{table_name}': {me:#}");
-                }
+                record_ingestion_start_failure(repl_state, &table_name, &e)?;
                 failures += 1;
             }
         }
@@ -522,8 +519,7 @@ pub fn recover_ingestions(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
-    let registry = Arc::clone(&repl_state.recovery);
-    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, &registry)
+    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state)
 }
 
 fn resume_ingestion(
@@ -651,7 +647,34 @@ pub fn start_ingestion_pipeline(
         config,
         repl_state.source_metadata_timeout,
     )?);
-    source.refresh_now(&metadata);
+    if let Err(error) = source.refresh_now(&metadata) {
+        // The failed start registered a provider and mutable list but activated
+        // no source; undo them so the caller's failure path sees a clean table.
+        let mut causes = vec![format!("{error:#}")];
+        if let Err(release) = source.release_pending() {
+            causes.push(format!("releasing pending partitions: {release:#}"));
+        }
+        if let Err(deregister) = ctx.deregister_table(format!("public.{table_name}")) {
+            causes.push(format!("deregistering the session table: {deregister}"));
+        }
+        if let Err(deregister) =
+            rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+                &repl_state.table_provider_registry,
+                table_name,
+            )
+        {
+            causes.push(format!("deregistering the provider: {deregister:#}"));
+        }
+        match repl_state.mutable_segments_registry.write() {
+            Ok(mut registry) => {
+                registry.remove(table_name);
+            }
+            Err(poison) => causes.push(format!("mutable segments registry: {poison}")),
+        }
+        return Err(anyhow::anyhow!(causes.join("; "))).with_context(|| {
+            format!("failed to register ingestion partitions for '{table_name}'")
+        });
+    }
     let watcher =
         tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));
     repl_state.active_ingestions.insert(

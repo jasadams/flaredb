@@ -119,6 +119,20 @@ pub async fn load_catalog_from_iceberg(
     })
 }
 
+/// Rebuild one table's committed state from Iceberg, as startup does for every
+/// table. Used after an aborted DROP's in-flight seal may have committed.
+///
+/// # Errors
+/// The table's committed state cannot be read or the catalog cannot be updated.
+pub async fn recover_committed_table(
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    targets: RecoveryTargets<'_>,
+    table: &str,
+) -> Result<()> {
+    recover_table(data_dir, catalog, targets, table).await
+}
+
 /// Rebuild every table's committed state from Iceberg.
 ///
 /// A table whose committed state cannot be read serves no segments and is

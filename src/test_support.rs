@@ -17,6 +17,10 @@ pub struct FaultCatalog {
     pub loads_before_failure: AtomicUsize,
     pub entered: Notify,
     pub resume: Notify,
+    /// Pause the next `update_table` (a seal's commit) until `resume_update`.
+    pub pause_update: AtomicBool,
+    pub entered_update: Notify,
+    pub resume_update: Notify,
 }
 
 impl FaultCatalog {
@@ -29,6 +33,9 @@ impl FaultCatalog {
             loads_before_failure: AtomicUsize::new(0),
             entered: Notify::new(),
             resume: Notify::new(),
+            pause_update: AtomicBool::new(false),
+            entered_update: Notify::new(),
+            resume_update: Notify::new(),
         })
     }
 }
@@ -118,6 +125,10 @@ impl iceberg::Catalog for FaultCatalog {
         &self,
         commit: iceberg::TableCommit,
     ) -> iceberg::Result<iceberg::table::Table> {
+        if self.pause_update.swap(false, Ordering::SeqCst) {
+            self.entered_update.notify_one();
+            self.resume_update.notified().await;
+        }
         self.inner.update_table(commit).await
     }
     async fn drop_table(&self, table: &iceberg::TableIdent) -> iceberg::Result<()> {

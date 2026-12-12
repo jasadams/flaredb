@@ -204,7 +204,6 @@ impl Startup {
             self.data.path(),
             &self.catalog,
             &mut self.state,
-            &self.recovery,
         )
         .unwrap();
     }
@@ -1753,7 +1752,7 @@ async fn a_drop_whose_stop_and_restart_fail_records_the_restart_failure() {
         .unwrap()
         .watcher = Some(panicking);
     // The restart's first table load fails.
-    fault.loads_before_failure.store(1, Ordering::SeqCst);
+    fault.loads_before_failure.store(2, Ordering::SeqCst);
 
     let error = crate::repl::drop_table_command(
         &startup.context,
@@ -1776,6 +1775,16 @@ async fn a_drop_whose_stop_and_restart_fail_records_the_restart_failure() {
     assert!(
         message.contains("table load refused for test"),
         "the restart cause is part of the error: {message}"
+    );
+    assert_eq!(
+        message.matches("deliberate watcher panic").count(),
+        1,
+        "the stop cause appears once: {message}"
+    );
+    assert_eq!(
+        message.matches("table load refused for test").count(),
+        1,
+        "the restart cause appears once: {message}"
     );
     assert!(
         startup.state.active_ingestions.get("events").is_none(),
@@ -3011,6 +3020,116 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
             .is_none()
     );
     assert!(!startup.data.path().join("tables/events").exists());
+}
+
+/// FLA-240 round 4: a real registered partition task that misses the DROP
+/// deadline is aborted, the table is rebuilt from a seal it committed, and the
+/// restarted ingestion registers its partition and resumes without duplicates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_that_times_out_aborts_real_tasks_and_restarts_them() {
+    use std::sync::atomic::Ordering;
+
+    let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+    mock.create_topic(TOPIC, 1, 1).unwrap();
+    let brokers = mock.bootstrap_servers();
+    let mut startup = Startup::new(&brokers, &["events"]).await;
+    let fault = fault_sink(&mut startup);
+    startup.recover().await;
+    let source = Arc::clone(&startup.state.active_ingestions["events"].source);
+    let tasks = source.tasks().unwrap();
+    assert_eq!(tasks.len(), 1, "the mock topic registered one partition");
+    let old_task = Arc::clone(&tasks[0]);
+
+    produce(&brokers, TOPIC, 0, 7).await;
+    wait_for_keys(&startup, "events", &[7]).await;
+
+    // Hold a seal inside its Iceberg commit longer than the DROP deadline.
+    startup.state.drop_task_timeout = Duration::from_millis(200);
+    fault.pause_update.store(true, Ordering::SeqCst);
+    let flush = tokio::spawn({
+        let task = Arc::clone(&old_task);
+        async move {
+            let _ = task.flush().await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), fault.entered_update.notified())
+        .await
+        .expect("the seal reaches its paused commit");
+    let resume = tokio::spawn({
+        let fault = Arc::clone(&fault);
+        async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            fault.resume_update.notify_one();
+        }
+    });
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::repl::drop_table_command(
+            &startup.context,
+            &startup.catalog,
+            startup.data.path(),
+            "events",
+            &mut startup.state,
+        ),
+    )
+    .await
+    .expect("DROP returns")
+    .expect_err("the stop deadline is missed");
+    resume.await.unwrap();
+    flush.await.unwrap();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("missed the DROP deadline"),
+        "the stop timeout is reported: {message}"
+    );
+    assert!(
+        message.contains("ingestion was restarted"),
+        "the table's ingestion was restarted: {message}"
+    );
+
+    assert!(old_task.is_completed(), "the old partition task is gone");
+    assert!(source.has_stopped_watching());
+    assert!(
+        startup.state.active_ingestions.contains_key("events"),
+        "the new ingestion source is registered"
+    );
+    let restarted = &startup.state.active_ingestions["events"].source;
+    assert_eq!(
+        restarted.partition_count(),
+        1,
+        "the restarted ingestion registers its partition"
+    );
+    assert!(
+        !restarted.tasks().unwrap()[0].is_completed(),
+        "the new partition task is running"
+    );
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        Some(RecoveryStatus::Ready)
+    );
+
+    // More input is consumed exactly once after the restart.
+    produce(&brokers, TOPIC, 0, 8).await;
+    wait_for_keys(&startup, "events", &[7, 8]).await;
+    let batches = startup
+        .context
+        .sql("SELECT COUNT(*) FROM public.events")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        2,
+        "no row is duplicated after the restart"
+    );
 }
 
 /// FLA-236: a table whose topic does not exist at start-up is created, reports
