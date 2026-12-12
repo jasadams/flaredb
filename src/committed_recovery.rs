@@ -203,13 +203,11 @@ fn sweep_index_files(data_dir: &Path, catalog: &Arc<RwLock<Catalog>>) -> Result<
     };
     for (table, segments) in segments {
         for segment in segments {
+            // `recover_committed_table` classified the record and set this
+            // segment's indexes: current record, legacy (default), or retired
+            // (default). Never re-read a file the indexer may be replacing.
             let segment_dir = data_dir.join("tables").join(&table).join(&segment.id);
-            let indexes = match IndexRecord::read_state(&segment_dir)? {
-                IndexRecordState::Current(record) => record.indexes,
-                IndexRecordState::Legacy(_) => SegmentIndexes::default(),
-                IndexRecordState::Missing | IndexRecordState::Unreadable => continue,
-            };
-            crate::index_state::remove_unreferenced_index_files(&segment_dir, &indexes)?;
+            crate::index_state::remove_unreferenced_index_files(&segment_dir, &segment.indexes)?;
         }
     }
     Ok(())

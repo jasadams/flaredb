@@ -28,6 +28,21 @@ use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::index_state::{IndexRecord, IndexState, SidecarKind};
+
+/// The sidecar path `indexes.json` records for `kind` in a sealed segment.
+///
+/// Reads the record, then delegates naming to the one shared helper.
+fn recorded_sidecar(
+    segment_dir: &std::path::Path,
+    kind: SidecarKind,
+    column: Option<&str>,
+) -> std::path::PathBuf {
+    let record = IndexRecord::read(segment_dir)
+        .expect("read the segment index record")
+        .expect("the segment records its indexes");
+    rust_olap::index_state::recorded_sidecar(segment_dir, &record.indexes, kind, column)
+        .expect("the segment records this index kind")
+}
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::parquet_segment::ParquetSegment;
@@ -132,19 +147,6 @@ async fn load_csv_segment_with(
     cat.add_segment(table_name, metadata).expect("add segment");
 
     (segment_id, index_size)
-}
-
-/// The sidecar path `indexes.json` records for `kind` in a sealed segment.
-fn recorded_sidecar(
-    segment_dir: &std::path::Path,
-    kind: SidecarKind,
-    column: Option<&str>,
-) -> std::path::PathBuf {
-    let record = IndexRecord::read(segment_dir)
-        .expect("read the segment index record")
-        .expect("the segment records its indexes");
-    let state = record.indexes.get(kind).expect("kind is recorded");
-    segment_dir.join(kind.file_name(column, state.generation))
 }
 
 /// Wait for the background indexer to finish all pending jobs, with a timeout.

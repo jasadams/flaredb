@@ -457,12 +457,7 @@ impl ManifestIndexCatalog {
             });
         }
         let sidecar = kind.sidecar_kind()?;
-        let state = binding.indexes.get(sidecar)?;
-        let filename = sidecar.file_name(column, state.generation);
-        if !state.files.iter().any(|file| file == &filename) {
-            return None;
-        }
-        Some(dir.join(filename))
+        crate::index_state::recorded_sidecar(dir, &binding.indexes, sidecar, column)
     }
 
     /// Whether the table's config permits `kind` to resolve at all, BEFORE the

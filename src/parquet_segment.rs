@@ -61,10 +61,6 @@ struct PreparedColumnCounts {
 pub struct ParquetSegment {
     segment_dir: PathBuf,
     lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-    /// The segment's recorded index files. A cached planner segment is reused
-    /// only while this record still matches the catalog's, so a rebuild is
-    /// visible to the next plan.
-    index_record: crate::index_state::SegmentIndexes,
     index_generation: Option<String>,
     /// Retain the directory inode so replacement sidecars cannot reuse its identity.
     index_directory_handle: Option<Arc<std::fs::File>>,
@@ -247,7 +243,6 @@ impl ParquetSegment {
         Self {
             segment_dir,
             lifetime: None,
-            index_record: crate::index_state::SegmentIndexes::default(),
             index_generation,
             index_directory_handle,
             schema,
@@ -302,7 +297,6 @@ impl ParquetSegment {
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
         let location = DataLocation::of(&parquet_location);
-        let has_star_tree_file = false;
         // The committed file's recorded size; there may be no local file to stat.
         let parquet_size_bytes_cached = size_bytes;
 
@@ -337,13 +331,12 @@ impl ParquetSegment {
         Self {
             segment_dir,
             lifetime: None,
-            index_record: crate::index_state::SegmentIndexes::default(),
             index_generation,
             index_directory_handle,
             schema,
             star_tree_config,
             indexes,
-            has_star_tree_file,
+            has_star_tree_file: false,
             prepared_star_counts: Arc::new(RwLock::new(None)),
             valid_doc_ids,
             catalog_row_count,
@@ -450,7 +443,6 @@ impl ParquetSegment {
                 .star_tree
                 .as_ref()
                 .is_some_and(|state| state.files_exist(&self.segment_dir));
-        self.index_record = indexes.clone();
         self.indexes = self
             .indexes
             .with_catalog(catalog, binding.with_indexes(indexes));
@@ -884,7 +876,7 @@ impl ParquetSegment {
         self.catalog_row_count == row_count
             && self.catalog_size_bytes == size
             && self.parquet_location == location
-            && &self.index_record == indexes
+            && self.indexes.index_record() == indexes
     }
 
     /// Number of native provider plans created for this shared segment handle.
