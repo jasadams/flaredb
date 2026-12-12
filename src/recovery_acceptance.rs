@@ -1450,10 +1450,13 @@ async fn a_drop_completes_after_a_panicked_watcher() {
     );
 }
 
-/// FLA-240 round 5: a task with unsaved input at shutdown ends because the abort
-/// branch skips its final drain. Without it, the drain would seal and block in
-/// the paused commit below, so this DROP would hang. The dispatcher now also
-/// marks an aborted context stopped before release/retire, which this covers.
+/// FLA-240 round 5: a task with unsaved input at shutdown must not seal it.
+/// Three guards exclude the aborted table: the dispatcher marks an aborted
+/// context stopped before release/retire, service_partition skips its final
+/// drain, and drain_all skips it. The negative control removed all three (plus
+/// seal_with_retry's abort check, which otherwise refuses the seal before it
+/// reaches the paused commit); only then does the drain block and the DROP time
+/// out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drop_skips_an_aborted_tasks_final_drain() {
     use std::sync::atomic::Ordering;
