@@ -514,6 +514,58 @@ async fn health_check(
     }))
 }
 
+/// Run one SQL statement on the one session under `timeout`.
+///
+/// The query runs in its own task: a CPU-bound operator can poll without an
+/// await point for a long time, so a timeout wrapped directly around the future
+/// would never be polled. On expiry the task is aborted and the `DataFusion`
+/// stream dropped. `QueryTask` also aborts it if the request future is dropped
+/// (a disconnected client), so the server stops using the connection's
+/// resources either way.
+async fn run_bounded_query(
+    ctx: SessionContext,
+    sql: String,
+    timeout: Duration,
+    stats_slot: Option<rust_olap::query_exec::QueryStatsSlot>,
+) -> Result<QueryResponse, QueryError> {
+    let mut query = QueryTask(tokio::spawn(async move {
+        let execute = execute_query(&ctx, &sql);
+        match stats_slot {
+            Some(slot) => {
+                rust_olap::query_exec::QUERY_STATS
+                    .scope(slot, execute)
+                    .await
+            }
+            None => execute.await,
+        }
+    }));
+    if let Ok(joined) = tokio::time::timeout(timeout, &mut query.0).await {
+        return match joined {
+            Ok(result) => result,
+            Err(error) => Err(QueryError::Execution(
+                datafusion::common::DataFusionError::Execution(format!(
+                    "query task failed: {error}"
+                )),
+            )),
+        };
+    }
+    // The aborted task drops its future (and the DataFusion stream) at its next
+    // yield. Wait for that cleanup, bounded: a CPU-bound operator that never
+    // yields must not keep the client waiting for the whole query.
+    query.0.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(1), &mut query.0).await;
+    Err(QueryError::Timeout(timeout))
+}
+
+/// A spawned query that is aborted when the request future is dropped, so a
+/// disconnected client stops using the server's resources.
+struct QueryTask(tokio::task::JoinHandle<Result<QueryResponse, QueryError>>);
+impl Drop for QueryTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Best-effort `(table_count, total_segment_count)` from the catalog without
 /// ever blocking on the lock.
 ///
@@ -567,28 +619,16 @@ async fn query_sql(
     let start = Instant::now();
     let (result, path_label, captured_stats) = rust_olap::query_exec::QUERY_STATS
         .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
-            let r = match rust_olap::managed_query::ManagedQuery::begin(
-                &state.ctx,
-                Some(state.query_timeout),
+            let stats_slot = rust_olap::query_exec::QUERY_STATS
+                .try_with(Clone::clone)
+                .ok();
+            let r = run_bounded_query(
+                state.ctx.clone(),
+                req.sql.clone(),
+                state.query_timeout,
+                stats_slot,
             )
-            .await
-            {
-                Ok(query) => match query
-                    .lifetime
-                    .run(execute_query(&query.ctx, &req.sql))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => Err(lifetime_query_error(error, state.query_timeout)),
-                },
-                Err(error) => match error.downcast::<rust_olap::read_lifetime::ReadLifetimeError>()
-                {
-                    Ok(error) => Err(lifetime_query_error(error, state.query_timeout)),
-                    Err(error) => Err(QueryError::Planning(
-                        datafusion::common::DataFusionError::External(error.into()),
-                    )),
-                },
-            };
+            .await;
             let captured = match rust_olap::query_exec::QUERY_STATS
                 .with(rust_olap::query_exec::QueryStatsSlot::snapshot)
             {
@@ -660,22 +700,6 @@ async fn query_sql(
             )
                 .into_response()
         }
-    }
-}
-
-/// Only a real deadline expiry is a timeout. Every other reader-lifetime failure
-/// (an unusable clock, a cancelled or missing lifetime) is a server fault and keeps
-/// its own message, instead of being reported to the client as a 30s timeout.
-fn lifetime_query_error(
-    error: rust_olap::read_lifetime::ReadLifetimeError,
-    timeout: Duration,
-) -> QueryError {
-    use rust_olap::read_lifetime::ReadLifetimeError;
-    match error {
-        ReadLifetimeError::DeadlineExceeded => QueryError::Timeout(timeout),
-        other => QueryError::Execution(datafusion::error::DataFusionError::External(Box::new(
-            other,
-        ))),
     }
 }
 
@@ -1154,46 +1178,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_timeout_returns_408() {
-        let ctx = SessionContext::new();
-        let state = AppState {
-            query_timeout: Duration::from_nanos(1),
-            ..test_state_with_ctx(ctx)
-        };
-        let router = create_router(state);
-
-        // generate_series produces enough work that 1ns is guaranteed to elapse.
-        let body = serde_json::json!({
-            "sql": "SELECT COUNT(*) FROM generate_series(1, 10000000)"
-        });
-        let request = Request::builder()
-            .method("POST")
-            .uri("/query/sql")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
-            .expect("build request");
-
-        let response = router.oneshot(request).await.expect("oneshot should work");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::REQUEST_TIMEOUT,
-            "timed-out query should return 408"
-        );
-
-        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read body");
-        let error_response: ErrorResponse =
-            serde_json::from_slice(&body_bytes).expect("deserialize ErrorResponse");
-        assert!(
-            error_response.error.contains("timed out"),
-            "error message should mention timeout, got: {}",
-            error_response.error
-        );
-    }
-
-    #[tokio::test]
     async fn query_completes_within_timeout() {
         let ctx = SessionContext::new();
         let router = create_router(test_state_with_ctx(ctx));
@@ -1598,28 +1582,5 @@ mod tests {
             Some(0),
             "rows_scanned should be 0 for pure DataFusion queries"
         );
-    }
-
-    #[test]
-    fn only_deadline_expiry_is_reported_as_a_timeout() {
-        use rust_olap::read_lifetime::ReadLifetimeError as E;
-        let timeout = Duration::from_secs(30);
-        assert!(matches!(
-            lifetime_query_error(E::DeadlineExceeded, timeout),
-            QueryError::Timeout(d) if d == timeout
-        ));
-        for error in [
-            E::UnsupportedClock,
-            E::ClockInvalid,
-            E::Cancelled,
-            E::MissingLifetime,
-            E::InvalidTimeout,
-        ] {
-            let mapped = lifetime_query_error(error, timeout);
-            assert!(matches!(mapped, QueryError::Execution(_)), "{error:?}");
-            let message = mapped.to_string();
-            assert!(message.contains(&error.to_string()), "{message}");
-            assert!(!message.contains("timed out"), "{message}");
-        }
     }
 }

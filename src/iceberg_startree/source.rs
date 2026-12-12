@@ -171,15 +171,7 @@ impl IcebergSegmentSource {
         } else {
             None
         };
-        if selected.as_ref().is_some_and(|loaded| {
-            loaded
-                .metadata()
-                .properties()
-                .contains_key("flaredb.reader-lifetime.version")
-        }) {
-            return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-        }
-        self.segments_for_bounded_snapshot(table, snapshot_id, selected, None)
+        self.segments_for_bounded_snapshot(table, snapshot_id, selected)
             .await
     }
 
@@ -188,11 +180,7 @@ impl IcebergSegmentSource {
         table: &IcebergTableRef,
         snapshot_id: i64,
         loaded: Option<Arc<iceberg::table::Table>>,
-        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        if let Some(token) = &lifetime {
-            token.check()?;
-        }
         let qualified = table.qualified();
         // Only a Ready artifact bound to THIS snapshot is servable. Anything else
         // (unbuilt, advanced, `MoR` snapshot) → scan fallback.
@@ -201,13 +189,7 @@ impl IcebergSegmentSource {
         };
 
         let index = self
-            .load_index(
-                &table.catalog,
-                &ready.artifact_url,
-                snapshot_id,
-                &qualified,
-                lifetime.as_ref(),
-            )
+            .load_index(&table.catalog, &ready.artifact_url, snapshot_id, &qualified)
             .await?;
 
         let mut segment = IcebergStarTreeSegment::new(
@@ -215,16 +197,13 @@ impl IcebergSegmentSource {
             SnapshotId(snapshot_id),
             index,
             ready.config,
-        )
-        .with_lifetime(lifetime.clone());
+        );
         if let Some(loaded) = loaded {
-            segment = segment.with_fallback(Arc::new(
-                super::scan_segment::IcebergScanProvider::new(
+            segment =
+                segment.with_fallback(Arc::new(super::scan_segment::IcebergScanProvider::new(
                     loaded.as_ref().clone(),
                     SnapshotId(snapshot_id),
-                )?
-                .with_lifetime(lifetime),
-            ));
+                )?));
         }
         Ok(vec![Arc::new(segment) as Arc<dyn Segment>])
     }
@@ -237,11 +216,7 @@ impl IcebergSegmentSource {
         artifact_url: &str,
         snapshot_id: i64,
         qualified: &str,
-        lifetime: Option<&Arc<crate::read_lifetime::ReadLifetime>>,
     ) -> Result<Arc<crate::star_tree::builder::StarTreeIndex>> {
-        if let Some(token) = lifetime {
-            token.check()?;
-        }
         let local_path = self
             .artifact_cache_dir
             .join(format!("{qualified}.{snapshot_id}.startree-v1.idx"));
@@ -257,18 +232,8 @@ impl IcebergSegmentSource {
             let cfg = read_config_for_artifact(&object_store, artifact_url)?;
             let key = key_from_s3_url(artifact_url, &cfg.bucket)
                 .with_context(|| format!("malformed artifact URL: {artifact_url}"))?;
-            if let Some(token) = lifetime {
-                token.check()?;
-            }
             let read = crate::object_storage::get_object_bytes(&cfg, key);
-            let bytes = if let Some(token) = lifetime {
-                token.run(read).await??
-            } else {
-                read.await?
-            };
-            if let Some(token) = lifetime {
-                token.check()?;
-            }
+            let bytes = read.await?;
             std::fs::create_dir_all(&self.artifact_cache_dir).with_context(|| {
                 format!(
                     "failed to create artifact cache dir {}",
@@ -281,9 +246,6 @@ impl IcebergSegmentSource {
             std::fs::write(&tmp, &bytes).with_context(|| {
                 format!("failed to write artifact cache file {}", tmp.display())
             })?;
-            if let Some(token) = lifetime {
-                token.check()?;
-            }
             std::fs::rename(&tmp, &local_path).with_context(|| {
                 format!(
                     "failed to publish artifact cache file {}",
@@ -292,16 +254,10 @@ impl IcebergSegmentSource {
             })?;
         }
 
-        if let Some(token) = lifetime {
-            token.check()?;
-        }
         let index = self
             .index_cache
             .get_or_load(&local_path)
             .map_err(|e| anyhow!("failed to load star-tree index for '{qualified}': {e:#}"))?;
-        if let Some(token) = lifetime {
-            token.check()?;
-        }
         Ok(index)
     }
 }

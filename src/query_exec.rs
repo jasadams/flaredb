@@ -103,6 +103,7 @@ pub(crate) mod selection_hook {
 
 /// Preserve a typed capacity refusal while allowing transient ledger
 /// contention to take a bounded fresh-capture path.
+#[cfg(test)]
 pub(crate) fn capture_admission_error(error: anyhow::Error) -> DataFusionError {
     if let Some(capacity) = error
         .chain()
@@ -114,6 +115,7 @@ pub(crate) fn capture_admission_error(error: anyhow::Error) -> DataFusionError {
 }
 
 /// Whether the error is the memory ledger's transient `Contended` refusal.
+#[cfg(test)]
 pub(crate) fn is_contended_admission_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -285,11 +287,33 @@ pub type MutableSegmentsRegistry =
 ///
 /// This node carries no filesystem paths or segment directories — the
 /// physical planner resolves those from the catalog at planning time.
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone)]
 pub(crate) struct SegmentQueryNode {
     table_ref: datafusion::common::TableReference,
     request: AggregationRequest,
     schema: DFSchemaRef,
+    /// The table view resolution captured for this statement. The extension
+    /// planner builds its segments from this same capture, so a writer
+    /// publication cannot give the logical and physical sides different
+    /// snapshots. `None` for nodes built without a provider (tests and direct
+    /// callers); the planner then captures at planning time.
+    capture: Option<Arc<crate::table_snapshot::TableSnapshot>>,
+}
+
+impl PartialEq for SegmentQueryNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.table_ref == other.table_ref
+            && self.request == other.request
+            && self.schema == other.schema
+    }
+}
+impl Eq for SegmentQueryNode {}
+impl std::hash::Hash for SegmentQueryNode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.table_ref.hash(state);
+        self.request.hash(state);
+        self.schema.hash(state);
+    }
 }
 
 impl SegmentQueryNode {
@@ -304,7 +328,24 @@ impl SegmentQueryNode {
             table_ref,
             request,
             schema,
+            capture: None,
         }
+    }
+
+    /// Attach the statement's captured table view.
+    #[must_use]
+    pub(crate) fn with_capture(
+        mut self,
+        capture: Option<Arc<crate::table_snapshot::TableSnapshot>>,
+    ) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    /// The table view captured when this statement resolved the table.
+    #[must_use]
+    pub(crate) const fn capture(&self) -> Option<&Arc<crate::table_snapshot::TableSnapshot>> {
+        self.capture.as_ref()
     }
 
     /// The bare table name (last component). Owned native tables look up by this
@@ -521,12 +562,6 @@ impl SegmentQueryExec {
         context: Arc<TaskContext>,
         query_stats: Option<&QueryStatsSlot>,
     ) -> Result<SendableRecordBatchStream> {
-        let lifetime = context
-            .session_config()
-            .get_extension::<crate::read_lifetime::ReadLifetime>();
-        if let Some(lifetime) = &lifetime {
-            lifetime.check()?;
-        }
         let query_start = std::time::Instant::now();
 
         // Metadata-only COUNT(*): sum row counts from segment metadata without
@@ -641,12 +676,8 @@ impl SegmentQueryExec {
         // 3. Fallback → individual query via rayon
         let t_classify = std::time::Instant::now();
         let plan = self.clone();
-        let blocking_lifetime = lifetime.clone();
         let (star_tree_segments, batched_scan_count, individual_segments) =
             tokio::task::spawn_blocking(move || -> Result<_> {
-                if let Some(lifetime) = &blocking_lifetime {
-                    lifetime.check()?;
-                }
                 let mut star_tree_segments: Vec<Arc<dyn Segment>> = Vec::new();
                 let mut batched_scan_count = 0usize;
                 let mut individual_segments: Vec<Arc<dyn Segment>> = Vec::new();
@@ -700,26 +731,15 @@ impl SegmentQueryExec {
         // Run them on the rayon pool for parallel CPU.
         if !star_tree_segments.is_empty() {
             let index_request = request.clone();
-            let blocking_lifetime = lifetime.clone();
             let star_results = tokio::task::spawn_blocking(move || {
                 let request = &index_request;
-                let star_results: Vec<_> = star_tree_segments
+                star_tree_segments
                     .par_iter()
                     .map(|segment| {
                         let _guard = handle.enter();
-                        let result = blocking_lifetime.as_ref().map_or_else(
-                            || segment.query_prepared_index(request),
-                            |lifetime| {
-                                lifetime
-                                    .check()
-                                    .map_err(anyhow::Error::from)
-                                    .and_then(|()| segment.query_prepared_index(request))
-                            },
-                        );
-                        (Arc::clone(segment), result)
+                        (Arc::clone(segment), segment.query_prepared_index(request))
                     })
-                    .collect();
-                star_results
+                    .collect::<Vec<_>>()
             })
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -1236,18 +1256,9 @@ impl ExecutionPlan for SegmentQueryExec {
             .or_else(|| self.query_stats.clone());
         let plan = self.clone();
         let schema = Arc::clone(&self.schema);
-        let lifetime = context
-            .session_config()
-            .get_extension::<crate::read_lifetime::ReadLifetime>();
         let future = async move {
-            if let Some(lifetime) = lifetime {
-                lifetime
-                    .run(plan.execute_async(partition, context, query_stats.as_ref()))
-                    .await?
-            } else {
-                plan.execute_async(partition, context, query_stats.as_ref())
-                    .await
-            }
+            plan.execute_async(partition, context, query_stats.as_ref())
+                .await
         };
         Ok(Box::pin(
             datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
@@ -1596,8 +1607,6 @@ pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     mutable_segments: Option<MutableSegmentsRegistry>,
-    admitted_hot_batches: Option<(SchemaRef, Arc<Vec<RecordBatch>>)>,
-    read_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     table_providers: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
     /// In-memory bitmap registry for upsert invalidation bitmaps.
     /// The one validity store.
@@ -1700,8 +1709,6 @@ impl SegmentQueryPlanner {
             catalog,
             data_dir,
             mutable_segments: None,
-            admitted_hot_batches: None,
-            read_lifetime: None,
             table_providers: None,
             bitmap_registry: None,
             segment_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -1809,6 +1816,23 @@ impl SegmentQueryPlanner {
         };
         #[cfg(test)]
         selection_hook::pause_after_snapshot_capture(name);
+        let (cold, local) = self.hybrid_split(name, Arc::clone(&snapshot)).await?;
+        Ok(HybridSelection {
+            snapshot,
+            cold,
+            local,
+        })
+    }
+
+    /// Split one captured snapshot's sealed segments into the Iceberg cold tier
+    /// and the local tail, or keep everything local when a segment was already
+    /// committed but not yet published to the capture (serving both would
+    /// double count it).
+    async fn hybrid_split(
+        &self,
+        name: &str,
+        snapshot: Arc<crate::table_snapshot::TableSnapshot>,
+    ) -> Result<(Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>)> {
         // The cold tier is pinned from one committed Iceberg capture, so the
         // cold set, the local tail and the scan's snapshot id agree.
         let committed = self
@@ -1816,9 +1840,6 @@ impl SegmentQueryPlanner {
             .capture_committed_snapshot(name)
             .await
             .map_err(|error| DataFusionError::External(error.into()))?;
-        // A segment committed to Iceberg but not yet published to this
-        // snapshot is still hot here. Serving it cold as well would count it
-        // twice; serve everything locally until the snapshot catches up.
         let committed_not_published = committed.as_ref().is_some_and(|captured| {
             let committed_ids: HashSet<String> = captured
                 .data_files
@@ -1827,17 +1848,12 @@ impl SegmentQueryPlanner {
                 .collect();
             committed_ahead_of_sealed(&committed_ids, snapshot.sealed_metadata())
         });
-        let (cold, local) = if committed_not_published {
-            (Vec::new(), snapshot.sealed_metadata().to_vec())
-        } else {
-            self.owned_hybrid_split(name, snapshot.sealed_metadata().to_vec(), committed)
-                .await
-        };
-        Ok(HybridSelection {
-            snapshot,
-            cold,
-            local,
-        })
+        if committed_not_published {
+            return Ok((Vec::new(), snapshot.sealed_metadata().to_vec()));
+        }
+        Ok(self
+            .owned_hybrid_split(name, snapshot.sealed_metadata().to_vec(), committed)
+            .await)
     }
 
     fn mutable_query_sources(&self, name: &str) -> Result<Vec<Arc<MutableSegment>>> {
@@ -1896,7 +1912,25 @@ impl SegmentQueryPlanner {
         node: &SegmentQueryNode,
     ) -> Result<Vec<Arc<dyn Segment>>> {
         let inputs = self.owned_query_inputs(node.table_name())?;
-        let selection = self.select_hybrid_input(node.table_name()).await?;
+        // One capture per statement: the node carries the view the provider
+        // resolved (OlapSchema::table), so both scans of a self-join and the
+        // aggregate here read exactly that snapshot. Nodes built without a
+        // provider fall back to a planning-time capture.
+        let selection = match node.capture() {
+            Some(snapshot) => {
+                #[cfg(test)]
+                selection_hook::pause_after_snapshot_capture(node.table_name());
+                let (cold, local) = self
+                    .hybrid_split(node.table_name(), Arc::clone(snapshot))
+                    .await?;
+                HybridSelection {
+                    snapshot: Arc::clone(snapshot),
+                    cold,
+                    local,
+                }
+            }
+            None => self.select_hybrid_input(node.table_name()).await?,
+        };
         let planner = self.clone();
         let name = node.table_name().to_owned();
         let request = node.request().clone();
@@ -2020,69 +2054,6 @@ impl SegmentQueryPlanner {
             .collect();
         (vec![Arc::new(scan) as Arc<dyn Segment>], tail)
     }
-    async fn admitted_owned_split(
-        &self,
-        table_name: &str,
-        metas: Vec<crate::catalog::SegmentMetadata>,
-        loaded: Arc<iceberg::table::Table>,
-    ) -> Result<(Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>)> {
-        if self.table_is_upsert(table_name) || self.has_local_star_tree(table_name, &metas) {
-            return Ok((Vec::new(), metas));
-        }
-        let Some(snapshot) = loaded.metadata().current_snapshot_id() else {
-            return Ok((Vec::new(), metas));
-        };
-        let sink = &self.iceberg_sink;
-        let reference = crate::iceberg_startree::source::IcebergTableRef {
-            catalog: crate::iceberg_sink::OWNED_CATALOG_NAME.to_owned(),
-            namespace: sink.namespace().to_url_string(),
-            table: table_name.to_owned(),
-        };
-        // Read the committed ids and run the double-count guard before loading
-        // any cold segment: a segment committed before the admitted snapshot
-        // published it is still hot there.
-        let files =
-            crate::iceberg_sink::IcebergSink::committed_data_files_from(&loaded, table_name)
-                .await
-                .map_err(|error| DataFusionError::External(error.into()))?;
-        let committed: HashSet<String> = files.into_iter().map(|file| file.segment_id).collect();
-        if committed_ahead_of_sealed(&committed, &metas) {
-            return Ok((Vec::new(), metas));
-        }
-        let cold = match &self.iceberg_segment_source {
-            Some(source) => source
-                .segments_for_bounded_snapshot(
-                    &reference,
-                    snapshot,
-                    Some(Arc::clone(&loaded)),
-                    self.read_lifetime.clone(),
-                )
-                .await
-                .map_err(|error| DataFusionError::External(error.into()))?,
-            None => Vec::new(),
-        };
-        let tail = crate::iceberg_sink::local_tail_segments(&metas, &committed)
-            .into_iter()
-            .cloned()
-            .collect();
-        let cold = if cold.is_empty() {
-            vec![Arc::new(
-                crate::iceberg_startree::IcebergScanSegment::new(
-                    sink.catalog(),
-                    reference.namespace.clone(),
-                    table_name.to_owned(),
-                    crate::index_catalog::SnapshotId(snapshot),
-                    Arc::from(reference.qualified()),
-                )
-                .with_admitted_table(loaded)
-                .with_lifetime(self.read_lifetime.clone()),
-            ) as Arc<dyn Segment>]
-        } else {
-            cold
-        };
-        Ok((cold, tail))
-    }
-
     /// Whether `table_name` is an upsert table (per the local catalog config).
     /// Cold-scan serving is gated off for these (validity not applied by scan).
     fn table_is_upsert(&self, table_name: &str) -> bool {
@@ -2173,92 +2144,6 @@ impl SegmentQueryPlanner {
         self
     }
 
-    /// Bind direct extension-planner callers to the original admission token too.
-    fn bind_execution_lifetime(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-        if let Some(lifetime) = &self.read_lifetime {
-            Arc::new(crate::read_lifetime::LifetimeExec::new(
-                plan,
-                Arc::clone(lifetime),
-            ))
-        } else {
-            plan
-        }
-    }
-
-    fn append_admitted_hot(
-        &self,
-        segments: &mut Vec<Arc<dyn Segment>>,
-        request: &AggregationRequest,
-    ) -> Result<()> {
-        if let Some((schema, batches)) = &self.admitted_hot_batches {
-            segments.push(
-                MutableSegment::admitted_snapshot(Arc::clone(schema), batches, request)
-                    .map_err(|error| DataFusionError::External(error.into()))?,
-            );
-        }
-        Ok(())
-    }
-
-    /// Bind planner inputs to the original admitted table view and lifetime.
-    async fn admitted_planner(
-        &self,
-        session: &dyn datafusion::catalog::Session,
-        query_node: &SegmentQueryNode,
-    ) -> Result<Self> {
-        let native_view = if let Some(views) = session
-            .config()
-            .get_extension::<crate::managed_query::NativeAdmittedViews>(
-        ) {
-            views
-                .tables
-                .lock()
-                .await
-                .get(query_node.table_name())
-                .cloned()
-        } else {
-            None
-        };
-        if native_view.is_none()
-            && self
-                .catalog
-                .read()
-                .map_err(|error| DataFusionError::Internal(format!("catalog poisoned: {error}")))?
-                .get_table(query_node.table_name())
-                .is_some_and(|table| table.reader_policy().is_some())
-        {
-            return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-        }
-        if let Some(view) = &native_view {
-            let token = session
-                .config()
-                .get_extension::<crate::read_lifetime::ReadLifetime>()
-                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
-            let bound = view
-                .provider
-                .downcast_ref::<crate::schema_provider::BoundNativeProvider>()
-                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
-            if !Arc::ptr_eq(&token, bound.original_lifetime()) {
-                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-            }
-            token.check()?;
-        }
-        let mut admitted_planner = self.clone();
-        if let Some(view) = &native_view {
-            admitted_planner.catalog = Arc::clone(&view.catalog);
-            admitted_planner.bitmap_registry = Some(view.bitmaps.clone());
-            admitted_planner.segment_cache = Arc::clone(&view.segment_cache);
-            admitted_planner.mutable_segments = None;
-            admitted_planner.table_providers = None;
-            admitted_planner
-                .admitted_hot_batches
-                .clone_from(&view.hot_batches);
-        }
-        admitted_planner.read_lifetime = session
-            .config()
-            .get_extension::<crate::read_lifetime::ReadLifetime>();
-        Ok(admitted_planner)
-    }
-
     async fn plan_foreign(
         &self,
         session: &dyn datafusion::catalog::Session,
@@ -2270,56 +2155,14 @@ impl SegmentQueryPlanner {
         if let Some(source) = self.iceberg_segment_source.as_ref()
             && let Some(foreign) = foreign_iceberg_ref(source, query_node.table_ref())
         {
-            let loaded = if let Some(views) = session
-                .config()
-                .get_extension::<crate::managed_query::AdmittedIcebergTables>(
-            ) {
-                views.tables.lock().await.get(&foreign.qualified()).cloned()
-            } else {
-                None
-            };
-            let segments = if let Some(loaded) = loaded {
-                if let Some(snapshot) = loaded.metadata().current_snapshot_id() {
-                    let segments = source
-                        .segments_for_bounded_snapshot(
-                            &foreign,
-                            snapshot,
-                            Some(Arc::clone(&loaded)),
-                            self.read_lifetime.clone(),
-                        )
-                        .await
-                        .map_err(|error| DataFusionError::External(error.into()))?;
-                    if segments.is_empty() {
-                        vec![Arc::new(
-                            crate::iceberg_startree::IcebergScanSegment::new(
-                                self.iceberg_segment_source
-                                    .as_ref()
-                                    .context("Iceberg source missing")
-                                    .map_err(|error| DataFusionError::External(error.into()))?
-                                    .catalog_for(&foreign.catalog)
-                                    .map_err(|error| DataFusionError::External(error.into()))?,
-                                foreign.namespace.clone(),
-                                foreign.table.clone(),
-                                crate::index_catalog::SnapshotId(snapshot),
-                                Arc::from(foreign.qualified()),
-                            )
-                            .with_admitted_table(loaded)
-                            .with_lifetime(self.read_lifetime.clone()),
-                        ) as Arc<dyn Segment>]
-                    } else {
-                        segments
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
-                source.segments_for(&foreign).await.map_err(|e| {
-                    DataFusionError::Execution(format!(
-                        "failed to resolve Iceberg star-tree segments for '{}': {e:#}",
-                        foreign.qualified()
-                    ))
-                })?
-            };
+            // The source loads the table once and resolves every servable
+            // segment against that one snapshot.
+            let segments = source.segments_for(&foreign).await.map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "failed to resolve Iceberg star-tree segments for '{}': {e:#}",
+                    foreign.qualified()
+                ))
+            })?;
             let exec = build_local_segment_exec(
                 foreign.qualified(),
                 segments,
@@ -2336,39 +2179,6 @@ impl SegmentQueryPlanner {
         }
 
         Ok(None)
-    }
-
-    async fn split_admitted_segments(
-        &self,
-        session: &dyn datafusion::catalog::Session,
-        query_node: &SegmentQueryNode,
-        segment_metas: Vec<crate::catalog::SegmentMetadata>,
-    ) -> Result<(Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>)> {
-        // Phase 4 hybrid split: committed sealed segments → owned Iceberg
-        // star-tree (cold); only the uncommitted tail stays local.
-        let (cold_iceberg, local_metas) = if let Some(views) =
-            session
-                .config()
-                .get_extension::<crate::managed_query::AdmittedIcebergTables>()
-        {
-            let loaded = views
-                .tables
-                .lock()
-                .await
-                .get(query_node.table_name())
-                .cloned();
-            if let Some(loaded) = loaded {
-                self.admitted_owned_split(query_node.table_name(), segment_metas, loaded)
-                    .await?
-            } else {
-                (Vec::new(), segment_metas)
-            }
-        } else {
-            self.owned_hybrid_split(query_node.table_name(), segment_metas, None)
-                .await
-        };
-
-        Ok((cold_iceberg, local_metas))
     }
 
     /// Reuse cached segment payloads with this query's frozen validity and token.
@@ -2444,7 +2254,7 @@ impl SegmentQueryPlanner {
             let cache = self.segment_cache.read().map_err(|e| {
                 DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
             })?;
-            return self.bind_cached_segments(table_name, segment_metas, &cache, validity);
+            return Self::bind_cached_segments(table_name, segment_metas, &cache, validity);
         }
 
         // Slow path: write lock to populate cache misses and evict stale entries.
@@ -2469,9 +2279,6 @@ impl SegmentQueryPlanner {
         // particular, the early-failure when a segment has a remote
         // parquet_location but no S3 config is available.
         for seg in segment_metas {
-            if let Some(token) = &self.read_lifetime {
-                token.check()?;
-            }
             let key = format!("{table_name}/{}", seg.id);
             if cache.get(&key).is_some_and(|cached| {
                 cached.matches_catalog_file(
@@ -2490,13 +2297,10 @@ impl SegmentQueryPlanner {
                 "segment cache miss — creating lazy-loaded segment"
             );
             let ps = self.create_cached_segment(table_name, seg, table_schema, index_inputs)?;
-            if let Some(token) = &self.read_lifetime {
-                token.check()?;
-            }
             cache.insert(key, Arc::new(ps));
         }
 
-        let segments = self.bind_cached_segments(table_name, segment_metas, &cache, validity)?;
+        let segments = Self::bind_cached_segments(table_name, segment_metas, &cache, validity)?;
 
         // Drop the write lock before returning to minimize hold time.
         drop(cache);
@@ -2504,29 +2308,12 @@ impl SegmentQueryPlanner {
         Ok(segments)
     }
     fn bind_cached_segments(
-        &self,
         table_name: &str,
         segments: &[crate::catalog::SegmentMetadata],
         cache: &HashMap<String, Arc<ParquetSegment>>,
         validity: Option<&crate::bitmap_registry::TableValidity>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        if self.read_lifetime.is_none() {
-            return Self::capture_cached_publication(cache, table_name, segments, validity);
-        }
-        Ok(segments
-            .iter()
-            .map(|segment| {
-                let key = format!("{table_name}/{}", segment.id);
-                let mut snapshot = cache[&key]
-                    .as_ref()
-                    .clone()
-                    .with_lifetime(self.read_lifetime.clone());
-                if let Some(validity) = validity {
-                    snapshot = snapshot.with_validity(validity.segment(&segment.id));
-                }
-                Arc::new(snapshot) as Arc<dyn Segment>
-            })
-            .collect())
+        Self::capture_cached_publication(cache, table_name, segments, validity)
     }
     fn create_cached_segment(
         &self,
@@ -2625,99 +2412,14 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             return Ok(None); // Not our node — delegate to another planner.
         };
 
-        let admitted_planner = self.admitted_planner(session, query_node).await?;
-        let this = &admitted_planner;
+        let this = self;
         if let Some(plan) = this.plan_foreign(session, query_node).await? {
             return Ok(Some(plan));
         }
 
-        let segments = if this.read_lifetime.is_none() {
-            this.capture_owned_query_segments(query_node).await?
-        } else {
-            let (
-                table_schema,
-                star_tree_config,
-                segment_metas,
-                inverted_columns,
-                bloom_columns,
-                index_catalog,
-            ) = {
-                let cat = this.catalog.read().map_err(|e| {
-                    DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
-                })?;
-                let table = cat.get_table(query_node.table_name()).ok_or_else(|| {
-                    DataFusionError::Plan(format!("table '{}' not found", query_node.table_name()))
-                })?;
-                // Build the per-table index overlay from catalog ground truth so
-                // segment index resolution routes through the shared catalog seam
-                // (FLA Phase 1). Rebuilt per plan; pure function of TableMetadata.
-                let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> =
-                    Arc::new(crate::index_catalog::ManifestIndexCatalog::from_table(
-                        query_node.table_name(),
-                        table,
-                    ));
-                (
-                    Arc::clone(table.schema()),
-                    table.star_tree_config().cloned(),
-                    table.segments().to_vec(),
-                    table.inverted_index_columns().map(Arc::<[String]>::from),
-                    Some(Arc::<[String]>::from(table.bloom_filter_column_names())),
-                    index_catalog,
-                )
-            };
-
-            let (cold_iceberg, local_metas) = this
-                .split_admitted_segments(session, query_node, segment_metas)
-                .await?;
-            // The admitted view's validity generation is frozen in this
-            // planner's registry; capture it once for the segment build.
-            let validity = Arc::new(
-                crate::bitmap_registry::current_table_validity(
-                    this.bitmap_registry.as_ref(),
-                    query_node.table_name(),
-                )
-                .map_err(|error| DataFusionError::External(error.into()))?,
-            );
-
-            let planner = this.clone();
-            let table_name = query_node.table_name().to_owned();
-            let token = this.read_lifetime.clone();
-            let request = query_node.request().clone();
-            let building = tokio::task::spawn_blocking(move || {
-                if let Some(token) = &planner.read_lifetime {
-                    token.check()?;
-                }
-                let mut segments = planner.build_cached_segments(
-                    &table_name,
-                    &local_metas,
-                    &table_schema,
-                    &TableIndexInputs {
-                        star_tree_config: star_tree_config.as_ref(),
-                        inverted_columns: inverted_columns.as_ref(),
-                        bloom_columns: bloom_columns.as_ref(),
-                        index_catalog: &index_catalog,
-                    },
-                    validity.as_ref().as_ref(),
-                )?;
-                planner.append_admitted_hot(&mut segments, &request)?;
-                if let Some(token) = &planner.read_lifetime {
-                    token.check()?;
-                }
-                Ok::<_, DataFusionError>(segments)
-            });
-            let mut segments: Vec<Arc<dyn Segment>> = if let Some(token) = token {
-                token.run(building).await?
-            } else {
-                building.await
-            }
-            .map_err(|error| {
-                DataFusionError::Execution(format!("native provider construction failed: {error}"))
-            })??;
-            // Cold tier: the owned Iceberg star-tree segment(s) for committed data.
-            segments.extend(cold_iceberg);
-
-            segments
-        };
+        // One table snapshot and one committed Iceberg capture per plan; the
+        // plan holds them for its whole execution.
+        let segments = this.capture_owned_query_segments(query_node).await?;
 
         let exec = build_local_segment_exec(
             query_node.table_name().to_owned(),
@@ -2731,7 +2433,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             },
         )
         .await?;
-        Ok(Some(this.bind_execution_lifetime(Arc::new(exec))))
+        Ok(Some(Arc::new(exec) as Arc<dyn ExecutionPlan>))
     }
 }
 
@@ -2772,9 +2474,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn local_scan_context_creates_private_custom_catalog_with_original_token() {
-        let token =
-            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
+    async fn local_scan_context_creates_private_custom_catalog() {
         let original = datafusion::prelude::SessionContext::new();
         let execution = ScanExecutionContext {
             config: original
@@ -2782,20 +2482,11 @@ mod tests {
                 .config()
                 .clone()
                 .with_default_catalog_and_schema("tenant", "analytics")
-                .with_create_default_catalog_and_schema(false)
-                .with_extension(Arc::clone(&token)),
+                .with_create_default_catalog_and_schema(false),
             runtime: original.runtime_env(),
         };
         let local = local_scan_context(Some(&execution), None).unwrap();
         assert!(Arc::ptr_eq(&local.runtime_env(), &execution.runtime));
-        assert!(Arc::ptr_eq(
-            &local
-                .state()
-                .config()
-                .get_extension::<crate::read_lifetime::ReadLifetime>()
-                .unwrap(),
-            &token,
-        ));
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Int64,
@@ -3704,15 +3395,12 @@ mod tests {
         metadata.parquet_location = physical.to_string_lossy().into_owned();
         metadata.row_count = 2;
         metadata.size_bytes = std::fs::metadata(&physical).unwrap().len();
-        let (_sink_dir, mut planner) = planner_at(directory.path().to_path_buf());
+        let (_sink_dir, planner) = planner_at(directory.path().to_path_buf());
         {
             let mut catalog = planner.catalog.write().unwrap();
             catalog.create_table("events", Arc::clone(&schema)).unwrap();
             catalog.add_segment("events", metadata.clone()).unwrap();
         }
-        let token =
-            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
-        planner.read_lifetime = Some(Arc::clone(&token));
         let indexes: Arc<dyn crate::index_catalog::IndexCatalog> =
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty());
         let segments = planner
@@ -3753,7 +3441,6 @@ mod tests {
                 .value(0),
             30
         );
-        token.check().unwrap();
     }
 
     #[tokio::test]
@@ -4398,7 +4085,6 @@ mod mutable_gap_regression {
     use super::*;
     use crate::bitmap_registry::{invalidate_rows, new_bitmap_registry, register_bitmap};
     use crate::catalog::Catalog;
-    use crate::read_lifetime::ReadLifetime;
     use crate::schema_provider::OlapSchema;
     use crate::table_settings::TableSettings;
     use datafusion::arrow::array::{Int64Array, StringArray};
@@ -4407,13 +4093,6 @@ mod mutable_gap_regression {
     use roaring::RoaringBitmap;
     use std::sync::{Arc, RwLock};
     use std::time::Duration;
-
-    fn table_schema() -> Arc<Schema> {
-        Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("country", DataType::Utf8, true),
-        ]))
-    }
 
     fn hot_batch(schema: &datafusion::arrow::datatypes::SchemaRef) -> RecordBatch {
         RecordBatch::try_new(
@@ -4494,11 +4173,8 @@ mod mutable_gap_regression {
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let lifetime = ReadLifetime::new(Duration::from_secs(30)).unwrap();
         let mut parts = crate::session::SessionParts::new(optimizer, query_planner, sink);
-        parts.config = crate::default_session_config()
-            .with_target_partitions(1)
-            .with_extension(Arc::clone(&lifetime));
+        parts.config = crate::default_session_config().with_target_partitions(1);
         let ctx = crate::session::build_session(parts).unwrap();
         let olap = OlapSchema::new(
             Arc::clone(&catalog),
@@ -4960,6 +4636,13 @@ mod mutable_gap_regression {
             .unwrap()
             .register_schema("public", Arc::new(olap))
             .unwrap();
+        // Production registers the live provider on the session as well as the
+        // planner registry (recovery.rs); resolution captures the hot rows too.
+        ctx.register_table(
+            "public.gap_seal_window",
+            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .unwrap();
 
         super::selection_hook::arm("gap_seal_window");
         let query_ctx = ctx.clone();
@@ -5046,7 +4729,7 @@ mod mutable_gap_regression {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn admitted_split_checks_committed_ids_before_loading_cold() {
+    async fn committed_but_unpublished_segment_is_not_served_cold() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
         let schema = Arc::new(Schema::new(vec![
@@ -5081,11 +4764,9 @@ mod mutable_gap_regression {
             0,
         )
         .await;
-        let ident = iceberg::TableIdent::new(sink.namespace().clone(), "admitted_gap".to_owned());
-        let loaded = sink.catalog().load_table(&ident).await.unwrap();
         // A source with no attached catalog errors if the split tries to load
         // cold segments. The subset check must run first and keep everything
-        // local because the admitted snapshot has not published the committed
+        // local because the plan's snapshot has not published the committed
         // segment yet.
         let source = Arc::new(crate::iceberg_startree::IcebergSegmentSource::new(
             Arc::new(crate::iceberg_startree::IcebergStarTreeRegistry::new()),
@@ -5102,14 +4783,11 @@ mod mutable_gap_regression {
             Arc::clone(&sink),
         )
         .with_iceberg_segment_source(source);
-        let (cold, local) = planner
-            .admitted_owned_split("admitted_gap", Vec::new(), Arc::new(loaded))
-            .await
-            .unwrap();
+        let selection = planner.select_hybrid_input("admitted_gap").await.unwrap();
         assert!(
-            cold.is_empty(),
+            selection.cold.is_empty(),
             "a committed but unpublished segment must not be served cold"
         );
-        assert!(local.is_empty());
+        assert!(selection.local.is_empty());
     }
 }

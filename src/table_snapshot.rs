@@ -90,13 +90,13 @@ impl std::fmt::Debug for MutableSegmentView {
 #[derive(Clone)]
 pub struct TableSnapshot {
     table_uuid: Option<String>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
     sealed_metadata: Arc<[SegmentMetadata]>,
     /// Sealed segments without a bound validity generation; readers bind
     /// [`Self::validity`] when they build a scan.
     sealed: Arc<[Arc<ParquetSegment>]>,
     mutable: Arc<[MutableSegmentView]>,
     validity: Option<Arc<TableValidity>>,
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
 }
 
 impl std::fmt::Debug for TableSnapshot {
@@ -114,20 +114,25 @@ impl TableSnapshot {
     #[must_use]
     pub(crate) const fn new(
         table_uuid: Option<String>,
+        schema: datafusion::arrow::datatypes::SchemaRef,
         sealed_metadata: Arc<[SegmentMetadata]>,
         sealed: Arc<[Arc<ParquetSegment>]>,
         mutable: Arc<[MutableSegmentView]>,
         validity: Option<Arc<TableValidity>>,
-        reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     ) -> Self {
         Self {
             table_uuid,
+            schema,
             sealed_metadata,
             sealed,
             mutable,
             validity,
-            reader_policy,
         }
+    }
+
+    #[must_use]
+    pub const fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+        &self.schema
     }
 
     #[must_use]
@@ -177,12 +182,7 @@ impl TableSnapshot {
                 Arc::new(bound)
             })
             .collect();
-        let table = crate::table_provider::SegmentTable::new(schema, segments, cache);
-        if let Some(policy) = &self.reader_policy {
-            table.with_reader_policy(policy.clone())
-        } else {
-            table
-        }
+        crate::table_provider::SegmentTable::new(schema, segments, cache)
     }
 
     /// Every mutable view's rows in the table schema, projected.
@@ -239,7 +239,6 @@ pub struct CatalogCapture {
     bloom_columns: Arc<[String]>,
     index_catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
     validity: Option<Arc<TableValidity>>,
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     star_tree_cache: Arc<crate::index_cache::StarTreeIndexCache>,
     inverted_cache: Option<Arc<crate::index_cache::InvertedIndexCache>>,
     bloom_cache: Option<Arc<crate::index_cache::BloomFilterCache>>,
@@ -268,11 +267,11 @@ impl CatalogCapture {
     pub fn into_metadata_snapshot(self) -> TableSnapshot {
         TableSnapshot::new(
             self.table_uuid,
+            self.schema,
             Arc::from(self.sealed_metadata),
             Arc::from(Vec::new()),
             Arc::from(Vec::new()),
             self.validity,
-            self.reader_policy,
         )
     }
 
@@ -329,11 +328,11 @@ impl CatalogCapture {
             .collect();
         TableSnapshot::new(
             self.table_uuid,
+            self.schema,
             Arc::from(self.sealed_metadata),
             Arc::from(sealed),
             Arc::from(Vec::new()),
             self.validity,
-            self.reader_policy,
         )
     }
 }
@@ -373,7 +372,6 @@ impl TableSnapshot {
             )
             .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
             .map(Arc::new),
-            reader_policy: table.reader_policy().cloned(),
             star_tree_cache: Arc::clone(input.star_tree_cache),
             inverted_cache: input.inverted_cache.map(Arc::clone),
             bloom_cache: input.bloom_cache.map(Arc::clone),
@@ -404,11 +402,11 @@ pub(crate) fn next_mutable_snapshot(
 ) -> TableSnapshot {
     TableSnapshot::new(
         current.table_uuid.clone(),
+        Arc::clone(&current.schema),
         Arc::clone(&current.sealed_metadata),
         Arc::clone(&current.sealed),
         mutable,
         validity,
-        current.reader_policy.clone(),
     )
 }
 
@@ -434,10 +432,10 @@ mod tests {
         let view = MutableSegmentView::new(Arc::clone(&segment), 2, validity);
         let snapshot = TableSnapshot::new(
             Some("uuid".to_owned()),
+            schema(),
             Arc::from(Vec::new()),
             Arc::from(Vec::new()),
             Arc::from(vec![view]),
-            None,
             None,
         );
 

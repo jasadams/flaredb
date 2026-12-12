@@ -1,14 +1,12 @@
 //! Private contract tests for frozen native cold/hot predicate handoff.
 use super::*;
-use crate::read_lifetime::{ReadLifetime, ReadLifetimeError, ReaderClock};
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::DataFusionError;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::{Volatility, create_udf};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
@@ -97,7 +95,7 @@ fn admitted(cold: Arc<RecordingCold>) -> Arc<AdmittedMutableProvider> {
     })
 }
 fn context() -> SessionContext {
-    SessionContext::new_with_config(SessionConfig::new().with_extension(ReadLifetime::unmanaged()))
+    SessionContext::new_with_config(SessionConfig::new())
 }
 #[tokio::test]
 async fn fla193_admitted_nonvolatile_is_inexact_with_exact_child() {
@@ -335,40 +333,4 @@ async fn fla193_admitted_volatile_evaluation_matches_residual_baseline() {
         vec![4, 4],
         "count rows evaluated, independent of vectorized invocation sizes"
     );
-}
-#[derive(Debug)]
-struct Clock(AtomicU64);
-impl ReaderClock for Clock {
-    fn now_ns(&self) -> std::result::Result<u64, ReadLifetimeError> {
-        Ok(self.0.load(Ordering::SeqCst))
-    }
-}
-#[tokio::test]
-async fn fla193_admitted_terminal_lifetime_prevents_child_scan() {
-    for cancel in [false, true] {
-        let clock = Arc::new(Clock(AtomicU64::new(1)));
-        let lifetime = ReadLifetime::with_clock(Duration::from_secs(1), clock.clone()).unwrap();
-        let ctx = SessionContext::new_with_config(
-            SessionConfig::new().with_extension(Arc::clone(&lifetime)),
-        );
-        if cancel {
-            lifetime.cancel();
-        } else {
-            clock.0.store(2_000_000_001, Ordering::SeqCst);
-        }
-        let source = cold(vec![TableProviderFilterPushDown::Unsupported], vec![]);
-        let error = admitted(Arc::clone(&source))
-            .scan(&ctx.state(), None, &[], None)
-            .await
-            .unwrap_err();
-        let expected = if cancel {
-            ReadLifetimeError::Cancelled
-        } else {
-            ReadLifetimeError::DeadlineExceeded
-        };
-        assert!(
-            matches!(error, DataFusionError::External(inner) if inner.downcast_ref::<ReadLifetimeError>() == Some(&expected))
-        );
-        assert!(source.calls.lock().unwrap().is_empty());
-    }
 }

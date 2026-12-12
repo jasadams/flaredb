@@ -738,6 +738,37 @@ fn try_translate_range_predicate(
 
 // ─── Extract TableScan from plan tree ──────────────────────────────────
 
+/// The table view [`crate::schema_provider::OlapSchema::table`] captured when
+/// it resolved this scan.
+fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::TableSnapshot>> {
+    datafusion::datasource::source_as_provider(&table_scan.source)
+        .ok()
+        .and_then(|provider| {
+            provider
+                .downcast_ref::<crate::schema_provider::CapturedProvider>()
+                .map(|captured| Arc::clone(captured.snapshot()))
+        })
+}
+
+/// Rebuild a just-rewritten `SegmentQueryNode` with the statement's capture.
+fn attach_capture(
+    plan: LogicalPlan,
+    capture: Option<Arc<crate::table_snapshot::TableSnapshot>>,
+) -> LogicalPlan {
+    let Some(capture) = capture else {
+        return plan;
+    };
+    let LogicalPlan::Extension(extension) = &plan else {
+        return plan;
+    };
+    let Some(node) = extension.node.as_any().downcast_ref::<SegmentQueryNode>() else {
+        return plan;
+    };
+    LogicalPlan::Extension(Extension {
+        node: Arc::new(node.clone().with_capture(Some(capture))),
+    })
+}
+
 /// Walk through the plan below an `Aggregate` node to find the underlying
 /// `TableScan`, extracting predicates from any `Filter` node or from the
 /// `TableScan`'s own pushed-down filters.
@@ -1015,30 +1046,11 @@ impl StarTreeOptimizer {
         {
             return Ok(ConfigLookup::None);
         }
-        if let Ok(provider) = datafusion::datasource::source_as_provider(&table_scan.source)
-            && let Some(bound) =
-                provider.downcast_ref::<crate::schema_provider::BoundNativeProvider>()
-        {
-            let table = &bound.metadata;
-            return Ok(table.star_tree_config().map_or_else(
-                || ConfigLookup::NonStarTree {
-                    is_upsert: table.upsert_config().is_some(),
-                },
-                |config| ConfigLookup::StarTree {
-                    config: config.clone(),
-                    transforms: table.transform_configs().map(<[TransformConfig]>::to_vec),
-                    table_ref: table_scan.table_name.clone(),
-                },
-            ));
-        }
         let table_name = table_scan.table_name.table();
         let catalog = self.catalog.read().map_err(|_| {
             DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
         })?;
         if let Some(table_meta) = catalog.get_table(table_name) {
-            if table_meta.reader_policy().is_some() {
-                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-            }
             if let Some(config) = table_meta.star_tree_config().cloned() {
                 let transforms = table_meta
                     .transform_configs()
@@ -1102,6 +1114,9 @@ impl StarTreeOptimizer {
             );
             return Ok(None);
         };
+        // The view resolution captured for this statement, shared by the
+        // provider scan and this node's physical planning.
+        let capture = table_capture(table_scan);
 
         // ── Step 4: Look up the table's star-tree config ────────────
         let table_name = table_scan.table_name.table();
@@ -1122,14 +1137,16 @@ impl StarTreeOptimizer {
                     if !extracted.in_list.is_empty() {
                         return Ok(None);
                     }
-                    return Ok(self.try_non_star_tree_rewrite(
-                        table_name,
-                        is_upsert,
-                        &agg_funcs,
-                        &group_by,
-                        &extracted,
-                        &aggregate.schema,
-                    ));
+                    return Ok(self
+                        .try_non_star_tree_rewrite(
+                            table_name,
+                            is_upsert,
+                            &agg_funcs,
+                            &group_by,
+                            &extracted,
+                            &aggregate.schema,
+                        )
+                        .map(|plan| attach_capture(plan, table_capture(table_scan))));
                 }
                 ConfigLookup::None => return Ok(None),
             };
@@ -1172,11 +1189,10 @@ impl StarTreeOptimizer {
         tracing::debug!(table = %node_table_ref, "query rewritten to use star-tree index");
 
         Ok(Some(LogicalPlan::Extension(Extension {
-            node: Arc::new(SegmentQueryNode::new(
-                node_table_ref,
-                request,
-                Arc::clone(&aggregate.schema),
-            )),
+            node: Arc::new(
+                SegmentQueryNode::new(node_table_ref, request, Arc::clone(&aggregate.schema))
+                    .with_capture(capture),
+            ),
         })))
     }
 
@@ -1555,19 +1571,7 @@ impl datafusion::execution::context::QueryPlanner for StarTreeQueryPlanner {
         let planner = datafusion::physical_planner::DefaultPhysicalPlanner::with_extension_planners(
             self.extension_planners.clone(),
         );
-        let plan = planner.create_physical_plan(logical_plan, session).await?;
-        if let Some(lifetime) = session
-            .config()
-            .get_extension::<crate::read_lifetime::ReadLifetime>()
-        {
-            lifetime
-                .check()
-                .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
-            return Ok(Arc::new(crate::read_lifetime::LifetimeExec::new(
-                plan, lifetime,
-            )));
-        }
-        Ok(plan)
+        planner.create_physical_plan(logical_plan, session).await
     }
 }
 

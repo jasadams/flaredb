@@ -26,15 +26,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
+use datafusion::common::DataFusionError;
 use datafusion::prelude::SessionContext;
 use iceberg::CatalogBuilder;
 use iceberg::io::{
     S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
 };
+use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{
     REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
 };
-use iceberg_datafusion::IcebergCatalogProvider;
+use iceberg_datafusion::{
+    IcebergCatalogProvider, IcebergStaticTableProvider, IcebergTableProvider,
+};
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
 use crate::object_storage::ObjectStorageConfig;
@@ -349,21 +355,121 @@ pub async fn attach_iceberg_catalog_with_registry(
             .context("failed to register Iceberg catalog into star-tree registry")?;
     }
 
-    let provider = IcebergCatalogProvider::try_new(catalog)
+    attach_iceberg_catalog_from_handle(ctx, &request.catalog_name, Arc::clone(&catalog))
         .await
         .with_context(|| {
             format!(
-                "connected to Iceberg REST catalog at uri='{uri}' but failed to \
-                 list its namespaces"
+                "connected to Iceberg REST catalog at uri='{uri}' but failed to list its namespaces"
             )
-        })?;
+        })
+}
 
+/// Register an attached Iceberg catalog handle read-only under `name`.
+///
+/// Every table resolution pins one snapshot: the table is loaded once when the
+/// statement resolves the reference (`DataFusion` resolves each distinct table
+/// reference once), and the returned provider serves that snapshot for every
+/// scan of the statement, so both sides of a self-join see one table view.
+pub async fn attach_iceberg_catalog_from_handle(
+    ctx: &SessionContext,
+    name: &str,
+    catalog: Arc<dyn iceberg::Catalog>,
+) -> Result<()> {
+    let provider = IcebergCatalogProvider::try_new(Arc::clone(&catalog)).await?;
+    let pinned = Arc::new(PinnedIcebergCatalogProvider {
+        inner: Arc::new(provider),
+        catalog,
+    });
     // Additive registration: leaves the existing `datafusion`/`public` catalog
     // (native segment tables) untouched. `register_catalog` returns the prior
     // provider for this name, if any — we ignore it (re-attach replaces).
-    let _ = ctx.register_catalog(request.catalog_name.clone(), Arc::new(provider));
-
+    let _ = ctx.register_catalog(name.to_owned(), pinned);
     Ok(())
+}
+
+/// One attached Iceberg catalog whose table resolution pins a snapshot.
+#[derive(Debug)]
+struct PinnedIcebergCatalogProvider {
+    inner: Arc<dyn CatalogProvider>,
+    catalog: Arc<dyn iceberg::Catalog>,
+}
+
+impl CatalogProvider for PinnedIcebergCatalogProvider {
+    fn schema_names(&self) -> Vec<String> {
+        self.inner.schema_names()
+    }
+
+    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        self.inner.schema(name).map(|schema| {
+            Arc::new(PinnedIcebergSchemaProvider {
+                inner: schema,
+                catalog: Arc::clone(&self.catalog),
+                namespace: NamespaceIdent::new(name.to_owned()),
+            }) as Arc<dyn SchemaProvider>
+        })
+    }
+}
+
+/// One attached namespace whose table resolution pins a snapshot.
+#[derive(Debug)]
+struct PinnedIcebergSchemaProvider {
+    inner: Arc<dyn SchemaProvider>,
+    catalog: Arc<dyn iceberg::Catalog>,
+    namespace: NamespaceIdent,
+}
+
+#[async_trait]
+impl SchemaProvider for PinnedIcebergSchemaProvider {
+    fn table_names(&self) -> Vec<String> {
+        self.inner.table_names()
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.inner.table_exist(name)
+    }
+
+    fn register_table(
+        &self,
+        name: String,
+        table: Arc<dyn TableProvider>,
+    ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        self.inner.register_table(name, table)
+    }
+
+    fn deregister_table(
+        &self,
+        name: &str,
+    ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        self.inner.deregister_table(name)
+    }
+
+    async fn table(
+        &self,
+        name: &str,
+    ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        let Some(provider) = self.inner.table(name).await? else {
+            return Ok(None);
+        };
+        // Iceberg's metadata revision tables resolve to a different provider;
+        // they are read-only views and are delegated unchanged.
+        if name.contains('$') || provider.downcast_ref::<IcebergTableProvider>().is_none() {
+            return Ok(Some(provider));
+        }
+        let ident = TableIdent::new(self.namespace.clone(), name.to_owned());
+        let loaded = self
+            .catalog
+            .load_table(&ident)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let Some(snapshot) = loaded.metadata().current_snapshot_id() else {
+            // An empty table has no snapshot to pin; its scan returns no rows.
+            return Ok(Some(provider));
+        };
+        let pinned = IcebergStaticTableProvider::try_new_from_table_snapshot(loaded, snapshot)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        Ok(Some(Arc::new(pinned)))
+    }
 }
 
 #[cfg(test)]

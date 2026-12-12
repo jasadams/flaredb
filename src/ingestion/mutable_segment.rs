@@ -2608,30 +2608,6 @@ impl MutableSegment {
         }))
     }
 
-    /// Adapt the already admitted hot capture to the existing local segment input.
-    /// Projection shares Arrow buffers and never reads the live mutable storage.
-    pub(crate) fn admitted_snapshot(
-        schema: SchemaRef,
-        batches: &[RecordBatch],
-        request: &AggregationRequest,
-    ) -> Result<Arc<dyn Segment>> {
-        let projection = crate::parquet_segment::needed_columns(request)
-            .iter()
-            .map(|name| schema.index_of(name))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let rows = batches.iter().map(RecordBatch::num_rows).sum();
-        let projected = batches
-            .iter()
-            .map(|batch| batch.project(&projection))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(Arc::new(PublishedMutableSnapshot {
-            executor: Self::new(schema, 0, 0),
-            snapshot: (projected, HashMap::new()),
-            rows: Some(rows),
-            pruned: rows == 0,
-        }))
-    }
-
     /// Create a new, empty mutable segment for the given partition (append-only).
     pub fn new(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
         let buffer = SegmentBuffer::new(&schema).expect("failed to create segment buffer");

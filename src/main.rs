@@ -44,20 +44,6 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let query_ms = cli
-        .query_timeout_secs
-        .checked_mul(1000)
-        .context("query timeout overflow")?;
-    let maximum_ms = cli
-        .reader_lifetime_max_secs
-        .checked_mul(1000)
-        .context("reader lifetime overflow")?;
-    let reader_policy =
-        rust_olap::read_lifetime::ReaderPolicy::new(format!("reader-v1-{maximum_ms}"), maximum_ms)?;
-    reader_policy.validate_timeout(Duration::from_millis(query_ms))?;
-    if cli.reader_safe_gc {
-        rust_olap::read_lifetime::ReadLifetime::new(Duration::from_millis(query_ms))?.check()?;
-    }
     let ingestion_profile = resolve_ingestion_memory(&cli)?;
     let memory_budgets = rust_olap::memory_budget::MemoryBudgets::new(&ingestion_profile);
     let start_time = Instant::now();
@@ -87,8 +73,7 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let mut catalog = Catalog::new(&data_dir);
-    catalog.set_reader_policy(&reader_policy)?;
+    let catalog = Catalog::new(&data_dir);
     let catalog_arc = Arc::new(RwLock::new(catalog));
     let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
     let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
@@ -181,13 +166,7 @@ async fn main() -> Result<()> {
     // Every writer seals through an Iceberg sink: the file catalog by default,
     // the REST catalog when `--iceberg-sink-uri` is set. Fail loudly if
     // half-configured (no degraded mode).
-    let iceberg_sink = build_iceberg_sink(
-        &cli,
-        &data_dir,
-        object_store_config.as_deref(),
-        &reader_policy,
-    )
-    .await?;
+    let iceberg_sink = build_iceberg_sink(&cli, &data_dir, object_store_config.as_deref()).await?;
 
     let mut repl_state = ReplState::new(
         &catalog_arc,
@@ -316,12 +295,7 @@ async fn main() -> Result<()> {
     };
     let mut query_config = rust_olap::default_session_config();
     query_config = query_config.with_extension(Arc::clone(&repl_state.iceberg_sink));
-    let config = query_config
-        .with_extension(Arc::new(rust_olap::managed_query::QuerySettings {
-            timeout: Duration::from_secs(cli.query_timeout_secs),
-            managed_gc: cli.reader_safe_gc,
-        }))
-        .with_extension(Arc::clone(&column_cache));
+    let config = query_config.with_extension(Arc::clone(&column_cache));
 
     let runtime_builder = RuntimeEnvBuilder::new();
     let runtime_builder = if memory_limit_bytes > 0 {
@@ -427,9 +401,15 @@ async fn main() -> Result<()> {
         if let Some(addr) = flight_addr {
             let flight_ctx = ctx.clone();
             let flight_token = cli.flight_token.clone();
+            let query_timeout = Duration::from_secs(cli.query_timeout_secs);
             tokio::spawn(async move {
-                if let Err(e) =
-                    flight_sql::start_flight_sql_server(addr, flight_ctx, flight_token).await
+                if let Err(e) = flight_sql::start_flight_sql_server(
+                    addr,
+                    flight_ctx,
+                    flight_token,
+                    query_timeout,
+                )
+                .await
                 {
                     eprintln!("Flight SQL server error: {e:#}");
                 }
@@ -509,7 +489,14 @@ async fn main() -> Result<()> {
         println!("  <SQL>                                        — run a SQL query");
         println!();
 
-        repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
+        repl_loop(
+            &ctx,
+            &data_dir,
+            &catalog_arc,
+            &mut repl_state,
+            Duration::from_secs(cli.query_timeout_secs),
+        )
+        .await?;
         shutdown_repl_state(&mut repl_state).await;
     } else if http_addr.is_some() || flight_addr.is_some() {
         println!("FlareDB server mode");
@@ -537,9 +524,15 @@ async fn main() -> Result<()> {
         if let Some(addr) = flight_addr {
             let flight_ctx = ctx.clone();
             let flight_token = cli.flight_token.clone();
+            let query_timeout = Duration::from_secs(cli.query_timeout_secs);
             tokio::spawn(async move {
-                if let Err(e) =
-                    flight_sql::start_flight_sql_server(addr, flight_ctx, flight_token).await
+                if let Err(e) = flight_sql::start_flight_sql_server(
+                    addr,
+                    flight_ctx,
+                    flight_token,
+                    query_timeout,
+                )
+                .await
                 {
                     eprintln!("Flight SQL server error: {e:#}");
                 }
@@ -627,7 +620,6 @@ async fn build_iceberg_sink(
     cli: &Cli,
     data_dir: &std::path::Path,
     object_store: Option<&rust_olap::object_storage::ObjectStorageConfig>,
-    reader_policy: &rust_olap::read_lifetime::ReaderPolicy,
 ) -> Result<Arc<rust_olap::iceberg_sink::IcebergSink>> {
     let sink = if let Some(uri) = cli.iceberg_sink_uri.as_deref() {
         let warehouse = cli.iceberg_sink_warehouse.clone().context(
@@ -672,7 +664,7 @@ async fn build_iceberg_sink(
         );
         sink
     };
-    Ok(Arc::new(sink.with_reader_policy(reader_policy.clone())?))
+    Ok(Arc::new(sink))
 }
 
 /// Seed the recovery registry from the catalog (FLA-121).
@@ -2431,9 +2423,7 @@ mod tests {
         data_dir: &Path,
     ) -> Result<Arc<rust_olap::iceberg_sink::IcebergSink>> {
         let store = build_object_store_config(cli)?;
-        let policy =
-            rust_olap::read_lifetime::ReaderPolicy::production_defaults("test".to_owned())?;
-        build_iceberg_sink(cli, data_dir, store.as_deref(), &policy).await
+        build_iceberg_sink(cli, data_dir, store.as_deref()).await
     }
 
     fn events_batch() -> datafusion::arrow::record_batch::RecordBatch {

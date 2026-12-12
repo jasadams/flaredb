@@ -388,7 +388,6 @@ pub struct IcebergSinkConfig {
 pub struct IcebergSink {
     catalog: Arc<dyn Catalog>,
     namespace: NamespaceIdent,
-    reader_policy: crate::read_lifetime::ReaderPolicy,
     maintenance: Arc<tokio::sync::Mutex<()>>,
     closed_generations: std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
@@ -432,9 +431,6 @@ impl IcebergSink {
             namespace: NamespaceIdent::new(config.namespace.clone()),
             maintenance: Arc::new(tokio::sync::Mutex::new(())),
             closed_generations: std::sync::Mutex::new(HashMap::new()),
-            reader_policy: crate::read_lifetime::ReaderPolicy::production_defaults(
-                "reader-v1-30000".to_owned(),
-            )?,
         })
     }
 
@@ -447,11 +443,6 @@ impl IcebergSink {
             namespace: NamespaceIdent::new(namespace.to_owned()),
             maintenance: Arc::new(tokio::sync::Mutex::new(())),
             closed_generations: std::sync::Mutex::new(HashMap::new()),
-            reader_policy: crate::read_lifetime::ReaderPolicy {
-                version: 1,
-                policy_id: "reader-v1-30000".to_owned(),
-                max_query_ms: 30_000,
-            },
         }
     }
 
@@ -580,15 +571,6 @@ impl IcebergSink {
         Arc::clone(&self.maintenance)
     }
 
-    pub fn with_reader_policy(
-        mut self,
-        policy: crate::read_lifetime::ReaderPolicy,
-    ) -> Result<Self> {
-        policy.validate()?;
-        self.reader_policy = policy;
-        Ok(self)
-    }
-
     /// DROP publication; caller owns the complete storage transaction gate.
     pub(crate) async fn drop_owned_table_under_maintenance(&self, table: &str) -> Result<()> {
         self.catalog
@@ -680,7 +662,7 @@ impl IcebergSink {
         );
         let schema = arrow_schema_to_schema_auto_assign_ids(&normalized)
             .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
-        let mut table_props = self.reader_policy.to_properties();
+        let mut table_props = HashMap::new();
         table_props.insert(
             PROP_DECLARED_SCHEMA.to_owned(),
             crate::iceberg_schema::encode_declared_schema(arrow_schema)?,
@@ -850,12 +832,6 @@ impl IcebergSink {
             .iter()
             .map(|field| Arc::new(field.as_ref().clone().with_metadata(HashMap::new())))
             .collect();
-        anyhow::ensure!(
-            crate::read_lifetime::ReaderPolicy::from_properties(loaded.metadata().properties())?
-                == self.reader_policy,
-            "reader policy of table '{table}' differs from the startup policy; \
-             it cannot be hot edited, use coordinated rollout"
-        );
         Ok((
             Arc::new(ArrowSchema::new(fields)),
             TableSettings::from_properties(table, loaded.metadata().properties())?,
@@ -1367,7 +1343,7 @@ pub(crate) async fn read_pk_columns_via_file_io(
     url: &str,
     pk_cols: &[String],
 ) -> Result<Vec<RecordBatch>> {
-    read_pk_columns_bounded(table, url, pk_cols, None).await
+    read_pk_columns_bounded(table, url, pk_cols).await
 }
 
 /// The schema of `file` with each column's type the table declares for it, so
@@ -1390,10 +1366,9 @@ pub(crate) async fn read_pk_columns_bounded(
     table: &Table,
     url: &str,
     pk_cols: &[String],
-    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 ) -> Result<Vec<RecordBatch>> {
     let mut batches = Vec::new();
-    stream_pk_columns_bounded(table, url, pk_cols, lifetime, |batch| {
+    stream_pk_columns_bounded(table, url, pk_cols, |batch| {
         batches.push(batch);
         Ok(())
     })
@@ -1405,32 +1380,15 @@ pub(crate) async fn stream_pk_columns_bounded(
     table: &Table,
     url: &str,
     pk_cols: &[String],
-    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     mut consume: impl FnMut(RecordBatch) -> Result<()>,
 ) -> Result<()> {
     use parquet::arrow::ProjectionMask;
     use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
     let input = table.file_io().new_input(url)?;
-    let metadata = if let Some(token) = &lifetime {
-        token.run(input.metadata()).await??
-    } else {
-        input.metadata().await?
-    };
-    let reader = if let Some(token) = &lifetime {
-        token.run(input.reader()).await??
-    } else {
-        input.reader().await?
-    };
+    let metadata = input.metadata().await?;
+    let reader = input.reader().await?;
     let reader = iceberg::arrow::ArrowFileReader::new(metadata, reader);
-    let reader: Box<dyn parquet::arrow::async_reader::AsyncFileReader> =
-        if let Some(token) = &lifetime {
-            Box::new(crate::deadline_storage::DeadlineParquetReader::new(
-                Box::new(reader),
-                Arc::clone(token),
-            ))
-        } else {
-            Box::new(reader)
-        };
+    let reader: Box<dyn parquet::arrow::async_reader::AsyncFileReader> = Box::new(reader);
     let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
     let arrow_schema = builder.schema();
     let indices = pk_cols
@@ -1450,16 +1408,10 @@ pub(crate) async fn stream_pk_columns_bounded(
     // The projection's declared schema, computed once for every batch.
     let target = declared_projection(reader.schema(), &declared)?;
     while let Some(batch) = reader.next().await {
-        if let Some(token) = &lifetime {
-            token.check()?;
-        }
         let batch = batch.with_context(|| format!("read PK batch from '{url}'"))?;
         consume(crate::iceberg_schema::cast_batch_to_schema(
             &batch, &target,
         )?)?;
-    }
-    if let Some(token) = &lifetime {
-        token.check()?;
     }
     Ok(())
 }

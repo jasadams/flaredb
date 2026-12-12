@@ -706,10 +706,13 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
         .unwrap()
         .register_schema("public", Arc::new(schema))
         .unwrap();
-    let query = rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
+    let rows = ctx
+        .sql("SELECT * FROM events")
+        .await
+        .unwrap()
+        .collect()
         .await
         .unwrap();
-    let rows = query.collect("SELECT * FROM events").await.unwrap();
     assert!(rows.iter().all(|batch| batch.num_rows() == 0));
 
     let config = IngestionConfig::new(

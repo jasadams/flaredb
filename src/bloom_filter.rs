@@ -228,8 +228,7 @@ impl BloomFilterSet {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        Self::load_columns_from_object_store_bounded(None, config, url, metadata, &requested, None)
-            .await
+        Self::load_columns_from_object_store_bounded(None, config, url, metadata, &requested).await
     }
 
     /// Load requested physical columns only, retaining conservative row-group
@@ -240,30 +239,17 @@ impl BloomFilterSet {
     /// no session store to hand. `Some(store)` reuses the handle the caller
     /// already resolved, so plan-time bloom loads and the execution scan share one
     /// store — and therefore one accounting wrapper (FLA-198). Storage access owns
-    /// every read either way, and the deadline wrapping below is identical in both
-    /// cases, so deadline semantics never depend on which store was supplied.
+    /// every read either way.
     pub(crate) async fn load_columns_from_object_store_bounded(
         store: Option<&Arc<dyn object_store::ObjectStore>>,
         config: &ObjectStorageConfig,
         url: &str,
         metadata: Arc<ParquetMetaData>,
         requested: &[String],
-        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     ) -> Result<Self> {
-        if let Some(token) = &lifetime {
-            token.check()?;
-        }
         let store = match store {
             Some(store) => Arc::clone(store),
             None => object_storage::build_object_store(config)?,
-        };
-        let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &lifetime {
-            Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
-                store,
-                Arc::clone(token),
-            ))
-        } else {
-            store
         };
         let key = object_storage::key_from_s3_url(url, &config.bucket)
             .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;

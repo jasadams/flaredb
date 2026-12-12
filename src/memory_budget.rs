@@ -971,16 +971,8 @@ mod tests {
             release_rx.recv().unwrap();
         });
         held_rx.recv().unwrap();
-        let token =
-            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(5)).unwrap();
-        let query_token = Arc::clone(&token);
-        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
-        let sink = Arc::new(sink);
-        let mut capture = tokio::spawn(async move {
-            native
-                .admit_native("items", token, std::time::Duration::from_secs(5), sink)
-                .await
-        });
+        let native = Arc::clone(&native);
+        let mut capture = tokio::spawn(async move { native.table("items").await });
         let observed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while budgets.ledger.observed_contention.load(Ordering::Acquire) == 0 {
                 tokio::task::yield_now().await;
@@ -1000,10 +992,8 @@ mod tests {
             "transient capture contention became a terminal query failure"
         );
         let admitted = capture.await.unwrap().unwrap().unwrap();
-        let ctx = SessionContext::new_with_config(
-            datafusion::prelude::SessionConfig::new().with_extension(query_token),
-        );
-        ctx.register_table("items", admitted.provider).unwrap();
+        let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new());
+        ctx.register_table("items", admitted).unwrap();
         let rows = ctx
             .sql("SELECT id FROM items ORDER BY id")
             .await

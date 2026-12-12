@@ -379,6 +379,7 @@ pub async fn repl_loop(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
+    query_timeout: std::time::Duration,
 ) -> Result<()> {
     let mut rl = DefaultEditor::new()?;
 
@@ -404,7 +405,7 @@ pub async fn repl_loop(
         // A paste arrives as one input holding every pasted line (bracketed
         // paste), so each command in it runs on its own, in order.
         for command in split_pasted_input(trimmed) {
-            match handle_input(ctx, &command, data_dir, catalog, repl_state).await {
+            match handle_input(ctx, &command, data_dir, catalog, repl_state, query_timeout).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(e) => eprintln!("Error: {e:#}"),
@@ -974,6 +975,7 @@ async fn handle_input(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
+    query_timeout: std::time::Duration,
 ) -> Result<bool> {
     if input.eq_ignore_ascii_case(".quit") || input.eq_ignore_ascii_case(".exit") {
         return Ok(true);
@@ -1149,17 +1151,31 @@ async fn handle_input(
     }
 
     let start = Instant::now();
-    let query = rust_olap::managed_query::ManagedQuery::begin(ctx, None).await?;
-    let results = query.collect(input).await?;
-    let elapsed = start.elapsed();
-
-    let row_count: usize = results
-        .iter()
-        .map(datafusion::arrow::array::RecordBatch::num_rows)
-        .sum();
-
-    datafusion::common::arrow::util::pretty::print_batches(&results)?;
-    println!("{row_count} row(s) in {elapsed:.2?}");
+    // One budget for planning, execution and printing the result, on the one
+    // session. The query runs in its own task (a CPU-bound operator can poll
+    // without an await point), so the budget is enforced by the REPL even while
+    // the query runs; on expiry the task is aborted and its stream dropped.
+    let session = ctx.clone();
+    let sql = input.to_owned();
+    let mut execution = tokio::spawn(async move {
+        let df = session.sql(&sql).await?;
+        let plan = df.create_physical_plan().await?;
+        let results = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+        let row_count: usize = results
+            .iter()
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
+            .sum();
+        datafusion::common::arrow::util::pretty::print_batches(&results)?;
+        Ok::<_, anyhow::Error>(row_count)
+    });
+    let row_count = if let Ok(joined) = tokio::time::timeout(query_timeout, &mut execution).await {
+        joined??
+    } else {
+        execution.abort();
+        println!("query timed out after {}s", query_timeout.as_secs());
+        return Ok(false);
+    };
+    println!("{row_count} row(s) in {:.2?}", start.elapsed());
 
     Ok(false)
 }

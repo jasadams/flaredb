@@ -322,7 +322,6 @@ impl IndexSource {
 
     fn matches(&self, table: &crate::catalog::TableMetadata, job: &IndexJob) -> bool {
         if table.table_uuid() != self.table.table_uuid()
-            || table.reader_policy() != self.table.reader_policy()
             || table.transform_configs() != self.table.transform_configs()
             || table.sorted_column() != self.table.sorted_column()
             || table.no_dictionary_columns() != self.table.no_dictionary_columns()
