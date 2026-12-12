@@ -5,6 +5,7 @@
 
 pub mod bitmap_registry;
 pub mod bloom_filter;
+pub mod bounded_query;
 pub mod cache_memory_pool;
 pub mod cached_parquet_source;
 pub mod catalog;

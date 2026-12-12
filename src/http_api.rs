@@ -516,53 +516,25 @@ async fn health_check(
 
 /// Run one SQL statement on the one session under `timeout`.
 ///
-/// The query runs in its own task: a CPU-bound operator can poll without an
-/// await point for a long time, so a timeout wrapped directly around the future
-/// would never be polled. On expiry the task is aborted and the `DataFusion`
-/// stream dropped. `QueryTask` also aborts it if the request future is dropped
-/// (a disconnected client), so the server stops using the connection's
-/// resources either way.
+/// The query runs in its own task, aborted on expiry or when the request future
+/// is dropped (a disconnected client); see [`rust_olap::bounded_query`].
 async fn run_bounded_query(
     ctx: SessionContext,
     sql: String,
     timeout: Duration,
-    stats_slot: Option<rust_olap::query_exec::QueryStatsSlot>,
+    stats_slot: rust_olap::query_exec::QueryStatsSlot,
 ) -> Result<QueryResponse, QueryError> {
-    let mut query = QueryTask(tokio::spawn(async move {
-        let execute = execute_query(&ctx, &sql);
-        match stats_slot {
-            Some(slot) => {
-                rust_olap::query_exec::QUERY_STATS
-                    .scope(slot, execute)
-                    .await
-            }
-            None => execute.await,
-        }
+    let mut query = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
+        rust_olap::query_exec::QUERY_STATS
+            .scope(stats_slot, execute_query(&ctx, &sql))
+            .await
     }));
-    if let Ok(joined) = tokio::time::timeout(timeout, &mut query.0).await {
-        return match joined {
-            Ok(result) => result,
-            Err(error) => Err(QueryError::Execution(
-                datafusion::common::DataFusionError::Execution(format!(
-                    "query task failed: {error}"
-                )),
-            )),
-        };
-    }
-    // The aborted task drops its future (and the DataFusion stream) at its next
-    // yield. Wait for that cleanup, bounded: a CPU-bound operator that never
-    // yields must not keep the client waiting for the whole query.
-    query.0.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(1), &mut query.0).await;
-    Err(QueryError::Timeout(timeout))
-}
-
-/// A spawned query that is aborted when the request future is dropped, so a
-/// disconnected client stops using the server's resources.
-struct QueryTask(tokio::task::JoinHandle<Result<QueryResponse, QueryError>>);
-impl Drop for QueryTask {
-    fn drop(&mut self) {
-        self.0.abort();
+    match rust_olap::bounded_query::await_bounded(&mut query, timeout).await {
+        rust_olap::bounded_query::BoundedTask::Completed(Ok(result)) => result,
+        rust_olap::bounded_query::BoundedTask::Completed(Err(error)) => Err(QueryError::Execution(
+            datafusion::common::DataFusionError::Execution(format!("query task failed: {error}")),
+        )),
+        rust_olap::bounded_query::BoundedTask::TimedOut => Err(QueryError::Timeout(timeout)),
     }
 }
 
@@ -621,7 +593,7 @@ async fn query_sql(
         .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
             let stats_slot = rust_olap::query_exec::QUERY_STATS
                 .try_with(Clone::clone)
-                .ok();
+                .expect("the query statistics scope is active");
             let r = run_bounded_query(
                 state.ctx.clone(),
                 req.sql.clone(),
@@ -705,7 +677,10 @@ async fn query_sql(
 
 async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse, QueryError> {
     let t_parse = Instant::now();
-    let df = ctx.sql(sql).await.map_err(QueryError::Planning)?;
+    let df = ctx
+        .sql_with_options(sql, rust_olap::bounded_query::read_only_sql_options())
+        .await
+        .map_err(QueryError::Planning)?;
     let sql_parse_us = t_parse.elapsed().as_micros();
 
     let t_physical = Instant::now();

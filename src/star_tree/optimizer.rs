@@ -153,6 +153,19 @@ struct ExtractedPredicates {
     exclusion: Vec<ExtractedExclusionPredicate>,
 }
 
+/// Everything a table without star-tree config needs to attempt the fallback
+/// rewrites. One value keeps the helper's argument list small as the rewrites
+/// share the same extracted query.
+struct NonStarTreeRewrite<'a> {
+    table_name: &'a str,
+    is_upsert: bool,
+    agg_funcs: &'a [ExtractedAgg],
+    group_by: &'a [String],
+    extracted: &'a ExtractedPredicates,
+    schema: &'a datafusion::common::DFSchemaRef,
+    capture: Arc<crate::table_snapshot::TableSnapshot>,
+}
+
 impl ExtractedPredicates {
     /// Merge another set of extracted predicates into this one.
     fn merge(&mut self, other: Self) {
@@ -750,25 +763,6 @@ fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::Ta
         })
 }
 
-/// Rebuild a just-rewritten `SegmentQueryNode` with the statement's capture.
-fn attach_capture(
-    plan: LogicalPlan,
-    capture: Option<Arc<crate::table_snapshot::TableSnapshot>>,
-) -> LogicalPlan {
-    let Some(capture) = capture else {
-        return plan;
-    };
-    let LogicalPlan::Extension(extension) = &plan else {
-        return plan;
-    };
-    let Some(node) = extension.node.as_any().downcast_ref::<SegmentQueryNode>() else {
-        return plan;
-    };
-    LogicalPlan::Extension(Extension {
-        node: Arc::new(node.clone().with_capture(Some(capture))),
-    })
-}
-
 /// Walk through the plan below an `Aggregate` node to find the underlying
 /// `TableScan`, extracting predicates from any `Filter` node or from the
 /// `TableScan`'s own pushed-down filters.
@@ -971,8 +965,9 @@ enum ConfigLookup {
     /// Owned table without a star-tree config; try the non-star-tree rewrites
     /// (upsert/inverted COUNT(*)).
     NonStarTree { is_upsert: bool },
-    /// No applicable config (owned miss + not a built foreign table); do not
-    /// rewrite — the normal scan path serves it.
+    /// No applicable config; do not rewrite — the normal scan path serves it.
+    /// There is no foreign star-tree rewrite: every foreign table resolves to
+    /// our pinned `IcebergScanProvider`, and its guard above returns this.
     None,
 }
 
@@ -1115,8 +1110,11 @@ impl StarTreeOptimizer {
             return Ok(None);
         };
         // The view resolution captured for this statement, shared by the
-        // provider scan and this node's physical planning.
-        let capture = table_capture(table_scan);
+        // provider scan and this node's physical planning. A scan without a
+        // captured provider keeps DataFusion's own plan.
+        let Some(capture) = table_capture(table_scan) else {
+            return Ok(None);
+        };
 
         // ── Step 4: Look up the table's star-tree config ────────────
         let table_name = table_scan.table_name.table();
@@ -1137,16 +1135,16 @@ impl StarTreeOptimizer {
                     if !extracted.in_list.is_empty() {
                         return Ok(None);
                     }
-                    return Ok(self
-                        .try_non_star_tree_rewrite(
-                            table_name,
-                            is_upsert,
-                            &agg_funcs,
-                            &group_by,
-                            &extracted,
-                            &aggregate.schema,
-                        )
-                        .map(|plan| attach_capture(plan, table_capture(table_scan))));
+                    let request = NonStarTreeRewrite {
+                        table_name,
+                        is_upsert,
+                        agg_funcs: &agg_funcs,
+                        group_by: &group_by,
+                        extracted: &extracted,
+                        schema: &aggregate.schema,
+                        capture,
+                    };
+                    return Ok(self.try_non_star_tree_rewrite(&request));
                 }
                 ConfigLookup::None => return Ok(None),
             };
@@ -1189,27 +1187,36 @@ impl StarTreeOptimizer {
         tracing::debug!(table = %node_table_ref, "query rewritten to use star-tree index");
 
         Ok(Some(LogicalPlan::Extension(Extension {
-            node: Arc::new(
-                SegmentQueryNode::new(node_table_ref, request, Arc::clone(&aggregate.schema))
-                    .with_capture(capture),
-            ),
+            node: Arc::new(SegmentQueryNode::new(
+                node_table_ref,
+                request,
+                Arc::clone(&aggregate.schema),
+                capture,
+            )),
         })))
     }
 
     /// Fallback for tables without a star-tree config: try upsert metadata
     /// COUNT(*) first, then inverted-index filtered COUNT(*).
-    fn try_non_star_tree_rewrite(
-        &self,
-        table_name: &str,
-        is_upsert: bool,
-        agg_funcs: &[ExtractedAgg],
-        group_by: &[String],
-        extracted: &ExtractedPredicates,
-        schema: &datafusion::common::DFSchemaRef,
-    ) -> Option<LogicalPlan> {
-        if is_upsert
-            && let Some(plan) =
-                Self::try_upsert_count_star(table_name, agg_funcs, group_by, extracted, schema)
+    fn try_non_star_tree_rewrite(&self, request: &NonStarTreeRewrite<'_>) -> Option<LogicalPlan> {
+        let NonStarTreeRewrite {
+            table_name,
+            is_upsert,
+            agg_funcs,
+            group_by,
+            extracted,
+            schema,
+            capture,
+        } = request;
+        if *is_upsert
+            && let Some(plan) = Self::try_upsert_count_star(
+                table_name,
+                agg_funcs,
+                group_by,
+                extracted,
+                schema,
+                Arc::clone(capture),
+            )
         {
             return Some(plan);
         }
@@ -1217,16 +1224,36 @@ impl StarTreeOptimizer {
         // SegmentQueryExec so that per-segment validity bitmap filtering
         // is applied. Without this, the default DataFusion scan path
         // includes dead/superseded rows in aggregation results (FLA-96).
-        if is_upsert
-            && let Some(plan) =
-                Self::try_upsert_aggregate(table_name, agg_funcs, group_by, extracted, schema)
+        if *is_upsert
+            && let Some(plan) = Self::try_upsert_aggregate(
+                table_name,
+                agg_funcs,
+                group_by,
+                extracted,
+                schema,
+                Arc::clone(capture),
+            )
         {
             return Some(plan);
         }
-        self.try_inverted_count_star(table_name, agg_funcs, group_by, extracted, schema)
-            .or_else(|| {
-                self.try_range_count_star(table_name, agg_funcs, group_by, extracted, schema)
-            })
+        self.try_inverted_count_star(
+            table_name,
+            agg_funcs,
+            group_by,
+            extracted,
+            schema,
+            Arc::clone(capture),
+        )
+        .or_else(|| {
+            self.try_range_count_star(
+                table_name,
+                agg_funcs,
+                group_by,
+                extracted,
+                schema,
+                Arc::clone(capture),
+            )
+        })
     }
 
     /// Upsert tables without star-tree config can still use the
@@ -1239,6 +1266,7 @@ impl StarTreeOptimizer {
         group_by: &[String],
         extracted: &ExtractedPredicates,
         schema: &datafusion::common::DFSchemaRef,
+        capture: Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Option<LogicalPlan> {
         let is_count_star = agg_funcs.len() == 1
             && agg_funcs[0].column == "*"
@@ -1273,6 +1301,7 @@ impl StarTreeOptimizer {
             datafusion::common::TableReference::bare(table_name.to_owned()),
             request,
             schema.clone(),
+            capture,
         );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
@@ -1294,6 +1323,7 @@ impl StarTreeOptimizer {
         group_by: &[String],
         extracted: &ExtractedPredicates,
         schema: &datafusion::common::DFSchemaRef,
+        capture: Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Option<LogicalPlan> {
         if agg_funcs.is_empty() {
             return None;
@@ -1321,6 +1351,7 @@ impl StarTreeOptimizer {
             datafusion::common::TableReference::bare(table_name.to_owned()),
             request,
             schema.clone(),
+            capture,
         );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
@@ -1342,6 +1373,7 @@ impl StarTreeOptimizer {
         group_by: &[String],
         extracted: &ExtractedPredicates,
         schema: &datafusion::common::DFSchemaRef,
+        capture: Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Option<LogicalPlan> {
         // Must be COUNT(*) with no GROUP BY, with equality predicates,
         // no range/exclusion.
@@ -1398,6 +1430,7 @@ impl StarTreeOptimizer {
             datafusion::common::TableReference::bare(table_name.to_owned()),
             request,
             schema.clone(),
+            capture,
         );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
@@ -1418,6 +1451,7 @@ impl StarTreeOptimizer {
         group_by: &[String],
         extracted: &ExtractedPredicates,
         schema: &datafusion::common::DFSchemaRef,
+        capture: Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Option<LogicalPlan> {
         // Must be COUNT(*) with no GROUP BY.
         let is_count_star = agg_funcs.len() == 1
@@ -1498,6 +1532,7 @@ impl StarTreeOptimizer {
             datafusion::common::TableReference::bare(table_name.to_owned()),
             request,
             schema.clone(),
+            capture,
         );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
@@ -3421,7 +3456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreign_rewrite_fires_only_when_ready_artifact_bound_to_current_snapshot() {
+    async fn foreign_rewrite_stays_off_even_when_a_ready_artifact_is_bound() {
         let registry = Arc::new(IcebergStarTreeRegistry::new());
         // A catalog must be attached for the qualified ref to be considered by
         // SEAM 1 (`has_catalog`).
@@ -3430,36 +3465,22 @@ mod tests {
             .expect("register catalog");
         registry.register_config("lake.demo.events", foreign_events_config(), 100);
         registry.observe_current_snapshot("lake.demo.events", 100);
+        registry.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
 
         let optimizer = StarTreeOptimizer::new(empty_owned_catalog())
             .with_iceberg_registry(Arc::clone(&registry));
         let agg = foreign_aggregate().await;
 
-        // Before the artifact is Ready, the optimizer must NOT rewrite (scan
-        // fallback) — this is what makes the e2e contract test fail without the
-        // index.
+        // Decision A pins every foreign table to our `IcebergScanProvider`, so
+        // the optimizer guard keeps foreign star-tree rewrites off: a Ready
+        // artifact is never enough on the statement path. The e2e test proves
+        // the same through the real provider and the raw `IcebergScanExec` plan.
         assert!(
             optimizer
                 .try_rewrite_aggregate(&agg)
-                .expect("rewrite ok (pending)")
+                .expect("rewrite ok (ready)")
                 .is_none(),
-            "no Ready artifact ⇒ no rewrite (correct scan fallback)"
-        );
-
-        // Once a Ready artifact is bound to the current snapshot, the optimizer
-        // rewrites to a SegmentQueryNode carrying the QUALIFIED reference.
-        registry.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
-        let after = optimizer
-            .try_rewrite_aggregate(&agg)
-            .expect("rewrite ok (ready)")
-            .expect("Ready artifact ⇒ rewrite fires");
-        let LogicalPlan::Extension(ext) = after else {
-            panic!("expected Extension(SegmentQueryNode)");
-        };
-        let display = format!("{ext:?}");
-        assert!(
-            display.contains("lake.demo.events"),
-            "SegmentQueryNode must carry the fully-qualified foreign reference, got: {display}"
+            "a foreign scan never takes the SegmentQuery path"
         );
     }
 

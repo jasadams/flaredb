@@ -41,7 +41,7 @@ pub struct Cli {
     )]
     pub ingestion_metadata_refresh_secs: u64,
 
-    /// Query timeout in seconds for every managed execution (default: 30)
+    /// Query timeout in seconds for every query (default: 30)
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     pub query_timeout_secs: u64,
 

@@ -774,6 +774,17 @@ impl OwnedBytes {
 
 #[cfg(test)]
 mod tests {
+    /// Preserve a typed capacity refusal as a `DataFusionError`.
+    fn capture_admission_error(error: anyhow::Error) -> datafusion::common::DataFusionError {
+        if let Some(capacity) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<CapacityError>())
+        {
+            return datafusion::common::DataFusionError::External(Box::new(*capacity));
+        }
+        datafusion::common::DataFusionError::External(error.into_boxed_dyn_error())
+    }
+
     use super::*;
     use crate::memory_config::{
         DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
@@ -889,7 +900,7 @@ mod tests {
             let collision = (attempts.get() == 1).then(|| budgets.ledger.gate.try_lock().unwrap());
             let result = budget
                 .try_reserve(16)
-                .map_err(|error| crate::query_exec::capture_admission_error(error.into()));
+                .map_err(|error| capture_admission_error(error.into()));
             drop(collision);
             drop(partial);
             std::future::ready(result)
@@ -1031,7 +1042,7 @@ mod tests {
                 let collision = budgets.ledger.gate.try_lock().unwrap();
                 let result = budget
                     .try_reserve(16)
-                    .map_err(|error| crate::query_exec::capture_admission_error(error.into()));
+                    .map_err(|error| capture_admission_error(error.into()));
                 drop(collision);
                 drop(partial);
                 std::future::ready(result)

@@ -50,7 +50,6 @@ pub struct IcebergScanSegment {
     snapshot_id: SnapshotId,
     /// `catalog.namespace.table`, for logs / the registered scan-view name.
     qualified: Arc<str>,
-    admitted: Option<Arc<iceberg::table::Table>>,
 }
 
 // `Arc<dyn Catalog>` has no `Debug`; the segment is otherwise trivial.
@@ -79,14 +78,7 @@ impl IcebergScanSegment {
             table,
             snapshot_id,
             qualified,
-            admitted: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_admitted_table(mut self, table: Arc<iceberg::table::Table>) -> Self {
-        self.admitted = Some(table);
-        self
     }
 
     /// Resolve storage metadata once; the returned provider remains bound to this
@@ -96,9 +88,6 @@ impl IcebergScanSegment {
             NamespaceIdent::new(self.namespace.clone()),
             self.table.clone(),
         );
-        if let Some(table) = &self.admitted {
-            return IcebergScanProvider::new(table.as_ref().clone(), self.snapshot_id);
-        }
         let loaded = self
             .catalog
             .load_table(&ident)
@@ -167,7 +156,10 @@ impl Segment for IcebergScanSegment {
 #[derive(Debug)]
 pub struct IcebergScanProvider {
     table: Arc<iceberg::table::Table>,
-    snapshot_id: SnapshotId,
+    /// The pinned snapshot. `None` pins an empty table that had no snapshot
+    /// when the statement resolved it: it can never gain rows inside that
+    /// statement, so it scans as empty rather than reloading the catalog.
+    snapshot_id: Option<SnapshotId>,
     schema: SchemaRef,
     validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
 }
@@ -185,11 +177,25 @@ impl IcebergScanProvider {
     /// Retain the loaded metadata rather than resolving the current snapshot
     /// again when a worker begins consuming batches.
     pub fn new(table: iceberg::table::Table, snapshot_id: SnapshotId) -> Result<Self> {
-        let snapshot = table
-            .metadata()
-            .snapshot_by_id(snapshot_id.0)
-            .context("Iceberg scan snapshot is absent from loaded metadata")?;
-        let iceberg_schema = snapshot.schema(table.metadata())?;
+        Self::pinned(table, Some(snapshot_id))
+    }
+
+    /// Pin a table that has no current snapshot. A statement that resolved it
+    /// sees the empty table for its whole life, even if a commit lands before
+    /// physical planning, so it never reloads the catalog.
+    pub fn new_empty(table: iceberg::table::Table) -> Result<Self> {
+        Self::pinned(table, None)
+    }
+
+    fn pinned(table: iceberg::table::Table, snapshot_id: Option<SnapshotId>) -> Result<Self> {
+        let iceberg_schema = match snapshot_id {
+            Some(snapshot_id) => table
+                .metadata()
+                .snapshot_by_id(snapshot_id.0)
+                .context("Iceberg scan snapshot is absent from loaded metadata")?
+                .schema(table.metadata())?,
+            None => Arc::clone(table.metadata().current_schema()),
+        };
         let schema: ArrowSchema = iceberg_schema.as_ref().try_into()?;
         let declared = crate::iceberg_schema::declared_schema_if_recorded(
             &schema,
@@ -201,6 +207,12 @@ impl IcebergScanProvider {
             schema: Arc::new(declared),
             validity: None,
         })
+    }
+
+    /// The pinned snapshot id, or `None` for a table pinned while empty.
+    #[must_use]
+    pub const fn snapshot_id(&self) -> Option<SnapshotId> {
+        self.snapshot_id
     }
 }
 
@@ -230,11 +242,17 @@ impl TableProvider for IcebergScanProvider {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
+        let Some(snapshot_id) = self.snapshot_id else {
+            // An empty table pinned at resolution: no scan, and no reload.
+            return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                schema,
+            )));
+        };
         let columns = schema.fields().iter().map(|field| field.name().clone());
         let scan = self
             .table
             .scan()
-            .snapshot_id(self.snapshot_id.0)
+            .snapshot_id(snapshot_id.0)
             .with_batch_size(Some(state.config().batch_size()))
             .select(columns)
             .build()
@@ -243,7 +261,7 @@ impl TableProvider for IcebergScanProvider {
         Ok(Arc::new(IcebergScanExec {
             scan: Arc::new(scan),
             validity: self.validity.as_ref().map(Arc::clone),
-            snapshot_id: self.snapshot_id,
+            snapshot_id,
             source_schema: Arc::clone(&schema),
             properties,
         }))
@@ -797,19 +815,13 @@ mod tests {
             .current_snapshot_id("events")
             .await
             .expect("current snapshot");
-        let admitted = Arc::new(
-            sink.load_owned_table("events")
-                .await
-                .expect("admitted table"),
-        );
         let seg = IcebergScanSegment::new(
             Arc::clone(&memcat),
             "flaredb".to_owned(),
             "events".to_owned(),
             SnapshotId(snapshot_id),
             Arc::from("flaredb-owned.flaredb.events"),
-        )
-        .with_admitted_table(admitted);
+        );
 
         verify_stream_and_snapshot(&sink, &seg, &schema, &batch, snapshot_id).await;
         verify_invoking_execution_context(&seg).await;

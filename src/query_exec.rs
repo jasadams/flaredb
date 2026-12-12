@@ -101,31 +101,6 @@ pub(crate) mod selection_hook {
     }
 }
 
-/// Preserve a typed capacity refusal while allowing transient ledger
-/// contention to take a bounded fresh-capture path.
-#[cfg(test)]
-pub(crate) fn capture_admission_error(error: anyhow::Error) -> DataFusionError {
-    if let Some(capacity) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::memory_budget::CapacityError>())
-    {
-        return DataFusionError::External(Box::new(*capacity));
-    }
-    DataFusionError::External(error.into_boxed_dyn_error())
-}
-
-/// Whether the error is the memory ledger's transient `Contended` refusal.
-#[cfg(test)]
-pub(crate) fn is_contended_admission_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<crate::memory_budget::CapacityError>()
-            .is_some_and(|capacity| {
-                capacity.kind == crate::memory_budget::CapacityErrorKind::Contended
-            })
-    })
-}
-
 pub(crate) fn is_contended_capture_error(error: &DataFusionError) -> bool {
     std::iter::successors(Some(error as &dyn std::error::Error), |error| {
         error.source()
@@ -292,12 +267,11 @@ pub(crate) struct SegmentQueryNode {
     table_ref: datafusion::common::TableReference,
     request: AggregationRequest,
     schema: DFSchemaRef,
-    /// The table view resolution captured for this statement. The extension
-    /// planner builds its segments from this same capture, so a writer
-    /// publication cannot give the logical and physical sides different
-    /// snapshots. `None` for nodes built without a provider (tests and direct
-    /// callers); the planner then captures at planning time.
-    capture: Option<Arc<crate::table_snapshot::TableSnapshot>>,
+    /// The one table view resolution captured for this statement. The
+    /// extension planner builds its segments from this same capture, so a
+    /// writer publication cannot give the logical and physical sides different
+    /// snapshots and there is no second capture at physical planning.
+    capture: Arc<crate::table_snapshot::TableSnapshot>,
 }
 
 impl PartialEq for SegmentQueryNode {
@@ -323,29 +297,20 @@ impl SegmentQueryNode {
         table_ref: datafusion::common::TableReference,
         request: AggregationRequest,
         schema: DFSchemaRef,
+        capture: Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Self {
         Self {
             table_ref,
             request,
             schema,
-            capture: None,
+            capture,
         }
-    }
-
-    /// Attach the statement's captured table view.
-    #[must_use]
-    pub(crate) fn with_capture(
-        mut self,
-        capture: Option<Arc<crate::table_snapshot::TableSnapshot>>,
-    ) -> Self {
-        self.capture = capture;
-        self
     }
 
     /// The table view captured when this statement resolved the table.
     #[must_use]
-    pub(crate) const fn capture(&self) -> Option<&Arc<crate::table_snapshot::TableSnapshot>> {
-        self.capture.as_ref()
+    pub(crate) const fn capture(&self) -> &Arc<crate::table_snapshot::TableSnapshot> {
+        &self.capture
     }
 
     /// The bare table name (last component). Owned native tables look up by this
@@ -1294,9 +1259,9 @@ pub(crate) fn local_scan_context(
     let mut config = execution.map_or_else(crate::default_session_config, |execution| {
         execution.config.clone()
     })
-    // This is a fresh worker-local context, not the admitted catalog clone.
-    // It needs a private schema for its temporary scan provider while keeping
-    // the invoking token, runtime and configured default namespace.
+    // This is a fresh worker-local context for one temporary scan provider. It
+    // needs a private schema while keeping the invoking runtime, memory pool and
+    // configured default namespace.
     .with_create_default_catalog_and_schema(true);
     if let Some(cache) = cache {
         config = config.with_extension(Arc::clone(cache));
@@ -1743,7 +1708,37 @@ impl SegmentQueryPlanner {
         self
     }
 
-    fn owned_query_inputs(&self, name: &str) -> Result<OwnedQueryInputs> {
+    /// The capture and the live catalog must describe the same table
+    /// generation. A DROP + CREATE between resolution and physical planning
+    /// must fail clearly instead of mixing two generations.
+    fn check_same_generation(
+        &self,
+        name: &str,
+        snapshot: &Arc<crate::table_snapshot::TableSnapshot>,
+    ) -> Result<()> {
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|error| DataFusionError::Execution(format!("catalog poisoned: {error}")))?;
+        let table_uuid = catalog
+            .get_table(name)
+            .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?
+            .table_uuid()
+            .to_owned();
+        drop(catalog);
+        if snapshot.table_uuid() != Some(table_uuid.as_str()) {
+            return Err(DataFusionError::Plan(format!(
+                "native table generation changed before admission (table '{name}')"
+            )));
+        }
+        Ok(())
+    }
+
+    fn owned_query_inputs(
+        &self,
+        name: &str,
+        snapshot: &Arc<crate::table_snapshot::TableSnapshot>,
+    ) -> Result<OwnedQueryInputs> {
         let catalog = self
             .catalog
             .read()
@@ -1751,6 +1746,11 @@ impl SegmentQueryPlanner {
         let table = catalog
             .get_table(name)
             .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
+        if snapshot.table_uuid() != Some(table.table_uuid()) {
+            return Err(DataFusionError::Plan(format!(
+                "native table generation changed before admission (table '{name}')"
+            )));
+        }
         let inputs = OwnedQueryInputs {
             schema: Arc::clone(table.schema()),
             star_tree: table.star_tree_config().cloned(),
@@ -1767,6 +1767,7 @@ impl SegmentQueryPlanner {
     /// A fixed snapshot for a table that has no live writer: the catalog's
     /// segment list, the registry's validity generation and any registered
     /// mutable sources, read once.
+    #[cfg(test)]
     fn snapshot_from_catalog(
         &self,
         name: &str,
@@ -1802,6 +1803,7 @@ impl SegmentQueryPlanner {
         Ok(Arc::new(snapshot.with_mutable(Arc::from(views))))
     }
 
+    #[cfg(test)]
     async fn select_hybrid_input(&self, name: &str) -> Result<HybridSelection> {
         let provider = self.table_providers.as_ref().and_then(|registry| {
             crate::ingestion::mutable_table_provider::get_table_provider(registry, name)
@@ -1856,6 +1858,7 @@ impl SegmentQueryPlanner {
             .await)
     }
 
+    #[cfg(test)]
     fn mutable_query_sources(&self, name: &str) -> Result<Vec<Arc<MutableSegment>>> {
         let Some(registry) = &self.mutable_segments else {
             return Ok(Vec::new());
@@ -1911,25 +1914,22 @@ impl SegmentQueryPlanner {
         &self,
         node: &SegmentQueryNode,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        let inputs = self.owned_query_inputs(node.table_name())?;
+        let snapshot = node.capture();
+        self.check_same_generation(node.table_name(), snapshot)?;
+        let inputs = self.owned_query_inputs(node.table_name(), snapshot)?;
         // One capture per statement: the node carries the view the provider
         // resolved (OlapSchema::table), so both scans of a self-join and the
-        // aggregate here read exactly that snapshot. Nodes built without a
-        // provider fall back to a planning-time capture.
-        let selection = match node.capture() {
-            Some(snapshot) => {
-                #[cfg(test)]
-                selection_hook::pause_after_snapshot_capture(node.table_name());
-                let (cold, local) = self
-                    .hybrid_split(node.table_name(), Arc::clone(snapshot))
-                    .await?;
-                HybridSelection {
-                    snapshot: Arc::clone(snapshot),
-                    cold,
-                    local,
-                }
-            }
-            None => self.select_hybrid_input(node.table_name()).await?,
+        // aggregate here read exactly that snapshot.
+        #[cfg(test)]
+        selection_hook::pause_after_snapshot_capture(node.table_name());
+        let (cold, local) = self
+            .hybrid_split(node.table_name(), Arc::clone(snapshot))
+            .await?;
+        self.check_same_generation(node.table_name(), snapshot)?;
+        let selection = HybridSelection {
+            snapshot: Arc::clone(snapshot),
+            cold,
+            local,
         };
         let planner = self.clone();
         let name = node.table_name().to_owned();
@@ -2181,7 +2181,7 @@ impl SegmentQueryPlanner {
         Ok(None)
     }
 
-    /// Reuse cached segment payloads with this query's frozen validity and token.
+    /// Reuse cached segment payloads with this statement's captured validity.
     /// Build segments using the segment cache.
     ///
     /// Used for ALL tables (both upsert and non-upsert). For an upsert table,
@@ -2473,6 +2473,29 @@ mod tests {
 
     use super::*;
 
+    /// Preserve a typed capacity refusal while allowing transient ledger
+    /// contention to take a bounded fresh-capture path.
+    fn capture_admission_error(error: anyhow::Error) -> DataFusionError {
+        if let Some(capacity) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::memory_budget::CapacityError>())
+        {
+            return DataFusionError::External(Box::new(*capacity));
+        }
+        DataFusionError::External(error.into_boxed_dyn_error())
+    }
+
+    /// Whether the error is the memory ledger's transient `Contended` refusal.
+    fn is_contended_admission_error(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::memory_budget::CapacityError>()
+                .is_some_and(|capacity| {
+                    capacity.kind == crate::memory_budget::CapacityErrorKind::Contended
+                })
+        })
+    }
+
     #[tokio::test]
     async fn local_scan_context_creates_private_custom_catalog() {
         let original = datafusion::prelude::SessionContext::new();
@@ -2626,6 +2649,17 @@ mod tests {
         }
     }
 
+    fn test_capture() -> Arc<crate::table_snapshot::TableSnapshot> {
+        Arc::new(crate::table_snapshot::TableSnapshot::new(
+            None,
+            test_schema(),
+            Arc::from(Vec::new()),
+            Arc::from(Vec::new()),
+            Arc::from(Vec::new()),
+            None,
+        ))
+    }
+
     fn test_df_schema() -> DFSchemaRef {
         Arc::new(
             DFSchema::try_from(test_schema().as_ref().clone())
@@ -2639,6 +2673,7 @@ mod tests {
             datafusion::common::TableReference::bare("cities"),
             test_request(),
             test_df_schema(),
+            test_capture(),
         );
 
         assert_eq!(node.table_name(), "cities", "table_name should match");
@@ -2660,6 +2695,7 @@ mod tests {
             datafusion::common::TableReference::bare("cities"),
             test_request(),
             test_df_schema(),
+            test_capture(),
         );
 
         assert!(
@@ -2678,11 +2714,13 @@ mod tests {
             datafusion::common::TableReference::bare("alpha"),
             test_request(),
             test_df_schema(),
+            test_capture(),
         );
         let node_b = SegmentQueryNode::new(
             datafusion::common::TableReference::bare("beta"),
             test_request(),
             test_df_schema(),
+            test_capture(),
         );
 
         assert!(node_a < node_b, "alpha should be ordered before beta");
@@ -4693,6 +4731,17 @@ mod mutable_gap_regression {
             .unwrap()
             .table_uuid()
             .to_owned();
+        // A real publication installs the new segment's validity with its
+        // membership (the manager prepares it). The restored FLA-239 guard
+        // refuses a committed upsert segment without one, so this snapshot
+        // test installs it directly.
+        crate::bitmap_registry::register_bitmap(
+            &bitmaps,
+            "gap_seal_window",
+            &meta_b.id,
+            RoaringBitmap::from_iter(0..meta_b.row_count as u32),
+        )
+        .unwrap();
         crate::ingestion::publish::SealedPublication {
             provider: &provider,
             catalog: &catalog,

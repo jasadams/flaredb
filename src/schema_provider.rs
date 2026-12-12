@@ -131,6 +131,7 @@ impl TableProvider for CapturedProvider {
 async fn freeze_live_provider(
     provider: Arc<dyn TableProvider>,
     metadata_cache: Arc<ParquetMetadataCache>,
+    upsert: bool,
 ) -> Result<CapturedProvider, DataFusionError> {
     crate::query_exec::retry_contended_capture(|| {
         let provider = Arc::clone(&provider);
@@ -144,6 +145,20 @@ async fn freeze_live_provider(
                         anyhow::anyhow!("live table provider changed type during capture")
                     })?;
                 let snapshot = mutable.snapshot()?;
+                // A committed upsert segment without a validity bitmap would
+                // read every superseded row as live. Refuse the capture.
+                if upsert && !snapshot.sealed_metadata().is_empty() {
+                    let generation = snapshot.validity().ok_or_else(|| {
+                        anyhow::anyhow!("committed upsert table has no validity generation")
+                    })?;
+                    for segment in snapshot.sealed_metadata() {
+                        anyhow::ensure!(
+                            generation.segment(&segment.id).is_some(),
+                            "committed native segment '{}' has missing validity",
+                            segment.id
+                        );
+                    }
+                }
                 let immutable = snapshot.sealed_table(mutable.schema(), metadata_cache);
                 let hot = snapshot.materialize_mutable(None)?;
                 let inner = mutable.admit_with_immutable(Arc::new(immutable), hot)?;
@@ -160,7 +175,6 @@ async fn freeze_live_provider(
 }
 
 /// The refusal a query against a gated table gets, or `None` when it may proceed.
-/// One decision for the plain and the managed path alike.
 fn query_gate_refusal(registry: &RecoveryRegistry, name: &str) -> Option<String> {
     use crate::health::QueryGate;
     match crate::health::query_gate_nonblocking(registry, name) {
@@ -291,9 +305,20 @@ impl SchemaProvider for OlapSchema {
                 .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
                 .is_some()
             {
-                let captured =
-                    freeze_live_provider(provider, Arc::clone(&self.parquet_metadata_cache))
-                        .await?;
+                let upsert = self
+                    .catalog
+                    .read()
+                    .map_err(|error| {
+                        DataFusionError::Internal(format!("catalog lock poisoned: {error}"))
+                    })?
+                    .get_table(name)
+                    .is_some_and(|table| table.upsert_config().is_some());
+                let captured = freeze_live_provider(
+                    provider,
+                    Arc::clone(&self.parquet_metadata_cache),
+                    upsert,
+                )
+                .await?;
                 return Ok(Some(Arc::new(captured)));
             }
             return Ok(Some(provider));
@@ -360,7 +385,7 @@ impl SchemaProvider for OlapSchema {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// Native table provider construction
 // ---------------------------------------------------------------------------
 
 impl OlapSchema {
@@ -461,6 +486,136 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, content).expect("failed to write CSV file");
         path
+    }
+
+    fn upsert_config() -> crate::upsert::UpsertConfig {
+        crate::upsert::UpsertConfig {
+            mode: crate::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+            max_entries: None,
+        }
+    }
+
+    /// A committed upsert segment without a validity bitmap would read every
+    /// superseded row as live; the per-statement capture must refuse it
+    /// (restored FLA-239 guard).
+    #[tokio::test]
+    async fn committed_upsert_segment_without_validity_is_refused() {
+        let directory = TempDir::new().unwrap();
+        let csv = write_csv(directory.path(), "rows.csv", "id\n1\n2\n");
+        let (arrow_schema, metadata) = crate::test_utils::seal_csv_segment(
+            directory.path(),
+            "items",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
+        )
+        .await;
+        let mut catalog = Catalog::new(directory.path());
+        catalog
+            .create_table_with_settings(
+                "items",
+                &arrow_schema,
+                crate::table_settings::TableSettings {
+                    upsert: Some(upsert_config()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        catalog.add_segment("items", metadata).unwrap();
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        let error = schema
+            .table("items")
+            .await
+            .expect_err("capture must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("committed native segment") && message.contains("missing validity")
+                || message.contains("committed upsert table has no validity generation"),
+            "names the missing validity, got: {message}"
+        );
+    }
+
+    /// The live-provider capture carries the same guard.
+    #[tokio::test]
+    async fn live_upsert_view_without_validity_is_refused() {
+        let directory = TempDir::new().unwrap();
+        let csv = write_csv(directory.path(), "rows.csv", "id\n1\n2\n");
+        let (arrow_schema, metadata) = crate::test_utils::seal_csv_segment(
+            directory.path(),
+            "items",
+            &csv,
+            crate::ingestion::flush::SealIndexConfig::default(),
+            Default::default(),
+        )
+        .await;
+        let mut catalog = Catalog::new(directory.path());
+        catalog
+            .create_table_with_settings(
+                "items",
+                &arrow_schema,
+                crate::table_settings::TableSettings {
+                    upsert: Some(upsert_config()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        catalog.add_segment("items", metadata.clone()).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let cache = no_cache();
+        // A cold provider over the committed segment with no validity bound:
+        // the live provider's seed snapshot carries it into the capture.
+        let segment = Arc::new(
+            crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
+                directory.path().join("tables/items").join(&metadata.id),
+                Arc::clone(&arrow_schema),
+                None,
+                None,
+                metadata.row_count,
+                Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+                None,
+                None,
+                None,
+                metadata.parquet_location.clone(),
+                metadata.size_bytes,
+            ),
+        );
+        let provider = crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+            Arc::clone(&arrow_schema),
+            Arc::new(crate::table_provider::SegmentTable::new(
+                Arc::clone(&arrow_schema),
+                vec![segment],
+                Arc::clone(&cache),
+            )),
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::clone(&cache),
+        )
+        .unwrap();
+        let schema = OlapSchema::new(
+            Arc::clone(&catalog),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            Arc::clone(&cache),
+        );
+        schema
+            .register_table("items".into(), Arc::new(provider))
+            .unwrap();
+        let error = schema
+            .table("items")
+            .await
+            .expect_err("capture must refuse");
+        assert!(
+            error.to_string().contains("validity"),
+            "names the missing validity, got: {error}"
+        );
     }
 
     #[test]
@@ -582,8 +737,7 @@ mod tests {
     }
 
     /// A table whose committed state could not be rebuilt at startup refuses its
-    /// queries with the table and the cause, in the plain and in the managed
-    /// (admission) path alike; it never looks empty.
+    /// queries with the table and the cause; it never looks empty.
     #[tokio::test]
     async fn an_unavailable_table_refuses_queries_with_its_cause() {
         let tmp = TempDir::new().expect("should create temp dir");

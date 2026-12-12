@@ -354,11 +354,30 @@ impl TableSnapshot {
         let table = catalog
             .get_table(input.table_name)
             .with_context(|| format!("table '{}' not found in catalog", input.table_name))?;
+        let validity =
+            crate::bitmap_registry::current_table_validity(input.bitmaps, input.table_name)
+                .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
+                .map(Arc::new);
+        let sealed_metadata = table.segments().to_vec();
+        // A committed upsert segment without a validity bitmap would read every
+        // superseded row as live. Refuse the capture (FLA-239 correctness guard).
+        if table.upsert_config().is_some() && !sealed_metadata.is_empty() {
+            let generation = validity
+                .as_ref()
+                .context("committed upsert table has no validity generation")?;
+            for segment in &sealed_metadata {
+                anyhow::ensure!(
+                    generation.segment(&segment.id).is_some(),
+                    "committed native segment '{}' has missing validity",
+                    segment.id
+                );
+            }
+        }
         let capture = CatalogCapture {
             table_name: input.table_name.to_owned(),
             table_uuid: Some(table.table_uuid().to_owned()),
             schema: Arc::clone(table.schema()),
-            sealed_metadata: table.segments().to_vec(),
+            sealed_metadata,
             data_dir: catalog.data_dir().to_path_buf(),
             inverted_columns: table.inverted_index_columns().map(Arc::<[String]>::from),
             bloom_columns: Arc::from(table.bloom_filter_column_names()),
@@ -366,12 +385,7 @@ impl TableSnapshot {
                 input.table_name,
                 table,
             )),
-            validity: crate::bitmap_registry::current_table_validity(
-                input.bitmaps,
-                input.table_name,
-            )
-            .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
-            .map(Arc::new),
+            validity,
             star_tree_cache: Arc::clone(input.star_tree_cache),
             inverted_cache: input.inverted_cache.map(Arc::clone),
             bloom_cache: input.bloom_cache.map(Arc::clone),

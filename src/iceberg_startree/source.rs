@@ -102,29 +102,6 @@ impl IcebergSegmentSource {
         self.registry.has_catalog(catalog_name)
     }
 
-    /// Resolve the table's current snapshot id from the attached catalog and
-    /// refresh the registry's TTL cache. Returns `None` for an empty table.
-    async fn current_snapshot(
-        &self,
-        catalog: &Arc<dyn Catalog>,
-        table: &IcebergTableRef,
-    ) -> Result<Option<i64>> {
-        let ident = TableIdent::new(
-            NamespaceIdent::new(table.namespace.clone()),
-            table.table.clone(),
-        );
-        let loaded = catalog
-            .load_table(&ident)
-            .await
-            .with_context(|| format!("failed to load Iceberg table '{}'", table.qualified()))?;
-        let snapshot_id = loaded.metadata().current_snapshot_id();
-        if let Some(id) = snapshot_id {
-            self.registry
-                .observe_current_snapshot(&table.qualified(), id);
-        }
-        Ok(snapshot_id)
-    }
-
     /// Resolve the servable star-tree segments for `table`.
     ///
     /// Returns `Ok(vec![])` (scan fallback) when no `Ready` artifact is bound to
@@ -137,41 +114,30 @@ impl IcebergSegmentSource {
             // Not an attached Iceberg catalog → not ours; scan fallback.
             return Ok(vec![]);
         };
-
-        let Some(snapshot_id) = self.current_snapshot(&catalog, table).await? else {
+        let ident = TableIdent::new(
+            NamespaceIdent::new(table.namespace.clone()),
+            table.table.clone(),
+        );
+        let loaded = catalog
+            .load_table(&ident)
+            .await
+            .with_context(|| format!("failed to load Iceberg table '{}'", table.qualified()))?;
+        let Some(snapshot_id) = loaded.metadata().current_snapshot_id() else {
             return Ok(vec![]); // empty table → scan fallback.
         };
-
-        self.segments_for_snapshot(table, snapshot_id).await
+        self.registry
+            .observe_current_snapshot(&table.qualified(), snapshot_id);
+        self.segments_for_bounded_snapshot(table, snapshot_id, Some(Arc::new(loaded)))
+            .await
     }
 
+    /// Resolve segments for one known snapshot without a fallback scan provider.
     pub async fn segments_for_snapshot(
         &self,
         table: &IcebergTableRef,
         snapshot_id: i64,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        self.segments_for_admitted_snapshot(table, snapshot_id, None)
-            .await
-    }
-
-    pub async fn segments_for_admitted_snapshot(
-        &self,
-        table: &IcebergTableRef,
-        snapshot_id: i64,
-        loaded: Option<Arc<iceberg::table::Table>>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        let selected = if let Some(loaded) = loaded {
-            Some(loaded)
-        } else if let Some((catalog, _)) = self.registry.catalog(&table.catalog)? {
-            let ident = iceberg::TableIdent::new(
-                iceberg::NamespaceIdent::new(table.namespace.clone()),
-                table.table.clone(),
-            );
-            Some(Arc::new(catalog.load_table(&ident).await?))
-        } else {
-            None
-        };
-        self.segments_for_bounded_snapshot(table, snapshot_id, selected)
+        self.segments_for_bounded_snapshot(table, snapshot_id, None)
             .await
     }
 

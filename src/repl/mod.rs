@@ -1157,8 +1157,10 @@ async fn handle_input(
     // the query runs; on expiry the task is aborted and its stream dropped.
     let session = ctx.clone();
     let sql = input.to_owned();
-    let mut execution = tokio::spawn(async move {
-        let df = session.sql(&sql).await?;
+    let mut execution = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
+        let df = session
+            .sql_with_options(&sql, rust_olap::bounded_query::read_only_sql_options())
+            .await?;
         let plan = df.create_physical_plan().await?;
         let results = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
         let row_count: usize = results
@@ -1167,14 +1169,18 @@ async fn handle_input(
             .sum();
         datafusion::common::arrow::util::pretty::print_batches(&results)?;
         Ok::<_, anyhow::Error>(row_count)
-    });
-    let row_count = if let Ok(joined) = tokio::time::timeout(query_timeout, &mut execution).await {
-        joined??
-    } else {
-        execution.abort();
-        println!("query timed out after {}s", query_timeout.as_secs());
-        return Ok(false);
-    };
+    }));
+    let row_count =
+        match rust_olap::bounded_query::await_bounded(&mut execution, query_timeout).await {
+            rust_olap::bounded_query::BoundedTask::Completed(Ok(row_count)) => row_count?,
+            rust_olap::bounded_query::BoundedTask::Completed(Err(error)) => {
+                return Err(anyhow::anyhow!("query task failed: {error}"));
+            }
+            rust_olap::bounded_query::BoundedTask::TimedOut => {
+                println!("query timed out after {}s", query_timeout.as_secs());
+                return Ok(false);
+            }
+        };
     println!("{row_count} row(s) in {:.2?}", start.elapsed());
 
     Ok(false)

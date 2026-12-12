@@ -25,6 +25,7 @@ use arrow_flight::{FlightData, FlightEndpoint, FlightInfo, Ticket};
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
+use futures::FutureExt;
 use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use subtle::ConstantTimeEq;
@@ -235,10 +236,14 @@ impl FlightSqlService for FlareFlightSqlService {
         let sql = &query.query;
 
         // Schema discovery is planned on the one session under the same budget.
-        let df = tokio::time::timeout(self.query_timeout, self.ctx.sql(sql))
-            .await
-            .map_err(|_| deadline_status())?
-            .map_err(|error| query_status(&anyhow::Error::new(error)))?;
+        let df = tokio::time::timeout(
+            self.query_timeout,
+            self.ctx
+                .sql_with_options(sql, rust_olap::bounded_query::read_only_sql_options()),
+        )
+        .await
+        .map_err(|_| deadline_status())?
+        .map_err(|error| query_status(&anyhow::Error::new(error)))?;
         let schema = df.schema().inner().clone();
 
         // Encode the SQL directly into the ticket so do_get_statement can
@@ -277,10 +282,14 @@ impl FlightSqlService for FlareFlightSqlService {
         // batches. On expiry or when the client drops the stream, the task is
         // aborted and the DataFusion stream is dropped, cancelling the work.
         let deadline = tokio::time::Instant::now() + self.query_timeout;
-        let df = tokio::time::timeout_at(deadline, self.ctx.sql(&sql))
-            .await
-            .map_err(|_| deadline_status())?
-            .map_err(|error| query_status(&anyhow::Error::new(error)))?;
+        let df = tokio::time::timeout_at(
+            deadline,
+            self.ctx
+                .sql_with_options(&sql, rust_olap::bounded_query::read_only_sql_options()),
+        )
+        .await
+        .map_err(|_| deadline_status())?
+        .map_err(|error| query_status(&anyhow::Error::new(error)))?;
         let schema = df.schema().inner().clone();
         let plan = tokio::time::timeout_at(deadline, df.create_physical_plan())
             .await
@@ -291,14 +300,43 @@ impl FlightSqlService for FlareFlightSqlService {
         let (sender, receiver) = tokio::sync::mpsc::channel::<
             Result<RecordBatch, datafusion::common::DataFusionError>,
         >(2);
-        let producer = tokio::spawn(async move {
+        let producer = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
             let mut batch_stream = batch_stream;
-            while let Some(batch) = batch_stream.next().await {
-                if sender.send(batch).await.is_err() {
-                    break;
+            // `catch_unwind` turns a panicking operator into one error item
+            // instead of a silently truncated success.
+            let outcome = std::panic::AssertUnwindSafe(async {
+                loop {
+                    match tokio::time::timeout_at(deadline, batch_stream.next()).await {
+                        Ok(Some(batch)) => {
+                            match tokio::time::timeout_at(deadline, sender.send(batch)).await {
+                                Ok(Ok(())) => {}
+                                // The client disconnected, or did not read for
+                                // the whole budget: stop the query here.
+                                Ok(Err(_)) | Err(_) => break,
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            let _ = sender
+                                .send(Err(datafusion::common::DataFusionError::Execution(
+                                    QUERY_TIMEOUT_MESSAGE.to_owned(),
+                                )))
+                                .await;
+                            break;
+                        }
+                    }
                 }
+            })
+            .catch_unwind()
+            .await;
+            if outcome.is_err() {
+                let _ = sender
+                    .send(Err(datafusion::common::DataFusionError::Execution(
+                        "query task panicked".to_owned(),
+                    )))
+                    .await;
             }
-        });
+        }));
         let batches = tokio_stream::wrappers::ReceiverStream::new(receiver).map(|batch| {
             batch.map_err(|error| arrow_flight::error::FlightError::ExternalError(Box::new(error)))
         });
@@ -307,18 +345,24 @@ impl FlightSqlService for FlareFlightSqlService {
             .build(batches)
             .map_err(|error| Status::internal(format!("flight encoding error: {error}")));
         let flight_data_stream = futures::stream::unfold(
-            (
-                Box::pin(flight_data_stream),
-                deadline,
-                AbortOnDrop(producer),
-            ),
-            |(mut stream, deadline, producer)| async move {
+            (Box::pin(flight_data_stream), deadline, producer, false),
+            |(mut stream, deadline, producer, finished)| async move {
+                if finished {
+                    return None;
+                }
                 match tokio::time::timeout_at(deadline, stream.next()).await {
-                    Ok(Some(item)) => Some((item, (stream, deadline, producer))),
+                    Ok(Some(Ok(item))) => Some((Ok(item), (stream, deadline, producer, false))),
+                    Ok(Some(Err(status))) if status.message().contains(QUERY_TIMEOUT_MESSAGE) => {
+                        producer.abort();
+                        Some((Err(deadline_status()), (stream, deadline, producer, true)))
+                    }
+                    Ok(Some(Err(status))) => {
+                        Some((Err(status), (stream, deadline, producer, true)))
+                    }
                     Ok(None) => None,
                     Err(_) => {
-                        producer.0.abort();
-                        Some((Err(deadline_status()), (stream, deadline, producer)))
+                        producer.abort();
+                        Some((Err(deadline_status()), (stream, deadline, producer, true)))
                     }
                 }
             },
@@ -1040,17 +1084,10 @@ mod tests {
     }
 }
 
-/// Aborts the producer task when the response stream is dropped, so a client
-/// disconnect stops the query instead of leaving it running unwatched.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// The gRPC deadline mapping production clients already see for a query that
 /// ran past `--query-timeout-secs`.
+const QUERY_TIMEOUT_MESSAGE: &str = "query timed out";
+
 fn deadline_status() -> Status {
     Status::deadline_exceeded("reader lifetime: deadline exceeded")
 }

@@ -38,9 +38,10 @@ use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{
     REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
 };
-use iceberg_datafusion::{
-    IcebergCatalogProvider, IcebergStaticTableProvider, IcebergTableProvider,
-};
+use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
+
+use crate::iceberg_startree::scan_segment::IcebergScanProvider;
+use crate::index_catalog::SnapshotId;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
 use crate::object_storage::ObjectStorageConfig;
@@ -456,18 +457,18 @@ impl SchemaProvider for PinnedIcebergSchemaProvider {
             return Ok(Some(provider));
         }
         let ident = TableIdent::new(self.namespace.clone(), name.to_owned());
+        // One load per statement resolution: the provider serves exactly this
+        // table view for every scan, including a table that is empty now.
         let loaded = self
             .catalog
             .load_table(&ident)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let Some(snapshot) = loaded.metadata().current_snapshot_id() else {
-            // An empty table has no snapshot to pin; its scan returns no rows.
-            return Ok(Some(provider));
-        };
-        let pinned = IcebergStaticTableProvider::try_new_from_table_snapshot(loaded, snapshot)
-            .await
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let pinned = match loaded.metadata().current_snapshot_id() {
+            Some(snapshot) => IcebergScanProvider::new(loaded, SnapshotId(snapshot)),
+            None => IcebergScanProvider::new_empty(loaded),
+        }
+        .map_err(|error| DataFusionError::External(error.into()))?;
         Ok(Some(Arc::new(pinned)))
     }
 }
