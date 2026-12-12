@@ -6,14 +6,18 @@
 //! Dropping the guard aborts the task (a disconnected HTTP or Flight client);
 //! the task drops its future, and so its `DataFusion` stream, at its next yield.
 //!
-//! Entry points accept the same statement kinds the pre-FLA-243 nested session
-//! did: SQL queries only. Base rejected DDL and DML while executing them
-//! against its admission catalog, and its `SET` mutated a session that was
-//! thrown away; this denies all three at planning with a clear message.
+//! Entry points reject DDL and DML at planning. Session statements that base
+//! accepted as a no-op success (`SET`, `RESET`, `BEGIN`, `COMMIT`,
+//! `ROLLBACK`) are planned but never executed on the shared session: they
+//! return an empty success result, so they cannot mutate server state.
 
 use std::time::Duration;
 
+use datafusion::dataframe::DataFrame;
+use datafusion::error::DataFusionError;
 use datafusion::execution::context::SQLOptions;
+use datafusion::logical_expr::{LogicalPlan, Statement};
+use datafusion::prelude::SessionContext;
 use tokio::task::{JoinError, JoinHandle};
 
 /// An abort-on-drop query task. The guard is `Drop`ped when the request future
@@ -73,11 +77,48 @@ pub async fn await_bounded<T>(
         )
 }
 
-/// The SQL statement kinds every entry point accepts: read-only queries only.
+/// The SQL policies every entry point applies: query and session statements
+/// only. `COPY` is a DML plan in `DataFusion` and stays rejected.
 #[must_use]
-pub fn read_only_sql_options() -> SQLOptions {
+pub fn query_sql_options() -> SQLOptions {
     SQLOptions::new()
         .with_allow_ddl(false)
         .with_allow_dml(false)
-        .with_allow_statements(false)
+        .with_allow_statements(true)
+}
+
+/// One planned statement at an entry point.
+#[derive(Debug)]
+pub enum EntryQuery {
+    /// A query plan that may be planned and executed normally.
+    Query(DataFrame),
+    /// A session statement base accepted with no lasting effect. The caller
+    /// returns an empty success result without executing it.
+    NoopStatement,
+}
+
+/// Plan `sql` against the shared session and apply the entry-point policy.
+///
+/// The session statement is classified **before** `execute_logical_plan`, so
+/// `PREPARE`, `EXECUTE` and `DEALLOCATE` (which execute at planning time in
+/// `DataFusion`) can never mutate the shared session either.
+pub async fn plan_entry_query(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<EntryQuery, DataFusionError> {
+    let plan = ctx.state().create_logical_plan(sql).await?;
+    query_sql_options().verify_plan(&plan)?;
+    match plan {
+        LogicalPlan::Statement(
+            Statement::SetVariable(_)
+            | Statement::ResetVariable(_)
+            | Statement::TransactionStart(_)
+            | Statement::TransactionEnd(_),
+        ) => Ok(EntryQuery::NoopStatement),
+        LogicalPlan::Statement(statement) => Err(DataFusionError::Plan(format!(
+            "statement '{}' is not supported by this entry point",
+            statement.name()
+        ))),
+        plan => Ok(EntryQuery::Query(ctx.execute_logical_plan(plan).await?)),
+    }
 }

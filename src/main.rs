@@ -282,8 +282,6 @@ async fn main() -> Result<()> {
     )
     .with_column_cache(Arc::clone(&column_cache))
     .with_metadata_cache(Arc::clone(&parquet_metadata_cache))
-    .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
-    .with_table_providers(Arc::clone(&repl_state.table_provider_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source));
     if let Some(ref s3_config) = object_store_config {

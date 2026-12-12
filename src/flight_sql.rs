@@ -236,15 +236,17 @@ impl FlightSqlService for FlareFlightSqlService {
         let sql = &query.query;
 
         // Schema discovery is planned on the one session under the same budget.
-        let df = tokio::time::timeout(
+        let entry = tokio::time::timeout(
             self.query_timeout,
-            self.ctx
-                .sql_with_options(sql, rust_olap::bounded_query::read_only_sql_options()),
+            rust_olap::bounded_query::plan_entry_query(&self.ctx, sql),
         )
         .await
         .map_err(|_| deadline_status())?
         .map_err(|error| query_status(&anyhow::Error::new(error)))?;
-        let schema = df.schema().inner().clone();
+        let schema = match entry {
+            rust_olap::bounded_query::EntryQuery::NoopStatement => Arc::new(Schema::empty()),
+            rust_olap::bounded_query::EntryQuery::Query(df) => df.schema().inner().clone(),
+        };
 
         // Encode the SQL directly into the ticket so do_get_statement can
         // decode and execute it (stateless — no server-side handle map).
@@ -282,14 +284,22 @@ impl FlightSqlService for FlareFlightSqlService {
         // batches. On expiry or when the client drops the stream, the task is
         // aborted and the DataFusion stream is dropped, cancelling the work.
         let deadline = tokio::time::Instant::now() + self.query_timeout;
-        let df = tokio::time::timeout_at(
+        let entry = tokio::time::timeout_at(
             deadline,
-            self.ctx
-                .sql_with_options(&sql, rust_olap::bounded_query::read_only_sql_options()),
+            rust_olap::bounded_query::plan_entry_query(&self.ctx, &sql),
         )
         .await
         .map_err(|_| deadline_status())?
         .map_err(|error| query_status(&anyhow::Error::new(error)))?;
+        let df = match entry {
+            rust_olap::bounded_query::EntryQuery::NoopStatement => {
+                return Ok(Self::batches_to_flight_stream(
+                    Arc::new(Schema::empty()),
+                    Vec::new(),
+                ));
+            }
+            rust_olap::bounded_query::EntryQuery::Query(df) => df,
+        };
         let schema = df.schema().inner().clone();
         let plan = tokio::time::timeout_at(deadline, df.create_physical_plan())
             .await
@@ -300,43 +310,11 @@ impl FlightSqlService for FlareFlightSqlService {
         let (sender, receiver) = tokio::sync::mpsc::channel::<
             Result<RecordBatch, datafusion::common::DataFusionError>,
         >(2);
-        let producer = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
-            let mut batch_stream = batch_stream;
-            // `catch_unwind` turns a panicking operator into one error item
-            // instead of a silently truncated success.
-            let outcome = std::panic::AssertUnwindSafe(async {
-                loop {
-                    match tokio::time::timeout_at(deadline, batch_stream.next()).await {
-                        Ok(Some(batch)) => {
-                            match tokio::time::timeout_at(deadline, sender.send(batch)).await {
-                                Ok(Ok(())) => {}
-                                // The client disconnected, or did not read for
-                                // the whole budget: stop the query here.
-                                Ok(Err(_)) | Err(_) => break,
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(_) => {
-                            let _ = sender
-                                .send(Err(datafusion::common::DataFusionError::Execution(
-                                    QUERY_TIMEOUT_MESSAGE.to_owned(),
-                                )))
-                                .await;
-                            break;
-                        }
-                    }
-                }
-            })
-            .catch_unwind()
-            .await;
-            if outcome.is_err() {
-                let _ = sender
-                    .send(Err(datafusion::common::DataFusionError::Execution(
-                        "query task panicked".to_owned(),
-                    )))
-                    .await;
-            }
-        }));
+        let producer = rust_olap::bounded_query::QueryTask::new(tokio::spawn(run_flight_producer(
+            batch_stream,
+            sender,
+            deadline,
+        )));
         let batches = tokio_stream::wrappers::ReceiverStream::new(receiver).map(|batch| {
             batch.map_err(|error| arrow_flight::error::FlightError::ExternalError(Box::new(error)))
         });
@@ -346,20 +324,36 @@ impl FlightSqlService for FlareFlightSqlService {
             .map_err(|error| Status::internal(format!("flight encoding error: {error}")));
         let flight_data_stream = futures::stream::unfold(
             (Box::pin(flight_data_stream), deadline, producer, false),
-            |(mut stream, deadline, producer, finished)| async move {
+            |(mut stream, deadline, mut producer, finished)| async move {
                 if finished {
                     return None;
                 }
                 match tokio::time::timeout_at(deadline, stream.next()).await {
                     Ok(Some(Ok(item))) => Some((Ok(item), (stream, deadline, producer, false))),
-                    Ok(Some(Err(status))) if status.message().contains(QUERY_TIMEOUT_MESSAGE) => {
-                        producer.abort();
-                        Some((Err(deadline_status()), (stream, deadline, producer, true)))
-                    }
                     Ok(Some(Err(status))) => {
+                        producer.abort();
                         Some((Err(status), (stream, deadline, producer, true)))
                     }
-                    Ok(None) => None,
+                    Ok(None) => {
+                        // The producer decides the outcome when its channel
+                        // closes. A slow reader that drained buffered batches
+                        // past the budget must still see the deadline, not a
+                        // truncated success.
+                        let status = match producer.handle_mut().await {
+                            Ok(ProducerOutcome::Completed) => None,
+                            Ok(ProducerOutcome::TimedOut) => Some(deadline_status()),
+                            Ok(ProducerOutcome::Failed(error)) => {
+                                Some(producer_failure_status(&error))
+                            }
+                            Ok(ProducerOutcome::Panicked) => {
+                                Some(Status::internal("query task panicked"))
+                            }
+                            Err(error) => {
+                                Some(Status::internal(format!("query task failed: {error}")))
+                            }
+                        };
+                        status.map(|status| (Err(status), (stream, deadline, producer, true)))
+                    }
                     Err(_) => {
                         producer.abort();
                         Some((Err(deadline_status()), (stream, deadline, producer, true)))
@@ -1084,10 +1078,73 @@ mod tests {
     }
 }
 
+/// Stream batches into the consumer channel until completion, client
+/// disconnect, or the deadline. `catch_unwind` turns a panicking operator into
+/// a typed outcome instead of a silently truncated success.
+async fn run_flight_producer(
+    mut batch_stream: datafusion::physical_plan::SendableRecordBatchStream,
+    sender: tokio::sync::mpsc::Sender<Result<RecordBatch, datafusion::common::DataFusionError>>,
+    deadline: tokio::time::Instant,
+) -> ProducerOutcome {
+    let outcome = std::panic::AssertUnwindSafe(async {
+        loop {
+            match tokio::time::timeout_at(deadline, batch_stream.next()).await {
+                Ok(Some(Ok(batch))) => {
+                    match tokio::time::timeout_at(deadline, sender.send(Ok(batch))).await {
+                        Ok(Ok(())) => {}
+                        // The client disconnected.
+                        Ok(Err(_)) => {
+                            drop(batch_stream);
+                            return ProducerOutcome::Completed;
+                        }
+                        // The client did not read for the whole budget. Drop
+                        // the DataFusion stream before returning so its memory
+                        // is released before the consumer is told about the
+                        // timeout.
+                        Err(_) => {
+                            drop(batch_stream);
+                            return ProducerOutcome::TimedOut;
+                        }
+                    }
+                }
+                Ok(Some(Err(error))) => {
+                    drop(batch_stream);
+                    return ProducerOutcome::Failed(error);
+                }
+                Ok(None) => {
+                    drop(batch_stream);
+                    return ProducerOutcome::Completed;
+                }
+                Err(_) => {
+                    drop(batch_stream);
+                    return ProducerOutcome::TimedOut;
+                }
+            }
+        }
+    })
+    .catch_unwind()
+    .await;
+    outcome.unwrap_or(ProducerOutcome::Panicked)
+}
+
+/// How the producer task ended, decided once and reported when the channel
+/// closes. The consumer never infers the outcome from a message's text.
+#[derive(Debug)]
+enum ProducerOutcome {
+    Completed,
+    TimedOut,
+    Failed(datafusion::common::DataFusionError),
+    Panicked,
+}
+
+/// A producer failure keeps the status and message production clients already
+/// see for a `DataFusion` execution error.
+fn producer_failure_status(error: &datafusion::common::DataFusionError) -> Status {
+    Status::internal(format!("External error: {error}"))
+}
+
 /// The gRPC deadline mapping production clients already see for a query that
 /// ran past `--query-timeout-secs`.
-const QUERY_TIMEOUT_MESSAGE: &str = "query timed out";
-
 fn deadline_status() -> Status {
     Status::deadline_exceeded("reader lifetime: deadline exceeded")
 }

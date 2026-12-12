@@ -68,7 +68,7 @@ pub(crate) mod selection_hook {
         state.released = false;
     }
 
-    /// Test-only pause after `select_hybrid_input` captured its snapshot.
+    /// Test-only pause after the statement captured its snapshot.
     pub(crate) fn pause_after_snapshot_capture(table: &str) {
         let mut state = hook().state.lock().unwrap();
         if state.armed_table.as_deref() != Some(table) {
@@ -1562,17 +1562,12 @@ async fn build_group_keys_only(
 /// Converts [`SegmentQueryNode`] logical nodes into [`SegmentQueryExec`]
 /// physical execution plans.
 ///
-/// The planner resolves the table name from the catalog to build the list
-/// of concrete segment implementations. When mutable segments are registered
-/// (via [`Self::with_mutable_segments`]), the planner includes them alongside
-/// Parquet segments so real-time ingested data participates in optimized
-/// aggregation queries.
+/// The planner resolves the table name from the catalog to build the list of
+/// concrete segment implementations from the statement's captured snapshot.
 #[derive(Clone, Debug)]
 pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
-    mutable_segments: Option<MutableSegmentsRegistry>,
-    table_providers: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
     /// In-memory bitmap registry for upsert invalidation bitmaps.
     /// The one validity store.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
@@ -1673,8 +1668,6 @@ impl SegmentQueryPlanner {
         Self {
             catalog,
             data_dir,
-            mutable_segments: None,
-            table_providers: None,
             bitmap_registry: None,
             segment_cache: Arc::new(RwLock::new(HashMap::new())),
             index_cache,
@@ -1728,7 +1721,7 @@ impl SegmentQueryPlanner {
         drop(catalog);
         if snapshot.table_uuid() != Some(table_uuid.as_str()) {
             return Err(DataFusionError::Plan(format!(
-                "native table generation changed before admission (table '{name}')"
+                "native table generation changed before physical planning (table '{name}')"
             )));
         }
         Ok(())
@@ -1739,6 +1732,7 @@ impl SegmentQueryPlanner {
         name: &str,
         snapshot: &Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Result<OwnedQueryInputs> {
+        self.check_same_generation(name, snapshot)?;
         let catalog = self
             .catalog
             .read()
@@ -1746,11 +1740,6 @@ impl SegmentQueryPlanner {
         let table = catalog
             .get_table(name)
             .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
-        if snapshot.table_uuid() != Some(table.table_uuid()) {
-            return Err(DataFusionError::Plan(format!(
-                "native table generation changed before admission (table '{name}')"
-            )));
-        }
         let inputs = OwnedQueryInputs {
             schema: Arc::clone(table.schema()),
             star_tree: table.star_tree_config().cloned(),
@@ -1762,68 +1751,6 @@ impl SegmentQueryPlanner {
         };
         drop(catalog);
         Ok(inputs)
-    }
-
-    /// A fixed snapshot for a table that has no live writer: the catalog's
-    /// segment list, the registry's validity generation and any registered
-    /// mutable sources, read once.
-    #[cfg(test)]
-    fn snapshot_from_catalog(
-        &self,
-        name: &str,
-    ) -> Result<Arc<crate::table_snapshot::TableSnapshot>> {
-        // Membership and validity only: this reader never scans the sealed
-        // handles, so no segment is constructed.
-        let snapshot = crate::table_snapshot::TableSnapshot::capture_catalog(
-            &crate::table_snapshot::SnapshotCatalog {
-                catalog: &self.catalog,
-                bitmaps: self.bitmap_registry.as_ref(),
-                table_name: name,
-                star_tree_cache: &self.index_cache,
-                inverted_cache: self.inverted_cache.as_ref(),
-                bloom_cache: self.bloom_cache.as_ref(),
-                range_cache: self.range_cache.as_ref(),
-                metadata_cache: &self.metadata_cache,
-                object_store: self.object_store_config.as_ref(),
-            },
-        )
-        .map(crate::table_snapshot::CatalogCapture::into_metadata_snapshot)
-        .map_err(|error| DataFusionError::External(error.into()))?;
-        let sources = self.mutable_query_sources(name)?;
-        let mut views = Vec::with_capacity(sources.len());
-        for segment in &sources {
-            views.push(crate::table_snapshot::MutableSegmentView::new(
-                Arc::clone(segment),
-                segment.num_rows(),
-                segment
-                    .validity_snapshot()
-                    .map_err(|error| DataFusionError::External(error.into()))?,
-            ));
-        }
-        Ok(Arc::new(snapshot.with_mutable(Arc::from(views))))
-    }
-
-    #[cfg(test)]
-    async fn select_hybrid_input(&self, name: &str) -> Result<HybridSelection> {
-        let provider = self.table_providers.as_ref().and_then(|registry| {
-            crate::ingestion::mutable_table_provider::get_table_provider(registry, name)
-        });
-        // One native snapshot: the sealed set is exactly what the provider has
-        // published, and the hot rows are the rows visible at that publication.
-        let snapshot = match &provider {
-            Some(provider) => provider
-                .snapshot()
-                .map_err(|error| DataFusionError::External(error.into()))?,
-            None => self.snapshot_from_catalog(name)?,
-        };
-        #[cfg(test)]
-        selection_hook::pause_after_snapshot_capture(name);
-        let (cold, local) = self.hybrid_split(name, Arc::clone(&snapshot)).await?;
-        Ok(HybridSelection {
-            snapshot,
-            cold,
-            local,
-        })
     }
 
     /// Split one captured snapshot's sealed segments into the Iceberg cold tier
@@ -1856,27 +1783,6 @@ impl SegmentQueryPlanner {
         Ok(self
             .owned_hybrid_split(name, snapshot.sealed_metadata().to_vec(), committed)
             .await)
-    }
-
-    #[cfg(test)]
-    fn mutable_query_sources(&self, name: &str) -> Result<Vec<Arc<MutableSegment>>> {
-        let Some(registry) = &self.mutable_segments else {
-            return Ok(Vec::new());
-        };
-        let registry = registry.read().map_err(|error| {
-            DataFusionError::Execution(format!("mutable registry poisoned: {error}"))
-        })?;
-        registry.get(name).map_or_else(
-            || Ok(Vec::new()),
-            |segments| {
-                segments
-                    .read()
-                    .map(|segments| segments.clone())
-                    .map_err(|error| {
-                        DataFusionError::Execution(format!("mutable list poisoned: {error}"))
-                    })
-            },
-        )
     }
 
     fn capture_local_query_input(
@@ -1986,7 +1892,13 @@ impl SegmentQueryPlanner {
             namespace: self.iceberg_sink.namespace().to_url_string(),
             table: table_name.to_owned(),
         };
-        match source.segments_for_snapshot(&owned_ref, snapshot_id).await {
+        // Pin the cold segment's raw-scan fallback to the very table the owned
+        // capture resolved; a second load could bind a different generation.
+        let loaded = Arc::new(captured.table().clone());
+        match source
+            .segments_for_snapshot(&owned_ref, snapshot_id, Some(loaded))
+            .await
+        {
             Ok(cold) if !cold.is_empty() => {
                 let tail = crate::iceberg_sink::local_tail_segments(&segment_metas, &committed_ids)
                     .into_iter()
@@ -2108,26 +2020,6 @@ impl SegmentQueryPlanner {
         config: std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
     ) -> Self {
         self.object_store_config = Some(config);
-        self
-    }
-
-    /// Use the storage providers' published table snapshots during capture.
-    #[must_use]
-    pub fn with_table_providers(
-        mut self,
-        providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
-    ) -> Self {
-        self.table_providers = Some(providers);
-        self
-    }
-
-    /// Attach a mutable segments registry so the planner can include
-    /// in-flight streaming data in query results.
-    ///
-    /// The registry maps table names to their active mutable segments.
-    #[must_use]
-    pub fn with_mutable_segments(mut self, mutable_segments: MutableSegmentsRegistry) -> Self {
-        self.mutable_segments = Some(mutable_segments);
         self
     }
 
@@ -2473,17 +2365,7 @@ mod tests {
 
     use super::*;
 
-    /// Preserve a typed capacity refusal while allowing transient ledger
-    /// contention to take a bounded fresh-capture path.
-    fn capture_admission_error(error: anyhow::Error) -> DataFusionError {
-        if let Some(capacity) = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<crate::memory_budget::CapacityError>())
-        {
-            return DataFusionError::External(Box::new(*capacity));
-        }
-        DataFusionError::External(error.into_boxed_dyn_error())
-    }
+    use crate::memory_budget::capture_test_admission_error as capture_admission_error;
 
     /// Whether the error is the memory ledger's transient `Contended` refusal.
     fn is_contended_admission_error(error: &anyhow::Error) -> bool {
@@ -3391,6 +3273,31 @@ mod tests {
         )
     }
 
+    /// One catalog capture built through the production snapshot API.
+    pub(super) fn captured_snapshot(
+        planner: &SegmentQueryPlanner,
+        name: &str,
+    ) -> Arc<crate::table_snapshot::TableSnapshot> {
+        let star_tree_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
+        Arc::new(
+            crate::table_snapshot::TableSnapshot::capture_catalog(
+                &crate::table_snapshot::SnapshotCatalog {
+                    catalog: &planner.catalog,
+                    bitmaps: planner.bitmap_registry.as_ref(),
+                    table_name: name,
+                    star_tree_cache: &star_tree_cache,
+                    inverted_cache: None,
+                    bloom_cache: None,
+                    range_cache: None,
+                    metadata_cache: &planner.metadata_cache,
+                    object_store: None,
+                },
+            )
+            .unwrap()
+            .into_metadata_snapshot(),
+        )
+    }
+
     fn seg_meta(id: &str) -> crate::catalog::SegmentMetadata {
         crate::catalog::SegmentMetadata {
             id: id.to_owned(),
@@ -3496,7 +3403,7 @@ mod tests {
                 .unwrap();
             catalog.add_segment("events", old.clone()).unwrap();
         }
-        let snapshot = planner.snapshot_from_catalog("events").unwrap();
+        let snapshot = super::tests::captured_snapshot(&planner, "events");
         assert_eq!(snapshot.sealed_metadata(), std::slice::from_ref(&old));
         // A publication after the capture cannot change what this reader plans,
         // and a fresh capture sees it.
@@ -3507,7 +3414,7 @@ mod tests {
             .add_segment("events", seg_meta("cold_new"))
             .unwrap();
         assert_eq!(snapshot.sealed_metadata(), std::slice::from_ref(&old));
-        let fresh = planner.snapshot_from_catalog("events").unwrap();
+        let fresh = captured_snapshot(&planner, "events");
         assert_eq!(fresh.sealed_metadata().len(), 2);
     }
 
@@ -4191,10 +4098,6 @@ mod mutable_gap_regression {
                 0,
             ),
         );
-        let list = Arc::new(RwLock::new(vec![Arc::clone(&hot)]));
-        let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
-            std::collections::HashMap::from([("events".to_owned(), list)]),
-        ));
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
         let planner = SegmentQueryPlanner::new(
             Arc::clone(&catalog),
@@ -4205,7 +4108,6 @@ mod mutable_gap_regression {
             None,
             Arc::clone(&sink),
         )
-        .with_mutable_segments(mutable_registry)
         .with_bitmap_registry(Arc::clone(&bitmaps));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
@@ -4323,13 +4225,6 @@ mod mutable_gap_regression {
         provider
             .refresh_from_catalog(&catalog, "gap_non_admitted")
             .unwrap();
-        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
-        crate::ingestion::mutable_table_provider::register_table_provider(
-            &providers,
-            "gap_non_admitted",
-            Arc::clone(&provider),
-        )
-        .unwrap();
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
         let planner = SegmentQueryPlanner::new(
             Arc::clone(&catalog),
@@ -4340,7 +4235,6 @@ mod mutable_gap_regression {
             None,
             Arc::clone(&sink),
         )
-        .with_table_providers(providers)
         .with_bitmap_registry(Arc::clone(&bitmaps));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
@@ -4488,13 +4382,6 @@ mod mutable_gap_regression {
             .unwrap(),
         );
         provider.refresh_from_catalog(&catalog, "events").unwrap();
-        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
-        crate::ingestion::mutable_table_provider::register_table_provider(
-            &providers,
-            "events",
-            Arc::clone(&provider),
-        )
-        .unwrap();
         // Commit the hot row to Iceberg but do not publish it to the snapshot.
         let meta_b = crate::test_utils::seal_plain(
             &sink,
@@ -4528,16 +4415,16 @@ mod mutable_gap_regression {
             None,
             Arc::clone(&sink),
         )
-        .with_table_providers(providers)
         .with_iceberg_segment_source(source);
-        let selection = planner.select_hybrid_input("events").await.unwrap();
+        let snapshot = super::tests::captured_snapshot(&planner, "events");
+        let (cold, local) = planner.hybrid_split("events", snapshot).await.unwrap();
         assert!(
-            selection.cold.is_empty(),
+            cold.is_empty(),
             "a segment committed before the snapshot published it must not be served cold"
         );
-        assert_eq!(selection.local.len(), 1);
-        assert_eq!(selection.local[0].id, meta_a.id);
-        assert_ne!(selection.local[0].id, meta_b.id);
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].id, meta_a.id);
+        assert_ne!(local[0].id, meta_b.id);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4652,7 +4539,6 @@ mod mutable_gap_regression {
             None,
             Arc::clone(&sink),
         )
-        .with_table_providers(providers)
         .with_bitmap_registry(Arc::clone(&bitmaps));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
@@ -4832,11 +4718,15 @@ mod mutable_gap_regression {
             Arc::clone(&sink),
         )
         .with_iceberg_segment_source(source);
-        let selection = planner.select_hybrid_input("admitted_gap").await.unwrap();
+        let snapshot = super::tests::captured_snapshot(&planner, "admitted_gap");
+        let (cold, local) = planner
+            .hybrid_split("admitted_gap", snapshot)
+            .await
+            .unwrap();
         assert!(
-            selection.cold.is_empty(),
+            cold.is_empty(),
             "a committed but unpublished segment must not be served cold"
         );
-        assert!(selection.local.is_empty());
+        assert!(local.is_empty());
     }
 }

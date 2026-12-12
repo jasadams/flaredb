@@ -129,6 +129,13 @@ pub struct CommittedUpsertState {
 }
 
 impl CommittedSnapshot {
+    /// The loaded Iceberg table this capture resolved. A cold reader pins its
+    /// scan (and any raw-count proof) to this same table generation.
+    #[must_use]
+    pub const fn table(&self) -> &Table {
+        &self.table
+    }
+
     /// Read PK columns in the captured file's physical row order. No reader lock
     /// may be held while this storage I/O runs.
     ///

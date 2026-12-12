@@ -677,10 +677,15 @@ async fn query_sql(
 
 async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse, QueryError> {
     let t_parse = Instant::now();
-    let df = ctx
-        .sql_with_options(sql, rust_olap::bounded_query::read_only_sql_options())
+    let df = match rust_olap::bounded_query::plan_entry_query(ctx, sql)
         .await
-        .map_err(QueryError::Planning)?;
+        .map_err(QueryError::Planning)?
+    {
+        rust_olap::bounded_query::EntryQuery::NoopStatement => {
+            return Ok(record_batches_to_response(&[]));
+        }
+        rust_olap::bounded_query::EntryQuery::Query(df) => df,
+    };
     let sql_parse_us = t_parse.elapsed().as_micros();
 
     let t_physical = Instant::now();

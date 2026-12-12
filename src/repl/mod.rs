@@ -1158,9 +1158,12 @@ async fn handle_input(
     let session = ctx.clone();
     let sql = input.to_owned();
     let mut execution = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
-        let df = session
-            .sql_with_options(&sql, rust_olap::bounded_query::read_only_sql_options())
-            .await?;
+        let df = match rust_olap::bounded_query::plan_entry_query(&session, &sql).await? {
+            rust_olap::bounded_query::EntryQuery::NoopStatement => {
+                return Ok::<_, anyhow::Error>(0);
+            }
+            rust_olap::bounded_query::EntryQuery::Query(df) => df,
+        };
         let plan = df.create_physical_plan().await?;
         let results = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
         let row_count: usize = results

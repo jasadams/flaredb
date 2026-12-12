@@ -772,20 +772,25 @@ impl OwnedBytes {
     }
 }
 
+/// Preserve a typed capacity refusal as a `DataFusionError` in tests.
+#[cfg(test)]
+pub(crate) fn capture_test_admission_error(
+    error: anyhow::Error,
+) -> datafusion::common::DataFusionError {
+    if let Some(capacity) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CapacityError>())
+    {
+        return datafusion::common::DataFusionError::External(Box::new(*capacity));
+    }
+    datafusion::common::DataFusionError::External(error.into_boxed_dyn_error())
+}
+
 #[cfg(test)]
 mod tests {
-    /// Preserve a typed capacity refusal as a `DataFusionError`.
-    fn capture_admission_error(error: anyhow::Error) -> datafusion::common::DataFusionError {
-        if let Some(capacity) = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<CapacityError>())
-        {
-            return datafusion::common::DataFusionError::External(Box::new(*capacity));
-        }
-        datafusion::common::DataFusionError::External(error.into_boxed_dyn_error())
-    }
-
     use super::*;
+
+    use super::capture_test_admission_error as capture_admission_error;
     use crate::memory_config::{
         DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
         ValueSources, resolve_profile,

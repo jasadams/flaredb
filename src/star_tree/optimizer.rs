@@ -966,8 +966,6 @@ enum ConfigLookup {
     /// (upsert/inverted COUNT(*)).
     NonStarTree { is_upsert: bool },
     /// No applicable config; do not rewrite — the normal scan path serves it.
-    /// There is no foreign star-tree rewrite: every foreign table resolves to
-    /// our pinned `IcebergScanProvider`, and its guard above returns this.
     None,
 }
 
@@ -1034,13 +1032,6 @@ impl StarTreeOptimizer {
     /// consulting the owned catalog first and the foreign Iceberg registry on a
     /// miss (SEAM 1).
     fn resolve_star_tree_config(&self, table_scan: &TableScan) -> Result<ConfigLookup> {
-        if let Ok(provider) = datafusion::datasource::source_as_provider(&table_scan.source)
-            && provider
-                .downcast_ref::<crate::iceberg_startree::scan_segment::IcebergScanProvider>()
-                .is_some()
-        {
-            return Ok(ConfigLookup::None);
-        }
         let table_name = table_scan.table_name.table();
         let catalog = self.catalog.read().map_err(|_| {
             DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
@@ -1109,6 +1100,20 @@ impl StarTreeOptimizer {
             );
             return Ok(None);
         };
+        // Foreign tables resolve to our pinned `IcebergScanProvider`. Their
+        // star-tree rewrite stays OFF until the owner decides on it; this guard
+        // is the one that decides, ahead of the captured-provider requirement.
+        if datafusion::datasource::source_as_provider(&table_scan.source).is_ok_and(|provider| {
+            provider
+                .downcast_ref::<crate::iceberg_startree::scan_segment::IcebergScanProvider>()
+                .is_some()
+        }) {
+            tracing::debug!(
+                table = %table_scan.table_name,
+                "star-tree skip: foreign scan (rewrite off pending owner decision)"
+            );
+            return Ok(None);
+        }
         // The view resolution captured for this statement, shared by the
         // provider scan and this node's physical planning. A scan without a
         // captured provider keeps DataFusion's own plan.

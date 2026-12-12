@@ -145,20 +145,11 @@ async fn freeze_live_provider(
                         anyhow::anyhow!("live table provider changed type during capture")
                     })?;
                 let snapshot = mutable.snapshot()?;
-                // A committed upsert segment without a validity bitmap would
-                // read every superseded row as live. Refuse the capture.
-                if upsert && !snapshot.sealed_metadata().is_empty() {
-                    let generation = snapshot.validity().ok_or_else(|| {
-                        anyhow::anyhow!("committed upsert table has no validity generation")
-                    })?;
-                    for segment in snapshot.sealed_metadata() {
-                        anyhow::ensure!(
-                            generation.segment(&segment.id).is_some(),
-                            "committed native segment '{}' has missing validity",
-                            segment.id
-                        );
-                    }
-                }
+                crate::table_snapshot::ensure_upsert_validity(
+                    upsert,
+                    snapshot.sealed_metadata(),
+                    snapshot.validity(),
+                )?;
                 let immutable = snapshot.sealed_table(mutable.schema(), metadata_cache);
                 let hot = snapshot.materialize_mutable(None)?;
                 let inner = mutable.admit_with_immutable(Arc::new(immutable), hot)?;
@@ -306,11 +297,7 @@ impl SchemaProvider for OlapSchema {
                 .is_some()
             {
                 let upsert = self
-                    .catalog
-                    .read()
-                    .map_err(|error| {
-                        DataFusionError::Internal(format!("catalog lock poisoned: {error}"))
-                    })?
+                    .read_catalog()?
                     .get_table(name)
                     .is_some_and(|table| table.upsert_config().is_some());
                 let captured = freeze_live_provider(
@@ -321,41 +308,7 @@ impl SchemaProvider for OlapSchema {
                 .await?;
                 return Ok(Some(Arc::new(captured)));
             }
-            // A non-mutable explicit provider still resolves through the
-            // catalog: the statement's one capture is the same sealed/validity
-            // view the extension planner uses. A provider the catalog does not
-            // know is returned unchanged (it can only be scanned).
-            let known = self
-                .catalog
-                .read()
-                .map_err(|error| {
-                    DataFusionError::Internal(format!("catalog lock poisoned: {error}"))
-                })?
-                .get_table(name)
-                .is_some();
-            if !known {
-                return Ok(Some(provider));
-            }
-            let star_tree_cache = Arc::new(StarTreeIndexCache::new(0));
-            let snapshot = crate::table_snapshot::TableSnapshot::capture_catalog(
-                &crate::table_snapshot::SnapshotCatalog {
-                    catalog: &self.catalog,
-                    bitmaps: self.bitmap_registry.as_ref(),
-                    table_name: name,
-                    star_tree_cache: &star_tree_cache,
-                    inverted_cache: Some(&self.inverted_cache),
-                    bloom_cache: Some(&self.bloom_cache),
-                    range_cache: self.range_cache.as_ref(),
-                    metadata_cache: &self.parquet_metadata_cache,
-                    object_store: self.object_store_config.as_ref(),
-                },
-            )
-            .map(crate::table_snapshot::CatalogCapture::into_metadata_snapshot)
-            .map_err(|error| DataFusionError::External(error.into()))?;
-            return Ok(Some(Arc::new(CapturedProvider::new(
-                provider,
-                Arc::new(snapshot),
-            ))));
+            return Ok(Some(provider));
         }
 
         let storage = Self {
@@ -423,19 +376,26 @@ impl SchemaProvider for OlapSchema {
 // ---------------------------------------------------------------------------
 
 impl OlapSchema {
+    /// One poisoned-lock mapping for every query-side catalog read.
+    fn read_catalog(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, crate::catalog::Catalog>, DataFusionError> {
+        self.catalog
+            .read()
+            .map_err(|error| DataFusionError::Internal(format!("catalog lock poisoned: {error}")))
+    }
+
     fn build_native_table(
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
-        {
-            let catalog = self
-                .catalog
-                .read()
-                .map_err(|e| DataFusionError::Internal(format!("catalog lock poisoned: {e}")))?;
-            if catalog.get_table(name).is_none() {
-                return Ok(None);
+        let upsert = {
+            let catalog = self.read_catalog()?;
+            match catalog.get_table(name) {
+                None => return Ok(None),
+                Some(table) => table.upsert_config().is_some(),
             }
-        }
+        };
         // Star-tree is not used via the SegmentTable path (the optimizer handles
         // it), so pass a zero-budget dummy cache.
         let star_tree_cache = Arc::new(StarTreeIndexCache::new(0));
@@ -458,6 +418,14 @@ impl OlapSchema {
             DataFusionError::Internal(format!("native table capture failed: {error:#}"))
         })?;
         let snapshot = Arc::new(capture.into_snapshot());
+        crate::table_snapshot::ensure_upsert_validity(
+            upsert,
+            snapshot.sealed_metadata(),
+            snapshot.validity(),
+        )
+        .map_err(|error| {
+            DataFusionError::Internal(format!("native table capture failed: {error:#}"))
+        })?;
         let provider = snapshot.sealed_table(
             Arc::clone(snapshot.schema()),
             Arc::clone(&self.parquet_metadata_cache),
@@ -649,44 +617,6 @@ mod tests {
         assert!(
             error.to_string().contains("validity"),
             "names the missing validity, got: {error}"
-        );
-    }
-
-    /// A non-mutable override that the catalog knows still resolves through a
-    /// captured provider: its statement sees one sealed/validity view, exactly
-    /// like the catalog-backed path. An override the catalog does not know is
-    /// returned unchanged (there is nothing to capture or rewrite).
-    #[tokio::test]
-    async fn a_non_mutable_override_resolves_with_the_statement_capture() {
-        let tmp = TempDir::new().unwrap();
-        let mut catalog = Catalog::new(tmp.path());
-        catalog.create_table("items", test_schema()).unwrap();
-        let schema = OlapSchema::new(
-            Arc::new(RwLock::new(catalog)),
-            test_inverted_cache(),
-            test_bloom_cache(),
-            None,
-            no_cache(),
-        );
-        let known = Arc::new(
-            datafusion::datasource::MemTable::try_new(test_schema(), vec![vec![]]).unwrap(),
-        );
-        schema
-            .register_table("items".into(), Arc::clone(&known) as Arc<dyn TableProvider>)
-            .unwrap();
-        let resolved = schema.table("items").await.unwrap().unwrap();
-        assert!(
-            resolved.downcast_ref::<CapturedProvider>().is_some(),
-            "a catalog-backed override must carry its statement capture"
-        );
-
-        schema
-            .register_table("view_only".into(), known as Arc<dyn TableProvider>)
-            .unwrap();
-        let resolved = schema.table("view_only").await.unwrap().unwrap();
-        assert!(
-            resolved.downcast_ref::<CapturedProvider>().is_none(),
-            "an unknown override stays a plain scan"
         );
     }
 

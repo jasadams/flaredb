@@ -222,6 +222,30 @@ impl std::fmt::Debug for SnapshotCatalog<'_> {
     }
 }
 
+/// Refuse a query-side capture of a committed upsert generation whose segments
+/// have no validity bitmap: without it every superseded row would read as live.
+///
+/// This is a query gate, not a publication gate. Writers may legitimately pass
+/// through states this refuses; only serving them is unsafe.
+pub(crate) fn ensure_upsert_validity(
+    upsert: bool,
+    sealed: &[crate::catalog::SegmentMetadata],
+    validity: Option<&crate::bitmap_registry::TableValidity>,
+) -> anyhow::Result<()> {
+    if !upsert || sealed.is_empty() {
+        return Ok(());
+    }
+    let generation = validity.context("committed upsert table has no validity generation")?;
+    for segment in sealed {
+        anyhow::ensure!(
+            generation.segment(&segment.id).is_some(),
+            "committed native segment '{}' has missing validity",
+            segment.id
+        );
+    }
+    Ok(())
+}
+
 /// A cheap reader-side capture of one table's sealed membership.
 ///
 /// Everything here is a clone of catalog state (metadata, schema, reader
@@ -359,20 +383,6 @@ impl TableSnapshot {
                 .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
                 .map(Arc::new);
         let sealed_metadata = table.segments().to_vec();
-        // A committed upsert segment without a validity bitmap would read every
-        // superseded row as live. Refuse the capture (FLA-239 correctness guard).
-        if table.upsert_config().is_some() && !sealed_metadata.is_empty() {
-            let generation = validity
-                .as_ref()
-                .context("committed upsert table has no validity generation")?;
-            for segment in &sealed_metadata {
-                anyhow::ensure!(
-                    generation.segment(&segment.id).is_some(),
-                    "committed native segment '{}' has missing validity",
-                    segment.id
-                );
-            }
-        }
         let capture = CatalogCapture {
             table_name: input.table_name.to_owned(),
             table_uuid: Some(table.table_uuid().to_owned()),

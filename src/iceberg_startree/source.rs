@@ -131,13 +131,18 @@ impl IcebergSegmentSource {
             .await
     }
 
-    /// Resolve segments for one known snapshot without a fallback scan provider.
+    /// Resolve segments for one known snapshot.
+    ///
+    /// `loaded` pins the raw-scan fallback to the same table generation as the
+    /// caller's capture; pass it whenever the snapshot did not come from a
+    /// second catalog load.
     pub async fn segments_for_snapshot(
         &self,
         table: &IcebergTableRef,
         snapshot_id: i64,
+        loaded: Option<Arc<iceberg::table::Table>>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        self.segments_for_bounded_snapshot(table, snapshot_id, None)
+        self.segments_for_bounded_snapshot(table, snapshot_id, loaded)
             .await
     }
 
