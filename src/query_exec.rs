@@ -1341,7 +1341,7 @@ async fn execute_scan_query(
         .any(|a| a.function == AggFunction::DistinctCountHll);
     df = filter_scan_dataframe(df, request)?;
 
-    // Both branches execute this one lease/visibility-backed storage plan.
+    // Both branches execute this one visibility-backed storage plan.
     if has_hll {
         let mut columns = request.group_by.clone();
         for aggregate in &request.aggregates {
@@ -3825,10 +3825,10 @@ mod tests {
         let data_dir = tmp.path().to_path_buf();
         let (_sink_dir, planner) = planner_at(data_dir);
 
-        // No tables/events/<seg>/startree.idx on disk (no local segment dirs).
+        // No recorded tables/events/<seg>/star-tree on disk (no local segment dirs).
         assert!(
             !planner.has_local_star_tree("events", &[seg_meta("events__p0__o100")]),
-            "absent startree.idx must return false (keep the cold-scan fallback)"
+            "absent recorded star-tree must return false (keep the cold-scan fallback)"
         );
     }
 
@@ -4140,7 +4140,7 @@ mod tests {
             dir,
             &[batch],
             &["id".to_owned()],
-            crate::inverted_index::INVERTED_INDEX_FILENAME,
+            &crate::index_state::SidecarKind::Inverted.file_name(None, 1),
         )
         .unwrap();
     }
@@ -4155,23 +4155,39 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
         write_inverted_count_fixture(&directory, Arc::clone(&schema), vec!["b", "a", "b", "a"]);
         let inverted = Arc::new(crate::index_cache::InvertedIndexCache::new(1 << 20));
+        let indexes = crate::index_state::SegmentIndexes {
+            inverted: Some(crate::index_state::IndexState::built_now(
+                "inverted".to_owned(),
+                None,
+                1,
+                vec![crate::index_state::SidecarKind::Inverted.file_name(None, 1)],
+            )),
+            ..Default::default()
+        };
         let make = |rows, validity| {
-            Arc::new(ParquetSegment::with_index_cache_and_location(
-                directory.clone(),
-                Arc::clone(&schema),
-                None,
-                Some(Arc::new(validity)),
-                rows,
-                Arc::new(StarTreeIndexCache::new(1 << 20)),
-                Some(Arc::clone(&inverted)),
-                None,
-                None,
-                directory
-                    .join("data.parquet")
-                    .to_string_lossy()
-                    .into_owned(),
-                std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
-            ))
+            Arc::new(
+                ParquetSegment::with_index_cache_and_location(
+                    directory.clone(),
+                    Arc::clone(&schema),
+                    None,
+                    Some(Arc::new(validity)),
+                    rows,
+                    Arc::new(StarTreeIndexCache::new(1 << 20)),
+                    Some(Arc::clone(&inverted)),
+                    None,
+                    None,
+                    directory
+                        .join("data.parquet")
+                        .to_string_lossy()
+                        .into_owned(),
+                    std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
+                )
+                .with_index_catalog(
+                    Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
+                    "",
+                    indexes.clone(),
+                ),
+            )
         };
         let request = AggregationRequest {
             group_by: vec![],

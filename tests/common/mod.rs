@@ -1492,25 +1492,6 @@ pub fn sealed_segment(
     )
 }
 
-/// The sidecar path `indexes.json` records for `kind` in a sealed segment.
-pub fn recorded_index_path(
-    data_dir: &Path,
-    table: &str,
-    meta: &rust_olap::catalog::SegmentMetadata,
-    kind: rust_olap::index_state::SidecarKind,
-    column: Option<&str>,
-) -> std::path::PathBuf {
-    let state = meta
-        .indexes
-        .get(kind)
-        .expect("the fixture records this index kind");
-    data_dir
-        .join("tables")
-        .join(table)
-        .join(&meta.id)
-        .join(kind.file_name(column, state.generation))
-}
-
 /// The indexes a sealed fixture table is configured with. They are set on the
 /// catalog table and built by the seal.
 #[derive(Default, Clone)]

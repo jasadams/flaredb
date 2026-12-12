@@ -230,6 +230,8 @@ struct TargetSegment {
     num_row_groups: usize,
     /// On-disk size of the written `data.parquet` (the catalog `size_bytes`).
     parquet_size: u64,
+    /// The segment's recorded index files.
+    indexes: rust_olap::index_state::SegmentIndexes,
 }
 
 /// Write `data.parquet` into `seg_dir` with 60 rows across multiple row groups
@@ -305,19 +307,27 @@ fn build_target_segment_with_inverted_index(seg_dir: &Path) -> TargetSegment {
     // files are always local — this is how the match bitmap is obtained, for
     // both local and S3 segments.
     let inv_columns = vec!["city".to_owned()];
-    rust_olap::inverted_index::build_and_write(
-        seg_dir,
-        &[batch],
-        &inv_columns,
-        rust_olap::inverted_index::INVERTED_INDEX_FILENAME,
-    )
-    .expect("build inverted index");
+    let sidecar = rust_olap::index_state::SidecarKind::Inverted;
+    let generation = 1;
+    let filename = sidecar.file_name(None, generation);
+    rust_olap::inverted_index::build_and_write(seg_dir, &[batch], &inv_columns, &filename)
+        .expect("build inverted index");
+    let indexes = rust_olap::index_state::SegmentIndexes {
+        inverted: Some(rust_olap::index_state::IndexState::built_now(
+            rust_olap::catalog::compute_inverted_index_hash(&inv_columns),
+            None,
+            generation,
+            vec![filename],
+        )),
+        ..Default::default()
+    };
 
     TargetSegment {
         schema,
         num_rows,
         num_row_groups,
         parquet_size,
+        indexes,
     }
 }
 
@@ -616,17 +626,25 @@ async fn inverted_index_row_group_pruning() {
         num_rows,
         num_row_groups,
         parquet_size: _,
+        indexes,
     } = build_target_segment_with_inverted_index(&seg_dir);
 
     // Create SegmentTable and query for TARGET.
-    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
-        seg_dir.clone(),
-        seg_dir.join("data.parquet").to_string_lossy().into_owned(),
-        Arc::clone(&schema),
-        None,
-        None,
-        num_rows,
-    ))];
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(
+        ParquetSegment::new(
+            seg_dir.clone(),
+            seg_dir.join("data.parquet").to_string_lossy().into_owned(),
+            Arc::clone(&schema),
+            None,
+            None,
+            num_rows,
+        )
+        .with_index_catalog(
+            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            "",
+            indexes.clone(),
+        ),
+    )];
     let segment_table = SegmentTable::new(
         schema,
         segments,
@@ -718,6 +736,7 @@ async fn inverted_index_row_group_pruning_s3() {
         num_rows,
         num_row_groups,
         parquet_size,
+        indexes,
     } = build_target_segment_with_inverted_index(&seg_dir);
     let parquet_path = seg_dir.join("data.parquet");
 
@@ -754,7 +773,12 @@ async fn inverted_index_row_group_pruning_s3() {
         s3_url.clone(),
         parquet_size,
     )
-    .with_object_store_config(Arc::clone(&config));
+    .with_object_store_config(Arc::clone(&config))
+    .with_index_catalog(
+        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        "",
+        indexes.clone(),
+    );
 
     // Sanity: the segment must report the s3 URL so build_group_scan_config sees
     // is_local == false. (parquet_path is exercised indirectly via scan below.)

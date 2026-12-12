@@ -2639,6 +2639,53 @@ mod tests {
         assert_eq!(&record.indexes, indexes);
     }
 
+    /// Clearing a kind keeps the generations it consumed, so a later build of
+    /// that same kind never reuses a file name.
+    #[test]
+    fn clearing_a_kind_keeps_its_generation_high_water() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = catalog_with_segment(&directory);
+        catalog
+            .advance_segment_index_generation("events", "seg-1", SidecarKind::StarTree, 4)
+            .unwrap();
+        catalog
+            .set_segment_index(
+                "events",
+                "seg-1",
+                SidecarKind::StarTree,
+                Some(IndexState::built_now(
+                    "s".to_owned(),
+                    None,
+                    4,
+                    vec![SidecarKind::StarTree.file_name(None, 4)],
+                )),
+            )
+            .unwrap();
+        catalog
+            .set_segment_index("events", "seg-1", SidecarKind::StarTree, None)
+            .unwrap();
+
+        let indexes = catalog.get_table("events").unwrap().segments()[0]
+            .indexes
+            .clone();
+        assert_eq!(indexes.config_hash(SidecarKind::StarTree), None);
+        assert_eq!(indexes.high_water.get(SidecarKind::StarTree), 4);
+        assert_eq!(
+            crate::index_state::next_generation(
+                &directory.path().join("tables/events/seg-1"),
+                SidecarKind::StarTree,
+                &indexes,
+            )
+            .unwrap(),
+            5,
+            "a delete followed by a build never reuses generation 4"
+        );
+        let record = IndexRecord::read(&directory.path().join("tables/events/seg-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&record.indexes, &indexes);
+    }
+
     #[test]
     fn set_segment_index_for_a_missing_table_or_segment_errors_and_writes_nothing() {
         let directory = tempfile::tempdir().unwrap();

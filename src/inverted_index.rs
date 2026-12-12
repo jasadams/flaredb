@@ -22,9 +22,6 @@ use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
 use roaring::RoaringBitmap;
 
-/// File name for the inverted index within a segment directory.
-pub const INVERTED_INDEX_FILENAME: &str = "inverted.idx";
-
 /// Magic bytes identifying a `FlareDB` inverted index file, plus a format version byte.
 const MAGIC: &[u8; 6] = b"FLIDX\x01";
 

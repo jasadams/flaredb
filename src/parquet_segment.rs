@@ -19,7 +19,6 @@ use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{AggregationRequest, Segment};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::StarTreeConfig;
-use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -191,11 +190,19 @@ impl DataLocation {
             Self::Local(PathBuf::from(parquet_location))
         }
     }
+
+    /// The file on local disk, if the data is local.
+    fn local_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Local(path) => Some(path.clone()),
+            Self::Remote => None,
+        }
+    }
 }
 
 impl ParquetSegment {
     /// Create a new `ParquetSegment` over the local data file `parquet_location`,
-    /// with the sidecar indexes in `segment_dir` (optionally `startree.idx`) loaded
+    /// with the sidecar indexes in `segment_dir` (optionally a star-tree) loaded
     /// eagerly into unbounded caches. Pass `valid_doc_ids` for upsert-enabled
     /// segments; `None` for append-only segments (zero overhead).
     ///
@@ -211,8 +218,6 @@ impl ParquetSegment {
         catalog_row_count: usize,
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-        let has_star_tree_file =
-            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
 
         // For the non-cache (test/eager) path, create unbounded caches
         // so indexes are loaded lazily on first query.
@@ -248,7 +253,7 @@ impl ParquetSegment {
             schema,
             star_tree_config,
             indexes,
-            has_star_tree_file,
+            has_star_tree_file: false,
             prepared_star_counts: Arc::new(RwLock::new(None)),
             valid_doc_ids: valid_doc_ids.map(Arc::new),
             catalog_row_count,
@@ -297,8 +302,7 @@ impl ParquetSegment {
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
         let location = DataLocation::of(&parquet_location);
-        let has_star_tree_file =
-            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
+        let has_star_tree_file = false;
         // The committed file's recorded size; there may be no local file to stat.
         let parquet_size_bytes_cached = size_bytes;
 
@@ -485,26 +489,33 @@ impl ParquetSegment {
 
     /// Capture proofs from the immutable RAW schema/footer, never aggregate fields.
     fn capture_raw_count_proofs(&self) -> Result<RawCountProofs> {
-        let local = !self.parquet_location.starts_with("s3://");
-        let local_path = PathBuf::from(&self.parquet_location);
-        if local && !local_path.is_file() {
+        let location = DataLocation::of(&self.parquet_location);
+        if let Some(path) = location.local_path()
+            && !path.is_file()
+        {
             return Ok(RawCountProofs::default());
         }
-        let (schema, stats) = if local {
-            let file = std::fs::File::open(&local_path).context("open raw count proof file")?;
-            let reader =
-                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
-            (
-                Arc::clone(reader.schema()),
-                SegmentIndexes::column_stats_for_declared(reader.metadata(), self.schema.as_ref()),
-            )
-        } else {
-            // A snapshot-bound remote raw schema can prove required fields;
-            // only already captured exact footer statistics can strengthen it.
-            (
-                Arc::clone(&self.schema),
-                self.lazy_column_stats.get().cloned().flatten(),
-            )
+        let (schema, stats) = match location.local_path() {
+            Some(path) => {
+                let file = std::fs::File::open(&path).context("open raw count proof file")?;
+                let reader =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
+                (
+                    Arc::clone(reader.schema()),
+                    SegmentIndexes::column_stats_for_declared(
+                        reader.metadata(),
+                        self.schema.as_ref(),
+                    ),
+                )
+            }
+            None => {
+                // A snapshot-bound remote raw schema can prove required fields;
+                // only already captured exact footer statistics can strengthen it.
+                (
+                    Arc::clone(&self.schema),
+                    self.lazy_column_stats.get().cloned().flatten(),
+                )
+            }
         };
         let columns = schema
             .fields()
@@ -1211,7 +1222,7 @@ impl ParquetSegment {
         Ok(())
     }
 
-    /// Load only equality-predicate bloom columns from the leased remote file.
+    /// Load only equality-predicate bloom columns from the committed remote file.
     /// Per-column initialization shares concurrent reads and records missing
     /// coverage without pretending other file columns have already been loaded.
     pub(crate) async fn ensure_bloom(
@@ -1598,7 +1609,7 @@ impl ParquetSegment {
         // multi-MB inverted/bloom index here to prune-probe yields NO
         // additional pruning — it is pure plan-time cost (the symptom this
         // ticket fixes: an equality on an inverted-indexed split dimension
-        // loading every segment's inverted.idx during planning). Skip both
+        // loading every segment's inverted sidecar during planning). Skip both
         // the bloom (step 2) and inverted (step 3) prune-probes in that case.
         //
         // Correctness-neutral: pruning is purely a plan-time optimization. An
@@ -3807,18 +3818,16 @@ mod tests {
         let (_tmp_b, _seg_dir_b, _schema_b, _config_b, _meta_b) = setup_segment_alt(true).await;
 
         // Probe to determine index byte sizes.
-        let idx_path_a = crate::test_utils::recorded_index_file(
-            &_tmp_a.path().join("data"),
-            "cities",
-            &meta_a,
+        let idx_path_a = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&_tmp_a.path().join("data"), "cities", &meta_a),
+            &meta_a.indexes,
             crate::index_state::SidecarKind::StarTree,
             None,
         )
         .expect("segment A records its star-tree");
-        let idx_path_b = crate::test_utils::recorded_index_file(
-            &_tmp_b.path().join("data"),
-            "countries",
-            &_meta_b,
+        let idx_path_b = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&_tmp_b.path().join("data"), "countries", &_meta_b),
+            &_meta_b.indexes,
             crate::index_state::SidecarKind::StarTree,
             None,
         )

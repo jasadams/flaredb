@@ -439,11 +439,15 @@ impl ManifestIndexCatalog {
     /// snapshots): the manifest catalog only governs owned local sidecars, so a
     /// non-local binding resolves to nothing here and is handled by the foreign
     /// index catalog instead.
+    /// The recorded file of `kind` under `binding`'s segment directory.
+    ///
+    /// `indexes.json` is the one naming authority: a kind with no record has no
+    /// artifact. A rebuild records a new generation, so this never resolves a
+    /// name whose bytes a later build replaces.
     fn sidecar_path(
         binding: &DataBinding,
         kind: IndexKind,
         column: Option<&str>,
-        registered: bool,
     ) -> Option<PathBuf> {
         let dir = binding.segment_dir()?;
         if kind == IndexKind::Bloom {
@@ -453,26 +457,12 @@ impl ManifestIndexCatalog {
             });
         }
         let sidecar = kind.sidecar_kind()?;
-        if registered || binding.indexes.get(sidecar).is_some() {
-            // Use exactly the generation `indexes.json` recorded. A rebuild
-            // publishes a new name, so this never reads bytes a later rebuild
-            // replaces. A registered table with no record for this kind has no
-            // artifact; only the eager/test path may fall back to fixed names.
-            let state = binding.indexes.get(sidecar)?;
-            let filename = sidecar.file_name(column, state.generation);
-            if !state.files.iter().any(|file| file == &filename) {
-                return None;
-            }
-            return Some(dir.join(filename));
+        let state = binding.indexes.get(sidecar)?;
+        let filename = sidecar.file_name(column, state.generation);
+        if !state.files.iter().any(|file| file == &filename) {
+            return None;
         }
-        // The empty catalog is the eager/test accessor contract: its fixtures
-        // write the historical fixed file names and have no `indexes.json`.
-        Some(match kind {
-            IndexKind::StarTree => dir.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
-            IndexKind::Inverted => dir.join(crate::inverted_index::INVERTED_INDEX_FILENAME),
-            IndexKind::Bloom => unreachable!("handled above"),
-            IndexKind::Range => dir.join(format!("range_{}.idx", column.unwrap_or_default())),
-        })
+        Some(dir.join(filename))
     }
 
     /// Whether the table's config permits `kind` to resolve at all, BEFORE the
@@ -511,7 +501,7 @@ impl IndexCatalog for ManifestIndexCatalog {
             return Ok(None);
         }
 
-        let Some(path) = Self::sidecar_path(binding, kind, column, registered) else {
+        let Some(path) = Self::sidecar_path(binding, kind, column) else {
             // Non-local binding (foreign Iceberg snapshot): the manifest catalog
             // governs only owned local sidecars. Scan fallback from here.
             return Ok(None);
@@ -556,7 +546,6 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-    use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
     fn star_tree_config() -> StarTreeConfig {
         StarTreeConfig {
@@ -619,22 +608,32 @@ mod tests {
     }
 
     #[test]
-    fn empty_catalog_resolves_present_sidecar() {
-        // Unregistered table ⇒ resolution governed purely by sidecar existence.
+    fn empty_catalog_resolves_a_recorded_sidecar() {
+        // Unregistered table ⇒ resolution governed by the binding's record.
         let tmp = TempDir::new().expect("temp dir");
         let seg = tmp.path().join("seg");
         std::fs::create_dir_all(&seg).expect("seg dir");
-        std::fs::write(seg.join(STAR_TREE_INDEX_FILENAME), b"x").expect("write idx");
+        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, 1);
+        std::fs::write(seg.join(&filename), b"x").expect("write idx");
+        let indexes = crate::index_state::SegmentIndexes {
+            star_tree: Some(crate::index_state::IndexState::built_now(
+                "config".to_owned(),
+                None,
+                1,
+                vec![filename.clone()],
+            )),
+            ..Default::default()
+        };
 
         let catalog = ManifestIndexCatalog::empty();
-        let binding = local_binding(&seg);
+        let binding = local_binding(&seg).with_indexes(indexes);
         let artifact = catalog
             .resolve(&binding, IndexKind::StarTree, None)
             .expect("resolve ok")
-            .expect("present sidecar resolves");
+            .expect("recorded sidecar resolves");
         assert_eq!(
             artifact.location,
-            ArtifactLocation::LocalFile(seg.join(STAR_TREE_INDEX_FILENAME))
+            ArtifactLocation::LocalFile(seg.join(filename))
         );
         assert_eq!(artifact.status, IndexStatus::Ready);
         assert_eq!(artifact.version, IndexVersion(0));
@@ -701,7 +700,7 @@ mod tests {
             .expect("bloom (sealed data file) present");
         assert_eq!(bloom.location.as_local_file(), Some(data_file.as_path()));
 
-        // Range sidecar for a specific column matches range_{col}.idx.
+        // Range sidecar for a specific column matches range_{col}.{generation}.idx.
         assert!(
             catalog
                 .resolve(&binding, IndexKind::Range, Some("population"))
@@ -815,21 +814,32 @@ mod tests {
         let tmp = TempDir::new().expect("temp dir");
         let seg = tmp.path().join("seg");
         std::fs::create_dir_all(&seg).expect("seg dir");
-        std::fs::write(seg.join("inverted.idx"), b"x").expect("write idx");
+        let filename = crate::index_state::SidecarKind::Inverted.file_name(None, 1);
+        std::fs::write(seg.join(&filename), b"x").expect("write idx");
+        let indexes = crate::index_state::SegmentIndexes {
+            inverted: Some(crate::index_state::IndexState::built_now(
+                "config".to_owned(),
+                None,
+                1,
+                vec![filename.clone()],
+            )),
+            ..Default::default()
+        };
 
         let catalog = ManifestIndexCatalog::empty();
         let binding = DataBinding::object(
             Arc::from("t"),
             seg.clone(),
             Arc::from("s3://bucket/tables/t/seg/data.parquet"),
-        );
+        )
+        .with_indexes(indexes);
         let artifact = catalog
             .resolve(&binding, IndexKind::Inverted, None)
             .expect("resolve ok")
             .expect("object binding resolves local sidecar");
         assert_eq!(
             artifact.location,
-            ArtifactLocation::LocalFile(seg.join("inverted.idx"))
+            ArtifactLocation::LocalFile(seg.join(filename))
         );
         assert_eq!(binding.snapshot, None);
     }

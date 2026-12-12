@@ -330,25 +330,6 @@ pub fn sealed_data_file(metadata: &crate::catalog::SegmentMetadata) -> std::path
     std::path::PathBuf::from(metadata.parquet_location.as_str())
 }
 
-/// One recorded sidecar file of a sealed segment (the file `indexes.json`
-/// names for `kind`), or `None` when the segment records no such index.
-#[must_use]
-pub fn recorded_index_file(
-    data_dir: &Path,
-    table_name: &str,
-    metadata: &crate::catalog::SegmentMetadata,
-    kind: crate::index_state::SidecarKind,
-    column: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    let state = metadata.indexes.get(kind)?;
-    let filename = kind.file_name(column, state.generation);
-    state
-        .files
-        .iter()
-        .find(|file| *file == &filename)
-        .map(|file| segment_dir(data_dir, table_name, metadata).join(file))
-}
-
 /// A [`ParquetSegment`](crate::parquet_segment::ParquetSegment) over a sealed
 /// segment: its data file is the committed Iceberg file the metadata records,
 /// and its indexes load lazily from `segment_dir` through caches that never

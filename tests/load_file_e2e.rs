@@ -47,13 +47,13 @@ async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree()
     assert!(!segment_dir.join("data.parquet").exists());
     assert!(!data_dir.join("tables/t/data.parquet").exists());
     assert!(
-        common::recorded_index_path(
-            &data_dir,
-            "t",
-            &segment,
+        rust_olap::index_state::recorded_sidecar(
+            &data_dir.join("tables").join("t").join(&segment.id),
+            &segment.indexes,
             rust_olap::index_state::SidecarKind::StarTree,
             None,
         )
+        .expect("the load records its star-tree")
         .exists()
     );
     assert!(

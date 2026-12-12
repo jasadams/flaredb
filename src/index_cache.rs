@@ -473,10 +473,9 @@ mod tests {
         )
         .await;
 
-        let idx_path = crate::test_utils::recorded_index_file(
-            &data_dir,
-            "cities",
-            &seg_meta,
+        let idx_path = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta),
+            &seg_meta.indexes,
             crate::index_state::SidecarKind::StarTree,
             None,
         )
@@ -745,10 +744,9 @@ mod tests {
             Default::default(),
         )
         .await;
-        let idx_path = crate::test_utils::recorded_index_file(
-            &data_dir,
-            "cities",
-            &seg_meta,
+        let idx_path = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta),
+            &seg_meta.indexes,
             crate::index_state::SidecarKind::StarTree,
             None,
         )
@@ -839,10 +837,9 @@ mod tests {
         )
         .await;
 
-        let idx_path = crate::test_utils::recorded_index_file(
-            &data_dir,
-            "countries",
-            &seg_meta,
+        let idx_path = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&data_dir, "countries", &seg_meta),
+            &seg_meta.indexes,
             crate::index_state::SidecarKind::StarTree,
             None,
         )
@@ -984,10 +981,9 @@ mod tests {
         )
         .await;
 
-        let idx_path = crate::test_utils::recorded_index_file(
-            &data_dir,
-            "cities",
-            &seg_meta,
+        let idx_path = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&data_dir, "cities", &seg_meta),
+            &seg_meta.indexes,
             crate::index_state::SidecarKind::Inverted,
             None,
         )
@@ -1022,10 +1018,9 @@ mod tests {
         )
         .await;
 
-        let idx_path = crate::test_utils::recorded_index_file(
-            &data_dir,
-            "countries",
-            &seg_meta,
+        let idx_path = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&data_dir, "countries", &seg_meta),
+            &seg_meta.indexes,
             crate::index_state::SidecarKind::Inverted,
             None,
         )

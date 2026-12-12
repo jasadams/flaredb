@@ -389,13 +389,13 @@ impl Engine {
             "single-copy meta must record the Iceberg data-file URL"
         );
         // The writer built the local star-tree even though the data is in Iceberg.
-        let recorded = common::recorded_index_path(
-            &self.data_dir,
-            "events",
-            &meta,
+        let recorded = rust_olap::index_state::recorded_sidecar(
+            &self.data_dir.join("tables").join("events").join(&meta.id),
+            &meta.indexes,
             rust_olap::index_state::SidecarKind::StarTree,
             None,
-        );
+        )
+        .expect("the seal records its star-tree");
         assert!(
             recorded.exists(),
             "single-copy seal must leave its local star-tree for the per-segment path"

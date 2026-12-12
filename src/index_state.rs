@@ -84,16 +84,12 @@ impl SidecarKind {
 /// its files: a crash after the rename has already consumed the number.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GenerationHighWater {
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub star_tree: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub inverted: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub range: u64,
-}
-
-const fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 impl GenerationHighWater {
@@ -222,6 +218,24 @@ impl SegmentIndexes {
             .flat_map(|state| state.files.iter().map(String::as_str))
             .collect()
     }
+}
+
+/// One recorded sidecar file of a segment, or `None` when `indexes` does not
+/// record `kind`.
+#[must_use]
+pub fn recorded_sidecar(
+    segment_dir: &Path,
+    indexes: &SegmentIndexes,
+    kind: SidecarKind,
+    column: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let state = indexes.get(kind)?;
+    let filename = kind.file_name(column, state.generation);
+    state
+        .files
+        .iter()
+        .find(|file| *file == &filename)
+        .map(|file| segment_dir.join(file))
 }
 
 /// The next unused generation for `kind` in `segment_dir`.

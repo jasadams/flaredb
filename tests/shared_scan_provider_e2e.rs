@@ -499,27 +499,38 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
     writer.write(&original).unwrap();
     let bytes = writer.into_inner().unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
-    build_and_write(
-        &directory,
-        &[original],
-        &["id".to_owned()],
-        rust_olap::inverted_index::INVERTED_INDEX_FILENAME,
-    )
-    .unwrap();
+    let filename = rust_olap::index_state::SidecarKind::Inverted.file_name(None, 1);
+    build_and_write(&directory, &[original], &["id".to_owned()], &filename).unwrap();
+    let indexes = rust_olap::index_state::SegmentIndexes {
+        inverted: Some(rust_olap::index_state::IndexState::built_now(
+            "legacy".to_owned(),
+            None,
+            1,
+            vec![filename.clone()],
+        )),
+        ..Default::default()
+    };
     let inverted_cache = Arc::new(InvertedIndexCache::new(1 << 20));
-    let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
-        directory.clone(),
-        Arc::clone(&schema),
-        None,
-        None,
-        2,
-        Arc::new(StarTreeIndexCache::new(1 << 20)),
-        Some(Arc::clone(&inverted_cache)),
-        None,
-        None,
-        "s3://generation-test/original.parquet".to_owned(),
-        size,
-    ));
+    let segment = Arc::new(
+        ParquetSegment::with_index_cache_and_location(
+            directory.clone(),
+            Arc::clone(&schema),
+            None,
+            None,
+            2,
+            Arc::new(StarTreeIndexCache::new(1 << 20)),
+            Some(Arc::clone(&inverted_cache)),
+            None,
+            None,
+            "s3://generation-test/original.parquet".to_owned(),
+            size,
+        )
+        .with_index_catalog(
+            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            "",
+            indexes,
+        ),
+    );
     let store = InMemory::new();
     store
         .put(&ObjectPath::from("original.parquet"), bytes.into())
@@ -536,7 +547,7 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
         &directory,
         &[batch(vec![2, 1], vec![200, 100])],
         &["id".to_owned()],
-        rust_olap::inverted_index::INVERTED_INDEX_FILENAME,
+        &filename,
     )
     .unwrap();
     ctx.register_table("events", segment.scan_provider())

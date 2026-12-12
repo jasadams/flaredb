@@ -545,13 +545,12 @@ impl TableProvider for SegmentTable {
 }
 
 impl SegmentTable {
-    /// Bind footer cache entries to the query's immutable storage generations.
+    /// Build the footer-cache reader factory for one homogeneous file group.
     fn metadata_reader_factory(
         &self,
         store: &Arc<dyn object_store::ObjectStore>,
         store_url: &ObjectStoreUrl,
         is_local: bool,
-        _files: &[&NativeScanFile],
         page_index_prefetch: bool,
     ) -> Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> {
         if is_local {
@@ -738,7 +737,6 @@ impl SegmentTable {
             &store,
             store_url,
             is_local,
-            files,
             page_index_prefetch,
         ));
 

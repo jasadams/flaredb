@@ -23,9 +23,6 @@ use crate::star_tree::dictionary::is_valid_dimension_literal;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
-/// The file name of the star-tree index within each segment directory.
-pub const STAR_TREE_INDEX_FILENAME: &str = "startree.idx";
-
 // ─── Mapping from `DataFusion` aggregate function names to our `AggregationFunction` ─
 
 /// Map a `DataFusion` aggregate UDF name to our [`AggregationFunction`] enum.
@@ -2714,9 +2711,14 @@ mod tests {
 
         let config = test_star_tree_config();
         let index = StarTreeBuilder::build(&batches, &config).expect("build star-tree");
+        let generation = 1;
+        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, generation);
         index
-            .write_to(&seg_dir.join(STAR_TREE_INDEX_FILENAME))
+            .write_to(&seg_dir.join(&filename))
             .expect("write star-tree index");
+        let index_size = std::fs::metadata(seg_dir.join(&filename))
+            .expect("star-tree metadata")
+            .len();
 
         // Create catalog with table and segment.
         let row_count = batch.num_rows();
@@ -2725,7 +2727,15 @@ mod tests {
             row_count,
             size_bytes: std::fs::metadata(&parquet_path).expect("meta").len(),
             parquet_location: parquet_path.to_string_lossy().into_owned(),
-            indexes: Default::default(),
+            indexes: crate::index_state::SegmentIndexes {
+                star_tree: Some(crate::index_state::IndexState::built_now(
+                    config.config_hash(),
+                    Some(index_size),
+                    generation,
+                    vec![filename],
+                )),
+                ..Default::default()
+            },
         };
 
         let mut catalog = Catalog::new(&data_dir);

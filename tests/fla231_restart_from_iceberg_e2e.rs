@@ -1076,7 +1076,29 @@ async fn a_pre_generation_index_record_is_rebuilt_instead_of_read() {
     let old_file = directory.join(&current.files[0]);
     assert!(old_file.exists());
 
-    // The exact shape a pre-FLA-242 server wrote: no generation, no file names.
+    // Recreate the exact pre-FLA-242 layout: fixed sidecar names and an
+    // indexes.json with no format version and no generation/file names.
+    let legacy_star = directory.join("startree.idx");
+    let legacy_inverted = directory.join("inverted.idx");
+    let legacy_range = directory.join("range_amount.idx");
+    std::fs::copy(&old_file, &legacy_star).unwrap();
+    if let Some(inverted) = record.indexes.inverted.as_ref() {
+        std::fs::copy(directory.join(&inverted.files[0]), &legacy_inverted).unwrap();
+    }
+    if let Some(range) = record.indexes.range.as_ref() {
+        std::fs::copy(directory.join(&range.files[0]), &legacy_range).unwrap();
+    }
+    for state in [
+        record.indexes.star_tree.as_ref(),
+        record.indexes.inverted.as_ref(),
+        record.indexes.range.as_ref(),
+    ] {
+        if let Some(state) = state {
+            for file in &state.files {
+                std::fs::remove_file(directory.join(file)).unwrap();
+            }
+        }
+    }
     let old = serde_json::json!({
         "parquet_location": record.parquet_location,
         "row_count": record.row_count,
@@ -1104,7 +1126,11 @@ async fn a_pre_generation_index_record_is_rebuilt_instead_of_read() {
         let reset = &catalog.get_table("sales").unwrap().segments()[0];
         assert_eq!(reset.indexes, SegmentIndexes::default());
     }
-    assert!(!old_file.exists(), "old fixed-name files are retired");
+    assert!(!old_file.exists(), "old generation-named files are swept");
+    assert!(
+        !legacy_star.exists() && !legacy_inverted.exists() && !legacy_range.exists(),
+        "the startup sweep removes the pre-FLA-242 fixed-name files"
+    );
 
     // The startup index plan rebuilds that segment under generation names.
     let harness = serve(&restarted, &data_dir, sealed.tmp, 3).await;

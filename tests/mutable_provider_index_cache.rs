@@ -73,13 +73,13 @@ async fn setup_indexed_catalog() -> (
 
     // Confirm the recorded inverted index exists so the cache has something to load.
     assert!(
-        common::recorded_index_path(
-            &data_dir,
-            "cities",
-            &seg_meta,
+        rust_olap::index_state::recorded_sidecar(
+            &data_dir.join("tables").join("cities").join(&seg_meta.id),
+            &seg_meta.indexes,
             rust_olap::index_state::SidecarKind::Inverted,
             None,
         )
+        .expect("the seal records its inverted index")
         .exists(),
         "the recorded inverted index should exist on disk"
     );
