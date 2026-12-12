@@ -19,7 +19,7 @@ use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use rust_olap::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
 use rust_olap::committed_recovery::{
-    RecoveryTargets, load_catalog_from_iceberg, recover_committed_tables,
+    RecoveryTargets, load_catalog_from_iceberg, recover_committed_table, recover_committed_tables,
 };
 use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
 use rust_olap::index_state::{
@@ -998,6 +998,66 @@ async fn a_restart_removes_superseded_index_generations_and_keeps_the_current_on
         let rebuilt_segment = &catalog.get_table("sales").unwrap().segments()[0];
         assert_eq!(rebuilt_segment.indexes, rebuilt.indexes);
     }
+}
+
+/// A runtime recovery (the refused-DROP restore path) recovers one table but
+/// never sweeps: a superseded generation file is left for the next startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_recovery_leaves_superseded_index_files_in_place() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let segment = &sealed.sales[0];
+    let directory = data_dir.join("tables/sales").join(&segment.id);
+    let record = IndexRecord::read(&directory)
+        .unwrap()
+        .expect("the seal records its indexes");
+    let current = record.indexes.star_tree.as_ref().expect("star-tree state");
+    let superseded = directory.join(SidecarKind::StarTree.file_name(None, current.generation + 1));
+    std::fs::copy(directory.join(&current.files[0]), &superseded).unwrap();
+
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+    let bitmaps = new_bitmap_registry();
+    let pk = rust_olap::upsert::new_pk_index_registry();
+    let caches = Caches::new();
+    let failures = load_catalog_from_iceberg(&catalog, &sink)
+        .await
+        .unwrap()
+        .failures;
+    assert!(failures.is_empty(), "{failures:?}");
+    recover_committed_table(
+        &data_dir,
+        &catalog,
+        RecoveryTargets {
+            sink: &sink,
+            bitmap_registry: &bitmaps,
+            pk_index_registry: &pk,
+            parquet_metadata_cache: &caches.metadata,
+            star_tree_cache: &caches.star_tree,
+            inverted_cache: &caches.inverted,
+            bloom_cache: &caches.bloom,
+            range_cache: None,
+        },
+        "sales",
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        superseded.exists(),
+        "runtime recovery must leave superseded index files for the startup sweep"
+    );
+    assert_eq!(
+        catalog
+            .read()
+            .unwrap()
+            .get_table("sales")
+            .unwrap()
+            .segments()[0]
+            .indexes,
+        record.indexes,
+        "runtime recovery binds the recorded generation unchanged"
+    );
 }
 
 /// A pre-generation `indexes.json` (no generation, no file names) is a cache

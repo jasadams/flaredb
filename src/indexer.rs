@@ -365,8 +365,11 @@ fn action_matches(table: &crate::catalog::TableMetadata, action: &IndexAction) -
     }
 }
 
-fn cleanup_interrupted_index_builds(data_dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(data_dir.join(".index-builds")) {
+/// Staging directory for index builds that are not yet visible to readers.
+pub(crate) const INDEX_BUILD_DIR: &str = ".index-builds";
+
+pub(crate) fn cleanup_interrupted_index_builds(data_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(data_dir.join(INDEX_BUILD_DIR)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -448,7 +451,7 @@ async fn run_index_job(
     )?;
     let staging = IndexStaging(
         data_dir
-            .join(".index-builds")
+            .join(INDEX_BUILD_DIR)
             .join(uuid::Uuid::new_v4().to_string()),
     );
     tokio::fs::create_dir_all(&staging.0)

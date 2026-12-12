@@ -168,31 +168,51 @@ pub async fn recover_committed_tables(
         .map(str::to_owned)
         .collect();
     let mut failures = Vec::new();
-    remove_interrupted_index_builds(data_dir)?;
     for name in names {
         if let Err(error) = recover_committed_table(data_dir, catalog, targets, &name).await {
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }
+    sweep_index_files(data_dir, catalog)?;
     Ok(failures)
 }
 
-/// Remove index-build staging directories a crashed rebuild left behind.
+/// Delete index files no current record names, and staging directories a crashed
+/// rebuild left behind.
 ///
-/// The background indexer also cleans this at start; startup owns it so a
-/// query can never be served while a staging directory from the previous
-/// process is still on disk.
-fn remove_interrupted_index_builds(data_dir: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(data_dir.join(".index-builds")) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| {
-            format!(
-                "remove interrupted index builds in {}",
-                data_dir.join(".index-builds").display()
-            )
-        }),
+/// This runs only from [`recover_committed_tables`] at startup, before any
+/// listener or indexer starts, so no query can hold a superseded name. Runtime
+/// recovery (a refused DROP restoring one table) must not sweep: it calls
+/// [`recover_committed_table`] directly.
+fn sweep_index_files(data_dir: &Path, catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
+    crate::indexer::cleanup_interrupted_index_builds(data_dir)
+        .with_context(|| format!("remove interrupted index builds in {}", data_dir.display()))?;
+    let segments: Vec<(String, Vec<SegmentMetadata>)> = {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        catalog
+            .list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                catalog
+                    .get_table(name)
+                    .map(|table| (name.to_owned(), table.segments().to_vec()))
+            })
+            .collect()
+    };
+    for (table, segments) in segments {
+        for segment in segments {
+            let segment_dir = data_dir.join("tables").join(&table).join(&segment.id);
+            let indexes = match IndexRecord::read_state(&segment_dir)? {
+                IndexRecordState::Current(record) => record.indexes,
+                IndexRecordState::Legacy(_) => SegmentIndexes::default(),
+                IndexRecordState::Missing | IndexRecordState::Unreadable => continue,
+            };
+            crate::index_state::remove_unreferenced_index_files(&segment_dir, &indexes)?;
+        }
     }
+    Ok(())
 }
 
 async fn recover_table(
@@ -214,20 +234,12 @@ async fn recover_table(
                 if record.parquet_location == file.url
                     && u64::try_from(record.row_count)? == file.record_count =>
             {
-                // No query can be running yet: remove the generations this
-                // record superseded and any partial file a crashed build left.
-                crate::index_state::remove_unreferenced_index_files(&segment_dir, &record.indexes)?;
                 record.indexes
             }
             IndexRecordState::Legacy(_) => {
-                // A record from an older server names no generation. Its index
-                // files are cache: remove them now and let the startup index
-                // plan rebuild the segment under new names. There is no
-                // migration of the old record.
-                crate::index_state::remove_unreferenced_index_files(
-                    &segment_dir,
-                    &SegmentIndexes::default(),
-                )?;
+                // A record from an older server names no generation. The
+                // startup sweep removes its index files after recovery; its
+                // indexes are rebuilt under new names. There is no migration.
                 SegmentIndexes::default()
             }
             // Exactly the pre-FLA-242 behaviour for a missing, corrupt or
