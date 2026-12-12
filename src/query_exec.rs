@@ -1821,7 +1821,6 @@ impl SegmentQueryPlanner {
         node: &SegmentQueryNode,
     ) -> Result<Vec<Arc<dyn Segment>>> {
         let snapshot = node.capture();
-        self.check_same_generation(node.table_name(), snapshot)?;
         let inputs = self.owned_query_inputs(node.table_name(), snapshot)?;
         // One capture per statement: the node carries the view the provider
         // resolved (OlapSchema::table), so both scans of a self-join and the
@@ -1954,11 +1953,9 @@ impl SegmentQueryPlanner {
             self.iceberg_sink.namespace().to_url_string()
         );
         let scan = crate::iceberg_startree::IcebergScanSegment::new(
-            self.iceberg_sink.catalog(),
-            self.iceberg_sink.namespace().to_url_string(),
-            table_name.to_owned(),
             crate::index_catalog::SnapshotId(snapshot_id),
             Arc::from(qualified.as_str()),
+            Arc::new(captured.table().clone()),
         );
         let tail = crate::iceberg_sink::local_tail_segments(&segment_metas, &committed_ids)
             .into_iter()

@@ -307,21 +307,17 @@ impl FlightSqlService for FlareFlightSqlService {
             .map_err(|error| query_status(&anyhow::Error::new(error)))?;
         let batch_stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx())
             .map_err(|error| query_status(&anyhow::Error::new(error)))?;
-        let (sender, receiver) = tokio::sync::mpsc::channel::<
-            Result<RecordBatch, datafusion::common::DataFusionError>,
-        >(2);
+        let (sender, receiver) = tokio::sync::mpsc::channel::<RecordBatch>(2);
         let producer = rust_olap::bounded_query::QueryTask::new(tokio::spawn(run_flight_producer(
             batch_stream,
             sender,
             deadline,
         )));
-        let batches = tokio_stream::wrappers::ReceiverStream::new(receiver).map(|batch| {
-            batch.map_err(|error| arrow_flight::error::FlightError::ExternalError(Box::new(error)))
-        });
+        let batches = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
         let flight_data_stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
             .build(batches)
-            .map_err(|error| Status::internal(format!("flight encoding error: {error}")));
+            .map_err(|error| flight_error_status(&error));
         let flight_data_stream = futures::stream::unfold(
             (Box::pin(flight_data_stream), deadline, producer, false),
             |(mut stream, deadline, mut producer, finished)| async move {
@@ -340,10 +336,10 @@ impl FlightSqlService for FlareFlightSqlService {
                         // past the budget must still see the deadline, not a
                         // truncated success.
                         let status = match producer.handle_mut().await {
-                            Ok(ProducerOutcome::Completed) => None,
+                            Ok(ProducerOutcome::Completed | ProducerOutcome::Disconnected) => None,
                             Ok(ProducerOutcome::TimedOut) => Some(deadline_status()),
                             Ok(ProducerOutcome::Failed(error)) => {
-                                Some(producer_failure_status(&error))
+                                Some(producer_failure_status(error))
                             }
                             Ok(ProducerOutcome::Panicked) => {
                                 Some(Status::internal("query task panicked"))
@@ -1083,19 +1079,19 @@ mod tests {
 /// a typed outcome instead of a silently truncated success.
 async fn run_flight_producer(
     mut batch_stream: datafusion::physical_plan::SendableRecordBatchStream,
-    sender: tokio::sync::mpsc::Sender<Result<RecordBatch, datafusion::common::DataFusionError>>,
+    sender: tokio::sync::mpsc::Sender<RecordBatch>,
     deadline: tokio::time::Instant,
 ) -> ProducerOutcome {
     let outcome = std::panic::AssertUnwindSafe(async {
         loop {
             match tokio::time::timeout_at(deadline, batch_stream.next()).await {
                 Ok(Some(Ok(batch))) => {
-                    match tokio::time::timeout_at(deadline, sender.send(Ok(batch))).await {
+                    match tokio::time::timeout_at(deadline, sender.send(batch)).await {
                         Ok(Ok(())) => {}
                         // The client disconnected.
                         Ok(Err(_)) => {
                             drop(batch_stream);
-                            return ProducerOutcome::Completed;
+                            return ProducerOutcome::Disconnected;
                         }
                         // The client did not read for the whole budget. Drop
                         // the DataFusion stream before returning so its memory
@@ -1132,15 +1128,24 @@ async fn run_flight_producer(
 #[derive(Debug)]
 enum ProducerOutcome {
     Completed,
+    Disconnected,
     TimedOut,
     Failed(datafusion::common::DataFusionError),
     Panicked,
 }
 
-/// A producer failure keeps the status and message production clients already
-/// see for a `DataFusion` execution error.
-fn producer_failure_status(error: &datafusion::common::DataFusionError) -> Status {
-    Status::internal(format!("External error: {error}"))
+/// One mapping for every Flight error an `Arrow`/`DataFusion` execution path
+/// produces: both the encoder error path and a producer `Failed` outcome use
+/// the message base clients already saw (`flight encoding error: ...`).
+fn flight_error_status(error: &arrow_flight::error::FlightError) -> Status {
+    Status::internal(format!("flight encoding error: {error}"))
+}
+
+/// A producer failure keeps the status and message the Flight encoder path
+/// produces for the same execution error.
+fn producer_failure_status(error: datafusion::common::DataFusionError) -> Status {
+    let error = arrow_flight::error::FlightError::ExternalError(Box::new(error));
+    flight_error_status(&error)
 }
 
 /// The gRPC deadline mapping production clients already see for a query that

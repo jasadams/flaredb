@@ -389,13 +389,9 @@ impl OlapSchema {
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
-        let upsert = {
-            let catalog = self.read_catalog()?;
-            match catalog.get_table(name) {
-                None => return Ok(None),
-                Some(table) => table.upsert_config().is_some(),
-            }
-        };
+        if self.read_catalog()?.get_table(name).is_none() {
+            return Ok(None);
+        }
         // Star-tree is not used via the SegmentTable path (the optimizer handles
         // it), so pass a zero-budget dummy cache.
         let star_tree_cache = Arc::new(StarTreeIndexCache::new(0));
@@ -417,15 +413,10 @@ impl OlapSchema {
         .map_err(|error| {
             DataFusionError::Internal(format!("native table capture failed: {error:#}"))
         })?;
-        let snapshot = Arc::new(capture.into_snapshot());
-        crate::table_snapshot::ensure_upsert_validity(
-            upsert,
-            snapshot.sealed_metadata(),
-            snapshot.validity(),
-        )
-        .map_err(|error| {
+        capture.ensure_upsert_validity().map_err(|error| {
             DataFusionError::Internal(format!("native table capture failed: {error:#}"))
         })?;
+        let snapshot = Arc::new(capture.into_snapshot());
         let provider = snapshot.sealed_table(
             Arc::clone(snapshot.schema()),
             Arc::clone(&self.parquet_metadata_cache),

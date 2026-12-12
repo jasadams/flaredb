@@ -256,6 +256,8 @@ pub(crate) fn ensure_upsert_validity(
 pub struct CatalogCapture {
     table_name: String,
     table_uuid: Option<String>,
+    /// Whether the table's settings make it an upsert table.
+    upsert: bool,
     schema: datafusion::arrow::datatypes::SchemaRef,
     sealed_metadata: Vec<SegmentMetadata>,
     data_dir: std::path::PathBuf,
@@ -282,6 +284,12 @@ impl std::fmt::Debug for CatalogCapture {
 }
 
 impl CatalogCapture {
+    /// The FLA-239 query gate, run on the same catalog guard that captured the
+    /// sealed membership and validity, before any `ParquetSegment` is built.
+    pub(crate) fn ensure_upsert_validity(&self) -> anyhow::Result<()> {
+        ensure_upsert_validity(self.upsert, &self.sealed_metadata, self.validity.as_deref())
+    }
+
     /// A snapshot for a reader that only needs membership and validity.
     ///
     /// Its sealed segment list is empty; it must not be used to scan sealed
@@ -386,6 +394,7 @@ impl TableSnapshot {
         let capture = CatalogCapture {
             table_name: input.table_name.to_owned(),
             table_uuid: Some(table.table_uuid().to_owned()),
+            upsert: table.upsert_config().is_some(),
             schema: Arc::clone(table.schema()),
             sealed_metadata,
             data_dir: catalog.data_dir().to_path_buf(),

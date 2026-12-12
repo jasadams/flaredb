@@ -7,9 +7,11 @@
 //! the task drops its future, and so its `DataFusion` stream, at its next yield.
 //!
 //! Entry points reject DDL and DML at planning. Session statements that base
-//! accepted as a no-op success (`SET`, `RESET`, `BEGIN`, `COMMIT`,
+//! accepted as a no-op success (`SET`, `RESET`, `START TRANSACTION`, `COMMIT`,
 //! `ROLLBACK`) are planned but never executed on the shared session: they
 //! return an empty success result, so they cannot mutate server state.
+//! `PREPARE`, `EXECUTE` and `DEALLOCATE` are rejected: base returned success
+//! but they have no use across requests and cannot be run without mutating.
 
 use std::time::Duration;
 

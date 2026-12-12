@@ -36,7 +36,6 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
 };
 use futures::{StreamExt, TryStreamExt};
-use iceberg::{Catalog, NamespaceIdent, TableIdent};
 
 use crate::index_catalog::SnapshotId;
 use crate::segment_query::{AggregationRequest, Segment};
@@ -44,15 +43,14 @@ use crate::segment_query::{AggregationRequest, Segment};
 /// A cold-tier segment that serves an owned table's committed data by scanning a
 /// committed Iceberg snapshot directly (no star-tree).
 pub struct IcebergScanSegment {
-    catalog: Arc<dyn Catalog>,
-    namespace: String,
-    table: String,
+    /// The table and snapshot the owned capture resolved together. Holding the
+    /// loaded table means execution never loads the catalog again.
+    table: Arc<iceberg::table::Table>,
     snapshot_id: SnapshotId,
     /// `catalog.namespace.table`, for logs / the registered scan-view name.
     qualified: Arc<str>,
 }
 
-// `Arc<dyn Catalog>` has no `Debug`; the segment is otherwise trivial.
 impl std::fmt::Debug for IcebergScanSegment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IcebergScanSegment")
@@ -63,37 +61,24 @@ impl std::fmt::Debug for IcebergScanSegment {
 }
 
 impl IcebergScanSegment {
-    /// Build a scan segment bound to `snapshot_id` of the owned table.
+    /// Build a scan segment from the table the owned capture loaded.
     #[must_use]
-    pub fn new(
-        catalog: Arc<dyn Catalog>,
-        namespace: String,
-        table: String,
+    pub const fn new(
         snapshot_id: SnapshotId,
         qualified: Arc<str>,
+        table: Arc<iceberg::table::Table>,
     ) -> Self {
         Self {
-            catalog,
-            namespace,
             table,
             snapshot_id,
             qualified,
         }
     }
 
-    /// Resolve storage metadata once; the returned provider remains bound to this
-    /// immutable snapshot even if the catalog advances before execution.
-    pub async fn scan_provider(&self) -> Result<IcebergScanProvider> {
-        let ident = TableIdent::new(
-            NamespaceIdent::new(self.namespace.clone()),
-            self.table.clone(),
-        );
-        let loaded = self
-            .catalog
-            .load_table(&ident)
-            .await
-            .with_context(|| format!("failed to load owned table '{}'", self.qualified))?;
-        IcebergScanProvider::new(loaded, self.snapshot_id)
+    /// The provider is built from the captured table; execution performs no
+    /// catalog load.
+    pub fn scan_provider(&self) -> Result<IcebergScanProvider> {
+        IcebergScanProvider::new(self.table.as_ref().clone(), self.snapshot_id)
     }
     /// Execute worker-local operators with the invoking query's runtime and
     /// memory budget. Snapshot/FileIO ownership stays in the storage adapter.
@@ -102,7 +87,7 @@ impl IcebergScanSegment {
         request: &AggregationRequest,
         execution: Option<&crate::query_exec::ScanExecutionContext>,
     ) -> Result<RecordBatch> {
-        let provider = self.scan_provider().await?;
+        let provider = self.scan_provider()?;
         let ctx = crate::query_exec::local_scan_context(execution, None)?;
         let view = "iceberg_cold_scan";
         ctx.register_table(view, Arc::new(provider))
@@ -119,7 +104,7 @@ impl Segment for IcebergScanSegment {
         self: Arc<Self>,
         _request: &AggregationRequest,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
-        Ok(Some(Arc::new(Self::scan_provider(&self).await?)))
+        Ok(Some(Arc::new(Self::scan_provider(&self)?)))
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
@@ -529,8 +514,8 @@ mod tests {
     use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMillisecondArray};
     use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
     use datafusion::prelude::SessionContext;
-    use iceberg::CatalogBuilder;
     use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
 
     use super::*;
     use crate::iceberg_sink::{IcebergSink, OffsetWatermark};
@@ -632,7 +617,7 @@ mod tests {
         batch: &RecordBatch,
         snapshot_id: i64,
     ) {
-        let provider = seg.scan_provider().await.expect("snapshot provider");
+        let provider = seg.scan_provider().expect("snapshot provider");
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         let plan = provider
             .scan(&ctx.state(), Some(&vec![2, 1]), &[], None)
@@ -815,12 +800,15 @@ mod tests {
             .current_snapshot_id("events")
             .await
             .expect("current snapshot");
-        let seg = IcebergScanSegment::new(
-            Arc::clone(&memcat),
-            "flaredb".to_owned(),
+        let ident = TableIdent::new(
+            NamespaceIdent::new("flaredb".to_owned()),
             "events".to_owned(),
+        );
+        let loaded = memcat.load_table(&ident).await.expect("load owned table");
+        let seg = IcebergScanSegment::new(
             SnapshotId(snapshot_id),
             Arc::from("flaredb-owned.flaredb.events"),
+            Arc::new(loaded),
         );
 
         verify_stream_and_snapshot(&sink, &seg, &schema, &batch, snapshot_id).await;
@@ -861,5 +849,14 @@ mod tests {
         assert_eq!(by.get("US"), Some(&40), "US = 10 + 30, served from Iceberg");
         assert_eq!(by.get("DE"), Some(&20), "DE = 20, served from Iceberg");
         assert_eq!(by.len(), 2, "exactly the two committed groups");
+
+        // Execution must not reload the catalog: the segment owns the table the
+        // owned capture resolved.
+        memcat
+            .drop_table(&ident)
+            .await
+            .expect("drop the catalog entry");
+        seg.scan_provider()
+            .expect("the captured table needs no catalog reload");
     }
 }
