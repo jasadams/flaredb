@@ -51,7 +51,6 @@ use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
-use rust_olap::managed_query::ManagedQuery;
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
@@ -309,7 +308,7 @@ impl Engine {
     fn build(env: &TestEnv, sink: &Arc<IcebergSink>) -> Self {
         let data_dir = tempfile::tempdir().expect("tmp").keep();
         // Managed: the table carries the sink's reader policy, as the server's catalog does.
-        let catalog = common::new_harness_catalog(&data_dir, true);
+        let catalog = common::new_harness_catalog(&data_dir);
         let s3 = Arc::clone(&env.object_store_config);
 
         let registry = Arc::new(IcebergStarTreeRegistry::new());
@@ -444,31 +443,25 @@ impl Engine {
             .expect("add committed segment");
     }
 
-    /// Plan `sql` the way the server does: through an admitted [`ManagedQuery`], whose
-    /// reader lifetime the Iceberg-backed segments need.
-    async fn plan(&self, query: &ManagedQuery, sql: &str) -> Arc<dyn ExecutionPlan> {
-        query
-            .plan(query.sql(sql).await.expect("sql"))
+    /// Plan `sql` on the one session the server's entry points use.
+    async fn plan(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
+        self.ctx
+            .sql(sql)
             .await
-            .expect("managed physical plan")
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("physical plan")
     }
 
     async fn query_path(&self, sql: &str) -> QueryPathInfo {
-        let query = ManagedQuery::begin(&self.ctx, None).await.expect("admit");
-        extract_query_path(&self.plan(&query, sql).await)
+        extract_query_path(&self.plan(sql).await)
     }
 
     async fn query_sums(&self, sql: &str) -> Vec<(String, i64)> {
-        let query = ManagedQuery::begin(&self.ctx, None).await.expect("admit");
-        let plan = self.plan(&query, sql).await;
-        let batches = query
-            .lifetime
-            .run(datafusion::physical_plan::collect(
-                plan,
-                query.ctx.task_ctx(),
-            ))
+        let plan = self.plan(sql).await;
+        let batches = datafusion::physical_plan::collect(plan, self.ctx.task_ctx())
             .await
-            .expect("query lifetime")
             .expect("collect");
         collect_sums(&batches)
     }

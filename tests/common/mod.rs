@@ -22,8 +22,8 @@
 //! ```
 //!
 //! Statements a test plans through a bespoke path the harness cannot reach
-//! (a `ManagedQuery` admitted before an append, a directly built physical
-//! planner, or a plain `SessionContext` ground-truth oracle) are recorded
+//! (a plan captured before an append, a directly built physical planner, or a
+//! plain `SessionContext` ground-truth oracle) are recorded
 //! with [`record_plan`], which uses the same rendering, filters, naming, and
 //! per-test sequence as the harness.
 //!
@@ -297,7 +297,6 @@ pub fn explain_output_text(batches: &[datafusion::arrow::record_batch::RecordBat
 
 pub struct OptimizationTestHarness {
     pub ctx: SessionContext,
-    pub managed: bool,
     pub catalog: Arc<RwLock<Catalog>>,
     pub mutable_provider:
         Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
@@ -316,7 +315,6 @@ pub struct OptimizationTestHarness {
 impl OptimizationTestHarness {
     pub fn builder() -> HarnessBuilder {
         HarnessBuilder {
-            managed: false,
             upsert_mutable: false,
             csv_content: String::new(),
             table_name: "t".to_owned(),
@@ -333,13 +331,8 @@ impl OptimizationTestHarness {
         }
     }
 
-    /// The physical plan the session produces for `sql`: through
-    /// `ManagedQuery` admission when the harness was built managed (the path
-    /// production's HTTP, Flight SQL, and REPL entry points plan through —
-    /// `src/query_exec.rs` takes a different planning branch there: admitted
-    /// catalog/bitmaps/segment cache, and native views clear
-    /// `mutable_segments`/`table_providers` and inject `admitted_hot_batches`),
-    /// and through the plain `SessionContext` otherwise.
+    /// The physical plan the session produces for `sql`, through the same
+    /// `SessionContext` entry the HTTP, Flight and REPL handlers use.
     ///
     /// Records the rendered plan as this test's next plan snapshot
     /// (FLA-201): every statement a `query_path_e2e` test plans through the
@@ -355,12 +348,6 @@ impl OptimizationTestHarness {
     /// statements `query_path_e2e.rs` does not exercise, and they keep the
     /// FLA-194 named snapshots instead of a second, unnamed one.
     pub async fn plan_unrecorded(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
-        if self.managed {
-            let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
-                .await
-                .unwrap();
-            return query.plan(query.sql(sql).await.unwrap()).await.unwrap();
-        }
         let df = self
             .ctx
             .sql(sql)
@@ -503,39 +490,10 @@ impl OptimizationTestHarness {
     /// exactly the plan that ran. An `EXPLAIN` statement records its executed
     /// output text (the plan it prints) rather than the bare `ExplainExec`
     /// node, matching the FLA-194 `topk_explain` snapshot.
-    ///
-    /// The managed branch keeps the admitted query and runs the collect
-    /// inside its `ReadLifetime`, exactly as `ManagedQuery::collect` does, so
-    /// a test that drives `execute_sql` still gets the deadline/cancel
-    /// wrapper production queries have.
     pub async fn execute_sql(
         &self,
         sql: &str,
     ) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
-        if self.managed {
-            let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
-                .await
-                .unwrap();
-            let plan = query
-                .plan(
-                    query
-                        .sql(sql)
-                        .await
-                        .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}")),
-                )
-                .await
-                .expect("managed physical plan");
-            record_plan(sql, plan.as_ref());
-            return query
-                .lifetime
-                .run(datafusion::physical_plan::collect(
-                    Arc::clone(&plan),
-                    query.ctx.task_ctx(),
-                ))
-                .await
-                .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
-                .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"));
-        }
         let plan = self.plan_unrecorded(sql).await;
         if plan.name() == "ExplainExec" {
             let batches =
@@ -553,7 +511,6 @@ impl OptimizationTestHarness {
 }
 
 pub struct HarnessBuilder {
-    pub managed: bool,
     pub upsert_mutable: bool,
     pub csv_content: String,
     pub table_name: String,
@@ -582,11 +539,6 @@ pub struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
-    pub const fn managed(mut self) -> Self {
-        self.managed = true;
-        self
-    }
-
     pub fn table(mut self, name: &str, csv: &str) -> Self {
         name.clone_into(&mut self.table_name);
         csv.clone_into(&mut self.csv_content);
@@ -656,7 +608,7 @@ impl HarnessBuilder {
         let csv_dir = tmp.path().join("csv");
         std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-        let catalog = new_harness_catalog(&data_dir, self.managed);
+        let catalog = new_harness_catalog(&data_dir);
 
         let bloom_cfgs: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>> =
             self.bloom_columns.as_ref().map(|cols| {
@@ -848,7 +800,6 @@ impl HarnessBuilder {
 
         OptimizationTestHarness {
             ctx,
-            managed: self.managed,
             catalog,
             mutable_provider,
             mutable_segment: mutable_segment_handle,
@@ -1087,9 +1038,7 @@ pub fn oracle_session() -> SessionContext {
 /// Deliberately omitted because they carry no plan-shape influence or need
 /// production infrastructure the test harness does not have: the Iceberg
 /// registry/source/sink wiring (FLA-200 scope), the shared memory pool /
-/// `RuntimeEnv` sizing, the `QuerySettings` extension (the managed path
-/// falls back to the same 30s/no-GC defaults `main.rs`'s CLI defaults
-/// produce), and the Iceberg read hooks extension.
+/// `RuntimeEnv` sizing, and the Iceberg read hooks extension.
 ///
 /// Returns the session, the shared inverted-index cache (so tests can assert
 /// how many inverted-index loads a query triggers on the `SegmentQuery`
@@ -1131,6 +1080,35 @@ pub fn create_test_session_with_bitmaps(
     s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
     sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
     bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+) -> (
+    SessionContext,
+    Arc<rust_olap::index_cache::InvertedIndexCache>,
+    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+) {
+    create_test_session_with_bitmaps_and_runtime(
+        catalog,
+        data_dir,
+        range_cache,
+        mutable_registry,
+        s3_config,
+        sink,
+        bitmap_registry,
+        None,
+    )
+}
+
+/// [`create_test_session_with_bitmaps`] over an explicit runtime environment
+/// (for example one with the shared memory pool a timeout/cancellation test
+/// observes). `None` uses DataFusion's default runtime.
+pub fn create_test_session_with_bitmaps_and_runtime(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    mutable_registry: Option<MutableSegmentsRegistry>,
+    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+    runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
@@ -1206,6 +1184,7 @@ pub fn create_test_session_with_bitmaps(
         rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&sink));
     parts.config = config;
     parts.object_store = s3_config;
+    parts.runtime_env = runtime_env;
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
@@ -1218,25 +1197,9 @@ pub fn create_test_session_with_bitmaps(
 // Sealing: every fixture seals through the production `seal_segment`.
 // ---------------------------------------------------------------------------
 
-/// The reader policy the writer's sink advertises by default. A server sets the
-/// same one on its catalog, so every table of a harness that serves through the
-/// sink carries it.
-pub fn harness_reader_policy() -> rust_olap::read_lifetime::ReaderPolicy {
-    rust_olap::read_lifetime::ReaderPolicy::production_defaults("reader-v1-30000".to_owned())
-        .expect("production reader policy")
-}
-
-/// An empty catalog under `data_dir`. A harness that serves through managed
-/// queries carries the sink's reader policy on its tables, as the server's
-/// catalog does; the others plan through the plain session, which has none.
-pub fn new_harness_catalog(data_dir: &Path, managed: bool) -> Arc<RwLock<Catalog>> {
-    let mut catalog = Catalog::new(data_dir);
-    if managed {
-        catalog
-            .set_reader_policy(&harness_reader_policy())
-            .expect("set reader policy");
-    }
-    Arc::new(RwLock::new(catalog))
+/// An empty catalog under `data_dir`.
+pub fn new_harness_catalog(data_dir: &Path) -> Arc<RwLock<Catalog>> {
+    Arc::new(RwLock::new(Catalog::new(data_dir)))
 }
 
 /// A writer sink over a file catalog with a local warehouse, both under
@@ -1528,7 +1491,7 @@ pub async fn build_sealed_fixture(
 ) -> SealedFixture {
     let tmp = TempDir::new().expect("create temp dir");
     let data_dir = tmp.path().join("data");
-    let catalog = new_harness_catalog(&data_dir, false);
+    let catalog = new_harness_catalog(&data_dir);
     let s3 = bucket.map(in_memory_s3_config);
     let sink = match &s3 {
         Some(config) => s3_warehouse_sink(&data_dir, config, "warehouse").await,
@@ -1629,7 +1592,6 @@ pub async fn build_sealed_fixture(
     SealedFixture {
         harness: OptimizationTestHarness {
             ctx,
-            managed: false,
             catalog,
             mutable_provider,
             mutable_segment,
@@ -1731,16 +1693,12 @@ US,mobile,Chrome,/b,
 ";
 
 /// Build the upsert-nullable harness exactly like the e2e fixture: clickstream
-/// schema, star-tree config, upsert-mode mutable segment. `managed` selects
-/// the production admission path (Linux-only `BoottimeClock`).
-pub async fn build_upsert_nullable_harness(managed: bool) -> OptimizationTestHarness {
+/// schema, star-tree config, upsert-mode mutable segment.
+pub async fn build_upsert_nullable_harness() -> OptimizationTestHarness {
     let mut builder = OptimizationTestHarness::builder()
         .table("t", UPSERT_NULLABLE_TABLE_CSV)
         .star_tree_config(clickstream_star_tree_config())
         .mutable_segment(UPSERT_NULLABLE_MUTABLE_CSV);
-    if managed {
-        builder = builder.managed();
-    }
     builder.upsert_mutable = true;
     builder.build().await
 }
@@ -1761,7 +1719,7 @@ pub async fn build_s3_plan_harness(
 ) -> OptimizationTestHarness {
     let tmp = TempDir::new().expect("create temp dir");
     let data_dir = tmp.path().join("data");
-    let catalog = new_harness_catalog(&data_dir, false);
+    let catalog = new_harness_catalog(&data_dir);
 
     let config = in_memory_s3_config(bucket);
     let sink = s3_warehouse_sink(&data_dir, &config, &format!("{table}-warehouse")).await;
@@ -1805,7 +1763,6 @@ pub async fn build_s3_plan_harness(
 
     OptimizationTestHarness {
         ctx,
-        managed: false,
         catalog,
         mutable_provider: None,
         mutable_segment: None,
@@ -2307,17 +2264,13 @@ event_time,event_type,user_id,duration_ms,event_hour
 /// `fla93_misaligned_bound_filters_mutable_segment_rows_exactly`, FLA-103,
 /// the FLA-189 derived-hour full-schema test, and the plan baseline's
 /// mutable-segment cases (FLA-194 round-2 finding 4: the copies lived in
-/// `query_path_e2e.rs` and `plan_baseline.rs`). `managed` selects the
-/// production admission path (Linux-only `BoottimeClock`).
-pub async fn build_fla93_mutable_harness(managed: bool) -> OptimizationTestHarness {
-    let mut builder = OptimizationTestHarness::builder()
+/// `query_path_e2e.rs` and `plan_baseline.rs`).
+pub async fn build_fla93_mutable_harness() -> OptimizationTestHarness {
+    let builder = OptimizationTestHarness::builder()
         .table("events", FLA93_EVENTS_CSV)
         .transform_configs(fla93_transform_configs())
         .star_tree_config(fla93_star_tree_config())
         .mutable_segment(FLA93_MUTABLE_ROWS);
-    if managed {
-        builder = builder.managed();
-    }
     builder.build().await
 }
 
@@ -2479,15 +2432,12 @@ pub fn fla189_star_tree_config() -> StarTreeConfig {
     }
 }
 
-pub async fn fla189_harness(hot: &str, managed: bool, partial: bool) -> OptimizationTestHarness {
+pub async fn fla189_harness(hot: &str, partial: bool) -> OptimizationTestHarness {
     let mut builder = OptimizationTestHarness::builder()
         .table("events", FLA189_SEALED)
         .extra_segment(FLA189_SECOND)
         .mutable_segment(hot)
         .star_tree_config(fla189_star_tree_config());
-    if managed {
-        builder = builder.managed();
-    }
     if partial {
         builder = builder.skip_index_on_second_segment();
     }
@@ -2593,28 +2543,22 @@ pub const FLA191_MIXED_ROWS: &str = "country,device,browser,page_url,duration_ms
 /// `FLA191_HOT` mutable segment with the FLA-191 star-tree config — the
 /// chain `install_legacy_star_tree_index` installs into. Had been copied
 /// into three builder chains (FLA-194 round-3 finding 1).
-pub async fn build_fla191_legacy_harness(managed: bool) -> OptimizationTestHarness {
-    let mut builder = OptimizationTestHarness::builder()
+pub async fn build_fla191_legacy_harness() -> OptimizationTestHarness {
+    let builder = OptimizationTestHarness::builder()
         .table("t", FLA191_SEALED)
         .star_tree_config(fla191_config())
         .mutable_segment(FLA191_HOT);
-    if managed {
-        builder = builder.managed();
-    }
     builder.build().await
 }
 
 /// FLA-191 mixed legacy fixture: the two-row `FLA191_MIXED_ROWS` segment
 /// plus `FLA191_SEALED` as its second segment — the chain
 /// `install_mixed_legacy_indexes` installs into.
-pub async fn build_fla191_mixed_harness(managed: bool) -> OptimizationTestHarness {
-    let mut builder = OptimizationTestHarness::builder()
+pub async fn build_fla191_mixed_harness() -> OptimizationTestHarness {
+    let builder = OptimizationTestHarness::builder()
         .table("t", FLA191_MIXED_ROWS)
         .extra_segment(FLA191_SEALED)
         .star_tree_config(fla191_config());
-    if managed {
-        builder = builder.managed();
-    }
     builder.build().await
 }
 

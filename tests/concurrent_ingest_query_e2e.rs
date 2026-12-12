@@ -5,7 +5,7 @@
 //! uses (`IngestionTask::flush_segment_locked`): take the table's seal lock,
 //! `freeze_capture`, `seal_segment`, then publish the sealed segment, which
 //! retires the flushed mutable rows in the same snapshot. Several readers query
-//! the table through `ManagedQuery`, the entry the HTTP API uses, the whole time.
+//! the table through the plain session the HTTP API uses, the whole time.
 //!
 //! Two tables run the same way: an append-only one, and an upsert one whose
 //! writer repeats keys. Both writers admit every batch through
@@ -37,7 +37,6 @@ use rust_olap::ingestion::flush::streaming_segment_id;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::ingestion::publish::SealedPublication;
-use rust_olap::managed_query::ManagedQuery;
 use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::table_provider::SegmentTable;
 use rust_olap::upsert::manager::{Admission, PartitionUpsertManager};
@@ -142,7 +141,7 @@ impl Rig {
         let tmp = TempDir::new().expect("temp dir");
         let data_dir = tmp.path().join("data");
         // Managed: the catalog carries the reader policy, as the server's does.
-        let catalog = new_harness_catalog(&data_dir, true);
+        let catalog = new_harness_catalog(&data_dir);
         let sink = local_warehouse_sink(&data_dir).await;
         let schema = schema();
         sink.create_table(
@@ -286,6 +285,14 @@ impl Rig {
     }
 }
 
+/// One statement on the session the API handlers use.
+async fn collect_sql(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+) -> anyhow::Result<Vec<RecordBatch>> {
+    Ok(ctx.sql(sql).await?.collect().await?)
+}
+
 /// What a run saw: every violation and every query error, as text.
 #[derive(Default)]
 struct Outcome {
@@ -330,11 +337,7 @@ async fn reader(
             "SELECT COUNT(*) FROM events",
             "SELECT COUNT(*), COUNT(DISTINCT id) FROM events",
         ] {
-            let result = async {
-                let query = ManagedQuery::begin(&ctx, None).await?;
-                query.collect(sql).await
-            }
-            .await;
+            let result = collect_sql(&ctx, sql).await;
             // Rows the writer has begun to append, read AFTER the query: nothing
             // the query saw can exceed it.
             let upper = started.load(Ordering::SeqCst);
@@ -447,11 +450,12 @@ async fn run(kind: Kind) -> Vec<Outcome> {
     }
 
     // The writer has stopped: the table holds exactly what was written.
-    let query = ManagedQuery::begin(&rig.ctx, None).await.expect("begin");
-    let batches = query
-        .collect("SELECT COUNT(*), COUNT(DISTINCT id), SUM(v) FROM events")
-        .await
-        .expect("final query");
+    let batches = collect_sql(
+        &rig.ctx,
+        "SELECT COUNT(*), COUNT(DISTINCT id), SUM(v) FROM events",
+    )
+    .await
+    .expect("final query");
     assert_eq!(
         only_i64(&batches, 0),
         kind.expected_total(),

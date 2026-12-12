@@ -3,18 +3,14 @@ source: tests/common/mod.rs
 description: "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480"
 expression: text
 ---
-LifetimeExec
-  LifetimeExec
-    SortPreservingMergeExec: [time_bucket@0 ASC NULLS LAST, event_type@1 ASC NULLS LAST], fetch=480
-      ProjectionExec: expr=[event_hour@0 as time_bucket, event_type@1 as event_type, count(Int64(1))@2 as value]
-        SortExec: TopK(fetch=480), expr=[event_hour@0 ASC NULLS LAST, event_type@1 ASC NULLS LAST], preserve_partitioning=[true]
-          AggregateExec: mode=FinalPartitioned, gby=[event_hour@0 as event_hour, event_type@1 as event_type], aggr=[count(Int64(1))]
-            RepartitionExec: partitioning=Hash([event_hour@0, event_type@1], 4), input_partitions=5
-              AggregateExec: mode=Partial, gby=[event_hour@0 as event_hour, event_type@1 as event_type], aggr=[count(Int64(1))]
+SortPreservingMergeExec: [time_bucket@0 ASC NULLS LAST, event_type@1 ASC NULLS LAST], fetch=480
+  ProjectionExec: expr=[event_hour@0 as time_bucket, event_type@1 as event_type, count(Int64(1))@2 as value]
+    SortExec: TopK(fetch=480), expr=[event_hour@0 ASC NULLS LAST, event_type@1 ASC NULLS LAST], preserve_partitioning=[true]
+      AggregateExec: mode=FinalPartitioned, gby=[event_hour@0 as event_hour, event_type@1 as event_type], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=Hash([event_hour@0, event_type@1], 4), input_partitions=4
+          AggregateExec: mode=Partial, gby=[event_hour@0 as event_hour, event_type@1 as event_type], aggr=[count(Int64(1))]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+              UnionExec
+                DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[event_hour, event_type], file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13 AND event_hour@0 >= 2026-10-29 13 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13 AND event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
                 FilterExec: event_hour@0 >= 2026-10-29 13
-                  LifetimeExec
-                    UnionExec
-                      LifetimeExec
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
-                          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[event_hour, event_type], file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
-                      DataSourceExec: partitions=1, partition_sizes=[1]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
