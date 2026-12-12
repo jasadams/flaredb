@@ -647,34 +647,7 @@ pub fn start_ingestion_pipeline(
         config,
         repl_state.source_metadata_timeout,
     )?);
-    if let Err(error) = source.refresh_now(&metadata) {
-        // The failed start registered a provider and mutable list but activated
-        // no source; undo them so the caller's failure path sees a clean table.
-        let mut causes = vec![format!("{error:#}")];
-        if let Err(release) = source.release_pending() {
-            causes.push(format!("releasing pending partitions: {release:#}"));
-        }
-        if let Err(deregister) = ctx.deregister_table(format!("public.{table_name}")) {
-            causes.push(format!("deregistering the session table: {deregister}"));
-        }
-        if let Err(deregister) =
-            rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
-                &repl_state.table_provider_registry,
-                table_name,
-            )
-        {
-            causes.push(format!("deregistering the provider: {deregister:#}"));
-        }
-        match repl_state.mutable_segments_registry.write() {
-            Ok(mut registry) => {
-                registry.remove(table_name);
-            }
-            Err(poison) => causes.push(format!("mutable segments registry: {poison}")),
-        }
-        return Err(anyhow::anyhow!(causes.join("; "))).with_context(|| {
-            format!("failed to register ingestion partitions for '{table_name}'")
-        });
-    }
+    source.refresh_now(&metadata);
     let watcher =
         tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));
     repl_state.active_ingestions.insert(

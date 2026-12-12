@@ -121,13 +121,9 @@ impl LiveSource {
     }
 
     /// Ask the brokers once and apply the answer. Used at startup so a table
-    /// whose topic exists is consuming before startup returns, and a partition
-    /// that cannot be registered fails the start.
-    ///
-    /// # Errors
-    /// A partition could not be registered or activated.
-    pub fn refresh_now(&self, metadata: &TopicMetadata) -> Result<()> {
-        self.apply_probe(tokio::task::block_in_place(|| metadata.partitions()))
+    /// whose topic exists is consuming before startup returns.
+    pub fn refresh_now(&self, metadata: &TopicMetadata) {
+        self.apply_probe(tokio::task::block_in_place(|| metadata.partitions()));
     }
 
     /// Refresh on `interval` until shut down. A failed refresh is recorded in
@@ -159,57 +155,42 @@ impl LiveSource {
                     return;
                 }
             };
-            if let Err(error) = self.apply_probe(result) {
-                tracing::error!(table = %self.spec.config.table_name, "ingestion source refresh failed: {error:#}");
-            }
+            self.apply_probe(result);
         }
     }
 
     /// Apply what the brokers said about the topic: add the partitions that
     /// have no source, activate them, and report the table's state.
-    ///
-    /// A failed probe (brokers unreachable, topic missing) is a retried source
-    /// state and returns `Ok`; a partition that cannot be registered or
-    /// activated is returned as an error.
-    pub(crate) fn apply_probe(&self, probe: Result<Option<i32>>) -> Result<()> {
+    pub(crate) fn apply_probe(&self, probe: Result<Option<i32>>) {
         let table = &self.spec.config.table_name;
-        let outcome = match probe {
-            Ok(None) => {
-                if self.partition_count() == 0 {
-                    self.report(
-                        WAITING_FOR_TOPIC,
-                        Some(format!(
-                            "topic '{}' does not exist on '{}'; waiting for it to appear",
-                            self.spec.config.topic, self.spec.config.kafka_brokers
-                        )),
-                    )?;
-                }
-                self.activate()
-            }
-            Ok(Some(count)) => self.add_partitions(count),
+        let outcome = probe.and_then(|count| {
+            count.map_or_else(
+                || {
+                    if self.partition_count() == 0 {
+                        self.report(
+                            WAITING_FOR_TOPIC,
+                            Some(format!(
+                                "topic '{}' does not exist on '{}'; waiting for it to appear",
+                                self.spec.config.topic, self.spec.config.kafka_brokers
+                            )),
+                        )?;
+                    }
+                    self.activate()
+                },
+                |count| self.add_partitions(count),
+            )
+        });
+        let reported = match outcome {
+            Ok(()) if self.partition_count() > 0 => self.clear_report(),
+            Ok(()) => Ok(()),
             Err(error) => {
                 tracing::warn!(table = %table, "ingestion source refresh failed: {error:#}");
-                self.report("error", Some(format!("{error:#}")))?;
-                return Ok(());
+                self.report("error", Some(format!("{error:#}")))
             }
         };
-        match &outcome {
-            Ok(()) if self.partition_count() > 0 => {
-                if let Err(error) = self.clear_report() {
-                    tracing::error!(table = %table, "ingestion source status not recorded: {error:#}");
-                    return Err(error);
-                }
-            }
-            Ok(()) => {}
-            Err(error) => {
-                tracing::warn!(table = %table, "ingestion source refresh failed: {error:#}");
-                if let Err(report) = self.report("error", Some(format!("{error:#}"))) {
-                    tracing::error!(table = %table, "ingestion source status not recorded: {report:#}");
-                    return Err(report);
-                }
-            }
+        if let Err(error) = reported {
+            tracing::error!(table = %table, "ingestion source status not recorded: {error:#}");
         }
-        outcome
     }
 
     /// Give every partition below `count` that has no source one, then

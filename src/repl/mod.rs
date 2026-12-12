@@ -37,27 +37,6 @@ pub struct ActiveIngestion {
     pub topic: String,
 }
 
-/// A failed stop before a DROP. `tasks_stopped` says whether every partition
-/// task has finished (possibly after being aborted): only then may the DROP
-/// rebuild from Iceberg and restart ingestion.
-#[derive(Debug)]
-pub struct StopForDropError {
-    pub error: anyhow::Error,
-    pub tasks_stopped: bool,
-}
-
-impl std::fmt::Display for StopForDropError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "failed to stop ingestion")
-    }
-}
-
-impl std::error::Error for StopForDropError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.error.as_ref())
-    }
-}
-
 impl ActiveIngestion {
     /// Partitions that have a source now (zero while the topic is missing).
     #[must_use]
@@ -90,42 +69,28 @@ impl ActiveIngestion {
         }
     }
 
-    /// Stop for a DROP: wait for every partition task to finish.
-    ///
-    /// A task that finished after reporting a persistence failure counts as
-    /// stopped, because its unsaved input belongs to the table being dropped.
-    /// A task that misses the deadline is aborted and awaited again. The error
-    /// says whether every task is now finished (`tasks_stopped`), which decides
-    /// whether the caller may rebuild and restart.
-    ///
-    /// # Errors
-    /// A partition task did not finish, the watcher failed, or pending
-    /// partitions could not be released.
-    pub async fn stop_for_drop(&mut self, timeout: std::time::Duration) -> anyhow::Result<()> {
-        let (tasks, source_error) = self.release_source().await;
-        let tasks_result =
-            rust_olap::ingestion::task::shutdown_tasks_for_drop(&tasks, timeout).await;
-        let tasks_stopped = match &tasks_result {
-            Ok(()) => true,
-            Err(error) => matches!(
-                error.downcast_ref::<rust_olap::ingestion::task::DropTaskStopError>(),
-                Some(rust_olap::ingestion::task::DropTaskStopError::Aborted { .. })
-            ),
-        };
-        let mut causes = Vec::new();
-        if let Some(error) = source_error {
-            causes.push(format!("{error:#}"));
+    /// Abort every partition task for a DROP and wait, without a deadline, for
+    /// each to finish. Unsaved input belongs to the table being dropped; a seal
+    /// already inside an Iceberg commit finishes that commit first.
+    pub async fn stop_for_drop(&mut self) {
+        // Set the abort before the shutdown flag, so a partition that notices
+        // the shutdown skips its final drain instead of sealing once more.
+        let initial = self.source.tasks().unwrap_or_default();
+        for task in &initial {
+            task.abort();
         }
-        if let Err(error) = &tasks_result {
-            causes.push(format!("{error:#}"));
+        self.source.request_shutdown();
+        if let Some(watcher) = self.watcher.take() {
+            // A panicked watcher has ended; there is nothing left to join.
+            let _ = watcher.await;
         }
-        if causes.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow::Error::new(StopForDropError {
-                error: anyhow::anyhow!(causes.join("; ")),
-                tasks_stopped,
-            }))
+        let _ = self.source.release_pending();
+        let tasks = self.source.tasks().unwrap_or_default();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in &tasks {
+            task.abort_and_wait().await;
         }
     }
 
@@ -207,8 +172,6 @@ pub struct ReplState {
     pub source_refresh_interval: std::time::Duration,
     /// How long one topic metadata request may take before it fails.
     pub source_metadata_timeout: std::time::Duration,
-    /// How long DROP waits for one ingestion task to finish before aborting it.
-    pub drop_task_timeout: std::time::Duration,
     pub indexer: BackgroundIndexer,
     pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
@@ -324,7 +287,6 @@ impl ReplState {
                 crate::cli::DEFAULT_INGESTION_METADATA_REFRESH_SECS,
             ),
             source_metadata_timeout: rust_olap::ingestion::task::TopicMetadata::DEFAULT_TIMEOUT,
-            drop_task_timeout: rust_olap::ingestion::task::DROP_TASK_TIMEOUT,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone()),
@@ -617,21 +579,7 @@ pub async fn drop_table_command(
         .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
         .get(table_name)
         .cloned();
-    if let Err(stop_error) = stop_ingestion_for_drop(table_name, repl_state).await {
-        return handle_failed_ingestion_stop(
-            FailedIngestionStop {
-                ctx,
-                catalog,
-                data_dir,
-                table_name,
-                stop_error,
-                provider_handle,
-                mutable_segments,
-            },
-            repl_state,
-        )
-        .await;
-    }
+    stop_ingestion_for_drop(table_name, repl_state).await;
     // An ingestion-registered provider (OlapSchema override) must not keep the
     // dropped table planable after its catalog entry is gone. Keep it so a
     // refused DROP can put it back.
@@ -673,90 +621,10 @@ pub async fn drop_table_command(
                 refusal: &refusal,
             },
             repl_state,
-        )?;
+        )
+        .await?;
     }
     dropped
-}
-
-/// A DROP whose ingestion stop failed before the table was touched.
-struct FailedIngestionStop<'a> {
-    ctx: &'a SessionContext,
-    catalog: &'a Arc<RwLock<Catalog>>,
-    data_dir: &'a Path,
-    table_name: &'a str,
-    stop_error: anyhow::Error,
-    provider_handle:
-        Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
-    mutable_segments:
-        Option<Arc<RwLock<Vec<Arc<rust_olap::ingestion::mutable_segment::MutableSegment>>>>>,
-}
-
-/// React to a failed ingestion stop: only restart when every old task has
-/// ended; rebuild from Iceberg first because an aborted seal may have committed.
-async fn handle_failed_ingestion_stop(
-    failure: FailedIngestionStop<'_>,
-    repl_state: &mut ReplState,
-) -> Result<()> {
-    let FailedIngestionStop {
-        ctx,
-        catalog,
-        data_dir,
-        table_name,
-        stop_error,
-        provider_handle,
-        mutable_segments,
-    } = failure;
-    let tasks_stopped = stop_error
-        .downcast_ref::<StopForDropError>()
-        .is_some_and(|error| error.tasks_stopped);
-    let reason = format!("{stop_error:#}");
-    if !tasks_stopped {
-        // Nothing may restart while the old tasks still run.
-        let failure = anyhow::anyhow!("DROP aborted: {stop_error:#}");
-        crate::recovery::record_ingestion_start_failure(repl_state, table_name, &failure)?;
-        return Err(failure);
-    }
-    // The old tasks are finished. A seal already in flight may have committed
-    // to Iceberg but not reached memory, so rebuild from Iceberg before reading
-    // the watermark and restarting.
-    let mut causes = Vec::new();
-    match rebuild_table_from_iceberg(catalog, data_dir, repl_state, table_name).await {
-        Ok(()) => {
-            if let Err(error) =
-                refresh_captured_provider(provider_handle.as_ref(), catalog, table_name)
-            {
-                causes.push(format!(
-                    "refreshing the captured provider failed: {error:#}"
-                ));
-            }
-        }
-        Err(error) => causes.push(format!("rebuilding from Iceberg failed: {error:#}")),
-    }
-    if !causes.is_empty() {
-        let failure = anyhow::anyhow!("DROP aborted: {stop_error:#}; {}", causes.join("; "));
-        crate::recovery::record_ingestion_start_failure(repl_state, table_name, &failure)?;
-        return Err(failure);
-    }
-    let restored = restore_after_refused_drop(
-        RefusedDropRestore {
-            ctx,
-            catalog,
-            data_dir,
-            table_name,
-            session_provider: None,
-            provider_handle,
-            mutable_segments,
-            had_ingestion: true,
-            refusal: &reason,
-        },
-        repl_state,
-    );
-    match restored {
-        Ok(()) => Err(stop_error).context(
-            "DROP aborted; the table's ingestion was restarted after rebuilding from Iceberg",
-        ),
-        Err(restore_error) => Err(restore_error),
-    }
 }
 
 /// What [`restore_after_refused_drop`] puts back after a refused Iceberg drop.
@@ -777,12 +645,71 @@ struct RefusedDropRestore<'a> {
 
 /// Put back what [`drop_table_command`] stopped before a refused Iceberg drop.
 ///
-/// An ingesting table restarts through the normal start path from its Iceberg
-/// configuration. When that start fails, its partial registrations are undone,
-/// the captured provider and mutable segments are restored in both the session
-/// and the registries, and the table is marked `Failed` with its error recorded
-/// exactly as a normal start failure does.
-fn restore_after_refused_drop(
+/// Ingestion was aborted, so memory may lag a seal that committed before the
+/// abort: rebuild the table from Iceberg first. An ingesting table then restarts
+/// through the normal start path and the DROP checks that all its partitions
+/// registered; a failed restart stops its new source, restores the captured
+/// provider and mutable segments, and records the failure like a normal start.
+async fn restore_after_refused_drop(
+    restore: RefusedDropRestore<'_>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    if !restore.had_ingestion {
+        return restore_captured_provider(
+            restore.ctx,
+            restore.table_name,
+            restore.session_provider,
+            restore.provider_handle,
+            restore.mutable_segments,
+            repl_state,
+        );
+    }
+    if let Err(error) = rebuild_table_from_iceberg(
+        restore.catalog,
+        restore.data_dir,
+        repl_state,
+        restore.table_name,
+    )
+    .await
+    {
+        let failure = anyhow::anyhow!(
+            "DROP of '{}' aborted ({}); rebuilding from Iceberg failed: {error:#}",
+            restore.table_name,
+            restore.refusal
+        );
+        let record = record_unavailable(repl_state, restore.table_name, &error);
+        return match record {
+            Ok(()) => Err(failure),
+            Err(record_error) => Err(anyhow::anyhow!(
+                "{failure:#}; recording the failure failed: {record_error:#}"
+            )),
+        };
+    }
+    if let Err(error) = refresh_captured_provider(
+        restore.provider_handle.as_ref(),
+        restore.catalog,
+        restore.table_name,
+    ) {
+        let failure = anyhow::anyhow!(
+            "DROP of '{}' aborted ({}); refreshing the rebuilt provider failed: {error:#}",
+            restore.table_name,
+            restore.refusal
+        );
+        let record =
+            crate::recovery::record_ingestion_start_failure(repl_state, restore.table_name, &error);
+        return match record {
+            Ok(()) => Err(failure),
+            Err(record_error) => Err(anyhow::anyhow!(
+                "{failure:#}; recording the failure failed: {record_error:#}"
+            )),
+        };
+    }
+    restart_refused_drop(restore, repl_state).await
+}
+
+/// Restart a refused drop's ingestion from Iceberg and verify every broker
+/// partition registered; a failed start is stopped completely and undone once.
+async fn restart_refused_drop(
     restore: RefusedDropRestore<'_>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
@@ -794,19 +721,60 @@ fn restore_after_refused_drop(
         session_provider,
         provider_handle,
         mutable_segments,
-        had_ingestion,
+        had_ingestion: _,
         refusal,
     } = restore;
-    if had_ingestion {
-        let config = catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-            .get_table(table_name)
-            .and_then(|table| table.ingestion_config().cloned());
-        let Some(config) = config else {
-            let inconsistency = anyhow::anyhow!(
-                "the table has no ingestion configuration to restart, though it was ingesting"
-            );
+    let config = catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+        .get_table(table_name)
+        .and_then(|table| table.ingestion_config().cloned());
+    let Some(config) = config else {
+        let inconsistency = anyhow::anyhow!(
+            "the table has no ingestion configuration to restart, though it was ingesting"
+        );
+        let restore = restore_captured_provider(
+            ctx,
+            table_name,
+            session_provider,
+            provider_handle,
+            mutable_segments,
+            repl_state,
+        );
+        let record =
+            crate::recovery::record_ingestion_start_failure(repl_state, table_name, &inconsistency);
+        let mut causes = vec![format!("{inconsistency:#}")];
+        if let Err(error) = restore {
+            causes.push(format!("restoring the captured provider failed: {error:#}"));
+        }
+        if let Err(error) = record {
+            causes.push(format!("recording the failure failed: {error:#}"));
+        }
+        return Err(anyhow::anyhow!(
+            "DROP of '{table_name}' aborted ({refusal}) and the table's ingestion could not be restarted: {}",
+            causes.join("; ")
+        ));
+    };
+    let restarted = crate::recovery::start_ingestion_pipeline(
+        ctx, data_dir, catalog, repl_state, table_name, &config,
+    );
+    let registered =
+        restarted.and_then(|()| all_partitions_registered(repl_state, table_name, &config));
+    match registered {
+        Ok(()) => {
+            // A normal recovered start marks the table Ready once its pipeline
+            // resumes; do the same for a restarted one.
+            if let Err(error) = rust_olap::health::mark(
+                &repl_state.recovery,
+                table_name,
+                rust_olap::health::RecoveryStatus::Ready,
+            ) {
+                eprintln!("Warning: failed to mark '{table_name}' ready: {error}");
+            }
+            Ok(())
+        }
+        Err(restart) => {
+            let undo = undo_started_source(ctx, table_name, repl_state).await;
             let restore = restore_captured_provider(
                 ctx,
                 table_name,
@@ -815,87 +783,48 @@ fn restore_after_refused_drop(
                 mutable_segments,
                 repl_state,
             );
-            let record = crate::recovery::record_ingestion_start_failure(
-                repl_state,
-                table_name,
-                &inconsistency,
-            );
-            let mut causes = vec![format!("{inconsistency:#}")];
+            let record =
+                crate::recovery::record_ingestion_start_failure(repl_state, table_name, &restart);
+            let mut causes = vec![format!("restarting its ingestion failed ({restart:#})")];
+            if let Err(error) = undo {
+                causes.push(format!("undoing the partial start failed: {error:#}"));
+            }
             if let Err(error) = restore {
                 causes.push(format!("restoring the captured provider failed: {error:#}"));
             }
             if let Err(error) = record {
                 causes.push(format!("recording the failure failed: {error:#}"));
             }
-            return Err(anyhow::anyhow!(
-                "DROP of '{table_name}' aborted ({refusal}) and the table's ingestion could not be restarted: {}",
+            Err(anyhow::anyhow!(
+                "DROP of '{table_name}' aborted ({refusal}) and {}",
                 causes.join("; ")
-            ));
-        };
-        match crate::recovery::start_ingestion_pipeline(
-            ctx, data_dir, catalog, repl_state, table_name, &config,
-        ) {
-            Ok(()) => {
-                // A normal recovered start marks the table Ready once its
-                // pipeline resumes; do the same for a restarted one.
-                if let Err(error) = rust_olap::health::mark(
-                    &repl_state.recovery,
-                    table_name,
-                    rust_olap::health::RecoveryStatus::Ready,
-                ) {
-                    eprintln!("Warning: failed to mark '{table_name}' ready: {error}");
-                }
-                return Ok(());
-            }
-            Err(restart) => {
-                let undo = undo_partial_start(ctx, table_name, repl_state);
-                let restore = restore_captured_provider(
-                    ctx,
-                    table_name,
-                    session_provider,
-                    provider_handle,
-                    mutable_segments,
-                    repl_state,
-                );
-                let record = crate::recovery::record_ingestion_start_failure(
-                    repl_state, table_name, &restart,
-                );
-                let mut causes = vec![format!("restarting its ingestion failed ({restart:#})")];
-                if let Err(error) = undo {
-                    causes.push(format!("undoing the partial start failed: {error:#}"));
-                }
-                if let Err(error) = restore {
-                    causes.push(format!("restoring the captured provider failed: {error:#}"));
-                }
-                if let Err(error) = record {
-                    causes.push(format!("recording the failure failed: {error:#}"));
-                }
-                return Err(anyhow::anyhow!(
-                    "DROP of '{table_name}' aborted ({refusal}) and {}",
-                    causes.join("; ")
-                ));
-            }
+            ))
         }
     }
-    restore_captured_provider(
-        ctx,
-        table_name,
-        session_provider,
-        provider_handle,
-        mutable_segments,
-        repl_state,
-    )
 }
 
-/// Remove what a failed restart registered, so the captured pre-drop provider
-/// and segments are the only ones left. Every step is attempted and every
-/// failure is returned.
-fn undo_partial_start(
+/// Mark a table whose rebuilt state could not be read `Unavailable` and record
+/// the cause, as startup does for a failed committed recovery.
+fn record_unavailable(
+    repl_state: &ReplState,
+    table_name: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    rust_olap::health::mark_unavailable(&repl_state.recovery, table_name, &format!("{error:#}"))?;
+    crate::recovery::record_ingestion_failure(&repl_state.health_registry, table_name, error)
+}
+
+/// Stop a failed restart's new source completely (its tasks are aborted and
+/// awaited) and remove its session, provider and mutable-segment registrations.
+async fn undo_started_source(
     ctx: &SessionContext,
     table_name: &str,
     repl_state: &mut ReplState,
 ) -> Result<()> {
     let mut failures = Vec::new();
+    if let Some(mut active) = repl_state.active_ingestions.remove(table_name) {
+        active.stop_for_drop().await;
+    }
     if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
         failures.push(format!("session deregistration: {error}"));
     }
@@ -911,15 +840,39 @@ fn undo_partial_start(
         }
         Err(error) => failures.push(format!("mutable segments registry: {error}")),
     }
-    repl_state.active_ingestions.remove(table_name);
     if failures.is_empty() {
         Ok(())
     } else {
         Err(anyhow::anyhow!(
-            "failed to undo the partial restart: {}",
+            "failed to undo the started ingestion: {}",
             failures.join("; ")
         ))
     }
+}
+
+/// Whether every partition the broker reports for the table is registered on its
+/// restarted source. A missing topic has nothing to register.
+fn all_partitions_registered(
+    repl_state: &ReplState,
+    table_name: &str,
+    config: &rust_olap::ingestion::config::IngestionConfig,
+) -> Result<()> {
+    let metadata =
+        rust_olap::ingestion::task::TopicMetadata::new(config, repl_state.source_metadata_timeout)?;
+    let expected = tokio::task::block_in_place(|| metadata.partitions())?;
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let active = repl_state
+        .active_ingestions
+        .get(table_name)
+        .with_context(|| format!("restarted ingestion for '{table_name}' is missing"))?;
+    anyhow::ensure!(
+        active.source.partition_count() >= expected,
+        "registered {} of {expected} partitions",
+        active.source.partition_count()
+    );
+    Ok(())
 }
 
 /// Re-register the captured provider and mutable-segment list in the session and
@@ -959,30 +912,22 @@ fn restore_captured_provider(
     Ok(())
 }
 
-/// Stop and join the table's ingestion, if it has one. The table's entry stays
-/// visible until its tasks have finished; a failed join puts it back. The
-/// Iceberg ingestion configuration is not rewritten: the table is about to be
-/// dropped.
-async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) -> Result<()> {
+/// Stop the table's ingestion, if it has one. Every partition task is aborted
+/// and awaited with no deadline; a task that ended with an error has still
+/// ended, which is all the DROP needs. The Iceberg ingestion configuration is
+/// not rewritten: the table is about to be dropped.
+async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) {
     let Some(mut active) = repl_state.active_ingestions.remove(table_name) else {
-        return Ok(());
+        return;
     };
-    // A failed stop is not put back: its watcher is gone and its tasks were
-    // asked to stop (or aborted). The caller rebuilds and restarts the table's
-    // ingestion from its Iceberg configuration.
-    let timeout = repl_state.drop_task_timeout;
-    active.stop_for_drop(timeout).await?;
+    // Every task is aborted and awaited; a task that ended with an error has
+    // still ended, which is all the DROP needs.
+    active.stop_for_drop().await;
     if repl_state.active_ingestions.is_empty()
         && let Some(runtime) = repl_state.ingestion_runtime.take()
     {
-        runtime.shutdown().await.map_err(|error| {
-            anyhow::Error::new(StopForDropError {
-                error: anyhow::anyhow!("ingestion runtime shutdown failed: {error:#}"),
-                tasks_stopped: true,
-            })
-        })?;
+        let _ = runtime.shutdown().await;
     }
-    Ok(())
 }
 
 /// Rebuild one table's in-memory committed state from Iceberg, as startup does.

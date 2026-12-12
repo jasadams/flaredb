@@ -156,8 +156,8 @@ struct LoopContext {
     manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
-    /// Set by a DROP whose stop deadline was missed: the dispatcher retires this
-    /// partition without another seal.
+    /// Set by a DROP: the dispatcher retires this partition without its final
+    /// drain or another seal.
     abort: Arc<AtomicBool>,
     /// Registry and baseline bytes the runtime held when this partition was
     /// admitted: a lower bound used only for the early oversize check; the
@@ -1021,96 +1021,6 @@ fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
         && a.group_id == b.group_id
 }
 
-/// How long a table DROP waits for each of its ingestion tasks to finish.
-///
-/// The bound covers the final drain and seal a task runs on shutdown, which
-/// shares the ingestion runtime with every other table; a slow seal elsewhere can
-/// delay it. A DROP that misses the bound aborts the table's partition tasks,
-/// waits for them to end, rebuilds the table's in-memory state from Iceberg (a
-/// seal already in flight may have committed) and restarts ingestion. The DROP
-/// reports an error; once it has returned, retrying the DROP is safe.
-pub const DROP_TASK_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Why a table's ingestion tasks did not stop promptly for a DROP.
-#[derive(Debug)]
-pub enum DropTaskStopError {
-    /// The deadline was missed; the tasks were aborted and every one finished.
-    /// A seal already in flight may have committed, so the caller rebuilds from
-    /// Iceberg before restarting.
-    Aborted { detail: String },
-    /// The deadline was missed and the tasks still did not finish after the
-    /// abort. Nothing may restart while they run.
-    StillRunning { detail: String },
-}
-
-impl std::fmt::Display for DropTaskStopError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Aborted { detail } => write!(
-                formatter,
-                "ingestion tasks missed the DROP deadline and were aborted: {detail}"
-            ),
-            Self::StillRunning { detail } => write!(
-                formatter,
-                "ingestion tasks did not finish after being aborted: {detail}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DropTaskStopError {}
-
-async fn wait_for_tasks(tasks: &[Arc<IngestionTask>], timeout: Duration) -> Vec<String> {
-    futures::future::join_all(
-        tasks
-            .iter()
-            .enumerate()
-            .map(|(partition, task)| async move {
-                task.shutdown_for_drop(timeout)
-                    .await
-                    .err()
-                    .map(|error| format!("partition {partition}: {error:#}"))
-            }),
-    )
-    .await
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-/// Stop every task of a table being dropped, awaiting all of them.
-///
-/// A task that finished after a persistence failure is stopped (its input
-/// belongs to the table being dropped). If any task misses the deadline, every
-/// task is aborted and awaited again; a task that still does not finish is a
-/// real error because nothing may restart while it runs.
-///
-/// # Errors
-/// [`DropTaskStopError`] when the deadline was missed.
-pub async fn shutdown_tasks_for_drop(
-    tasks: &[Arc<IngestionTask>],
-    timeout: Duration,
-) -> Result<()> {
-    let first = wait_for_tasks(tasks, timeout).await;
-    if first.is_empty() {
-        return Ok(());
-    }
-    for task in tasks {
-        task.abort();
-    }
-    let second = wait_for_tasks(tasks, timeout).await;
-    if second.is_empty() {
-        return Err(anyhow::Error::new(DropTaskStopError::Aborted {
-            detail: first.join("; "),
-        }));
-    }
-    let mut detail = first;
-    detail.extend(second);
-    Err(anyhow::Error::new(DropTaskStopError::StillRunning {
-        detail: detail.join("; "),
-    }))
-}
-
 /// A streaming ingestion task for a single Kafka partition.
 ///
 /// Created via [`IngestionTask::start`], which registers this partition in the
@@ -1239,46 +1149,46 @@ impl IngestionTask {
         self.shutdown.store(true, Ordering::Release);
     }
 
-    /// Abort this partition after a DROP deadline: the dispatcher retires it
-    /// without another seal. A seal already in flight may still commit; the
-    /// DROP rebuilds the table's memory from Iceberg afterwards.
+    /// Abort this partition for a DROP: the dispatcher retires it without its
+    /// final drain or another seal. A seal already in flight may still commit;
+    /// the DROP waits for the task and, if it is refused, rebuilds memory from
+    /// Iceberg.
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Release);
     }
 
     pub async fn shutdown(&self) -> Result<()> {
         self.request_shutdown();
-        if self.wait_until_completed(None).await? {
+        if self.wait_until_completed().await? {
             anyhow::bail!("ingestion shutdown failed to persist admitted input");
         }
         Ok(())
     }
 
     /// Wait for the task loop to finish. Returns whether it reported a
-    /// persistence failure. With a deadline, a task that has not finished is an
-    /// error instead of an unbounded wait.
-    async fn wait_until_completed(&self, deadline: Option<tokio::time::Instant>) -> Result<bool> {
+    /// persistence failure.
+    async fn wait_until_completed(&self) -> Result<bool> {
         while !self.completed.load(Ordering::Acquire) {
-            if let Some(deadline) = deadline
-                && tokio::time::Instant::now() >= deadline
-            {
-                anyhow::bail!("ingestion task did not finish before its deadline");
-            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(self.stats.flush_failed())
     }
 
-    /// Request shutdown for a table DROP and wait for the task to finish.
-    ///
-    /// A task that finished after reporting a persistence failure counts as
-    /// stopped: its unsaved input belongs to the table being dropped. A task
-    /// that does not finish before `timeout` is an error.
-    pub async fn shutdown_for_drop(&self, timeout: Duration) -> Result<()> {
+    /// Abort for a DROP and wait, without a deadline, until the dispatcher has
+    /// retired the task. Unsaved input belongs to the table being dropped; a
+    /// seal already inside an Iceberg commit finishes that commit first.
+    pub async fn abort_and_wait(&self) {
         self.request_shutdown();
-        self.wait_until_completed(Some(tokio::time::Instant::now() + timeout))
-            .await?;
-        Ok(())
+        self.abort();
+        while !self.completed.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Whether a DROP has aborted this task.
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.abort.load(Ordering::Acquire)
     }
 
     /// Request a seal on the same bounded lane as automatic persistence.
@@ -1671,7 +1581,9 @@ impl IngestionTask {
     ) -> bool {
         let ctx = &contexts[index];
         if ctx.shutdown.load(Ordering::Acquire) {
-            if let Err((failed, error)) = Self::drain_all(contexts).await {
+            if !ctx.abort.load(Ordering::Acquire)
+                && let Err((failed, error)) = Self::drain_all(contexts).await
+            {
                 Self::fail(&contexts[failed], "persistence_failed", &error);
                 stop_table(contexts, stopped, &contexts[failed].config.table_name);
             }
@@ -1793,7 +1705,10 @@ impl IngestionTask {
     ) -> bool {
         let ctx = &contexts[index];
         loop {
-            if ctx.shutdown.load(Ordering::Acquire) || stopped[index] {
+            if ctx.shutdown.load(Ordering::Acquire)
+                || ctx.abort.load(Ordering::Acquire)
+                || stopped[index]
+            {
                 return false;
             }
             if super::memory_pressure::PressureLevel::from_u8(
@@ -1880,6 +1795,10 @@ impl IngestionTask {
                 return false;
             }
             if !drained {
+                if ctx.abort.load(Ordering::Acquire) {
+                    stopped[index] = true;
+                    return false;
+                }
                 Self::update_health(ctx, |h| "reader_pinned".clone_into(&mut h.status));
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -1897,7 +1816,7 @@ impl IngestionTask {
         contexts: &[LoopContext],
     ) -> std::result::Result<(), (usize, anyhow::Error)> {
         for (index, ctx) in contexts.iter().enumerate() {
-            if ctx.stats.flush_failed() {
+            if ctx.stats.flush_failed() || ctx.abort.load(Ordering::Acquire) {
                 continue;
             }
             let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
@@ -1910,7 +1829,7 @@ impl IngestionTask {
             }
         }
         for (index, ctx) in contexts.iter().enumerate() {
-            if ctx.stats.flush_failed() {
+            if ctx.stats.flush_failed() || ctx.abort.load(Ordering::Acquire) {
                 continue;
             }
             let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
@@ -2056,11 +1975,17 @@ impl IngestionTask {
     /// of the node, so it must not wait: the flush stays due and the next service
     /// tick tries again.
     async fn try_flush_segment(ctx: &LoopContext) -> Result<bool> {
+        if ctx.abort.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let Ok(_seal) = ctx.table_provider.seal_lock().try_lock_owned() else {
             return Ok(false);
         };
-        Self::flush_segment_locked(ctx).await?;
-        Ok(true)
+        match Self::flush_segment_locked(ctx).await {
+            Ok(()) => Ok(true),
+            Err(_) if ctx.abort.load(Ordering::Acquire) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The caller holds the table's seal lock.
@@ -2305,6 +2230,21 @@ impl IngestionTask {
         ctx.set_mutable_segment(successor)
     }
 
+    /// Sleep for `delay`, waking early when the task is aborted. Returns true
+    /// when the abort flag was set.
+    async fn sleep_unless_aborted(abort: &AtomicBool, delay: Duration) -> bool {
+        let mut waited = Duration::ZERO;
+        while waited < delay {
+            if abort.load(Ordering::Acquire) {
+                return true;
+            }
+            let step = Duration::from_millis(50).min(delay.saturating_sub(waited));
+            tokio::time::sleep(step).await;
+            waited += step;
+        }
+        abort.load(Ordering::Acquire)
+    }
+
     /// Seal the frozen batches with exponential backoff.
     ///
     /// Retries up to [`MAX_FLUSH_RETRIES`] times. On transient failures the
@@ -2324,6 +2264,9 @@ impl IngestionTask {
         let mut last_error = None;
 
         for attempt in 0..MAX_FLUSH_RETRIES {
+            if ctx.abort.load(Ordering::Acquire) {
+                anyhow::bail!("ingestion task aborted for DROP");
+            }
             match super::flush::seal_segment(
                 &ctx.iceberg_sink,
                 super::flush::SealInput {
@@ -2347,6 +2290,9 @@ impl IngestionTask {
                 Ok(meta) => return Ok(meta),
                 Err(e) => {
                     last_error = Some(e);
+                    if ctx.abort.load(Ordering::Acquire) {
+                        anyhow::bail!("ingestion task aborted for DROP");
+                    }
                     if attempt + 1 < MAX_FLUSH_RETRIES {
                         let delay = Duration::from_secs(1 << attempt);
                         tracing::warn!(
@@ -2355,7 +2301,9 @@ impl IngestionTask {
                             attempt + 1,
                             last_error.as_ref().expect("just set"),
                         );
-                        tokio::time::sleep(delay).await;
+                        if Self::sleep_unless_aborted(&ctx.abort, delay).await {
+                            anyhow::bail!("ingestion task aborted for DROP");
+                        }
                     } else {
                         tracing::warn!(
                             "flush attempt {}/{MAX_FLUSH_RETRIES} failed for table '{table_name}' \
@@ -2674,75 +2622,43 @@ mod tests {
         })
     }
 
-    /// A DROP treats a finished task that failed to persist as stopped: its
-    /// unsaved input belongs to the table being dropped.
+    /// Aborting a task returns once the dispatcher marks it completed, without
+    /// a deadline.
     #[tokio::test]
-    async fn shutdown_for_drop_accepts_a_finished_task_that_failed_to_persist() {
-        let task = task_stub(true, true);
-        shutdown_tasks_for_drop(&[task], Duration::from_millis(50))
-            .await
-            .expect("a persist failure does not block a DROP");
-    }
-
-    /// Every task is awaited, even when an earlier one reported a persistence
-    /// failure.
-    #[tokio::test]
-    async fn shutdown_tasks_for_drop_awaits_every_task() {
-        let failed = task_stub(true, true);
-        let pending = task_stub(false, false);
-        let completed = Arc::clone(&pending);
-        let flip = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            completed.completed.store(true, Ordering::Release);
-        });
-        shutdown_tasks_for_drop(&[failed, Arc::clone(&pending)], Duration::from_secs(1))
-            .await
-            .expect("both tasks are awaited");
-        flip.await.unwrap();
-        assert!(
-            pending.is_completed(),
-            "the second task finished before the DROP returned"
-        );
-    }
-
-    /// A task that never finishes is a real error for a DROP.
-    #[tokio::test]
-    async fn shutdown_tasks_for_drop_errors_when_a_task_does_not_finish() {
+    async fn abort_and_wait_returns_once_the_task_completes() {
         let task = task_stub(false, false);
-        let error = shutdown_tasks_for_drop(&[task], Duration::from_millis(20))
-            .await
-            .expect_err("an unfinished task blocks the DROP");
-        assert!(
-            matches!(
-                error.downcast_ref::<DropTaskStopError>(),
-                Some(DropTaskStopError::StillRunning { .. })
-            ),
-            "{error:#}"
-        );
-    }
-
-    /// A task that finishes after its abort reports that the deadline was
-    /// missed but the tasks are now stopped.
-    #[tokio::test]
-    async fn shutdown_tasks_for_drop_reports_an_aborted_deadline_miss() {
-        let task = task_stub(false, false);
-        let completed = Arc::clone(&task);
-        let abort = tokio::spawn(async move {
-            while !completed.abort.load(Ordering::Acquire) {
+        let observed = Arc::clone(&task);
+        let dispatcher = tokio::spawn(async move {
+            while !observed.is_aborted() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            completed.completed.store(true, Ordering::Release);
+            observed.completed.store(true, Ordering::Release);
         });
-        let error = shutdown_tasks_for_drop(&[task], Duration::from_millis(20))
+        tokio::time::timeout(Duration::from_secs(1), task.abort_and_wait())
             .await
-            .expect_err("the deadline is missed");
-        abort.await.unwrap();
+            .expect("an aborted task ends");
+        dispatcher.await.unwrap();
+        assert!(task.is_completed());
+    }
+
+    /// The seal retry backoff wakes as soon as the task is aborted.
+    #[tokio::test]
+    async fn seal_retry_backoff_wakes_on_abort() {
+        let abort = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&abort);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            signal.store(true, Ordering::Release);
+        });
+        let started = tokio::time::Instant::now();
         assert!(
-            matches!(
-                error.downcast_ref::<DropTaskStopError>(),
-                Some(DropTaskStopError::Aborted { .. })
-            ),
-            "{error:#}"
+            IngestionTask::sleep_unless_aborted(&abort, Duration::from_secs(30)).await,
+            "the backoff reports the abort"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the backoff ended promptly: {:?}",
+            started.elapsed()
         );
     }
 

@@ -130,7 +130,16 @@ pub async fn recover_committed_table(
     targets: RecoveryTargets<'_>,
     table: &str,
 ) -> Result<()> {
-    recover_table(data_dir, catalog, targets, table).await
+    match recover_table(data_dir, catalog, targets, table).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // What this table's segments are is not known, so it serves none.
+            if let Ok(mut catalog) = catalog.write() {
+                let _ = catalog.replace_segments(table, Vec::new());
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Rebuild every table's committed state from Iceberg.
@@ -154,12 +163,7 @@ pub async fn recover_committed_tables(
         .collect();
     let mut failures = Vec::new();
     for name in names {
-        if let Err(error) = recover_table(data_dir, catalog, targets, &name).await {
-            // What this table's segments are is not known, so it serves none.
-            catalog
-                .write()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-                .replace_segments(&name, Vec::new())?;
+        if let Err(error) = recover_committed_table(data_dir, catalog, targets, &name).await {
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }
