@@ -2434,6 +2434,7 @@ impl SegmentQueryPlanner {
                             segment.row_count,
                             segment.size_bytes,
                             segment.parquet_location.as_str(),
+                            &segment.indexes,
                         )
                     })
             })
@@ -2477,6 +2478,7 @@ impl SegmentQueryPlanner {
                     seg.row_count,
                     seg.size_bytes,
                     seg.parquet_location.as_str(),
+                    &seg.indexes,
                 )
             }) {
                 continue;
