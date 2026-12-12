@@ -236,12 +236,14 @@ Two mechanisms record sealed segments, and one small local file records what was
   built over, the Iceberg UUID of the table generation that wrote it (so startup can delete a
   dropped generation's directory when a name is reused) and, per index kind (star-tree,
   inverted, range), the config hash, size, build time, build generation and the index file
-  names. Every build names its sidecars `startree.{generation}.idx`,
+  names, plus a per-kind high-water generation that survives a cleared kind. Every build names
+  its sidecars `startree.{generation}.idx`,
   `inverted.{generation}.idx` and `range_{column}.{generation}.idx`; a rebuild publishes a new
   generation instead of replacing a file a running query may have resolved. The record is
   written atomically by whatever builds an index (the seal and the background indexer, through
   `Catalog::set_segment_index`) and read at start; startup removes the index files an existing
-  record does not reference (they are superseded generations or partial files). It is a cache
+  record does not reference (they are superseded generations or partial files). Deleting a
+  star-tree clears only its record; the files go with the startup sweep. It is a cache
   of the index
   files beside it: when it is missing or does not describe the committed file, the segment's
   indexes are rebuilt from Iceberg data. A record written by an older server carries an older
