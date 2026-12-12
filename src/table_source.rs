@@ -204,6 +204,7 @@ impl LiveSource {
             added,
             MutableSegment::managed_baseline_bytes(&spec.schema)?
                 .checked_mul(added)
+                .and_then(|bytes| bytes.checked_mul(2))
                 .context("source baseline overflow")?,
             MutableSegment::minimum_managed_input_capture(&spec.schema)?,
         )?;
@@ -238,7 +239,10 @@ impl LiveSource {
                 &spec.runtime,
             )
             .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
-            if let Err(error) = spec.provider.add_partition(&segment) {
+            if let Err(error) = spec
+                .provider
+                .add_partition(&spec.config.table_name, &segment)
+            {
                 // The partition is registered but readers cannot see it: take
                 // it back so a retry builds it afresh.
                 spec.runtime

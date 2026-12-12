@@ -184,6 +184,7 @@ impl DictColumn {
     }
 
     /// Reset to empty (used when the segment is frozen/flushed).
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         if let Some(managed) = self.managed.as_mut() {
             managed.clear();

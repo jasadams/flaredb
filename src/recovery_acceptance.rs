@@ -1661,7 +1661,7 @@ async fn a_partition_the_provider_refuses_is_unregistered_and_retried() {
         )
         .unwrap(),
     );
-    provider.add_partition(&occupant).unwrap();
+    provider.add_partition("events", &occupant).unwrap();
 
     for _ in 0..2 {
         events.apply_probe(Ok(Some(1)));

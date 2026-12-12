@@ -646,7 +646,6 @@ fn live_provider(
             Arc::clone(mutable_segments),
             Arc::clone(&repl_state.parquet_metadata_cache),
         )?
-        .with_upsert_registry(Arc::clone(&repl_state.pk_index_registry))
         .with_object_store_config(repl_state.object_store_config.clone())
         // Share the process-wide index LRU caches so the live native-scan path's
         // immutable segments use the same caches as OlapSchema / SegmentQuery
@@ -666,7 +665,7 @@ fn live_provider(
         .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry)),
     );
     provider
-        .refresh_immutable_from_catalog(catalog, table_name)
+        .refresh_from_catalog(catalog, table_name)
         .context("failed to build immutable snapshot for live provider")?;
     Ok(provider)
 }

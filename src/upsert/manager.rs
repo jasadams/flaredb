@@ -36,6 +36,10 @@ pub struct RecordLocation {
 pub struct PartitionUpsertManager {
     primary_key_columns: Vec<String>,
     pk_index: HashMap<u64, RecordLocation>,
+    /// Entries visited by per-segment retains in this manager. Test-only: proves
+    /// startup recovery is insert-only and a seal rebuild retains exactly once.
+    #[cfg(test)]
+    retain_visits: std::cell::Cell<u64>,
 }
 
 impl PartitionUpsertManager {
@@ -43,6 +47,8 @@ impl PartitionUpsertManager {
         Self {
             primary_key_columns,
             pk_index: HashMap::new(),
+            #[cfg(test)]
+            retain_visits: std::cell::Cell::new(0),
         }
     }
 
@@ -148,11 +154,9 @@ impl PartitionUpsertManager {
         batches: &[RecordBatch],
         bitmap: Option<&RoaringBitmap>,
     ) -> Result<()> {
-        // Remove all stale entries for this segment, then re-index from the batches.
-        self.pk_index.retain(|_, loc| {
-            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
-        });
-        self.index_segment_batches(segment_id, batches, bitmap)
+        let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
+        self.apply_staged_segment_index(segment_id, staged);
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -251,8 +255,8 @@ impl PartitionUpsertManager {
         total_evicted
     }
 
-    /// Restore an unpublished update while the table publication fence and
-    /// manager lock are held. Authoritative PK backing remains storage-owned.
+    /// Restore an unpublished update while the table writer lock and manager
+    /// lock are held. Authoritative PK backing remains storage-owned.
     pub(crate) fn restore_record(&mut self, pk_hash: u64, previous: Option<RecordLocation>) {
         if let Some(previous) = previous {
             self.pk_index.insert(pk_hash, previous);
@@ -310,14 +314,42 @@ impl PartitionUpsertManager {
     ///
     /// Startup recovery reads each committed segment's primary-key columns from
     /// its Iceberg data file and indexes them here, oldest commit first.
+    ///
+    /// Insert-only: each call touches only the new segment's keys, so recovery
+    /// over N files costs O(total keys), not O(N x index size). Callers that may
+    /// re-index a segment which already has entries use
+    /// [`Self::rebuild_segment_index_from_batches`] instead.
     pub fn index_segment_batches(
         &mut self,
         segment_id: &str,
         batches: &[RecordBatch],
         bitmap: Option<&RoaringBitmap>,
     ) -> Result<()> {
+        let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
+        self.pk_index.extend(staged);
+        Ok(())
+    }
+
+    /// Build one immutable segment's index entries without changing the live
+    /// index.
+    ///
+    /// A seal stages the entries before catalog membership, then applies them
+    /// after membership succeeds, so a failed publication cannot leave the key
+    /// index pointing at a segment the catalog does not contain. Doc ids are
+    /// assigned by row position in file order across the batches; rows whose
+    /// bit is cleared in `bitmap` are skipped.
+    ///
+    /// # Errors
+    /// A primary key column is missing or a row cannot be hashed.
+    pub fn stage_segment_index(
+        &self,
+        segment_id: &str,
+        batches: &[RecordBatch],
+        bitmap: Option<&RoaringBitmap>,
+    ) -> Result<HashMap<u64, RecordLocation>> {
         // Track the global row offset across batches within this segment.
         let mut global_row: u32 = 0;
+        let mut staged = HashMap::new();
 
         for batch in batches {
             let num_rows = batch.num_rows();
@@ -342,7 +374,7 @@ impl PartitionUpsertManager {
 
                 // Insert (or overwrite) — newer segments are processed later
                 // so their entries naturally win.
-                self.pk_index.insert(
+                staged.insert(
                     pk_hash,
                     RecordLocation {
                         segment_ref: SegmentRef::Immutable {
@@ -360,7 +392,36 @@ impl PartitionUpsertManager {
                 .context("global row offset overflow in rebuild")?;
         }
 
-        Ok(())
+        Ok(staged)
+    }
+
+    /// Replace one immutable segment's live index entries with the staged set.
+    ///
+    /// Infallible: everything that can fail (hashing, columns) happened in
+    /// [`Self::stage_segment_index`].
+    pub fn apply_staged_segment_index(
+        &mut self,
+        segment_id: &str,
+        staged: HashMap<u64, RecordLocation>,
+    ) {
+        #[cfg(test)]
+        let mut visited = 0_u64;
+        self.pk_index.retain(|_, loc| {
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
+            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
+        });
+        #[cfg(test)]
+        self.retain_visits.set(self.retain_visits.get() + visited);
+        self.pk_index.extend(staged);
+    }
+
+    /// Entries visited by per-segment retains so far. Test-only.
+    #[cfg(test)]
+    pub fn retain_visits(&self) -> u64 {
+        self.retain_visits.get()
     }
 }
 
@@ -483,11 +544,11 @@ fn append_timestamp(
     }
 }
 
-/// What one record's admission works on: the table's publication fence, the live
-/// mutable segment, the key index (`None` for an append-only table), and the
-/// validity registry.
+/// What one record's admission works on: the table's live mutable segment, the
+/// key index (`None` for an append-only table), the validity registry, and the
+/// provider whose snapshot this batch publishes.
 pub struct Admission<'a> {
-    publication_fence: &'a std::sync::Mutex<()>,
+    provider: &'a crate::ingestion::mutable_table_provider::MutableTableProvider,
     segment: &'a Arc<MutableSegment>,
     manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
     bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
@@ -507,16 +568,32 @@ impl std::fmt::Debug for Admission<'_> {
     }
 }
 
+/// Add one hot row to its segment's batched invalidation list.
+fn push_hot_invalidation(
+    invalidations: &mut Vec<(Arc<MutableSegment>, Vec<u32>)>,
+    segment: &Arc<MutableSegment>,
+    doc_id: u32,
+) {
+    if let Some((_, rows)) = invalidations
+        .iter_mut()
+        .find(|(candidate, _)| Arc::ptr_eq(candidate, segment))
+    {
+        rows.push(doc_id);
+    } else {
+        invalidations.push((Arc::clone(segment), vec![doc_id]));
+    }
+}
+
 impl<'a> Admission<'a> {
     pub const fn new(
-        publication_fence: &'a std::sync::Mutex<()>,
+        provider: &'a crate::ingestion::mutable_table_provider::MutableTableProvider,
         segment: &'a Arc<MutableSegment>,
         manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
         bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
         table_name: &'a str,
     ) -> Self {
         Self {
-            publication_fence,
+            provider,
             segment,
             manager,
             bitmaps,
@@ -546,23 +623,25 @@ impl<'a> Admission<'a> {
 
     /// Admit one record: append it and invalidate any earlier row with its key.
     ///
-    /// For an upsert table this is one step under the table's publication
-    /// fence, and it is the admission the ingestion task runs for every record.
-    /// A reader that takes the fence sees the new row and the invalidated old
-    /// row together or neither. On any failure the append and the index changes
-    /// are rolled back.
+    /// For an upsert table the append, the invalidated rows and the published
+    /// snapshot are one step under the table's writer lock, and it is the
+    /// admission the ingestion task runs for every record. A reader sees the new
+    /// row and the invalidated old row together or neither. On any failure the
+    /// append and the index changes are rolled back.
     ///
     /// # Errors
     /// A poisoned lock, a primary key that cannot be hashed, a missing validity
     /// bitmap for a prior row, or a failed append.
     pub fn append(&self, batch: &RecordBatch, offset: i64) -> Result<()> {
+        // Expensive batch preparation happens before the table-wide writer
+        // lock; only the owning partition mutates this segment.
         let prepared = self.segment.prepare_append(batch.clone(), offset)?;
         #[cfg(test)]
         self.stage(1)?;
-        let publication = self
-            .publication_fence
-            .lock()
-            .map_err(|e| anyhow::anyhow!("publication fence poisoned: {e}"))?;
+        // One writer at a time per table: an append can never interleave with a
+        // seal's row retirement, and every successful batch publishes one
+        // snapshot with its rows and the validity they superseded.
+        let writer = self.provider.publication_writer()?;
         let previous_offset = self.segment.latest_offset();
         let mut manager = self
             .manager
@@ -585,18 +664,21 @@ impl<'a> Admission<'a> {
         if let (Some(manager), Some(hashes)) = (manager.as_ref(), hashes.as_ref()) {
             self.validate_prior_validity(manager, hashes)?;
         }
-        let start_row = self.segment.append_prepared_unfenced(prepared)?;
+        let start_row = self.segment.append_prepared(prepared)?;
         #[cfg(test)]
         if let Err(error) = self.stage(2) {
-            self.segment
-                .rollback_append_unfenced(start_row, previous_offset)?;
+            self.segment.rollback_append(start_row, previous_offset)?;
             return Err(error);
         }
-        if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
-            self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?;
-        }
+        let sealed_changed = if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
+            self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?
+        } else {
+            false
+        };
+        self.provider
+            .publish_mutable_locked_with(self.table_name, !sealed_changed)?;
         drop(manager);
-        drop(publication);
+        drop(writer);
         Ok(())
     }
 
@@ -622,13 +704,15 @@ impl<'a> Admission<'a> {
         hashes: Vec<u64>,
         start_row: u32,
         previous_offset: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut undo: Vec<(u64, Option<RecordLocation>)> = Vec::new();
         // One batch's sealed-segment invalidations, published together after
         // every row has been admitted. Keyed by segment so each bitmap is
         // copied once no matter how many rows of the batch touch it.
         let mut invalidations: std::collections::HashMap<String, RoaringBitmap> =
             std::collections::HashMap::new();
+        // The same batching for hot rows: one copy per touched mutable segment.
+        let mut hot_invalidations: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
         for (row, hash) in hashes.into_iter().enumerate() {
             let previous = mgr.add_record(
                 hash,
@@ -643,7 +727,10 @@ impl<'a> Admission<'a> {
                 previous
                     .as_ref()
                     .map_or(Ok(()), |previous| match &previous.segment_ref {
-                        SegmentRef::Mutable(old) => old.invalidate_row_unfenced(previous.doc_id),
+                        SegmentRef::Mutable(old) => {
+                            push_hot_invalidation(&mut hot_invalidations, old, previous.doc_id);
+                            Ok(())
+                        }
                         SegmentRef::Immutable { segment_id } => {
                             invalidations
                                 .entry(segment_id.clone())
@@ -655,15 +742,25 @@ impl<'a> Admission<'a> {
             });
             if let Err(error) = result {
                 mgr.restore_record(hash, previous);
-                self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+                self.rollback_admission(mgr, undo, &[], start_row, previous_offset)?;
                 return Err(error.context("unpublished upsert rolled back"));
             }
             undo.push((hash, previous));
         }
         #[cfg(test)]
         if let Err(error) = self.stage(8) {
-            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+            self.rollback_admission(mgr, undo, &[], start_row, previous_offset)?;
             return Err(error);
+        }
+        // The whole batch's hot invalidations: at most one bitmap copy per
+        // touched segment.
+        let mut applied_hot: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
+        for (segment, rows) in hot_invalidations {
+            if let Err(error) = segment.invalidate_rows(&rows) {
+                self.rollback_admission(mgr, undo, &applied_hot, start_row, previous_offset)?;
+                return Err(error.context("unpublished upsert validity rolled back"));
+            }
+            applied_hot.push((segment, rows));
         }
         // Publish the whole batch's sealed-segment invalidations as one
         // generation, so a reader sees all of them or none.
@@ -674,14 +771,14 @@ impl<'a> Admission<'a> {
                 &invalidations,
             )
         {
-            self.rollback_admission(mgr, undo, start_row, previous_offset)?;
+            self.rollback_admission(mgr, undo, &applied_hot, start_row, previous_offset)?;
             return Err(error.context("unpublished upsert validity rolled back"));
         }
-        Ok(())
+        Ok(!invalidations.is_empty())
     }
 
-    /// Undo an unpublished admission batch: restore the mutable-tier rows the
-    /// batch invalidated and the key-index winners, then roll back the append.
+    /// Undo an unpublished admission batch: restore the hot rows the batch
+    /// invalidated and the key-index winners, then roll back the append.
     ///
     /// Sealed-segment validity needs no undo: the batch's invalidations are only
     /// published after every row succeeded, in one generation.
@@ -689,19 +786,17 @@ impl<'a> Admission<'a> {
         &self,
         mgr: &mut PartitionUpsertManager,
         undo: Vec<(u64, Option<RecordLocation>)>,
+        applied_hot: &[(Arc<MutableSegment>, Vec<u32>)],
         start_row: u32,
         previous_offset: i64,
     ) -> Result<()> {
+        for (segment, rows) in applied_hot {
+            segment.mark_rows_valid(rows)?;
+        }
         for (hash, old) in undo.into_iter().rev() {
-            if let Some(old) = &old
-                && let SegmentRef::Mutable(old_segment) = &old.segment_ref
-            {
-                old_segment.restore_row_unfenced(old.doc_id)?;
-            }
             mgr.restore_record(hash, old);
         }
-        self.segment
-            .rollback_append_unfenced(start_row, previous_offset)?;
+        self.segment.rollback_append(start_row, previous_offset)?;
         Ok(())
     }
 }
@@ -836,6 +931,51 @@ mod tests {
         );
         // The other segment's entry must survive the rebuild.
         assert!(mgr.lookup(424_242).is_some(), "seg2 entry must survive");
+    }
+
+    /// Recovery indexes one committed file at a time and must not rescan the
+    /// growing index for each new segment; only a rebuild of an existing
+    /// segment retains, and exactly once.
+    #[test]
+    fn recovery_indexing_never_rescans_the_index() {
+        let schema = pk_schema();
+        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        for file in 0..100_u32 {
+            let tenant = format!("t{file}");
+            let batch = make_batch(
+                &schema,
+                &[tenant.as_str(), tenant.as_str()],
+                &["u0", "u1"],
+                &[i64::from(file), i64::from(file)],
+            );
+            mgr.index_segment_batches(
+                &format!("file-{file:03}"),
+                std::slice::from_ref(&batch),
+                None,
+            )
+            .expect("index a committed file");
+        }
+        assert_eq!(mgr.len(), 200);
+        assert_eq!(
+            mgr.retain_visits(),
+            0,
+            "recovery must insert only; any retain here makes cost O(files x keys)"
+        );
+
+        let tenant = "t0";
+        let rebuilt = make_batch(&schema, &[tenant, tenant], &["u0", "u1"], &[7, 7]);
+        mgr.rebuild_segment_index_from_batches("file-000", std::slice::from_ref(&rebuilt), None)
+            .expect("rebuild an existing segment");
+        assert_eq!(
+            mgr.retain_visits(),
+            200,
+            "a rebuild retains the live index once, not twice"
+        );
+        assert_eq!(
+            mgr.len(),
+            200,
+            "the segment's two keys are replaced in place"
+        );
     }
 
     /// Ground-truth validity (fix B): after indexing all committed

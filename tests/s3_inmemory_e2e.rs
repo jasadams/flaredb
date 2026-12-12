@@ -456,16 +456,19 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
         .unwrap()
         .with_object_store_config(Some(Arc::clone(&config))),
     );
-    provider
-        .refresh_immutable_from_catalog(&catalog, "events")
-        .unwrap();
-    ctx.register_table("public.events", provider).unwrap();
+    provider.refresh_from_catalog(&catalog, "events").unwrap();
+    ctx.register_table(
+        "public.events",
+        Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .unwrap();
     let query = rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
         .await
         .unwrap();
     let sql = "SELECT country,COUNT(*) FROM events GROUP BY country ORDER BY country";
     let df = query.sql(sql).await.unwrap();
     source.append(s3_events_batch(12, 4), 15).unwrap();
+    provider.publish_current("events").unwrap();
     let plan = query.plan(df).await.unwrap();
     let path = extract_query_path(&plan);
     assert_eq!(path.path, QueryPath::SegmentQuery);
@@ -616,9 +619,7 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
             .unwrap()
             .with_object_store_config(Some(Arc::clone(&config))),
         );
-        provider
-            .refresh_immutable_from_catalog(&catalog, "events")
-            .unwrap();
+        provider.refresh_from_catalog(&catalog, "events").unwrap();
         ctx.register_table("public.events", provider).unwrap();
         let query = rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
             .await

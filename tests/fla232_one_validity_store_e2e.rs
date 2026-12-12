@@ -207,11 +207,10 @@ fn live_session(
             cache,
         )
         .unwrap()
-        .with_upsert_registry(Arc::clone(&server.pk))
         .with_bitmap_registry(Arc::clone(&server.bitmaps)),
     );
     provider
-        .refresh_immutable_from_catalog(&server.catalog, "accounts")
+        .refresh_from_catalog(&server.catalog, "accounts")
         .unwrap();
     ctx.register_table(
         "public.accounts",
@@ -317,6 +316,9 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     // empty mutable tier, before the load.
     let mutable = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 30));
     let (live, providers) = live_session(&server, &mutable);
+    let live_provider =
+        rust_olap::ingestion::mutable_table_provider::get_table_provider(&providers, "accounts")
+            .expect("the live provider is registered");
 
     // `.load` overwrites keys 1 and 4 and holds key 5 twice: the later row wins.
     let source = tmp.path().join("accounts.csv");
@@ -358,6 +360,9 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     invalidations.insert(second.clone(), std::iter::once(0u32).collect());
     rust_olap::bitmap_registry::invalidate_rows(&server.bitmaps, "accounts", &invalidations)
         .unwrap();
+    // The ingestion writer publishes the appended row and the sealed-row
+    // invalidation as one snapshot.
+    live_provider.publish_current("accounts").unwrap();
     let with_mutable = ["1,l1", "2,m2", "3,b3", "4,l4", "5,d5", "6,m6"];
     assert_winners(&live, &with_mutable, 4).await;
 

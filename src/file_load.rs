@@ -400,24 +400,19 @@ async fn publish_loaded(
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
-        let _publication = target
-            .provider
-            .map(|provider| {
-                provider
-                    .publication_fence()
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("publication fence poisoned during load: {e}"))
-            })
-            .transpose()?;
-        {
+        let add = || -> Result<()> {
             let mut cat = target
                 .catalog
                 .write()
                 .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
             cat.add_segment(table_name, segment)?;
-        }
+            drop(cat);
+            Ok(())
+        };
         if let Some(provider) = target.provider {
-            provider.refresh_immutable_from_catalog_unfenced(target.catalog, table_name)?;
+            provider.with_publication(target.catalog, table_name, add)?;
+        } else {
+            add()?;
         }
     }
     Ok(())
@@ -441,86 +436,81 @@ fn publish_loaded_upsert(
         native_uuid,
         provider,
     } = *target;
-    // The flush's order: table publication fence, then the key index manager.
-    let _publication = provider
-        .map(|provider| {
-            provider
-                .publication_fence()
-                .lock()
-                .map_err(|e| anyhow::anyhow!("publication fence poisoned during load: {e}"))
-        })
-        .transpose()?;
-    let manager = crate::upsert::shared_manager(&registries.pk_index, table_name, upsert)?;
-    let mut manager = manager
-        .lock()
-        .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
-    let segment_id = segment.id.clone();
-    // The last row of a key in the file wins; earlier ones are invalid at birth.
-    let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-    let mut initial = roaring::RoaringBitmap::new();
-    let mut doc_id = 0_u32;
-    for batch in pk_batches {
-        for row in 0..batch.num_rows() {
-            let hash = manager.hash_primary_key(batch, row)?;
-            initial.insert(doc_id);
-            if let Some(earlier) = winners.insert(hash, doc_id) {
-                initial.remove(earlier);
+    // The flush's order: the table's writer lock, then the key index manager.
+    let change = || -> Result<()> {
+        let manager = crate::upsert::shared_manager(&registries.pk_index, table_name, upsert)?;
+        let mut manager = manager
+            .lock()
+            .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
+        let segment_id = segment.id.clone();
+        // The last row of a key in the file wins; earlier ones are invalid at birth.
+        let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+        let mut initial = roaring::RoaringBitmap::new();
+        let mut doc_id = 0_u32;
+        for batch in pk_batches {
+            for row in 0..batch.num_rows() {
+                let hash = manager.hash_primary_key(batch, row)?;
+                initial.insert(doc_id);
+                if let Some(earlier) = winners.insert(hash, doc_id) {
+                    initial.remove(earlier);
+                }
+                doc_id = doc_id
+                    .checked_add(1)
+                    .context("loaded segment row count exceeds u32::MAX")?;
             }
-            doc_id = doc_id
-                .checked_add(1)
-                .context("loaded segment row count exceeds u32::MAX")?;
         }
-    }
-    // Collect every prior immutable row the loaded rows supersede before
-    // anything is published. They are applied in the same catalog+registry
-    // critical section as the new segment, so a reader can never observe the
-    // new row without the invalidations that hide the old one; the registry
-    // validates every touched segment there before membership changes.
-    let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
-        std::collections::HashMap::new();
-    for hash in winners.keys() {
-        if let Some(previous) = manager.lookup(*hash)
-            && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
-        {
-            invalidations
-                .entry(segment_id.clone())
-                .or_default()
-                .insert(previous.doc_id);
+        // Collect every prior immutable row the loaded rows supersede before
+        // anything is published. They are applied in the same catalog+registry
+        // critical section as the new segment, so a reader can never observe the
+        // new row without the invalidations that hide the old one; the registry
+        // validates every touched segment there before membership changes.
+        let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
+            std::collections::HashMap::new();
+        for hash in winners.keys() {
+            if let Some(previous) = manager.lookup(*hash)
+                && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
+            {
+                invalidations
+                    .entry(segment_id.clone())
+                    .or_default()
+                    .insert(previous.doc_id);
+            }
         }
-    }
-    crate::bitmap_registry::publish_segment(
-        catalog,
-        &registries.bitmaps,
-        table_name,
-        native_uuid,
-        segment,
-        Some(initial),
-        invalidations,
-    )?;
-    // The validity side is published; only mutable-tier rows and the key index
-    // remain to update.
-    for (hash, doc_id) in winners {
-        let previous = manager.add_record(
-            hash,
-            SegmentRef::Immutable {
-                segment_id: segment_id.clone(),
-            },
-            doc_id,
-        );
-        if let Some((SegmentRef::Mutable(mutable), doc)) =
-            previous.map(|previous| (previous.segment_ref, previous.doc_id))
-        {
-            mutable.invalidate_row_unfenced(doc)?;
+        crate::bitmap_registry::publish_segment(
+            catalog,
+            &registries.bitmaps,
+            table_name,
+            native_uuid,
+            segment,
+            Some(initial),
+            invalidations,
+        )?;
+        // The validity side is published; only mutable-tier rows and the key
+        // index remain to update.
+        for (hash, doc_id) in winners {
+            let previous = manager.add_record(
+                hash,
+                SegmentRef::Immutable {
+                    segment_id: segment_id.clone(),
+                },
+                doc_id,
+            );
+            if let Some((SegmentRef::Mutable(mutable), doc)) =
+                previous.map(|previous| (previous.segment_ref, previous.doc_id))
+            {
+                mutable.invalidate_row(doc)?;
+            }
         }
-    }
-    manager.enforce_max_entries(upsert.max_entries, table_name);
-    drop(manager);
-    // The new segment joins the provider's sealed list in the same critical
-    // section that invalidated the rows it replaced.
+        manager.enforce_max_entries(upsert.max_entries, table_name);
+        drop(manager);
+        Ok(())
+    };
+    // The new segment and the rows it replaced become visible in one snapshot.
     if let Some(provider) = provider {
-        provider.refresh_immutable_from_catalog_unfenced(catalog, table_name)?;
+        provider.with_publication(catalog, table_name, change)
+    } else {
+        change()
     }
-    Ok(())
 }
 
 /// Rows read from a file, ready to seal as one segment that has no source

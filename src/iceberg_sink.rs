@@ -129,8 +129,8 @@ pub struct CommittedUpsertState {
 }
 
 impl CommittedSnapshot {
-    /// Read PK columns in the captured file's physical row order. No publication
-    /// fence may be held while this storage I/O runs.
+    /// Read PK columns in the captured file's physical row order. No reader lock
+    /// may be held while this storage I/O runs.
     ///
     /// # Errors
     /// The file is outside this generation, or its data cannot be read.

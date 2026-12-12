@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
@@ -154,6 +155,7 @@ struct NativeCapture<'a> {
     override_provider: Option<Arc<dyn TableProvider>>,
     pins: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
     hot_batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+    validity: Option<crate::bitmap_registry::TableValidity>,
 }
 
 /// The refusal a query against a gated table gets, or `None` when it may proceed.
@@ -234,7 +236,7 @@ impl OlapSchema {
         let name = name.to_owned();
         let storage = Arc::new(storage);
         let admitted = lifetime
-            .run(crate::query_exec::retry_publication_capture(|| {
+            .run(crate::query_exec::retry_contended_capture(|| {
                 let storage = Arc::clone(&storage);
                 let name = name.clone();
                 let worker_lifetime = Arc::clone(&lifetime);
@@ -250,7 +252,7 @@ impl OlapSchema {
                         datafusion::common::DataFusionError::Execution(error.to_string())
                     })?;
                     match result {
-                        Err(error) if crate::query_exec::is_retryable_admission_error(&error) => {
+                        Err(error) if crate::query_exec::is_contended_admission_error(&error) => {
                             Err(crate::query_exec::capture_admission_error(error))
                         }
                         result => Ok(result),
@@ -300,50 +302,20 @@ impl OlapSchema {
             provider
                 .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
         });
-        // Capacity admission precedes all publication/storage locks.
-        let prepared = mutable
-            .map(crate::ingestion::mutable_table_provider::MutableTableProvider::prepare_native_publication)
-            .transpose()?;
-        let fence = mutable.map(crate::ingestion::mutable_table_provider::MutableTableProvider::publication_fence_handle);
-        let publication = fence
-            .as_ref()
-            .map(|fence| {
-                fence.try_lock().map_err(|error| match error {
-                    std::sync::TryLockError::WouldBlock => anyhow::Error::new(
-                        crate::query_exec::publication_conflict("native publication busy"),
-                    ),
-                    std::sync::TryLockError::Poisoned(error) => {
-                        anyhow::anyhow!("publication fence poisoned: {error}")
-                    }
-                })
-            })
-            .transpose()?;
-        let manager = mutable
-            .map(|provider| provider.admission_manager(name))
-            .transpose()?
-            .flatten();
-        let upsert = manager
-            .as_ref()
-            .map(|manager| {
-                manager
-                    .lock()
-                    .map_err(|error| anyhow::anyhow!("upsert manager lock poisoned: {error}"))
-            })
-            .transpose()?;
         lifetime.check()?;
-        let catalog = self
-            .catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-        let Some(mut table) = catalog.get_table(name).cloned() else {
-            return Ok(None);
+        // Snapshot the catalog's table and data directory, then release the
+        // catalog lock; the admitted view is built from owned copies so no
+        // writer lock is held across the capture.
+        let (mut table, data_dir) = {
+            let catalog = self
+                .catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+            let Some(table) = catalog.get_table(name).cloned() else {
+                return Ok(None);
+            };
+            (table, catalog.data_dir().to_path_buf())
         };
-        if table.upsert_config().is_some() && mutable.is_some() {
-            anyhow::ensure!(
-                manager.is_some(),
-                "native upsert admission requires its shared publication manager"
-            );
-        }
         if let Some(policy) = table.reader_policy() {
             policy.validate_timeout(timeout)?;
             if !lifetime.is_managed() {
@@ -351,31 +323,110 @@ impl OlapSchema {
             }
             lifetime.validate_policy(policy)?;
         }
-        let hot_batches =
-            Self::capture_published_hot(mutable, prepared, name, &mut table, catalog.data_dir())?;
-        let gate = sink.maintenance_gate();
-        let maintenance = gate.try_lock().map_err(|_| {
-            anyhow::Error::new(crate::query_exec::publication_conflict(
-                "owned publication busy",
-            ))
-        })?;
+
+        // One snapshot for sealed membership, hot rows and validity. A streaming
+        // table publishes its own; a table with no writer takes the catalog and
+        // registry once.
+        let (sealed, hot_batches, validity) = if let Some(provider) = mutable {
+            let snapshot = provider
+                .snapshot()
+                .map_err(|error| anyhow::anyhow!("table snapshot unavailable: {error}"))?;
+            if let Some(uuid) = snapshot.table_uuid()
+                && uuid != table.table_uuid()
+            {
+                return Err(anyhow::anyhow!(
+                    "native table generation changed before admission"
+                ));
+            }
+            (
+                snapshot.sealed_metadata().to_vec(),
+                snapshot.materialize_mutable(None)?,
+                snapshot.validity().cloned(),
+            )
+        } else {
+            // No live provider: one catalog snapshot carries membership,
+            // per-segment metadata (including index state) and the registry
+            // generation read under the same catalog guard.
+            let star_tree = Arc::new(StarTreeIndexCache::new(0));
+            let snapshot = crate::table_snapshot::TableSnapshot::capture_catalog(
+                &crate::table_snapshot::SnapshotCatalog {
+                    catalog: &self.catalog,
+                    bitmaps: self.bitmap_registry.as_ref(),
+                    table_name: name,
+                    star_tree_cache: &star_tree,
+                    inverted_cache: Some(&self.inverted_cache),
+                    bloom_cache: Some(&self.bloom_cache),
+                    range_cache: self.range_cache.as_ref(),
+                    metadata_cache: &self.parquet_metadata_cache,
+                    object_store: self.object_store_config.as_ref(),
+                },
+            )?
+            .into_metadata_snapshot();
+            if let Some(uuid) = snapshot.table_uuid()
+                && uuid != table.table_uuid()
+            {
+                return Err(anyhow::anyhow!(
+                    "native table generation changed before admission"
+                ));
+            }
+            (
+                snapshot.sealed_metadata().to_vec(),
+                Vec::new(),
+                snapshot.validity().cloned(),
+            )
+        };
+        if table.upsert_config().is_some() && !sealed.is_empty() {
+            let validity = validity
+                .as_ref()
+                .context("committed upsert table has no validity generation")?;
+            for segment in &sealed {
+                anyhow::ensure!(
+                    validity.segment(&segment.id).is_some(),
+                    "committed native segment '{}' has missing validity",
+                    segment.id
+                );
+            }
+        }
+        // Keep the table's own settings, but plan only the snapshot's segments.
+        table = Self::with_segments(table, name, &sealed, &data_dir)?;
+
         lifetime.check()?;
         let mut view = self.capture_pinned_native(NativeCapture {
             name,
             table: &table,
-            data_dir: catalog.data_dir(),
+            data_dir: &data_dir,
             lifetime,
             override_provider,
             pins: HashMap::new(),
             hot_batches,
+            validity,
         })?;
-        drop(upsert);
-        drop(publication);
+        // No maintenance gate here: the native snapshot is self-contained and
+        // the owned cold view is loaded atomically by the catalog. A commit that
+        // lands between them can only make the cold side newer; the admitted
+        // split compares the committed segment ids with the snapshot's sealed
+        // ids and keeps everything local until the snapshot catches up, so a
+        // row cannot be counted both cold and hot.
         view.owned_table = Self::load_matching_owned(name, &table, lifetime, sink)?;
-        drop(maintenance);
-        drop(catalog);
         lifetime.check()?;
         Ok(Some(view))
+    }
+
+    /// Clone `table` with its segment list replaced by the snapshot's, keeping
+    /// every setting and identity field.
+    fn with_segments(
+        table: crate::catalog::TableMetadata,
+        table_name: &str,
+        segments: &[crate::catalog::SegmentMetadata],
+        data_dir: &std::path::Path,
+    ) -> anyhow::Result<crate::catalog::TableMetadata> {
+        let mut snapshot = Catalog::new(data_dir);
+        snapshot.insert_table_snapshot(table_name.to_owned(), table)?;
+        snapshot.replace_segments(table_name, segments.to_vec())?;
+        snapshot
+            .get_table(table_name)
+            .cloned()
+            .context("captured native table disappeared")
     }
 
     fn capture_pinned_native(
@@ -400,36 +451,6 @@ impl OlapSchema {
         Ok(view)
     }
 
-    fn capture_published_hot(
-        mutable: Option<&crate::ingestion::mutable_table_provider::MutableTableProvider>,
-        prepared: Option<crate::ingestion::mutable_table_provider::PreparedNativePublication>,
-        name: &str,
-        table: &mut crate::catalog::TableMetadata,
-        data_dir: &std::path::Path,
-    ) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
-        if let (Some(mutable), Some((sources, prepared))) = (mutable, prepared) {
-            let published =
-                mutable.validate_native_publication_unfenced(&sources, &prepared, table)?;
-            let mut filtered = Catalog::new(data_dir);
-            filtered.insert_table_snapshot(name.to_owned(), table.clone())?;
-            for segment in table.segments() {
-                if !published.contains(&segment.id) {
-                    filtered.remove_segment(name, &segment.id)?;
-                }
-            }
-            *table = filtered
-                .get_table(name)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("captured native table disappeared"))?;
-            Ok(prepared
-                .into_iter()
-                .flat_map(|(_, batches)| batches)
-                .collect())
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
     fn capture_native_contents(
         &self,
         capture: NativeCapture<'_>,
@@ -443,8 +464,9 @@ impl OlapSchema {
             override_provider,
             pins,
             hot_batches,
+            validity,
         } = capture;
-        let bitmaps = self.capture_bitmaps(name, table, lifetime)?;
+        let bitmaps = Self::capture_bitmaps(name, table, lifetime, validity)?;
         let mut snapshot = Catalog::new(data_dir);
         snapshot.insert_table_snapshot(name.to_owned(), table.clone())?;
         let snapshot = Arc::new(RwLock::new(snapshot));
@@ -509,19 +531,18 @@ impl OlapSchema {
         })
     }
 
-    /// Capture one table's validity generation for the admitted view.
+    /// Freeze one table's validity generation for the admitted view.
     ///
-    /// Readers take the `Arc`s of the generation they started with; no bitmap is
-    /// copied and no per-segment lookup can straddle a writer batch.
+    /// Readers take the `Arc`s of the generation captured with the table
+    /// snapshot; no bitmap is copied and no per-segment lookup can straddle a
+    /// writer batch.
     fn capture_bitmaps(
-        &self,
         name: &str,
         table: &crate::catalog::TableMetadata,
         lifetime: &crate::read_lifetime::ReadLifetime,
+        validity: Option<crate::bitmap_registry::TableValidity>,
     ) -> anyhow::Result<crate::bitmap_registry::BitmapRegistry> {
-        let validity =
-            crate::bitmap_registry::current_table_validity(self.bitmap_registry.as_ref(), name)?
-                .unwrap_or_default();
+        let validity = validity.unwrap_or_default();
         for segment in table.segments() {
             lifetime.check()?;
             // Every upsert segment is in the registry (rebuilt at startup,
@@ -966,99 +987,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_admission_rejects_stale_same_id_published_storage() {
-        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
-        let sink = Arc::new(sink);
-        let directory = TempDir::new().unwrap();
-        let csv = write_csv(directory.path(), "rows.csv", "id\n1\n2\n");
-        let (schema, metadata) = crate::test_utils::seal_csv_segment(
-            directory.path(),
-            "items",
-            &csv,
-            crate::ingestion::flush::SealIndexConfig::default(),
-            Default::default(),
-        )
-        .await;
-        let mut catalog = Catalog::new(directory.path());
-        catalog.create_table("items", Arc::clone(&schema)).unwrap();
-        catalog.add_segment("items", metadata.clone()).unwrap();
-        let native = OlapSchema::new(
-            Arc::new(RwLock::new(catalog)),
-            test_inverted_cache(),
-            test_bloom_cache(),
-            None,
-            no_cache(),
-        );
-        let immutable = native.build_native_table("items").unwrap().unwrap();
-        let mutable = Arc::new(
-            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
-                schema,
-                immutable,
-                Arc::new(RwLock::new(vec![])),
-                no_cache(),
-            )
-            .unwrap(),
-        );
-        native
-            .register_table("items".into(), mutable.clone())
-            .unwrap();
-        let token =
-            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
-        let view = native
-            .admit_native(
-                "items",
-                Arc::clone(&token),
-                std::time::Duration::from_secs(30),
-                Arc::clone(&sink),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let bound = view.provider.downcast_ref::<BoundNativeProvider>().unwrap();
-        assert!(Arc::ptr_eq(&bound.lifetime, &token));
-        let mut replacement = metadata.clone();
-        replacement.parquet_location = "s3://new-generation/items/data.parquet".into();
-        {
-            let mut catalog = native.catalog.write().unwrap();
-            catalog.remove_segment("items", &metadata.id).unwrap();
-            catalog.add_segment("items", replacement).unwrap();
-        }
-        let error = native
-            .capture_native(
-                "items",
-                &token,
-                std::time::Duration::from_secs(30),
-                Some(mutable),
-                &sink,
-            )
-            .err()
-            .unwrap();
-        assert!(error.downcast_ref::<DataFusionError>().is_some());
-        assert!(
-            error
-                .to_string()
-                .contains("published immutable generation differs")
-        );
-        let context =
-            SessionContext::new_with_config(crate::default_session_config().with_extension(token));
-        context.register_table("items", view.provider).unwrap();
-        let batches = context
-            .sql("SELECT id FROM items")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert_eq!(
-            batches
-                .iter()
-                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
-                .sum::<usize>(),
-            2
-        );
-    }
-
-    #[tokio::test]
     async fn native_admission_excludes_staged_catalog_segment_without_hiding_hot_rows() {
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
         let sink = Arc::new(sink);
@@ -1160,7 +1088,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_capture_waits_for_atomic_hot_append_and_cold_invalidation() {
+    async fn native_capture_holds_the_published_snapshot_across_a_writer_batch() {
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
         let sink = Arc::new(sink);
         let directory = TempDir::new().unwrap();
@@ -1178,6 +1106,7 @@ mod tests {
             .create_table("items", Arc::clone(&arrow_schema))
             .unwrap();
         catalog.add_segment("items", metadata.clone()).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
         let bitmaps = crate::bitmap_registry::new_bitmap_registry();
         crate::bitmap_registry::register_bitmap(
             &bitmaps,
@@ -1191,17 +1120,9 @@ mod tests {
             0,
             0,
         ));
-        let managers = crate::upsert::new_pk_index_registry();
-        let manager = Arc::new(std::sync::Mutex::new(
-            crate::upsert::manager::PartitionUpsertManager::new(vec!["id".into()]),
-        ));
-        managers
-            .write()
-            .unwrap()
-            .insert("items".into(), Arc::clone(&manager));
         let native = Arc::new(
             OlapSchema::new(
-                Arc::new(RwLock::new(catalog)),
+                Arc::clone(&catalog),
                 test_inverted_cache(),
                 test_bloom_cache(),
                 None,
@@ -1218,76 +1139,93 @@ mod tests {
                 no_cache(),
             )
             .unwrap()
-            .with_upsert_registry(managers),
+            .with_bitmap_registry(Arc::clone(&bitmaps)),
         );
-        let fence = mutable.publication_fence_handle();
-        native.register_table("items".into(), mutable).unwrap();
+        mutable.refresh_from_catalog(&catalog, "items").unwrap();
+        native
+            .register_table(
+                "items".into(),
+                Arc::clone(&mutable) as Arc<dyn TableProvider>,
+            )
+            .unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (publish_tx, publish_rx) = std::sync::mpsc::channel();
         let writer_bitmaps = Arc::clone(&bitmaps);
         let writer_segment = metadata.id.clone();
+        let writer_provider = Arc::clone(&mutable);
         let writer = std::thread::spawn(move || {
             let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
                 arrow_schema,
                 vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
-                    1,
+                    2,
                 ]))],
             )
             .unwrap();
+            // One writer batch: append, cold invalidation, then one snapshot.
+            let _writer = writer_provider.publication_writer().unwrap();
             let prepared = hot.prepare_append(batch, 1).unwrap();
-            let _fence = fence.lock().unwrap();
-            let _publication = manager.lock().unwrap();
-            hot.append_prepared_unfenced(prepared).unwrap();
-            // Pause at the formerly visible hybrid: hot replacement exists,
-            // but the old cold row has not been invalidated yet.
+            hot.append_prepared(prepared).unwrap();
             entered_tx.send(()).unwrap();
             publish_rx.recv().unwrap();
             let mut invalidations = std::collections::HashMap::new();
             invalidations.insert(writer_segment, roaring::RoaringBitmap::from_iter([0]));
             crate::bitmap_registry::invalidate_rows(&writer_bitmaps, "items", &invalidations)
                 .unwrap();
+            writer_provider.publish_mutable_locked("items").unwrap();
         });
         entered_rx.recv().unwrap();
         let token =
             crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
-        let captured_native = Arc::clone(&native);
-        let captured_token = Arc::clone(&token);
-        let capture = tokio::spawn(async move {
-            captured_native
-                .admit_native(
-                    "items",
-                    captured_token,
-                    std::time::Duration::from_secs(30),
-                    Arc::clone(&sink),
-                )
-                .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(
-            !capture.is_finished(),
-            "admission exposed the hybrid upsert boundary"
-        );
-        publish_tx.send(()).unwrap();
-        writer.join().unwrap();
-        let admitted = capture.await.unwrap().unwrap().unwrap();
+        // The reader is not fenced: it admitted the last published snapshot,
+        // which still has the cold row and not the unpubished hot row.
+        let admitted = native
+            .admit_native(
+                "items",
+                Arc::clone(&token),
+                std::time::Duration::from_secs(30),
+                Arc::clone(&sink),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         let ctx = SessionContext::new_with_config(
             datafusion::prelude::SessionConfig::new().with_extension(token),
         );
         ctx.register_table("items", admitted.provider).unwrap();
-        let rows = ctx
+        let published_before: Vec<i64> = ctx
             .sql("SELECT id FROM items")
             .await
             .unwrap()
             .collect()
             .await
-            .unwrap();
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(published_before, vec![1]);
+        publish_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let fresh_snapshot = mutable.snapshot().unwrap();
+        let rows = fresh_snapshot.materialize_mutable(None).unwrap();
         assert_eq!(
             rows.iter()
                 .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
                 .sum::<usize>(),
-            1,
-            "one visible PK after atomic publication"
+            1
         );
+        assert!(fresh_snapshot.validity().is_some_and(|validity| {
+            validity
+                .segment(&metadata.id)
+                .is_some_and(|bitmap| bitmap.is_empty())
+        }));
     }
 
     #[tokio::test]
@@ -1582,15 +1520,23 @@ mod tests {
         let lifetime = crate::read_lifetime::ReadLifetime::unmanaged();
         let cat = schema.catalog.read().unwrap();
 
-        let error = schema
-            .capture_bitmaps("upserts", cat.get_table("upserts").unwrap(), &lifetime)
-            .expect_err("an upsert segment with no bitmap must not read as all-valid");
+        let error = OlapSchema::capture_bitmaps(
+            "upserts",
+            cat.get_table("upserts").unwrap(),
+            &lifetime,
+            None,
+        )
+        .expect_err("an upsert segment with no bitmap must not read as all-valid");
         assert!(error.to_string().contains("missing validity"), "{error}");
 
         // An append-only table has no validity by design.
-        schema
-            .capture_bitmaps("appends", cat.get_table("appends").unwrap(), &lifetime)
-            .expect("append-only segments need no bitmap");
+        OlapSchema::capture_bitmaps(
+            "appends",
+            cat.get_table("appends").unwrap(),
+            &lifetime,
+            None,
+        )
+        .expect("append-only segments need no bitmap");
     }
 
     #[tokio::test]

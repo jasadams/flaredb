@@ -49,7 +49,7 @@ fn schema() -> SchemaRef {
 fn frozen(range: std::ops::Range<i64>) -> Vec<RecordBatch> {
     let segment = MutableSegment::new(schema(), 0, 0);
     segment.append(ingest(range), 0).unwrap();
-    segment.freeze().unwrap().0
+    segment.freeze_capture().unwrap().0.to_vec()
 }
 
 const ROWS: i64 = 24;

@@ -203,9 +203,7 @@ pub(super) fn pipeline(
         .unwrap()
         .with_bitmap_registry(Arc::clone(&bitmaps)),
     );
-    provider
-        .refresh_immutable_from_catalog(catalog, table)
-        .unwrap();
+    provider.refresh_from_catalog(catalog, table).unwrap();
     let health = Arc::new(RwLock::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let tasks = partitions
@@ -615,7 +613,7 @@ async fn permanent_oversize_preserves_offset_and_backing_then_smaller_record_sea
         capacity_error(&error).unwrap().kind,
         CapacityErrorKind::Oversized
     );
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
     assert_eq!(runtime.budget.try_snapshot().unwrap().used, before);
     assert_eq!(ctx.stats.durable_offset(), -1);
     IngestionTask::process_record(ctx, br#"{"city":"small","country":"US","population":1}"#, 0)
@@ -656,10 +654,10 @@ async fn unpublished_append_and_pk_failures_restore_prior_winner() {
             .is_err()
         );
         assert_eq!(
-            crate::segment_query::Segment::row_count(ctx.mutable_segment.as_ref()),
+            crate::segment_query::Segment::row_count(ctx.mutable_segment().unwrap().as_ref()),
             Some(1)
         );
-        assert_eq!(ctx.mutable_segment.latest_offset(), 0);
+        assert_eq!(ctx.mutable_segment().unwrap().latest_offset(), 0);
         assert_eq!(ctx.stats.rows_ingested(), 1);
         let batch = deserialize_json_batch(&[first.as_slice()], &ctx.deser_schema)
             .unwrap()
@@ -670,7 +668,7 @@ async fn unpublished_append_and_pk_failures_restore_prior_winner() {
             .unwrap();
         assert_eq!(old.doc_id, 0);
         assert!(
-            matches!(&old.segment_ref, SegmentRef::Mutable(segment) if Arc::ptr_eq(segment, &ctx.mutable_segment))
+            matches!(&old.segment_ref, SegmentRef::Mutable(segment) if Arc::ptr_eq(segment, &ctx.mutable_segment().unwrap()))
         );
         drop(manager);
         ctx.fail_point.store(0, Ordering::Relaxed);
@@ -706,7 +704,7 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
     let first = br#"{"city":"same","country":"US","population":1}"#;
     IngestionTask::process_record(ctx, first, 0).unwrap();
     IngestionTask::flush_segment(ctx).await.unwrap();
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
     assert_eq!(ctx.stats.durable_offset(), 0);
 
     let segment_id = catalog
@@ -745,14 +743,14 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
     ctx.fail_point.store(0, Ordering::Relaxed);
 
     assert_eq!(
-        ctx.mutable_segment.num_rows(),
+        ctx.mutable_segment().unwrap().num_rows(),
         0,
         "the failed append must be rolled back"
     );
     assert_eq!(
-        ctx.mutable_segment.latest_offset(),
-        0,
-        "the failed append must not advance the mutable offset"
+        ctx.mutable_segment().unwrap().latest_offset(),
+        1,
+        "the failed append must not advance the successor's starting offset"
     );
     assert_eq!(ctx.stats.rows_ingested(), 1);
     {
@@ -774,7 +772,133 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
     // The record is still admissible once the failure is cleared.
     IngestionTask::process_record(ctx, br#"{"city":"same","country":"US","population":2}"#, 1)
         .unwrap();
-    assert_eq!(ctx.mutable_segment.num_rows(), 1);
+    assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successive_seals_charge_each_successor_on_its_first_append() {
+    use datafusion::arrow::array::{Int64Array, StringArray};
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let schema = fixture_schema(false);
+    let baseline = MutableSegment::managed_baseline_bytes(&schema).unwrap();
+    // One live managed segment plus room for data; a seal must not need a
+    // second baseline while the retired segment is still held by a reader.
+    let runtime = local_runtime(baseline + 4 * 1024 * 1024);
+    let mut pipeline = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "full-budget",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    // The pipeline's construction list is not a reader; keep only the provider.
+    pipeline.segments.clear();
+    let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let ctx = &contexts[0];
+    let budget = runtime.budget();
+    let limit = budget.limit();
+
+    for seal in 0..3_i64 {
+        // Fill the live segment until the budget refuses another batch.
+        let segment = ctx.mutable_segment().unwrap();
+        let mut offset = ctx.stats.durable_offset() + 1;
+        loop {
+            let rows = 64;
+            let city: Vec<&str> = (0..rows).map(|_| "Tokyo").collect();
+            let country: Vec<&str> = (0..rows).map(|_| "Japan").collect();
+            let population: Vec<i64> = (0..rows).map(|_| seal).collect();
+            let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(city)),
+                    Arc::new(StringArray::from(country)),
+                    Arc::new(Int64Array::from(population)),
+                ],
+            )
+            .unwrap();
+            if segment.append(batch, offset).is_err() {
+                break;
+            }
+            offset += 64;
+        }
+        let used = budget.try_snapshot().unwrap().used;
+        assert!(
+            limit.saturating_sub(used) < baseline,
+            "round {seal} must fill the budget: used={used} limit={limit} baseline={baseline}"
+        );
+
+        drop(segment);
+        // A reader pins the retired segment across the seal, so the budget stays
+        // full when the successor is created.
+        let reader = pipeline.provider.snapshot().unwrap();
+        IngestionTask::flush_segment(ctx).await.unwrap();
+        let successor = ctx.mutable_segment().unwrap();
+        assert_eq!(successor.num_rows(), 0);
+        assert_eq!(successor.latest_offset(), ctx.stats.durable_offset() + 1);
+
+        // The deferred baseline is refused while the reader holds the retired
+        // segment: ordinary append backpressure, not a failed seal.
+        let record = format!(r#"{{"city":"post-seal-{seal}","country":"JP","population":1}}"#);
+        let error = IngestionTask::process_record(ctx, record.as_bytes(), offset).unwrap_err();
+        assert!(
+            capacity_error(&error).is_some(),
+            "round {seal}: a full budget must backpressure the first successor append, got {error:#}"
+        );
+        assert_eq!(successor.num_rows(), 0);
+
+        // Once the reader drops the retired segment the deferred baseline fits
+        // and the same append succeeds.
+        drop(reader);
+        IngestionTask::process_record(ctx, record.as_bytes(), offset).unwrap();
+        assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seal_successor_takes_its_created_at_at_seal_time() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(4 * 1024 * 1024);
+    let _pipeline = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "age",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_duration = Some(Duration::from_millis(200));
+    let ctx = &contexts[0];
+
+    IngestionTask::process_record(ctx, br#"{"city":"a","country":"US","population":1}"#, 0)
+        .unwrap();
+    // The live segment is due; sealing it creates the successor now.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(IngestionTask::flush_due(ctx).unwrap());
+    IngestionTask::flush_segment(ctx).await.unwrap();
+
+    // The successor's clock starts at the seal, so a record appended right
+    // after adoption does not make the segment immediately due.
+    IngestionTask::process_record(ctx, br#"{"city":"b","country":"US","population":1}"#, 1)
+        .unwrap();
+    assert!(
+        !IngestionTask::flush_due(ctx).unwrap(),
+        "a fresh successor must not inherit the sealed segment's age"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -801,7 +925,9 @@ async fn seal_publication_stage_failures_remain_replayable() {
             .unwrap();
         ctx.fail_point.store(point, Ordering::Relaxed);
         assert!(IngestionTask::flush_segment(ctx).await.is_err());
-        assert_eq!(ctx.mutable_segment.num_rows(), 1);
+        // Publication is one step: the segment is visible and the rows it took
+        // are gone before the later bookkeeping failure points run.
+        assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
         assert_eq!(ctx.stats.durable_offset(), -1);
         // The Iceberg commit already happened: it is what makes the offset durable,
         // and a restart rebuilds the segment, its validity and the key index from it.
@@ -811,19 +937,21 @@ async fn seal_publication_stage_failures_remain_replayable() {
         );
         pipeline
             .provider
-            .refresh_immutable_from_catalog(&catalog, "stages")
+            .refresh_from_catalog(&catalog, "stages")
             .unwrap();
-        assert!(
+        assert_eq!(
             pipeline
                 .provider
-                .published_segment_ids_unfenced()
+                .snapshot()
                 .unwrap()
-                .is_empty()
+                .sealed_metadata()
+                .len(),
+            1
         );
         ctx.fail_point.store(0, Ordering::Relaxed);
         IngestionTask::flush_segment(ctx).await.unwrap();
         assert_eq!(ctx.stats.durable_offset(), 0);
-        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
     }
 }
 
@@ -867,7 +995,7 @@ async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
     )
     .unwrap();
     assert_eq!(
-        crate::segment_query::Segment::row_count(contexts[1].mutable_segment.as_ref()),
+        crate::segment_query::Segment::row_count(contexts[1].mutable_segment().unwrap().as_ref()),
         Some(1)
     );
     IngestionTask::flush_segment(&contexts[1]).await.unwrap();
@@ -1038,7 +1166,7 @@ async fn upsert_validity_lives_only_in_the_registry_live_and_after_restart() {
         .with_bitmap_registry(Arc::clone(&bitmaps)),
     );
     provider
-        .refresh_immutable_from_catalog(&restarted_catalog, "people")
+        .refresh_from_catalog(&restarted_catalog, "people")
         .unwrap();
     let restarted = SessionContext::new();
     restarted.register_table("people", provider).unwrap();
@@ -1179,9 +1307,7 @@ async fn restarted_rows(
         .unwrap()
         .with_bitmap_registry(Arc::clone(&bitmaps)),
     );
-    provider
-        .refresh_immutable_from_catalog(&catalog, table)
-        .unwrap();
+    provider.refresh_from_catalog(&catalog, table).unwrap();
     let ctx = SessionContext::new();
     ctx.register_table(table, provider).unwrap();
     city_rows(&ctx, &format!("SELECT * FROM {table} ORDER BY city")).await
@@ -1375,10 +1501,14 @@ async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
     .expect("the flush must not wait for the lock")
     .unwrap();
     assert!(!deferred, "a busy seal lock defers the flush");
-    assert_eq!(ctx.mutable_segment.num_rows(), 1, "the rows stay buffered");
+    assert_eq!(
+        ctx.mutable_segment().unwrap().num_rows(),
+        1,
+        "the rows stay buffered"
+    );
     drop(load);
     assert!(IngestionTask::try_flush_segment(&ctx).await.unwrap());
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
     assert_eq!(ctx.stats.durable_offset(), 0);
 }
 
@@ -1726,7 +1856,7 @@ async fn failure_after_checkpoint_retains_one_durable_published_winner() {
         .unwrap();
     ctx.fail_point.store(7, Ordering::Relaxed);
     assert!(IngestionTask::flush_segment(ctx).await.is_err());
-    assert_eq!(ctx.mutable_segment.num_rows(), 0);
+    assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
     assert_eq!(ctx.stats.durable_offset(), 0);
     assert_eq!(
         committed_offset(&pipeline.sink, "published", 0).await,
@@ -1735,8 +1865,9 @@ async fn failure_after_checkpoint_retains_one_durable_published_winner() {
     assert_eq!(
         pipeline
             .provider
-            .published_segment_ids_unfenced()
+            .snapshot()
             .unwrap()
+            .sealed_metadata()
             .len(),
         1
     );

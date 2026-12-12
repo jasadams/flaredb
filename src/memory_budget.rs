@@ -882,7 +882,7 @@ mod tests {
         let budgets = budgets(64);
         let budget = budgets.budget(Group::Ingestion).unwrap();
         let attempts = std::cell::Cell::new(0);
-        let owner = crate::query_exec::retry_publication_capture(|| {
+        let owner = crate::query_exec::retry_contended_capture(|| {
             attempts.set(attempts.get() + 1);
             assert_eq!(budget.try_snapshot().unwrap().used, 0);
             let partial = budget.try_reserve(8).unwrap();
@@ -1035,7 +1035,7 @@ mod tests {
         let attempts = std::cell::Cell::new(0);
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(15),
-            crate::query_exec::retry_publication_capture(|| {
+            crate::query_exec::retry_contended_capture(|| {
                 attempts.set(attempts.get() + 1);
                 let partial = budget.try_reserve(8).unwrap();
                 let collision = budgets.ledger.gate.try_lock().unwrap();

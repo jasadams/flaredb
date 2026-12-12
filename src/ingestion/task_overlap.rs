@@ -77,7 +77,7 @@ async fn immutable_winner_survives_each_unpublished_upsert_fault_and_old_reader(
         );
         assert_eq!(values(&session).await, [1]);
         assert_eq!(ctx.stats.durable_offset(), 0);
-        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
         let first = br#"{"city":"same","country":"US","population":1}"#;
         let batch = deserialize_json_batch(&[first.as_slice()], &ctx.deser_schema)
             .unwrap()

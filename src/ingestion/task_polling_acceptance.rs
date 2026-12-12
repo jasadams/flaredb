@@ -250,7 +250,7 @@ impl CapacityFixture {
                 )
                 .with_bitmap_registry(Arc::clone(&bitmaps)),
             );
-            provider.refresh_immutable_from_catalog(&catalog, table)?;
+            provider.refresh_from_catalog(&catalog, table)?;
             let mut config = IngestionConfig::new(
                 brokers.clone(),
                 topic,

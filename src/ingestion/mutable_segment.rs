@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -38,12 +39,11 @@ use crate::memory_budget::{
     AllocationClass, AllocationTag, Budget, OwnedBytes, OwnedMutableBytes, Reservation,
 };
 
-/// Source and expanded-capture capacity prepared outside publication locks.
+/// Source and expanded-capture capacity prepared before the append is applied.
 #[derive(Debug)]
 pub(crate) struct PreparedAppend {
     batch: RecordBatch,
     offset: i64,
-    generation: u64,
     managed: Option<PreparedManagedAppend>,
 }
 #[derive(Debug)]
@@ -658,6 +658,7 @@ impl MutableStats {
             }
         }
     }
+    #[cfg(test)]
     fn clear(&mut self) {
         match self {
             Self::Unmanaged(stats) => stats.clear(),
@@ -767,6 +768,9 @@ struct SegmentBuffer {
     frozen_rows: usize,
     /// Active (in-flight) rows not yet frozen.
     active_rows: usize,
+    /// Rows assembled by the live-window snapshot path, before filtering.
+    #[cfg(test)]
+    snapshot_live_rows: AtomicUsize,
     /// Per-column min/max over every appended row, keyed by column name.
     /// Timestamp values are normalized to epoch milliseconds (matching how
     /// the optimizer normalizes predicate literals). Used by
@@ -873,6 +877,8 @@ impl SegmentBuffer {
             dicts,
             frozen_rows: 0,
             active_rows: 0,
+            #[cfg(test)]
+            snapshot_live_rows: AtomicUsize::new(0),
             stats: MutableStats::Unmanaged(HashMap::new()),
             budget: None,
             capture_credit: None,
@@ -1763,9 +1769,9 @@ impl SegmentBuffer {
         Ok(out)
     }
 
-    /// Assemble only live physical windows; keep original doc IDs until filtering.
-    /// This avoids constructing dictionary/key arrays for dead chunks and trims
-    /// dead prefixes/suffixes before Arrow filtering or dictionary casts.
+    /// Reconstruct only the rows `bitmap` marks valid within each frozen chunk
+    /// and the active builder, so a snapshot view never assembles dead chunks
+    /// or dead prefix/suffix rows.
     fn raw_live_batches(&self, bitmap: &RoaringBitmap) -> Result<Vec<RecordBatch>> {
         if bitmap.is_empty() || self.is_empty() {
             return Ok(Vec::new());
@@ -1817,6 +1823,8 @@ impl SegmentBuffer {
         Ok(out)
     }
 
+    /// Assemble the smallest window covering `bitmap`'s valid rows in
+    /// `[offset, offset + len)`, then drop the dead rows inside it when needed.
     fn assemble_live_window(
         &self,
         ns_cols: &[ArrayRef],
@@ -1833,6 +1841,9 @@ impl SegmentBuffer {
         };
         let last = live.next_back().unwrap_or(first);
         let window_len = usize::try_from(last - first).context("live window overflow")? + 1;
+        #[cfg(test)]
+        self.snapshot_live_rows
+            .fetch_add(window_len, Ordering::Relaxed);
         let local_offset = usize::try_from(first - start).context("live window offset overflow")?;
         let columns: Vec<ArrayRef> = ns_cols
             .iter()
@@ -1856,18 +1867,6 @@ impl SegmentBuffer {
         ))
     }
 
-    /// Build aggregation-specific batches directly from storage, bypassing
-    /// `raw_batches()`.
-    ///
-    /// `emit_plan` describes how each output column should be emitted:
-    /// - `DictAsInt32`: reads `keys_slice` directly — O(rows), no values array.
-    /// - `DictAsUtf8`: builds values once, creates `DictionaryArray`, casts to Utf8.
-    /// - `Primitive`: same as `raw_batches()` (from `ns_frozen` / active builders).
-    ///
-    /// Returns the batches plus a `values_map` for each `DictAsInt32` column
-    /// (keyed by column name from `out_schema`) — built once via
-    /// `DictColumn::values_array()` for the final ID→string mapping on the
-    /// (small) result.
     fn aggregation_batches(
         &self,
         emit_plan: &[AggColEmit],
@@ -2041,6 +2040,7 @@ impl SegmentBuffer {
     }
 
     /// Reset to empty after a freeze/flush.
+    #[cfg(test)]
     fn reset(&mut self) -> Result<()> {
         self.ns_frozen.clear();
         self.frozen_lens.clear();
@@ -2142,6 +2142,19 @@ struct SnapshotCache {
     budget: Option<Budget>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Refuse the next snapshot-cache baseline reservation once.
+    static REFUSE_SNAPSHOT_CACHE_RESERVATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Refuse the next snapshot-cache baseline reservation (test-only).
+#[cfg(test)]
+fn refuse_next_snapshot_cache_reservation() {
+    REFUSE_SNAPSHOT_CACHE_RESERVATION.with(|refuse| refuse.set(true));
+}
+
 impl SnapshotCache {
     fn new(generation: u64) -> Self {
         Self {
@@ -2153,6 +2166,10 @@ impl SnapshotCache {
     }
 
     fn new_managed(generation: u64, budget: Budget) -> Result<Self> {
+        #[cfg(test)]
+        if REFUSE_SNAPSHOT_CACHE_RESERVATION.with(|refuse| refuse.replace(false)) {
+            anyhow::bail!("injected snapshot cache reservation refusal");
+        }
         let budget = budget.with_class(AllocationClass::SnapshotCache);
         let mut cache = Self::new(generation);
         cache
@@ -2208,7 +2225,6 @@ impl SnapshotCache {
 /// **Lock ordering:** `buffer` before `valid_doc_ids` before `snapshot_cache`.
 pub struct MutableSegment {
     schema: SchemaRef,
-    publication_fence: std::sync::OnceLock<Arc<std::sync::Mutex<()>>>,
     partition: i32,
     start_offset: i64,
     created_at: std::sync::Mutex<Instant>,
@@ -2216,10 +2232,17 @@ pub struct MutableSegment {
     num_rows: AtomicUsize,
     estimated_bytes: AtomicU64,
     latest_offset: AtomicI64,
-    valid_doc_ids: Option<RwLock<RoaringBitmap>>,
+    /// Upsert validity for the hot rows, copy-on-write: writers replace the
+    /// `Arc` with an updated bitmap and never clear bits in one a reader holds.
+    valid_doc_ids: Option<RwLock<Arc<RoaringBitmap>>>,
     query_ctx: std::sync::OnceLock<SessionContext>,
     snapshot_generation: AtomicU64,
     snapshot_cache: RwLock<Option<SnapshotCache>>,
+    /// Budget for a successor created by a seal. Its managed baseline
+    /// (descriptor, stats and snapshot cache) is charged on its first append
+    /// through the ordinary append reservation, so a seal never reserves
+    /// memory while the sealed segment still holds its data.
+    deferred_budget: Mutex<Option<Budget>>,
     /// Counts from-scratch builds of aggregation-shaped snapshots (fan-out
     /// query path). Always compiled: it is one relaxed atomic increment per
     /// segment query, and integration tests use it to assert the cache path.
@@ -2255,27 +2278,9 @@ impl MutableSegment {
         segment.buffer = RwLock::new(buffer);
         segment.snapshot_cache = RwLock::new(Some(cache));
         if upsert {
-            segment.valid_doc_ids = Some(RwLock::new(RoaringBitmap::new()));
+            segment.valid_doc_ids = Some(RwLock::new(Arc::new(RoaringBitmap::new())));
         }
         Ok(segment)
-    }
-    pub(crate) fn prepare_projected_snapshot(
-        &self,
-        projection: Option<&[usize]>,
-    ) -> Result<(u64, Vec<RecordBatch>)> {
-        let generation = self.publication_generation();
-        let batches = self.snapshot_projected_unfenced(projection)?;
-        Ok((generation, batches))
-    }
-    pub(crate) fn prepare_publication_snapshot(
-        &self,
-        request: &AggregationRequest,
-    ) -> Result<(u64, Arc<dyn Segment>)> {
-        let generation = self.publication_generation();
-        Ok((generation, self.publication_snapshot_unfenced(request)?))
-    }
-    pub(crate) fn publication_generation(&self) -> u64 {
-        self.snapshot_generation.load(Ordering::Acquire)
     }
     pub(crate) fn required_append_peak(&self, batch: &RecordBatch) -> Result<usize> {
         let buffer = self
@@ -2420,28 +2425,6 @@ impl MutableSegment {
         let segment = Self::new(Arc::clone(schema), 0, 0);
         segment.required_append_peak(&batch)
     }
-    pub(crate) fn attach_publication_fence(&self, fence: Arc<std::sync::Mutex<()>>) -> Result<()> {
-        if let Some(existing) = self.publication_fence.get() {
-            anyhow::ensure!(
-                Arc::ptr_eq(existing, &fence),
-                "mutable segment belongs to another publication fence"
-            );
-            return Ok(());
-        }
-        self.publication_fence
-            .set(fence)
-            .map_err(|_| anyhow::anyhow!("publication fence registration raced"))
-    }
-    fn publication_lock(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>> {
-        self.publication_fence
-            .get()
-            .map(|fence| {
-                fence
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("publication fence poisoned: {e}"))
-            })
-            .transpose()
-    }
     pub(crate) fn ingestion_budget(&self) -> Result<Option<Budget>> {
         self.managed_budget()
     }
@@ -2501,14 +2484,22 @@ impl MutableSegment {
         })))
     }
     fn managed_budget(&self) -> Result<Option<Budget>> {
-        Ok(self
+        // Hold the deferred slot across the buffer read: a concurrent first
+        // append either materializes fully before this read (the buffer is
+        // managed) or waits until after it (the slot still holds the budget).
+        let deferred = self
+            .deferred_budget
+            .lock()
+            .map_err(|error| anyhow::anyhow!("deferred budget lock poisoned: {error}"))?;
+        let buffer_budget = self
             .buffer
             .read()
             .map_err(|e| anyhow::anyhow!("mutable buffer poisoned: {e}"))?
             .budget
-            .clone())
+            .clone();
+        Ok(buffer_budget.or_else(|| deferred.clone()))
     }
-    pub(crate) fn rollback_append_unfenced(&self, start: u32, previous_offset: i64) -> Result<()> {
+    pub(crate) fn rollback_append(&self, start: u32, previous_offset: i64) -> Result<()> {
         let rows = usize::try_from(start)?;
         let mut buffer = self
             .buffer
@@ -2517,10 +2508,12 @@ impl MutableSegment {
         anyhow::ensure!(rows <= buffer.total_rows(), "rollback row beyond source");
         if buffer.budget.is_none() {
             if let Some(bitmap) = self.valid_doc_ids.as_ref() {
-                bitmap
-                    .write()
-                    .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?
-                    .remove_range(start..);
+                Arc::make_mut(
+                    &mut *bitmap
+                        .write()
+                        .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?,
+                )
+                .remove_range(start..);
             } else {
                 bail!("append-only rollback requires managed source");
             }
@@ -2575,27 +2568,42 @@ impl MutableSegment {
         }
         drop(buffer);
         if let Some(bitmap) = self.valid_doc_ids.as_ref() {
-            bitmap
-                .write()
-                .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?
-                .remove_range(start..);
+            Arc::make_mut(
+                &mut *bitmap
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?,
+            )
+            .remove_range(start..);
         }
         self.num_rows.store(rows, Ordering::Relaxed);
         self.latest_offset.store(previous_offset, Ordering::Relaxed);
         self.snapshot_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
-    pub(crate) fn publication_snapshot_unfenced(
+    /// A query-owned aggregation segment for one snapshot's rows: at most
+    /// `rows` doc ids, filtered by the captured `validity` generation.
+    pub(crate) fn published_snapshot_at(
         &self,
         request: &AggregationRequest,
+        rows: usize,
+        validity: Option<&Arc<RoaringBitmap>>,
     ) -> Result<Arc<dyn Segment>> {
-        let snapshot = self.aggregation_snapshot_unfenced(request)?;
-        let pruned = self.can_prune(request);
-        let rows = self.row_count();
+        let snapshot = self.aggregation_snapshot_at(request, rows, validity)?;
+        let valid_rows =
+            validity.map_or(Ok(rows), |bitmap| {
+                usize::try_from(bitmap.range_cardinality(
+                    0..u32::try_from(rows).context("visible row count overflow")?,
+                ))
+                .context("validity row count overflow")
+            })?;
+        // Stats and dictionary pruning use the live buffer, which is a superset
+        // of this view's rows; proving no live row matches proves none of the
+        // captured rows matches either.
+        let pruned = valid_rows == 0 || self.can_prune(request);
         Ok(Arc::new(PublishedMutableSnapshot {
             executor: Self::new(Arc::clone(&self.schema), self.partition, self.start_offset),
             snapshot,
-            rows,
+            rows: Some(valid_rows),
             pruned,
         }))
     }
@@ -2629,7 +2637,6 @@ impl MutableSegment {
         let buffer = SegmentBuffer::new(&schema).expect("failed to create segment buffer");
         Self {
             schema,
-            publication_fence: std::sync::OnceLock::new(),
             partition,
             start_offset,
             created_at: std::sync::Mutex::new(Instant::now()),
@@ -2641,6 +2648,7 @@ impl MutableSegment {
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
+            deferred_budget: Mutex::new(None),
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
@@ -2654,7 +2662,6 @@ impl MutableSegment {
         let buffer = SegmentBuffer::new(&schema).expect("failed to create segment buffer");
         Self {
             schema,
-            publication_fence: std::sync::OnceLock::new(),
             partition,
             start_offset,
             created_at: std::sync::Mutex::new(Instant::now()),
@@ -2662,10 +2669,11 @@ impl MutableSegment {
             num_rows: AtomicUsize::new(0),
             estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
-            valid_doc_ids: Some(RwLock::new(RoaringBitmap::new())),
+            valid_doc_ids: Some(RwLock::new(Arc::new(RoaringBitmap::new()))),
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
+            deferred_budget: Mutex::new(None),
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
@@ -2679,6 +2687,123 @@ impl MutableSegment {
         self.valid_doc_ids.is_some()
     }
 
+    /// A fresh, empty segment for the same partition.
+    ///
+    /// A seal switches the live partition source to this segment and publishes a
+    /// snapshot without the old one; readers holding an older snapshot keep the
+    /// old segment's `Arc` (and its rows) alive until they drop it. Managed
+    /// segments share their budget class with the successor.
+    pub(crate) fn next_empty_successor(&self) -> Result<Arc<Self>> {
+        self.empty_successor(
+            self.latest_offset()
+                .checked_add(1)
+                .context("segment start offset overflow")?,
+        )
+    }
+
+    /// A fresh, empty segment for the same partition at `start_offset`.
+    ///
+    /// A managed successor is created with its deferred budget: its baseline is
+    /// charged on the first append, not here, so a seal at a full budget still
+    /// retires the sealed rows.
+    ///
+    /// # Errors
+    /// A segment lock is poisoned.
+    pub(crate) fn empty_successor(&self, start_offset: i64) -> Result<Arc<Self>> {
+        let successor = match self.managed_budget()? {
+            Some(budget) => Self::new_deferred_managed(
+                Arc::clone(&self.schema),
+                self.partition,
+                start_offset,
+                budget,
+                self.is_upsert(),
+            )?,
+            None if self.is_upsert() => {
+                Self::new_with_upsert(Arc::clone(&self.schema), self.partition, start_offset)
+            }
+            None => Self::new(Arc::clone(&self.schema), self.partition, start_offset),
+        };
+        Ok(Arc::new(successor))
+    }
+
+    fn new_deferred_managed(
+        schema: SchemaRef,
+        partition: i32,
+        start_offset: i64,
+        budget: Budget,
+        upsert: bool,
+    ) -> Result<Self> {
+        let mut segment = if upsert {
+            Self::new_with_upsert(schema, partition, start_offset)
+        } else {
+            Self::new(schema, partition, start_offset)
+        };
+        *segment
+            .deferred_budget
+            .get_mut()
+            .map_err(|error| anyhow::anyhow!("deferred budget lock poisoned: {error}"))? =
+            Some(budget);
+        Ok(segment)
+    }
+
+    /// Charge a seal successor's managed baseline on its first append.
+    ///
+    /// The reservation is the normal append reservation. A refusal is ordinary
+    /// append backpressure: the prepared append is dropped unchanged and the
+    /// budget stays with the successor for the retry. The deferred-budget lock
+    /// serializes concurrent preparations, which run before the table writer
+    /// lock.
+    fn materialize_deferred_managed(&self) -> Result<()> {
+        let mut deferred = self
+            .deferred_budget
+            .lock()
+            .map_err(|error| anyhow::anyhow!("deferred budget lock poisoned: {error}"))?;
+        let Some(budget) = deferred.as_ref() else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.num_rows.load(Ordering::Relaxed) == 0,
+            "deferred managed successor received rows before its baseline"
+        );
+        // Reserve both parts into locals before installing either: if the
+        // cache reservation is refused, dropping the local buffer returns its
+        // reservation and the retry starts from the same one-baseline state.
+        let buffer = SegmentBuffer::new_managed(&self.schema, budget.clone())?;
+        let cache = SnapshotCache::new_managed(0, budget.clone())?;
+        *self
+            .buffer
+            .write()
+            .map_err(|error| anyhow::anyhow!("mutable buffer lock poisoned: {error}"))? = buffer;
+        *self
+            .snapshot_cache
+            .write()
+            .map_err(|error| anyhow::anyhow!("snapshot cache lock poisoned: {error}"))? =
+            Some(cache);
+        *deferred = None;
+        drop(deferred);
+        Ok(())
+    }
+
+    /// The current validity bitmap, shared rather than copied.
+    ///
+    /// A reader that keeps this `Arc` sees exactly the rows valid at the moment
+    /// it was taken; later writer batches replace the segment's `Arc` and never
+    /// mutate these bits.
+    ///
+    /// # Errors
+    /// The validity lock is poisoned.
+    pub fn validity_snapshot(&self) -> Result<Option<Arc<RoaringBitmap>>> {
+        self.valid_doc_ids
+            .as_ref()
+            .map(|bitmap| {
+                bitmap
+                    .read()
+                    .map(|bitmap| Arc::clone(&bitmap))
+                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned: {e}"))
+            })
+            .transpose()
+    }
+
     /// Append a `RecordBatch` to the segment.
     ///
     /// Pushes values onto column builders. When builders reach
@@ -2687,10 +2812,10 @@ impl MutableSegment {
     #[allow(clippy::significant_drop_tightening, clippy::needless_pass_by_value)]
     pub fn append(&self, batch: RecordBatch, offset: i64) -> Result<u32> {
         let prepared = self.prepare_append(batch, offset)?;
-        let _publication = self.publication_lock()?;
-        self.append_prepared_unfenced(prepared)
+        self.append_prepared(prepared)
     }
     pub(crate) fn prepare_append(&self, batch: RecordBatch, offset: i64) -> Result<PreparedAppend> {
+        self.materialize_deferred_managed()?;
         anyhow::ensure!(
             batch.schema().fields() == self.schema.fields(),
             "append schema mismatch"
@@ -2700,7 +2825,6 @@ impl MutableSegment {
             .buffer
             .read()
             .map_err(|e| anyhow::anyhow!("prepare lock poisoned: {e}"))?;
-        let generation = self.snapshot_generation.load(Ordering::Acquire);
         let managed = buffer
             .budget
             .as_ref()
@@ -2710,21 +2834,15 @@ impl MutableSegment {
         Ok(PreparedAppend {
             batch,
             offset,
-            generation,
             managed,
         })
     }
-    pub(crate) fn append_prepared_unfenced(&self, prepared: PreparedAppend) -> Result<u32> {
+    pub(crate) fn append_prepared(&self, prepared: PreparedAppend) -> Result<u32> {
         let PreparedAppend {
             batch,
             offset,
-            generation,
             managed,
         } = prepared;
-        anyhow::ensure!(
-            generation == self.snapshot_generation.load(Ordering::Acquire),
-            "append preparation generation changed"
-        );
         let row_count = batch.num_rows();
 
         // Estimate byte size of the batch from Arrow column memory sizes.
@@ -2753,12 +2871,14 @@ impl MutableSegment {
                 .fetch_add(batch_bytes, Ordering::Relaxed);
 
             if let Some(ref bitmap_lock) = self.valid_doc_ids {
-                let mut bitmap = bitmap_lock
+                let mut bitmap_guard = bitmap_lock
                     .write()
                     .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on append: {e}"))?;
+                let bitmap = Arc::make_mut(&mut bitmap_guard);
                 for i in 0..row_count {
                     bitmap.insert(start + u32::try_from(i).context("row index overflow")?);
                 }
+                drop(bitmap_guard);
             }
 
             guard.maybe_freeze_active()?;
@@ -2776,16 +2896,23 @@ impl MutableSegment {
     /// Called by the partition upsert manager when a newer record supersedes
     /// this row. No-op if the segment is append-only (no bitmap).
     pub fn invalidate_row(&self, row_index: u32) -> Result<()> {
-        let _publication = self.publication_lock()?;
-        self.invalidate_row_unfenced(row_index)
+        self.invalidate_rows(&[row_index])
     }
-    pub(crate) fn invalidate_row_unfenced(&self, row_index: u32) -> Result<()> {
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+
+    /// Clear several hot rows' validity bits with at most one bitmap copy.
+    pub(crate) fn invalidate_rows(&self, row_indices: &[u32]) -> Result<()> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids
+            && !row_indices.is_empty()
+        {
             {
-                let mut bitmap = bitmap_lock.write().map_err(|e| {
+                let mut bitmap_guard = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}")
                 })?;
-                bitmap.remove(row_index);
+                let bitmap = Arc::make_mut(&mut bitmap_guard);
+                for row_index in row_indices {
+                    bitmap.remove(*row_index);
+                }
+                drop(bitmap_guard);
             }
             self.snapshot_generation.fetch_add(1, Ordering::Release);
         }
@@ -2798,16 +2925,23 @@ impl MutableSegment {
     /// appending a single record that was already added to the batch buffer).
     /// No-op if the segment is append-only (no bitmap).
     pub fn mark_row_valid(&self, row_index: u32) -> Result<()> {
-        let _publication = self.publication_lock()?;
-        self.restore_row_unfenced(row_index)
+        self.mark_rows_valid(&[row_index])
     }
-    pub(crate) fn restore_row_unfenced(&self, row_index: u32) -> Result<()> {
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+
+    /// Restore several hot rows' validity bits with at most one bitmap copy.
+    pub(crate) fn mark_rows_valid(&self, row_indices: &[u32]) -> Result<()> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids
+            && !row_indices.is_empty()
+        {
             {
-                let mut bitmap = bitmap_lock.write().map_err(|e| {
+                let mut bitmap_guard = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on mark_valid: {e}")
                 })?;
-                bitmap.insert(row_index);
+                let bitmap = Arc::make_mut(&mut bitmap_guard);
+                for row_index in row_indices {
+                    bitmap.insert(*row_index);
+                }
+                drop(bitmap_guard);
             }
             self.snapshot_generation.fetch_add(1, Ordering::Release);
         }
@@ -2867,21 +3001,39 @@ impl MutableSegment {
         &self,
         projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
-        let _publication = self.publication_lock()?;
-        self.snapshot_projected_unfenced(projection)
+        let rows = self.num_rows();
+        let validity = self.validity_snapshot()?;
+        self.snapshot_projected_at(projection, rows, validity.as_ref())
     }
-    pub(crate) fn snapshot_projected_unfenced(
+
+    /// Materialize the rows visible at one table snapshot.
+    ///
+    /// `rows` bounds the doc ids this view may read and `validity` is the
+    /// validity `Arc` captured with the snapshot. The live generation is read
+    /// only to decide whether the memoized snapshot cache is still exactly this
+    /// view; a stale view is built from the captured bitmap, never from a later
+    /// writer batch.
+    pub(crate) fn snapshot_projected_at(
         &self,
         projection: Option<&[usize]>,
+        rows: usize,
+        validity: Option<&Arc<RoaringBitmap>>,
     ) -> Result<Vec<RecordBatch>> {
         // Read the generation BEFORE acquiring any lock.
         // If a concurrent mutation increments the generation during our build,
         // we store the stale gen_before — the next caller will see a mismatch
         // and rebuild. We never serve a snapshot newer-keyed than its content.
         let gen_before = self.snapshot_generation.load(Ordering::Acquire);
+        let current_validity = self.validity_snapshot()?;
+        let is_current = match (validity, current_validity.as_ref()) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        };
+        let at_live_edge = is_current && rows == self.num_rows.load(Ordering::Acquire);
 
         // Fast path: check cache without touching the buffer.
-        {
+        if at_live_edge {
             let cache = self
                 .snapshot_cache
                 .read()
@@ -2895,7 +3047,7 @@ impl MutableSegment {
             }
         }
 
-        // Cache miss: build full-schema snapshot.
+        // Cache miss: build the snapshot from the captured validity.
         #[cfg(test)]
         self.snapshot_build_counter.fetch_add(1, Ordering::Relaxed);
 
@@ -2904,31 +3056,70 @@ impl MutableSegment {
                 .buffer
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
-            if let Some(ref bitmap_lock) = self.valid_doc_ids {
-                // Match append/freeze lock order: buffer before validity.
-                let bitmap = bitmap_lock
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
-                guard.raw_live_batches(&bitmap)?
-            } else {
-                guard.raw_batches()?
+            match validity {
+                // Read only the live window of the captured generation, bounded
+                // by this view's visible rows.
+                Some(validity) => {
+                    let bounded = Self::bounded_validity(validity, rows)?;
+                    guard.raw_live_batches(bounded.as_ref())?
+                }
+                // An append-only segment has no bitmap: take the first `rows`
+                // doc ids, truncating before any filtering.
+                None => Self::truncate_batches(guard.raw_batches()?, rows),
             }
         };
+        let full_batches = self.cast_full_schema(filtered_batches)?;
 
-        if filtered_batches.is_empty() {
+        if at_live_edge {
+            let arc_batches = self.retain_snapshot_batches(full_batches)?;
+            // Store with the generation read BEFORE the build — a concurrent
+            // mutation during build makes this entry immediately stale, and the
+            // next caller will correctly miss and rebuild.
             self.with_cache_entry(gen_before, |entry| {
-                entry.full = Some(CapturedInput(Arc::new(CapturedBacking {
-                    batches: Vec::new(),
-                    tags: Vec::new(),
-                    _directory: None,
-                })));
+                entry.full = Some(arc_batches.clone());
                 Ok(())
             })?;
-            return Ok(vec![]);
+            return Self::project_from_full_schema(&arc_batches, projection, &self.schema);
         }
+        Self::project_from_full_schema(&full_batches, projection, &self.schema)
+    }
 
-        // Build full-schema snapshot (all columns cast to table schema types).
-        let full_batches: Vec<RecordBatch> = filtered_batches
+    /// The captured bitmap restricted to doc ids `[0, rows)`.
+    fn bounded_validity(
+        validity: &RoaringBitmap,
+        rows: usize,
+    ) -> Result<std::borrow::Cow<'_, RoaringBitmap>> {
+        let limit = u32::try_from(rows).context("visible row count overflow")?;
+        if validity.max().is_none_or(|max| max < limit) {
+            return Ok(std::borrow::Cow::Borrowed(validity));
+        }
+        let mut bounded = validity.clone();
+        bounded.remove_range(limit..);
+        Ok(std::borrow::Cow::Owned(bounded))
+    }
+
+    /// Keep only the first `rows` doc ids, slicing the last batch zero-copy.
+    fn truncate_batches(batches: Vec<RecordBatch>, rows: usize) -> Vec<RecordBatch> {
+        let mut remaining = rows;
+        let mut out = Vec::with_capacity(batches.len());
+        for batch in batches {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(batch.num_rows());
+            out.push(if take == batch.num_rows() {
+                batch
+            } else {
+                batch.slice(0, take)
+            });
+            remaining -= take;
+        }
+        out
+    }
+
+    /// Build full-schema snapshot batches (all columns cast to table types).
+    fn cast_full_schema(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+        batches
             .into_iter()
             .map(|batch| {
                 #[cfg(test)]
@@ -2936,19 +3127,7 @@ impl MutableSegment {
                     .fetch_add(batch.num_rows(), Ordering::Relaxed);
                 cast_to_table_schema(&batch, &self.schema)
             })
-            .collect::<Result<Vec<_>>>()?;
-
-        let arc_batches = self.retain_snapshot_batches(full_batches)?;
-
-        // Store with the generation read BEFORE the build — a concurrent
-        // mutation during build makes this entry immediately stale, and the
-        // next caller will correctly miss and rebuild.
-        self.with_cache_entry(gen_before, |entry| {
-            entry.full = Some(arc_batches.clone());
-            Ok(())
-        })?;
-
-        Self::project_from_full_schema(&arc_batches, projection, &self.schema)
+            .collect()
     }
 
     /// Run `store` against the cache entry for `gen_before`, creating or
@@ -3014,39 +3193,31 @@ impl MutableSegment {
     /// Freeze the segment: capture all frozen batches, then drop them, in one
     /// step. Returns the batches and the latest offset.
     ///
-    /// This is the atomic capture+drop convenience used by tests and the
-    /// REPL/bench paths. The production flush loop (FLA-118) instead calls
-    /// [`freeze_capture`](Self::freeze_capture) and
-    /// [`drop_flushed`](Self::drop_flushed) separately so the rows stay
-    /// queryable until the new immutable segment is visible — see those
-    /// methods for the ordering/durability invariant.
+    /// Test-only atomic capture+reset convenience. Production seals capture
+    /// with [`freeze_capture`](Self::freeze_capture) and rotate the partition to
+    /// a fresh successor; they never clear a segment a snapshot may reference.
+    #[cfg(test)]
     pub fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
         let (captured, offset) = self.freeze_capture()?;
         self.drop_flushed()?;
         Ok((captured.to_vec(), offset))
     }
 
-    /// Capture step of a two-phase flush (FLA-118).
+    /// Capture the rows a seal writes to Parquet.
     ///
-    /// Builds the same cast/bitmap-filtered batches that the durable Parquet
-    /// write needs, **without mutating any state**: it does not reset the
-    /// buffer, zero `num_rows`, bump `snapshot_generation`, or clear the
-    /// snapshot cache. The segment therefore keeps reporting its rows through
-    /// the entire flush — readers continue to count them via
-    /// [`snapshot_projected`](Self::snapshot_projected) until
-    /// [`drop_flushed`](Self::drop_flushed) runs.
+    /// Builds the cast/bitmap-filtered batches **without mutating any state**:
+    /// it does not reset the buffer, zero `num_rows`, bump `snapshot_generation`,
+    /// or clear the snapshot cache. The partition later rotates to a fresh
+    /// successor, so the captured segment keeps serving older snapshots.
     ///
-    /// Idempotent: ingestion is single-threaded per table, so no rows are
-    /// appended between capture and drop. Re-calling (e.g. on a flush retry)
-    /// re-captures the identical batches.
+    /// Idempotent: appends for a partition are serialized, so a re-call (for
+    /// example on a flush retry) re-captures the identical batches. The
+    /// captured rows stay visible to older snapshots after the partition
+    /// rotates to its successor.
     ///
     /// Lock ordering: buffer before `valid_doc_ids`.
     #[allow(clippy::significant_drop_tightening)]
     pub fn freeze_capture(&self) -> Result<(CapturedInput, i64)> {
-        let _publication = self.publication_lock()?;
-        self.freeze_capture_unfenced()
-    }
-    pub(crate) fn freeze_capture_unfenced(&self) -> Result<(CapturedInput, i64)> {
         {
             let mut buffer = self
                 .buffer
@@ -3063,7 +3234,8 @@ impl MutableSegment {
                     })
                     .transpose()?;
                 let offset = self.latest_offset.load(Ordering::Relaxed);
-                let captured = buffer.managed_capture(&self.schema, bitmap.as_deref())?;
+                let captured =
+                    buffer.managed_capture(&self.schema, bitmap.as_ref().map(|guard| &***guard))?;
                 drop(bitmap);
                 drop(buffer);
                 return Ok((captured, offset));
@@ -3075,8 +3247,8 @@ impl MutableSegment {
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on capture: {e}"))?;
 
-            // Snapshot the validity bitmap WITHOUT clearing it — the rows must
-            // stay queryable until drop_flushed.
+            // Snapshot the validity bitmap WITHOUT clearing it — a seal retires
+            // this segment rather than mutating the rows a reader can see.
             let bitmap = if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let bm = bitmap_lock
                     .read()
@@ -3120,27 +3292,16 @@ impl MutableSegment {
         ))
     }
 
-    /// Drop step of a two-phase flush (FLA-118).
+    /// Test-only reset: clear the buffer, validity bitmap and snapshot cache.
     ///
-    /// Clears the buffer, validity bitmap, and snapshot cache, zeroes the row
-    /// counters, and bumps `snapshot_generation` so readers stop counting the
-    /// flushed rows.
-    ///
-    /// **Durability invariant**: the production flush loop must only call this
-    /// AFTER (1) the Parquet segment is durably written, (2) the catalog
-    /// `add_segment`+`save` is committed, and (3) the immutable provider has
-    /// refreshed the new segment in. Until all three hold, a reader counting
-    /// `immutable + mutable` would undercount by these rows. If the flush
-    /// fails before then, this is never called, so the rows remain in the
-    /// mutable buffer for the retry (no data loss on retry).
+    /// Production seals never call this. They capture with [`Self::freeze_capture`]
+    /// and rotate the partition to a fresh successor, so a snapshot that already
+    /// captured this segment keeps its rows and no reader is affected.
     ///
     /// Lock ordering: buffer before `valid_doc_ids` before `snapshot_cache`.
+    #[cfg(test)]
     #[allow(clippy::significant_drop_tightening)]
     pub fn drop_flushed(&self) -> Result<()> {
-        let _publication = self.publication_lock()?;
-        self.drop_flushed_unfenced()
-    }
-    pub(crate) fn drop_flushed_unfenced(&self) -> Result<()> {
         {
             let mut guard = self
                 .buffer
@@ -3148,10 +3309,10 @@ impl MutableSegment {
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on drop: {e}"))?;
 
             if let Some(ref bitmap_lock) = self.valid_doc_ids {
-                bitmap_lock
+                *bitmap_lock
                     .write()
-                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on drop: {e}"))?
-                    .clear();
+                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on drop: {e}"))? =
+                    Arc::new(RoaringBitmap::new());
             }
 
             guard.reset()?;
@@ -3261,6 +3422,16 @@ impl MutableSegment {
         self.snapshot_cast_row_counter.load(Ordering::Relaxed)
     }
 
+    /// Rows assembled by the live-window snapshot path, before filtering.
+    #[cfg(test)]
+    pub fn snapshot_live_row_count(&self) -> usize {
+        self.buffer
+            .read()
+            .expect("buffer lock poisoned while reading the live-row counter")
+            .snapshot_live_rows
+            .load(Ordering::Relaxed)
+    }
+
     /// Number of times an aggregation-shaped snapshot (fan-out query path)
     /// was rebuilt from scratch. A cache hit leaves this counter unchanged.
     ///
@@ -3326,7 +3497,6 @@ impl Segment for MutableSegment {
             Some(self.num_rows())
         }
     }
-
     fn build_filter(
         &self,
         request: &AggregationRequest,
@@ -3414,7 +3584,7 @@ impl Segment for MutableSegment {
             match bitmap_lock.read() {
                 Ok(valid) => {
                     let valid_filter: Box<dyn crate::index_filter::IndexFilter> =
-                        Box::new(ValidDocIdsFilter::new(valid.clone()));
+                        Box::new(ValidDocIdsFilter::new((*valid).as_ref().clone()));
                     Some(Box::new(AndFilter::new(vec![
                         inverted_filter,
                         valid_filter,
@@ -3672,14 +3842,31 @@ impl MutableSegment {
         &self,
         request: &AggregationRequest,
     ) -> Result<MutableAggregationSnapshot> {
-        let _publication = self.publication_lock()?;
-        self.aggregation_snapshot_unfenced(request)
+        let rows = self.num_rows();
+        let validity = self.validity_snapshot()?;
+        self.aggregation_snapshot_at(request, rows, validity.as_ref())
     }
-    fn aggregation_snapshot_unfenced(
+
+    /// Aggregation-shaped snapshot restricted to one table snapshot's rows.
+    ///
+    /// `rows` bounds the doc ids this view may read and `validity` is the
+    /// validity `Arc` captured with the snapshot. Only a view at the live edge
+    /// (current row count and current bitmap) may use or fill the generation
+    /// cache; a stale view is built from the captured buffers and bitmap alone.
+    pub(crate) fn aggregation_snapshot_at(
         &self,
         request: &AggregationRequest,
+        rows: usize,
+        validity: Option<&Arc<RoaringBitmap>>,
     ) -> Result<(Vec<RecordBatch>, HashMap<String, ArrayRef>)> {
         let gen_before = self.snapshot_generation.load(Ordering::Acquire);
+        let current_validity = self.validity_snapshot()?;
+        let is_current = match (validity, current_validity.as_ref()) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        };
+        let at_live_edge = is_current && rows == self.num_rows.load(Ordering::Acquire);
 
         // Classify columns by their required encoding.
         let classify = EmitClassifier::from_request(request);
@@ -3696,7 +3883,7 @@ impl MutableSegment {
 
         // Fast path: a snapshot with this exact shape, built at this exact
         // generation, is served from the cache without touching the buffer.
-        {
+        if at_live_edge {
             let cache = self
                 .snapshot_cache
                 .read()
@@ -3724,16 +3911,18 @@ impl MutableSegment {
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
             guard.aggregation_batches(&emit_plan, &out_schema)?
         };
+        let batches = Self::truncate_batches(batches, rows);
 
-        // Apply bitmap filtering on the returned batches (same as before).
-        let filtered = if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            let bitmap = bitmap_lock
-                .read()
-                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
-            filter_batches_by_bitmap(&batches, &bitmap)?
+        // Apply the captured validity; never a later generation's bitmap.
+        let filtered = if let Some(validity) = validity {
+            filter_batches_by_bitmap(&batches, validity)?
         } else {
             batches
         };
+
+        if !at_live_edge {
+            return Ok((filtered, values_map));
+        }
 
         let batches = self.retain_snapshot_batches(filtered)?;
         let mut retained_values = Directory::unmanaged(values_map.len());
@@ -6614,8 +6803,8 @@ mod tests {
     }
 }
 
-/// Storage snapshot captured under the table publication fence. Local execution
-/// consumes its immutable batches after releasing that fence.
+/// A query-owned aggregation snapshot captured at one table publication. Its
+/// batches share the segment's Arrow buffers and are never rebuilt.
 struct PublishedMutableSnapshot {
     executor: MutableSegment,
     snapshot: MutableAggregationSnapshot,
@@ -6788,7 +6977,7 @@ mod managed_tests {
         segment
             .append(list_batch(&schema, &[Some(vec![Some(&long), None])]), 4)
             .unwrap();
-        segment.rollback_append_unfenced(1, 3).unwrap();
+        segment.rollback_append(1, 3).unwrap();
         assert_eq!(segment.latest_offset(), 3);
         segment
             .append(list_batch(&schema, &[Some(vec![Some("short")])]), 5)
@@ -7271,6 +7460,42 @@ mod managed_tests {
     }
 
     #[test]
+    fn refused_snapshot_cache_reservation_does_not_charge_the_successor_twice() {
+        let budgets = budgets(4 * 1024 * 1024);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let schema = schema();
+        let baseline = MutableSegment::managed_baseline_bytes(&schema).unwrap();
+        let source =
+            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
+        assert_eq!(used(&budget), baseline);
+        let successor = source.empty_successor(1).unwrap();
+        assert_eq!(used(&budget), baseline, "a seal successor reserves nothing");
+
+        refuse_next_snapshot_cache_reservation();
+        let error = successor
+            .materialize_deferred_managed()
+            .expect_err("the injected cache refusal must fail the first materialization");
+        assert!(error.to_string().contains("injected"), "{error:#}");
+        assert_eq!(
+            used(&budget),
+            baseline,
+            "a refused materialization must return the buffer reservation"
+        );
+
+        successor
+            .materialize_deferred_managed()
+            .expect("the retry reserves the baseline once");
+        assert_eq!(
+            used(&budget),
+            2 * baseline,
+            "the retry must hold exactly one additional baseline"
+        );
+        successor
+            .append(batch(&schema, vec![], vec![]), 1)
+            .expect("the materialized successor accepts appends");
+    }
+
+    #[test]
     fn managed_capture_retry_preserves_credit_after_partial_allocation_and_build_failure() {
         for kind in [CaptureFailure::Allocate, CaptureFailure::Build] {
             let budgets = budgets(2 * 1024 * 1024);
@@ -7486,7 +7711,7 @@ mod managed_tests {
                 9,
             )
             .unwrap();
-        segment.rollback_append_unfenced(2, 0).unwrap();
+        segment.rollback_append(2, 0).unwrap();
         assert_eq!(segment.num_rows(), 2);
         assert_eq!(segment.latest_offset(), 0);
         segment
@@ -7831,5 +8056,58 @@ mod scalar_type_tests {
     fn unsupported_type_is_rejected_not_dropped() {
         let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Binary, true)]));
         assert!(SegmentBuffer::new(&schema).is_err());
+    }
+
+    #[test]
+    fn snapshot_materializes_only_the_live_window_of_a_captured_validity() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let segment = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        let ids: Vec<i64> = (0..1000).collect();
+        segment
+            .append(
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                    .unwrap(),
+                1,
+            )
+            .unwrap();
+        segment
+            .invalidate_rows(&(0..900).collect::<Vec<u32>>())
+            .unwrap();
+        let validity = segment.validity_snapshot().unwrap();
+
+        let before = segment.snapshot_live_row_count();
+        let batches = segment
+            .snapshot_projected_at(None, 1000, validity.as_ref())
+            .unwrap();
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 100);
+        assert_eq!(
+            segment.snapshot_live_row_count() - before,
+            100,
+            "dead chunks and dead prefixes must not be assembled"
+        );
+        let ids: Vec<i64> = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        assert_eq!(ids.first(), Some(&900));
+        assert_eq!(ids.last(), Some(&999));
+
+        // A view bounded below the live edge clips the captured bitmap to its
+        // visible rows before the live window is assembled.
+        let before = segment.snapshot_live_row_count();
+        let bounded = segment
+            .snapshot_projected_at(None, 950, validity.as_ref())
+            .unwrap();
+        let rows: usize = bounded.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 50);
+        assert_eq!(
+            segment.snapshot_live_row_count() - before,
+            50,
+            "a bounded view must clip the assembled window to its visible rows"
+        );
     }
 }

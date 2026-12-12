@@ -482,6 +482,7 @@ impl ManagedDictionary {
             }
         }
     }
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         *self = Self::new(self.budget.clone());
     }

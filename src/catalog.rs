@@ -168,8 +168,6 @@ impl SegmentMetadata {
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
-    // Runtime publication identity: in memory only, never stored.
-    publication_revision: u64,
     table_uuid: String,
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     schema: SchemaRef,
@@ -178,10 +176,6 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
-    #[cfg(test)]
-    pub(crate) const fn publication_revision(&self) -> u64 {
-        self.publication_revision
-    }
     pub fn table_uuid(&self) -> &str {
         &self.table_uuid
     }
@@ -388,8 +382,6 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
 /// and by the seal.
 #[derive(Debug)]
 pub struct Catalog {
-    // Independent scalar in read-view Catalogs; readers compare their table stamp only.
-    publication_allocator: u64,
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     tables: HashMap<String, TableMetadata>,
     data_dir: PathBuf,
@@ -402,45 +394,17 @@ pub(crate) fn new_table_uuid() -> String {
 impl Catalog {
     pub fn new(data_dir: &Path) -> Self {
         Self {
-            publication_allocator: 0,
             reader_policy: None,
             tables: HashMap::new(),
             data_dir: data_dir.to_path_buf(),
         }
     }
-    fn allocate_publication_revision(&mut self, floor: u64) -> Result<u64> {
-        let next = self
-            .publication_allocator
-            .max(floor)
-            .checked_add(1)
-            .context("catalog publication revision exhausted")?;
-        self.publication_allocator = next;
-        Ok(next)
-    }
     fn table_for_mutation(&mut self, name: &str) -> Result<&mut TableMetadata> {
-        let current = self
-            .tables
-            .get(name)
-            .with_context(|| format!("table '{name}' not found"))?
-            .publication_revision;
-        let next = self.allocate_publication_revision(current)?;
-        let table = self
-            .tables
+        self.tables
             .get_mut(name)
-            .context("validated catalog table disappeared")?;
-        table.publication_revision = next;
-        Ok(table)
+            .with_context(|| format!("table '{name}' not found"))
     }
-    pub fn insert_table_snapshot(&mut self, name: String, mut table: TableMetadata) -> Result<()> {
-        let floor = self
-            .tables
-            .get(&name)
-            .map_or(table.publication_revision, |previous| {
-                previous
-                    .publication_revision
-                    .max(table.publication_revision)
-            });
-        table.publication_revision = self.allocate_publication_revision(floor)?;
+    pub fn insert_table_snapshot(&mut self, name: String, table: TableMetadata) -> Result<()> {
         self.tables.insert(name, table);
         Ok(())
     }
@@ -450,22 +414,9 @@ impl Catalog {
     /// ([`crate::iceberg_sink::IcebergSink::table_definition`]).
     pub fn set_reader_policy(&mut self, policy: &crate::read_lifetime::ReaderPolicy) -> Result<()> {
         policy.validate()?;
-        let base = self
-            .tables
-            .values()
-            .fold(self.publication_allocator, |revision, table| {
-                revision.max(table.publication_revision)
-            });
-        let last = base
-            .checked_add(u64::try_from(self.tables.len())?)
-            .context("catalog publication revision exhausted")?;
-        let mut next = base;
         for table in self.tables.values_mut() {
-            next += 1; // Entire range checked before any mutation.
-            table.publication_revision = next;
             table.reader_policy = Some(policy.clone());
         }
-        self.publication_allocator = last;
         self.reader_policy = Some(policy.clone());
         Ok(())
     }
@@ -515,9 +466,7 @@ impl Catalog {
         if self.tables.contains_key(name) {
             bail!("table '{name}' already exists");
         }
-        let publication_revision = self.allocate_publication_revision(0)?;
         let table = TableMetadata {
-            publication_revision,
             table_uuid: table_uuid.to_owned(),
             reader_policy: self.reader_policy.clone(),
             schema,
@@ -670,12 +619,9 @@ impl Catalog {
     /// Returns an error if the table does not exist.
     /// Does NOT delete segment files on disk — the caller is responsible for that.
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
-        let previous = self
-            .tables
+        self.tables
             .get(name)
-            .with_context(|| format!("table '{name}' not found"))?
-            .publication_revision;
-        self.allocate_publication_revision(previous)?;
+            .with_context(|| format!("table '{name}' not found"))?;
         self.tables.remove(name);
         Ok(())
     }
@@ -870,124 +816,6 @@ mod tests {
         catalog
             .apply_config("items", |s| s.range_columns = Some(vec!["id".to_owned()]))
             .unwrap();
-    }
-
-    #[test]
-    fn publication_revision_is_per_table_and_shadow_catalog_isolated() {
-        let directory = tempfile::tempdir().unwrap();
-        let schema = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new(
-            "id",
-            datafusion::arrow::datatypes::DataType::Int64,
-            false,
-        )]));
-        let mut live = Catalog::new(directory.path());
-        live.create_table("items", schema.clone()).unwrap();
-        live.create_table("profiles", schema).unwrap();
-        let incoming = live.get_table("items").unwrap().clone();
-        let item_revision = incoming.publication_revision();
-        live.apply_config("profiles", |s| s.ingestion = None)
-            .unwrap();
-        assert_eq!(
-            live.get_table("items").unwrap().publication_revision(),
-            item_revision
-        );
-        let allocator = live.publication_allocator;
-        let mut shadow = Catalog::new(directory.path());
-        shadow
-            .insert_table_snapshot("items".into(), incoming)
-            .unwrap();
-        shadow
-            .apply_config("items", |s| s.ingestion = None)
-            .unwrap();
-        assert!(shadow.get_table("items").unwrap().publication_revision() > item_revision);
-        assert_eq!(
-            live.get_table("items").unwrap().publication_revision(),
-            item_revision
-        );
-        assert_eq!(live.publication_allocator, allocator);
-    }
-
-    #[test]
-    fn publication_revision_stale_empty_restore_cannot_reuse_removed_stamp() {
-        let directory = tempfile::tempdir().unwrap();
-        let schema = Arc::new(Schema::empty());
-        let mut catalog = Catalog::new(directory.path());
-        catalog.create_table("items", schema.clone()).unwrap();
-        let stale = catalog.get_table("items").unwrap().clone();
-        catalog
-            .apply_config("items", |s| s.ingestion = None)
-            .unwrap();
-        let removed_revision = catalog.get_table("items").unwrap().publication_revision();
-        catalog.drop_table("items").unwrap();
-        catalog.create_table("profiles", schema).unwrap();
-        let prior_allocator = catalog.publication_allocator;
-        catalog
-            .insert_table_snapshot("items".into(), stale.clone())
-            .unwrap();
-        let restored = catalog.get_table("items").unwrap();
-        assert_eq!(restored.table_uuid(), stale.table_uuid());
-        assert!(restored.publication_revision() > removed_revision);
-        assert!(restored.publication_revision() > prior_allocator);
-        let prior_revision = restored.publication_revision();
-        catalog
-            .insert_table_snapshot("items".into(), stale)
-            .unwrap();
-        assert!(catalog.get_table("items").unwrap().publication_revision() > prior_revision);
-    }
-
-    #[test]
-    fn publication_revision_overflow_leaves_allocator_and_tables_unchanged() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::new(directory.path());
-        catalog
-            .create_table("items", Arc::new(Schema::empty()))
-            .unwrap();
-        let before = catalog.get_table("items").unwrap().clone();
-        catalog.publication_allocator = u64::MAX;
-        assert!(
-            catalog
-                .apply_config("items", |s| s.ingestion = None)
-                .is_err()
-        );
-        assert!(
-            catalog
-                .insert_table_snapshot("other".into(), before.clone())
-                .is_err()
-        );
-        assert!(catalog.drop_table("items").is_err());
-        assert_eq!(catalog.publication_allocator, u64::MAX);
-        assert!(catalog.get_table("other").is_none());
-        let after = catalog.get_table("items").unwrap();
-        assert_eq!(after.publication_revision(), before.publication_revision());
-        assert_eq!(after.table_uuid(), before.table_uuid());
-        assert!(after.ingestion_config().is_none());
-    }
-
-    #[test]
-    fn publication_revision_reader_policy_range_failure_is_atomic() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::new(directory.path());
-        catalog
-            .create_table("items", Arc::new(Schema::empty()))
-            .unwrap();
-        catalog
-            .create_table("profiles", Arc::new(Schema::empty()))
-            .unwrap();
-        let before: Vec<_> = ["items", "profiles"]
-            .map(|name| catalog.get_table(name).unwrap().publication_revision())
-            .to_vec();
-        catalog.publication_allocator = u64::MAX - 1;
-        let policy =
-            crate::read_lifetime::ReaderPolicy::production_defaults("revision-policy-test".into())
-                .unwrap();
-        assert!(catalog.set_reader_policy(&policy).is_err());
-        assert_eq!(catalog.publication_allocator, u64::MAX - 1);
-        assert!(catalog.reader_policy.is_none());
-        for (index, name) in ["items", "profiles"].iter().enumerate() {
-            let table = catalog.get_table(name).unwrap();
-            assert_eq!(table.publication_revision(), before[index]);
-            assert!(table.reader_policy().is_none());
-        }
     }
 
     /// Helper: create a simple Arrow schema for testing.
@@ -2620,8 +2448,6 @@ mod tests {
                 s.inverted_columns = Some(vec!["country".to_owned()])
             })
             .unwrap();
-        let before = catalog.get_table("events").unwrap().publication_revision();
-
         let error = catalog
             .apply_config("events", |s| {
                 s.sorted_column = Some("country".to_owned());
@@ -2638,7 +2464,6 @@ mod tests {
             Some(["country".to_owned()].as_slice())
         );
         assert_eq!(table.sorted_column(), None, "the valid half did not apply");
-        assert_eq!(table.publication_revision(), before, "no publication");
     }
 
     #[test]

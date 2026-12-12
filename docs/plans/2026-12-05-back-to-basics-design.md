@@ -350,7 +350,8 @@ Tickets, run one at a time in this order (most touch `task.rs`, `query_exec.rs`,
     and large compressed batches) goes into FLA-244's fixed reservation. When FlareDB is
     slow, the queue and read-ahead fill and fetching stops; messages wait in Kafka.
 13. FLA-249 (after FLA-239): publishing an upsert batch copies only the validity of the
-    segments it touched.
+    segments it touched, and a reader capture is O(1), so cost stays flat as sealed
+    segments grow.
 14. FLA-250: spike measuring fjall for the upsert primary-key map (open decision 4).
 15. FLA-251 (after FLA-250 and FLA-246): the upsert primary-key map moves into fjall within
     `--upsert-key-memory`.

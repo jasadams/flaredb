@@ -3,10 +3,9 @@
 //! One writer appends rows to a live mutable segment and seals it into a local
 //! file-backed Iceberg warehouse many times, in the order the Kafka task's flush
 //! uses (`IngestionTask::flush_segment_locked`): take the table's seal lock,
-//! `freeze_capture`, `seal_segment`, publish the sealed segment, then
-//! `finish_flush` (refresh the immutable side and drop the flushed mutable
-//! rows). Several readers query the table through `ManagedQuery`, the entry the
-//! HTTP API uses, the whole time.
+//! `freeze_capture`, `seal_segment`, then publish the sealed segment, which
+//! retires the flushed mutable rows in the same snapshot. Several readers query
+//! the table through `ManagedQuery`, the entry the HTTP API uses, the whole time.
 //!
 //! Two tables run the same way: an append-only one, and an upsert one whose
 //! writer repeats keys. Both writers admit every batch through
@@ -132,7 +131,7 @@ struct Rig {
     catalog: Arc<RwLock<Catalog>>,
     bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
     sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
-    segment: Arc<MutableSegment>,
+    segment: Mutex<Arc<MutableSegment>>,
     provider: Arc<MutableTableProvider>,
     kind: Kind,
     manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
@@ -190,11 +189,10 @@ impl Rig {
         let provider = Arc::new(
             MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
                 .expect("mutable table provider")
-                .with_upsert_registry(pk_registry)
                 .with_bitmap_registry(Arc::clone(&bitmaps)),
         );
         provider
-            .refresh_immutable_from_catalog(&catalog, TABLE)
+            .refresh_from_catalog(&catalog, TABLE)
             .expect("refresh immutable snapshot");
         ctx.register_table(
             format!("public.{TABLE}"),
@@ -210,20 +208,25 @@ impl Rig {
             catalog,
             bitmaps,
             sink,
-            segment,
+            segment: Mutex::new(segment),
             provider,
             kind,
             manager,
         }
     }
 
+    fn segment(&self) -> Arc<MutableSegment> {
+        self.segment.lock().expect("segment slot").clone()
+    }
+
     /// One record's admission, as the Kafka task does it.
     fn append(&self, first_row: i64) {
         let rows = batch(self.kind, first_row, BATCH_ROWS);
         let offset = first_row + BATCH_ROWS - 1;
+        let segment = self.segment();
         Admission::new(
-            self.provider.publication_fence(),
-            &self.segment,
+            &self.provider,
+            &segment,
             self.manager.as_deref(),
             &self.bitmaps,
             TABLE,
@@ -236,7 +239,8 @@ impl Rig {
     /// that began after each step (the points a reader could see a dip).
     async fn seal(&self, pace: &Pace) {
         let _seal = self.provider.seal_lock().lock_owned().await;
-        let (frozen, latest_offset) = self.segment.freeze_capture().expect("freeze_capture");
+        let segment = self.segment();
+        let (frozen, latest_offset) = segment.freeze_capture().expect("freeze_capture");
         assert!(!frozen.is_empty(), "a seal needs captured rows");
         pace.wait().await;
         let meta = seal_with(
@@ -266,7 +270,7 @@ impl Rig {
             catalog: &self.catalog,
             bitmaps: &self.bitmaps,
             manager: self.manager.as_deref(),
-            segment: &self.segment,
+            segment: &segment,
             table_name: TABLE,
             table_uuid: &table_uuid,
         };
@@ -274,13 +278,10 @@ impl Rig {
             .read_sealed_keys(&self.sink, &meta)
             .await
             .expect("read sealed keys");
-        publication
+        let successor = publication
             .publish(meta, keys.as_deref())
             .expect("publish sealed segment");
-        pace.wait().await;
-        self.provider
-            .finish_flush(&self.catalog, TABLE, &self.segment)
-            .expect("finish flush");
+        *self.segment.lock().expect("segment slot") = successor;
         pace.wait().await;
     }
 }

@@ -951,22 +951,6 @@ impl ParquetSegment {
             && self.parquet_location == location
     }
 
-    pub(crate) fn matches_published_catalog_file(
-        &self,
-        row_count: usize,
-        size: u64,
-        location: &str,
-    ) -> bool {
-        self.matches_catalog_file(row_count, size, location)
-            && (location.starts_with("s3://")
-                || self.local_generation.as_ref().is_some_and(|expected| {
-                    expected.as_ref().is_ok_and(|expected| {
-                        crate::file_lifetime::local_generation(&PathBuf::from(location))
-                            .is_ok_and(|current| current == *expected)
-                    })
-                }))
-    }
-
     /// Number of native provider plans created for this shared segment handle.
     #[must_use]
     pub fn native_scan_count(&self) -> u64 {
@@ -1191,11 +1175,23 @@ impl ParquetSegment {
         self.segment_dir.file_name()?.to_str()
     }
 
+    /// The catalog identity this segment was built with, for seeding a table
+    /// snapshot from an already-built provider. Index sidecar state is left
+    /// empty: planners read it from the catalog.
+    pub(crate) fn catalog_metadata(&self) -> Option<crate::catalog::SegmentMetadata> {
+        Some(crate::catalog::SegmentMetadata {
+            id: self.catalog_segment_id()?.to_owned(),
+            row_count: self.catalog_row_count,
+            size_bytes: self.parquet_size_bytes_cached,
+            parquet_location: self.parquet_location.clone(),
+            indexes: crate::index_state::SegmentIndexes::default(),
+        })
+    }
+
     /// Capture the validity generation this reader holds.
     ///
     /// The bitmaps are immutable `Arc`s already, so the snapshot shares them
-    /// instead of copying bits. The publication fence stays in place around the
-    /// capture (FLA-239 removes it); this method no longer needs a lock.
+    /// instead of copying bits; this method needs no lock.
     #[must_use]
     pub fn publication_snapshot(&self) -> Self {
         self.clone()
@@ -4249,7 +4245,7 @@ mod tests {
 
     /// Write a single-segment Parquet file with a timestamp column of the
     /// given unit and a `duration_ms` Int64 column. Constructed exactly like
-    /// `MutableTableProvider::refresh_immutable_from_catalog` builds segments
+    /// `MutableTableProvider::refresh_from_catalog` builds segments
     /// (`ParquetSegment::new(dir.clone(), dir.join("data.parquet").to_string_lossy().into_owned(), schema, None, None, n)`).
     fn write_timestamp_segment(
         unit: datafusion::arrow::datatypes::TimeUnit,
@@ -4331,7 +4327,7 @@ mod tests {
             datafusion::arrow::datatypes::TimeUnit::Millisecond,
             &[1_000_000, 2_000_000],
         );
-        // Same construction as refresh_immutable_from_catalog (cause 1).
+        // Same construction as refresh_from_catalog (cause 1).
         let segment = ParquetSegment::new(
             segment_dir.clone(),
             segment_dir
