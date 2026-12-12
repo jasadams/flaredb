@@ -1499,6 +1499,86 @@ async fn a_drop_joins_the_watcher_and_fences_a_queued_seal() {
         .table_uuid()
         .to_owned();
 
+    // Drive the ingestion task's write path in-process: admit rows into a
+    // partition segment, seal them, and publish through SealedPublication.
+    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+        &startup.state.table_provider_registry,
+        "events",
+    )
+    .expect("live provider");
+    let segment = Arc::new(
+        rust_olap::ingestion::mutable_segment::MutableSegment::new_with_upsert(
+            Arc::clone(&startup.schema),
+            0,
+            0,
+        ),
+    );
+    provider.add_partition("events", &segment).unwrap();
+    let manager = startup
+        .state
+        .pk_index_registry
+        .read()
+        .unwrap()
+        .get("events")
+        .cloned();
+    let rows = RecordBatch::try_new(
+        Arc::clone(&startup.schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    )
+    .unwrap();
+    rust_olap::upsert::manager::Admission::new(
+        &provider,
+        &segment,
+        manager.as_deref(),
+        &startup.state.bitmap_registry,
+        "events",
+    )
+    .append(&rows, 1)
+    .unwrap();
+    assert_eq!(event_count(&startup.context).await, 2);
+    {
+        let _seal = provider.seal_lock().lock_owned().await;
+        let (frozen, latest_offset) = segment.freeze_capture().unwrap();
+        let watermark =
+            rust_olap::iceberg_sink::OffsetWatermark::new(TOPIC, vec![(0, latest_offset)]);
+        let meta = rust_olap::ingestion::flush::seal_segment(
+            &startup.sink,
+            rust_olap::ingestion::flush::SealInput {
+                batches: frozen.to_vec(),
+                table_name: "events",
+                data_dir: startup.data.path(),
+                schema: Arc::clone(&startup.schema),
+                indexes: rust_olap::ingestion::flush::SealIndexConfig::default(),
+                segment_id: rust_olap::ingestion::flush::streaming_segment_id(
+                    "events",
+                    0,
+                    latest_offset,
+                ),
+                watermark: &watermark,
+                native_uuid: Some(&native_uuid),
+                write_config: SegmentWriteConfig::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the admitted rows seal");
+        let publication = rust_olap::ingestion::publish::SealedPublication {
+            provider: &provider,
+            catalog: &startup.catalog,
+            bitmaps: &startup.state.bitmap_registry,
+            manager: manager.as_deref(),
+            segment: &segment,
+            table_name: "events",
+            table_uuid: &native_uuid,
+        };
+        let keys = publication
+            .read_sealed_keys(&startup.sink, &meta)
+            .await
+            .unwrap();
+        publication.publish(meta, keys.as_deref()).unwrap();
+    }
+    assert_eq!(event_count(&startup.context).await, 2);
+
     fault.pause_drop.store(true, Ordering::SeqCst);
     let (seal_tx, seal_rx) = tokio::sync::oneshot::channel();
     let queued = tokio::spawn({
