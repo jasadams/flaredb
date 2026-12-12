@@ -768,6 +768,9 @@ struct SegmentBuffer {
     frozen_rows: usize,
     /// Active (in-flight) rows not yet frozen.
     active_rows: usize,
+    /// Rows assembled by the live-window snapshot path, before filtering.
+    #[cfg(test)]
+    snapshot_live_rows: AtomicUsize,
     /// Per-column min/max over every appended row, keyed by column name.
     /// Timestamp values are normalized to epoch milliseconds (matching how
     /// the optimizer normalizes predicate literals). Used by
@@ -874,6 +877,8 @@ impl SegmentBuffer {
             dicts,
             frozen_rows: 0,
             active_rows: 0,
+            #[cfg(test)]
+            snapshot_live_rows: AtomicUsize::new(0),
             stats: MutableStats::Unmanaged(HashMap::new()),
             budget: None,
             capture_credit: None,
@@ -1836,6 +1841,9 @@ impl SegmentBuffer {
         };
         let last = live.next_back().unwrap_or(first);
         let window_len = usize::try_from(last - first).context("live window overflow")? + 1;
+        #[cfg(test)]
+        self.snapshot_live_rows
+            .fetch_add(window_len, Ordering::Relaxed);
         let local_offset = usize::try_from(first - start).context("live window offset overflow")?;
         let columns: Vec<ArrayRef> = ns_cols
             .iter()
@@ -2134,6 +2142,19 @@ struct SnapshotCache {
     budget: Option<Budget>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Refuse the next snapshot-cache baseline reservation once.
+    static REFUSE_SNAPSHOT_CACHE_RESERVATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Refuse the next snapshot-cache baseline reservation (test-only).
+#[cfg(test)]
+fn refuse_next_snapshot_cache_reservation() {
+    REFUSE_SNAPSHOT_CACHE_RESERVATION.with(|refuse| refuse.set(true));
+}
+
 impl SnapshotCache {
     fn new(generation: u64) -> Self {
         Self {
@@ -2145,6 +2166,10 @@ impl SnapshotCache {
     }
 
     fn new_managed(generation: u64, budget: Budget) -> Result<Self> {
+        #[cfg(test)]
+        if REFUSE_SNAPSHOT_CACHE_RESERVATION.with(|refuse| refuse.replace(false)) {
+            anyhow::bail!("injected snapshot cache reservation refusal");
+        }
         let budget = budget.with_class(AllocationClass::SnapshotCache);
         let mut cache = Self::new(generation);
         cache
@@ -2740,7 +2765,11 @@ impl MutableSegment {
             self.num_rows.load(Ordering::Relaxed) == 0,
             "deferred managed successor received rows before its baseline"
         );
+        // Reserve both parts into locals before installing either: if the
+        // cache reservation is refused, dropping the local buffer returns its
+        // reservation and the retry starts from the same one-baseline state.
         let buffer = SegmentBuffer::new_managed(&self.schema, budget.clone())?;
+        let cache = SnapshotCache::new_managed(0, budget.clone())?;
         *self
             .buffer
             .write()
@@ -2749,7 +2778,7 @@ impl MutableSegment {
             .snapshot_cache
             .write()
             .map_err(|error| anyhow::anyhow!("snapshot cache lock poisoned: {error}"))? =
-            Some(SnapshotCache::new_managed(0, budget.clone())?);
+            Some(cache);
         *deferred = None;
         drop(deferred);
         Ok(())
@@ -3391,6 +3420,16 @@ impl MutableSegment {
     #[cfg(test)]
     pub fn snapshot_cast_row_count(&self) -> usize {
         self.snapshot_cast_row_counter.load(Ordering::Relaxed)
+    }
+
+    /// Rows assembled by the live-window snapshot path, before filtering.
+    #[cfg(test)]
+    pub fn snapshot_live_row_count(&self) -> usize {
+        self.buffer
+            .read()
+            .expect("buffer lock poisoned while reading the live-row counter")
+            .snapshot_live_rows
+            .load(Ordering::Relaxed)
     }
 
     /// Number of times an aggregation-shaped snapshot (fan-out query path)
@@ -7421,6 +7460,42 @@ mod managed_tests {
     }
 
     #[test]
+    fn refused_snapshot_cache_reservation_does_not_charge_the_successor_twice() {
+        let budgets = budgets(4 * 1024 * 1024);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let schema = schema();
+        let baseline = MutableSegment::managed_baseline_bytes(&schema).unwrap();
+        let source =
+            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
+        assert_eq!(used(&budget), baseline);
+        let successor = source.empty_successor(1).unwrap();
+        assert_eq!(used(&budget), baseline, "a seal successor reserves nothing");
+
+        refuse_next_snapshot_cache_reservation();
+        let error = successor
+            .materialize_deferred_managed()
+            .expect_err("the injected cache refusal must fail the first materialization");
+        assert!(error.to_string().contains("injected"), "{error:#}");
+        assert_eq!(
+            used(&budget),
+            baseline,
+            "a refused materialization must return the buffer reservation"
+        );
+
+        successor
+            .materialize_deferred_managed()
+            .expect("the retry reserves the baseline once");
+        assert_eq!(
+            used(&budget),
+            2 * baseline,
+            "the retry must hold exactly one additional baseline"
+        );
+        successor
+            .append(batch(&schema, vec![], vec![]), 1)
+            .expect("the materialized successor accepts appends");
+    }
+
+    #[test]
     fn managed_capture_retry_preserves_credit_after_partial_allocation_and_build_failure() {
         for kind in [CaptureFailure::Allocate, CaptureFailure::Build] {
             let budgets = budgets(2 * 1024 * 1024);
@@ -8000,16 +8075,16 @@ mod scalar_type_tests {
             .unwrap();
         let validity = segment.validity_snapshot().unwrap();
 
-        let before = segment.snapshot_cast_row_count();
+        let before = segment.snapshot_live_row_count();
         let batches = segment
             .snapshot_projected_at(None, 1000, validity.as_ref())
             .unwrap();
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 100);
         assert_eq!(
-            segment.snapshot_cast_row_count() - before,
+            segment.snapshot_live_row_count() - before,
             100,
-            "dead chunks and dead prefixes must not be assembled or cast"
+            "dead chunks and dead prefixes must not be assembled"
         );
         let ids: Vec<i64> = batches[0]
             .column(0)
@@ -8023,12 +8098,16 @@ mod scalar_type_tests {
 
         // A view bounded below the live edge clips the captured bitmap to its
         // visible rows before the live window is assembled.
-        let before = segment.snapshot_cast_row_count();
+        let before = segment.snapshot_live_row_count();
         let bounded = segment
             .snapshot_projected_at(None, 950, validity.as_ref())
             .unwrap();
         let rows: usize = bounded.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 50);
-        assert_eq!(segment.snapshot_cast_row_count() - before, 50);
+        assert_eq!(
+            segment.snapshot_live_row_count() - before,
+            50,
+            "a bounded view must clip the assembled window to its visible rows"
+        );
     }
 }

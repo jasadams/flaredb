@@ -36,6 +36,10 @@ pub struct RecordLocation {
 pub struct PartitionUpsertManager {
     primary_key_columns: Vec<String>,
     pk_index: HashMap<u64, RecordLocation>,
+    /// Entries visited by per-segment retains in this manager. Test-only: proves
+    /// startup recovery is insert-only and a seal rebuild retains exactly once.
+    #[cfg(test)]
+    retain_visits: std::cell::Cell<u64>,
 }
 
 impl PartitionUpsertManager {
@@ -43,6 +47,8 @@ impl PartitionUpsertManager {
         Self {
             primary_key_columns,
             pk_index: HashMap::new(),
+            #[cfg(test)]
+            retain_visits: std::cell::Cell::new(0),
         }
     }
 
@@ -148,11 +154,9 @@ impl PartitionUpsertManager {
         batches: &[RecordBatch],
         bitmap: Option<&RoaringBitmap>,
     ) -> Result<()> {
-        // Remove all stale entries for this segment, then re-index from the batches.
-        self.pk_index.retain(|_, loc| {
-            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
-        });
-        self.index_segment_batches(segment_id, batches, bitmap)
+        let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
+        self.apply_staged_segment_index(segment_id, staged);
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -310,6 +314,11 @@ impl PartitionUpsertManager {
     ///
     /// Startup recovery reads each committed segment's primary-key columns from
     /// its Iceberg data file and indexes them here, oldest commit first.
+    ///
+    /// Insert-only: each call touches only the new segment's keys, so recovery
+    /// over N files costs O(total keys), not O(N x index size). Callers that may
+    /// re-index a segment which already has entries use
+    /// [`Self::rebuild_segment_index_from_batches`] instead.
     pub fn index_segment_batches(
         &mut self,
         segment_id: &str,
@@ -317,7 +326,7 @@ impl PartitionUpsertManager {
         bitmap: Option<&RoaringBitmap>,
     ) -> Result<()> {
         let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
-        self.apply_staged_segment_index(segment_id, staged);
+        self.pk_index.extend(staged);
         Ok(())
     }
 
@@ -395,10 +404,20 @@ impl PartitionUpsertManager {
         segment_id: &str,
         staged: HashMap<u64, RecordLocation>,
     ) {
+        let mut visited = 0_u64;
         self.pk_index.retain(|_, loc| {
+            visited += 1;
             !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
         });
+        #[cfg(test)]
+        self.retain_visits.set(self.retain_visits.get() + visited);
         self.pk_index.extend(staged);
+    }
+
+    /// Entries visited by per-segment retains so far. Test-only.
+    #[cfg(test)]
+    pub fn retain_visits(&self) -> u64 {
+        self.retain_visits.get()
     }
 }
 
@@ -908,6 +927,51 @@ mod tests {
         );
         // The other segment's entry must survive the rebuild.
         assert!(mgr.lookup(424_242).is_some(), "seg2 entry must survive");
+    }
+
+    /// Recovery indexes one committed file at a time and must not rescan the
+    /// growing index for each new segment; only a rebuild of an existing
+    /// segment retains, and exactly once.
+    #[test]
+    fn recovery_indexing_never_rescans_the_index() {
+        let schema = pk_schema();
+        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        for file in 0..100_u32 {
+            let tenant = format!("t{file}");
+            let batch = make_batch(
+                &schema,
+                &[tenant.as_str(), tenant.as_str()],
+                &["u0", "u1"],
+                &[i64::from(file), i64::from(file)],
+            );
+            mgr.index_segment_batches(
+                &format!("file-{file:03}"),
+                std::slice::from_ref(&batch),
+                None,
+            )
+            .expect("index a committed file");
+        }
+        assert_eq!(mgr.len(), 200);
+        assert_eq!(
+            mgr.retain_visits(),
+            0,
+            "recovery must insert only; any retain here makes cost O(files x keys)"
+        );
+
+        let tenant = "t0";
+        let rebuilt = make_batch(&schema, &[tenant, tenant], &["u0", "u1"], &[7, 7]);
+        mgr.rebuild_segment_index_from_batches("file-000", std::slice::from_ref(&rebuilt), None)
+            .expect("rebuild an existing segment");
+        assert_eq!(
+            mgr.retain_visits(),
+            200,
+            "a rebuild retains the live index once, not twice"
+        );
+        assert_eq!(
+            mgr.len(),
+            200,
+            "the segment's two keys are replaced in place"
+        );
     }
 
     /// Ground-truth validity (fix B): after indexing all committed

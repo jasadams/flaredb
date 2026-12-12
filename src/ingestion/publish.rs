@@ -127,7 +127,7 @@ impl SealedPublication<'_> {
     ///
     /// # Errors
     /// A poisoned lock, a closed table generation, a conflicting replay, a
-    /// failed key-index rebuild, or a refused successor baseline.
+    /// failed key-index staging, or a failed catalog/validity publication.
     pub fn publish(
         &self,
         meta: SegmentMetadata,
@@ -150,11 +150,11 @@ impl SealedPublication<'_> {
             })
             .transpose()?;
 
-        // Everything fallible happens before catalog membership: the successor,
-        // the initial bitmap and the whole key-index rebuild. After the commit
-        // below, the only steps are infallible, so membership and the reader
-        // snapshot cannot diverge and a later publication cannot expose both the
-        // sealed segment and its still-hot rows.
+        // Everything that can fail before catalog membership happens here: the
+        // successor, the initial bitmap and the key-index staging. Membership is
+        // the last fallible catalog step; the rotation note after the staging
+        // block describes what happens if the provider's snapshot rebuild fails
+        // afterwards.
         let initial_bitmap = if publication_manager.is_some() {
             prepare_initial_validity(
                 self.catalog,

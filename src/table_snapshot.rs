@@ -281,9 +281,8 @@ impl CatalogCapture {
     /// Call this after the catalog guard is released: constructing a segment
     /// opens its index directory, reads the generation and parses its footer.
     ///
-    /// # Errors
-    /// A segment cannot be constructed.
-    pub fn into_snapshot(self) -> anyhow::Result<TableSnapshot> {
+    #[must_use]
+    pub fn into_snapshot(self) -> TableSnapshot {
         let schema = Arc::clone(&self.schema);
         let sealed: Vec<Arc<ParquetSegment>> = self
             .sealed_metadata
@@ -322,17 +321,17 @@ impl CatalogCapture {
                     Some(Arc::clone(&self.bloom_columns)),
                 );
                 let ps = ps.with_index_catalog(Arc::clone(&self.index_catalog), &self.table_name);
-                Ok(Arc::new(ps))
+                Arc::new(ps)
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(TableSnapshot::new(
+            .collect();
+        TableSnapshot::new(
             self.table_uuid,
             Arc::from(self.sealed_metadata),
             Arc::from(sealed),
             Arc::from(Vec::new()),
             self.validity,
             self.reader_policy,
-        ))
+        )
     }
 }
 

@@ -892,8 +892,7 @@ async fn a_seal_successor_takes_its_created_at_at_seal_time() {
     IngestionTask::flush_segment(ctx).await.unwrap();
 
     // The successor's clock starts at the seal, so a record appended right
-    // after adoption does not make the segment immediately due (a spare
-    // reserved at admission would).
+    // after adoption does not make the segment immediately due.
     IngestionTask::process_record(ctx, br#"{"city":"b","country":"US","population":1}"#, 1)
         .unwrap();
     assert!(

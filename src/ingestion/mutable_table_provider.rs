@@ -361,7 +361,7 @@ impl MutableTableProvider {
         // after releasing it: a table with no live writer must not parse every
         // footer while holding the catalog read lock.
         let capture = TableSnapshot::capture_catalog(&self.catalog_inputs(catalog, table_name))?;
-        let snapshot = capture.into_snapshot()?;
+        let snapshot = capture.into_snapshot();
         let mutable = Self::mutable_views(&self.mutable_segments)?;
         self.publish(snapshot.with_mutable(mutable))
     }
