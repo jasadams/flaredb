@@ -526,8 +526,26 @@ mod tests {
             )
             .unwrap();
         catalog.add_segment("items", metadata).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        // Writer publications may legitimately pass through this state; only
+        // serving a query must refuse it.
+        let star_tree = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
+        crate::table_snapshot::TableSnapshot::capture_catalog(
+            &crate::table_snapshot::SnapshotCatalog {
+                catalog: &catalog,
+                bitmaps: None,
+                table_name: "items",
+                star_tree_cache: &star_tree,
+                inverted_cache: None,
+                bloom_cache: None,
+                range_cache: None,
+                metadata_cache: &no_cache(),
+                object_store: None,
+            },
+        )
+        .expect("the writer publication capture must not refuse");
         let schema = OlapSchema::new(
-            Arc::new(RwLock::new(catalog)),
+            Arc::clone(&catalog),
             test_inverted_cache(),
             test_bloom_cache(),
             None,
