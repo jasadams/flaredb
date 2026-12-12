@@ -13,15 +13,20 @@
 //! Validity is copy-on-write. A segment's bitmap is an immutable
 //! `Arc<RoaringBitmap>`; the writer never clears bits in place. A reader takes
 //! one [`TableValidity`] generation ([`table_validity`]) and keeps the `Arc`s it
-//! was given for its whole query, so it needs no copy and holds no lock. The writer builds the next generation for a whole admission batch and
-//! installs every segment's touched bitmap under one registry write lock
-//! ([`invalidate_rows`]), so a reader sees all of a batch's invalidations or
-//! none.
+//! was given for its whole query, so it needs no copy and holds no lock.
+//!
+//! The generation is a persistent map (`imbl::HashMap`, an `Arc`-backed HAMT):
+//! a reader's capture is an O(1) clone that shares its nodes, and publishing a
+//! batch path-copies only the entries it touches. The writer builds the next generation for a
+//! whole admission batch and installs every segment's touched bitmap under one
+//! registry write lock ([`invalidate_rows`]), so a reader sees all of a batch's
+//! invalidations or none.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
+use imbl::HashMap as PersistentMap;
 use roaring::RoaringBitmap;
 
 use crate::catalog::Catalog;
@@ -31,19 +36,16 @@ pub type SegmentValidity = Arc<RoaringBitmap>;
 
 /// A reader's immutable view of one table's validity: `segment_id → bitmap`.
 ///
-/// Cloned from the registry under one read lock; the bitmaps are shared `Arc`s,
-/// not copies. `None` for a segment (or a table with no registry entry) means
-/// every row is valid.
+/// The map is persistent (`imbl::HashMap`): cloning a generation shares its
+/// nodes in O(1), and a publication path-copies only the entries it touches, so
+/// a generation a reader holds is never mutated. `None` for a segment (or a
+/// table with no registry entry) means every row is valid.
 #[derive(Debug, Clone, Default)]
 pub struct TableValidity {
-    segments: HashMap<String, SegmentValidity>,
+    segments: PersistentMap<String, SegmentValidity>,
 }
 
 impl TableValidity {
-    const fn with(segments: HashMap<String, SegmentValidity>) -> Self {
-        Self { segments }
-    }
-
     /// The generation's bitmap for one segment.
     #[must_use]
     pub fn segment(&self, segment_id: &str) -> Option<SegmentValidity> {
@@ -56,14 +58,24 @@ impl TableValidity {
     pub fn len(&self) -> usize {
         self.segments.len()
     }
+
+    /// The map to publish into: a path-copying update of the shared generation.
+    const fn segments_mut(&mut self) -> &mut PersistentMap<String, SegmentValidity> {
+        &mut self.segments
+    }
+
+    /// Register one segment's initial all-valid bitmap.
+    fn insert(&mut self, segment_id: String, bitmap: RoaringBitmap) {
+        self.segments_mut().insert(segment_id, Arc::new(bitmap));
+    }
 }
 
-/// Shared registry mapping `table_name → segment_id → immutable validity bitmap`.
+/// Shared registry mapping `table_name → current validity generation`.
 ///
 /// Used by the ingestion path to publish in-memory bitmaps and by readers to take
 /// the generation a query started with. In memory only; rebuilt from Iceberg at
 /// startup.
-pub type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, SegmentValidity>>>>;
+pub type BitmapRegistry = Arc<RwLock<HashMap<String, TableValidity>>>;
 
 /// Create a new empty bitmap registry.
 pub fn new_bitmap_registry() -> BitmapRegistry {
@@ -100,8 +112,9 @@ pub fn register_bitmaps(
         .write()
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
     let table = reg.entry(table_name.to_owned()).or_default();
+    let segments = table.segments_mut();
     for (segment_id, bitmap) in bitmaps {
-        table.insert(segment_id, Arc::new(bitmap));
+        segments.insert(segment_id, Arc::new(bitmap));
     }
     drop(reg);
     Ok(())
@@ -206,7 +219,7 @@ pub fn publish_segment(
     if let Some(reg) = &mut registry_guard {
         let table = reg.entry(table_name.to_owned()).or_default();
         if publish_initial && let Some(bitmap) = initial_bitmap {
-            table.insert(segment_id, Arc::new(bitmap));
+            table.insert(segment_id, bitmap);
         }
         apply_invalidations(table, &invalidations);
     }
@@ -219,13 +232,13 @@ pub fn publish_segment(
 ///
 /// Runs before a publication changes membership or a generation.
 fn validate_invalidations<S: std::hash::BuildHasher>(
-    table: Option<&HashMap<String, SegmentValidity>>,
+    table: Option<&TableValidity>,
     table_name: &str,
     invalidations: &HashMap<String, RoaringBitmap, S>,
 ) -> Result<()> {
     for segment_id in invalidations.keys() {
         anyhow::ensure!(
-            table.is_some_and(|table| table.contains_key(segment_id)),
+            table.is_some_and(|table| table.segment(segment_id).is_some()),
             "no bitmap in registry for segment '{segment_id}' in table '{table_name}' — \
              bitmap should have been registered when the segment was sealed, loaded or rebuilt"
         );
@@ -236,13 +249,16 @@ fn validate_invalidations<S: std::hash::BuildHasher>(
 /// Apply one already-validated batch of invalidations to a table's bitmaps.
 ///
 /// The caller holds the registry write lock, which is what makes the batch
-/// atomic for readers, and ran [`validate_invalidations`] first.
+/// atomic for readers, and ran [`validate_invalidations`] first. Each touched
+/// entry is copied once; the persistent map shares every untouched entry with
+/// the generations readers already hold.
 fn apply_invalidations<S: std::hash::BuildHasher>(
-    table: &mut HashMap<String, SegmentValidity>,
+    table: &mut TableValidity,
     invalidations: &HashMap<String, RoaringBitmap, S>,
 ) {
+    let segments = table.segments_mut();
     for (segment_id, removed) in invalidations {
-        let bitmap = table
+        let bitmap = segments
             .get_mut(segment_id)
             .expect("invalidations were validated before publication");
         // Copy at most once per touched segment per batch. The registry's `Arc`
@@ -255,9 +271,10 @@ fn apply_invalidations<S: std::hash::BuildHasher>(
 
 /// Clone one table's current validity generation.
 ///
-/// This is the reader's capture: one read lock, then the query owns the `Arc`s
-/// for as long as it needs them. Returns `None` when the table has no registered
-/// validity (append-only).
+/// This is the reader's capture: one read lock, then the query owns the
+/// generation for as long as it needs it. Cloning the generation is an O(1)
+/// shared-node clone, independent of how many segments the table has. Returns
+/// `None` when the table has no registered validity (append-only).
 ///
 /// # Errors
 /// The registry lock is poisoned.
@@ -268,9 +285,7 @@ pub fn table_validity(
     let reg = registry
         .read()
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
-    Ok(reg
-        .get(table_name)
-        .map(|table| TableValidity::with(table.clone())))
+    Ok(reg.get(table_name).cloned())
 }
 
 /// One registry-to-generation helper for every reader.
@@ -298,7 +313,7 @@ pub fn current_table_validity(
 #[must_use]
 pub fn frozen_registry(table_name: &str, validity: &TableValidity) -> BitmapRegistry {
     let mut tables = HashMap::new();
-    tables.insert(table_name.to_owned(), validity.segments.clone());
+    tables.insert(table_name.to_owned(), validity.clone());
     Arc::new(RwLock::new(tables))
 }
 
@@ -313,7 +328,7 @@ pub fn get_bitmap(
     segment_id: &str,
 ) -> Option<SegmentValidity> {
     let reg = registry.read().ok()?;
-    reg.get(table_name)?.get(segment_id).map(Arc::clone)
+    reg.get(table_name)?.segment(segment_id)
 }
 
 /// Remove a single segment's bitmap from the registry.
@@ -330,7 +345,7 @@ pub fn remove_segment_bitmap(
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
 
     if let Some(table_bitmaps) = reg.get_mut(table_name) {
-        table_bitmaps.remove(segment_id);
+        table_bitmaps.segments_mut().remove(segment_id);
     }
     drop(reg);
     Ok(())
@@ -460,6 +475,78 @@ mod tests {
         let published = get_bitmap(&registry, "events", "seg_a").expect("published bitmap");
         assert_eq!(published.len(), 5);
         assert!(!published.contains(0));
+        Ok(())
+    }
+
+    /// FLA-249: a reader's capture clones the persistent map, which shares its
+    /// nodes, so its cost does not grow with the table's sealed-segment count.
+    #[test]
+    fn a_reader_capture_shares_the_generation_map() -> Result<()> {
+        let registry = new_bitmap_registry();
+        for index in 0..1_000_u32 {
+            register_bitmap(&registry, "events", &format!("seg_{index:04}"), range(0, 4))?;
+        }
+
+        let first = table_validity(&registry, "events")?.expect("first capture");
+        let second = table_validity(&registry, "events")?.expect("second capture");
+
+        assert!(
+            first.segments.ptr_eq(&second.segments),
+            "a capture must share the generation's map, not copy it"
+        );
+        assert_eq!(second.len(), 1_000);
+        Ok(())
+    }
+
+    /// FLA-249: at 1,000+ segments a batch copies only the bitmaps it touches.
+    /// The generation a reader already holds is unchanged, every untouched
+    /// bitmap is the same `Arc`, and the published generation has the whole
+    /// batch.
+    #[test]
+    fn a_thousand_segment_generation_shares_untouched_bitmaps_after_a_batch() -> Result<()> {
+        let registry = new_bitmap_registry();
+        let ids: Vec<String> = (0..1_000).map(|index| format!("seg_{index:04}")).collect();
+        for id in &ids {
+            register_bitmap(&registry, "events", id, range(0, 10))?;
+        }
+        let reader = table_validity(&registry, "events")?.expect("reader generation");
+
+        let mut invalidations = HashMap::new();
+        invalidations.insert(ids[0].clone(), range(0, 4));
+        invalidations.insert(ids[500].clone(), range(4, 10));
+        invalidate_rows(&registry, "events", &invalidations)?;
+
+        let published = table_validity(&registry, "events")?.expect("published generation");
+        assert_eq!(published.len(), 1_000, "every segment is still published");
+        assert_eq!(
+            published.segment(&ids[0]).expect("touched").len(),
+            6,
+            "the batch invalidates only the rows it names"
+        );
+        assert_eq!(published.segment(&ids[500]).expect("touched").len(), 4);
+
+        assert!(
+            !reader.segments.ptr_eq(&published.segments),
+            "publishing over a generation a reader holds must not mutate it"
+        );
+        for (index, id) in ids.iter().enumerate() {
+            let held = reader.segment(id).expect("reader segment");
+            assert_eq!(held.len(), 10, "the reader's generation is unchanged");
+            if index != 0 && index != 500 {
+                let current = published.segment(id).expect("published segment");
+                assert!(
+                    Arc::ptr_eq(&held, &current),
+                    "an untouched segment keeps the reader's bitmap for {id}"
+                );
+            }
+        }
+        assert!(
+            !Arc::ptr_eq(
+                &reader.segment(&ids[0]).expect("reader touched"),
+                &published.segment(&ids[0]).expect("published touched")
+            ),
+            "a touched segment is copy-on-write"
+        );
         Ok(())
     }
 

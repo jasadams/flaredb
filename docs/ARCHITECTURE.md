@@ -290,7 +290,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
   is written to disk or to the index store. Validity is copy-on-write: a segment's bitmap is
   an immutable `Arc`, an admission batch copies each touched segment's bitmap at most once
   and publishes every one of them under a single registry lock, and a reader takes the
-  generation it started with and keeps it for the query. Startup rebuilds the registry from
+  generation it started with and keeps it for the query. The generation is a persistent
+  map, so a publication copies only the segments it touches and a reader's capture is one
+  `Arc` clone however many sealed segments the table has. Startup rebuilds the registry from
   the committed Iceberg rows in commit order (`src/committed_recovery.rs`), and the upsert
   manager updates it as newer rows arrive and as segments seal. Scans apply it as a row
   selection; the aggregate path applies it in `SegmentQueryExec`. A segment of an upsert
