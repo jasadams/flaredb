@@ -13,17 +13,20 @@ mod common;
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Int64Array, RecordBatch};
+use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::collect;
 use rust_olap::bitmap_registry::new_bitmap_registry;
 use rust_olap::iceberg_attach::attach_iceberg_catalog_from_handle;
+use rust_olap::iceberg_startree::build::artifact_key;
 use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::session::{SessionParts, build_session};
+use rust_olap::star_tree::builder::StarTreeBuilder;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use tempfile::TempDir;
@@ -271,86 +274,68 @@ async fn an_empty_foreign_table_is_pinned_at_resolution() {
     );
 }
 
-/// Decision A: a foreign table still resolves to our snapshot-bound
-/// `IcebergScanProvider`, so the optimizer's guard keeps foreign star-tree
-/// rewrites OFF (as base production did) and the raw scan stays `IcebergScanExec`.
+/// A foreign Iceberg aggregate with a `Ready` artifact bound to the provider's
+/// pinned snapshot must use the index and return the ground-truth result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_ready_foreign_star_tree_does_not_take_the_segment_query_path() {
+async fn a_ready_foreign_star_tree_serves_the_pinned_snapshot_from_the_index() {
     let tmp = TempDir::new().expect("temp dir");
     let data_dir = tmp.path().join("data");
     let catalog = common::new_harness_catalog(&data_dir);
     let sink = common::local_warehouse_sink(&data_dir).await;
-    let countries = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-        datafusion::arrow::datatypes::Field::new(
-            "country",
-            datafusion::arrow::datatypes::DataType::Utf8,
-            false,
-        ),
-    ]));
+    let events = events_schema();
     sink.create_table(
         &catalog,
-        "countries",
-        &countries,
+        "events",
+        &events,
         rust_olap::table_settings::TableSettings::default(),
     )
     .await
     .expect("create table");
-    let rows = RecordBatch::try_new(
-        Arc::clone(&countries),
-        vec![Arc::new(datafusion::arrow::array::StringArray::from(vec![
-            "US", "DE",
-        ]))],
-    )
-    .expect("rows");
+    let initial = events_batch(&[("US", 10), ("DE", 20), ("US", 30)]);
     common::seal_plain(
         &sink,
         &data_dir,
-        "countries",
-        Arc::clone(&countries),
-        vec![rows],
+        "events",
+        Arc::clone(&events),
+        vec![initial.clone()],
         0,
         0,
     )
     .await;
+    let snapshot = sink.current_snapshot_id("events").await.expect("snapshot");
 
-    let qualified = "lake.flaredb.countries";
-    let snapshot = sink
-        .current_snapshot_id("countries")
-        .await
-        .expect("snapshot");
+    let s3 = common::in_memory_s3_config("foreign-index");
     let registry = Arc::new(IcebergStarTreeRegistry::new());
     registry
-        .register_catalog("lake", sink.catalog(), None)
+        .register_catalog("lake", sink.catalog(), Some(Arc::clone(&s3)))
         .expect("register catalog");
-    let config = StarTreeConfig {
-        dimensions_split_order: vec!["country".to_owned()],
-        metric_aggregations: vec![MetricAggregation {
-            column: "*".to_owned(),
-            functions: vec![AggregationFunction::Count],
-        }],
-        max_leaf_records: 10,
-    };
-    registry.register_config(qualified, config, snapshot);
-    registry.mark_ready(qualified, snapshot, Arc::from("s3://index-store/x.idx"));
-    registry.observe_current_snapshot(qualified, snapshot);
-    assert!(
-        registry.should_rewrite(qualified),
-        "the test needs a servable foreign star-tree"
-    );
+    registry
+        .set_index_store(Arc::clone(&s3), "index-store")
+        .expect("index store");
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        snapshot,
+        &star_tree_config(),
+        &[initial],
+    )
+    .await;
 
-    let bitmaps = new_bitmap_registry();
     let ctx = star_tree_session(
         &catalog,
         &data_dir,
         Arc::clone(&sink),
-        bitmaps,
+        new_bitmap_registry(),
         Arc::clone(&registry),
     );
     attach_iceberg_catalog_from_handle(&ctx, "lake", sink.catalog())
         .await
         .expect("attach");
 
-    let sql = "SELECT country, COUNT(*) FROM lake.flaredb.countries WHERE country = 'US' GROUP BY country";
+    let sql = "SELECT country, SUM(duration_ms) FROM lake.flaredb.events GROUP BY country";
     let plan = ctx
         .sql(sql)
         .await
@@ -358,16 +343,347 @@ async fn a_ready_foreign_star_tree_does_not_take_the_segment_query_path() {
         .create_physical_plan()
         .await
         .expect("physical plan");
-    assert_ne!(
-        rust_olap::query_path::extract_query_path(&plan).path,
-        rust_olap::query_path::QueryPath::SegmentQuery,
-        "the optimizer guard must keep the foreign star-tree rewrite off"
+    let path = extract_query_path(&plan);
+    assert_eq!(
+        path.path,
+        QueryPath::SegmentQuery,
+        "the Ready artifact must serve the foreign aggregate: {path:?}"
     );
-    let text = datafusion::physical_plan::displayable(plan.as_ref())
-        .indent(true)
-        .to_string();
     assert!(
-        text.contains("IcebergScanExec"),
-        "the raw foreign scan must stay on our IcebergScanExec: {text}"
+        path.indexed_segments > 0,
+        "at least one indexed segment: {path:?}"
     );
+    assert_eq!(
+        path.scan_segments, 0,
+        "the index must answer without a raw scan: {path:?}"
+    );
+    let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+    assert_eq!(
+        collect_sums(&batches),
+        vec![("DE".to_owned(), 20), ("US".to_owned(), 40)],
+        "the index result must match the pinned snapshot"
+    );
+}
+
+/// One statement reads one pinned snapshot: an indexed aggregate and a raw
+/// scan of the same foreign table, with a commit landing between resolution
+/// and physical planning. If physical planning loads the table itself, the
+/// aggregate side sees the later snapshot while the raw side stays pinned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_indexed_aggregate_and_a_raw_scan_share_the_pinned_snapshot() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = common::new_harness_catalog(&data_dir);
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let events = events_schema();
+    sink.create_table(
+        &catalog,
+        "events",
+        &events,
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create table");
+    let initial = events_batch(&[("US", 10), ("DE", 20)]);
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![initial.clone()],
+        0,
+        0,
+    )
+    .await;
+    let pinned = sink.current_snapshot_id("events").await.expect("snapshot");
+    let s3 = common::in_memory_s3_config("foreign-index");
+    let registry = Arc::new(IcebergStarTreeRegistry::new());
+    registry
+        .register_catalog("lake", sink.catalog(), Some(Arc::clone(&s3)))
+        .expect("register catalog");
+    registry
+        .set_index_store(Arc::clone(&s3), "index-store")
+        .expect("index store");
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        pinned,
+        &star_tree_config(),
+        &[initial.clone()],
+    )
+    .await;
+
+    let ctx = star_tree_session(
+        &catalog,
+        &data_dir,
+        Arc::clone(&sink),
+        new_bitmap_registry(),
+        Arc::clone(&registry),
+    );
+    attach_iceberg_catalog_from_handle(&ctx, "lake", sink.catalog())
+        .await
+        .expect("attach");
+
+    let sql = "SELECT a.country, a.total, b.c FROM \
+         (SELECT country, SUM(duration_ms) AS total FROM lake.flaredb.events GROUP BY country) a \
+         CROSS JOIN \
+         (SELECT COUNT(*) AS c FROM lake.flaredb.events WHERE country = 'US') b";
+    let dataframe = ctx.sql(sql).await.expect("logical plan");
+
+    // A later commit between resolution and physical planning, with a Ready
+    // artifact for the NEW snapshot too: loading "current" at physical planning
+    // would therefore serve different data, while the pinned path cannot.
+    let added = events_batch(&[("US", 100), ("JP", 300), ("DE", 200)]);
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![added.clone()],
+        0,
+        2,
+    )
+    .await;
+    let newer = sink
+        .current_snapshot_id("events")
+        .await
+        .expect("newer snapshot");
+    let all =
+        datafusion::arrow::compute::concat_batches(&events, &[initial, added]).expect("concat");
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        newer,
+        &star_tree_config(),
+        &[all],
+    )
+    .await;
+
+    let plan = dataframe
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    assert_eq!(
+        extract_query_path(&plan).path,
+        QueryPath::SegmentQuery,
+        "the aggregate side must use the index"
+    );
+    let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+    assert_eq!(
+        collect_country_total_counts(&batches),
+        vec![("DE".to_owned(), 20, 1), ("US".to_owned(), 10, 1),],
+        "both sides must read the snapshot resolved before the commit"
+    );
+}
+
+/// An artifact bound to an older snapshot than the provider's pinned one must
+/// not rewrite; the pinned snapshot is scanned correctly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_artifact_for_an_older_snapshot_does_not_rewrite() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = common::new_harness_catalog(&data_dir);
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let events = events_schema();
+    sink.create_table(
+        &catalog,
+        "events",
+        &events,
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create table");
+    let initial = events_batch(&[("US", 10)]);
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![initial.clone()],
+        0,
+        0,
+    )
+    .await;
+    let older = sink.current_snapshot_id("events").await.expect("snapshot");
+    let s3 = common::in_memory_s3_config("foreign-index");
+    let registry = Arc::new(IcebergStarTreeRegistry::new());
+    registry
+        .register_catalog("lake", sink.catalog(), Some(Arc::clone(&s3)))
+        .expect("register catalog");
+    registry
+        .set_index_store(Arc::clone(&s3), "index-store")
+        .expect("index store");
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        older,
+        &star_tree_config(),
+        &[initial],
+    )
+    .await;
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![events_batch(&[("JP", 300)])],
+        0,
+        1,
+    )
+    .await;
+
+    let ctx = star_tree_session(
+        &catalog,
+        &data_dir,
+        Arc::clone(&sink),
+        new_bitmap_registry(),
+        Arc::clone(&registry),
+    );
+    attach_iceberg_catalog_from_handle(&ctx, "lake", sink.catalog())
+        .await
+        .expect("attach");
+
+    let sql = "SELECT country, SUM(duration_ms) FROM lake.flaredb.events GROUP BY country";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    assert_eq!(
+        extract_query_path(&plan).path,
+        QueryPath::DataFusionScan,
+        "an artifact for another snapshot must not rewrite"
+    );
+    let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+    assert_eq!(
+        collect_sums(&batches),
+        vec![("JP".to_owned(), 300), ("US".to_owned(), 10)],
+        "the plain scan reads the pinned current snapshot"
+    );
+}
+
+fn events_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("country", DataType::Utf8, false),
+        Field::new("duration_ms", DataType::Int64, false),
+    ]))
+}
+
+fn events_batch(rows: &[(&str, i64)]) -> RecordBatch {
+    RecordBatch::try_new(
+        events_schema(),
+        vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|(country, _)| *country).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("events batch")
+}
+
+fn star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["country".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "duration_ms".to_owned(),
+            functions: vec![AggregationFunction::Sum],
+        }],
+        max_leaf_records: 10,
+    }
+}
+
+async fn publish_ready_foreign_artifact(
+    registry: &Arc<IcebergStarTreeRegistry>,
+    s3: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    catalog: &str,
+    namespace: String,
+    table: &str,
+    snapshot: i64,
+    config: &StarTreeConfig,
+    batches: &[RecordBatch],
+) {
+    let index = StarTreeBuilder::build(batches, config).expect("build artifact index");
+    let tmp = tempfile::Builder::new()
+        .prefix("foreign-ready-")
+        .suffix(".idx")
+        .tempfile()
+        .expect("temp artifact");
+    index.write_to(tmp.path()).expect("serialize artifact");
+    let bytes = std::fs::read(tmp.path()).expect("read artifact");
+    let key = artifact_key("index-store", catalog, &namespace, table, snapshot);
+    rust_olap::object_storage::put_object_bytes(s3, &key, bytes)
+        .await
+        .expect("upload artifact");
+    let qualified = format!("{catalog}.{namespace}.{table}");
+    registry.register_config(&qualified, config.clone(), snapshot);
+    registry.mark_ready(
+        &qualified,
+        snapshot,
+        Arc::from(format!("s3://{}/{}", s3.bucket, key).as_str()),
+    );
+}
+
+fn collect_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let countries = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country");
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum");
+        for i in 0..batch.num_rows() {
+            rows.push((countries.value(i).to_owned(), sums.value(i)));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn collect_country_total_counts(batches: &[RecordBatch]) -> Vec<(String, i64, i64)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let countries = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country");
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum");
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count");
+        for i in 0..batch.num_rows() {
+            rows.push((
+                countries.value(i).to_owned(),
+                sums.value(i),
+                counts.value(i),
+            ));
+        }
+    }
+    rows.sort();
+    rows
 }

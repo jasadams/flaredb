@@ -3,15 +3,23 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end **contract** test for the foreign-Iceberg star-tree build path.
+//! End-to-end **contract** test for star-tree pre-aggregation over a foreign,
+//! append-only Iceberg table (Phase 2a).
 //!
-//! Foreign star-tree rewrites are OFF pending an owner decision: every foreign
-//! table resolves to our pinned `IcebergScanProvider`, and the optimizer's
-//! guard deliberately bypasses the rewrite (see
-//! `StarTreeOptimizer::try_rewrite_aggregate`). This test proves that even with
-//! a `Ready` artifact bound to the table's current snapshot the aggregation
-//! still takes the Iceberg scan and returns the ground-truth result; it cannot
-//! silently switch to `SegmentQuery` before the owner decides.
+//! This is the load-bearing proof of the headline differentiator: *point at any
+//! Iceberg catalog, define a star-tree, get Pinot-class acceleration with no
+//! data copy.* Per CLAUDE.md ("index usage is a first-class test requirement"),
+//! correct results alone are NOT acceptable — Phase 0 already returns correct
+//! results via the Iceberg scan. The test asserts the star-tree actually SERVED
+//! the foreign aggregation, via the real instruments:
+//!   1. plan-time `extract_query_path` ⇒ `SegmentQuery`, `scan_segments == 0`,
+//!      `indexed_segments > 0` (the star-tree REPLACED the Iceberg scan); and
+//!   2. runtime `QUERY_STATS.path == "STAR_TREE"` (the star-tree actually RAN).
+//!
+//! It CANNOT pass without the index: before the build completes, the optimizer's
+//! SEAM-1 gate finds no `Ready` artifact bound to the snapshot, does not
+//! rewrite, and `DataFusion` plans the Iceberg scan ⇒ `path == DataFusionScan`,
+//! `indexed_segments == 0`.
 //!
 //! ## Why `#[ignore]`
 //!
@@ -108,7 +116,7 @@ fn expected_country_sums() -> Vec<(String, i64)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a foreign Iceberg REST catalog + MinIO (container runtime: podman/docker). \
             See module docs for DOCKER_HOST/Ryuk setup. Run with --ignored."]
-async fn foreign_startree_builds_but_the_optimizer_keeps_it_off() {
+async fn startree_serves_foreign_iceberg_aggregation() {
     let env = IcebergTestEnv::start("serves").await;
 
     // Seed the append-only events table.
@@ -139,37 +147,48 @@ async fn foreign_startree_builds_but_the_optimizer_keeps_it_off() {
         .await;
     engine.await_ready("lake.bench.events", BUILD_TIMEOUT).await;
 
-    // ── Plan-time assertion: the Ready artifact is bypassed. ─────────────────
+    // ── Plan-time assertion: the star-tree REPLACED the Iceberg scan. ─────────
     let sql = "SELECT country, SUM(duration_ms) FROM lake.bench.events GROUP BY country";
     let info = engine.query_path(sql).await;
     assert_eq!(
         info.path,
-        QueryPath::DataFusionScan,
-        "foreign star-tree rewrite is off pending an owner decision, got: {info:?}"
+        QueryPath::SegmentQuery,
+        "expected SegmentQuery path (star-tree), got: {info:?}"
     );
     assert_eq!(
-        info.indexed_segments, 0,
-        "no foreign index may serve the query while the rewrite is off: {info:?}"
+        info.scan_segments, 0,
+        "no segment may fall back to scanning: {info:?}"
     );
     assert!(
-        info.scan_segments > 0,
-        "the Iceberg scan must serve the query: {info:?}"
+        info.indexed_segments > 0,
+        "at least one Iceberg star-tree segment must serve the query: {info:?}"
     );
 
-    // ── Result assertion: the scan still returns the ground truth. ────────────
-    let batches = engine
-        .ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    // ── Runtime assertion: the star-tree actually RAN. ───────────────────────
+    let (stats, batches) = QUERY_STATS
+        .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
+            let df = engine.ctx.sql(sql).await.expect("sql");
+            let batches = df.collect().await.expect("collect");
+            let stats = QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"));
+            (stats, batches)
+        })
+        .await;
+    let qs = stats.expect("QUERY_STATS populated for a star-tree query");
+    assert_eq!(
+        qs.path, "STAR_TREE",
+        "execution path must be STAR_TREE: {qs:?}"
+    );
+    assert!(
+        qs.segments_indexed > 0,
+        "indexed segments must be > 0: {qs:?}"
+    );
+
+    // ── Result assertion (secondary): values match ground truth. ─────────────
     let got = collect_country_sums(&batches);
     assert_eq!(
         got,
         expected_country_sums(),
-        "the Iceberg scan values must match the seeded ground truth"
+        "star-tree aggregate values must match the scanned ground truth"
     );
 }
 
