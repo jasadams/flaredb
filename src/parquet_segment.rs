@@ -19,7 +19,6 @@ use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{AggregationRequest, Segment};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::StarTreeConfig;
-use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -35,7 +34,6 @@ type RemoteBloomColumns = Arc<
 #[derive(Debug, Default)]
 struct RawCountProofs {
     columns: HashSet<String>,
-    lease: Option<Arc<crate::file_lifetime::FileLease>>,
 }
 
 #[derive(Debug, Default)]
@@ -62,9 +60,7 @@ struct PreparedColumnCounts {
 #[derive(Clone)]
 pub struct ParquetSegment {
     segment_dir: PathBuf,
-    admission_lease: Option<Arc<crate::file_lifetime::FileLease>>,
     lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-    local_generation: Option<std::result::Result<String, Arc<str>>>,
     index_generation: Option<String>,
     /// Retain the directory inode so replacement sidecars cannot reuse its identity.
     index_directory_handle: Option<Arc<std::fs::File>>,
@@ -202,7 +198,7 @@ impl DataLocation {
 
 impl ParquetSegment {
     /// Create a new `ParquetSegment` over the local data file `parquet_location`,
-    /// with the sidecar indexes in `segment_dir` (optionally `startree.idx`) loaded
+    /// with the sidecar indexes in `segment_dir` (optionally a star-tree) loaded
     /// eagerly into unbounded caches. Pass `valid_doc_ids` for upsert-enabled
     /// segments; `None` for append-only segments (zero overhead).
     ///
@@ -218,12 +214,6 @@ impl ParquetSegment {
         catalog_row_count: usize,
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-        let local_generation = Some(
-            crate::file_lifetime::local_generation(Path::new(&parquet_location))
-                .map_err(|error| Arc::<str>::from(error.to_string())),
-        );
-        let has_star_tree_file =
-            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
 
         // For the non-cache (test/eager) path, create unbounded caches
         // so indexes are loaded lazily on first query.
@@ -252,15 +242,13 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
-            admission_lease: None,
             lifetime: None,
-            local_generation,
             index_generation,
             index_directory_handle,
             schema,
             star_tree_config,
             indexes,
-            has_star_tree_file,
+            has_star_tree_file: false,
             prepared_star_counts: Arc::new(RwLock::new(None)),
             valid_doc_ids: valid_doc_ids.map(Arc::new),
             catalog_row_count,
@@ -309,12 +297,6 @@ impl ParquetSegment {
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
         let location = DataLocation::of(&parquet_location);
-        let local_generation = location.local_path().map(|path| {
-            crate::file_lifetime::local_generation(&path)
-                .map_err(|error| Arc::<str>::from(error.to_string()))
-        });
-        let has_star_tree_file =
-            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
         // The committed file's recorded size; there may be no local file to stat.
         let parquet_size_bytes_cached = size_bytes;
 
@@ -348,15 +330,13 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
-            admission_lease: None,
             lifetime: None,
-            local_generation,
             index_generation,
             index_directory_handle,
             schema,
             star_tree_config,
             indexes,
-            has_star_tree_file,
+            has_star_tree_file: false,
             prepared_star_counts: Arc::new(RwLock::new(None)),
             valid_doc_ids,
             catalog_row_count,
@@ -381,18 +361,6 @@ impl ParquetSegment {
     pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
         self.column_cache = Some(cache);
         self
-    }
-
-    /// Set the S3 object storage configuration for this segment.
-    ///
-    pub(crate) fn remote_lease_key(&self, location: &str) -> anyhow::Result<String> {
-        self.object_store_config.as_ref().map_or_else(
-            || Ok(location.to_owned()), // Explicit unconfigured/injected-store fixture contract.
-            |config| {
-                crate::file_lifetime::remote_store_config_authority(config)
-                    .map(|authority| crate::file_lifetime::scoped_remote_key(&authority, location))
-            },
-        )
     }
 
     /// Must be called when `parquet_location` is remote so that
@@ -455,6 +423,7 @@ impl ParquetSegment {
         mut self,
         catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
         table_name: &str,
+        indexes: crate::index_state::SegmentIndexes,
     ) -> Self {
         let table: Arc<str> = Arc::from(table_name);
         let binding = match DataLocation::of(&self.parquet_location) {
@@ -469,7 +438,14 @@ impl ParquetSegment {
                 Arc::from(self.parquet_location.as_str()),
             ),
         };
-        self.indexes = self.indexes.with_catalog(catalog, binding);
+        self.has_star_tree_file = self.star_tree_config.is_some()
+            && indexes
+                .star_tree
+                .as_ref()
+                .is_some_and(|state| state.files_exist(&self.segment_dir));
+        self.indexes = self
+            .indexes
+            .with_catalog(catalog, binding.with_indexes(indexes));
         self
     }
 
@@ -505,34 +481,33 @@ impl ParquetSegment {
 
     /// Capture proofs from the immutable RAW schema/footer, never aggregate fields.
     fn capture_raw_count_proofs(&self) -> Result<RawCountProofs> {
-        if matches!(self.local_generation, Some(Err(_))) && self.admission_lease.is_none() {
+        let location = DataLocation::of(&self.parquet_location);
+        if let Some(path) = location.local_path()
+            && !path.is_file()
+        {
             return Ok(RawCountProofs::default());
         }
-        let lease = if let Some(lease) = &self.admission_lease {
-            Some(Arc::clone(lease))
-        } else if matches!(self.local_generation, Some(Ok(_))) {
-            let path = PathBuf::from(&self.parquet_location);
-            Some(crate::file_lifetime::acquire_local(&path)?)
-        } else {
-            None
-        };
-        let (schema, stats) = if let Some(lease) = &lease {
-            self.validate_file_lease(lease)?;
-            let file =
-                std::fs::File::open(lease.path().context("raw count proof lease path missing")?)?;
-            let reader =
-                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
-            (
-                Arc::clone(reader.schema()),
-                SegmentIndexes::column_stats_for_declared(reader.metadata(), self.schema.as_ref()),
-            )
-        } else {
-            // A snapshot-bound remote raw schema can prove required fields;
-            // only already captured exact footer statistics can strengthen it.
-            (
-                Arc::clone(&self.schema),
-                self.lazy_column_stats.get().cloned().flatten(),
-            )
+        let (schema, stats) = match location.local_path() {
+            Some(path) => {
+                let file = std::fs::File::open(&path).context("open raw count proof file")?;
+                let reader =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
+                (
+                    Arc::clone(reader.schema()),
+                    SegmentIndexes::column_stats_for_declared(
+                        reader.metadata(),
+                        self.schema.as_ref(),
+                    ),
+                )
+            }
+            None => {
+                // A snapshot-bound remote raw schema can prove required fields;
+                // only already captured exact footer statistics can strengthen it.
+                (
+                    Arc::clone(&self.schema),
+                    self.lazy_column_stats.get().cloned().flatten(),
+                )
+            }
         };
         let columns = schema
             .fields()
@@ -546,7 +521,7 @@ impl ParquetSegment {
             })
             .map(|field| field.name().clone())
             .collect();
-        Ok(RawCountProofs { columns, lease })
+        Ok(RawCountProofs { columns })
     }
 
     /// Resolve artifact capabilities off async workers before eligibility checks.
@@ -555,24 +530,19 @@ impl ParquetSegment {
             return Ok(());
         }
         self.check_lifetime()?;
-        let (index, star_generation) = crate::file_lifetime::with_local_mutation(|| {
-            if !self.has_star_tree_file
-                || !self.index_generation_matches()
-                || self.has_invalidated_rows()
-            {
-                return Ok((None, None));
-            }
+        let (index, star_generation) = if !self.has_star_tree_file
+            || !self.index_generation_matches()
+            || self.has_invalidated_rows()
+        {
+            (None, None)
+        } else {
             let index = self.indexes.star_tree()?;
-            let generation = index
-                .as_ref()
-                .map(|_| {
-                    crate::index_cache::IndexFileGeneration::read(
-                        &self.segment_dir.join(STAR_TREE_INDEX_FILENAME),
-                    )
-                })
-                .transpose()?;
-            Ok((index, generation))
-        })?;
+            let generation = match index {
+                Some(_) => self.index_sidecar_generation()?,
+                None => None,
+            };
+            (index, generation)
+        };
         let star_legacy = index
             .as_ref()
             .map(|index| index.legacy_count_columns.clone());
@@ -588,21 +558,13 @@ impl ParquetSegment {
             RawCountProofs::default()
         };
         if !raw.columns.is_empty() {
-            let binding_matches = crate::file_lifetime::with_local_mutation(|| {
-                let raw_matches = raw.lease.as_ref().is_none_or(|lease| {
-                    let path = PathBuf::from(&self.parquet_location);
-                    crate::file_lifetime::local_generation(&path)
-                        .is_ok_and(|generation| lease.generation() == Some(generation.as_str()))
-                });
-                let star_matches = star_generation.as_ref().is_none_or(|expected| {
-                    crate::index_cache::IndexFileGeneration::read(
-                        &self.segment_dir.join(STAR_TREE_INDEX_FILENAME),
-                    )
-                    .is_ok_and(|actual| actual == *expected)
-                });
-                Ok(raw_matches && star_matches)
-            })?;
-            if !binding_matches {
+            // The star-tree changed between capture and use, so its count proof
+            // no longer describes the file that was read.
+            let star_matches = star_generation.as_ref().is_none_or(|expected| {
+                self.index_sidecar_generation()
+                    .is_ok_and(|actual| actual.as_ref() == Some(expected))
+            });
+            if !star_matches {
                 raw.columns.clear();
             }
         }
@@ -690,6 +652,15 @@ impl ParquetSegment {
         })
     }
 
+    /// The recorded star-tree file's immutable generation, for the count-proof
+    /// recheck. It identifies the exact bytes a proof was captured from.
+    fn index_sidecar_generation(&self) -> Result<Option<crate::index_cache::IndexFileGeneration>> {
+        self.indexes
+            .star_tree_path()?
+            .map(|path| crate::index_cache::IndexFileGeneration::read(&path))
+            .transpose()
+    }
+
     fn validate_index_generation(&self) -> Result<()> {
         if !self.index_generation_matches() || self.has_invalidated_rows() {
             return Err(crate::segment_query::IndexSnapshotUnavailable.into());
@@ -721,19 +692,11 @@ impl ParquetSegment {
             drop(prepared);
             selected
         };
-        let index = crate::file_lifetime::with_local_mutation(|| {
-            self.validate_index_generation()?;
-            let index = self.get_star_tree_index()?;
-            if !proofs.is_empty() {
-                let current = crate::index_cache::IndexFileGeneration::read(
-                    &self.segment_dir.join(STAR_TREE_INDEX_FILENAME),
-                )?;
-                if expected.as_ref() != Some(&current) {
-                    return Err(crate::segment_query::IndexSnapshotUnavailable.into());
-                }
-            }
-            Ok(index)
-        })?;
+        self.validate_index_generation()?;
+        let index = self.get_star_tree_index()?;
+        if !proofs.is_empty() && self.index_sidecar_generation()?.as_ref() != expected.as_ref() {
+            return Err(crate::segment_query::IndexSnapshotUnavailable.into());
+        }
         if !crate::star_tree::serve::index_supports_request(&index, request, &proofs) {
             return Err(crate::segment_query::IndexSnapshotUnavailable.into());
         }
@@ -805,11 +768,7 @@ impl ParquetSegment {
                 .get_or_load_native(&store, &key, authority.as_str(), None)
                 .await?
         } else {
-            let path = self
-                .admission_lease
-                .as_ref()
-                .and_then(|lease| lease.path())
-                .map_or_else(|| PathBuf::from(&self.parquet_location), Path::to_path_buf);
+            let path = PathBuf::from(&self.parquet_location);
             let store: Arc<dyn object_store::ObjectStore> =
                 Arc::new(object_store::local::LocalFileSystem::new());
             let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &self.lifetime {
@@ -877,24 +836,6 @@ impl ParquetSegment {
         ))
     }
 
-    pub(crate) fn with_admission_lease(
-        mut self,
-        lease: Arc<crate::file_lifetime::FileLease>,
-    ) -> Self {
-        if let Some(generation) = lease.generation() {
-            self.local_generation = Some(Ok(generation.to_owned()));
-            if let Some(path) = lease.path()
-                && let Ok(metadata) = std::fs::metadata(path)
-            {
-                self.parquet_size_bytes_cached = metadata.len();
-            }
-        }
-        self.admission_lease = Some(lease);
-        self
-    }
-    pub(crate) fn admission_lease(&self) -> Option<Arc<crate::file_lifetime::FileLease>> {
-        self.admission_lease.clone()
-    }
     pub(crate) fn with_lifetime(
         mut self,
         lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
@@ -902,35 +843,12 @@ impl ParquetSegment {
         self.lifetime = lifetime;
         self
     }
-    pub(crate) fn read_lifetime(&self) -> Option<Arc<crate::read_lifetime::ReadLifetime>> {
-        self.lifetime.clone()
-    }
     pub(crate) fn check_lifetime(&self) -> Result<()> {
         if let Some(token) = &self.lifetime {
             token.check()?;
         }
         Ok(())
     }
-    pub(crate) fn validate_file_lease(
-        &self,
-        lease: &crate::file_lifetime::FileLease,
-    ) -> Result<()> {
-        if let Some(generation) = lease.generation() {
-            let expected = self
-                .local_generation
-                .as_ref()
-                .context("native segment missing construction file generation")?
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("capture native generation: {error}"))?;
-            anyhow::ensure!(
-                expected == generation,
-                "native segment file generation changed; refresh storage snapshot: {}",
-                self.segment_dir.display()
-            );
-        }
-        Ok(())
-    }
-
     /// Sidecars belong to the directory generation captured with this segment.
     /// A remote object remains readable after its local sidecars are replaced;
     /// its scan then uses predicates on raw rows instead of foreign row IDs.
@@ -945,10 +863,20 @@ impl ParquetSegment {
             .and_then(|filter| filter.bitmap())
     }
 
-    pub(crate) fn matches_catalog_file(&self, row_count: usize, size: u64, location: &str) -> bool {
+    /// Whether a cached segment still describes the catalog's current data
+    /// file and recorded indexes. The index record must match too: a rebuild
+    /// changes no row count, size or location, only the recorded generation.
+    pub(crate) fn matches_catalog_file(
+        &self,
+        row_count: usize,
+        size: u64,
+        location: &str,
+        indexes: &crate::index_state::SegmentIndexes,
+    ) -> bool {
         self.catalog_row_count == row_count
             && self.catalog_size_bytes == size
             && self.parquet_location == location
+            && self.indexes.index_record() == indexes
     }
 
     /// Number of native provider plans created for this shared segment handle.
@@ -1081,13 +1009,10 @@ impl Segment for ParquetSegment {
     }
 
     fn index_storage_available(&self, request: &AggregationRequest) -> bool {
-        crate::file_lifetime::with_local_mutation(|| {
-            Ok(!self.has_invalidated_rows()
-                && self.index_generation_matches()
-                && self.star_tree_request(request).is_some()
-                && self.segment_dir.join(STAR_TREE_INDEX_FILENAME).is_file())
-        })
-        .unwrap_or(false)
+        !self.has_invalidated_rows()
+            && self.index_generation_matches()
+            && self.star_tree_request(request).is_some()
+            && self.indexes.star_tree_file_is_present()
     }
 
     /// Async query: the Parquet-scan branch is awaited directly (no
@@ -1142,9 +1067,6 @@ impl Segment for ParquetSegment {
     }
 
     fn parquet_path(&self) -> Option<String> {
-        if let Some(lease) = &self.admission_lease {
-            return lease.path().map(|path| path.to_string_lossy().into_owned());
-        }
         // The S3 URL of a remote segment, the path of a local one.
         Some(self.parquet_location.clone())
     }
@@ -1154,19 +1076,11 @@ impl Segment for ParquetSegment {
     }
 
     fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
-        crate::file_lifetime::with_local_mutation(|| Ok(self.build_filter_snapshot(request)))
-            .unwrap_or_else(|error| {
-                tracing::error!("cannot capture index filter snapshot: {error:#}");
-                None
-            })
+        self.build_filter_snapshot(request)
     }
 
     fn can_prune(&self, request: &AggregationRequest) -> bool {
-        crate::file_lifetime::with_local_mutation(|| Ok(self.can_prune_snapshot(request)))
-            .unwrap_or_else(|error| {
-                tracing::error!("cannot capture index pruning snapshot: {error:#}");
-                false
-            })
+        self.can_prune_snapshot(request)
     }
 }
 
@@ -1300,7 +1214,7 @@ impl ParquetSegment {
         Ok(())
     }
 
-    /// Load only equality-predicate bloom columns from the leased remote file.
+    /// Load only equality-predicate bloom columns from the committed remote file.
     /// Per-column initialization shares concurrent reads and records missing
     /// coverage without pretending other file columns have already been loaded.
     pub(crate) async fn ensure_bloom(
@@ -1687,7 +1601,7 @@ impl ParquetSegment {
         // multi-MB inverted/bloom index here to prune-probe yields NO
         // additional pruning — it is pure plan-time cost (the symptom this
         // ticket fixes: an equality on an inverted-indexed split dimension
-        // loading every segment's inverted.idx during planning). Skip both
+        // loading every segment's inverted sidecar during planning). Skip both
         // the bloom (step 2) and inverted (step 3) prune-probes in that case.
         //
         // Correctness-neutral: pruning is purely a plan-time optimization. An
@@ -1782,58 +1696,6 @@ mod tests {
     use crate::segment_query::ExclusionPredicate;
     use crate::segment_query::{AggFunction, AggregateExpr, RangePredicate};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-
-    #[test]
-    fn local_iceberg_location_pins_actual_physical_generation() {
-        let temporary = TempDir::new().unwrap();
-        let physical = temporary.path().join("committed.parquet");
-        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new("id", DataType::Int64, false),
-        ]));
-        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(vec![1]))],
-        )
-        .unwrap();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&physical).unwrap(),
-            Arc::clone(&schema),
-            None,
-        )
-        .unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let sidecars = temporary.path().join("sidecars");
-        std::fs::create_dir(&sidecars).unwrap();
-        let segment = ParquetSegment::with_index_cache_and_location(
-            sidecars,
-            schema,
-            None,
-            None,
-            1,
-            Arc::new(StarTreeIndexCache::new(0)),
-            None,
-            None,
-            None,
-            physical.to_string_lossy().into_owned(),
-            std::fs::metadata(&physical).unwrap().len(),
-        );
-        let lease = crate::file_lifetime::acquire_local_snapshot(&physical, |lease| {
-            segment.validate_file_lease(lease)
-        })
-        .unwrap()
-        .0;
-        assert_eq!(segment.parquet_path().as_deref(), physical.to_str());
-        std::fs::remove_file(&physical).unwrap();
-        std::fs::write(&physical, b"replacement").unwrap();
-        assert!(
-            crate::file_lifetime::acquire_local_snapshot(&physical, |lease| {
-                segment.validate_file_lease(lease)
-            })
-            .is_err()
-        );
-        assert!(lease.path().unwrap().exists());
-    }
 
     #[cfg(unix)]
     #[test]
@@ -3773,6 +3635,11 @@ mod tests {
             None,
             meta.parquet_location.clone(),
             meta.size_bytes,
+        )
+        .with_index_catalog(
+            Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
+            "",
+            meta.indexes.clone(),
         );
 
         let request = AggregationRequest {
@@ -3940,11 +3807,23 @@ mod tests {
     async fn lazy_cache_star_tree_path_matches_scan_path() {
         // Set up two distinct indexed segments.
         let (_tmp_a, seg_dir_a, schema_a, config_a, meta_a) = setup_segment(true).await;
-        let (_tmp_b, seg_dir_b, _schema_b, _config_b, _meta_b) = setup_segment_alt(true).await;
+        let (_tmp_b, _seg_dir_b, _schema_b, _config_b, _meta_b) = setup_segment_alt(true).await;
 
         // Probe to determine index byte sizes.
-        let idx_path_a = seg_dir_a.join(STAR_TREE_INDEX_FILENAME);
-        let idx_path_b = seg_dir_b.join(STAR_TREE_INDEX_FILENAME);
+        let idx_path_a = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&_tmp_a.path().join("data"), "cities", &meta_a),
+            &meta_a.indexes,
+            crate::index_state::SidecarKind::StarTree,
+            None,
+        )
+        .expect("segment A records its star-tree");
+        let idx_path_b = crate::index_state::recorded_sidecar(
+            &crate::test_utils::segment_dir(&_tmp_b.path().join("data"), "countries", &_meta_b),
+            &_meta_b.indexes,
+            crate::index_state::SidecarKind::StarTree,
+            None,
+        )
+        .expect("segment B records its star-tree");
 
         let probe_cache = crate::index_cache::StarTreeIndexCache::new(usize::MAX);
         probe_cache.get_or_load(&idx_path_a).expect("probe load A");
@@ -3969,6 +3848,11 @@ mod tests {
             None,
             meta_a.parquet_location.clone(),
             meta_a.size_bytes,
+        )
+        .with_index_catalog(
+            Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
+            "",
+            meta_a.indexes.clone(),
         );
 
         let request = AggregationRequest {
@@ -4595,6 +4479,11 @@ mod tests {
             None,
             meta.parquet_location.clone(),
             meta.size_bytes,
+        )
+        .with_index_catalog(
+            Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
+            "",
+            meta.indexes.clone(),
         )
         .with_index_columns(inverted_columns, bloom_columns);
         (segment, inverted_cache, bloom_cache)

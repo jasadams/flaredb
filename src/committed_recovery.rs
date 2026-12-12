@@ -22,7 +22,7 @@ use crate::iceberg_sink::{CommittedDataFile, CommittedSnapshot, IcebergSink};
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use crate::index_state::{INDEXES_FILENAME, IndexRecord, SegmentIndexes};
+use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexRecordState, SegmentIndexes};
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
@@ -173,7 +173,44 @@ pub async fn recover_committed_tables(
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }
+    sweep_index_files(data_dir, catalog)?;
     Ok(failures)
+}
+
+/// Delete index files no current record names, and staging directories a crashed
+/// rebuild left behind.
+///
+/// This runs only from [`recover_committed_tables`] at startup, before any
+/// listener or indexer starts, so no query can hold a superseded name. Runtime
+/// recovery (a refused DROP restoring one table) must not sweep: it calls
+/// [`recover_committed_table`] directly.
+fn sweep_index_files(data_dir: &Path, catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
+    crate::indexer::cleanup_interrupted_index_builds(data_dir)
+        .with_context(|| format!("remove interrupted index builds in {}", data_dir.display()))?;
+    let segments: Vec<(String, Vec<SegmentMetadata>)> = {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        catalog
+            .list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                catalog
+                    .get_table(name)
+                    .map(|table| (name.to_owned(), table.segments().to_vec()))
+            })
+            .collect()
+    };
+    for (table, segments) in segments {
+        for segment in segments {
+            // `recover_committed_table` classified the record and set this
+            // segment's indexes: current record, legacy (default), or retired
+            // (default). Never re-read a file the indexer may be replacing.
+            let segment_dir = data_dir.join("tables").join(&table).join(&segment.id);
+            crate::index_state::remove_unreferenced_index_files(&segment_dir, &segment.indexes)?;
+        }
+    }
+    Ok(())
 }
 
 async fn recover_table(
@@ -190,14 +227,24 @@ async fn recover_table(
     let mut segments = Vec::with_capacity(files.len());
     for file in files {
         let segment_dir = table_dir.join(&file.segment_id);
-        let indexes = match IndexRecord::read(&segment_dir)? {
-            Some(record)
+        let indexes = match IndexRecord::read_state(&segment_dir)? {
+            IndexRecordState::Current(record)
                 if record.parquet_location == file.url
                     && u64::try_from(record.row_count)? == file.record_count =>
             {
                 record.indexes
             }
-            _ => {
+            IndexRecordState::Legacy(_) => {
+                // A record from an older server names no generation. The
+                // startup sweep removes its index files after recovery; its
+                // indexes are rebuilt under new names. There is no migration.
+                SegmentIndexes::default()
+            }
+            // Exactly the pre-FLA-242 behaviour for a missing, corrupt or
+            // mismatched record: retire every sidecar and rebuild.
+            IndexRecordState::Current(_)
+            | IndexRecordState::Missing
+            | IndexRecordState::Unreadable => {
                 retire_sidecars(targets, &segment_dir)?;
                 SegmentIndexes::default()
             }

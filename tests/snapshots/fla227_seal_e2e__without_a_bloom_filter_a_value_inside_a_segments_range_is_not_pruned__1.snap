@@ -3,5 +3,4 @@ source: tests/common/mod.rs
 description: "SELECT * FROM events WHERE user_name = 'bobby'"
 expression: text
 ---
-LeaseExec: files=1
-  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, device, user_name, amount, value], file_type=parquet, predicate=user_name@2 = bobby AND user_name@2 = bobby, pruning_predicate=user_name_null_count@2 != row_count@3 AND user_name_min@0 <= bobby AND bobby <= user_name_max@1 AND user_name_null_count@2 != row_count@3 AND user_name_min@0 <= bobby AND bobby <= user_name_max@1, required_guarantees=[user_name in (bobby)]
+DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, device, user_name, amount, value], file_type=parquet, predicate=user_name@2 = bobby AND user_name@2 = bobby, pruning_predicate=user_name_null_count@2 != row_count@3 AND user_name_min@0 <= bobby AND bobby <= user_name_max@1 AND user_name_null_count@2 != row_count@3 AND user_name_min@0 <= bobby AND bobby <= user_name_max@1, required_guarantees=[user_name in (bobby)]

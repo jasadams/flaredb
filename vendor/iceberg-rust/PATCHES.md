@@ -15,8 +15,9 @@ FFI, catalog implementations or distributed execution runtime are introduced.
 
 ## Patch surface
 
-- `arrow/reader/hooks.rs`: new optional `ParquetReadHooks`,
-  `ParquetReadContext` and `RawParquetScan` storage interfaces.
+- `arrow/reader/hooks.rs`: new optional `ParquetReadHooks` (range-reader wrapper,
+  row selection and raw stream), `ParquetReadContext` and `RawParquetScan`
+  storage interfaces.
 - `arrow/reader/mod.rs`, `pipeline.rs`: install the hook after the normal
   ArrowFileReader is configured and before metadata loading. Offer eligible raw
   streams after physical projection/selection planning, before row-ID synthesis
@@ -28,16 +29,13 @@ FFI, catalog implementations or distributed execution runtime are introduced.
 - `io/file_io.rs`: nonpersistent UUID authority/configuration cache identity,
   retained by clones and replaced on deserialization. No properties or secrets
   are exposed by this identity; hook context Debug redacts FileIO and task data.
-- `scan/mod.rs`: additive `to_arrow_with_hooks` and metadata-only
-  `PreparedTableScan`. Admission collects file task metadata and storage guards
-  before exposing a physical plan; every new stream retains those guards while
-  sharing the original reader configuration, projection/delete tasks and runtime.
+- `scan/mod.rs`: additive `to_arrow_with_hooks`. Iceberg owns file planning,
+  projection, delete evaluation and schema evolution; the hook only supplies
+  cache seams while the stream is read.
 - DataFusion `physical_plan/scan.rs`, `mod.rs`, `lib.rs`: typed
   `IcebergParquetReadHooks` and `IcebergParquetReadHooksFactory` SessionConfig
   extensions route foreign row SQL through the same hooks. The factory uses the
-  invoking TaskContext through a named callback trait-object alias. `table/mod.rs`
-  admits metadata tasks during async physical
-  planning; the existing leaf retains its prepared snapshot and task guards.
+  invoking TaskContext through a named callback trait-object alias.
   No replacement DataFusion operators are added.
 
 Decoded-cache delegation is allowed only for whole flat physical files with no
@@ -82,6 +80,20 @@ reduced workspace from the original 811 identities; no dependency versions were
 added or upgraded. Query-bound DataFusion hook factories use the current
 TaskContext configuration/runtime, rather than capturing worker startup options.
 
+Prepared admission and its opaque storage guards were deleted in FLA-242: leases
+no longer exist, so a scan is re-planned per execution directly from the pinned
+Iceberg snapshot. That deletion also removed `admit_tasks`, `ScanLease` and the
+DataFusion prepared-admission half; `TableScan::read_tasks` and the DataFusion
+`build_table_scan` helper return to their upstream shape. Measured against the
+same upstream commit by diffing each changed file and counting added lines
+outside the first top-level `#[cfg(test)] mod tests` block (the whole new
+`hooks.rs` counts), the production patch is now 356 added lines (222 in the
+changed files plus the 134-line `hooks.rs`), down 148 from 504 before FLA-242.
+
+`admit_current_table` (`datafusion/src/table/mod.rs`) stays: FLA-243 re-homes
+its one caller so a query sees one snapshot of a foreign table. It is not part
+of the lease machinery.
+
 Strict upstream Clippy on Rust 1.98 fails the unchanged
 `spec/values/literal.rs:806` `chunks_exact_to_as_chunks` lint. The same failure was
 reproduced with every inventoried Rust source restored from the exact upstream
@@ -89,8 +101,3 @@ commit and the same reachable locked dependency identities. **FLA-144** tracks
 that independent upstream cleanup; hook validation may allow only that specific
 preexisting lint on the command line, without changing upstream source or
 production lint policy.
-
-Prepared admission receives the original FileIO alongside file tasks, allowing the
-embedding lease registry to bind physical endpoint authority for data and delete
-files. This changes only the opaque guard interface, not task paths, storage
-configuration, reader options or Iceberg schema/delete processing.

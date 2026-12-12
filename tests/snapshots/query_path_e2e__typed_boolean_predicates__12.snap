@@ -7,5 +7,4 @@ AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
   CoalescePartitionsExec
     AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
-        LeaseExec: files=2
-          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=NOT is_mobile@1 AND NOT is_mobile@1, pruning_predicate=(NOT is_mobile_min@0 OR NOT is_mobile_max@1) AND (NOT is_mobile_min@0 OR NOT is_mobile_max@1), required_guarantees=[]
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=NOT is_mobile@1 AND NOT is_mobile@1, pruning_predicate=(NOT is_mobile_min@0 OR NOT is_mobile_max@1) AND (NOT is_mobile_min@0 OR NOT is_mobile_max@1), required_guarantees=[]

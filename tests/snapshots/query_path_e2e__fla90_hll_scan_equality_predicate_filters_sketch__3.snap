@@ -11,5 +11,4 @@ ProjectionExec: expr=[count(alias1)@0 as d]
           RepartitionExec: partitioning=Hash([alias1@0], 4), input_partitions=4
             AggregateExec: mode=Partial, gby=[session_id@0 as alias1], aggr=[]
               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                LeaseExec: files=1
-                  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[session_id], file_type=parquet, predicate=tenant@2 = acme AND tenant@2 = acme, pruning_predicate=tenant_null_count@2 != row_count@3 AND tenant_min@0 <= acme AND acme <= tenant_max@1 AND tenant_null_count@2 != row_count@3 AND tenant_min@0 <= acme AND acme <= tenant_max@1, required_guarantees=[tenant in (acme)]
+                DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[session_id], file_type=parquet, predicate=tenant@2 = acme AND tenant@2 = acme, pruning_predicate=tenant_null_count@2 != row_count@3 AND tenant_min@0 <= acme AND acme <= tenant_max@1 AND tenant_null_count@2 != row_count@3 AND tenant_min@0 <= acme AND acme <= tenant_max@1, required_guarantees=[tenant in (acme)]

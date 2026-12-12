@@ -34,12 +34,11 @@ pub struct WorkerIcebergReadHooks {
     execution: ScanExecutionContext,
     metadata: Arc<ParquetMetadataCache>,
     decoded: Arc<DecodedColumnCache>,
-    routing: Arc<super::metadata_hooks::StorageRoutingEnvironment>,
 }
 
 impl WorkerIcebergReadHooks {
     #[must_use]
-    pub fn new(
+    pub const fn new(
         execution: ScanExecutionContext,
         metadata: Arc<ParquetMetadataCache>,
         decoded: Arc<DecodedColumnCache>,
@@ -48,7 +47,6 @@ impl WorkerIcebergReadHooks {
             execution,
             metadata,
             decoded,
-            routing: Arc::new(super::metadata_hooks::StorageRoutingEnvironment::capture()),
         }
     }
 
@@ -58,19 +56,16 @@ impl WorkerIcebergReadHooks {
         metadata: Arc<ParquetMetadataCache>,
         decoded: Arc<DecodedColumnCache>,
     ) -> Arc<iceberg_datafusion::IcebergParquetReadHooksFactory> {
-        let routing = Arc::new(super::metadata_hooks::StorageRoutingEnvironment::capture());
         Arc::new(iceberg_datafusion::IcebergParquetReadHooksFactory(
             Arc::new(move |context| {
-                let mut hooks = Self::new(
+                Arc::new(Self::new(
                     ScanExecutionContext {
                         config: context.session_config().clone(),
                         runtime: context.runtime_env(),
                     },
                     Arc::clone(&metadata),
                     Arc::clone(&decoded),
-                );
-                hooks.routing = Arc::clone(&routing);
-                Arc::new(hooks)
+                ))
             }),
         ))
     }
@@ -79,30 +74,13 @@ impl WorkerIcebergReadHooks {
         &self,
         scan: RawParquetScan,
     ) -> iceberg::Result<iceberg::scan::ArrowRecordBatchStream> {
-        let (lease, physical_path) = acquire_scan_lease(
-            scan.task.data_file_path(),
-            &scan.file_io,
-            &self.routing,
-            self.execution
-                .config
-                .get_extension::<crate::read_lifetime::ReadLifetime>(),
-        )
-        .await?;
-        let authority =
-            super::metadata_hooks::file_io_authority(&scan.file_io, scan.task.data_file_path())?;
-        // Iceberg data files are immutable. Bind the physical schema and data
-        // sequence as well as the authority and path; logical snapshot IDs and
-        // output names must not partition otherwise identical raw columns.
+        let physical_path = scan.task.data_file_path().to_owned();
+        // Iceberg data files are immutable and uniquely named: the path and the
+        // manifest size identify the decoded columns, with no reader generation.
         let identity = format!(
-            "{authority}|{}|{}|{:?}|{}",
+            "{}|{}",
             scan.task.data_file_path(),
             scan.task.file_size_in_bytes(),
-            scan.task.data_sequence_number(),
-            crate::cached_parquet_source::schema_fingerprint(scan.resolved_schema.as_ref())
-        );
-        let identity = format!(
-            "{identity}|{:?}",
-            lease.as_ref().and_then(|lease| lease.generation())
         );
         let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
         let url = url::Url::parse(&format!("iceberg-cache://{digest}/")).map_err(iceberg_error)?;
@@ -171,10 +149,7 @@ impl WorkerIcebergReadHooks {
         .map_err(iceberg_error)?
         .build();
 
-        let plan = crate::file_lifetime::LeaseExec::wrap(
-            DataSourceExec::from_data_source(config),
-            lease.into_iter().collect(),
-        );
+        let plan = DataSourceExec::from_data_source(config);
         let context = crate::query_exec::local_scan_context(Some(&execution), Some(&self.decoded))
             .map_err(iceberg_error)?;
         let stream = datafusion::physical_plan::execute_stream(plan, context.task_ctx())
@@ -184,66 +159,13 @@ impl WorkerIcebergReadHooks {
 }
 
 impl ParquetReadHooks for WorkerIcebergReadHooks {
-    fn admit_tasks<'a>(
-        &'a self,
-        tasks: &'a [iceberg::scan::FileScanTask],
-        file_io: &'a iceberg::io::FileIO,
-    ) -> BoxFuture<'a, iceberg::Result<Vec<Arc<dyn iceberg::arrow::ScanLease>>>> {
-        let mut paths = std::collections::BTreeSet::new();
-        for task in tasks {
-            paths.insert(task.data_file_path().to_owned());
-            paths.extend(task.deletes().iter().map(|delete| delete.file_path.clone()));
-        }
-        Box::pin(async move {
-            let paths = paths
-                .into_iter()
-                .filter(|path| super::metadata_hooks::is_s3_location(path))
-                .map(|path| {
-                    super::metadata_hooks::file_io_retirement_key_with_routing(
-                        file_io,
-                        &path,
-                        &self.routing,
-                    )
-                })
-                .collect::<iceberg::Result<Vec<_>>>()?;
-            let lifetime = self
-                .execution
-                .config
-                .get_extension::<crate::read_lifetime::ReadLifetime>();
-            tokio::task::spawn_blocking(move || {
-                paths
-                    .into_iter()
-                    .map(|path| {
-                        lifetime
-                            .as_ref()
-                            .map_or_else(
-                                || crate::file_lifetime::acquire_remote(&path),
-                                |token| crate::file_lifetime::acquire_remote_managed(&path, token),
-                            )
-                            .map(|lease| lease as Arc<dyn iceberg::arrow::ScanLease>)
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()
-            })
-            .await
-            .map_err(iceberg_error)?
-            .map_err(iceberg_error)
-        })
-    }
-
     fn wrap_reader(
         &self,
         context: ParquetReadContext,
         reader: Box<dyn AsyncFileReader>,
     ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
-        let reader = super::metadata_hooks::wrap_reader_with_lifetime(
-            Arc::clone(&self.metadata),
-            context,
-            reader,
-            &self.routing,
-            self.execution
-                .config
-                .get_extension::<crate::read_lifetime::ReadLifetime>(),
-        )?;
+        let reader =
+            super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)?;
         if let Some(lifetime) = self
             .execution
             .config
@@ -262,12 +184,11 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
         &self,
         scan: RawParquetScan,
     ) -> BoxFuture<'static, iceberg::Result<Option<iceberg::scan::ArrowRecordBatchStream>>> {
-        let mut hooks = Self::new(
+        let hooks = Self::new(
             self.execution.clone(),
             Arc::clone(&self.metadata),
             Arc::clone(&self.decoded),
         );
-        hooks.routing = Arc::clone(&self.routing);
         Box::pin(async move {
             if !scan.cache_eligible || hooks.decoded.budget_bytes() == 0 {
                 return Ok(None);
@@ -275,62 +196,6 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
             hooks.raw_stream(scan).await.map(Some)
         })
     }
-}
-
-async fn acquire_scan_lease(
-    path: &str,
-    file_io: &iceberg::io::FileIO,
-    routing: &super::metadata_hooks::StorageRoutingEnvironment,
-    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-) -> iceberg::Result<(Option<Arc<crate::file_lifetime::FileLease>>, String)> {
-    let original = path.to_owned();
-    let key = super::metadata_hooks::file_io_retirement_key_with_routing(file_io, path, routing)?;
-    let (lease, physical_path) = tokio::task::spawn_blocking(move || {
-        if original.starts_with('/') || original.starts_with("file:") {
-            let path = if original.starts_with("file:") {
-                url::Url::parse(&original)?
-                    .to_file_path()
-                    .map_err(|()| anyhow::anyhow!("invalid local Iceberg path"))?
-            } else {
-                std::path::PathBuf::from(&original)
-            };
-            let lease = match crate::file_lifetime::acquire_local(&path) {
-                Ok(lease) => lease,
-                Err(error)
-                    if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        matches!(
-                            error.kind(),
-                            std::io::ErrorKind::PermissionDenied
-                                | std::io::ErrorKind::ReadOnlyFilesystem
-                        )
-                    }) =>
-                {
-                    // Attached immutable Iceberg warehouses need no write access.
-                    // Native local retention never removes these warehouse files;
-                    // external catalog GC remains governed by its snapshot contract.
-                    return Ok((None, original));
-                }
-                Err(error) => return Err(error),
-            };
-            let physical = lease
-                .path()
-                .ok_or_else(|| anyhow::anyhow!("missing local lease path"))?
-                .to_string_lossy()
-                .into_owned();
-            Ok::<_, anyhow::Error>((Some(lease), physical))
-        } else {
-            let lease = if let Some(token) = lifetime {
-                crate::file_lifetime::acquire_remote_managed(&key, &token)?
-            } else {
-                crate::file_lifetime::acquire_remote(&key)?
-            };
-            Ok((Some(lease), original))
-        }
-    })
-    .await
-    .map_err(iceberg_error)?
-    .map_err(iceberg_error)?;
-    Ok((lease, physical_path))
 }
 
 fn iceberg_error(error: impl Into<anyhow::Error>) -> iceberg::Error {

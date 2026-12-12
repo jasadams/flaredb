@@ -3073,21 +3073,39 @@ async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
     ] {
         let root = tempfile::tempdir().unwrap();
         std::fs::copy(fla191_fixture(raw_file), root.path().join("data.parquet")).unwrap();
-        let filename = rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+        // The fixture carries pre-FLA-242 artifact bytes; it lives under a
+        // generation name and the segment records that name.
+        let filename = "startree.1.idx";
         let legacy = format!("{legacy_file}-star-tree.idx");
         std::fs::copy(fla191_fixture(&legacy), root.path().join(filename)).unwrap();
         let config = fla191_config();
-        let segment = Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
-            root.path().to_owned(),
-            root.path()
-                .join("data.parquet")
-                .to_string_lossy()
-                .into_owned(),
-            fla191_read_raw(raw_file).schema(),
-            Some(config),
-            None,
-            2,
-        ));
+        let indexes = rust_olap::index_state::SegmentIndexes {
+            star_tree: Some(rust_olap::index_state::IndexState::built_now(
+                config.config_hash(),
+                None,
+                1,
+                vec![filename.to_owned()],
+            )),
+            ..Default::default()
+        };
+        let segment = Arc::new(
+            rust_olap::parquet_segment::ParquetSegment::new(
+                root.path().to_owned(),
+                root.path()
+                    .join("data.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
+                fla191_read_raw(raw_file).schema(),
+                Some(config),
+                None,
+                2,
+            )
+            .with_index_catalog(
+                Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+                "",
+                indexes,
+            ),
+        );
         let request = fla191_request("duration_ms");
         assert!(
             !segment.can_use_index(&request),
@@ -3266,22 +3284,34 @@ fn fla189_fixture_file_hashes(h: &OptimizationTestHarness) -> Vec<(String, Optio
         .map(|segment| segment.id.clone())
         .collect();
     let mut files = Vec::new();
-    for id in ids {
-        for name in [
-            "data.parquet",
-            rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME,
-            "metadata.json",
-        ] {
-            let path = h
-                .tmp_dir
-                .path()
-                .join("data/tables/events")
-                .join(&id)
-                .join(name);
+    let segments = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .segments()
+        .to_vec();
+    for segment in segments {
+        let dir = h
+            .tmp_dir
+            .path()
+            .join("data/tables/events")
+            .join(&segment.id);
+        let mut names = vec!["data.parquet".to_owned(), "metadata.json".to_owned()];
+        names.extend(
+            segment
+                .indexes
+                .star_tree
+                .iter()
+                .flat_map(|state| state.files.clone()),
+        );
+        for name in names {
+            let path = dir.join(&name);
             let hash = path
                 .exists()
                 .then(|| format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())));
-            files.push((format!("{id}/{name}"), hash));
+            files.push((format!("{}/{}", segment.id, name), hash));
         }
     }
     files.sort();

@@ -726,6 +726,34 @@ impl Catalog {
         kind: SidecarKind,
         state: Option<IndexState>,
     ) -> Result<()> {
+        self.mutate_segment_indexes(table_name, segment_id, |indexes| indexes.set(kind, state))
+    }
+
+    /// Record that `generation` was consumed for `kind`, keeping every current
+    /// index state. The background indexer writes this before it promotes a
+    /// rebuild's files, so a crash after the rename cannot reuse the number even
+    /// if a startup sweep later removes the file.
+    ///
+    /// # Errors
+    /// The table or segment does not exist, or `indexes.json` cannot be written.
+    pub fn advance_segment_index_generation(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        kind: SidecarKind,
+        generation: u64,
+    ) -> Result<()> {
+        self.mutate_segment_indexes(table_name, segment_id, |indexes| {
+            indexes.advance_generation(kind, generation);
+        })
+    }
+
+    fn mutate_segment_indexes(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        mutate: impl FnOnce(&mut crate::index_state::SegmentIndexes),
+    ) -> Result<()> {
         let segment_dir = self
             .data_dir
             .join("tables")
@@ -739,8 +767,9 @@ impl Catalog {
             .find(|s| s.id == segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
         let mut indexes = segment.indexes.clone();
-        indexes.set(kind, state);
+        mutate(&mut indexes);
         IndexRecord {
+            version: crate::index_state::INDEX_RECORD_VERSION,
             parquet_location: segment.parquet_location.clone(),
             row_count: segment.row_count,
             table_uuid: Some(table_uuid),
@@ -2547,7 +2576,12 @@ mod tests {
     fn set_segment_index_updates_memory_and_the_segment_record() {
         let directory = tempfile::tempdir().unwrap();
         let mut catalog = catalog_with_segment(&directory);
-        let state = IndexState::built_now("hash-a".to_owned(), Some(64));
+        let state = IndexState::built_now(
+            "hash-a".to_owned(),
+            Some(64),
+            1,
+            vec![SidecarKind::StarTree.file_name(None, 1)],
+        );
         catalog
             .set_segment_index(
                 "events",
@@ -2582,7 +2616,12 @@ mod tests {
                     "events",
                     "seg-1",
                     kind,
-                    Some(IndexState::built_now(hash.to_owned(), None)),
+                    Some(IndexState::built_now(
+                        hash.to_owned(),
+                        None,
+                        1,
+                        vec![kind.file_name(None, 1)],
+                    )),
                 )
                 .unwrap();
         }
@@ -2600,11 +2639,63 @@ mod tests {
         assert_eq!(&record.indexes, indexes);
     }
 
+    /// Clearing a kind keeps the generations it consumed, so a later build of
+    /// that same kind never reuses a file name.
+    #[test]
+    fn clearing_a_kind_keeps_its_generation_high_water() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = catalog_with_segment(&directory);
+        catalog
+            .advance_segment_index_generation("events", "seg-1", SidecarKind::StarTree, 4)
+            .unwrap();
+        catalog
+            .set_segment_index(
+                "events",
+                "seg-1",
+                SidecarKind::StarTree,
+                Some(IndexState::built_now(
+                    "s".to_owned(),
+                    None,
+                    4,
+                    vec![SidecarKind::StarTree.file_name(None, 4)],
+                )),
+            )
+            .unwrap();
+        catalog
+            .set_segment_index("events", "seg-1", SidecarKind::StarTree, None)
+            .unwrap();
+
+        let indexes = catalog.get_table("events").unwrap().segments()[0]
+            .indexes
+            .clone();
+        assert_eq!(indexes.config_hash(SidecarKind::StarTree), None);
+        assert_eq!(indexes.high_water.get(SidecarKind::StarTree), 4);
+        assert_eq!(
+            crate::index_state::next_generation(
+                &directory.path().join("tables/events/seg-1"),
+                SidecarKind::StarTree,
+                &indexes,
+            )
+            .unwrap(),
+            5,
+            "a delete followed by a build never reuses generation 4"
+        );
+        let record = IndexRecord::read(&directory.path().join("tables/events/seg-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&record.indexes, &indexes);
+    }
+
     #[test]
     fn set_segment_index_for_a_missing_table_or_segment_errors_and_writes_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let mut catalog = catalog_with_segment(&directory);
-        let state = Some(IndexState::built_now("h".to_owned(), None));
+        let state = Some(IndexState::built_now(
+            "h".to_owned(),
+            None,
+            1,
+            vec![SidecarKind::Range.file_name(Some("id"), 1)],
+        ));
         assert!(
             catalog
                 .set_segment_index("nope", "seg-1", SidecarKind::Range, state.clone())
@@ -2636,7 +2727,12 @@ mod tests {
                 "events",
                 "seg-1",
                 SidecarKind::Range,
-                Some(IndexState::built_now("h".to_owned(), None)),
+                Some(IndexState::built_now(
+                    "h".to_owned(),
+                    None,
+                    1,
+                    vec![SidecarKind::Range.file_name(Some("id"), 1)],
+                )),
             )
             .unwrap_err();
         assert!(!error.to_string().is_empty());

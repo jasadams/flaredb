@@ -192,8 +192,8 @@ cargo run --bin rust-olap -- --data-dir /tmp/test <<'EOF'
 .quit
 EOF
 
-# Simulate crash: delete the index file
-rm /tmp/test/tables/t/*/startree.idx
+# Simulate crash: delete every recorded index file
+rm /tmp/test/tables/t/*/startree.*.idx
 
 # Restart — recovery should detect and rebuild
 RUST_LOG=rust_olap=debug cargo run --bin rust-olap -- --data-dir /tmp/test <<'EOF'

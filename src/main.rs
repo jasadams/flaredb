@@ -1114,8 +1114,11 @@ mod tests {
                 .join("cities")
                 .join(&table.segments()[0].id);
             assert!(
-                !seg_dir.join("startree.idx").exists(),
-                "startree.idx should not exist before config is set"
+                !std::fs::read_dir(&seg_dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with("startree.")),
+                "no star-tree index should exist before config is set"
             );
         }
 
@@ -1147,9 +1150,14 @@ mod tests {
                 .join("tables")
                 .join("cities")
                 .join(&table.segments()[0].id);
+            let state = table.segments()[0]
+                .indexes
+                .star_tree
+                .as_ref()
+                .expect("the rebuild records its star-tree");
             assert!(
-                seg_dir.join("startree.idx").exists(),
-                "startree.idx should exist after config is set"
+                seg_dir.join(&state.files[0]).exists(),
+                "the recorded star-tree should exist after config is set"
             );
         }
 
@@ -1181,9 +1189,14 @@ mod tests {
             assert_eq!(table.segments().len(), 2, "should have 2 segments");
             for seg in table.segments() {
                 let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
+                let state = seg
+                    .indexes
+                    .star_tree
+                    .as_ref()
+                    .expect("each segment records its star-tree");
                 assert!(
-                    seg_dir.join("startree.idx").exists(),
-                    "segment {} should have startree.idx",
+                    seg_dir.join(&state.files[0]).exists(),
+                    "segment {} should have its recorded star-tree",
                     seg.id
                 );
             }
@@ -1410,14 +1423,19 @@ mod tests {
             let table = cat.get_table("cities").expect("table");
             assert_eq!(table.segments().len(), 2, "should have 2 segments");
             for seg in table.segments() {
+                let state = seg
+                    .indexes
+                    .star_tree
+                    .as_ref()
+                    .expect("each segment records its star-tree");
                 let idx_path = data_dir
                     .join("tables")
                     .join("cities")
                     .join(&seg.id)
-                    .join("startree.idx");
+                    .join(&state.files[0]);
                 assert!(
                     idx_path.exists(),
-                    "segment {} should have startree.idx",
+                    "segment {} should have its recorded star-tree",
                     seg.id
                 );
             }
@@ -2011,6 +2029,8 @@ mod tests {
                         star_tree: Some(rust_olap::index_state::IndexState::built_now(
                             old_hash.clone(),
                             None,
+                            1,
+                            vec![rust_olap::index_state::SidecarKind::StarTree.file_name(None, 1)],
                         )),
                         ..Default::default()
                     },
@@ -2120,13 +2140,17 @@ mod tests {
         writer.close().expect("close writer");
 
         // Build the REAL inverted index file the same way the indexer does.
-        rust_olap::inverted_index::build_and_write(&seg_dir, std::slice::from_ref(&batch), columns)
-            .expect("build inverted index");
+        let inverted_filename = rust_olap::index_state::SidecarKind::Inverted.file_name(None, 1);
+        rust_olap::inverted_index::build_and_write(
+            &seg_dir,
+            std::slice::from_ref(&batch),
+            columns,
+            &inverted_filename,
+        )
+        .expect("build inverted index");
         assert!(
-            seg_dir
-                .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME)
-                .exists(),
-            "inverted.idx must exist before save/reload"
+            seg_dir.join(&inverted_filename).exists(),
+            "the recorded inverted index must exist before save/reload"
         );
 
         let inverted_hash = rust_olap::catalog::compute_inverted_index_hash(columns);
@@ -2163,6 +2187,8 @@ mod tests {
             Some(rust_olap::index_state::IndexState::built_now(
                 inverted_hash.clone(),
                 None,
+                1,
+                vec![inverted_filename],
             )),
         )
         .expect("commit inverted index state");
@@ -2258,13 +2284,15 @@ mod tests {
         let (catalog_arc, _hash) =
             build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
 
-        // Delete the index file to simulate a lost/corrupt index.
-        let idx_path = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg_001")
-            .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME);
-        std::fs::remove_file(&idx_path).expect("remove inverted index");
+        // Delete the recorded index file to simulate a lost/corrupt index.
+        let seg_dir = data_dir.join("tables").join("events").join("seg_001");
+        let recorded = rust_olap::index_state::IndexRecord::read(&seg_dir)
+            .unwrap()
+            .expect("the persisted segment records its index")
+            .indexes
+            .inverted
+            .expect("inverted state");
+        std::fs::remove_file(seg_dir.join(&recorded.files[0])).expect("remove inverted index");
 
         let table_info = table_index_info(&catalog_arc, "events");
         let table_dir = data_dir.join("tables").join("events");

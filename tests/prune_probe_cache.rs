@@ -164,12 +164,16 @@ impl Harness {
             )
             .await;
 
-            let seg_dir = data_dir.join("tables").join("t").join(&meta.id);
+            let recorded = rust_olap::index_state::recorded_sidecar(
+                &data_dir.join("tables").join("t").join(&meta.id),
+                &meta.indexes,
+                rust_olap::index_state::SidecarKind::Inverted,
+                None,
+            )
+            .expect("the seal records its inverted index");
             assert!(
-                seg_dir
-                    .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME)
-                    .exists(),
-                "inverted index file should exist on disk for segment {i}"
+                recorded.exists(),
+                "the recorded inverted index should exist on disk for segment {i}"
             );
 
             let mut cat = catalog.write().expect("catalog lock");

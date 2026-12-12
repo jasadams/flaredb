@@ -96,6 +96,10 @@ fn local_segment(
     let size = std::fs::metadata(&data_file)
         .expect("stat the sealed data file")
         .len();
+    let indexes = rust_olap::index_state::IndexRecord::read(&seg_dir)
+        .expect("read the segment index record")
+        .map(|record| record.indexes)
+        .unwrap_or_default();
     ParquetSegment::with_index_cache_and_location(
         seg_dir,
         schema,
@@ -108,6 +112,11 @@ fn local_segment(
         Some(Arc::new(RangeIndexCache::new(usize::MAX))),
         data_file,
         size,
+    )
+    .with_index_catalog(
+        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        "",
+        indexes,
     )
 }
 
@@ -221,6 +230,8 @@ struct TargetSegment {
     num_row_groups: usize,
     /// On-disk size of the written `data.parquet` (the catalog `size_bytes`).
     parquet_size: u64,
+    /// The segment's recorded index files.
+    indexes: rust_olap::index_state::SegmentIndexes,
 }
 
 /// Write `data.parquet` into `seg_dir` with 60 rows across multiple row groups
@@ -296,14 +307,27 @@ fn build_target_segment_with_inverted_index(seg_dir: &Path) -> TargetSegment {
     // files are always local — this is how the match bitmap is obtained, for
     // both local and S3 segments.
     let inv_columns = vec!["city".to_owned()];
-    rust_olap::inverted_index::build_and_write(seg_dir, &[batch], &inv_columns)
+    let sidecar = rust_olap::index_state::SidecarKind::Inverted;
+    let generation = 1;
+    let filename = sidecar.file_name(None, generation);
+    rust_olap::inverted_index::build_and_write(seg_dir, &[batch], &inv_columns, &filename)
         .expect("build inverted index");
+    let indexes = rust_olap::index_state::SegmentIndexes {
+        inverted: Some(rust_olap::index_state::IndexState::built_now(
+            rust_olap::catalog::compute_inverted_index_hash(&inv_columns),
+            None,
+            generation,
+            vec![filename],
+        )),
+        ..Default::default()
+    };
 
     TargetSegment {
         schema,
         num_rows,
         num_row_groups,
         parquet_size,
+        indexes,
     }
 }
 
@@ -602,17 +626,25 @@ async fn inverted_index_row_group_pruning() {
         num_rows,
         num_row_groups,
         parquet_size: _,
+        indexes,
     } = build_target_segment_with_inverted_index(&seg_dir);
 
     // Create SegmentTable and query for TARGET.
-    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
-        seg_dir.clone(),
-        seg_dir.join("data.parquet").to_string_lossy().into_owned(),
-        Arc::clone(&schema),
-        None,
-        None,
-        num_rows,
-    ))];
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(
+        ParquetSegment::new(
+            seg_dir.clone(),
+            seg_dir.join("data.parquet").to_string_lossy().into_owned(),
+            Arc::clone(&schema),
+            None,
+            None,
+            num_rows,
+        )
+        .with_index_catalog(
+            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            "",
+            indexes.clone(),
+        ),
+    )];
     let segment_table = SegmentTable::new(
         schema,
         segments,
@@ -704,6 +736,7 @@ async fn inverted_index_row_group_pruning_s3() {
         num_rows,
         num_row_groups,
         parquet_size,
+        indexes,
     } = build_target_segment_with_inverted_index(&seg_dir);
     let parquet_path = seg_dir.join("data.parquet");
 
@@ -740,7 +773,12 @@ async fn inverted_index_row_group_pruning_s3() {
         s3_url.clone(),
         parquet_size,
     )
-    .with_object_store_config(Arc::clone(&config));
+    .with_object_store_config(Arc::clone(&config))
+    .with_index_catalog(
+        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        "",
+        indexes.clone(),
+    );
 
     // Sanity: the segment must report the s3 URL so build_group_scan_config sees
     // is_local == false. (parquet_path is exercised indirectly via scan below.)
@@ -1425,8 +1463,20 @@ async fn build_s3_segment_without_local_parquet(
         .expect("upload parquet to in-memory store");
     std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
+    let record = rust_olap::index_state::IndexRecord::read(&seg_dir)
+        .expect("read the segment index record")
+        .expect("the seal records its indexes");
     assert!(
-        seg_dir.join("inverted.idx").exists(),
+        seg_dir
+            .join(
+                &record
+                    .indexes
+                    .inverted
+                    .as_ref()
+                    .expect("inverted state")
+                    .files[0]
+            )
+            .exists(),
         "fixture invariant: inverted index must stay LOCAL (seg {seg})"
     );
     assert!(
@@ -1714,8 +1764,20 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
         .expect("upload parquet to in-memory store");
     std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
+    let record = rust_olap::index_state::IndexRecord::read(&seg_dir)
+        .expect("read the segment index record")
+        .expect("the seal records its indexes");
     assert!(
-        seg_dir.join("inverted.idx").exists(),
+        seg_dir
+            .join(
+                &record
+                    .indexes
+                    .inverted
+                    .as_ref()
+                    .expect("inverted state")
+                    .files[0]
+            )
+            .exists(),
         "fixture invariant: inverted index must stay LOCAL (seg {seg})"
     );
     assert!(
@@ -1728,7 +1790,7 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
     let bloom_cols: std::sync::Arc<[String]> =
         std::sync::Arc::from(["tenant_id".to_owned()].as_slice());
     let segment = ParquetSegment::with_index_cache_and_location(
-        seg_dir,
+        seg_dir.clone(),
         Arc::clone(&schema),
         None,
         None,
@@ -1741,7 +1803,12 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
         parquet_size,
     )
     .with_object_store_config(Arc::clone(config))
-    .with_index_columns(Some(inv_cols), Some(bloom_cols));
+    .with_index_columns(Some(inv_cols), Some(bloom_cols))
+    .with_index_catalog(
+        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        "",
+        record.indexes,
+    );
 
     (schema, Arc::new(segment))
 }
@@ -1797,8 +1864,20 @@ async fn build_s3_segment_tenant_inverted_only(
         .expect("upload parquet to in-memory store");
     std::fs::remove_file(&parquet_path).expect("delete the local data file");
 
+    let record = rust_olap::index_state::IndexRecord::read(&seg_dir)
+        .expect("read the segment index record")
+        .expect("the seal records its indexes");
     assert!(
-        seg_dir.join("inverted.idx").exists(),
+        seg_dir
+            .join(
+                &record
+                    .indexes
+                    .inverted
+                    .as_ref()
+                    .expect("inverted state")
+                    .files[0]
+            )
+            .exists(),
         "fixture invariant: inverted index must stay LOCAL (seg {seg})"
     );
     assert!(
@@ -1811,7 +1890,7 @@ async fn build_s3_segment_tenant_inverted_only(
     // Empty bloom column set — tenant_id is NOT bloom-covered.
     let bloom_cols: std::sync::Arc<[String]> = std::sync::Arc::from(Vec::<String>::new());
     let segment = ParquetSegment::with_index_cache_and_location(
-        seg_dir,
+        seg_dir.clone(),
         Arc::clone(&schema),
         None,
         None,
@@ -1824,7 +1903,12 @@ async fn build_s3_segment_tenant_inverted_only(
         parquet_size,
     )
     .with_object_store_config(Arc::clone(config))
-    .with_index_columns(Some(inv_cols), Some(bloom_cols));
+    .with_index_columns(Some(inv_cols), Some(bloom_cols))
+    .with_index_catalog(
+        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        "",
+        record.indexes,
+    );
 
     (schema, Arc::new(segment))
 }

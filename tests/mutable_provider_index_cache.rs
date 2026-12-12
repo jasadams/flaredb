@@ -71,13 +71,17 @@ async fn setup_indexed_catalog() -> (
     )
     .await;
 
-    // Confirm the inverted index file exists so the cache has something to load.
-    let seg_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+    // Confirm the recorded inverted index exists so the cache has something to load.
     assert!(
-        seg_dir
-            .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME)
-            .exists(),
-        "inverted index file should exist on disk"
+        rust_olap::index_state::recorded_sidecar(
+            &data_dir.join("tables").join("cities").join(&seg_meta.id),
+            &seg_meta.indexes,
+            rust_olap::index_state::SidecarKind::Inverted,
+            None,
+        )
+        .expect("the seal records its inverted index")
+        .exists(),
+        "the recorded inverted index should exist on disk"
     );
 
     let mut catalog = Catalog::new(&data_dir);

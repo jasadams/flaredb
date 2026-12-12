@@ -26,7 +26,6 @@ use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
-use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
 /// The sidecar indexes a seal builds from the in-memory batch.
 ///
@@ -149,6 +148,7 @@ pub async fn seal_segment(
     // nothing to record.
     if built != SegmentIndexes::default() {
         IndexRecord {
+            version: crate::index_state::INDEX_RECORD_VERSION,
             parquet_location: data_file.url.clone(),
             row_count,
             table_uuid: native_uuid.map(str::to_owned),
@@ -184,12 +184,16 @@ async fn build_sidecars(
         .map(<[String]>::to_vec);
 
     tokio::task::spawn_blocking(move || -> Result<SegmentIndexes> {
+        // A seal creates a fresh segment directory: its first generation is 1.
+        const GENERATION: u64 = 1;
         let star_tree = match &star_tree {
             Some(config) => {
                 let index = StarTreeBuilder::build(std::slice::from_ref(&merged), config)
                     .context("failed to build star-tree index during seal")?;
-                let tmp_path = segment_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
-                let final_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+                let filename =
+                    crate::index_state::SidecarKind::StarTree.file_name(None, GENERATION);
+                let tmp_path = segment_dir.join(format!("{filename}.tmp"));
+                let final_path = segment_dir.join(&filename);
                 index
                     .write_to(&tmp_path)
                     .context("failed to write star-tree index temp file")?;
@@ -211,21 +215,31 @@ async fn build_sidecars(
                         )
                     })?
                     .len();
-                Some(IndexState::built_now(config.config_hash(), Some(size)))
+                Some(IndexState::built_now(
+                    config.config_hash(),
+                    Some(size),
+                    GENERATION,
+                    vec![filename],
+                ))
             }
             None => None,
         };
         let inverted_state = match &inverted {
             Some(columns) => {
+                let filename =
+                    crate::index_state::SidecarKind::Inverted.file_name(None, GENERATION);
                 inverted_index::build_and_write(
                     &segment_dir,
                     std::slice::from_ref(&merged),
                     columns,
+                    &filename,
                 )
                 .context("inverted index build failed during seal")?;
                 Some(IndexState::built_now(
                     crate::catalog::compute_inverted_index_hash(columns),
                     None,
+                    GENERATION,
+                    vec![filename],
                 ))
             }
             None => None,
@@ -236,20 +250,25 @@ async fn build_sidecars(
                     std::slice::from_ref(&merged),
                     &segment_dir,
                     columns,
+                    GENERATION,
                 )
                 .context("range index build failed during seal")?;
                 Some(IndexState::built_now(
                     crate::catalog::compute_range_index_hash(columns),
                     None,
+                    GENERATION,
+                    crate::index_state::SidecarKind::Range.file_names(columns, GENERATION),
                 ))
             }
             None => None,
         };
-        Ok(SegmentIndexes {
-            star_tree,
-            inverted: inverted_state,
-            range: range_state,
-        })
+        // `set` raises each kind's high-water mark to the generation the seal
+        // published, so a later delete and rebuild never reuses a name.
+        let mut indexes = SegmentIndexes::default();
+        indexes.set(crate::index_state::SidecarKind::StarTree, star_tree);
+        indexes.set(crate::index_state::SidecarKind::Inverted, inverted_state);
+        indexes.set(crate::index_state::SidecarKind::Range, range_state);
+        Ok(indexes)
     })
     .await
     .context("sidecar index build task panicked")?
@@ -281,6 +300,7 @@ pub fn build_range_indexes_from_batches(
     all_batches: &[RecordBatch],
     segment_dir: &std::path::Path,
     columns: &[String],
+    generation: u64,
 ) -> Result<()> {
     use datafusion::arrow::array::{Array, Int64Array};
     use std::io::Write as _;
@@ -332,7 +352,7 @@ pub fn build_range_indexes_from_batches(
         let bitmap = builder.build();
 
         // Write atomically: tmp + fsync + rename.
-        let filename = format!("range_{col_name}.idx");
+        let filename = crate::index_state::SidecarKind::Range.file_name(Some(col_name), generation);
         let tmp_path = segment_dir.join(format!("{filename}.tmp"));
         let final_path = segment_dir.join(&filename);
 
@@ -557,8 +577,13 @@ mod tests {
         assert_eq!(record.indexes, meta.indexes);
         assert_eq!(record.parquet_location, meta.parquet_location);
         assert_eq!(record.row_count, meta.row_count);
-        assert!(dir.join(inverted_index::INVERTED_INDEX_FILENAME).exists());
-        let mut file = std::fs::File::open(dir.join("range_id.idx")).expect("range index");
+        let inverted_state = record.indexes.inverted.as_ref().expect("inverted state");
+        let mut file =
+            std::fs::File::open(dir.join(&inverted_state.files[0])).expect("inverted index");
+        let index = crate::inverted_index::InvertedIndex::read_from(&mut file).unwrap();
+        assert!(index.lookup("name", "a").is_some());
+        let range_state = record.indexes.range.as_ref().expect("range state");
+        let mut file = std::fs::File::open(dir.join(&range_state.files[0])).expect("range index");
         let bitmap = crate::range_bitmap::RangeBitmap::deserialize(&mut file).unwrap();
         // Built from the in-memory batch order [5, 1, 3].
         assert_eq!(bitmap.gt(3).iter().collect::<Vec<u32>>(), [0]);
@@ -594,9 +619,15 @@ mod tests {
         )
         .await;
         let dir = data.path().join("tables/events").join(&meta.id);
-        assert!(dir.join(STAR_TREE_INDEX_FILENAME).exists());
-        assert!(!dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp")).exists());
         let built = meta.indexes.star_tree.as_ref().expect("star-tree state");
+        assert!(!built.files.is_empty(), "the seal records its index file");
+        for file in &built.files {
+            assert!(dir.join(file).exists(), "recorded index file {file} exists");
+            assert!(
+                !dir.join(format!("{file}.tmp")).exists(),
+                "no temporary file remains after the seal"
+            );
+        }
         assert_eq!(built.config_hash, config.config_hash());
         assert!(built.size_bytes.is_some_and(|size| size > 0));
     }

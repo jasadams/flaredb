@@ -3,5 +3,4 @@ source: tests/common/mod.rs
 description: SELECT user_id FROM hits WHERE user_id IN (435090932899640449)
 expression: text
 ---
-LeaseExec: files=1
-  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[user_id], file_type=parquet, predicate=user_id@0 = 435090932899640449 AND user_id@0 = 435090932899640449, pruning_predicate=user_id_null_count@2 != row_count@3 AND user_id_min@0 <= 435090932899640449 AND 435090932899640449 <= user_id_max@1 AND user_id_null_count@2 != row_count@3 AND user_id_min@0 <= 435090932899640449 AND 435090932899640449 <= user_id_max@1, required_guarantees=[user_id in (435090932899640449)]
+DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[user_id], file_type=parquet, predicate=user_id@0 = 435090932899640449 AND user_id@0 = 435090932899640449, pruning_predicate=user_id_null_count@2 != row_count@3 AND user_id_min@0 <= 435090932899640449 AND 435090932899640449 <= user_id_max@1 AND user_id_null_count@2 != row_count@3 AND user_id_min@0 <= 435090932899640449 AND 435090932899640449 <= user_id_max@1, required_guarantees=[user_id in (435090932899640449)]

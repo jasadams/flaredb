@@ -319,7 +319,11 @@ impl CatalogCapture {
                     self.inverted_columns.clone(),
                     Some(Arc::clone(&self.bloom_columns)),
                 );
-                let ps = ps.with_index_catalog(Arc::clone(&self.index_catalog), &self.table_name);
+                let ps = ps.with_index_catalog(
+                    Arc::clone(&self.index_catalog),
+                    &self.table_name,
+                    segment.indexes.clone(),
+                );
                 Arc::new(ps)
             })
             .collect();

@@ -28,12 +28,25 @@ use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::index_state::{IndexRecord, IndexState, SidecarKind};
+
+/// The sidecar path `indexes.json` records for `kind` in a sealed segment.
+///
+/// Reads the record, then delegates naming to the one shared helper.
+fn recorded_sidecar(
+    segment_dir: &std::path::Path,
+    kind: SidecarKind,
+    column: Option<&str>,
+) -> std::path::PathBuf {
+    let record = IndexRecord::read(segment_dir)
+        .expect("read the segment index record")
+        .expect("the segment records its indexes");
+    rust_olap::index_state::recorded_sidecar(segment_dir, &record.indexes, kind, column)
+        .expect("the segment records this index kind")
+}
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::inverted_index::INVERTED_INDEX_FILENAME;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use rust_olap::table_provider::SegmentTable;
 
 // ---------------------------------------------------------------------------
@@ -281,16 +294,16 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
     drain_indexer(&mut indexer).await;
     indexer.shutdown().await;
 
-    // Verify .startree files exist on disk.
+    // Verify each segment's recorded star-tree file exists on disk.
     for seg_id in [&seg1_id, &seg2_id] {
-        let idx_path = data_dir
-            .join("tables")
-            .join("cities")
-            .join(seg_id)
-            .join(STAR_TREE_INDEX_FILENAME);
+        let idx_path = recorded_sidecar(
+            &data_dir.join("tables").join("cities").join(seg_id),
+            SidecarKind::StarTree,
+            None,
+        );
         assert!(
             idx_path.exists(),
-            "startree.idx should exist for segment {seg_id}"
+            "the recorded star-tree should exist for segment {seg_id}"
         );
     }
 
@@ -319,10 +332,11 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
 // Background indexer — Delete jobs
 // ---------------------------------------------------------------------------
 
-/// Submit a Delete job after building an index. Verify the .startree file
-/// is removed and catalog metadata is cleared.
+/// Submit a Delete job after building an index. Verify the record is cleared
+/// and the file is kept for the startup sweep; nothing deletes index files at
+/// runtime.
 #[tokio::test]
-async fn background_indexer_deletes_index_files() {
+async fn background_indexer_clears_the_record_and_keeps_the_file_for_startup() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
@@ -332,36 +346,30 @@ async fn background_indexer_deletes_index_files() {
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let config = cities_config();
-    let config_hash = config.config_hash();
 
     // The seal builds the index.
     let (seg1_id, idx_size) =
         load_indexed_csv_segment(&catalog, &data_dir, &csv1, "cities", &config).await;
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
 
-    // Update catalog with index metadata.
-    {
-        let mut cat = catalog.write().unwrap();
-        cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
-            .unwrap();
-        cat.set_segment_index(
-            "cities",
-            &seg1_id,
-            SidecarKind::StarTree,
-            Some(IndexState::built_now(
-                (config_hash).to_owned(),
-                Some(idx_size),
-            )),
-        )
+    // The seal already recorded the generation; only the desired config changes.
+    catalog
+        .write()
+        .unwrap()
+        .apply_config("cities", |s| s.star_tree = Some(config.clone()))
         .unwrap();
-    }
+    assert!(idx_size > 0, "the seal built the star-tree");
 
-    // Verify index exists before delete.
-    assert!(seg_dir.join(STAR_TREE_INDEX_FILENAME).exists());
-
-    let captured_index =
-        rust_olap::file_lifetime::acquire_local(&seg_dir.join(STAR_TREE_INDEX_FILENAME)).unwrap();
-    let captured_bytes = std::fs::read(captured_index.path().unwrap()).unwrap();
+    // Verify the recorded index file exists before the delete.
+    let recorded = IndexRecord::read(&seg_dir)
+        .unwrap()
+        .expect("the seal records its indexes")
+        .indexes
+        .star_tree
+        .expect("star-tree state");
+    let index_path = seg_dir.join(&recorded.files[0]);
+    assert!(index_path.is_file());
+    let original_bytes = std::fs::read(&index_path).unwrap();
     let (context, captured_plan) = indexed_population_sum_plan(&catalog, &data_dir).await;
     // Match the real DROP INDEX command: desired config is cleared before jobs.
     {
@@ -382,17 +390,19 @@ async fn background_indexer_deletes_index_files() {
     drain_indexer(&mut indexer).await;
     indexer.shutdown().await;
 
-    // Verify the file is gone.
+    // The file is untouched: a query may hold the name without having loaded it,
+    // and only the startup sweep may delete superseded index files.
     assert!(
-        !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
-        "startree.idx should be deleted after Delete job"
+        index_path.exists(),
+        "a Delete job must leave the index file for the startup sweep"
+    );
+    assert_eq!(
+        std::fs::read(&index_path).unwrap(),
+        original_bytes,
+        "the index bytes are unchanged by the Delete job"
     );
 
-    assert_eq!(
-        std::fs::read(captured_index.path().unwrap()).unwrap(),
-        captured_bytes,
-        "retiring the canonical index must preserve captured hardlink bytes"
-    );
+    // The plan captured before the delete still answers from the same bytes.
     let rows = datafusion::physical_plan::collect(captured_plan, context.task_ctx())
         .await
         .unwrap();
@@ -437,7 +447,12 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
             "cities",
             &segment,
             SidecarKind::StarTree,
-            Some(IndexState::built_now((hash).to_owned(), Some(size))),
+            Some(IndexState::built_now(
+                (hash).to_owned(),
+                Some(size),
+                1,
+                vec![SidecarKind::StarTree.file_name(None, 1)],
+            )),
         )
         .unwrap();
         cat.apply_config("cities", |s| s.star_tree = None).unwrap();
@@ -445,7 +460,8 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
     }
-    let original = std::fs::read(directory.join(STAR_TREE_INDEX_FILENAME)).unwrap();
+    let index_path = recorded_sidecar(&directory, SidecarKind::StarTree, None);
+    let original = std::fs::read(&index_path).unwrap();
     let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
     indexer.submit(vec![IndexJob {
         table_name: "cities".to_owned(),
@@ -455,8 +471,9 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
     indexer.start();
     indexer.shutdown().await;
     assert_eq!(
-        std::fs::read(directory.join(STAR_TREE_INDEX_FILENAME)).unwrap(),
-        original
+        std::fs::read(&index_path).unwrap(),
+        original,
+        "a stale delete must leave the recorded index unchanged"
     );
     assert_eq!(
         catalog
@@ -515,12 +532,17 @@ async fn background_indexer_rebuilds_with_new_config() {
             "cities",
             &seg1_id,
             SidecarKind::StarTree,
-            Some(IndexState::built_now((hash_a).to_owned(), Some(idx_size))),
+            Some(IndexState::built_now(
+                (hash_a).to_owned(),
+                Some(idx_size),
+                1,
+                vec![SidecarKind::StarTree.file_name(None, 1)],
+            )),
         )
         .unwrap();
     }
 
-    let old_size = std::fs::metadata(seg_dir.join(STAR_TREE_INDEX_FILENAME))
+    let old_size = std::fs::metadata(recorded_sidecar(&seg_dir, SidecarKind::StarTree, None))
         .unwrap()
         .len();
 
@@ -549,8 +571,14 @@ async fn background_indexer_rebuilds_with_new_config() {
     drain_indexer(&mut indexer).await;
     indexer.shutdown().await;
 
-    // Verify the index file still exists (was overwritten, not deleted).
-    assert!(seg_dir.join(STAR_TREE_INDEX_FILENAME).exists());
+    // Verify a new generation exists; the previous one is retained until startup.
+    let rebuilt_path = recorded_sidecar(&seg_dir, SidecarKind::StarTree, None);
+    assert!(rebuilt_path.exists());
+    assert!(
+        rebuilt_path.to_string_lossy().contains(".2.idx"),
+        "the rebuild records the next generation: {}",
+        rebuilt_path.display()
+    );
 
     // Verify the catalog has the NEW config hash.
     let cat = catalog.read().unwrap();
@@ -568,9 +596,7 @@ async fn background_indexer_rebuilds_with_new_config() {
     );
 
     // The file size may differ between configs — at least verify it's non-zero.
-    let new_size = std::fs::metadata(seg_dir.join(STAR_TREE_INDEX_FILENAME))
-        .unwrap()
-        .len();
+    let new_size = std::fs::metadata(&rebuilt_path).unwrap().len();
     assert!(new_size > 0, "rebuilt index should be non-empty");
     // Different configs produce different tree structures, so sizes may differ.
     // We don't assert old_size != new_size since that's data-dependent.
@@ -695,6 +721,8 @@ async fn catalog_segment_index_metadata_persists_across_restart() {
                 config_hash: hash.clone(),
                 size_bytes: Some(12345),
                 built_at,
+                generation: 1,
+                files: vec![SidecarKind::StarTree.file_name(None, 1)],
             }),
         )
         .unwrap();
@@ -737,7 +765,12 @@ async fn catalog_clear_segment_index_resets_fields() {
             "cities",
             &seg1_id,
             SidecarKind::StarTree,
-            Some(IndexState::built_now(hash.clone(), Some(9999))),
+            Some(IndexState::built_now(
+                hash.clone(),
+                Some(9999),
+                1,
+                vec![SidecarKind::StarTree.file_name(None, 1)],
+            )),
         )
         .unwrap();
         cat.set_segment_index("cities", &seg1_id, SidecarKind::StarTree, None)
@@ -782,19 +815,18 @@ async fn atomic_write_leaves_no_tmp_file() {
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
 
     // Final file should exist.
-    assert!(seg_dir.join(STAR_TREE_INDEX_FILENAME).exists());
+    let index_path = recorded_sidecar(&seg_dir, SidecarKind::StarTree, None);
+    assert!(index_path.exists());
 
     // Temp file should NOT exist.
-    let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+    let tmp_path = std::path::PathBuf::from(format!("{}.tmp", index_path.display()));
     assert!(
         !tmp_path.exists(),
         ".tmp file should not exist after successful build"
     );
 
     // Returned size should match actual file size.
-    let actual_size = std::fs::metadata(seg_dir.join(STAR_TREE_INDEX_FILENAME))
-        .unwrap()
-        .len();
+    let actual_size = std::fs::metadata(&index_path).unwrap().len();
     assert_eq!(
         idx_size, actual_size,
         "returned size should match file size"
@@ -849,17 +881,16 @@ async fn flush_with_star_tree_config_builds_index_inline() {
     assert!(std::path::Path::new(metadata.parquet_location.as_str()).exists());
     assert!(!seg_dir.join("data.parquet").exists());
 
-    // Verify startree.idx exists alongside it.
+    // Verify the recorded star-tree file exists alongside it.
+    let index_path = recorded_sidecar(&seg_dir, SidecarKind::StarTree, None);
     assert!(
-        seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
-        "star-tree index should be built inline during flush"
+        index_path.exists(),
+        "the recorded star-tree should be built inline during flush"
     );
 
     // Verify no .tmp file remains.
     assert!(
-        !seg_dir
-            .join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"))
-            .exists(),
+        !std::path::PathBuf::from(format!("{}.tmp", index_path.display())).exists(),
         "no .tmp file should remain after inline flush"
     );
 
@@ -917,46 +948,17 @@ async fn flush_without_star_tree_config_skips_index() {
     // The committed data file exists.
     assert!(std::path::Path::new(metadata.parquet_location.as_str()).exists());
 
-    // startree.idx should NOT exist.
+    // No star-tree sidecar should exist.
     assert!(
-        !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
+        !std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("startree.")),
         "no star-tree index should be built without config"
     );
 
     // Index metadata should be None.
     assert!(metadata.indexes.star_tree.is_none());
-}
-
-// ---------------------------------------------------------------------------
-// Startup recovery — orphaned .tmp cleanup
-// ---------------------------------------------------------------------------
-
-/// Create an orphaned .tmp file in a segment directory and verify that
-/// the recovery logic (simulated here) would detect it.
-#[tokio::test]
-async fn orphaned_tmp_files_are_detected() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().join("data");
-    let csv_dir = tmp.path().join("csv");
-    std::fs::create_dir_all(&csv_dir).unwrap();
-
-    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
-
-    let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
-    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
-
-    // Create an orphaned .tmp file (simulating a crash during build).
-    let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
-    std::fs::write(&tmp_path, b"fake partial index data").unwrap();
-    assert!(
-        tmp_path.exists(),
-        "orphaned .tmp should exist before cleanup"
-    );
-
-    // Verify the .tmp file can be cleaned up.
-    std::fs::remove_file(&tmp_path).unwrap();
-    assert!(!tmp_path.exists(), "cleanup should remove orphaned .tmp");
 }
 
 // ---------------------------------------------------------------------------
@@ -992,6 +994,8 @@ async fn stale_index_is_detected_by_hash_mismatch() {
             Some(IndexState::built_now(
                 (config_a.config_hash()).to_owned(),
                 Some(5000),
+                1,
+                vec![SidecarKind::StarTree.file_name(None, 1)],
             )),
         )
         .unwrap();
@@ -1108,12 +1112,12 @@ async fn inverted_index_prunes_segments_during_query() {
     let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
     let seg2_dir = data_dir.join("tables").join("cities").join(&meta2.id);
     assert!(
-        seg1_dir.join(INVERTED_INDEX_FILENAME).exists(),
-        "inverted.idx should exist for segment 1"
+        recorded_sidecar(&seg1_dir, SidecarKind::Inverted, None).exists(),
+        "the recorded inverted index should exist for segment 1"
     );
     assert!(
-        seg2_dir.join(INVERTED_INDEX_FILENAME).exists(),
-        "inverted.idx should exist for segment 2"
+        recorded_sidecar(&seg2_dir, SidecarKind::Inverted, None).exists(),
+        "the recorded inverted index should exist for segment 2"
     );
 
     // Build the SegmentTable from ParquetSegments.
@@ -1206,8 +1210,8 @@ async fn inverted_index_handles_compound_equality_predicates() {
 
     let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
     assert!(
-        seg_dir.join(INVERTED_INDEX_FILENAME).exists(),
-        "inverted.idx should exist"
+        recorded_sidecar(&seg_dir, SidecarKind::Inverted, None).exists(),
+        "the recorded inverted index should exist"
     );
 
     let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(common::sealed_parquet_segment(
@@ -1276,8 +1280,11 @@ async fn query_works_without_inverted_index() {
 
     let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
     assert!(
-        !seg_dir.join(INVERTED_INDEX_FILENAME).exists(),
-        "inverted.idx should NOT exist when no columns configured"
+        !std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("inverted.")),
+        "no inverted index should exist when no columns are configured"
     );
 
     let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(common::sealed_parquet_segment(
@@ -1370,8 +1377,8 @@ async fn flush_with_inverted_index_then_query() {
     // Verify inverted.idx exists for both segments.
     let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
     let seg2_dir = data_dir.join("tables").join("cities").join(&meta2.id);
-    assert!(seg1_dir.join(INVERTED_INDEX_FILENAME).exists());
-    assert!(seg2_dir.join(INVERTED_INDEX_FILENAME).exists());
+    assert!(recorded_sidecar(&seg1_dir, SidecarKind::Inverted, None).exists());
+    assert!(recorded_sidecar(&seg2_dir, SidecarKind::Inverted, None).exists());
 
     // Register with DataFusion and query.
     let segments: Vec<Arc<ParquetSegment>> = vec![

@@ -49,41 +49,6 @@ use crate::{Error, ErrorKind, Result};
 /// A stream of arrow [`RecordBatch`]es.
 pub type ArrowRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
 
-/// A metadata-only task plan retaining embedding storage ownership.
-#[derive(Debug)]
-pub struct PreparedTableScan {
-    scan: TableScan,
-    tasks: Vec<FileScanTask>,
-    hooks: Arc<dyn crate::arrow::ParquetReadHooks>,
-    leases: Arc<Vec<Arc<dyn crate::arrow::ScanLease>>>,
-}
-
-impl PreparedTableScan {
-    /// Open fresh streaming readers over the already admitted immutable tasks.
-    pub async fn to_arrow(&self) -> Result<ArrowRecordBatchStream> {
-        self.to_arrow_with_hooks(self.hooks.clone()).await
-    }
-
-    /// Retain admission while using the invoking worker's current reader hooks.
-    pub async fn to_arrow_with_hooks(
-        &self,
-        hooks: Arc<dyn crate::arrow::ParquetReadHooks>,
-    ) -> Result<ArrowRecordBatchStream> {
-        let tasks = futures::stream::iter(self.tasks.clone().into_iter().map(Ok)).boxed();
-        let stream = self.scan.read_tasks(tasks, Some(hooks)).await?;
-        let leases = self.leases.clone();
-        Ok(
-            futures::stream::try_unfold((leases, stream), |(leases, mut stream)| async move {
-                match stream.try_next().await? {
-                    Some(batch) => Ok(Some((batch, (leases, stream)))),
-                    None => Ok(None),
-                }
-            })
-            .boxed(),
-        )
-    }
-}
-
 /// Resolves a column name to its field ID, honouring the scan's case sensitivity.
 fn resolve_field_id(schema: &Schema, column_name: &str, case_sensitive: bool) -> Option<i32> {
     if case_sensitive {
@@ -527,56 +492,13 @@ impl TableScan {
         Ok(file_scan_task_rx.boxed())
     }
 
-    /// Plan task metadata and acquire embedding storage ownership before execution.
-    /// No data batches are read or retained by admission.
-    pub async fn prepare_with_hooks(
-        self,
-        hooks: Arc<dyn crate::arrow::ParquetReadHooks>,
-    ) -> Result<PreparedTableScan> {
-        let tasks: Vec<FileScanTask> = self.plan_files().await?.try_collect().await?;
-        let leases = Arc::new(hooks.admit_tasks(&tasks, &self.file_io).await?);
-        Ok(PreparedTableScan {
-            scan: self,
-            tasks,
-            hooks,
-            leases,
-        })
-    }
-
     /// Returns an [`ArrowRecordBatchStream`].
     pub async fn to_arrow(&self) -> Result<ArrowRecordBatchStream> {
-        self.to_arrow_internal(None).await
-    }
-
-    /// Reads through embedding storage hooks, retaining Iceberg snapshot/delete semantics.
-    pub async fn to_arrow_with_hooks(
-        &self,
-        hooks: Arc<dyn crate::arrow::ParquetReadHooks>,
-    ) -> Result<ArrowRecordBatchStream> {
-        self.to_arrow_internal(Some(hooks)).await
-    }
-
-    async fn to_arrow_internal(
-        &self,
-        hooks: Option<Arc<dyn crate::arrow::ParquetReadHooks>>,
-    ) -> Result<ArrowRecordBatchStream> {
-        self.read_tasks(self.plan_files().await?, hooks).await
-    }
-
-    async fn read_tasks(
-        &self,
-        tasks: FileScanTaskStream,
-        hooks: Option<Arc<dyn crate::arrow::ParquetReadHooks>>,
-    ) -> Result<ArrowRecordBatchStream> {
         let mut arrow_reader_builder =
             ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
                 .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
                 .with_row_group_filtering_enabled(self.row_group_filtering_enabled)
                 .with_row_selection_enabled(self.row_selection_enabled);
-
-        if let Some(hooks) = hooks {
-            arrow_reader_builder = arrow_reader_builder.with_parquet_read_hooks(hooks);
-        }
 
         if let Some(batch_size) = self.batch_size {
             arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
@@ -584,7 +506,29 @@ impl TableScan {
 
         arrow_reader_builder
             .build()
-            .read(tasks)
+            .read(self.plan_files().await?)
+            .map(|result| result.stream())
+    }
+
+    /// Reads through embedding storage hooks, retaining Iceberg snapshot/delete semantics.
+    pub async fn to_arrow_with_hooks(
+        &self,
+        hooks: Arc<dyn crate::arrow::ParquetReadHooks>,
+    ) -> Result<ArrowRecordBatchStream> {
+        let mut arrow_reader_builder =
+            ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
+                .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
+                .with_row_group_filtering_enabled(self.row_group_filtering_enabled)
+                .with_row_selection_enabled(self.row_selection_enabled)
+                .with_parquet_read_hooks(hooks);
+
+        if let Some(batch_size) = self.batch_size {
+            arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
+        }
+
+        arrow_reader_builder
+            .build()
+            .read(self.plan_files().await?)
             .map(|result| result.stream())
     }
 

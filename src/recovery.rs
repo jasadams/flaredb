@@ -7,13 +7,11 @@ use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::OffsetWatermark;
-use rust_olap::index_state::SidecarKind;
 use rust_olap::indexer::{IndexAction, IndexJob};
 use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::star_tree::StarTreeConfig;
-use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use rust_olap::table_provider::SegmentTable;
 use rust_olap::upsert::manager::PartitionUpsertManager;
 
@@ -35,16 +33,10 @@ pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<I
     let mut jobs = Vec::new();
     for seg in &table.segments {
         let seg_dir = table_dir.join(&seg.id);
-        let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
-        if tmp_path.exists()
-            && let Err(e) = std::fs::remove_file(&tmp_path)
-        {
-            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
-        }
-        let needs_build = match seg.indexes.config_hash(SidecarKind::StarTree) {
+        let needs_build = match seg.indexes.star_tree.as_ref() {
             None => true,
-            Some(existing_hash) if existing_hash != config_hash => true,
-            Some(_) => !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
+            Some(existing) if existing.config_hash != config_hash => true,
+            Some(existing) => !existing.files_exist(&seg_dir),
         };
         if needs_build {
             jobs.push(IndexJob {
@@ -68,21 +60,10 @@ pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> 
     let mut jobs = Vec::new();
     for seg in &table.segments {
         let seg_dir = table_dir.join(&seg.id);
-        let tmp_path = seg_dir.join(format!(
-            "{}.tmp",
-            rust_olap::inverted_index::INVERTED_INDEX_FILENAME
-        ));
-        if tmp_path.exists()
-            && let Err(e) = std::fs::remove_file(&tmp_path)
-        {
-            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
-        }
-        let needs_build = match seg.indexes.config_hash(SidecarKind::Inverted) {
+        let needs_build = match seg.indexes.inverted.as_ref() {
             None => true,
-            Some(existing_hash) if existing_hash != config_hash => true,
-            Some(_) => !seg_dir
-                .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME)
-                .exists(),
+            Some(existing) if existing.config_hash != config_hash => true,
+            Some(existing) => !existing.files_exist(&seg_dir),
         };
         if needs_build {
             jobs.push(IndexJob {
@@ -108,12 +89,10 @@ pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec
         .iter()
         .filter(|seg| {
             let seg_dir = table_dir.join(&seg.id);
-            match seg.indexes.config_hash(SidecarKind::Range) {
+            match seg.indexes.range.as_ref() {
                 None => true,
-                Some(existing) if existing != config_hash => true,
-                Some(_) => columns
-                    .iter()
-                    .any(|column| !seg_dir.join(format!("range_{column}.idx")).exists()),
+                Some(existing) if existing.config_hash != config_hash => true,
+                Some(existing) => !existing.files_exist(&seg_dir),
             }
         })
         .map(|seg| IndexJob {

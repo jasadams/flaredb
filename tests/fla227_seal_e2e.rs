@@ -167,8 +167,15 @@ async fn assert_sealed_segments(fixture: &SealedFixture) {
     let indexes = indexes();
     for meta in &fixture.segments {
         let dir = fixture.data_dir.join("tables/events").join(&meta.id);
-        for file in ["startree.idx", "inverted.idx", "range_value.idx"] {
-            assert!(dir.join(file).exists(), "{} must have {file}", meta.id);
+        for state in [
+            meta.indexes.star_tree.as_ref(),
+            meta.indexes.inverted.as_ref(),
+            meta.indexes.range.as_ref(),
+        ] {
+            let state = state.expect("every configured index is recorded");
+            for file in &state.files {
+                assert!(dir.join(file).exists(), "{} must have {file}", meta.id);
+            }
         }
         assert_eq!(
             meta.indexes.config_hash(SidecarKind::StarTree),
@@ -369,12 +376,13 @@ async fn a_range_predicate_uses_the_range_index_the_seal_builds() {
     let fixture =
         build_sealed_fixture("events", None, schema(), segments(), range_only, None).await;
     for meta in &fixture.segments {
+        let range = meta.indexes.range.as_ref().expect("range state");
         assert!(
             fixture
                 .data_dir
                 .join("tables/events")
                 .join(&meta.id)
-                .join("range_value.idx")
+                .join(&range.files[0])
                 .exists()
         );
     }

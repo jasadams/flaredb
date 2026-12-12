@@ -16,12 +16,11 @@
 //! `displayable(plan).indent(true)` ([`common::render_plan`]).
 //!
 //! Run-specific text is normalised with the same insta filters the harness
-//! recorder uses ([`common::plan_snapshot_settings`]): the local scan-lease
-//! path of a Parquet file
-//! (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`)
-//! becomes `<SCAN_FILE>`, because its `generation` basename is a hash over
-//! source path + length + mtime + inode (`generation_identity` in
-//! `src/file_lifetime.rs`) and changes on every run and machine. Stable text
+//! recorder uses ([`common::plan_snapshot_settings`]): a local Parquet data
+//! file under the test warehouse
+//! (`{tmp}/data/warehouse/{catalog}/{table}/data/{write-id}-{count}.parquet`)
+//! becomes `<SCAN_FILE>`, because the temp directory and the Iceberg write id
+//! change on every run and machine. Stable text
 //! stays visible: the S3-backed segment path
 //! (`tables/{table}/{segment_id}/data.parquet`) is deterministic and
 //! snapshots verbatim, so a pruning change that scans the wrong segment
@@ -74,7 +73,7 @@ fn snapshot_plan(name: &str, text: &str) {
 }
 
 /// Guard for the baseline's core contract: the snapshot filters must erase
-/// ONLY the run-specific lease path, never an operator name, ordering, or
+/// ONLY the run-specific local warehouse path, never an operator name, ordering, or
 /// fetch/segment/aggregate count — a snapshot that lost one of those could
 /// not prove a plan change (FLA-194 done-when: "the snapshots must include
 /// the star-tree / `SegmentQuery` / `TopK` operators by name"). Stable paths
@@ -86,17 +85,16 @@ fn snapshot_plan(name: &str, text: &str) {
 /// harness recorder and this file share (FLA-201) — bound
 /// around an inline snapshot (FLA-194 round-2 finding 5: no direct
 /// `regex` dev-dependency; round-3 finding 4: the guard cannot drift from
-/// `snap`) — so the inline value IS the filtered plan: the lease path must
-/// be gone, every operator, ordering, and count must survive verbatim, and
-/// the stable S3-backed path must keep its segment identity.
+/// `snap`) — so the inline value IS the filtered plan: the local warehouse
+/// path must be gone, every operator, ordering, and count must survive
+/// verbatim, and the stable S3-backed path must keep its segment identity.
 #[test]
 fn snapshot_filters_preserve_operators_and_fetch_values() {
     let plan = "CooperativeExec\n\
   SegmentQueryExec: segments=2, group_by=[country], aggregates=1\n\
     SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3\n\
-      LeaseExec: files=2\n\
-        SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]\n\
-          DataSourceExec: file_groups={2 groups: [[/tmp/x/data/.flaredb-scan-leases/97468_5dbf094e-7f0f-4168-8b06-7300f22b6691/8048da2928066647bfc3848617cee5074208ae8afcd0ae66eb4c14798805128d.parquet], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, \
+      SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]\n\
+        DataSourceExec: file_groups={2 groups: [[var/folders/tmp/data/warehouse/flaredb/events/data/01M9N5965RPBF2ZM11145EAB4P-00000.parquet], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, \
 projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], \
 sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096";
 
@@ -107,7 +105,6 @@ sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, by
         CooperativeExec
         SegmentQueryExec: segments=2, group_by=[country], aggregates=1
         SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3
-        LeaseExec: files=2
         SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]
         DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096
         ");

@@ -27,9 +27,7 @@ use rust_olap::catalog::Catalog;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{
-    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
-};
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -256,28 +254,17 @@ async fn query_uses_star_tree_after_index_build() {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
         common::build_star_tree_for_sealed_segment(&catalog, &seg_dir, &config, None).await;
 
-        // Verify the index file was actually created.
-        assert!(
-            seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
-            "startree.idx should exist for segment {seg_id}"
-        );
-
-        // Update catalog with index metadata.
-        let config_hash = config.config_hash();
-        let idx_size = std::fs::metadata(seg_dir.join(STAR_TREE_INDEX_FILENAME))
+        // The helper records the generation it built.
+        let recorded = rust_olap::index_state::IndexRecord::read(&seg_dir)
             .unwrap()
-            .len();
-        let mut cat = catalog.write().unwrap();
-        cat.set_segment_index(
-            "cities",
-            seg_id,
-            rust_olap::index_state::SidecarKind::StarTree,
-            Some(rust_olap::index_state::IndexState::built_now(
-                config_hash,
-                Some(idx_size),
-            )),
-        )
-        .unwrap();
+            .expect("the build records its generation")
+            .indexes
+            .star_tree
+            .expect("star-tree state");
+        assert!(
+            seg_dir.join(&recorded.files[0]).exists(),
+            "the recorded star-tree file should exist for segment {seg_id}"
+        );
     }
 
     // Now query — the optimizer should detect the star-tree indexes and
@@ -377,8 +364,14 @@ async fn missing_index_file_falls_back_to_parquet() {
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
     common::build_star_tree_for_sealed_segment(&catalog, &seg1_dir, &config, None).await;
 
-    // Delete the index file — simulating corruption or manual deletion.
-    std::fs::remove_file(seg1_dir.join(STAR_TREE_INDEX_FILENAME)).unwrap();
+    // Delete the recorded index file — simulating corruption or manual deletion.
+    let recorded = rust_olap::index_state::IndexRecord::read(&seg1_dir)
+        .unwrap()
+        .expect("the build records its generation")
+        .indexes
+        .star_tree
+        .expect("star-tree state");
+    std::fs::remove_file(seg1_dir.join(&recorded.files[0])).unwrap();
 
     let ctx = create_session(&catalog, &data_dir);
 
@@ -518,9 +511,15 @@ async fn drop_config_falls_back_to_parquet_scan() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = None).unwrap();
     }
+    let recorded = rust_olap::index_state::IndexRecord::read(&seg1_dir)
+        .unwrap()
+        .expect("the build records its generation")
+        .indexes
+        .star_tree
+        .expect("star-tree state");
     assert!(
-        seg1_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
-        "index file should still exist on disk after config drop"
+        seg1_dir.join(&recorded.files[0]).exists(),
+        "the recorded index file should still exist on disk after config drop"
     );
 
     // Query should still work — falls back to Parquet.

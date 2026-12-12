@@ -117,7 +117,7 @@ async fn immutable_winner_survives_each_unpublished_upsert_fault_and_old_reader(
     }
 }
 
-/// A table configured with a range index gets `range_<column>.idx` and its
+/// A table configured with a range index gets `range_<column>.{generation}.idx` and its
 /// hash recorded at seal, built from the rows the seal commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_builds_the_range_index_the_table_configures() {
@@ -161,11 +161,16 @@ async fn flush_builds_the_range_index_the_table_configures() {
             .config_hash(crate::index_state::SidecarKind::Range),
         Some(crate::catalog::compute_range_index_hash(&columns).as_str())
     );
+    let range_state = segment
+        .indexes
+        .range
+        .as_ref()
+        .expect("the seal records the range index");
     let index = dir
         .path()
         .join("tables/ranged")
         .join(&segment.id)
-        .join("range_population.idx");
+        .join(&range_state.files[0]);
     assert!(index.exists(), "seal must build {}", index.display());
     drop(source);
 }

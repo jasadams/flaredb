@@ -375,4 +375,9 @@ pub fn sealed_parquet_segment_with(
         metadata.parquet_location.clone(),
         metadata.size_bytes,
     )
+    .with_index_catalog(
+        Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
+        "",
+        metadata.indexes.clone(),
+    )
 }

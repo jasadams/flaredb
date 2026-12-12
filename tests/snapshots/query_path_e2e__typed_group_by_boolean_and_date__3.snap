@@ -7,5 +7,4 @@ ProjectionExec: expr=[is_mobile@0 as is_mobile, count(Int64(1))@1 as count(*)]
   AggregateExec: mode=FinalPartitioned, gby=[is_mobile@0 as is_mobile], aggr=[count(Int64(1))]
     RepartitionExec: partitioning=Hash([is_mobile@0], 4), input_partitions=2
       AggregateExec: mode=Partial, gby=[is_mobile@0 as is_mobile], aggr=[count(Int64(1))]
-        LeaseExec: files=2
-          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[is_mobile], file_type=parquet
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[is_mobile], file_type=parquet

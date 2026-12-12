@@ -299,7 +299,7 @@ fn sealed_segment(
     star_tree_cache: Arc<StarTreeIndexCache>,
 ) -> ParquetSegment {
     let metadata = sealed_metadata(catalog, id);
-    let location = metadata.parquet_location;
+    let location = metadata.parquet_location.clone();
     let size = std::fs::metadata(&location).unwrap().len();
     ParquetSegment::with_index_cache_and_location(
         root.join("tables/events").join(id),
@@ -313,6 +313,11 @@ fn sealed_segment(
         None,
         location,
         size,
+    )
+    .with_index_catalog(
+        Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+        "events",
+        metadata.indexes,
     )
 }
 
@@ -494,21 +499,38 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
     writer.write(&original).unwrap();
     let bytes = writer.into_inner().unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
-    build_and_write(&directory, &[original], &["id".to_owned()]).unwrap();
+    let filename = rust_olap::index_state::SidecarKind::Inverted.file_name(None, 1);
+    build_and_write(&directory, &[original], &["id".to_owned()], &filename).unwrap();
+    let indexes = rust_olap::index_state::SegmentIndexes {
+        inverted: Some(rust_olap::index_state::IndexState::built_now(
+            "legacy".to_owned(),
+            None,
+            1,
+            vec![filename.clone()],
+        )),
+        ..Default::default()
+    };
     let inverted_cache = Arc::new(InvertedIndexCache::new(1 << 20));
-    let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
-        directory.clone(),
-        Arc::clone(&schema),
-        None,
-        None,
-        2,
-        Arc::new(StarTreeIndexCache::new(1 << 20)),
-        Some(Arc::clone(&inverted_cache)),
-        None,
-        None,
-        "s3://generation-test/original.parquet".to_owned(),
-        size,
-    ));
+    let segment = Arc::new(
+        ParquetSegment::with_index_cache_and_location(
+            directory.clone(),
+            Arc::clone(&schema),
+            None,
+            None,
+            2,
+            Arc::new(StarTreeIndexCache::new(1 << 20)),
+            Some(Arc::clone(&inverted_cache)),
+            None,
+            None,
+            "s3://generation-test/original.parquet".to_owned(),
+            size,
+        )
+        .with_index_catalog(
+            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            "",
+            indexes,
+        ),
+    );
     let store = InMemory::new();
     store
         .put(&ObjectPath::from("original.parquet"), bytes.into())
@@ -519,15 +541,14 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
         &url::Url::parse("s3://generation-test/").unwrap(),
         Arc::new(store),
     );
-    rust_olap::file_lifetime::with_local_mutation(|| {
-        std::fs::rename(&directory, directory.with_extension("old"))?;
-        std::fs::create_dir_all(&directory)?;
-        build_and_write(
-            &directory,
-            &[batch(vec![2, 1], vec![200, 100])],
-            &["id".to_owned()],
-        )
-    })
+    std::fs::rename(&directory, directory.with_extension("old")).unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    build_and_write(
+        &directory,
+        &[batch(vec![2, 1], vec![200, 100])],
+        &["id".to_owned()],
+        &filename,
+    )
     .unwrap();
     ctx.register_table("events", segment.scan_provider())
         .unwrap();
@@ -553,104 +574,6 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
         inverted_cache.entry_count(),
         0,
         "replacement index must never load into old generation"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn catalog_constructor_binds_bitmap_before_generation_publication_can_advance() {
-    use datafusion::catalog::SchemaProvider as _;
-    use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
-    use rust_olap::schema_provider::OlapSchema;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let catalog = Arc::new(RwLock::new(Catalog::new(root)));
-    let id = add_csv_segment(&catalog, root, "original", "id,v\na,10\nb,20\n").await;
-    let registry = new_bitmap_registry();
-    register_bitmap(&registry, "events", &id, std::iter::once(1).collect()).unwrap();
-    let storage = Arc::new(
-        OlapSchema::new(
-            Arc::clone(&catalog),
-            Arc::new(InvertedIndexCache::new(1 << 20)),
-            Arc::new(BloomFilterCache::new(1 << 20)),
-            None,
-            Arc::new(ParquetMetadataCache::new(16)),
-        )
-        .with_bitmap_registry(Arc::clone(&registry)),
-    );
-    let handle = tokio::runtime::Handle::current();
-    let old_provider = tokio::task::block_in_place(|| {
-        let paused_bitmap_lookup = registry.write().unwrap();
-        std::thread::scope(|scope| {
-            let storage = Arc::clone(&storage);
-            let constructor =
-                scope.spawn(move || handle.block_on(storage.table("events")).unwrap().unwrap());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if catalog.try_write().is_err() {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "constructor must retain catalog generation while bitmap lookup is paused"
-                );
-                std::thread::yield_now();
-            }
-            drop(paused_bitmap_lookup);
-            constructor.join().unwrap()
-        })
-    });
-    let data_file = std::path::PathBuf::from(sealed_data_file(&catalog, &id));
-    let schema = old_provider.schema();
-    let replacement = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(datafusion::arrow::array::StringArray::from(vec!["b"])),
-            Arc::new(Int64Array::from(vec![20])),
-        ],
-    )
-    .unwrap();
-    {
-        let mut catalog = catalog.write().unwrap();
-        rust_olap::file_lifetime::with_local_mutation(|| {
-            std::fs::rename(&data_file, data_file.with_extension("old"))?;
-            let file = data_file.clone();
-            let mut writer = ArrowWriter::try_new(std::fs::File::create(&file)?, schema, None)?;
-            writer.write(&replacement)?;
-            writer.close()?;
-            let mut metadata = catalog.get_table("events").unwrap().segments()[0].clone();
-            metadata.row_count = 1;
-            metadata.size_bytes = std::fs::metadata(file)?.len();
-            catalog.remove_segment("events", &id)?;
-            catalog.add_segment("events", metadata)?;
-            register_bitmap(&registry, "events", &id, std::iter::once(0).collect())
-        })
-        .unwrap();
-    }
-    let ctx = SessionContext::new();
-    ctx.register_table("old", old_provider).unwrap();
-    let error = ctx
-        .sql("SELECT v FROM old")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("generation changed"), "{error}");
-    ctx.register_table("fresh", storage.table("events").await.unwrap().unwrap())
-        .unwrap();
-    let rows = ctx
-        .sql("SELECT v FROM fresh")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert_eq!(
-        integer_result(&rows[0], 0),
-        20,
-        "refreshed generation pairs new row positions with its new bitmap"
     );
 }
 
@@ -709,10 +632,13 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         common::build_star_tree_for_sealed_segment(&catalog, &directory, &config, None).await;
         std::fs::remove_dir_all(retired).unwrap();
     } else {
-        std::fs::remove_file(
-            directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
-        )
-        .unwrap();
+        let recorded = rust_olap::index_state::IndexRecord::read(&directory)
+            .unwrap()
+            .expect("the build records its generation")
+            .indexes
+            .star_tree
+            .expect("star-tree state");
+        std::fs::remove_file(directory.join(&recorded.files[0])).unwrap();
     }
     assert!(!rust_olap::segment_query::Segment::index_storage_available(
         &guard, &request
@@ -776,8 +702,6 @@ struct RemoteIndexedFixture {
     registry: BitmapRegistry,
     segment_id: String,
     location: String,
-    retirement_key: String,
-    decoded: Arc<rust_olap::column_cache::DecodedColumnCache>,
 }
 
 async fn publish_remote_fixture(
@@ -833,8 +757,6 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         .unwrap();
     common::build_star_tree_for_sealed_segment(&catalog, &directory, &index, None).await;
     let (config, location, size) = publish_remote_fixture(&catalog, &id).await;
-    let authority = rust_olap::file_lifetime::remote_store_config_authority(&config).unwrap();
-    let retirement_key = rust_olap::file_lifetime::scoped_remote_key(&authority, &location);
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &id, (0u32..2).collect()).unwrap();
     let bitmap = get_bitmap(&registry, "events", &id).unwrap();
@@ -879,7 +801,12 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
             location.clone(),
             size,
         )
-        .with_object_store_config(config),
+        .with_object_store_config(config)
+        .with_index_catalog(
+            Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
+            "events",
+            sealed_metadata(&catalog, &id).indexes,
+        ),
     );
     ctx.register_table(
         "events",
@@ -896,69 +823,6 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         registry,
         segment_id: id,
         location,
-        retirement_key,
-        decoded,
-    }
-}
-
-async fn assert_native_remote_retirement(location: &str, expected: bool) {
-    let location = location.to_owned();
-    tokio::task::spawn_blocking(move || {
-        assert_eq!(
-            rust_olap::file_lifetime::try_retire_remote(&location).unwrap(),
-            expected
-        );
-        if expected {
-            rust_olap::file_lifetime::finish_remote_retirement(&location).unwrap();
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalidated_remote_plan_reads_the_admitted_object_before_retirement() {
-    use futures::TryStreamExt as _;
-
-    for cancel in [false, true] {
-        let fixture = remote_indexed_fixture().await;
-        // Publish the invalidation before planning: the captured generation
-        // cannot use the star-tree, so execution must scan the admitted remote
-        // object and the retirement accounting covers that read.
-        publish_invalidation(&fixture.registry, "events", &fixture.segment_id, [1]);
-        let plan = fixture
-            .ctx
-            .sql("SELECT SUM(v) FROM events")
-            .await
-            .unwrap()
-            .create_physical_plan()
-            .await
-            .unwrap();
-        assert_eq!(extract_query_path(&plan).path, QueryPath::SegmentQuery);
-        assert_eq!(extract_query_path(&plan).indexed_segments, 0);
-        assert_eq!(extract_query_path(&plan).scan_segments, 1);
-        assert_native_remote_retirement(&fixture.retirement_key, false).await;
-        let mut stream =
-            datafusion::physical_plan::execute_stream(Arc::clone(&plan), fixture.ctx.task_ctx())
-                .unwrap();
-        drop(plan);
-        assert_native_remote_retirement(&fixture.retirement_key, false).await;
-        if cancel {
-            drop(stream);
-        } else {
-            let batch = stream.try_next().await.unwrap().unwrap();
-            assert_eq!(integer_result(&batch, 0), 10);
-            assert_eq!(
-                fixture.decoded.stats().decoded_rows,
-                0,
-                "a validity row selection scans selectively instead of reusing complete cached columns"
-            );
-            assert!(stream.try_next().await.unwrap().is_none());
-            assert_native_remote_retirement(&fixture.retirement_key, true).await;
-            assert!(stream.try_next().await.unwrap().is_none());
-            continue;
-        }
-        assert_native_remote_retirement(&fixture.retirement_key, true).await;
     }
 }
 
@@ -1093,7 +957,6 @@ async fn dropping_active_native_aggregate_cancels_pending_remote_io_and_releases
             result = stream.try_next() => panic!("aggregate completed before the paused GET: {result:?}"),
         }
     }).await.expect("actual remote GET must begin");
-    assert_native_remote_retirement(&fixture.retirement_key, false).await;
     assert!(store.reads.load(Ordering::SeqCst) > 0);
     drop(stream);
     tokio::time::timeout(
@@ -1102,7 +965,6 @@ async fn dropping_active_native_aggregate_cancels_pending_remote_io_and_releases
     )
     .await
     .expect("dropping operator must drop the active storage future");
-    assert_native_remote_retirement(&fixture.retirement_key, true).await;
     let reads = store.reads.load(Ordering::SeqCst);
     store.release.notify_waiters();
     tokio::task::yield_now().await;
@@ -1226,11 +1088,9 @@ async fn admitted_mutable_and_sealed_snapshot_survives_completed_primary_key_rep
     let schema = ctx.table_provider("events").await.unwrap().schema();
     // Finish both storage operations before resuming the prepared query. These
     // are the native append and immutable invalidation operations used by ingestion.
-    rust_olap::file_lifetime::with_local_mutation(|| {
-        mutable.append(mutable_upsert_batch(Arc::clone(&schema), "key", 20), 2)?;
-        Ok(())
-    })
-    .unwrap();
+    mutable
+        .append(mutable_upsert_batch(Arc::clone(&schema), "key", 20), 2)
+        .unwrap();
     publish_invalidation(&registry, "events", &sealed_id, [0]);
     assert_eq!(mutable.num_rows(), 2);
     assert!(
