@@ -641,3 +641,57 @@ async fn a_slow_reader_past_the_deadline_gets_an_error_not_a_truncated_success()
         "a slow reader past the budget must report DEADLINE_EXCEEDED: {status:?}"
     );
 }
+
+/// A Flight runtime error whose text mentions the timeout keeps its own
+/// internal status and message; the producer outcome is typed, so no text
+/// matching can turn it into DEADLINE_EXCEEDED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flight_runtime_error_mentioning_the_timeout_keeps_its_status() {
+    let h = common::OptimizationTestHarness::builder()
+        .table("events", "id\n1\n")
+        .build()
+        .await;
+    let addr = start_flight_server(h.ctx.clone(), Duration::from_secs(30)).await;
+    let mut client = flight_client(addr).await;
+    let sql = "SELECT CAST(concat('query timed out ', CAST(id AS VARCHAR)) AS INT) FROM events";
+    let info = client
+        .execute(sql.to_owned(), None)
+        .await
+        .expect("planning succeeds; the error is at execution");
+    let mut flight = FlightServiceClient::new(flight_channel(addr).await);
+    let mut stream = flight
+        .do_get(flight_ticket(info))
+        .await
+        .expect("do_get")
+        .into_inner();
+
+    let mut error = None;
+    while let Some(item) = stream.next().await {
+        if let Err(status) = item {
+            error = Some(status);
+            break;
+        }
+    }
+    let status = error.expect("the runtime error must surface on the stream");
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "flight encoding error: External error: Arrow error: Cast error: \
+         Cannot cast string 'query timed out 1' to value of Int32 type"
+    );
+    assert_ne!(
+        status.code(),
+        tonic::Code::DeadlineExceeded,
+        "an execution error that merely mentions the timeout is not a deadline: {status:?}"
+    );
+    assert!(
+        status
+            .message()
+            .starts_with("flight encoding error: External error: "),
+        "keeps the base Flight error format: {status:?}"
+    );
+    assert!(
+        status.message().contains("query timed out"),
+        "keeps the user's error text: {status:?}"
+    );
+}
