@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use iceberg::Catalog as _;
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use rust_olap::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
 use rust_olap::committed_recovery::{
@@ -739,7 +741,7 @@ async fn a_record_for_another_file_is_reset_and_its_old_sidecars_retired() {
 }
 
 /// A table's identity is its Iceberg UUID, so it is the same after every restart:
-/// what pending DROPs, retirement records and owned scopes are keyed by stays valid.
+/// every local record keyed by it stays valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tables_id_is_its_iceberg_uuid_and_survives_restarts() {
     let sealed = seal().await;
@@ -777,7 +779,7 @@ async fn a_tables_id_is_its_iceberg_uuid_and_survives_restarts() {
 async fn a_startup_policy_that_differs_from_a_tables_properties_refuses_the_table() {
     let sealed = seal().await;
     let data_dir = sealed.data_dir();
-    let other = rust_olap::read_lifetime::ReaderPolicy::new("another".into(), 1000, 4000).unwrap();
+    let other = rust_olap::read_lifetime::ReaderPolicy::new("another".into(), 4000).unwrap();
     let sink = Arc::new(
         IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
             .await
@@ -798,6 +800,61 @@ async fn a_startup_policy_that_differs_from_a_tables_properties_refuses_the_tabl
         "{failures:?}"
     );
     assert!(catalog.read().unwrap().list_tables().is_empty());
+}
+
+/// FLA-241 removed the retirement hold from the reader-policy identity. Tables
+/// written by an older server advertise `reader-v1-<max>-<hold>`; the hold means
+/// nothing now, so the table still loads and serves after the upgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_with_the_legacy_reader_policy_identity_still_loads_and_serves() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+
+    // Rewrite both owned tables' identity exactly as the pre-FLA-241 server
+    // wrote it: the policy id carries the retirement hold, and the property that
+    // held it is still present.
+    let file_io =
+        iceberg::io::FileIOBuilder::new(Arc::new(iceberg::io::LocalFsStorageFactory)).build();
+    let catalog = rust_olap::iceberg_file_catalog::FileCatalog::open(
+        &data_dir.join("iceberg_catalog"),
+        data_dir
+            .join("warehouse")
+            .to_str()
+            .expect("utf8 warehouse path"),
+        file_io,
+    )
+    .expect("open the sealed file catalog");
+    let namespace = iceberg::NamespaceIdent::new("flaredb".to_owned());
+    for name in ["sales", "accounts"] {
+        let ident = iceberg::TableIdent::new(namespace.clone(), name.to_owned());
+        let table = catalog.load_table(&ident).await.unwrap();
+        let transaction = Transaction::new(&table);
+        let transaction = transaction
+            .update_table_properties()
+            .set(
+                "flaredb.reader-lifetime.policy-id".to_owned(),
+                "reader-v1-30000-3600000".to_owned(),
+            )
+            .set(
+                "flaredb.reader-lifetime.retirement-hold-ms".to_owned(),
+                "3600000".to_owned(),
+            )
+            .apply(transaction)
+            .unwrap();
+        transaction.commit(&catalog).await.unwrap();
+    }
+    drop(catalog);
+
+    let restarted = restart(&data_dir).await;
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 0).await;
+    assert_eq!(
+        rows(
+            &harness,
+            "SELECT country, SUM(amount) FROM sales GROUP BY country ORDER BY country"
+        )
+        .await,
+        ["DE,70", "FR,50", "US,30"]
+    );
 }
 
 /// A segment whose `indexes.json` is gone has exactly its own indexes rebuilt at

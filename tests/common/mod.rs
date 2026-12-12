@@ -1181,10 +1181,8 @@ pub fn create_test_session_with_bitmaps(
 /// same one on its catalog, so every table of a harness that serves through the
 /// sink carries it.
 pub fn harness_reader_policy() -> rust_olap::read_lifetime::ReaderPolicy {
-    rust_olap::read_lifetime::ReaderPolicy::production_defaults(
-        "reader-v1-30000-3600000".to_owned(),
-    )
-    .expect("production reader policy")
+    rust_olap::read_lifetime::ReaderPolicy::production_defaults("reader-v1-30000".to_owned())
+        .expect("production reader policy")
 }
 
 /// An empty catalog under `data_dir`. A harness that serves through managed

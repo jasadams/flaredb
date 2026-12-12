@@ -92,39 +92,6 @@ pub fn file_catalog_sink_blocking() -> (tempfile::TempDir, Arc<crate::iceberg_si
     (dir, Arc::new(sink))
 }
 
-/// The owned retirement authority over a fresh [`file_catalog_sink`]: what a
-/// writer's native retirement authority consults for remote roots. Keep the
-/// returned [`tempfile::TempDir`] alive for the test.
-///
-/// # Panics
-/// If the sink cannot be opened.
-pub async fn owned_retirement_authority(
-    policy: &crate::read_lifetime::ReaderPolicy,
-) -> (
-    tempfile::TempDir,
-    Arc<dyn crate::reader_retirement::RetirementAuthority>,
-) {
-    let (dir, sink) = file_catalog_sink("flaredb").await;
-    let authority = Arc::new(crate::owned_retirement::OwnedRetirementAuthority {
-        sink: Arc::new(sink),
-        policy: policy.clone(),
-    });
-    (dir, authority)
-}
-
-/// [`owned_retirement_authority`] for a test that is not already async.
-///
-/// # Panics
-/// If the runtime or the sink cannot be created.
-pub fn owned_retirement_authority_blocking(
-    policy: &crate::read_lifetime::ReaderPolicy,
-) -> (
-    tempfile::TempDir,
-    Arc<dyn crate::reader_retirement::RetirementAuthority>,
-) {
-    block_on_new_thread(owned_retirement_authority(policy))
-}
-
 /// Drive `future` on its own thread and runtime, so a test that is already
 /// inside a Tokio runtime can still build its fixtures synchronously.
 fn block_on_new_thread<T: Send>(future: impl std::future::Future<Output = T> + Send) -> T {

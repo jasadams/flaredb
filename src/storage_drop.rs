@@ -95,6 +95,38 @@ pub struct DropRegistries<'a> {
     pub health: &'a crate::health::HealthRegistry,
 }
 
+/// Remove the local directories older writers left behind and nothing reads any
+/// more, after the catalog has been rebuilt from Iceberg:
+///
+/// - `reader-retirement/`: table directories renamed there by the pre-FLA-240
+///   DROP, which no collector ever emptied.
+/// - `reader-pending-drops/`: descriptors of an in-flight DROP. FLA-240 no
+///   longer replays them, so a descriptor is only evidence that the DROP was
+///   never durable: the table is still in Iceberg and stays.
+///
+/// Missing directories are fine (a fresh data directory, or a second start).
+///
+/// # Errors
+/// A directory exists and cannot be removed.
+pub fn delete_legacy_retirement_dirs(data_dir: &Path) -> Result<()> {
+    for name in ["reader-retirement", "reader-pending-drops"] {
+        let path = data_dir.join(name);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => tracing::info!(
+                directory = %path.display(),
+                "removed unused local retirement state"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("remove unused local directory '{}'", path.display())
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Drop `name`: remove it from memory, drop its Iceberg table, then delete its
 /// local directory. Returns the dropped table's segment locations so the caller
 /// can invalidate caches that key on them.
@@ -243,5 +275,33 @@ async fn remove_local_directory(source: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error)
             .with_context(|| format!("delete local table directory '{}'", source.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_removes_legacy_retirement_directories_and_is_idempotent() {
+        let data_dir = tempfile::tempdir().expect("temp dir");
+        let retired = data_dir
+            .path()
+            .join("reader-retirement/data/events/segment");
+        std::fs::create_dir_all(&retired).expect("archived table directory");
+        std::fs::write(retired.join("data.parquet"), b"archived").expect("archived file");
+        let pending = data_dir.path().join("reader-pending-drops");
+        std::fs::create_dir_all(&pending).expect("pending-drop directory");
+        std::fs::write(pending.join("events.json"), b"{}").expect("pending descriptor");
+        let live = data_dir.path().join("tables/events/events__p0__o1");
+        std::fs::create_dir_all(&live).expect("current table directory");
+
+        delete_legacy_retirement_dirs(data_dir.path()).expect("delete legacy state");
+
+        assert!(!data_dir.path().join("reader-retirement").exists());
+        assert!(!data_dir.path().join("reader-pending-drops").exists());
+        assert!(live.is_dir(), "a current table's local state is untouched");
+
+        delete_legacy_retirement_dirs(data_dir.path()).expect("a second start finds nothing");
     }
 }

@@ -273,14 +273,16 @@ configuration, segments and resume offsets come from Iceberg at start; `DROP TAB
 once the Iceberg table is dropped, then deletes the table's local directory. Startup deletes
 local table directories Iceberg does not hold, and directories whose `indexes.json` records name
 a different Iceberg UUID than the current table of that name; this finishes a DROP that crashed
-between those two steps.
+between those two steps. Startup also deletes the local `reader-retirement/` and
+`reader-pending-drops/` directories left by older writers, which nothing reads any more.
 
-File lifetime for readers is a separate layer: query leases hold hardlinked generations of
-local files (`src/file_lifetime.rs`), and an owned retirement journal gates deletion
-(`src/reader_retirement.rs`, `owned_retirement.rs`, `owned_recovery.rs`). Read deadlines come
-from `src/read_lifetime.rs` and `src/managed_query.rs`. This is the "October machinery"
-[Phase 3](plans/2026-12-05-back-to-basics-design.md#phase-3-replace-the-october-machinery)
-replaces with DataFusion cancellation and Iceberg snapshot pinning.
+File lifetime for readers is still a separate layer: query leases hold hardlinked generations
+of local files (`src/file_lifetime.rs`), and read deadlines come from `src/read_lifetime.rs`
+and `src/managed_query.rs`. The retirement journal and FlareDB's own exact-id snapshot expiry
+are gone ([Phase 3](plans/2026-12-05-back-to-basics-design.md#phase-3-replace-the-october-machinery));
+FLA-242 and FLA-243 replace the leases and deadlines with DataFusion cancellation and Iceberg
+snapshot pinning. Nothing in production expires an Iceberg snapshot or deletes a committed
+data file: snapshot expiry and physical cleanup on Iceberg's model are Phase 5.
 
 ## 9. Upsert validity
 
@@ -342,7 +344,7 @@ The read replica was removed in Phase 2 (FLA-225) and is to be restored after Ph
   [`TESTING.md`](TESTING.md). The Iceberg end-to-end tests over the writer's file catalog (local or in-memory `s3://`
   warehouse) run by default, including a restart. Only tests that need a real external
   service are `#[ignore]`d: a foreign REST catalog with MinIO (`iceberg_attach_e2e`,
-  `iceberg_startree_e2e`), MinIO with a shared REST catalog (`reader_lifetime_e2e`), real MinIO (`s3_upsert_concurrent_e2e`),
+  `iceberg_startree_e2e`), real MinIO (`s3_upsert_concurrent_e2e`),
   a Kafka broker (`src/recovery_acceptance.rs`, `src/ingestion/`), and one case blocked
   upstream (`startree_refuses_deletion_vector_table`).
 - `tests/query_path_e2e.rs` (index use), `tests/plan_baseline.rs` and `tests/snapshots/`

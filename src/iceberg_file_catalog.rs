@@ -665,13 +665,12 @@ impl Catalog for FileCatalog {
 mod tests {
     use std::sync::Arc;
 
+    use async_trait::async_trait;
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use datafusion::arrow::record_batch::RecordBatch;
     use iceberg::io::{FileIOBuilder, LocalFsStorageFactory};
-    use iceberg::spec::{
-        NestedField, PrimitiveType, Schema, SnapshotReference, SnapshotRetention, Type,
-    };
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use tempfile::TempDir;
 
@@ -699,6 +698,118 @@ mod tests {
             warehouse_of(dir),
             local_file_io(),
         )
+    }
+
+    /// The real file catalog with two test seams: `load_table` returns `base`
+    /// (the view a transaction was built from) and `update_table` captures the
+    /// commit a transaction would send instead of applying it. Everything else
+    /// delegates, so the commit is exactly what the normal path produces.
+    #[derive(Debug)]
+    struct CapturingCatalog {
+        inner: FileCatalog,
+        base: Table,
+        captured: std::sync::Mutex<Option<TableCommit>>,
+    }
+
+    impl CapturingCatalog {
+        fn new(inner: FileCatalog, base: Table) -> Self {
+            Self {
+                inner,
+                base,
+                captured: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn take(&self) -> Option<TableCommit> {
+            self.captured.lock().expect("captured commit").take()
+        }
+
+        fn inner(&self) -> &FileCatalog {
+            &self.inner
+        }
+    }
+
+    #[async_trait]
+    impl Catalog for CapturingCatalog {
+        async fn list_namespaces(
+            &self,
+            parent: Option<&NamespaceIdent>,
+        ) -> Result<Vec<NamespaceIdent>> {
+            self.inner.list_namespaces(parent).await
+        }
+
+        async fn create_namespace(
+            &self,
+            namespace: &NamespaceIdent,
+            properties: HashMap<String, String>,
+        ) -> Result<Namespace> {
+            self.inner.create_namespace(namespace, properties).await
+        }
+
+        async fn get_namespace(&self, namespace: &NamespaceIdent) -> Result<Namespace> {
+            self.inner.get_namespace(namespace).await
+        }
+
+        async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool> {
+            self.inner.namespace_exists(namespace).await
+        }
+
+        async fn update_namespace(
+            &self,
+            namespace: &NamespaceIdent,
+            properties: HashMap<String, String>,
+        ) -> Result<()> {
+            self.inner.update_namespace(namespace, properties).await
+        }
+
+        async fn drop_namespace(&self, namespace: &NamespaceIdent) -> Result<()> {
+            self.inner.drop_namespace(namespace).await
+        }
+
+        async fn list_tables(&self, namespace: &NamespaceIdent) -> Result<Vec<TableIdent>> {
+            self.inner.list_tables(namespace).await
+        }
+
+        async fn create_table(
+            &self,
+            namespace: &NamespaceIdent,
+            creation: TableCreation,
+        ) -> Result<Table> {
+            self.inner.create_table(namespace, creation).await
+        }
+
+        async fn load_table(&self, _table: &TableIdent) -> Result<Table> {
+            Ok(self.base.clone())
+        }
+
+        async fn drop_table(&self, table: &TableIdent) -> Result<()> {
+            self.inner.drop_table(table).await
+        }
+
+        async fn purge_table(&self, table: &TableIdent) -> Result<()> {
+            self.inner.purge_table(table).await
+        }
+
+        async fn table_exists(&self, table: &TableIdent) -> Result<bool> {
+            self.inner.table_exists(table).await
+        }
+
+        async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> Result<()> {
+            self.inner.rename_table(src, dest).await
+        }
+
+        async fn register_table(
+            &self,
+            table: &TableIdent,
+            metadata_location: String,
+        ) -> Result<Table> {
+            self.inner.register_table(table, metadata_location).await
+        }
+
+        async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+            *self.captured.lock().expect("captured commit") = Some(commit);
+            Ok(self.base.clone())
+        }
     }
 
     fn creation(name: &str, properties: &[(&str, &str)]) -> TableCreation {
@@ -886,15 +997,6 @@ mod tests {
             .unwrap()
     }
 
-    fn branch_commit(table: &Table, name: &str, snapshot_id: i64) -> TableCommit {
-        TableCommit::set_snapshot_reference(
-            table,
-            name.to_owned(),
-            SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None)),
-        )
-        .unwrap()
-    }
-
     #[tokio::test]
     async fn a_commit_built_from_a_stale_table_is_rejected() {
         let dir = TempDir::new().unwrap();
@@ -908,14 +1010,27 @@ mod tests {
         let second = current.metadata().current_snapshot_id().unwrap();
         assert_ne!(first, second);
 
-        // Built from the table before the second append: its requirement
-        // ("main" is still the first snapshot") fails against the current pointer.
-        let error = catalog
-            .update_table(branch_commit(&stale, "main", first))
-            .await
-            .unwrap_err();
+        // The transaction is built over the stale view, so its requirement is
+        // "main is still the first snapshot"; the capture is the exact commit the
+        // normal transaction path would send to the catalog.
+        let capturing = CapturingCatalog::new(catalog, stale.clone());
+        let transaction = Transaction::new(&stale);
+        let transaction = transaction
+            .fast_append()
+            .set_snapshot_properties(HashMap::from([("seg".to_owned(), "2".to_owned())]))
+            .apply(transaction)
+            .unwrap();
+        transaction.commit(&capturing).await.unwrap();
+        let commit = capturing.take().expect("transaction commit");
+
+        // Against the current pointer that requirement fails.
+        let error = capturing.inner().update_table(commit).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::CatalogCommitConflicts, "{error}");
-        let reloaded = catalog.load_table(stale.identifier()).await.unwrap();
+        let reloaded = capturing
+            .inner()
+            .load_table(stale.identifier())
+            .await
+            .unwrap();
         assert_eq!(reloaded.metadata().current_snapshot_id(), Some(second));
     }
 
@@ -932,15 +1047,23 @@ mod tests {
             let snapshot = table.metadata().current_snapshot_id().unwrap();
             let before = table.metadata_location().unwrap().to_owned();
 
+            // Capture what the normal transaction path would commit.
+            let capturing = CapturingCatalog::new(catalog, table.clone());
+            let transaction = Transaction::new(&table);
+            let transaction = transaction
+                .fast_append()
+                .set_snapshot_properties(HashMap::from([("seg".to_owned(), "2".to_owned())]))
+                .apply(transaction)
+                .unwrap();
+            transaction.commit(&capturing).await.unwrap();
+            let commit = capturing.take().expect("transaction commit");
+
             // Drive the first half of update_table only: the new metadata file is
             // written, the pointer is not swapped.
-            let staged = catalog
-                .stage_commit(branch_commit(&table, "crashed", snapshot))
-                .await
-                .unwrap();
+            let staged = capturing.inner().stage_commit(commit).await.unwrap();
             let staged_location = staged.metadata_location().unwrap().to_owned();
             assert_ne!(staged_location, before);
-            assert!(staged.metadata().snapshot_for_ref("crashed").is_some());
+            assert_ne!(staged.metadata().current_snapshot_id(), Some(snapshot));
             (before, snapshot, staged_location)
         };
         assert!(
@@ -952,7 +1075,6 @@ mod tests {
         let table = reopened.load_table(&ident).await.unwrap();
         assert_eq!(table.metadata_location().unwrap(), before);
         assert_eq!(table.metadata().current_snapshot_id(), Some(snapshot));
-        assert!(table.metadata().snapshot_for_ref("crashed").is_none());
     }
 
     #[tokio::test]

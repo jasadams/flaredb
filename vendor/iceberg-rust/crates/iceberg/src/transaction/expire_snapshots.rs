@@ -55,7 +55,6 @@ pub struct ExpireSnapshotsAction {
     explicit_ids_to_remove: Vec<i64>,
     older_than_ms: Option<i64>,
     retain_last: Option<usize>,
-    exact_ids_only: bool,
 }
 
 impl ExpireSnapshotsAction {
@@ -64,7 +63,6 @@ impl ExpireSnapshotsAction {
             explicit_ids_to_remove: vec![],
             older_than_ms: None,
             retain_last: None,
-            exact_ids_only: false,
         }
     }
 
@@ -79,14 +77,6 @@ impl ExpireSnapshotsAction {
     /// An id that is still referenced by a branch or tag cannot be expired and causes commits to fail.
     pub fn expire_snapshot_ids(mut self, snapshot_ids: impl IntoIterator<Item = i64>) -> Self {
         self.explicit_ids_to_remove.extend(snapshot_ids);
-        self
-    }
-
-    /// Remove only these explicitly selected snapshots, preserving every reference and
-    /// ignoring automatic age selection. Physical object deletion remains external.
-    pub fn expire_exact_snapshot_ids(mut self, snapshot_ids: impl IntoIterator<Item = i64>) -> Self {
-        self.explicit_ids_to_remove.extend(snapshot_ids);
-        self.exact_ids_only = true;
         self
     }
 
@@ -117,20 +107,6 @@ impl ExpireSnapshotsAction {
         }
 
         let metadata = table.metadata();
-        if self.exact_ids_only {
-            let mut ids_to_remove = Vec::new();
-            for &id in &self.explicit_ids_to_remove {
-                if metadata.current_snapshot_id() == Some(id)
-                    || metadata.refs.values().any(|reference| reference.snapshot_id == id)
-                {
-                    return Err(Self::reference_error(metadata, id));
-                }
-                if metadata.snapshot_by_id(id).is_some() && !ids_to_remove.contains(&id) {
-                    ids_to_remove.push(id);
-                }
-            }
-            return Ok(ExpirePlan { ids_to_remove, refs_to_remove: Vec::new() });
-        }
         let now = Utc::now().timestamp_millis();
         // When a knob is not set explicitly, fall back to the table's `history.expire.*` properties,
         // matching Java `RemoveSnapshots`' constructor. With the default `max-snapshot-age-ms` (5
@@ -376,17 +352,15 @@ impl TransactionAction for ExpireSnapshotsAction {
 
         // The ref assertion closes the race where a concurrent writer advances `main` between
         // selection and commit, which could orphan a snapshot whose parent we are about to remove.
-        let mut requirements = vec![
-            TableRequirement::UuidMatch { uuid: metadata.uuid() },
-            TableRequirement::RefSnapshotIdMatch {
-                r#ref: MAIN_BRANCH.to_string(), snapshot_id: metadata.current_snapshot_id(),
+        Ok(ActionCommit::new(updates, vec![
+            TableRequirement::UuidMatch {
+                uuid: metadata.uuid(),
             },
-        ];
-        if self.exact_ids_only {
-            requirements.extend(metadata.refs.iter().filter(|(name, _)| name.as_str() != MAIN_BRANCH).map(|(name, reference)| TableRequirement::RefSnapshotIdMatch { r#ref: name.clone(), snapshot_id: Some(reference.snapshot_id) }));
-        }
-        Ok(ActionCommit::new(updates, requirements))
-
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: metadata.current_snapshot_id(),
+            },
+        ]))
     }
 }
 

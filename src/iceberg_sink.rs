@@ -390,7 +390,6 @@ pub struct IcebergSink {
     namespace: NamespaceIdent,
     reader_policy: crate::read_lifetime::ReaderPolicy,
     maintenance: Arc<tokio::sync::Mutex<()>>,
-    metadata_file_io: std::sync::Mutex<Option<iceberg::io::FileIO>>,
     closed_generations: std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
 
@@ -432,16 +431,9 @@ impl IcebergSink {
             catalog: Arc::new(catalog),
             namespace: NamespaceIdent::new(config.namespace.clone()),
             maintenance: Arc::new(tokio::sync::Mutex::new(())),
-            metadata_file_io: std::sync::Mutex::new(Some(
-                iceberg::io::FileIOBuilder::new(Arc::new(OpenDalStorageFactory::S3 {
-                    customized_credential_load: None,
-                }))
-                .with_props(file_io_props_from_object_store(&config.object_store))
-                .build(),
-            )),
             closed_generations: std::sync::Mutex::new(HashMap::new()),
             reader_policy: crate::read_lifetime::ReaderPolicy::production_defaults(
-                "reader-v1-30000-3600000".to_owned(),
+                "reader-v1-30000".to_owned(),
             )?,
         })
     }
@@ -454,13 +446,11 @@ impl IcebergSink {
             catalog,
             namespace: NamespaceIdent::new(namespace.to_owned()),
             maintenance: Arc::new(tokio::sync::Mutex::new(())),
-            metadata_file_io: std::sync::Mutex::new(None),
             closed_generations: std::sync::Mutex::new(HashMap::new()),
             reader_policy: crate::read_lifetime::ReaderPolicy {
                 version: 1,
-                policy_id: "reader-v1-30000-3600000".to_owned(),
+                policy_id: "reader-v1-30000".to_owned(),
                 max_query_ms: 30_000,
-                retirement_hold_ms: 3_600_000,
             },
         }
     }
@@ -479,11 +469,8 @@ impl IcebergSink {
         file_io: iceberg::io::FileIO,
         namespace: &str,
     ) -> Result<Self> {
-        let catalog = crate::iceberg_file_catalog::FileCatalog::open(
-            catalog_dir,
-            warehouse,
-            file_io.clone(),
-        )?;
+        let catalog =
+            crate::iceberg_file_catalog::FileCatalog::open(catalog_dir, warehouse, file_io)?;
         let namespace_ident = NamespaceIdent::new(namespace.to_owned());
         if !catalog
             .namespace_exists(&namespace_ident)
@@ -495,13 +482,7 @@ impl IcebergSink {
                 .await
                 .with_context(|| format!("create file catalog namespace '{namespace}'"))?;
         }
-        let sink = Self::with_catalog(Arc::new(catalog), namespace);
-        *sink
-            .metadata_file_io
-            .lock()
-            .map_err(|error| anyhow::anyhow!("owned metadata IO poisoned: {error}"))? =
-            Some(file_io);
-        Ok(sink)
+        Ok(Self::with_catalog(Arc::new(catalog), namespace))
     }
 
     /// Open the writer's default sink: a file catalog under
@@ -606,52 +587,6 @@ impl IcebergSink {
         policy.validate()?;
         self.reader_policy = policy;
         Ok(self)
-    }
-
-    /// Publish only gate-eligible snapshot removals. The caller holds maintenance
-    /// through this commit, fresh reachability checks and physical collection.
-    pub(crate) async fn expire_owned_snapshot_ids(
-        &self,
-        table: &Table,
-        ids: &[i64],
-    ) -> Result<Table> {
-        use iceberg::transaction::ApplyTransactionAction as _;
-        let advertised =
-            crate::read_lifetime::ReaderPolicy::from_properties(table.metadata().properties())?;
-        anyhow::ensure!(
-            advertised == self.reader_policy,
-            "snapshot expiration reader policy mismatch"
-        );
-        let transaction = iceberg::transaction::Transaction::new(table);
-        let transaction = transaction
-            .expire_snapshots()
-            .expire_exact_snapshot_ids(ids.iter().copied())
-            .apply(transaction)?;
-        transaction
-            .commit(self.catalog.as_ref())
-            .await
-            .context("publish gate-eligible snapshot expiration")
-    }
-
-    /// Publish a branch/tag reference under the same owner gate as expiration.
-    pub async fn set_owned_snapshot_reference(
-        &self,
-        table: &str,
-        name: String,
-        reference: iceberg::spec::SnapshotReference,
-    ) -> Result<Table> {
-        let _maintenance = self.maintenance.lock().await;
-        let loaded = self.load_owned_table(table).await?;
-        anyhow::ensure!(
-            crate::read_lifetime::ReaderPolicy::from_properties(loaded.metadata().properties())?
-                == self.reader_policy,
-            "owned reference reader policy mismatch"
-        );
-        let commit = iceberg::TableCommit::set_snapshot_reference(&loaded, name, reference)?;
-        self.catalog
-            .update_table(commit)
-            .await
-            .context("publish owned snapshot reference")
     }
 
     /// DROP publication; caller owns the complete storage transaction gate.
@@ -1198,35 +1133,10 @@ impl IcebergSink {
     }
 
     pub async fn load_owned_table(&self, table: &str) -> Result<Table> {
-        let loaded = self
-            .catalog
+        self.catalog
             .load_table(&self.table_ident(table))
             .await
-            .with_context(|| format!("load authoritative owned table '{table}'"))?;
-        *self
-            .metadata_file_io
-            .lock()
-            .map_err(|error| anyhow::anyhow!("owned metadata IO poisoned: {error}"))? =
-            Some(loaded.file_io().clone());
-        Ok(loaded)
-    }
-
-    /// Reopen an immutable recorded authority after current was removed. Storage
-    /// credentials stay on the live sink, never in durable retirement records.
-    pub async fn load_owned_metadata(&self, name: &str, metadata_location: &str) -> Result<Table> {
-        let file_io = self
-            .metadata_file_io
-            .lock()
-            .map_err(|error| anyhow::anyhow!("owned metadata IO poisoned: {error}"))?
-            .clone()
-            .context("owned immutable recovery requires configured metadata FileIO")?;
-        Ok(iceberg::table::StaticTable::from_metadata_file(
-            metadata_location,
-            self.table_ident(name),
-            file_io,
-        )
-        .await?
-        .into_table())
+            .with_context(|| format!("load authoritative owned table '{table}'"))
     }
 
     pub async fn committed_data_files_from(
