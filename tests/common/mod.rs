@@ -2974,10 +2974,9 @@ mod comparison_rendering_tests {
 
 /// An `ObjectStore` wrapper that records what a test's reads actually issue.
 ///
-/// Four suites had their own copy of this wrapper (decoded-column cache, managed
-/// point-filter pushdown, native cached lifetime, and the FLA-198 bloom
-/// measurement), each recording a slightly different subset. This one covers all
-/// of them:
+/// Four suites had their own copy of this wrapper (decoded-column cache, point
+/// filter pushdown, native scan cache, and the FLA-198 bloom measurement), each
+/// recording a slightly different subset. This one covers all of them:
 ///
 /// - [`Self::reads`] / [`Self::heads`]: monotonic counters, for "this warm query
 ///   must read zero Parquet bytes" style assertions.

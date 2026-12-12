@@ -262,3 +262,101 @@ async fn aggregate_aliases_read_the_capture_taken_at_resolution() {
         "a statement planned after the seal sees 4 rows per side"
     );
 }
+
+/// The capture and the live catalog settings must be the same table
+/// generation. A DROP + CREATE between resolution and physical planning is an
+/// error, not a mix of two generations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
+    let tmp = tempfile::TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = common::new_harness_catalog(&data_dir);
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    sink.create_table(
+        &catalog,
+        "events",
+        &schema(),
+        rust_olap::table_settings::TableSettings {
+            upsert: Some(rust_olap::upsert::UpsertConfig {
+                mode: rust_olap::upsert::UpsertMode::Full,
+                primary_key_columns: vec!["id".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create table");
+    let sealed = common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        schema(),
+        vec![batch(&[1])],
+        0,
+        0,
+    )
+    .await;
+    catalog
+        .write()
+        .expect("catalog")
+        .add_segment("events", sealed.clone())
+        .expect("add segment");
+    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    rust_olap::bitmap_registry::register_bitmap(
+        &bitmaps,
+        "events",
+        &sealed.id,
+        roaring::RoaringBitmap::from_iter([0]),
+    )
+    .expect("validity");
+    let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
+        &catalog,
+        &data_dir,
+        None,
+        None,
+        None,
+        Arc::clone(&sink),
+        bitmaps,
+    );
+
+    // Resolution captures the original table generation.
+    let dataframe = ctx
+        .sql("SELECT id, COUNT(*) FROM events GROUP BY id")
+        .await
+        .expect("logical plan");
+    catalog
+        .write()
+        .expect("catalog")
+        .drop_table("events")
+        .expect("drop table");
+    catalog
+        .write()
+        .expect("catalog")
+        .create_table_with_settings(
+            "events",
+            &schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(rust_olap::upsert::UpsertConfig {
+                    mode: rust_olap::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("recreate table");
+
+    let error = dataframe
+        .create_physical_plan()
+        .await
+        .expect_err("a recreated table must fail physical planning");
+    assert!(
+        error
+            .to_string()
+            .contains("native table generation changed"),
+        "names the generation change, got: {error}"
+    );
+}
