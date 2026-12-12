@@ -72,26 +72,43 @@ impl ActiveIngestion {
     /// Abort every partition task for a DROP and wait, without a deadline, for
     /// each to finish. Unsaved input belongs to the table being dropped; a seal
     /// already inside an Iceberg commit finishes that commit first.
-    pub async fn stop_for_drop(&mut self) {
-        // Set the abort before the shutdown flag, so a partition that notices
-        // the shutdown skips its final drain instead of sealing once more.
-        let initial = self.source.tasks().unwrap_or_default();
-        for task in &initial {
-            task.abort();
+    pub async fn stop_for_drop(&mut self) -> anyhow::Result<()> {
+        // Abort what can be listed before the shutdown flag, then let
+        // `release_source` stop the watcher, release pending partitions and
+        // collect watcher/release causes. A task-list failure is a real stop
+        // failure: it fails the DROP before the Iceberg drop and is reported
+        // alongside the other causes.
+        let initial = self.source.tasks();
+        if let Ok(tasks) = &initial {
+            for task in tasks {
+                task.abort();
+            }
         }
-        self.source.request_shutdown();
-        if let Some(watcher) = self.watcher.take() {
-            // A panicked watcher has ended; there is nothing left to join.
-            let _ = watcher.await;
-        }
-        let _ = self.source.release_pending();
-        let tasks = self.source.tasks().unwrap_or_default();
+        let (tasks, source_error) = self.release_source().await;
         for task in &tasks {
             task.abort();
         }
         for task in &tasks {
             task.abort_and_wait().await;
         }
+        // A task-list error leaves only the initial list; any task the second
+        // read did not return is still aborted and awaited here.
+        if let Ok(initial) = &initial {
+            for task in initial {
+                if !tasks.iter().any(|listed| Arc::ptr_eq(listed, task)) {
+                    task.abort_and_wait().await;
+                }
+            }
+        }
+        let mut causes = source_error.map(|error| format!("{error:#}"));
+        if let Err(error) = initial {
+            let cause = format!("listing ingestion tasks: {error:#}");
+            causes = Some(match causes {
+                Some(existing) => format!("{existing}; {cause}"),
+                None => cause,
+            });
+        }
+        causes.map_or_else(|| Ok(()), |causes| Err(anyhow::anyhow!(causes)))
     }
 
     /// Ask the source and its watcher to stop, release partitions that never
@@ -122,14 +139,19 @@ impl ActiveIngestion {
         if let Some(error) = pending_error {
             causes.push(format!("releasing pending partitions: {error:#}"));
         }
-        let error = if causes.is_empty() {
-            None
-        } else {
-            Some(anyhow::anyhow!(causes.join("; ")))
-        };
         match tasks {
-            Ok(tasks) => (tasks, error),
-            Err(error) => (Vec::new(), Some(error)),
+            Ok(tasks) => {
+                let error = if causes.is_empty() {
+                    None
+                } else {
+                    Some(anyhow::anyhow!(causes.join("; ")))
+                };
+                (tasks, error)
+            }
+            Err(tasks_error) => {
+                causes.push(format!("listing ingestion tasks: {tasks_error:#}"));
+                (Vec::new(), Some(anyhow::anyhow!(causes.join("; "))))
+            }
         }
     }
 }
@@ -579,7 +601,7 @@ pub async fn drop_table_command(
         .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
         .get(table_name)
         .cloned();
-    stop_ingestion_for_drop(table_name, repl_state).await;
+    stop_ingestion_for_drop(table_name, repl_state).await?;
     // An ingestion-registered provider (OlapSchema override) must not keep the
     // dropped table planable after its catalog entry is gone. Keep it so a
     // refused DROP can put it back.
@@ -677,7 +699,8 @@ async fn restore_after_refused_drop(
             restore.table_name,
             restore.refusal
         );
-        let record = record_unavailable(repl_state, restore.table_name, &error);
+        let record =
+            crate::recovery::record_unavailable_table(repl_state, restore.table_name, &error);
         return match record {
             Ok(()) => Err(failure),
             Err(record_error) => Err(anyhow::anyhow!(
@@ -803,17 +826,6 @@ async fn restart_refused_drop(
     }
 }
 
-/// Mark a table whose rebuilt state could not be read `Unavailable` and record
-/// the cause, as startup does for a failed committed recovery.
-fn record_unavailable(
-    repl_state: &ReplState,
-    table_name: &str,
-    error: &anyhow::Error,
-) -> Result<()> {
-    rust_olap::health::mark_unavailable(&repl_state.recovery, table_name, &format!("{error:#}"))?;
-    crate::recovery::record_ingestion_failure(&repl_state.health_registry, table_name, error)
-}
-
 /// Stop a failed restart's new source completely (its tasks are aborted and
 /// awaited) and remove its session, provider and mutable-segment registrations.
 async fn undo_started_source(
@@ -822,8 +834,10 @@ async fn undo_started_source(
     repl_state: &mut ReplState,
 ) -> Result<()> {
     let mut failures = Vec::new();
-    if let Some(mut active) = repl_state.active_ingestions.remove(table_name) {
-        active.stop_for_drop().await;
+    if let Some(mut active) = repl_state.active_ingestions.remove(table_name)
+        && let Err(error) = active.stop_for_drop().await
+    {
+        failures.push(format!("stopping the restarted source: {error:#}"));
     }
     if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
         failures.push(format!("session deregistration: {error}"));
@@ -916,17 +930,27 @@ fn restore_captured_provider(
 /// and awaited with no deadline; a task that ended with an error has still
 /// ended, which is all the DROP needs. The Iceberg ingestion configuration is
 /// not rewritten: the table is about to be dropped.
-async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) {
+async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) -> Result<()> {
     let Some(mut active) = repl_state.active_ingestions.remove(table_name) else {
-        return;
+        return Ok(());
     };
-    // Every task is aborted and awaited; a task that ended with an error has
-    // still ended, which is all the DROP needs.
-    active.stop_for_drop().await;
-    if repl_state.active_ingestions.is_empty()
-        && let Some(runtime) = repl_state.ingestion_runtime.take()
-    {
-        let _ = runtime.shutdown().await;
+    let stopped = active.stop_for_drop().await;
+    let runtime = if repl_state.active_ingestions.is_empty() {
+        repl_state.ingestion_runtime.take()
+    } else {
+        None
+    };
+    let runtime_error = match runtime {
+        Some(runtime) => runtime.shutdown().await.err(),
+        None => None,
+    };
+    match (stopped, runtime_error) {
+        (Ok(()), None) => Ok(()),
+        (Err(error), None) => Err(error),
+        (Ok(()), Some(error)) => Err(error).context("ingestion runtime shutdown failed"),
+        (Err(stop), Some(runtime)) => Err(anyhow::anyhow!(
+            "{stop:#}; ingestion runtime shutdown failed: {runtime:#}"
+        )),
     }
 }
 

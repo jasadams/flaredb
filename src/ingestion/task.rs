@@ -151,6 +151,10 @@ impl PersistenceBarrier {
 struct LoopContext {
     #[cfg(test)]
     persistence_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
+    /// Pause the next delivered record before its admission, so a test can set
+    /// another table's abort while this partition is inside the sweep.
+    #[cfg(test)]
+    admission_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
     #[cfg(test)]
     fail_point: AtomicU8,
     manual_flush_requested: Arc<AtomicU64>,
@@ -1036,6 +1040,18 @@ pub struct IngestionTask {
     abort: Arc<AtomicBool>,
 }
 
+/// What a failed admission asks the partition to do next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionOutcome {
+    /// Retry the same in-memory record now.
+    Retry,
+    /// Return to the dispatcher (the record is rewound) so aborted contexts can
+    /// be retired and their reservations released.
+    Defer,
+    /// This partition or table is stopped; do not retry.
+    Stopped,
+}
+
 impl IngestionTask {
     /// Create and start an ingestion task for a single Kafka partition.
     ///
@@ -1105,6 +1121,8 @@ impl IngestionTask {
         let ctx = LoopContext {
             #[cfg(test)]
             persistence_barrier: Mutex::new(None),
+            #[cfg(test)]
+            admission_barrier: Mutex::new(None),
             #[cfg(test)]
             fail_point: AtomicU8::new(0),
             manual_flush_requested: Arc::clone(&manual_flush_requested),
@@ -1276,6 +1294,11 @@ impl IngestionTask {
                 )
                 .await;
             }
+            for (index, ctx) in contexts.iter().enumerate() {
+                if ctx.abort.load(Ordering::Acquire) {
+                    stopped[index] = true;
+                }
+            }
             release_stopped_sources(&contexts, &stopped, &mut queues, &mut consumers);
             retire_released_sources(
                 runtime,
@@ -1389,6 +1412,21 @@ impl IngestionTask {
             )
             .await;
             drop(record);
+            if contexts
+                .iter()
+                .any(|other| other.abort.load(Ordering::Acquire))
+            {
+                // The record was rewound (or the partition stopped); stay
+                // paused and let the dispatcher retire the aborted table and
+                // release its reservations before serving this one again.
+                for (index, other) in contexts.iter().enumerate() {
+                    if other.abort.load(Ordering::Acquire) {
+                        stopped[index] = true;
+                    }
+                }
+                Self::pause(ctx, consumer, true);
+                return processed_data;
+            }
             if stopped[index] {
                 Self::pause(ctx, consumer, true);
                 continue;
@@ -1407,8 +1445,15 @@ impl IngestionTask {
                     stop_table(contexts, stopped, &ctx.config.table_name);
                 }
             }
-            if ctx.abort.load(Ordering::Acquire) {
-                stopped[index] = true;
+            if contexts.iter().any(|ctx| ctx.abort.load(Ordering::Acquire)) {
+                // Return to the dispatcher so it can retire aborted contexts
+                // and release their reservations before serving more input.
+                for (index, ctx) in contexts.iter().enumerate() {
+                    if ctx.abort.load(Ordering::Acquire) {
+                        stopped[index] = true;
+                    }
+                }
+                return processed_data;
             }
         }
         processed_data
@@ -1643,6 +1688,53 @@ impl IngestionTask {
         true
     }
 
+    /// Whether returning now lets the dispatcher retire an aborted context while
+    /// this partition's record stays pending (and is rewound by the caller).
+    fn defer_to_retirement(contexts: &[LoopContext], index: usize, stopped: &[bool]) -> bool {
+        !stopped[index]
+            && !contexts[index].shutdown.load(Ordering::Acquire)
+            && contexts.iter().any(|ctx| ctx.abort.load(Ordering::Acquire))
+    }
+
+    /// Test-only: pause one delivered record before admission so another
+    /// table's DROP can abort while this partition is inside the sweep.
+    #[cfg(test)]
+    async fn hold_before_admission(ctx: &LoopContext) {
+        let barrier = ctx
+            .admission_barrier
+            .lock()
+            .map_or(None, |mut slot| slot.take());
+        if let Some(barrier) = barrier {
+            barrier.entered.notify_one();
+            barrier
+                .release
+                .acquire()
+                .await
+                .expect("admission barrier closed")
+                .forget();
+        }
+    }
+
+    /// Rewind a deferred record so the next sweep re-reads it after aborted
+    /// contexts have been retired and their reservations released.
+    fn rewind_record(ctx: &LoopContext, consumer: &StreamConsumer, offset: i64) {
+        if let Err(error) = consumer.seek(
+            &ctx.config.topic,
+            ctx.partition,
+            Offset::Offset(offset),
+            Duration::from_secs(5),
+        ) {
+            tracing::warn!(
+                table = %ctx.config.table_name,
+                partition = ctx.partition,
+                offset,
+                "failed to rewind a deferred Kafka record: {error}"
+            );
+            return;
+        }
+        Self::pause(ctx, consumer, true);
+    }
+
     async fn process_delivered_record(
         contexts: &[LoopContext],
         index: usize,
@@ -1654,22 +1746,32 @@ impl IngestionTask {
         let ctx = &contexts[index];
         loop {
             if !Self::wait_for_emergency_clear(contexts, index, consumer, stopped).await {
+                if Self::defer_to_retirement(contexts, index, stopped) {
+                    Self::rewind_record(ctx, consumer, offset);
+                }
                 break;
             }
+            #[cfg(test)]
+            Self::hold_before_admission(ctx).await;
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 Self::process_record(ctx, payload, offset)
             }));
             match result {
                 Ok(Ok(())) => break,
                 Ok(Err(error)) => {
-                    let capacity = capacity_error(&error);
-                    if let Some(capacity) = capacity {
-                        if !Self::handle_admission_failure(
+                    if let Some(capacity) = capacity_error(&error) {
+                        match Self::handle_admission_failure(
                             contexts, index, consumer, stopped, offset, &error, &capacity,
                         )
                         .await
                         {
-                            break;
+                            // The record was not admitted; the loop retries it.
+                            AdmissionOutcome::Retry => {}
+                            AdmissionOutcome::Defer => {
+                                Self::rewind_record(ctx, consumer, offset);
+                                break;
+                            }
+                            AdmissionOutcome::Stopped => break,
                         }
                     } else {
                         // Documented malformed-input skipping is separate
@@ -1711,6 +1813,14 @@ impl IngestionTask {
             {
                 return false;
             }
+            if contexts
+                .iter()
+                .any(|other| other.abort.load(Ordering::Acquire))
+            {
+                // Let the dispatcher retire an aborted table so its memory is
+                // released; the caller rewinds this record for the next sweep.
+                return false;
+            }
             if super::memory_pressure::PressureLevel::from_u8(
                 ctx.memory_pressure.load(Ordering::Relaxed),
             ) != super::memory_pressure::PressureLevel::Critical
@@ -1737,77 +1847,88 @@ impl IngestionTask {
         offset: i64,
         error: &anyhow::Error,
         capacity: &crate::memory_budget::CapacityError,
-    ) -> bool {
+    ) -> AdmissionOutcome {
         use crate::memory_budget::CapacityErrorKind;
         let ctx = &contexts[index];
+        if ctx.abort.load(Ordering::Acquire) {
+            stopped[index] = true;
+            return AdmissionOutcome::Stopped;
+        }
         if capacity.kind == CapacityErrorKind::Contended {
             Self::update_health(ctx, |h| "admission_contention".clone_into(&mut h.status));
             tokio::task::yield_now().await;
-        } else if matches!(
+            return AdmissionOutcome::Retry;
+        }
+        if !matches!(
             capacity.kind,
             CapacityErrorKind::Saturated | CapacityErrorKind::Oversized
         ) {
-            ctx.stats.capacity_pauses.fetch_add(1, Ordering::Relaxed);
-            Self::pause(ctx, consumer, true);
-            Self::update_health(ctx, |h| "ingestion_capacity".clone_into(&mut h.status));
-            let mut drained = false;
-            // Source input in another partition can consume
-            // this row's capacity; drain all reclaimable input
-            // serially before classifying a reader pin.
-            let mut any_rows = false;
-            for other in contexts {
-                match other.mutable_segment() {
-                    Ok(segment) if segment.num_rows() > 0 => {
-                        any_rows = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        Self::fail(other, "internal", &error);
-                        stopped[index] = true;
-                        return false;
-                    }
-                }
-            }
-            if any_rows {
-                if let Err((failed, seal_error)) = Self::drain_all(contexts).await {
-                    Self::fail(&contexts[failed], "persistence_failed", &seal_error);
-                    stop_table(contexts, stopped, &contexts[failed].config.table_name);
-                    stopped[index] = true;
-                } else {
-                    drained = true;
-                }
-            }
-            if stopped[index] {
-                return false;
-            }
-            if capacity.kind == CapacityErrorKind::Oversized {
-                let failure = anyhow::anyhow!(
-                    "record cannot fit topic={} partition={} offset={} required={} cap={}: {error:#}",
-                    ctx.config.topic,
-                    ctx.partition,
-                    offset,
-                    capacity.requested,
-                    capacity.limit
-                );
-                Self::fail(ctx, "record_cannot_fit", &failure);
-                stopped[index] = true;
-                return false;
-            }
-            if !drained {
-                if ctx.abort.load(Ordering::Acquire) {
-                    stopped[index] = true;
-                    return false;
-                }
-                Self::update_health(ctx, |h| "reader_pinned".clone_into(&mut h.status));
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        } else {
             Self::fail(ctx, "error", error);
             stopped[index] = true;
-            return false;
+            return AdmissionOutcome::Stopped;
         }
-        true
+        ctx.stats.capacity_pauses.fetch_add(1, Ordering::Relaxed);
+        Self::pause(ctx, consumer, true);
+        Self::update_health(ctx, |h| "ingestion_capacity".clone_into(&mut h.status));
+        if capacity.kind == CapacityErrorKind::Oversized {
+            let failure = anyhow::anyhow!(
+                "record cannot fit topic={} partition={} offset={} required={} cap={}: {error:#}",
+                ctx.config.topic,
+                ctx.partition,
+                offset,
+                capacity.requested,
+                capacity.limit
+            );
+            Self::fail(ctx, "record_cannot_fit", &failure);
+            stopped[index] = true;
+            return AdmissionOutcome::Stopped;
+        }
+        // Source input in another partition can consume this row's capacity;
+        // drain every reclaimable, non-aborted source serially before
+        // classifying a reader pin. An aborted table is not drainable work.
+        let mut any_rows = false;
+        for other in contexts {
+            if other.abort.load(Ordering::Acquire) || other.stats.flush_failed() {
+                continue;
+            }
+            match other.mutable_segment() {
+                Ok(segment) if segment.num_rows() > 0 => {
+                    any_rows = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    Self::fail(other, "internal", &error);
+                    stopped[index] = true;
+                    return AdmissionOutcome::Stopped;
+                }
+            }
+        }
+        if any_rows {
+            if let Err((failed, seal_error)) = Self::drain_all(contexts).await {
+                Self::fail(&contexts[failed], "persistence_failed", &seal_error);
+                stop_table(contexts, stopped, &contexts[failed].config.table_name);
+                stopped[index] = true;
+                return AdmissionOutcome::Stopped;
+            }
+            // Capacity was released; retry the record now.
+            return AdmissionOutcome::Retry;
+        }
+        if stopped[index] {
+            return AdmissionOutcome::Stopped;
+        }
+        if contexts
+            .iter()
+            .any(|other| other.abort.load(Ordering::Acquire))
+        {
+            // Get back to the dispatcher so it retires the aborted table and
+            // releases its reservation. The caller rewinds this record.
+            return AdmissionOutcome::Defer;
+        }
+        // Nothing can be drained: a reader still holds the capacity.
+        Self::update_health(ctx, |h| "reader_pinned".clone_into(&mut h.status));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        AdmissionOutcome::Retry
     }
 
     /// Persist live winners before reclaiming an entirely invalidated source.
@@ -1983,7 +2104,14 @@ impl IngestionTask {
         };
         match Self::flush_segment_locked(ctx).await {
             Ok(()) => Ok(true),
-            Err(_) if ctx.abort.load(Ordering::Acquire) => Ok(false),
+            Err(error) if ctx.abort.load(Ordering::Acquire) => {
+                tracing::debug!(
+                    table = %ctx.config.table_name,
+                    partition = ctx.partition,
+                    "seal error ignored because the task was aborted for a DROP: {error:#}"
+                );
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -2230,6 +2358,13 @@ impl IngestionTask {
         ctx.set_mutable_segment(successor)
     }
 
+    fn aborted_seal_error(last_error: Option<&anyhow::Error>) -> anyhow::Error {
+        last_error.map_or_else(
+            || anyhow::anyhow!("ingestion task aborted for DROP"),
+            |error| anyhow::anyhow!("ingestion task aborted for DROP: {error:#}"),
+        )
+    }
+
     /// Sleep for `delay`, waking early when the task is aborted. Returns true
     /// when the abort flag was set.
     async fn sleep_unless_aborted(abort: &AtomicBool, delay: Duration) -> bool {
@@ -2265,7 +2400,7 @@ impl IngestionTask {
 
         for attempt in 0..MAX_FLUSH_RETRIES {
             if ctx.abort.load(Ordering::Acquire) {
-                anyhow::bail!("ingestion task aborted for DROP");
+                return Err(Self::aborted_seal_error(last_error.as_ref()));
             }
             match super::flush::seal_segment(
                 &ctx.iceberg_sink,
@@ -2291,7 +2426,7 @@ impl IngestionTask {
                 Err(e) => {
                     last_error = Some(e);
                     if ctx.abort.load(Ordering::Acquire) {
-                        anyhow::bail!("ingestion task aborted for DROP");
+                        return Err(Self::aborted_seal_error(last_error.as_ref()));
                     }
                     if attempt + 1 < MAX_FLUSH_RETRIES {
                         let delay = Duration::from_secs(1 << attempt);
@@ -2302,7 +2437,7 @@ impl IngestionTask {
                             last_error.as_ref().expect("just set"),
                         );
                         if Self::sleep_unless_aborted(&ctx.abort, delay).await {
-                            anyhow::bail!("ingestion task aborted for DROP");
+                            return Err(Self::aborted_seal_error(last_error.as_ref()));
                         }
                     } else {
                         tracing::warn!(

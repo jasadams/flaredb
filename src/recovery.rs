@@ -236,12 +236,7 @@ pub async fn prepare_committed_state(
             "Failed to read the definition of '{}': {:#}",
             failure.table, failure.error
         );
-        rust_olap::health::mark_unavailable(
-            &repl_state.recovery,
-            &failure.table,
-            &format!("{:#}", failure.error),
-        )?;
-        record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
+        record_unavailable_table(repl_state, &failure.table, &failure.error)?;
     }
     // The complete Iceberg listing that installed the catalog is the authority
     // for which local directories belong to a table that exists. A failed
@@ -370,7 +365,6 @@ pub async fn recover_committed_tables(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<()> {
-    let recovery = &repl_state.recovery;
     let failures = rust_olap::committed_recovery::recover_committed_tables(
         data_dir,
         catalog,
@@ -391,12 +385,7 @@ pub async fn recover_committed_tables(
             "Failed to recover committed state of '{}': {:#}",
             failure.table, failure.error
         );
-        rust_olap::health::mark_unavailable(
-            recovery,
-            &failure.table,
-            &format!("{:#}", failure.error),
-        )?;
-        record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
+        record_unavailable_table(repl_state, &failure.table, &failure.error)?;
     }
     Ok(())
 }
@@ -466,6 +455,21 @@ pub fn recover_ingestions_tracked(
     }
 
     Ok(())
+}
+
+/// Mark a table whose committed state cannot be rebuilt `Unavailable` and
+/// record the cause in ingestion health. Startup and a refused-drop rebuild share
+/// this policy.
+///
+/// # Errors
+/// A health registry lock is poisoned.
+pub fn record_unavailable_table(
+    repl_state: &ReplState,
+    table_name: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    rust_olap::health::mark_unavailable(&repl_state.recovery, table_name, &format!("{error:#}"))?;
+    record_ingestion_failure(&repl_state.health_registry, table_name, error)
 }
 
 /// Record a failed ingestion start exactly as startup does: mark the table

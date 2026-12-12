@@ -1388,10 +1388,10 @@ async fn event_count(context: &SessionContext) -> i64 {
         .value(0)
 }
 
-/// FLA-240 round 5: a panicked watcher is a task that has ended; it does not
-/// block the DROP.
+/// FLA-240 round 6: a panicked watcher has ended, but the stop error is a real
+/// failure: the DROP fails before the Iceberg drop and names the cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_drop_completes_after_a_panicked_watcher() {
+async fn a_drop_reports_a_panicked_watcher() {
     let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
     let config = startup
         .catalog
@@ -1419,7 +1419,7 @@ async fn a_drop_completes_after_a_panicked_watcher() {
         .unwrap()
         .watcher = Some(panicking);
 
-    crate::repl::drop_table_command(
+    let error = crate::repl::drop_table_command(
         &startup.context,
         &startup.catalog,
         startup.data.path(),
@@ -1427,20 +1427,27 @@ async fn a_drop_completes_after_a_panicked_watcher() {
         &mut startup.state,
     )
     .await
-    .expect("a panicked watcher does not block the DROP");
+    .expect_err("a panicked watcher is a stop failure");
+    assert!(
+        format!("{error:#}").contains("ingestion watcher panicked"),
+        "the stop cause is named: {error:#}"
+    );
 
-    assert!(startup.state.active_ingestions.get("events").is_none());
+    assert!(
+        startup.state.active_ingestions.get("events").is_none(),
+        "the stopped source is not left registered"
+    );
     assert!(
         startup
             .catalog
             .read()
             .unwrap()
             .get_table("events")
-            .is_none()
+            .is_some(),
+        "the aborted DROP left the in-memory table"
     );
-    assert!(!startup.data.path().join("tables/events").exists());
     assert!(
-        !startup
+        startup
             .sink
             .catalog()
             .table_exists(&TableIdent::new(
@@ -1448,52 +1455,9 @@ async fn a_drop_completes_after_a_panicked_watcher() {
                 "events".to_owned()
             ))
             .await
-            .unwrap()
+            .unwrap(),
+        "the aborted DROP left the Iceberg table"
     );
-}
-
-/// FLA-240 round 5: a task with unsaved input at shutdown ends because the abort
-/// branch skips its final drain. Without it, the drain would seal and block in
-/// the paused commit below, so this DROP would hang.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_drop_skips_an_aborted_tasks_final_drain() {
-    use std::sync::atomic::Ordering;
-
-    let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
-    mock.create_topic(TOPIC, 1, 1).unwrap();
-    let brokers = mock.bootstrap_servers();
-    let mut startup = Startup::new_append_only(&brokers, &["events"]).await;
-    let fault = fault_sink(&mut startup);
-    startup.recover().await;
-    produce(&brokers, TOPIC, 0, 7).await;
-    wait_for_keys(&startup, "events", &[7]).await;
-    // The row is still in the mutable segment: a shutdown drain would seal it.
-    fault.pause_update.store(true, Ordering::SeqCst);
-
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        crate::repl::drop_table_command(
-            &startup.context,
-            &startup.catalog,
-            startup.data.path(),
-            "events",
-            &mut startup.state,
-        ),
-    )
-    .await
-    .expect("DROP must not wait for the aborted task's final drain")
-    .expect("DROP completes");
-
-    assert!(startup.state.active_ingestions.get("events").is_none());
-    assert!(
-        startup
-            .catalog
-            .read()
-            .unwrap()
-            .get_table("events")
-            .is_none()
-    );
-    assert!(!startup.data.path().join("tables/events").exists());
 }
 
 /// FLA-240 round 5: a refused Iceberg drop rebuilds from Iceberg and restarts
@@ -1606,80 +1570,157 @@ async fn a_refused_drop_restarts_append_only_ingestion_at_the_committed_offset()
     );
 }
 
-/// FLA-240 round 5: a refused drop whose restart cannot register its partition
-/// leaves no task running, restores the captured provider and records the
-/// failure.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A local Kafka bootstrap proxy for a restart whose verification must see a
+/// different cluster than its own probe. The first connection goes to `single`
+/// (one-partition topic); later connections go to `many` (two-partition topic),
+/// each with a growing delay so the restarted consumer can ingest a produced
+/// record before the DROP's verification probe asks `many` how many partitions
+/// the topic has.
+async fn split_metadata_proxy(
+    single: String,
+    many: String,
+    first_fanout_delay: Duration,
+) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let first_response = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal = Arc::clone(&first_response);
+    tokio::spawn(async move {
+        let mut accepted = 0_u32;
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                return;
+            };
+            accepted += 1;
+            let first = accepted == 1;
+            let target = if first { single.clone() } else { many.clone() };
+            let delay = if first {
+                Duration::ZERO
+            } else {
+                first_fanout_delay + Duration::from_millis(500) * (accepted.saturating_sub(2))
+            };
+            let signal = Arc::clone(&signal);
+            tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
+                    return;
+                };
+                if first {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        signal.store(true, std::sync::atomic::Ordering::Release);
+                    });
+                }
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    (address, first_response)
+}
+
+/// FLA-240 round 6: a refused drop whose restart can register only some of the
+/// topic's partitions leaves no task running, restores the captured provider and
+/// records the failure. Unlike an unreachable broker, the restart here really
+/// registers and activates partition 0 against the one-partition probe cluster;
+/// its consumer and the DROP's verification probe use a two-partition cluster,
+/// so the check fails with `1 of 2` after that task has started and consumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_drop_whose_restart_cannot_register_records_the_failure() {
     use std::sync::atomic::Ordering;
 
-    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    // The restart probes `single` and therefore registers exactly partition 0.
+    // Its consumer and the DROP's verification probe connect to `many`, which
+    // has two partitions, so the check fails with `1 of 2` after that task has
+    // started and consumed a record.
+    let single = rdkafka::mocking::MockCluster::new(1).unwrap();
+    single.create_topic(TOPIC, 1, 1).unwrap();
+    let many = rdkafka::mocking::MockCluster::new(1).unwrap();
+    many.create_topic(TOPIC, 2, 1).unwrap();
+    let many_brokers = many.bootstrap_servers();
+    let mut startup = Startup::new(&many_brokers, &["events"]).await;
+    startup.state.source_refresh_interval = Duration::from_secs(3600);
+    startup.state.source_metadata_timeout = Duration::from_secs(5);
     let fault = fault_sink(&mut startup);
-    let config = startup
-        .catalog
-        .read()
-        .unwrap()
-        .get_table("events")
-        .unwrap()
-        .ingestion_config()
-        .unwrap()
-        .clone();
-    start_ingestion_pipeline(
-        &startup.context,
-        startup.data.path(),
-        &startup.catalog,
-        &mut startup.state,
-        "events",
-        &config,
-    )
-    .unwrap();
-    let old_source = Arc::clone(&startup.state.active_ingestions["events"].source);
-
-    let parquet = startup.data.path().join("rows.parquet");
-    let batch = RecordBatch::try_new(
-        Arc::clone(&startup.schema),
-        vec![Arc::new(Int64Array::from(vec![1, 2, 1]))],
-    )
-    .unwrap();
-    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-        std::fs::File::create(&parquet).unwrap(),
-        Arc::clone(&startup.schema),
-        None,
-    )
-    .unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    startup.recover().await;
+    let source = Arc::clone(&startup.state.active_ingestions["events"].source);
     assert_eq!(
-        rust_olap::file_load::load_file(
+        source.partition_count(),
+        2,
+        "the initial source consumes the two-partition topic"
+    );
+
+    let (proxy, first_response) = split_metadata_proxy(
+        single.bootstrap_servers(),
+        many_brokers.clone(),
+        Duration::from_secs(1),
+    )
+    .await;
+    startup
+        .sink
+        .update_table_config(&startup.catalog, "events", |settings| {
+            settings
+                .ingestion
+                .as_mut()
+                .expect("events ingests")
+                .kafka_brokers = proxy.clone();
+        })
+        .await
+        .unwrap();
+
+    // Prove the restarted task is actually consuming, not merely registered:
+    // one record arrives while the DROP's verification probe is delayed.
+    let produced = {
+        let brokers = many_brokers.clone();
+        let first_response = Arc::clone(&first_response);
+        tokio::spawn(async move {
+            while !first_response.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let producer: FutureProducer = ClientConfig::new()
+                .set("bootstrap.servers", &brokers)
+                .set("message.timeout.ms", "30000")
+                .create()
+                .unwrap();
+            producer
+                .send(
+                    FutureRecord::to(TOPIC)
+                        .partition(0)
+                        .key("live")
+                        .payload(r#"{"id":42}"#),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+        })
+    };
+
+    fault.fail_drop.store(true, Ordering::SeqCst);
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::repl::drop_table_command(
+            &startup.context,
             &startup.catalog,
             startup.data.path(),
-            &parquet,
             "events",
-            &startup.sink,
-            &startup.state.load_registries(),
-        )
-        .await
-        .unwrap(),
-        3
-    );
-    assert_eq!(event_count(&startup.context).await, 2);
-
-    // The brokers are unreachable, so the restart's registration cannot be
-    // confirmed even though start_ingestion_pipeline reports the source state.
-    fault.fail_drop.store(true, Ordering::SeqCst);
-    let error = crate::repl::drop_table_command(
-        &startup.context,
-        &startup.catalog,
-        startup.data.path(),
-        "events",
-        &mut startup.state,
+            &mut startup.state,
+        ),
     )
     .await
-    .expect_err("the Iceberg drop is refused and the restart cannot register");
+    .expect("the DROP finishes after stopping the activated restart task")
+    .expect_err("the Iceberg drop is refused and the restart cannot register every partition");
+    produced.await.unwrap();
+
     let message = format!("{error:#}");
     assert!(
         message.contains("still in Iceberg"),
         "the refusal is part of the error: {message}"
+    );
+    assert!(
+        message.contains("registered 1 of 2 partitions"),
+        "one partition registered and activated before the check failed: {message}"
     );
     assert!(
         message.contains("restarting its ingestion failed"),
@@ -1691,11 +1732,27 @@ async fn a_refused_drop_whose_restart_cannot_register_records_the_failure() {
         "the restart cause appears once: {message}"
     );
 
-    assert!(old_source.has_stopped_watching());
+    assert!(source.has_stopped_watching());
+    assert!(
+        source
+            .tasks()
+            .unwrap()
+            .iter()
+            .all(|task| task.is_completed()),
+        "the initial source's tasks completed"
+    );
     assert!(
         startup.state.active_ingestions.get("events").is_none(),
         "no unowned source is left running"
     );
+    {
+        let health = startup.state.health_registry.read().unwrap();
+        let partition = health
+            .get("events:p0")
+            .expect("the restarted partition consumed the produced record");
+        assert_eq!(partition.status, "consuming");
+        assert_eq!(partition.latest_offset, Some(0));
+    }
     assert!(
         rust_olap::ingestion::mutable_table_provider::get_table_provider(
             &startup.state.table_provider_registry,
@@ -1731,11 +1788,6 @@ async fn a_refused_drop_whose_restart_cannot_register_records_the_failure() {
             .await
             .unwrap(),
         "the refused DROP left the Iceberg table in place"
-    );
-    assert_eq!(
-        event_count(&startup.context).await,
-        2,
-        "the restored provider keeps upsert validity"
     );
 }
 

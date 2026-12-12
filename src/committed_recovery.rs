@@ -134,10 +134,16 @@ pub async fn recover_committed_table(
         Ok(()) => Ok(()),
         Err(error) => {
             // What this table's segments are is not known, so it serves none.
-            if let Ok(mut catalog) = catalog.write() {
-                let _ = catalog.replace_segments(table, Vec::new());
+            let replaced = catalog
+                .write()
+                .map_err(|poison| anyhow::anyhow!("catalog lock poisoned: {poison}"))
+                .and_then(|mut catalog| catalog.replace_segments(table, Vec::new()));
+            match replaced {
+                Ok(()) => Err(error),
+                Err(replace_error) => Err(anyhow::anyhow!(
+                    "{error:#}; serving no segments failed: {replace_error:#}"
+                )),
             }
-            Err(error)
         }
     }
 }
