@@ -77,6 +77,51 @@ impl SidecarKind {
     }
 }
 
+/// The highest generation ever published per index kind.
+///
+/// It survives [`SegmentIndexes::set`] clearing a kind, so a delete followed by
+/// a build never reuses a file name. It is advanced before a rebuild promotes
+/// its files: a crash after the rename has already consumed the number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GenerationHighWater {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub star_tree: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub inverted: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub range: u64,
+}
+
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl GenerationHighWater {
+    #[must_use]
+    pub const fn get(&self, kind: SidecarKind) -> u64 {
+        match kind {
+            SidecarKind::StarTree => self.star_tree,
+            SidecarKind::Inverted => self.inverted,
+            SidecarKind::Range => self.range,
+        }
+    }
+
+    /// Record `generation` as consumed. Never moves the mark backwards.
+    pub fn advance(&mut self, kind: SidecarKind, generation: u64) {
+        let slot = match kind {
+            SidecarKind::StarTree => &mut self.star_tree,
+            SidecarKind::Inverted => &mut self.inverted,
+            SidecarKind::Range => &mut self.range,
+        };
+        *slot = (*slot).max(generation);
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.star_tree == 0 && self.inverted == 0 && self.range == 0
+    }
+}
+
 /// One built index: the config it was built from, when, and which files it wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IndexState {
@@ -132,6 +177,9 @@ pub struct SegmentIndexes {
     pub inverted: Option<IndexState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<IndexState>,
+    /// Consumed generation numbers, kept after a kind is cleared.
+    #[serde(default, skip_serializing_if = "GenerationHighWater::is_empty")]
+    pub high_water: GenerationHighWater,
 }
 
 impl SegmentIndexes {
@@ -158,6 +206,12 @@ impl SegmentIndexes {
         }
     }
 
+    /// Record `generation` as consumed for `kind`, independently of whether the
+    /// kind currently records a built index.
+    pub fn advance_generation(&mut self, kind: SidecarKind, generation: u64) {
+        self.high_water.advance(kind, generation);
+    }
+
     /// Every index file this record references.
     #[must_use]
     pub fn referenced_files(&self) -> HashSet<&str> {
@@ -172,24 +226,35 @@ impl SegmentIndexes {
 
 /// The next unused generation for `kind` in `segment_dir`.
 ///
-/// The record's generation and any file left by a crashed build both count, so a
-/// rebuild never chooses a name that already exists on disk.
-#[must_use]
-pub fn next_generation(segment_dir: &Path, kind: SidecarKind, current: Option<&IndexState>) -> u64 {
-    let mut highest = current.map_or(0, |state| state.generation);
-    if let Ok(entries) = std::fs::read_dir(segment_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(generation) = generation_of(kind, name) else {
-                continue;
-            };
-            highest = highest.max(generation);
-        }
+/// The recorded high-water mark, the kind's current generation and any file left
+/// by a crashed build all count, so a rebuild never chooses a name that was
+/// already consumed (even one whose files were removed by a startup sweep).
+///
+/// # Errors
+/// The segment directory cannot be listed.
+pub fn next_generation(
+    segment_dir: &Path,
+    kind: SidecarKind,
+    indexes: &SegmentIndexes,
+) -> Result<u64> {
+    let mut highest = indexes.high_water.get(kind);
+    if let Some(state) = indexes.get(kind) {
+        highest = highest.max(state.generation);
     }
-    highest + 1
+    for entry in std::fs::read_dir(segment_dir)
+        .with_context(|| format!("list segment sidecars in {}", segment_dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(generation) = generation_of(kind, name) else {
+            continue;
+        };
+        highest = highest.max(generation);
+    }
+    Ok(highest + 1)
 }
 
 /// Parse the generation of a sidecar file name of `kind`, if it names one.
@@ -375,6 +440,7 @@ mod tests {
                     vec![SidecarKind::Inverted.file_name(None, 1)],
                 )),
                 range: None,
+                high_water: GenerationHighWater::default(),
             },
         }
     }
@@ -496,12 +562,15 @@ mod tests {
     #[test]
     fn next_generation_counts_the_record_and_files_left_by_a_crash() {
         let directory = tempfile::tempdir().unwrap();
-        let current = IndexState::built_now(
-            "h".to_owned(),
-            None,
-            3,
-            vec![SidecarKind::StarTree.file_name(None, 3)],
-        );
+        let mut indexes = SegmentIndexes {
+            star_tree: Some(IndexState::built_now(
+                "h".to_owned(),
+                None,
+                3,
+                vec![SidecarKind::StarTree.file_name(None, 3)],
+            )),
+            ..Default::default()
+        };
         std::fs::write(
             directory
                 .path()
@@ -510,18 +579,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            next_generation(directory.path(), SidecarKind::StarTree, Some(&current)),
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
             6,
             "an unreferenced file still occupies its generation"
         );
         assert_eq!(
-            next_generation(directory.path(), SidecarKind::StarTree, Some(&current)),
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
             6,
             "a stale file is never overwritten"
         );
         assert_eq!(
-            next_generation(directory.path(), SidecarKind::Inverted, None),
+            next_generation(directory.path(), SidecarKind::Inverted, &indexes).unwrap(),
             1
+        );
+
+        // (a) Clearing a kind keeps its consumed generation.
+        indexes.set(SidecarKind::StarTree, None);
+        indexes.advance_generation(SidecarKind::StarTree, 5);
+        assert_eq!(
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
+            6,
+            "a delete followed by a build never reuses a generation"
+        );
+    }
+
+    #[test]
+    fn a_crash_after_rename_still_consumes_the_generation_after_the_sweep() {
+        // (b) The high-water mark was advanced and the renamed file was then
+        // removed by a startup sweep; the record still names generation 2.
+        let directory = tempfile::tempdir().unwrap();
+        let mut indexes = SegmentIndexes {
+            star_tree: Some(IndexState::built_now(
+                "h".to_owned(),
+                None,
+                2,
+                vec![SidecarKind::StarTree.file_name(None, 2)],
+            )),
+            ..Default::default()
+        };
+        indexes.advance_generation(SidecarKind::StarTree, 3);
+        assert!(
+            !directory
+                .path()
+                .join(SidecarKind::StarTree.file_name(None, 3))
+                .exists(),
+            "the crashed build's file is gone after the sweep"
+        );
+        assert_eq!(
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
+            4,
+            "the consumed number is not reused after its file is swept"
         );
     }
 

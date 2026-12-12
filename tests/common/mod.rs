@@ -944,7 +944,7 @@ pub async fn build_star_tree_for_sealed_segment(
         .expect("build reader")
         .collect::<Result<Vec<_>, _>>()
         .expect("read the sealed data file");
-    let current = catalog
+    let indexes = catalog
         .read()
         .expect("catalog read")
         .get_table(table)
@@ -952,13 +952,18 @@ pub async fn build_star_tree_for_sealed_segment(
         .segments()
         .iter()
         .find(|segment| segment.id == segment_id)
-        .and_then(|segment| segment.indexes.star_tree.clone());
-    let generation = rust_olap::index_state::next_generation(
-        segment_dir,
-        SidecarKind::StarTree,
-        current.as_ref(),
-    );
+        .map(|segment| segment.indexes.clone())
+        .expect("segment in catalog");
+    let generation =
+        rust_olap::index_state::next_generation(segment_dir, SidecarKind::StarTree, &indexes)
+            .expect("list the segment sidecars");
     let filename = SidecarKind::StarTree.file_name(None, generation);
+    // Consume the generation before the file gets its name, like the indexer.
+    catalog
+        .write()
+        .expect("catalog write")
+        .advance_segment_index_generation(table, segment_id, SidecarKind::StarTree, generation)
+        .expect("consume the generation");
     let size = rust_olap::segment::build_star_tree_from_batches(
         segment_dir,
         batches,

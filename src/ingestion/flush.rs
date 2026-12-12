@@ -266,6 +266,7 @@ async fn build_sidecars(
             star_tree,
             inverted: inverted_state,
             range: range_state,
+            high_water: crate::index_state::GenerationHighWater::default(),
         })
     })
     .await

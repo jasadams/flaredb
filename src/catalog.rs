@@ -726,6 +726,34 @@ impl Catalog {
         kind: SidecarKind,
         state: Option<IndexState>,
     ) -> Result<()> {
+        self.mutate_segment_indexes(table_name, segment_id, |indexes| indexes.set(kind, state))
+    }
+
+    /// Record that `generation` was consumed for `kind`, keeping every current
+    /// index state. The background indexer writes this before it promotes a
+    /// rebuild's files, so a crash after the rename cannot reuse the number even
+    /// if a startup sweep later removes the file.
+    ///
+    /// # Errors
+    /// The table or segment does not exist, or `indexes.json` cannot be written.
+    pub fn advance_segment_index_generation(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        kind: SidecarKind,
+        generation: u64,
+    ) -> Result<()> {
+        self.mutate_segment_indexes(table_name, segment_id, |indexes| {
+            indexes.advance_generation(kind, generation);
+        })
+    }
+
+    fn mutate_segment_indexes(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        mutate: impl FnOnce(&mut crate::index_state::SegmentIndexes),
+    ) -> Result<()> {
         let segment_dir = self
             .data_dir
             .join("tables")
@@ -739,7 +767,7 @@ impl Catalog {
             .find(|s| s.id == segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
         let mut indexes = segment.indexes.clone();
-        indexes.set(kind, state);
+        mutate(&mut indexes);
         IndexRecord {
             version: crate::index_state::INDEX_RECORD_VERSION,
             parquet_location: segment.parquet_location.clone(),

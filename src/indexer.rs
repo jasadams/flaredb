@@ -444,8 +444,8 @@ async fn run_index_job(
     let generation = crate::index_state::next_generation(
         &directory,
         sidecar_kind(&job.action),
-        source.segment.indexes.get(sidecar_kind(&job.action)),
-    );
+        &source.segment.indexes,
+    )?;
     let staging = IndexStaging(
         data_dir
             .join(".index-builds")
@@ -633,19 +633,13 @@ const fn sidecar_kind(action: &IndexAction) -> SidecarKind {
     }
 }
 
-/// The files a job's generation writes, relative to the segment directory.
-fn staged_filenames(action: &IndexAction, generation: u64) -> Vec<String> {
+/// The columns a job's sidecars are named for (range indexes need them).
+fn action_columns(action: &IndexAction) -> &[String] {
     match action {
-        IndexAction::StarTree { .. } => {
-            vec![SidecarKind::StarTree.file_name(None, generation)]
-        }
-        IndexAction::InvertedIndex { .. } => {
-            vec![SidecarKind::Inverted.file_name(None, generation)]
-        }
-        IndexAction::RangeIndex { columns, .. } => {
-            SidecarKind::Range.file_names(columns, generation)
-        }
-        IndexAction::DeleteStarTree => Vec::new(),
+        IndexAction::RangeIndex { columns, .. } => columns,
+        IndexAction::StarTree { .. }
+        | IndexAction::InvertedIndex { .. }
+        | IndexAction::DeleteStarTree => &[],
     }
 }
 
@@ -792,13 +786,13 @@ fn attach_staged_index(
         if !source.matches(&table, job) {
             return Ok(false);
         }
-        let (kind, state) = built_index(
-            &job.action,
-            index_size,
-            generation,
-            staged_filenames(&job.action, generation),
-        );
-        let filenames = staged_filenames(&job.action, generation);
+        let kind = sidecar_kind(&job.action);
+        let filenames = kind.file_names(action_columns(&job.action), generation);
+        let (kind, state) = built_index(&job.action, index_size, generation, filenames.clone());
+        // Consume the generation durably before any file gets its new name: a
+        // crash after the rename must not make the next build reuse it, even if
+        // the startup sweep later removes the unrecorded file.
+        cat.advance_segment_index_generation(&job.table_name, &job.segment_id, kind, generation)?;
         let promoted = promote_index_files(directory, staging, &filenames)?;
         if let Err(error) = cat.set_segment_index(&job.table_name, &job.segment_id, kind, state) {
             remove_published_files(directory, &promoted)?;
