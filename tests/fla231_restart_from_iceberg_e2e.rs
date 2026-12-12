@@ -739,7 +739,7 @@ async fn a_record_for_another_file_is_reset_and_its_old_sidecars_retired() {
 }
 
 /// A table's identity is its Iceberg UUID, so it is the same after every restart:
-/// what pending DROPs, retirement records and owned scopes are keyed by stays valid.
+/// every local record keyed by it stays valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tables_id_is_its_iceberg_uuid_and_survives_restarts() {
     let sealed = seal().await;
@@ -777,7 +777,7 @@ async fn a_tables_id_is_its_iceberg_uuid_and_survives_restarts() {
 async fn a_startup_policy_that_differs_from_a_tables_properties_refuses_the_table() {
     let sealed = seal().await;
     let data_dir = sealed.data_dir();
-    let other = rust_olap::read_lifetime::ReaderPolicy::new("another".into(), 1000, 4000).unwrap();
+    let other = rust_olap::read_lifetime::ReaderPolicy::new("another".into(), 4000).unwrap();
     let sink = Arc::new(
         IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
             .await

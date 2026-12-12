@@ -32,25 +32,19 @@ pub struct ReaderPolicy {
     pub version: u32,
     pub policy_id: String,
     pub max_query_ms: u64,
-    pub retirement_hold_ms: u64,
 }
 impl ReaderPolicy {
-    pub fn new(
-        policy_id: String,
-        max_query_ms: u64,
-        retirement_hold_ms: u64,
-    ) -> anyhow::Result<Self> {
+    pub fn new(policy_id: String, max_query_ms: u64) -> anyhow::Result<Self> {
         let policy = Self {
             version: 1,
             policy_id,
             max_query_ms,
-            retirement_hold_ms,
         };
         policy.validate()?;
         Ok(policy)
     }
     pub fn production_defaults(policy_id: String) -> anyhow::Result<Self> {
-        Self::new(policy_id, 30_000, 3_600_000)
+        Self::new(policy_id, 30_000)
     }
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
@@ -64,15 +58,6 @@ impl ReaderPolicy {
         ensure!(
             self.max_query_ms > 0,
             "reader maximum lifetime must be positive"
-        );
-        let minimum = self
-            .max_query_ms
-            .checked_mul(3)
-            .and_then(|v| v.checked_add(1000))
-            .context("reader lifetime policy arithmetic overflow")?;
-        ensure!(
-            self.retirement_hold_ms >= minimum,
-            "retirement hold must be at least 3Q + 1 second"
         );
         Ok(())
     }
@@ -89,7 +74,6 @@ impl ReaderPolicy {
             ("version", self.version.to_string()),
             ("policy-id", self.policy_id.clone()),
             ("max-query-ms", self.max_query_ms.to_string()),
-            ("retirement-hold-ms", self.retirement_hold_ms.to_string()),
         ]
         .into_iter()
         .map(|(key, value)| (format!("{PREFIX}{key}"), value))
@@ -105,7 +89,6 @@ impl ReaderPolicy {
             version: get("version")?.parse()?,
             policy_id: get("policy-id")?.clone(),
             max_query_ms: get("max-query-ms")?.parse()?,
-            retirement_hold_ms: get("retirement-hold-ms")?.parse()?,
         };
         policy.validate()?;
         Ok(policy)
@@ -456,8 +439,8 @@ mod tests {
             ReaderPolicy::from_properties(&policy.to_properties()).unwrap(),
             policy
         );
-        assert!(ReaderPolicy::new("test".into(), u64::MAX, u64::MAX).is_err());
-        assert!(ReaderPolicy::new("test".into(), 30_000, 90_999).is_err());
+        assert!(ReaderPolicy::new("test".into(), 0).is_err());
+        assert!(ReaderPolicy::new("test".into(), 30_000).is_ok());
         assert!(ReaderPolicy::from_properties(&HashMap::new()).is_err());
         assert!(policy.validate_timeout(Duration::from_secs(31)).is_err());
     }

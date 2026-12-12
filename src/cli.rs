@@ -49,14 +49,6 @@ pub struct Cli {
     #[arg(long, default_value = "30", env = "FLARE_READER_LIFETIME_MAX_SECS")]
     pub reader_lifetime_max_secs: u64,
 
-    /// Minimum hold after authoritative immutable-root retirement.
-    #[arg(
-        long,
-        default_value = "3600",
-        env = "FLARE_READER_RETIREMENT_HOLD_SECS"
-    )]
-    pub reader_retirement_hold_secs: u64,
-
     /// Assert bounded/drained readers, consistent catalog, and exclusive ownership
     /// of ALL metadata/ref/schema/property/manual-maintenance mutations.
     #[arg(long, env = "FLARE_READER_SAFE_GC")]

@@ -441,7 +441,7 @@ impl IcebergSink {
             )),
             closed_generations: std::sync::Mutex::new(HashMap::new()),
             reader_policy: crate::read_lifetime::ReaderPolicy::production_defaults(
-                "reader-v1-30000-3600000".to_owned(),
+                "reader-v1-30000".to_owned(),
             )?,
         })
     }
@@ -458,9 +458,8 @@ impl IcebergSink {
             closed_generations: std::sync::Mutex::new(HashMap::new()),
             reader_policy: crate::read_lifetime::ReaderPolicy {
                 version: 1,
-                policy_id: "reader-v1-30000-3600000".to_owned(),
+                policy_id: "reader-v1-30000".to_owned(),
                 max_query_ms: 30_000,
-                retirement_hold_ms: 3_600_000,
             },
         }
     }
@@ -606,52 +605,6 @@ impl IcebergSink {
         policy.validate()?;
         self.reader_policy = policy;
         Ok(self)
-    }
-
-    /// Publish only gate-eligible snapshot removals. The caller holds maintenance
-    /// through this commit, fresh reachability checks and physical collection.
-    pub(crate) async fn expire_owned_snapshot_ids(
-        &self,
-        table: &Table,
-        ids: &[i64],
-    ) -> Result<Table> {
-        use iceberg::transaction::ApplyTransactionAction as _;
-        let advertised =
-            crate::read_lifetime::ReaderPolicy::from_properties(table.metadata().properties())?;
-        anyhow::ensure!(
-            advertised == self.reader_policy,
-            "snapshot expiration reader policy mismatch"
-        );
-        let transaction = iceberg::transaction::Transaction::new(table);
-        let transaction = transaction
-            .expire_snapshots()
-            .expire_exact_snapshot_ids(ids.iter().copied())
-            .apply(transaction)?;
-        transaction
-            .commit(self.catalog.as_ref())
-            .await
-            .context("publish gate-eligible snapshot expiration")
-    }
-
-    /// Publish a branch/tag reference under the same owner gate as expiration.
-    pub async fn set_owned_snapshot_reference(
-        &self,
-        table: &str,
-        name: String,
-        reference: iceberg::spec::SnapshotReference,
-    ) -> Result<Table> {
-        let _maintenance = self.maintenance.lock().await;
-        let loaded = self.load_owned_table(table).await?;
-        anyhow::ensure!(
-            crate::read_lifetime::ReaderPolicy::from_properties(loaded.metadata().properties())?
-                == self.reader_policy,
-            "owned reference reader policy mismatch"
-        );
-        let commit = iceberg::TableCommit::set_snapshot_reference(&loaded, name, reference)?;
-        self.catalog
-            .update_table(commit)
-            .await
-            .context("publish owned snapshot reference")
     }
 
     /// DROP publication; caller owns the complete storage transaction gate.
@@ -1212,7 +1165,7 @@ impl IcebergSink {
     }
 
     /// Reopen an immutable recorded authority after current was removed. Storage
-    /// credentials stay on the live sink, never in durable retirement records.
+    /// credentials stay on the live sink, never in durable catalog records.
     pub async fn load_owned_metadata(&self, name: &str, metadata_location: &str) -> Result<Table> {
         let file_io = self
             .metadata_file_io

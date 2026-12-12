@@ -52,15 +52,8 @@ async fn main() -> Result<()> {
         .reader_lifetime_max_secs
         .checked_mul(1000)
         .context("reader lifetime overflow")?;
-    let hold_ms = cli
-        .reader_retirement_hold_secs
-        .checked_mul(1000)
-        .context("reader retirement hold overflow")?;
-    let reader_policy = rust_olap::read_lifetime::ReaderPolicy::new(
-        format!("reader-v1-{maximum_ms}-{hold_ms}"),
-        maximum_ms,
-        hold_ms,
-    )?;
+    let reader_policy =
+        rust_olap::read_lifetime::ReaderPolicy::new(format!("reader-v1-{maximum_ms}"), maximum_ms)?;
     reader_policy.validate_timeout(Duration::from_millis(query_ms))?;
     if cli.reader_safe_gc {
         rust_olap::read_lifetime::ReadLifetime::new(Duration::from_millis(query_ms))?.check()?;
@@ -257,20 +250,6 @@ async fn main() -> Result<()> {
         "Star-tree index LRU cache configured"
     );
 
-    rust_olap::reader_retirement::install_writer_gate(
-        &data_dir,
-        reader_policy.clone(),
-        cli.reader_safe_gc,
-        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
-            data_dir: data_dir.clone(),
-            policy: reader_policy.clone(),
-            owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
-                sink: Arc::clone(&repl_state.iceberg_sink),
-                policy: reader_policy.clone(),
-            }) as Arc<dyn rust_olap::reader_retirement::RetirementAuthority>,
-        }),
-    )?;
-
     repl_state.recovery = Arc::clone(&recovery_registry);
 
     // The config files' tables, then every table's sealed state (and, for an
@@ -285,6 +264,14 @@ async fn main() -> Result<()> {
     )
     .await?;
 
+    // Nothing reads the local state older versions left behind: `reader-retirement/`
+    // (dropped table directories no collector ever emptied) and
+    // `reader-pending-drops/` (descriptors the FLA-240 startup path no longer
+    // replays). The catalog above is loaded from Iceberg, so a table that is
+    // still there stays: a pending descriptor only means that DROP was never
+    // durable and therefore never happened.
+    rust_olap::storage_drop::delete_legacy_retirement_dirs(&data_dir)?;
+
     // Phase 2a: share the foreign-Iceberg star-tree registry from ReplState with
     // the optimizer (SEAM 1) and the segment source (SEAM 2). Configure the
     // separate index store (FlareDB's own bucket — NEVER the user's data bucket)
@@ -296,11 +283,6 @@ async fn main() -> Result<()> {
         iceberg_registry
             .set_index_store(std::sync::Arc::clone(s3_config), &prefix)
             .context("failed to configure Iceberg star-tree index store")?;
-        rust_olap::owned_recovery::register_owned_recovery_index_store(
-            &data_dir,
-            Arc::clone(s3_config),
-            prefix,
-        )?;
     }
     let iceberg_source = Arc::new(rust_olap::iceberg_startree::IcebergSegmentSource::new(
         Arc::clone(&iceberg_registry),
