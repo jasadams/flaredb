@@ -138,7 +138,8 @@ fn build_session(
         None,
         Arc::clone(&pq_cache),
     )
-    .with_object_store_config(Some(Arc::clone(config)));
+    .with_object_store_config(Some(Arc::clone(config)))
+    .with_bitmap_registry(Arc::clone(bitmaps));
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(

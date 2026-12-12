@@ -1433,53 +1433,9 @@ mod tests {
             }
         }
 
-        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
-        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-            256 * 1024 * 1024,
-        ));
-        let sink = planner_sink(&data_dir);
-        let segment_query_planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog_arc),
-            data_dir.clone(),
-            index_cache,
-            None,
-            None,
-            None,
-            Arc::clone(&sink),
-        );
-        let query_planner = StarTreeQueryPlanner {
-            extension_planners: vec![Arc::new(segment_query_planner)],
-        };
-        let parts = rust_olap::session::SessionParts::new(optimizer, query_planner, sink);
-        let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
-
-        let cat = catalog_arc.read().unwrap();
-        let table_meta = cat.get_table("cities").expect("table");
-        let segments: Vec<Arc<rust_olap::parquet_segment::ParquetSegment>> = table_meta
-            .segments()
-            .iter()
-            .map(|seg| {
-                let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
-                Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
-                    seg_dir.clone(),
-                    seg_dir.join("data.parquet").to_string_lossy().into_owned(),
-                    Arc::clone(table_meta.schema()),
-                    None,
-                    None,
-                    seg.row_count,
-                ))
-            })
-            .collect();
-        let schema = Arc::clone(table_meta.schema());
-        drop(cat);
-
-        let table = rust_olap::table_provider::SegmentTable::new(
-            schema,
-            segments,
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
-        ctx.register_table("cities", Arc::new(table))
-            .expect("register");
+        // Resolve through OlapSchema (production's capture point) so the
+        // aggregation rewrite and its planning use this statement's one view.
+        let ctx = create_star_tree_session(&catalog_arc, &data_dir);
 
         let df = ctx
             .sql("SELECT country, SUM(population) AS total_pop FROM cities GROUP BY country ORDER BY country")

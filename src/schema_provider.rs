@@ -321,7 +321,41 @@ impl SchemaProvider for OlapSchema {
                 .await?;
                 return Ok(Some(Arc::new(captured)));
             }
-            return Ok(Some(provider));
+            // A non-mutable explicit provider still resolves through the
+            // catalog: the statement's one capture is the same sealed/validity
+            // view the extension planner uses. A provider the catalog does not
+            // know is returned unchanged (it can only be scanned).
+            let known = self
+                .catalog
+                .read()
+                .map_err(|error| {
+                    DataFusionError::Internal(format!("catalog lock poisoned: {error}"))
+                })?
+                .get_table(name)
+                .is_some();
+            if !known {
+                return Ok(Some(provider));
+            }
+            let star_tree_cache = Arc::new(StarTreeIndexCache::new(0));
+            let snapshot = crate::table_snapshot::TableSnapshot::capture_catalog(
+                &crate::table_snapshot::SnapshotCatalog {
+                    catalog: &self.catalog,
+                    bitmaps: self.bitmap_registry.as_ref(),
+                    table_name: name,
+                    star_tree_cache: &star_tree_cache,
+                    inverted_cache: Some(&self.inverted_cache),
+                    bloom_cache: Some(&self.bloom_cache),
+                    range_cache: self.range_cache.as_ref(),
+                    metadata_cache: &self.parquet_metadata_cache,
+                    object_store: self.object_store_config.as_ref(),
+                },
+            )
+            .map(crate::table_snapshot::CatalogCapture::into_metadata_snapshot)
+            .map_err(|error| DataFusionError::External(error.into()))?;
+            return Ok(Some(Arc::new(CapturedProvider::new(
+                provider,
+                Arc::new(snapshot),
+            ))));
         }
 
         let storage = Self {
@@ -615,6 +649,44 @@ mod tests {
         assert!(
             error.to_string().contains("validity"),
             "names the missing validity, got: {error}"
+        );
+    }
+
+    /// A non-mutable override that the catalog knows still resolves through a
+    /// captured provider: its statement sees one sealed/validity view, exactly
+    /// like the catalog-backed path. An override the catalog does not know is
+    /// returned unchanged (there is nothing to capture or rewrite).
+    #[tokio::test]
+    async fn a_non_mutable_override_resolves_with_the_statement_capture() {
+        let tmp = TempDir::new().unwrap();
+        let mut catalog = Catalog::new(tmp.path());
+        catalog.create_table("items", test_schema()).unwrap();
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        let known = Arc::new(
+            datafusion::datasource::MemTable::try_new(test_schema(), vec![vec![]]).unwrap(),
+        );
+        schema
+            .register_table("items".into(), Arc::clone(&known) as Arc<dyn TableProvider>)
+            .unwrap();
+        let resolved = schema.table("items").await.unwrap().unwrap();
+        assert!(
+            resolved.downcast_ref::<CapturedProvider>().is_some(),
+            "a catalog-backed override must carry its statement capture"
+        );
+
+        schema
+            .register_table("view_only".into(), known as Arc<dyn TableProvider>)
+            .unwrap();
+        let resolved = schema.table("view_only").await.unwrap().unwrap();
+        assert!(
+            resolved.downcast_ref::<CapturedProvider>().is_none(),
+            "an unknown override stays a plain scan"
         );
     }
 
