@@ -348,7 +348,7 @@ async fn mixed_index_fixture() -> (
     ));
     let catalog = Arc::new(RwLock::new(Catalog::new(root)));
     let indexed = add_csv_segment(&catalog, root, "indexed", "id,v\na,10\nb,20\n").await;
-    let fallback = add_csv_segment(&catalog, root, "fallback", "id,v\nc,30\nd,40\n").await;
+    let _fallback = add_csv_segment(&catalog, root, "fallback", "id,v\nc,30\nd,40\n").await;
     let config = indexed_config();
     catalog
         .write()
@@ -364,28 +364,6 @@ async fn mixed_index_fixture() -> (
     .await;
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &indexed, (0u32..2).collect()).unwrap();
-    let bitmap = get_bitmap(&registry, "events", &indexed).unwrap();
-    let schema = catalog_schema(&catalog);
-    let segments = vec![
-        Arc::new(sealed_segment(
-            &catalog,
-            root,
-            &indexed,
-            Arc::clone(&schema),
-            Some(config.clone()),
-            Some(Arc::clone(&bitmap)),
-            Arc::new(StarTreeIndexCache::new(1 << 20)),
-        )),
-        Arc::new(sealed_segment(
-            &catalog,
-            root,
-            &fallback,
-            Arc::clone(&schema),
-            Some(config),
-            None,
-            Arc::new(StarTreeIndexCache::new(0)),
-        )),
-    ];
     let planner_sink = common::planner_sink(&root);
     let planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog),
@@ -419,13 +397,6 @@ async fn mixed_index_fixture() -> (
         Arc::clone(&metadata),
     )
     .with_bitmap_registry(Arc::clone(&registry));
-    let table = SegmentTable::new(schema, segments, Arc::clone(&metadata));
-    olap_schema
-        .register_table(
-            "events".to_owned(),
-            Arc::new(table) as Arc<dyn TableProvider>,
-        )
-        .unwrap();
     ctx.catalog("datafusion")
         .unwrap()
         .register_schema("public", Arc::new(olap_schema))
@@ -1055,8 +1026,7 @@ async fn mutable_sealed_upsert_fixture() -> (
         None,
         Arc::clone(&planner_sink),
     )
-    .with_bitmap_registry(Arc::clone(&registry))
-    .with_mutable_segments(mutable_registry);
+    .with_bitmap_registry(Arc::clone(&registry));
     let parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {

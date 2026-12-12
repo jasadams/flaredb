@@ -55,6 +55,7 @@ use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
+use rust_olap::star_tree::builder::StarTreeBuilder;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
@@ -82,7 +83,7 @@ fn sums_of(rows: &[(&'static str, i64)]) -> Vec<(String, i64)> {
 fn events_schema() -> SchemaRef {
     Arc::new(ArrowSchema::new(vec![
         Field::new("country", DataType::Utf8, true),
-        Field::new("v", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
     ]))
 }
 
@@ -296,12 +297,95 @@ async fn cold_scan_serves_committed_without_local_star_tree() {
     );
 }
 
+/// A Ready owned star-tree must still have its pinned raw scan as the fallback.
+///
+/// The artifact is built with `SUM(v)` only, so it cannot answer `COUNT(v)`.
+/// `v` is non-nullable, so the pinned scan's schema proof can. The request is
+/// planned (the serving config claims `COUNT(v)`) and must succeed through that
+/// fallback; without the fallback the segment fails "cannot serve this request".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ready_owned_star_tree_uses_the_pinned_scan_for_count_proofs() {
+    let env = TestEnv::new("ownedfallback");
+    let sink = open_owned_sink(&env).await;
+    let engine = Engine::build(&env, &sink);
+
+    let meta = seal_committed_segment_to_iceberg(&sink).await;
+    engine.add_committed_segment_without_local_dir(meta);
+
+    let serving = StarTreeConfig {
+        dimensions_split_order: vec!["country".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "v".to_owned(),
+            functions: vec![AggregationFunction::Sum, AggregationFunction::Count],
+        }],
+        max_leaf_records: 1,
+    };
+    engine
+        .catalog
+        .write()
+        .expect("catalog lock")
+        .apply_config("events", |s| s.star_tree = Some(serving.clone()))
+        .expect("set serving config");
+    // The index carries SUM(v) only; COUNT(v) needs the fallback's proof.
+    engine.publish_ready_artifact(&serving).await;
+
+    let sql = "SELECT country, COUNT(v), SUM(v) FROM events GROUP BY country";
+    let plan = engine.plan(sql).await;
+    let info = extract_query_path(&plan);
+    assert_eq!(
+        info.path,
+        QueryPath::SegmentQuery,
+        "the Ready owned star-tree must serve the aggregate: {info:?}"
+    );
+    assert_eq!(info.indexed_segments, 1, "one indexed segment: {info:?}");
+
+    let batches = datafusion::physical_plan::collect(plan, engine.ctx.task_ctx())
+        .await
+        .expect("the pinned scan count proof must serve COUNT(v)");
+    let mut rows: Vec<(String, i64, i64)> = Vec::new();
+    for batch in &batches {
+        let countries = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country Utf8");
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count Int64");
+        let sums = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum Int64");
+        for i in 0..batch.num_rows() {
+            rows.push((
+                countries.value(i).to_owned(),
+                counts.value(i),
+                sums.value(i),
+            ));
+        }
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            ("DE".to_owned(), 1, 20),
+            ("JP".to_owned(), 1, 40),
+            ("US".to_owned(), 2, 40),
+        ],
+        "the count proof must return the ground-truth aggregate"
+    );
+}
+
 /// The wired engine: a local `OlapSchema` table plus the owned Iceberg sink.
 struct Engine {
     ctx: SessionContext,
     catalog: Arc<RwLock<Catalog>>,
     sink: Arc<IcebergSink>,
     data_dir: PathBuf,
+    registry: Arc<IcebergStarTreeRegistry>,
 }
 
 impl Engine {
@@ -369,6 +453,7 @@ impl Engine {
             catalog,
             sink: Arc::clone(sink),
             data_dir,
+            registry,
         }
     }
 
@@ -417,6 +502,61 @@ impl Engine {
             .expect("set local star-tree config");
         cat.add_segment("events", meta)
             .expect("add committed segment");
+    }
+
+    /// Publish a `Ready` owned star-tree artifact for the committed snapshot.
+    ///
+    /// The artifact is written with a legacy `COUNT(column)` state (tag 1), as
+    /// an older writer produced: the index alone cannot certify the count, the
+    /// pinned scan's non-null proof must supplement it.
+    async fn publish_ready_artifact(&self, serving_config: &StarTreeConfig) {
+        let captured = self
+            .sink
+            .capture_committed_snapshot("events")
+            .await
+            .expect("committed snapshot")
+            .expect("events is committed");
+        let snapshot = captured.snapshot_id.expect("snapshot id");
+        let index = StarTreeBuilder::build(&[batch_of(&committed_rows())], serving_config)
+            .expect("build artifact index");
+        let tmp = tempfile::Builder::new()
+            .prefix("owned-ready-")
+            .suffix(".idx")
+            .tempfile()
+            .expect("temp artifact");
+        index.write_to(tmp.path()).expect("serialize artifact");
+        let mut bytes = std::fs::read(tmp.path()).expect("read artifact");
+        // Rewrite the COUNT(v) metric tag from NON_NULL_COUNT_TAG (5) to the
+        // legacy count tag (1): an artifact from before the non-null proof.
+        let legacy = [1, 0, 0, 0, b'v', 5];
+        let position = bytes
+            .windows(legacy.len())
+            .position(|window| window == legacy)
+            .expect("artifact records COUNT(v)");
+        bytes[position + legacy.len() - 1] = 1;
+        let (store, prefix) = self
+            .registry
+            .shared_index_store()
+            .expect("index store is configured");
+        let namespace = self.sink.namespace().to_url_string();
+        let key = rust_olap::iceberg_startree::build::artifact_key(
+            &prefix,
+            OWNED_CATALOG_NAME,
+            &namespace,
+            "events",
+            snapshot,
+        );
+        rust_olap::object_storage::put_object_bytes(&store, &key, bytes)
+            .await
+            .expect("upload artifact");
+        let qualified = format!("{OWNED_CATALOG_NAME}.{namespace}.events");
+        self.registry
+            .register_config(&qualified, serving_config.clone(), snapshot);
+        self.registry.mark_ready(
+            &qualified,
+            snapshot,
+            Arc::from(format!("s3://{}/{}", store.bucket, key).as_str()),
+        );
     }
 
     /// Register ONLY the committed segment's catalog entry (S3

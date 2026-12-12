@@ -786,10 +786,9 @@ impl HarnessBuilder {
                 Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
             )
             .expect("register mutable table provider override");
-            // Mirror recovery.rs: register the live provider in the
-            // planner's table-provider registry too, so `select_hybrid_input`
-            // takes its provider branch in tests exactly like production
-            // (FLA-194 finding 5).
+            // Mirror recovery.rs: keep the live provider in the shared
+            // table-provider registry other components (ingestion, file load,
+            // indexer) consult.
             rust_olap::ingestion::mutable_table_provider::register_table_provider(
                 &table_providers,
                 &self.table_name,
@@ -1042,11 +1041,10 @@ pub fn oracle_session() -> SessionContext {
 ///
 /// Returns the session, the shared inverted-index cache (so tests can assert
 /// how many inverted-index loads a query triggers on the `SegmentQuery`
-/// path, FLA-119), and the mutable-table-provider registry the planner holds
-/// — `main.rs` passes the populated `repl_state.table_provider_registry`
-/// there, so harnesses that register a `MutableTableProvider` (mirroring
-/// recovery) must register it here too or `select_hybrid_input` never takes
-/// its provider branch in tests.
+/// path, FLA-119), and the mutable-table-provider registry `main.rs` shares
+/// with ingestion. Harnesses that register a `MutableTableProvider`
+/// (mirroring recovery) register it on the session override, which is the
+/// statement's capture point, and in this registry for the other consumers.
 pub fn create_test_session(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -1161,11 +1159,10 @@ pub fn create_test_session_with_bitmaps_and_runtime(
     )
     .with_column_cache(Arc::clone(&column_cache))
     .with_metadata_cache(Arc::clone(&metadata_cache))
-    .with_table_providers(Arc::clone(&table_providers))
     .with_bitmap_registry(bitmap_registry);
-    if let Some(registry) = mutable_registry {
-        segment_query_planner = segment_query_planner.with_mutable_segments(registry);
-    }
+    // The statement capture comes from OlapSchema's live provider override, so
+    // the planner no longer holds a mutable/provider registry of its own.
+    let _ = mutable_registry;
     // main.rs wires the planner's object-store config only when S3 is
     // configured.
     if let Some(ref s3) = s3_config {

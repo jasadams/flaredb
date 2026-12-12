@@ -1,11 +1,12 @@
 //! FLA-243: one query timeout at the HTTP and Flight entry points, and a
 //! dropped Flight stream stops the query on the server.
 //!
-//! Every test queries a table large enough that the self-join evaluates two
-//! billion pairs and runs for over a minute unbounded. Nothing sleeps or fakes
-//! slowness: the timeout fires while real DataFusion work is in flight, and the
-//! cancellation test observes the shared memory pool (the aggregate's own
-//! reservation) returning to its baseline.
+//! Every test queries a table large enough that the hash join runs for over ten
+//! seconds unbounded in fast-test (measured 12.6 s for the count query and
+//! 33.4 s for the allocating one). Nothing sleeps or fakes slowness: the
+//! timeout fires while real DataFusion work is in flight, and the cancellation
+//! test observes the shared memory pool (the aggregate's own reservation)
+//! returning to its baseline.
 
 mod common;
 
@@ -29,8 +30,8 @@ use futures::{StreamExt, TryStreamExt};
 use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
 use tempfile::TempDir;
 
-/// Four segments of half a million rows: the filtered self-join below evaluates
-/// two billion pairs and runs for over a minute unbounded.
+/// Four segments of half a million rows: the hash join below runs for over ten
+/// seconds unbounded in fast-test.
 const ROWS_PER_SEGMENT: i64 = 500_000;
 const SEGMENTS: i64 = 4;
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -131,13 +132,12 @@ async fn slow_fixture() -> SlowFixture {
     }
 }
 
-/// The genuinely slow statement: a self-join over 2,000,000 rows. Each of the
-/// 1,000 values of `v` matches 2,000 × 2,000 rows and `id < id` keeps half:
-/// about 2 × 10^9 nested-loop pairs, over a minute unbounded.
+/// The genuinely slow statement: a hash join over 2,000,000 rows. Measured
+/// 12.6 s unbounded in fast-test, well past the 1 s budget.
 const SLOW_SQL: &str = "SELECT COUNT(*) FROM slow a JOIN slow b ON a.v = b.v AND a.id < b.id";
 
-/// A group-by over the same join, so the aggregate holds a real memory
-/// reservation in the shared pool while it runs.
+/// A group-by over the same hash join (measured 33.4 s unbounded), so the
+/// aggregate holds a real memory reservation in the shared pool while it runs.
 const ALLOCATING_SLOW_SQL: &str =
     "SELECT a.id, COUNT(*) AS c FROM slow a JOIN slow b ON a.v = b.v AND a.id < b.id GROUP BY a.id";
 
@@ -452,12 +452,12 @@ fn event_ids(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
-/// Base ran each statement on a nested session whose admission catalog refused
-/// writes and whose SET was thrown away. The shared session must not let either
-/// change it: DDL and SET are rejected, and later queries and the live streaming
-/// provider are unchanged.
+/// Base accepted SET / RESET / BEGIN / COMMIT / ROLLBACK as success with no
+/// lasting effect, and refused DDL/DML/COPY. Keep exactly that: session
+/// statements are planned but never executed on the shared session, and later
+/// queries and the live streaming provider are unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_rejects_ddl_and_set_without_changing_later_queries() {
+async fn http_accepts_session_statements_and_rejects_ddl_dml_and_copy() {
     use axum::http::StatusCode;
 
     let h = common::OptimizationTestHarness::builder()
@@ -474,10 +474,10 @@ async fn http_rejects_ddl_and_set_without_changing_later_queries() {
     );
 
     for sql in [
-        "SET datafusion.execution.batch_size = 12345",
         "CREATE VIEW stolen AS SELECT 1",
         "DROP TABLE events",
         "INSERT INTO events VALUES (3)",
+        "COPY events TO '/private/tmp/flaredb-fla243-copy-should-not-exist.parquet'",
     ] {
         let (status, body) = http_rows(&h, sql).await;
         assert_eq!(
@@ -486,10 +486,29 @@ async fn http_rejects_ddl_and_set_without_changing_later_queries() {
             "`{sql}` must be rejected at planning: {body}"
         );
     }
+    assert!(
+        !std::path::Path::new("/private/tmp/flaredb-fla243-copy-should-not-exist.parquet").exists(),
+        "a rejected COPY TO must not write a server-side file"
+    );
+
+    for sql in [
+        "SET datafusion.execution.batch_size = 12345",
+        "RESET datafusion.execution.batch_size",
+        "START TRANSACTION",
+        "COMMIT",
+        "ROLLBACK",
+    ] {
+        let (status, body) = http_rows(&h, sql).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "`{sql}` must be a no-op success: {body}"
+        );
+    }
     assert_eq!(
         h.ctx.copied_config().batch_size(),
         batch_size,
-        "SET must not mutate the shared session"
+        "session statements must not mutate the shared session"
     );
     let (after, body) = http_rows(&h, "SELECT id FROM events ORDER BY id").await;
     assert_eq!(after, StatusCode::OK, "{body}");
@@ -501,19 +520,20 @@ async fn http_rejects_ddl_and_set_without_changing_later_queries() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_rejects_ddl_and_set_without_changing_later_queries() {
+async fn flight_accepts_session_statements_and_rejects_ddl_dml_and_copy() {
     let h = common::OptimizationTestHarness::builder()
         .table("events", "id\n1\n")
         .mutable_segment("id\n2\n")
         .build()
         .await;
+    let batch_size = h.ctx.copied_config().batch_size();
     let addr = start_flight_server(h.ctx.clone(), Duration::from_secs(30)).await;
     let mut client = flight_client(addr).await;
     for sql in [
-        "SET datafusion.execution.batch_size = 12345",
         "CREATE VIEW stolen AS SELECT 1",
         "DROP TABLE events",
         "INSERT INTO events VALUES (3)",
+        "COPY events TO '/private/tmp/flaredb-fla243-flight-copy-should-not-exist.parquet'",
     ] {
         let error = client
             .execute(sql.to_owned(), None)
@@ -528,12 +548,44 @@ async fn flight_rejects_ddl_and_set_without_changing_later_queries() {
             "{sql}: {status:?}"
         );
     }
+
+    // SET is a no-op success at both get_flight_info and do_get.
+    let info = client
+        .execute(
+            "SET datafusion.execution.batch_size = 12345".to_owned(),
+            None,
+        )
+        .await
+        .expect("SET must succeed");
+    let mut flight = FlightServiceClient::new(flight_channel(addr).await);
+    let response = flight
+        .do_get(flight_ticket(info))
+        .await
+        .expect("SET do_get must succeed");
+    let statement_batches: Vec<RecordBatch> =
+        arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(
+            response
+                .into_inner()
+                .map_err(|e| arrow_flight::error::FlightError::Tonic(Box::new(e))),
+        )
+        .try_collect()
+        .await
+        .expect("decode SET");
+    assert!(
+        statement_batches.is_empty(),
+        "a session statement returns no rows"
+    );
+    assert_eq!(
+        h.ctx.copied_config().batch_size(),
+        batch_size,
+        "SET must not mutate the shared session"
+    );
+
     // The rows still come from the live MutableTableProvider.
     let info = client
         .execute("SELECT id FROM events ORDER BY id".to_owned(), None)
         .await
         .expect("query");
-    let mut flight = FlightServiceClient::new(flight_channel(addr).await);
     let response = flight.do_get(flight_ticket(info)).await.expect("do_get");
     let batches: Vec<RecordBatch> =
         arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(
@@ -545,4 +597,47 @@ async fn flight_rejects_ddl_and_set_without_changing_later_queries() {
         .await
         .expect("decode");
     assert_eq!(event_ids(&batches), vec![1, 2]);
+}
+
+/// A client that stops reading past the deadline must still see
+/// `DEADLINE_EXCEEDED`, not a silently truncated success: the producer has to
+/// report that its budget expired once the channel closes, even though the
+/// buffered batches are still drained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_slow_reader_past_the_deadline_gets_an_error_not_a_truncated_success() {
+    let _heavy = HEAVY.lock().await;
+    let fixture = slow_fixture().await;
+    let addr = start_flight_server(fixture.ctx.clone(), TIMEOUT).await;
+    let mut client = flight_client(addr).await;
+    let sql = "SELECT a.id, a.v, a.id + a.v AS w FROM slow a";
+    let info = client.execute(sql.to_owned(), None).await.expect("info");
+    let mut flight = FlightServiceClient::new(flight_channel(addr).await);
+    let mut stream = flight
+        .do_get(flight_ticket(info))
+        .await
+        .expect("do_get")
+        .into_inner();
+
+    // Read one message so the producer starts, then stop reading past the
+    // budget while more batches are produced.
+    stream
+        .next()
+        .await
+        .expect("first message")
+        .expect("first item");
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+    let mut error = None;
+    while let Some(item) = stream.next().await {
+        if let Err(status) = item {
+            error = Some(status);
+            break;
+        }
+    }
+    let status = error.expect("a slow reader must see the deadline, not a truncated success");
+    assert_eq!(
+        status.code(),
+        tonic::Code::DeadlineExceeded,
+        "a slow reader past the budget must report DEADLINE_EXCEEDED: {status:?}"
+    );
 }
