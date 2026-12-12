@@ -330,10 +330,11 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
 // Background indexer — Delete jobs
 // ---------------------------------------------------------------------------
 
-/// Submit a Delete job after building an index. Verify the .startree file
-/// is removed and catalog metadata is cleared.
+/// Submit a Delete job after building an index. Verify the record is cleared
+/// and the file is kept for the startup sweep; nothing deletes index files at
+/// runtime.
 #[tokio::test]
-async fn background_indexer_deletes_index_files() {
+async fn background_indexer_clears_the_record_and_keeps_the_file_for_startup() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
@@ -366,6 +367,7 @@ async fn background_indexer_deletes_index_files() {
         .expect("star-tree state");
     let index_path = seg_dir.join(&recorded.files[0]);
     assert!(index_path.is_file());
+    let original_bytes = std::fs::read(&index_path).unwrap();
     let (context, captured_plan) = indexed_population_sum_plan(&catalog, &data_dir).await;
     // Match the real DROP INDEX command: desired config is cleared before jobs.
     {
@@ -386,14 +388,19 @@ async fn background_indexer_deletes_index_files() {
     drain_indexer(&mut indexer).await;
     indexer.shutdown().await;
 
-    // Verify the recorded file is gone.
+    // The file is untouched: a query may hold the name without having loaded it,
+    // and only the startup sweep may delete superseded index files.
     assert!(
-        !index_path.exists(),
-        "the recorded star-tree file should be deleted after the Delete job"
+        index_path.exists(),
+        "a Delete job must leave the index file for the startup sweep"
+    );
+    assert_eq!(
+        std::fs::read(&index_path).unwrap(),
+        original_bytes,
+        "the index bytes are unchanged by the Delete job"
     );
 
-    // The plan captured before the delete still answers: the executor falls back
-    // to the raw scan when its index file is gone.
+    // The plan captured before the delete still answers from the same bytes.
     let rows = datafusion::physical_plan::collect(captured_plan, context.task_ctx())
         .await
         .unwrap();

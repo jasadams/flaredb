@@ -527,36 +527,15 @@ fn clear_deleted_star_tree(
                 .any(|segment| segment.id == job.segment_id),
             "index segment missing"
         );
-        let recorded: Vec<String> = table
-            .segments()
-            .iter()
-            .find(|segment| segment.id == job.segment_id)
-            .and_then(|segment| segment.indexes.star_tree.as_ref())
-            .map(|state| state.files.clone())
-            .unwrap_or_default();
         cat.set_segment_index(
             &job.table_name,
             &job.segment_id,
             SidecarKind::StarTree,
             None,
         )?;
-        // The record is cleared first: new queries resolve no star-tree. Any
-        // reader that resolved the old file keeps its bytes until it is done.
-        for filename in recorded {
-            let path = cat
-                .data_dir()
-                .join("tables")
-                .join(&job.table_name)
-                .join(&job.segment_id)
-                .join(filename);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).context("retire unmanaged star-tree index");
-                }
-            }
-        }
+        // Clear the record only. The files stay for the startup sweep because
+        // no path deletes index files at runtime: a query may have resolved the
+        // name without loading it yet, and DROP deletes the whole directory.
         drop(cat);
         Ok(())
     };
