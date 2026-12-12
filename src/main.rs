@@ -5,6 +5,8 @@ mod recovery;
 mod repl;
 mod table_config_loader;
 mod table_source;
+#[cfg(test)]
+mod test_support;
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -269,8 +271,6 @@ async fn main() -> Result<()> {
         }),
     )?;
 
-    rust_olap::storage_drop::recover_pending_drops(&data_dir, &repl_state.iceberg_sink).await?;
-
     repl_state.recovery = Arc::clone(&recovery_registry);
 
     // The config files' tables, then every table's sealed state (and, for an
@@ -493,7 +493,7 @@ async fn main() -> Result<()> {
         println!("  .tables                                      — list registered tables");
         println!("  .schema <table_name>                         — show table schema");
         println!(
-            "  .drop <table_name>                           — drop a table and delete its data"
+            "  .drop <table_name>                           — drop a table and delete its local state"
         );
         println!(
             "  .index <table> set '<json>'                  — set star-tree index config on a table"
@@ -813,9 +813,7 @@ fn run_background_recovery(
     repl_state: &mut ReplState,
     recovery_registry: &rust_olap::health::RecoveryRegistry,
 ) {
-    if let Err(e) =
-        recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, recovery_registry)
-    {
+    if let Err(e) = recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state) {
         record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
     }
     if let Err(e) = seed_unstarted_tables(recovery_registry, catalog) {

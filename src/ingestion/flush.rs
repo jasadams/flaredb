@@ -151,6 +151,7 @@ pub async fn seal_segment(
         IndexRecord {
             parquet_location: data_file.url.clone(),
             row_count,
+            table_uuid: native_uuid.map(str::to_owned),
             indexes: built.clone(),
         }
         .write(&segment_dir)?;

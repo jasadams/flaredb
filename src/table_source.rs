@@ -57,6 +57,10 @@ pub struct LiveSource {
     stop_signal: Notify,
     tasks: Mutex<Vec<Arc<IngestionTask>>>,
     partitions: AtomicI32,
+    /// Set by the metadata watcher just before it returns, so a test can prove
+    /// the watcher task has finished (not merely been asked to stop).
+    #[cfg(test)]
+    watcher_stopped: AtomicBool,
 }
 
 impl LiveSource {
@@ -68,6 +72,8 @@ impl LiveSource {
             stop_signal: Notify::new(),
             tasks: Mutex::new(Vec::new()),
             partitions: AtomicI32::new(0),
+            #[cfg(test)]
+            watcher_stopped: AtomicBool::new(false),
         })
     }
 
@@ -76,28 +82,31 @@ impl LiveSource {
         self.partitions.load(Ordering::Acquire)
     }
 
-    /// The partition tasks that exist now.
-    ///
-    /// # Errors
-    /// The task list lock is poisoned.
-    pub fn tasks(&self) -> Result<Vec<Arc<IngestionTask>>> {
-        Ok(self
-            .tasks
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion tasks lock poisoned: {e}"))?
-            .clone())
+    /// Whether the metadata watcher task has returned. `ActiveIngestion::stop`
+    /// awaits it, so a stopped table reports `true` here.
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_stopped_watching(&self) -> bool {
+        self.watcher_stopped.load(Ordering::Acquire)
+    }
+
+    /// The partition tasks that exist now. A poisoned lock still exposes its
+    /// intact list: every task must be abortable and awaitable, so a DROP never
+    /// loses track of one because of a panic elsewhere.
+    pub fn tasks(&self) -> Vec<Arc<IngestionTask>> {
+        match self.tasks.lock() {
+            Ok(tasks) => tasks.clone(),
+            Err(poison) => poison.into_inner().clone(),
+        }
     }
 
     /// Give back the partitions that were registered with the runtime but never
     /// activated (an activation that kept failing), so stopping the table has
     /// nothing left to wait for.
-    ///
-    /// # Errors
-    /// The runtime registry is poisoned.
-    pub fn release_pending(&self) -> Result<()> {
+    pub fn release_pending(&self) {
         self.spec
             .runtime
-            .unregister_pending_source(&self.spec.config)
+            .unregister_pending_source(&self.spec.config);
     }
 
     /// Ask the watcher and every partition task to stop, without waiting.
@@ -118,9 +127,15 @@ impl LiveSource {
         loop {
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
-                () = self.stop_signal.notified() => return,
+                () = self.stop_signal.notified() => {
+                    #[cfg(test)]
+                    self.watcher_stopped.store(true, Ordering::Release);
+                    return;
+                }
             }
             if self.shutdown.load(Ordering::Acquire) {
+                #[cfg(test)]
+                self.watcher_stopped.store(true, Ordering::Release);
                 return;
             }
             let probe = {
@@ -129,7 +144,11 @@ impl LiveSource {
             };
             let result = tokio::select! {
                 result = probe => result.map_err(anyhow::Error::from).and_then(|r| r),
-                () = self.stop_signal.notified() => return,
+                () = self.stop_signal.notified() => {
+                    #[cfg(test)]
+                    self.watcher_stopped.store(true, Ordering::Release);
+                    return;
+                }
             };
             self.apply_probe(result);
         }
@@ -246,7 +265,7 @@ impl LiveSource {
                 // The partition is registered but readers cannot see it: take
                 // it back so a retry builds it afresh.
                 spec.runtime
-                    .unregister_pending_partition(&spec.config, partition)?;
+                    .unregister_pending_partition(&spec.config, partition);
                 return Err(error);
             }
             println!(

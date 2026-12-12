@@ -400,23 +400,3 @@ mod tests {
         assert!(!same_object("s3://one/key", "s3://two/key"));
     }
 }
-
-/// Durably retain immutable metadata and a traversal scope before shared DROP.
-///
-/// The caller holds sink maintenance from capture through DROP; subsequent
-/// maintenance enumerates manifests and data in bounded resumable steps.
-pub fn journal_owned_drop(
-    table: &Table,
-    data_dir: &std::path::Path,
-    native_uuid: &str,
-    authority: &str,
-    policy: &ReaderPolicy,
-) -> Result<usize> {
-    crate::owned_recovery::enqueue_owned_metadata_scope(
-        table,
-        data_dir,
-        native_uuid,
-        authority,
-        policy,
-    )
-}

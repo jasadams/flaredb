@@ -57,7 +57,18 @@ struct TableInputs {
     upsert: Option<UpsertConfig>,
 }
 
-/// Make the in-memory catalog hold exactly the tables Iceberg holds.
+/// The complete Iceberg table listing and the tables whose definitions could
+/// not be installed.
+#[derive(Debug)]
+pub struct CatalogLoad {
+    /// Every table the Iceberg catalog listed. The listing succeeded completely;
+    /// a table here keeps its local state even when its definition failed.
+    pub iceberg_tables: Vec<String>,
+    pub failures: Vec<TableRecoveryFailure>,
+}
+
+/// Make the in-memory catalog hold exactly the tables Iceberg holds, returning
+/// the complete listing for startup's local-state sweep.
 ///
 /// Each table gets the schema and settings its Iceberg table declares. A table
 /// the catalog holds that Iceberg does not is dropped from memory, one line each
@@ -69,11 +80,11 @@ struct TableInputs {
 pub async fn load_catalog_from_iceberg(
     catalog: &RwLock<Catalog>,
     sink: &IcebergSink,
-) -> Result<Vec<TableRecoveryFailure>> {
-    let names = sink.list_owned_tables().await?;
+) -> Result<CatalogLoad> {
+    let iceberg_tables = sink.list_owned_tables().await?;
     let mut failures = Vec::new();
     let mut installed = HashSet::new();
-    for name in &names {
+    for name in &iceberg_tables {
         let loaded = async {
             let (schema, settings, uuid) = sink.table_definition_with_uuid(name).await?;
             catalog
@@ -92,7 +103,7 @@ pub async fn load_catalog_from_iceberg(
             }),
         }
     }
-    let held: HashSet<String> = names.into_iter().collect();
+    let held: HashSet<&String> = iceberg_tables.iter().collect();
     let removed = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
@@ -102,7 +113,39 @@ pub async fn load_catalog_from_iceberg(
             "Table '{name}' is in the catalog but not in Iceberg, so it is dropped from memory"
         );
     }
-    Ok(failures)
+    Ok(CatalogLoad {
+        iceberg_tables,
+        failures,
+    })
+}
+
+/// Rebuild one table's committed state from Iceberg, as startup does for every
+/// table. Used after an aborted DROP's in-flight seal may have committed.
+///
+/// # Errors
+/// The table's committed state cannot be read or the catalog cannot be updated.
+pub async fn recover_committed_table(
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    targets: RecoveryTargets<'_>,
+    table: &str,
+) -> Result<()> {
+    match recover_table(data_dir, catalog, targets, table).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // What this table's segments are is not known, so it serves none.
+            let replaced = catalog
+                .write()
+                .map_err(|poison| anyhow::anyhow!("catalog lock poisoned: {poison}"))
+                .and_then(|mut catalog| catalog.replace_segments(table, Vec::new()));
+            match replaced {
+                Ok(()) => Err(error),
+                Err(replace_error) => Err(anyhow::anyhow!(
+                    "{error:#}; serving no segments failed: {replace_error:#}"
+                )),
+            }
+        }
+    }
 }
 
 /// Rebuild every table's committed state from Iceberg.
@@ -126,12 +169,7 @@ pub async fn recover_committed_tables(
         .collect();
     let mut failures = Vec::new();
     for name in names {
-        if let Err(error) = recover_table(data_dir, catalog, targets, &name).await {
-            // What this table's segments are is not known, so it serves none.
-            catalog
-                .write()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-                .replace_segments(&name, Vec::new())?;
+        if let Err(error) = recover_committed_table(data_dir, catalog, targets, &name).await {
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }

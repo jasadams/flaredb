@@ -630,64 +630,6 @@ async fn step_current_table(
     Ok(())
 }
 
-/// Durable O(1) DROP handoff. No manifest/data inventory is materialized in
-/// the command; maintenance resumes this immutable metadata scope after DROP.
-pub(crate) fn enqueue_owned_metadata_scope(
-    table: &Table,
-    data_dir: &Path,
-    native_uuid: &str,
-    authority: &str,
-    policy: &ReaderPolicy,
-) -> Result<usize> {
-    ensure!(
-        ReaderPolicy::from_properties(table.metadata().properties())? == *policy,
-        "owned DROP policy mismatch"
-    );
-    let location = table.metadata_location_result()?.to_owned();
-    let scope = OwnedEnumerationScope {
-        name: table.identifier().name.clone(),
-        uuid: native_uuid.to_owned(),
-        metadata_location: location.clone(),
-        steps: 0,
-        complete: false,
-    };
-    persist_scope(data_dir, &scope)?;
-    let id = candidate_id(native_uuid, &location, &location);
-    ensure!(
-        prepare_writer_root_with_dependencies(
-            data_dir,
-            RetirementRoot {
-                root_id: id.clone(),
-                table_uuid: native_uuid.to_owned(),
-                authority: authority.to_owned(),
-                identity: location.clone(),
-                policy_id: policy.policy_id.clone(),
-                objects: vec![location],
-                state: RetirementState::Prepared,
-                next_object: 0,
-                retained_bytes: 0,
-            },
-            vec![],
-            true
-        )?,
-        "owned DROP retirement gate is not installed"
-    );
-    bind_writer_enumeration_scope(data_dir, &id, &scope_path(data_dir, &scope))?;
-    // A running collector may already have finished its startup inventory.
-    // Re-enable lazy scope paging without discarding configured index authority.
-    let mut cursors = RECOVERY
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|error| anyhow::anyhow!("owned recovery cursors poisoned: {error}"))?;
-    let cursor = cursors.entry(data_dir.to_owned()).or_default();
-    cursor.complete = false;
-    cursor.names = None;
-    cursor.replay_complete = false;
-    cursor.replay_scopes = None;
-    drop(cursors);
-    Ok(1)
-}
-
 fn candidate_id(uuid: &str, identity: &str, object: &str) -> String {
     format!(
         "{:x}",

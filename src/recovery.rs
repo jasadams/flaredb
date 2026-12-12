@@ -210,9 +210,11 @@ pub async fn prepare_committed_state(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<()> {
-    let definition_failures =
+    let load =
         rust_olap::committed_recovery::load_catalog_from_iceberg(catalog, &repl_state.iceberg_sink)
             .await?;
+    let definition_failures = load.failures;
+    let iceberg_tables = load.iceberg_tables;
     if let Some(dir) = config_dir
         && let Err(e) = crate::table_config_loader::load_table_configs(
             dir,
@@ -234,14 +236,121 @@ pub async fn prepare_committed_state(
             "Failed to read the definition of '{}': {:#}",
             failure.table, failure.error
         );
-        rust_olap::health::mark_unavailable(
-            &repl_state.recovery,
-            &failure.table,
-            &format!("{:#}", failure.error),
-        )?;
-        record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
+        record_unavailable_table(repl_state, &failure.table, &failure.error)?;
     }
+    // The complete Iceberg listing that installed the catalog is the authority
+    // for which local directories belong to a table that exists. A failed
+    // listing already aborted startup; nothing was removed.
+    remove_local_tables_absent_from_iceberg(data_dir, catalog, &iceberg_tables)?;
     recover_committed_tables(data_dir, catalog, repl_state).await
+}
+
+/// Returns every table UUID recorded by the directory's segment index records,
+/// in directory order; records without a UUID contribute nothing.
+fn local_record_uuids(table_dir: &Path) -> Result<Vec<String>> {
+    let mut uuids = Vec::new();
+    for entry in std::fs::read_dir(table_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(record) = rust_olap::index_state::IndexRecord::read(&entry.path())? else {
+            continue;
+        };
+        if let Some(uuid) = record.table_uuid {
+            uuids.push(uuid);
+        }
+    }
+    Ok(uuids)
+}
+
+/// Delete local table directories that belong to no table that exists, and
+/// directories still bound to a dropped generation of a reused table name.
+///
+/// A DROP deletes the Iceberg table first (the durable step) and then the local
+/// table directory. A crash between the two leaves the directory behind; a
+/// table of that name no longer exists, or its Iceberg UUID differs from the
+/// one the directory records, so the directory is garbage and is removed here.
+///
+/// A directory is kept when its name is in the complete Iceberg listing (even
+/// if its definition could not be installed and it is not in the catalog) or in
+/// the recovered catalog (an `Unavailable` table). A directory with no index
+/// record cannot be proven stale and is kept; committed recovery binds or
+/// retires each record by its committed-file identity.
+fn remove_local_tables_absent_from_iceberg(
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    iceberg_tables: &[String],
+) -> Result<()> {
+    let tables_dir = data_dir.join("tables");
+    let entries = match std::fs::read_dir(&tables_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("list local table directories in '{}'", tables_dir.display())
+            });
+        }
+    };
+    let catalog_tables: std::collections::HashMap<String, String> = {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        catalog
+            .list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                catalog
+                    .get_table(name)
+                    .map(|table| (name.to_owned(), table.table_uuid().to_owned()))
+            })
+            .collect()
+    };
+    let iceberg_tables: std::collections::HashSet<&str> =
+        iceberg_tables.iter().map(String::as_str).collect();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Some(current_uuid) = catalog_tables.get(&name) else {
+            if iceberg_tables.contains(name.as_str()) {
+                // Iceberg holds the table but its definition could not be
+                // installed: keep its local state rather than delete a live
+                // table's directory.
+                continue;
+            }
+            std::fs::remove_dir_all(&path).with_context(|| {
+                format!(
+                    "delete local directory '{}' of a table Iceberg does not hold",
+                    path.display()
+                )
+            })?;
+            eprintln!("Deleted local state of '{name}': Iceberg does not hold the table");
+            continue;
+        };
+        let recorded_uuids = local_record_uuids(&path)?;
+        if recorded_uuids.is_empty() {
+            // No index record names a generation (the table has no sidecars, or
+            // the state predates the field): keep it and let committed recovery
+            // bind or retire it by its committed-file identity.
+            continue;
+        }
+        if recorded_uuids.iter().any(|uuid| uuid != current_uuid) {
+            std::fs::remove_dir_all(&path).with_context(|| {
+                format!(
+                    "delete local directory '{}' of a dropped table generation",
+                    path.display()
+                )
+            })?;
+            eprintln!(
+                "Deleted local state of '{name}': its index records name another table generation"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Rebuild every table's committed state from Iceberg before any query is served
@@ -256,7 +365,6 @@ pub async fn recover_committed_tables(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<()> {
-    let recovery = &repl_state.recovery;
     let failures = rust_olap::committed_recovery::recover_committed_tables(
         data_dir,
         catalog,
@@ -277,12 +385,7 @@ pub async fn recover_committed_tables(
             "Failed to recover committed state of '{}': {:#}",
             failure.table, failure.error
         );
-        rust_olap::health::mark_unavailable(
-            recovery,
-            &failure.table,
-            &format!("{:#}", failure.error),
-        )?;
-        record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
+        record_unavailable_table(repl_state, &failure.table, &failure.error)?;
     }
     Ok(())
 }
@@ -300,7 +403,6 @@ pub fn recover_ingestions_tracked(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
-    recovery_registry: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
     let mut tables_to_recover: Vec<(String, IngestionConfig)> = {
         let cat = catalog
@@ -317,7 +419,7 @@ pub fn recover_ingestions_tracked(
     };
     // A table whose committed state could not be rebuilt starts no ingestion.
     tables_to_recover.retain(|(name, _)| {
-        rust_olap::health::status_nonblocking(recovery_registry, name)
+        rust_olap::health::status_nonblocking(&repl_state.recovery, name)
             != Some(rust_olap::health::RecoveryStatus::Unavailable)
     });
 
@@ -333,7 +435,7 @@ pub fn recover_ingestions_tracked(
         match resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, &config) {
             Ok(()) => {
                 if let Err(e) = rust_olap::health::mark(
-                    recovery_registry,
+                    &repl_state.recovery,
                     &table_name,
                     rust_olap::health::RecoveryStatus::Ready,
                 ) {
@@ -342,14 +444,7 @@ pub fn recover_ingestions_tracked(
             }
             Err(e) => {
                 eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
-                if let Err(me) = rust_olap::health::mark(
-                    recovery_registry,
-                    &table_name,
-                    rust_olap::health::RecoveryStatus::Failed,
-                ) {
-                    eprintln!("Warning: failed to mark '{table_name}' failed: {me}");
-                }
-                record_ingestion_failure(&repl_state.health_registry, &table_name, &e)?;
+                record_ingestion_start_failure(repl_state, &table_name, &e)?;
                 failures += 1;
             }
         }
@@ -360,6 +455,47 @@ pub fn recover_ingestions_tracked(
     }
 
     Ok(())
+}
+
+/// Mark a table whose committed state cannot be rebuilt `Unavailable` and
+/// record the cause in ingestion health. Startup and a refused-drop rebuild share
+/// this policy.
+///
+/// # Errors
+/// A health registry lock is poisoned.
+pub fn record_unavailable_table(
+    repl_state: &ReplState,
+    table_name: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    rust_olap::health::mark_unavailable(&repl_state.recovery, table_name, &format!("{error:#}"))?;
+    record_ingestion_failure(&repl_state.health_registry, table_name, error)
+}
+
+/// Record a failed ingestion start exactly as startup does: mark the table
+/// `Failed` and record the cause in the shared ingestion health registry.
+///
+/// # Errors
+/// The health registry lock is poisoned.
+pub fn record_ingestion_start_failure(
+    repl_state: &ReplState,
+    table_name: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let marked = rust_olap::health::mark(
+        &repl_state.recovery,
+        table_name,
+        rust_olap::health::RecoveryStatus::Failed,
+    );
+    let recorded = record_ingestion_failure(&repl_state.health_registry, table_name, error);
+    match (marked, recorded) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(mark), Ok(())) => Err(mark),
+        (Ok(()), Err(record)) => Err(record),
+        (Err(mark), Err(record)) => Err(anyhow::anyhow!(
+            "marking '{table_name}' failed: {mark:#}; recording the failure failed: {record:#}"
+        )),
+    }
 }
 
 pub fn record_ingestion_failure(
@@ -393,8 +529,7 @@ pub fn recover_ingestions(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
-    let registry = Arc::clone(&repl_state.recovery);
-    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, &registry)
+    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state)
 }
 
 fn resume_ingestion(
