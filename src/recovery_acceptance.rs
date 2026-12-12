@@ -652,32 +652,8 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
     startup.recover_committed().await;
     startup.assert_refused_without_consumption();
 
-    // A server's catalog and writer gate carry the sink's reader policy; a drop
-    // needs both.
-    let policy = rust_olap::read_lifetime::ReaderPolicy::production_defaults(
-        "reader-v1-30000-3600000".to_owned(),
-    )
-    .unwrap();
-    startup
-        .catalog
-        .write()
-        .unwrap()
-        .set_reader_policy(&policy)
-        .unwrap();
-    rust_olap::reader_retirement::install_writer_gate(
-        startup.data.path(),
-        policy.clone(),
-        true,
-        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
-            data_dir: startup.data.path().to_owned(),
-            policy: policy.clone(),
-            owned: Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
-                sink: Arc::clone(&startup.sink),
-                policy,
-            }),
-        }),
-    )
-    .unwrap();
+    // A drop needs no reader policy or writer gate: dropping the Iceberg table
+    // is the durable step and the local directory is deleted directly.
     crate::repl::commands::table::handle_drop(
         &startup.catalog,
         startup.data.path(),
@@ -685,6 +661,7 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
         None,
         &startup.sink,
         &startup.state.recovery,
+        rust_olap::storage_drop::DropRegistries::default(),
     )
     .await
     .unwrap();
@@ -747,6 +724,152 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
     );
     drop(health);
     startup.shutdown().await;
+}
+
+/// FLA-240: a local table directory with no table in the recovered catalog is
+/// left over from a DROP that crashed between the Iceberg drop and the local
+/// delete; startup removes it and keeps the local state of catalog tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_deletes_local_table_directories_the_catalog_does_not_hold() {
+    let startup = Startup::new("127.0.0.1:1", &["kept"]).await;
+    let tables = startup.data.path().join("tables");
+    std::fs::create_dir_all(tables.join("stray/segment")).unwrap();
+    std::fs::write(tables.join("stray/segment/indexes.json"), b"{}").unwrap();
+    std::fs::create_dir_all(tables.join("kept")).unwrap();
+    std::fs::write(tables.join("kept/keep.txt"), b"kept").unwrap();
+
+    startup.recover_committed().await;
+
+    assert!(
+        !tables.join("stray").exists(),
+        "a local directory whose table Iceberg does not hold must be deleted"
+    );
+    assert!(
+        tables.join("kept/keep.txt").exists(),
+        "a catalog table keeps its local state"
+    );
+}
+
+/// FLA-240: DROP stops and joins the table's active ingestion before dropping
+/// the Iceberg table, and releases the table's registrations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_stops_active_ingestion_and_releases_its_registrations() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let config = IngestionConfig::new(
+        "127.0.0.1:1".to_owned(),
+        TOPIC.to_owned(),
+        "events".to_owned(),
+        "drop".to_owned(),
+    );
+    start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap();
+    assert!(startup.state.active_ingestions.contains_key("events"));
+    assert!(
+        startup
+            .state
+            .table_provider_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert!(
+        startup
+            .state
+            .mutable_segments_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert!(
+        startup
+            .state
+            .pk_index_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    std::fs::create_dir_all(startup.data.path().join("tables/events/segment")).unwrap();
+
+    crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        startup.state.active_ingestions.get("events").is_none(),
+        "DROP joins the table's ingestion"
+    );
+    assert!(
+        startup
+            .state
+            .table_provider_registry
+            .read()
+            .unwrap()
+            .get("events")
+            .is_none(),
+        "the published provider is released"
+    );
+    assert!(
+        startup
+            .state
+            .mutable_segments_registry
+            .read()
+            .unwrap()
+            .get("events")
+            .is_none(),
+        "the mutable segment lists are released"
+    );
+    assert!(
+        startup
+            .state
+            .pk_index_registry
+            .read()
+            .unwrap()
+            .get("events")
+            .is_none(),
+        "the upsert manager is released"
+    );
+    assert!(
+        !startup.context.table_exist("public.events").unwrap(),
+        "no stale provider stays registered in the session"
+    );
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_none(),
+        "the table leaves the in-memory catalog"
+    );
+    assert!(
+        !startup
+            .sink
+            .catalog()
+            .table_exists(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                "events".to_owned()
+            ))
+            .await
+            .unwrap(),
+        "the Iceberg table is dropped"
+    );
+    assert!(
+        !startup.data.path().join("tables/events").exists(),
+        "the local table directory is deleted"
+    );
 }
 
 /// A table that `--load-tables` registered on an earlier start and whose commits
@@ -1413,6 +1536,99 @@ async fn wait_for_keys(startup: &Startup, table: &str, expected: &[i64]) {
     })
     .await
     .unwrap_or_else(|_| panic!("'{table}' never showed keys {expected:?}"));
+}
+
+/// FLA-240: a DROP while ingestion is running stops and joins the partition
+/// tasks before the Iceberg table is dropped, and no seal from the dropped
+/// generation can commit afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Redpanda through testcontainers (Docker)"]
+async fn a_drop_while_ingestion_is_running_stops_it_before_the_iceberg_drop() {
+    let (_broker, brokers) = start_redpanda().await;
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    admin
+        .create_topics(
+            &[NewTopic::new(TOPIC, 1, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    let mut startup = Startup::new(&brokers, &["events"]).await;
+    startup.recover().await;
+    produce(&brokers, TOPIC, 0, 7).await;
+    wait_for_keys(&startup, "events", &[7]).await;
+    let native_uuid = startup
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+    assert!(
+        !startup.state.active_ingestions["events"]
+            .source
+            .tasks()
+            .unwrap()
+            .is_empty()
+    );
+
+    crate::repl::drop_table_command(
+        &startup.context,
+        &startup.catalog,
+        startup.data.path(),
+        "events",
+        &mut startup.state,
+    )
+    .await
+    .unwrap();
+
+    assert!(startup.state.active_ingestions.get("events").is_none());
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_none()
+    );
+    assert!(!startup.data.path().join("tables/events").exists());
+    assert!(
+        !startup
+            .sink
+            .catalog()
+            .table_exists(&TableIdent::new(
+                NamespaceIdent::new("recovery".to_owned()),
+                "events".to_owned()
+            ))
+            .await
+            .unwrap()
+    );
+    let error = startup
+        .sink
+        .commit_segment_with_generation(
+            SegmentCommit {
+                table: "events",
+                arrow_schema: &startup.schema,
+                batches: &[startup.batch(vec![9])],
+                segment_id: "events__p0__o2",
+                watermark: &rust_olap::iceberg_sink::OffsetWatermark::new(TOPIC, vec![(0, 2)]),
+                schema_id: 0,
+                write_config: SegmentWriteConfig::default(),
+            },
+            &native_uuid,
+        )
+        .await
+        .expect_err("the dropped generation cannot seal into the dropped Iceberg table");
+    assert!(
+        error.to_string().contains("generation has been dropped"),
+        "no seal recreated the dropped table: {error:#}"
+    );
 }
 
 /// FLA-236: a table whose topic does not exist at start-up is created, reports

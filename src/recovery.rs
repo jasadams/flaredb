@@ -241,7 +241,58 @@ pub async fn prepare_committed_state(
         )?;
         record_ingestion_failure(&repl_state.health_registry, &failure.table, &failure.error)?;
     }
-    recover_committed_tables(data_dir, catalog, repl_state).await
+    recover_committed_tables(data_dir, catalog, repl_state).await?;
+    remove_local_tables_absent_from_catalog(data_dir, catalog)
+}
+
+/// Delete every local table directory whose table is not in the recovered
+/// catalog.
+///
+/// A DROP deletes the Iceberg table first (the durable step) and then the local
+/// table directory. A crash between the two leaves the directory behind; the
+/// recovered catalog no longer holds the table, so the directory is garbage and
+/// is removed here. A directory that still belongs to a catalog table is never
+/// touched: its index sidecars are rebuilt or reused by committed recovery.
+fn remove_local_tables_absent_from_catalog(
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+) -> Result<()> {
+    let tables_dir = data_dir.join("tables");
+    let entries = match std::fs::read_dir(&tables_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("list local table directories in '{}'", tables_dir.display())
+            });
+        }
+    };
+    let known: std::collections::HashSet<String> = catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+        .list_tables()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if known.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        std::fs::remove_dir_all(&path).with_context(|| {
+            format!(
+                "delete local directory '{}' of a table the catalog does not hold",
+                path.display()
+            )
+        })?;
+        eprintln!("Deleted local state of '{name}': the recovered catalog does not hold the table");
+    }
+    Ok(())
 }
 
 /// Rebuild every table's committed state from Iceberg before any query is served

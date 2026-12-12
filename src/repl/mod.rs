@@ -21,7 +21,7 @@ use commands::index::handle_index;
 use commands::ingestion::{handle_flush, handle_ingest, handle_status, handle_stop};
 use commands::inverted::handle_inverted;
 use commands::load::handle_load;
-use commands::table::{handle_create, handle_drop, handle_schema, handle_tables};
+use commands::table::{handle_create, handle_schema, handle_tables};
 use commands::transform::handle_transform;
 
 /// Tracks the state of an active streaming ingestion pipeline.
@@ -483,6 +483,59 @@ mod paste_tests {
     }
 }
 
+/// The production DROP TABLE command.
+///
+/// Ingestion is stopped and joined first, so no seal can commit into the
+/// Iceberg table after it is dropped. Then the table leaves memory, its Iceberg
+/// table is dropped (the durable step), its per-table registries are released
+/// and its local directory is deleted.
+pub async fn drop_table_command(
+    ctx: &SessionContext,
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    table_name: &str,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    stop_ingestion_for_drop(table_name, repl_state).await?;
+    // An ingestion-registered provider (OlapSchema override) must not keep the
+    // dropped table planable after its catalog entry is gone.
+    ctx.deregister_table(format!("public.{table_name}"))
+        .with_context(|| format!("failed to deregister table '{table_name}' from the session"))?;
+    commands::table::handle_drop(
+        catalog,
+        data_dir,
+        table_name,
+        repl_state.decoded_column_cache.as_deref(),
+        &repl_state.iceberg_sink,
+        &repl_state.recovery,
+        rust_olap::storage_drop::DropRegistries {
+            bitmaps: Some(&repl_state.bitmap_registry),
+            pk_index: Some(&repl_state.pk_index_registry),
+            table_providers: Some(&repl_state.table_provider_registry),
+            mutable_segments: Some(&repl_state.mutable_segments_registry),
+        },
+    )
+    .await
+}
+
+/// Stop and join the table's ingestion, if it has one. The Iceberg ingestion
+/// configuration is not rewritten: the table is about to be dropped.
+async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) -> Result<()> {
+    let Some(mut active) = repl_state.active_ingestions.remove(table_name) else {
+        return Ok(());
+    };
+    active
+        .stop()
+        .await
+        .with_context(|| format!("failed to stop ingestion for table '{table_name}'"))?;
+    if repl_state.active_ingestions.is_empty()
+        && let Some(runtime) = repl_state.ingestion_runtime.take()
+    {
+        runtime.shutdown().await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_input(
     ctx: &SessionContext,
@@ -521,18 +574,7 @@ async fn handle_input(
             println!("Usage: .drop <table_name>");
             return Ok(false);
         }
-        if repl_state.active_ingestions.contains_key(table_name) {
-            handle_stop(ctx, table_name, catalog, repl_state).await?;
-        }
-        handle_drop(
-            catalog,
-            data_dir,
-            table_name,
-            repl_state.decoded_column_cache.as_deref(),
-            &repl_state.iceberg_sink,
-            &repl_state.recovery,
-        )
-        .await?;
+        drop_table_command(ctx, catalog, data_dir, table_name, repl_state).await?;
         return Ok(false);
     }
 

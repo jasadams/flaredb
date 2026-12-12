@@ -269,8 +269,6 @@ async fn main() -> Result<()> {
         }),
     )?;
 
-    rust_olap::storage_drop::recover_pending_drops(&data_dir, &repl_state.iceberg_sink).await?;
-
     repl_state.recovery = Arc::clone(&recovery_registry);
 
     // The config files' tables, then every table's sealed state (and, for an
