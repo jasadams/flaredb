@@ -781,26 +781,47 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
         "recovery records the generation the local state belongs to"
     );
 
-    // A directory left by the dropped generation of a reused name.
-    std::fs::write(
-        table_dir.join(rust_olap::committed_recovery::TABLE_UUID_FILENAME),
-        "dropped-generation",
-    )
-    .unwrap();
-    std::fs::create_dir_all(table_dir.join("stale-segment")).unwrap();
+    // The table is dropped in Iceberg and the name is created again with a
+    // different UUID while the old generation's local directory is still there.
+    startup
+        .backend
+        .drop_table(&TableIdent::new(
+            NamespaceIdent::new("recovery".to_owned()),
+            "events".to_owned(),
+        ))
+        .await
+        .unwrap();
+    let created = startup
+        .sink
+        .create_iceberg_table(
+            "events",
+            &startup.schema,
+            &rust_olap::table_settings::TableSettings::default(),
+            "replacement-native-uuid",
+        )
+        .await
+        .unwrap();
+    let created_uuid = created.metadata().uuid().to_string();
+    assert_ne!(created_uuid, current_uuid);
 
     // The restart.
     *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
     startup.recover_committed().await;
 
-    assert!(
-        !table_dir.join("stale-segment").exists(),
-        "a reused name must not inherit the dropped generation's index state"
-    );
     assert_eq!(
-        rust_olap::committed_recovery::read_table_uuid(&table_dir).unwrap(),
-        Some(current_uuid),
-        "recovery records the current generation after the sweep"
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .unwrap()
+            .table_uuid(),
+        created_uuid,
+        "startup holds the replacement table"
+    );
+    assert!(
+        !table_dir.exists(),
+        "the dropped generation's local state is deleted, not reused by the replacement table"
     );
 }
 
@@ -908,6 +929,76 @@ async fn startup_does_not_sweep_when_the_iceberg_listing_fails() {
     assert!(
         table_dir.join("keep/indexes.json").exists(),
         "a failed listing must not delete local state"
+    );
+}
+
+/// FLA-240: a table that exists in Iceberg (the listing sees it) but whose
+/// definition cannot be loaded keeps its local directory. The sweep is based on
+/// the catalog's table listing, not on the set of successfully loaded tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_keeps_local_state_of_a_table_whose_definition_fails() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    *startup.catalog.write().unwrap() = Catalog::new(startup.data.path());
+    let file_sink = Arc::new(
+        IcebergSink::open_writer_warehouse(startup.data.path(), None, "flaredb", None)
+            .await
+            .unwrap(),
+    );
+    file_sink
+        .create_table(
+            &startup.catalog,
+            "events",
+            &startup.schema,
+            rust_olap::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap();
+    startup.sink = Arc::clone(&file_sink);
+    startup.state.iceberg_sink = file_sink;
+    let table_dir = startup.data.path().join("tables").join("events");
+    std::fs::create_dir_all(&table_dir).unwrap();
+    std::fs::write(table_dir.join("keep.txt"), b"keep").unwrap();
+
+    // Corrupt the metadata JSON the table pointer names. The pointer listing
+    // still succeeds; only loading this table's definition fails.
+    let pointers = startup.data.path().join("iceberg_catalog").join("tables");
+    let pointer = std::fs::read_dir(&pointers)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
+    let metadata_location = record["metadata_location"].as_str().unwrap();
+    std::fs::write(metadata_location, b"not table metadata").unwrap();
+
+    crate::recovery::prepare_committed_state(
+        None,
+        None,
+        startup.data.path(),
+        &startup.catalog,
+        &startup.state,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        startup
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .is_none(),
+        "a table whose definition fails is not installed"
+    );
+    assert_eq!(
+        rust_olap::health::status_nonblocking(&startup.recovery, "events"),
+        Some(RecoveryStatus::Unavailable)
+    );
+    assert!(
+        table_dir.join("keep.txt").exists(),
+        "a table Iceberg lists keeps its local state even when its definition fails"
     );
 }
 
