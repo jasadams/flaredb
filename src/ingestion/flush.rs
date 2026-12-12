@@ -262,12 +262,13 @@ async fn build_sidecars(
             }
             None => None,
         };
-        Ok(SegmentIndexes {
-            star_tree,
-            inverted: inverted_state,
-            range: range_state,
-            high_water: crate::index_state::GenerationHighWater::default(),
-        })
+        // `set` raises each kind's high-water mark to the generation the seal
+        // published, so a later delete and rebuild never reuses a name.
+        let mut indexes = SegmentIndexes::default();
+        indexes.set(crate::index_state::SidecarKind::StarTree, star_tree);
+        indexes.set(crate::index_state::SidecarKind::Inverted, inverted_state);
+        indexes.set(crate::index_state::SidecarKind::Range, range_state);
+        Ok(indexes)
     })
     .await
     .context("sidecar index build task panicked")?

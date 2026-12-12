@@ -1060,6 +1060,67 @@ async fn a_runtime_recovery_leaves_superseded_index_files_in_place() {
     );
 }
 
+/// A seal consumes generation 1 in the high-water mark even though nothing
+/// advanced it by hand. Delete that kind, restart (the sweep removes its file),
+/// and the next build publishes generation 2, not a reused generation 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seal_raises_the_high_water_so_a_delete_then_rebuild_uses_the_next_generation() {
+    let sealed = seal().await;
+    let data_dir = sealed.data_dir();
+    let segment = &sealed.sales[0];
+    let directory = data_dir.join("tables/sales").join(&segment.id);
+    let seeded = IndexRecord::read(&directory)
+        .unwrap()
+        .expect("the seal records its indexes");
+    let star = seeded.indexes.star_tree.as_ref().expect("star-tree state");
+    assert_eq!(star.generation, 1);
+    assert_eq!(
+        seeded.indexes.high_water.get(SidecarKind::StarTree),
+        1,
+        "the seal's set() consumed generation 1"
+    );
+    let generation_one = directory.join(&star.files[0]);
+
+    // Delete the star-tree record through the writer path.
+    let restarted = restart(&data_dir).await;
+    restarted
+        .catalog
+        .write()
+        .unwrap()
+        .set_segment_index("sales", &segment.id, SidecarKind::StarTree, None)
+        .unwrap();
+    drop(restarted);
+
+    // Restart: the sweep removes the unrecorded file, the mark survives.
+    let restarted = restart(&data_dir).await;
+    assert!(
+        !generation_one.exists(),
+        "the startup sweep removed the cleared generation"
+    );
+    {
+        let catalog = restarted.catalog.read().unwrap();
+        let cleared = &catalog.get_table("sales").unwrap().segments()[0];
+        assert!(cleared.indexes.star_tree.is_none());
+        assert_eq!(
+            cleared.indexes.high_water.get(SidecarKind::StarTree),
+            1,
+            "the consumed generation survives the delete and restart"
+        );
+    }
+
+    // The startup index plan rebuilds it as generation 2.
+    let harness = serve(&restarted, &data_dir, sealed.tmp, 1).await;
+    let rebuilt = IndexRecord::read(&directory)
+        .unwrap()
+        .expect("the rebuild records its indexes");
+    let rebuilt = rebuilt.indexes.star_tree.as_ref().expect("star-tree state");
+    assert_eq!(rebuilt.generation, 2, "generation 1 is never reused");
+    assert!(directory.join(&rebuilt.files[0]).exists());
+    harness
+        .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
+        .await;
+}
+
 /// A pre-generation `indexes.json` (no generation, no file names) is a cache
 /// miss: the segment's indexes are rebuilt at startup, and the old fixed-name
 /// files are retired. There is no migration.

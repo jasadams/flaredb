@@ -77,10 +77,11 @@ impl SidecarKind {
     }
 }
 
-/// The highest generation ever published per index kind.
+/// The highest generation ever recorded per index kind.
 ///
-/// It survives [`SegmentIndexes::set`] clearing a kind, so a delete followed by
-/// a build never reuses a file name. It is advanced before a rebuild promotes
+/// [`SegmentIndexes::set`] raises it for every built state (the seal included),
+/// and it survives clearing a kind, so a delete followed by a build never
+/// reuses a file name. The indexer also advances it before a rebuild promotes
 /// its files: a crash after the rename has already consumed the number.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GenerationHighWater {
@@ -194,7 +195,13 @@ impl SegmentIndexes {
         self.get(kind).map(|state| state.config_hash.as_str())
     }
 
+    /// Record the current state of `kind`. Recording a built state also raises
+    /// the kind's high-water mark, so every writer (the seal included) consumes
+    /// the generation it just published.
     pub fn set(&mut self, kind: SidecarKind, state: Option<IndexState>) {
+        if let Some(state) = &state {
+            self.high_water.advance(kind, state.generation);
+        }
         match kind {
             SidecarKind::StarTree => self.star_tree = state,
             SidecarKind::Inverted => self.inverted = state,
@@ -555,8 +562,18 @@ mod tests {
         );
         assert_eq!(indexes.config_hash(SidecarKind::Range), Some("r"));
         assert_eq!(indexes.config_hash(SidecarKind::StarTree), None);
+        assert_eq!(indexes.high_water.get(SidecarKind::Range), 1);
         indexes.set(SidecarKind::Range, None);
-        assert_eq!(indexes, SegmentIndexes::default());
+        assert_eq!(
+            indexes,
+            SegmentIndexes {
+                high_water: crate::index_state::GenerationHighWater {
+                    range: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
