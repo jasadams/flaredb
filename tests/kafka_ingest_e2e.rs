@@ -1473,3 +1473,74 @@ async fn multi_partition_ingestion_consumes_all_partitions() {
     assert_eq!(a.count().await, 2001);
     assert_eq!(b.count().await, 1950);
 }
+
+/// The seal builds the range index the table configures: the segment's index
+/// state records the configured columns' hash and its file is on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seal_builds_the_range_index_the_table_configures() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "ranged";
+    broker.create_topic(topic, 1).await;
+    let columns = vec!["population".to_owned()];
+    warehouse
+        .sink
+        .create_table(
+            &warehouse.catalog,
+            "ranged",
+            &schema(),
+            TableSettings {
+                range_columns: Some(columns.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "ranged",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..2).await;
+    wait_until("both records", || source.stats(0).rows_ingested() == 2).await;
+    source.tasks[0].flush().await.unwrap();
+
+    let segment = warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("ranged")
+        .unwrap()
+        .segments()[0]
+        .clone();
+    assert_eq!(
+        segment
+            .indexes
+            .config_hash(rust_olap::index_state::SidecarKind::Range),
+        Some(rust_olap::catalog::compute_range_index_hash(&columns).as_str())
+    );
+    let range_state = segment
+        .indexes
+        .range
+        .as_ref()
+        .expect("the seal records the range index");
+    let index = warehouse
+        .dir
+        .join("tables/ranged")
+        .join(&segment.id)
+        .join(&range_state.files[0]);
+    assert!(index.exists(), "seal must build {}", index.display());
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
