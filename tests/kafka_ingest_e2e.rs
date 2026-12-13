@@ -6,8 +6,8 @@
 //! a user can: the rows a query returns, the offsets Iceberg has committed, the
 //! health the table reports, and the counters the task exposes.
 //!
-//! A single broker is started for the whole test binary (`common/redpanda.rs`);
-//! each test uses topics and a data directory of its own.
+//! Each test starts a private Redpanda broker (`common/redpanda.rs`) and a data
+//! directory of its own.
 
 mod common;
 #[path = "common/redpanda.rs"]
@@ -157,7 +157,7 @@ async fn register(
     warehouse: &Warehouse,
     brokers: &str,
     spec: &Spec<'_>,
-    tune: impl Fn(&mut IngestionConfig),
+    tune: impl Fn(i32, &mut IngestionConfig),
 ) -> Source {
     let schema = schema();
     let upsert_config = spec.upsert.then(|| UpsertConfig {
@@ -226,20 +226,21 @@ async fn register(
     let health: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let reservation = Arc::new(Mutex::new(None));
-    let mut config = IngestionConfig::new(
+    let config = IngestionConfig::new(
         brokers.to_owned(),
         spec.topic.to_owned(),
         spec.table.to_owned(),
         format!("e2e-{}", spec.table),
     );
-    tune(&mut config);
     let tasks = spec
         .partitions
         .iter()
         .zip(&segments)
         .map(|(partition, segment)| {
+            let mut config = config.clone();
+            tune(*partition, &mut config);
             IngestionTask::start(
-                config.clone(),
+                config,
                 Arc::clone(&schema),
                 Arc::clone(segment),
                 Arc::clone(&warehouse.catalog),
@@ -259,6 +260,8 @@ async fn register(
             .unwrap()
         })
         .collect();
+    let mut config = config;
+    tune(spec.partitions[0], &mut config);
     Source {
         provider,
         segments,
@@ -269,8 +272,13 @@ async fn register(
 }
 
 /// Produce `rows` small records to `partition` of `topic`; returns the last offset.
-async fn produce(topic: &str, partition: i32, rows: std::ops::Range<i64>) -> i64 {
-    let producer = redpanda::producer();
+async fn produce(
+    broker: &redpanda::Broker,
+    topic: &str,
+    partition: i32,
+    rows: std::ops::Range<i64>,
+) -> i64 {
+    let producer = broker.producer();
     let mut last = -1;
     for row in rows {
         last = redpanda::send(
@@ -334,7 +342,7 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     runtime.start_source(&first.config).unwrap();
@@ -356,7 +364,7 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     runtime.start_source(&second.config).unwrap();
@@ -394,7 +402,7 @@ async fn an_active_partition_cannot_be_registered_again() {
         upsert: false,
         resume: None,
     };
-    let first = register(&runtime, &warehouse, unused_brokers(), &spec, |_| {}).await;
+    let first = register(&runtime, &warehouse, unused_brokers(), &spec, |_, _| {}).await;
     runtime.start_source(&first.config).unwrap();
     wait_until("the source's consumer", || {
         runtime.native_queue_counts() == (1, 1)
@@ -472,7 +480,7 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     let stuck = register(
@@ -486,7 +494,7 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     assert!(runtime.diagnostics().contains("partition_slots=3"));
@@ -522,7 +530,7 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     assert!(runtime.diagnostics().contains("partition_slots=2"));
@@ -541,14 +549,15 @@ async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
 /// commits them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_of_one_table_commits_its_buffered_rows_and_leaves_the_other_tables_alone() {
+    let broker = redpanda::Broker::start().await;
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let (first_topic, second_topic) = ("stop-first", "stop-second");
-    redpanda::create_topic(first_topic, 1).await;
-    redpanda::create_topic(second_topic, 1).await;
-    produce(first_topic, 0, 0..1).await;
-    produce(second_topic, 0, 0..1).await;
-    let brokers = redpanda::brokers();
+    broker.create_topic(first_topic, 1).await;
+    broker.create_topic(second_topic, 1).await;
+    produce(&broker, first_topic, 0, 0..1).await;
+    produce(&broker, second_topic, 0, 0..1).await;
+    let brokers = broker.brokers();
     let first = register(
         &runtime,
         &warehouse,
@@ -560,7 +569,7 @@ async fn a_stop_of_one_table_commits_its_buffered_rows_and_leaves_the_other_tabl
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     let second = register(
@@ -574,7 +583,7 @@ async fn a_stop_of_one_table_commits_its_buffered_rows_and_leaves_the_other_tabl
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     runtime.start_source(&first.config).unwrap();
@@ -623,8 +632,8 @@ fn big_record(city: &str) -> String {
 }
 
 /// Produce `rows` distinct 8 KiB records to partition 0 of `topic`.
-async fn produce_big(topic: &str, rows: std::ops::Range<i64>) -> i64 {
-    let producer = redpanda::producer();
+async fn produce_big(broker: &redpanda::Broker, topic: &str, rows: std::ops::Range<i64>) -> i64 {
+    let producer = broker.producer();
     let mut last = -1;
     for row in rows {
         last = redpanda::send(&producer, topic, 0, &big_record(&format!("r{row:05}"))).await;
@@ -656,14 +665,15 @@ async fn wait_for_rows_to_settle(source: &Source, quiet: Duration) -> u64 {
 /// partition split: none of them is lost or ingested twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_once() {
+    let broker = redpanda::Broker::start().await;
     const ROWS: i64 = 100;
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let (held_topic, flowing_topic) = ("hold-held", "hold-flowing");
-    redpanda::create_topic(held_topic, 1).await;
-    redpanda::create_topic(flowing_topic, 1).await;
-    let last = produce_big(held_topic, 0..ROWS).await;
-    let brokers = redpanda::brokers();
+    broker.create_topic(held_topic, 1).await;
+    broker.create_topic(flowing_topic, 1).await;
+    let last = produce_big(&broker, held_topic, 0..ROWS).await;
+    let brokers = broker.brokers();
     let held = register(
         &runtime,
         &warehouse,
@@ -675,7 +685,7 @@ async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_o
             upsert: false,
             resume: None,
         },
-        |config| config.max_segment_bytes = LIMIT,
+        |_, config| config.max_segment_bytes = LIMIT,
     )
     .await;
     let flowing = register(
@@ -689,7 +699,7 @@ async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_o
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
 
@@ -710,7 +720,7 @@ async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_o
     assert_eq!(warehouse.committed("held", 0).await, None);
 
     // Another table keeps ingesting while the first is held.
-    let flowing_last = produce(flowing_topic, 0, 0..1).await;
+    let flowing_last = produce(&broker, flowing_topic, 0, 0..1).await;
     wait_until("the other table to ingest", || {
         flowing.stats(0).rows_ingested() == 1
     })
@@ -739,12 +749,13 @@ async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_o
 /// another table's admission. The due partition seals once the lock is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
+    let broker = redpanda::Broker::start().await;
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let (due_topic, flowing_topic) = ("due-held", "due-flowing");
-    redpanda::create_topic(due_topic, 1).await;
-    redpanda::create_topic(flowing_topic, 1).await;
-    let brokers = redpanda::brokers();
+    broker.create_topic(due_topic, 1).await;
+    broker.create_topic(flowing_topic, 1).await;
+    let brokers = broker.brokers();
     let due = register(
         &runtime,
         &warehouse,
@@ -756,7 +767,7 @@ async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
             upsert: false,
             resume: None,
         },
-        |config| config.max_segment_duration = Some(Duration::from_millis(300)),
+        |_, config| config.max_segment_duration = Some(Duration::from_millis(300)),
     )
     .await;
     let flowing = register(
@@ -770,12 +781,12 @@ async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
             upsert: false,
             resume: None,
         },
-        |_| {},
+        |_, _| {},
     )
     .await;
     runtime.start_source(&due.config).unwrap();
     runtime.start_source(&flowing.config).unwrap();
-    produce(due_topic, 0, 0..1).await;
+    produce(&broker, due_topic, 0, 0..1).await;
     wait_until("the due table to buffer a record", || {
         due.stats(0).rows_ingested() == 1
     })
@@ -783,7 +794,7 @@ async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
 
     let seal = due.provider.seal_lock().lock_owned().await;
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let flowing_last = produce(flowing_topic, 0, 0..3).await;
+    let flowing_last = produce(&broker, flowing_topic, 0, 0..3).await;
     wait_until("the other table to keep ingesting", || {
         flowing.stats(0).rows_ingested() == 3
     })
@@ -812,15 +823,16 @@ async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
 /// partition waits for the lock, as a DROP closes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_partition_whose_seal_fails_stops_the_table() {
+    let broker = redpanda::Broker::start().await;
     let runtime = runtime(16 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let topic = "held-fail";
-    redpanda::create_topic(topic, 1).await;
-    produce_big(topic, 0..100).await;
+    broker.create_topic(topic, 1).await;
+    produce_big(&broker, topic, 0..100).await;
     let held = register(
         &runtime,
         &warehouse,
-        redpanda::brokers(),
+        broker.brokers(),
         &Spec {
             table: "held_fail",
             topic,
@@ -828,7 +840,7 @@ async fn a_held_partition_whose_seal_fails_stops_the_table() {
             upsert: false,
             resume: None,
         },
-        |config| config.max_segment_bytes = LIMIT,
+        |_, config| config.max_segment_bytes = LIMIT,
     )
     .await;
     let seal = held.provider.seal_lock().lock_owned().await;
@@ -878,15 +890,16 @@ async fn a_held_partition_whose_seal_fails_stops_the_table() {
 /// offset and ingests every record once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversize_record_stops_the_table_with_the_cause_and_replays_at_a_larger_limit() {
+    let broker = redpanda::Broker::start().await;
     let warehouse = Warehouse::new().await;
     let topic = "oversize";
-    redpanda::create_topic(topic, 1).await;
-    let producer = redpanda::producer();
+    broker.create_topic(topic, 1).await;
+    let producer = broker.producer();
     redpanda::send(&producer, topic, 0, &record("before", 1)).await;
     let large = record(&"L".repeat(1024 * 1024), 2);
     redpanda::send(&producer, topic, 0, &large).await;
     let last = redpanda::send(&producer, topic, 0, &record("after", 3)).await;
-    let brokers = redpanda::brokers();
+    let brokers = broker.brokers();
 
     let runtime_small = runtime(8 * 1024 * 1024);
     let small = register(
@@ -900,7 +913,7 @@ async fn an_oversize_record_stops_the_table_with_the_cause_and_replays_at_a_larg
             upsert: false,
             resume: None,
         },
-        |config| config.max_segment_bytes = LIMIT,
+        |_, config| config.max_segment_bytes = LIMIT,
     )
     .await;
     runtime_small.start_source(&small.config).unwrap();
@@ -945,7 +958,7 @@ async fn an_oversize_record_stops_the_table_with_the_cause_and_replays_at_a_larg
             upsert: false,
             resume: committed,
         },
-        |config| config.max_segment_bytes = 8 * LIMIT,
+        |_, config| config.max_segment_bytes = 8 * LIMIT,
     )
     .await;
     runtime_large.start_source(&resumed.config).unwrap();
@@ -963,15 +976,16 @@ async fn an_oversize_record_stops_the_table_with_the_cause_and_replays_at_a_larg
 /// time-due seal does not make the new segment immediately due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sealed_segments_successor_is_not_immediately_due() {
+    let broker = redpanda::Broker::start().await;
     let runtime = runtime(8 * 1024 * 1024);
     let warehouse = Warehouse::new().await;
     let topic = "successor-age";
-    redpanda::create_topic(topic, 1).await;
+    broker.create_topic(topic, 1).await;
     let age = Duration::from_millis(1500);
     let source = register(
         &runtime,
         &warehouse,
-        redpanda::brokers(),
+        broker.brokers(),
         &Spec {
             table: "aged",
             topic,
@@ -979,11 +993,11 @@ async fn a_sealed_segments_successor_is_not_immediately_due() {
             upsert: false,
             resume: None,
         },
-        |config| config.max_segment_duration = Some(age),
+        |_, config| config.max_segment_duration = Some(age),
     )
     .await;
     runtime.start_source(&source.config).unwrap();
-    produce(topic, 0, 0..1).await;
+    produce(&broker, topic, 0, 0..1).await;
     wait_until("the first segment to seal on age", || {
         source.stats(0).durable_offset() == 0
     })
@@ -991,7 +1005,7 @@ async fn a_sealed_segments_successor_is_not_immediately_due() {
     let sealed_at = tokio::time::Instant::now();
 
     // A record arrives right after the seal.
-    produce(topic, 0, 1..2).await;
+    produce(&broker, topic, 0, 1..2).await;
     wait_until("the second record", || source.stats(0).rows_ingested() == 2).await;
     // Well inside the new segment's own age: it is not sealed yet.
     assert!(
@@ -1021,6 +1035,7 @@ async fn a_sealed_segments_successor_is_not_immediately_due() {
 /// and the reader never fails or goes backwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
+    let broker = redpanda::Broker::start().await;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
 
@@ -1028,7 +1043,7 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
     let max_segment_bytes = 1024 * 1024_u64;
     let warehouse = Warehouse::new().await;
     let topic = "continuous";
-    redpanda::create_topic(topic, 1).await;
+    broker.create_topic(topic, 1).await;
     let countries = ["US", "GB", "DE", "FR", "IN", "BR", "JP", "CA"];
     let payloads: Vec<String> = (0..TOTAL)
         .map(|offset| {
@@ -1039,11 +1054,11 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
             )
         })
         .collect();
-    redpanda::send_all(&redpanda::producer(), topic, 0, &payloads).await;
+    redpanda::send_all(&broker.producer(), topic, 0, &payloads).await;
 
     // The pool is the ingest figure plus 32 MiB for queries.
     let probe = IngestionConfig::new(
-        redpanda::brokers().to_owned(),
+        broker.brokers().to_owned(),
         topic.to_owned(),
         "continuous".to_owned(),
         "probe".to_owned(),
@@ -1070,7 +1085,7 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
     let source = register(
         &runtime,
         &warehouse,
-        redpanda::brokers(),
+        broker.brokers(),
         &Spec {
             table: "continuous",
             topic,
@@ -1078,7 +1093,7 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
             upsert: false,
             resume: None,
         },
-        |config| config.max_segment_bytes = max_segment_bytes,
+        |_, config| config.max_segment_bytes = max_segment_bytes,
     )
     .await;
     let mut reservation = runtime.reserve_table(&source.config).unwrap();
@@ -1153,4 +1168,308 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
     );
     drop(reservation);
     assert_eq!(pool.reserved(), 0, "stopping releases the reservation");
+}
+
+// ---------------------------------------------------------------------------
+// Ordering, lifecycle and broker-wide behaviour (FLA-187, FLA-214, FLA-168)
+// ---------------------------------------------------------------------------
+
+/// Older records that reached the consumer before its partition queue was split
+/// must not overtake newer records of the same key: the last record produced is
+/// the one row an upsert table holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_records_never_overtake_newer_ones_of_the_same_key() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "native-ordering";
+    broker.create_topic(topic, 1).await;
+    let producer = broker.producer();
+    let backlog: Vec<String> = (0..100).map(|n| record("one-key", n)).collect();
+    redpanda::send_all(&producer, topic, 0, &backlog).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "native_ordering",
+            topic,
+            partitions: &[0],
+            upsert: true,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    // Records produced while the backlog is being consumed travel through the
+    // split queue.
+    redpanda::send(&producer, topic, 0, &record("one-key", 100)).await;
+    let final_offset = redpanda::send(&producer, topic, 0, &record("one-key", 101)).await;
+    wait_until("the last record", || {
+        source.stats(0).source_offset() == final_offset
+    })
+    .await;
+    assert_eq!(source.stats(0).errors(), 0);
+    source.tasks[0].flush().await.unwrap();
+
+    let ctx = SessionContext::new();
+    ctx.register_table("native_ordering", Arc::clone(&source.provider) as _)
+        .unwrap();
+    let batches = ctx
+        .sql("SELECT population FROM native_ordering")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let values: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(values, [101], "an older record overwrote the newest winner");
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+}
+
+/// Real shared-consumer partitions, no data-dependent timer progress, and one
+/// independent empty source that must stay serviceable after the shared source
+/// shuts down: a time-due seal with no further data, a manual flush that drains
+/// a sibling partition, and the release of the shared consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_time_and_manual_flushes_seal_and_a_shared_shutdown_leaves_an_independent_source_running()
+ {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (topic, idle_topic) = ("lifecycle", "lifecycle-idle");
+    broker.create_topic(topic, 2).await;
+    broker.create_topic(idle_topic, 1).await;
+    let brokers = broker.brokers();
+    let shared = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "lifecycle",
+            topic,
+            partitions: &[0, 1],
+            upsert: false,
+            resume: None,
+        },
+        |partition, config| {
+            if partition == 0 {
+                config.max_segment_duration = Some(Duration::from_secs(1));
+            }
+        },
+    )
+    .await;
+    let idle = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "independent",
+            topic: idle_topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&shared.config).unwrap();
+    runtime.start_source(&idle.config).unwrap();
+    wait_until("both consumers", || runtime.native_queue_counts() == (2, 3)).await;
+
+    let first_offset = produce(&broker, topic, 0, 0..1).await;
+    wait_until("the timed record", || shared.stats(0).rows_ingested() == 1).await;
+    // No further data: the wall-time seal completes on its own.
+    wait_until("the time-due seal", || {
+        shared.stats(0).durable_offset() == first_offset
+    })
+    .await;
+
+    let cold_offset = produce(&broker, topic, 1, 0..1).await;
+    wait_until("the sibling record", || {
+        shared.stats(1).rows_ingested() == 1
+    })
+    .await;
+    assert!(
+        shared.stats(1).durable_offset() < cold_offset,
+        "manual-flush input must still be unsealed"
+    );
+    shared.tasks[0].flush().await.unwrap();
+    assert_eq!(
+        shared.stats(1).durable_offset(),
+        cold_offset,
+        "a manual flush drains the table's sibling partition"
+    );
+    assert_eq!(warehouse.committed("lifecycle", 1).await, Some(cold_offset));
+
+    for task in &shared.tasks {
+        task.request_shutdown();
+    }
+    for task in &shared.tasks {
+        task.shutdown().await.unwrap();
+    }
+    wait_until("the shared consumer to go", || {
+        runtime.native_queue_counts() == (1, 1)
+    })
+    .await;
+    assert!(
+        !idle.tasks[0].is_completed(),
+        "shared shutdown stopped an independent source"
+    );
+    idle.tasks[0].flush().await.unwrap();
+    assert_eq!(
+        idle.stats(0).rows_ingested(),
+        0,
+        "the idle source acquired data"
+    );
+    idle.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+}
+
+/// FLA-214: the native queue is a quarter-megabyte, so a single record can be
+/// many times larger than the 24 KiB fetch limit. Each one must still be
+/// delivered whole, in order, with the small records around it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Kafka: moves 13 MiB of records"]
+async fn records_larger_than_the_native_fetch_limit_are_delivered_in_order() {
+    let broker = redpanda::Broker::start().await;
+    const SMALL: i64 = 200;
+    const LARGE: [usize; 4] = [200_000, 900_000, 3 * 1024 * 1024, 9 * 1024 * 1024];
+    let runtime = runtime(64 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "native-queue-large-records";
+    broker.create_topic(topic, 1).await;
+    let mut payloads: Vec<String> = (0..SMALL).map(|n| record(&format!("s{n}"), n)).collect();
+    payloads.extend(LARGE.iter().map(|size| {
+        format!(
+            r#"{{"city":"{}","country":"US","population":{size}}}"#,
+            "L".repeat(*size)
+        )
+    }));
+    payloads.extend((0..SMALL).map(|n| record(&format!("t{n}"), n)));
+    let total = payloads.len();
+    redpanda::send_all(&broker.producer(), topic, 0, &payloads).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "large",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_, config| config.max_segment_bytes = 64 * 1024 * 1024,
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    wait_until("every record", || {
+        source.stats(0).rows_ingested() == u64::try_from(total).unwrap()
+    })
+    .await;
+    assert_eq!(source.stats(0).errors(), 0);
+    assert_eq!(
+        source.stats(0).source_offset(),
+        i64::try_from(total).unwrap() - 1,
+        "the last record, behind four oversized ones, was consumed"
+    );
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert_eq!(source.count().await, i64::try_from(total).unwrap());
+}
+
+/// Several tables on one topic and broker, each with its own checkpoint: a cold
+/// partition is not stranded behind a hot backlog, malformed input is counted
+/// and leaves a legal gap in the offsets, and every table commits its own
+/// offsets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Kafka: 4 partitions, three tables, a 2,000-record backlog"]
+async fn multi_partition_ingestion_consumes_all_partitions() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(64 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "retained-input-acceptance";
+    broker.create_topic(topic, 4).await;
+    let producer = broker.producer();
+    let hot: Vec<String> = (0..2000).map(|n| record(&format!("hot-{n}"), n)).collect();
+    redpanda::send_all(&producer, topic, 0, &hot).await;
+    redpanda::send(&producer, topic, 2, "invalid-json").await;
+    let brokers = broker.brokers();
+    let a = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "table_a",
+            topic,
+            partitions: &[0, 1, 2, 3],
+            upsert: false,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    // The same topic and partition, with its own checkpoint.
+    let b = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "table_b",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: Some(49),
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&a.config).unwrap();
+    runtime.start_source(&b.config).unwrap();
+    wait_until("both consumers", || runtime.native_queue_counts() == (2, 5)).await;
+    wait_until("the hot backlog to start", || {
+        a.stats(0).rows_ingested() >= 50
+    })
+    .await;
+    let cold = r#"{"city":"cold","country":"CA","population":7000}"#;
+    redpanda::send(&producer, topic, 3, cold).await;
+    wait_until("the cold partition", || a.stats(3).rows_ingested() == 1).await;
+    assert!(
+        a.stats(0).rows_ingested() < 2000,
+        "the cold partition was stranded behind the hot backlog"
+    );
+    wait_until("every record", || {
+        a.stats(0).rows_ingested() == 2000 && b.stats(0).rows_ingested() == 1950
+    })
+    .await;
+    assert_eq!(a.stats(2).errors(), 1, "the malformed record is counted");
+    for task in a.tasks.iter().chain(&b.tasks) {
+        task.request_shutdown();
+    }
+    for task in a.tasks.iter().chain(&b.tasks) {
+        task.shutdown().await.unwrap();
+    }
+    runtime.shutdown().await.unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(warehouse.committed("table_a", 0).await, Some(1999));
+    assert_eq!(warehouse.committed("table_b", 0).await, Some(1999));
+    assert_eq!(a.count().await, 2001);
+    assert_eq!(b.count().await, 1950);
 }
