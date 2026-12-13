@@ -48,15 +48,11 @@ impl std::ops::Deref for PrimitiveBatch {
 
 /// Frozen persistence input: the batches a seal writes, cheap to clone.
 #[derive(Clone, Debug)]
-pub struct CapturedInput(Arc<CapturedBacking>);
-#[derive(Debug)]
-struct CapturedBacking {
-    batches: Vec<RecordBatch>,
-}
+pub struct CapturedInput(Arc<Vec<RecordBatch>>);
 impl std::ops::Deref for CapturedInput {
     type Target = [RecordBatch];
     fn deref(&self) -> &[RecordBatch] {
-        &self.0.batches
+        &self.0
     }
 }
 impl AsRef<[RecordBatch]> for CapturedInput {
@@ -535,6 +531,12 @@ struct SegmentBuffer {
     ns_frozen: Vec<PrimitiveBatch>,
     /// Row count of each frozen chunk (authoritative even for all-string tables).
     frozen_lens: Vec<usize>,
+    /// Exact Arrow memory of the frozen non-string batches.
+    frozen_bytes: usize,
+    /// Incremental storage estimate of the active non-string builders. It counts
+    /// the values and validity bits the rows need, not the input batches' string
+    /// offsets and views; frozen chunks replace it with their exact Arrow size.
+    active_bytes: usize,
     /// Segment-level string columns; hold ALL rows, never reset mid-segment.
     dicts: Vec<DictColumn>,
     /// Rows already frozen (doc-id offset of the active tail).
@@ -553,6 +555,24 @@ struct SegmentBuffer {
 }
 
 const BUILDER_FLUSH_THRESHOLD: usize = 10_000;
+
+/// Bytes the columnar storage needs for this array's rows: the declared scalar
+/// width plus a validity bit per row, or the list's own storage. This is the
+/// segment's growth, not the input batch's representation (which repeats string
+/// offsets and view metadata the segment never stores).
+fn stored_column_bytes(array: &dyn Array) -> usize {
+    let rows = array.len();
+    let validity = rows.div_ceil(8);
+    match array.data_type() {
+        DataType::Boolean => rows.div_ceil(8) + validity,
+        DataType::List(_) => array.get_array_memory_size(),
+        data_type => {
+            let width = data_type.primitive_width().unwrap_or_default();
+            let values = width.saturating_mul(rows);
+            values + validity
+        }
+    }
+}
 
 fn cast_to_table_schema(batch: &RecordBatch, table_schema: &SchemaRef) -> Result<RecordBatch> {
     let batch_schema = batch.schema();
@@ -639,6 +659,8 @@ impl SegmentBuffer {
             ns_builders,
             ns_frozen: Vec::with_capacity(16),
             frozen_lens: Vec::with_capacity(16),
+            frozen_bytes: 0,
+            active_bytes: 0,
             dicts,
             frozen_rows: 0,
             active_rows: 0,
@@ -646,6 +668,18 @@ impl SegmentBuffer {
             snapshot_live_rows: AtomicUsize::new(0),
             stats: MutableStats::default(),
         })
+    }
+
+    /// The segment's stored bytes: exact frozen Arrow memory, the active
+    /// builders' incremental value/validity bytes, and the string dictionaries.
+    fn storage_bytes(&self) -> usize {
+        self.frozen_bytes
+            + self.active_bytes
+            + self
+                .dicts
+                .iter()
+                .map(DictColumn::memory_bytes)
+                .sum::<usize>()
     }
 
     const fn total_rows(&self) -> usize {
@@ -662,6 +696,7 @@ impl SegmentBuffer {
             let array = batch.column(col_idx).as_ref();
             match *source {
                 ColSource::Primitive(ns_idx) => {
+                    self.active_bytes += stored_column_bytes(array);
                     append_array_to_builder(self.ns_builders[ns_idx].builder.as_mut(), array)?;
                 }
                 ColSource::Dict(d) => {
@@ -701,6 +736,8 @@ impl SegmentBuffer {
                 .collect();
             let batch = RecordBatch::try_new(Arc::clone(&self.ns_schema), arrays)
                 .context("failed to freeze non-string columns")?;
+            self.frozen_bytes += batch.get_array_memory_size();
+            self.active_bytes = 0;
             self.ns_frozen.push(PrimitiveBatch { batch });
         }
         for d in &mut self.dicts {
@@ -752,7 +789,7 @@ impl SegmentBuffer {
         let dict_values: Vec<ArrayRef> = self
             .dicts
             .iter()
-            .map(DictColumn::values_array_ref)
+            .map(DictColumn::values_array)
             .collect::<Vec<_>>();
 
         let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
@@ -788,7 +825,7 @@ impl SegmentBuffer {
         let dict_values: Vec<ArrayRef> = self
             .dicts
             .iter()
-            .map(DictColumn::values_array_ref)
+            .map(DictColumn::values_array)
             .collect::<Vec<_>>();
         let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
         let mut offset = 0usize;
@@ -895,13 +932,13 @@ impl SegmentBuffer {
                 AggColEmit::DictAsUtf8(d) | AggColEmit::DictEncodedUtf8(d) => {
                     utf8_values
                         .entry(d)
-                        .or_insert_with(|| self.dicts[d].values_array_ref());
+                        .or_insert_with(|| self.dicts[d].values_array());
                 }
                 AggColEmit::DictAsInt32(d) => {
                     let col_name = out_schema.field(col_pos).name().clone();
                     values_map
                         .entry(col_name)
-                        .or_insert_with(|| self.dicts[d].values_array_ref());
+                        .or_insert_with(|| self.dicts[d].values_array());
                 }
                 AggColEmit::Primitive(_) => {}
             }
@@ -975,7 +1012,7 @@ impl SegmentBuffer {
                     cols.push(Arc::clone(&ns_cols[ns_idx]));
                 }
                 AggColEmit::DictAsInt32(d) => {
-                    cols.push(self.dicts[d].keys_slice_result(start, len));
+                    cols.push(self.dicts[d].keys_slice(start, len));
                 }
                 AggColEmit::DictAsUtf8(d) => {
                     let values = utf8_values
@@ -1019,7 +1056,7 @@ impl SegmentBuffer {
         let dict_values: Vec<ArrayRef> = self
             .dicts
             .iter()
-            .map(DictColumn::values_array_ref)
+            .map(DictColumn::values_array)
             .collect::<Vec<_>>();
         let mut offset = 0usize;
         for (i, &len) in self.frozen_lens.iter().enumerate() {
@@ -1053,6 +1090,8 @@ impl SegmentBuffer {
     fn reset(&mut self) -> Result<()> {
         self.ns_frozen.clear();
         self.frozen_lens.clear();
+        self.frozen_bytes = 0;
+        self.active_bytes = 0;
         self.frozen_rows = 0;
         self.active_rows = 0;
         self.stats.clear();
@@ -1205,7 +1244,7 @@ impl std::fmt::Debug for MutableSegment {
 
 impl MutableSegment {
     fn retain_snapshot_batches(batches: Vec<RecordBatch>) -> CapturedInput {
-        CapturedInput(Arc::new(CapturedBacking { batches }))
+        CapturedInput(Arc::new(batches))
     }
 
     /// Undo the tail of an unpublished append.
@@ -1225,21 +1264,12 @@ impl MutableSegment {
             Self::truncate_batches(guard.raw_batches()?, rows)
         };
         let mut buffer = SegmentBuffer::new(&self.schema)?;
-        let mut retained_bytes = 0_u64;
         for batch in &retained {
-            retained_bytes = retained_bytes
-                .checked_add(
-                    batch
-                        .columns()
-                        .iter()
-                        .map(|column| column.get_array_memory_size() as u64)
-                        .sum(),
-                )
-                .context("rollback byte count overflow")?;
             let batch = cast_to_table_schema(batch, &self.schema)?;
             buffer.append_batch(&batch)?;
         }
         buffer.maybe_freeze_active()?;
+        let retained_bytes = buffer.storage_bytes();
         *self
             .buffer
             .write()
@@ -1253,8 +1283,10 @@ impl MutableSegment {
             .remove_range(start..);
         }
         self.num_rows.store(rows, Ordering::Relaxed);
-        self.estimated_bytes
-            .store(retained_bytes, Ordering::Relaxed);
+        self.estimated_bytes.store(
+            u64::try_from(retained_bytes).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         self.latest_offset.store(previous_offset, Ordering::Relaxed);
         self.snapshot_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -1287,9 +1319,45 @@ impl MutableSegment {
         }))
     }
 
+    /// Validate that every schema column can be buffered without constructing a
+    /// segment. Production calls this before it reserves memory or probes a topic.
+    ///
+    /// # Errors
+    /// A column type has no mutable-segment builder (for example `Binary`).
+    pub fn validate_schema(schema: &SchemaRef) -> Result<()> {
+        SegmentBuffer::new(schema)?;
+        Ok(())
+    }
+
     /// Create a new, empty mutable segment for the given partition (append-only).
+    ///
+    /// # Errors
+    /// A column type has no mutable-segment builder.
+    pub fn try_new(schema: SchemaRef, partition: i32, start_offset: i64) -> Result<Self> {
+        let buffer = SegmentBuffer::new(&schema)?;
+        Ok(Self::from_buffer(
+            schema,
+            partition,
+            start_offset,
+            buffer,
+            false,
+        ))
+    }
+
+    /// Create a new, empty mutable segment for the given partition (append-only).
+    ///
+    /// Test and fixture convenience; production uses [`Self::try_new`].
     pub fn new(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
-        let buffer = SegmentBuffer::new(&schema).expect("failed to create segment buffer");
+        Self::try_new(schema, partition, start_offset).expect("failed to create segment buffer")
+    }
+
+    fn from_buffer(
+        schema: SchemaRef,
+        partition: i32,
+        start_offset: i64,
+        buffer: SegmentBuffer,
+        upsert: bool,
+    ) -> Self {
         Self {
             schema,
             partition,
@@ -1299,7 +1367,7 @@ impl MutableSegment {
             num_rows: AtomicUsize::new(0),
             estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
-            valid_doc_ids: None,
+            valid_doc_ids: upsert.then(|| RwLock::new(Arc::new(RoaringBitmap::new()))),
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
@@ -1312,27 +1380,29 @@ impl MutableSegment {
     }
 
     /// Create a new, empty mutable segment with upsert support (validity bitmap enabled).
-    pub fn new_with_upsert(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
-        let buffer = SegmentBuffer::new(&schema).expect("failed to create segment buffer");
-        Self {
+    ///
+    /// # Errors
+    /// A column type has no mutable-segment builder.
+    pub fn try_new_with_upsert(
+        schema: SchemaRef,
+        partition: i32,
+        start_offset: i64,
+    ) -> Result<Self> {
+        let buffer = SegmentBuffer::new(&schema)?;
+        Ok(Self::from_buffer(
             schema,
             partition,
             start_offset,
-            created_at: std::sync::Mutex::new(Instant::now()),
-            buffer: RwLock::new(buffer),
-            num_rows: AtomicUsize::new(0),
-            estimated_bytes: AtomicU64::new(0),
-            latest_offset: AtomicI64::new(start_offset),
-            valid_doc_ids: Some(RwLock::new(Arc::new(RoaringBitmap::new()))),
-            query_ctx: std::sync::OnceLock::new(),
-            snapshot_generation: AtomicU64::new(0),
-            snapshot_cache: RwLock::new(None),
-            agg_snapshot_build_counter: AtomicU64::new(0),
-            #[cfg(test)]
-            snapshot_build_counter: AtomicU64::new(0),
-            #[cfg(test)]
-            snapshot_cast_row_counter: AtomicUsize::new(0),
-        }
+            buffer,
+            true,
+        ))
+    }
+
+    /// Test and fixture convenience; production uses
+    /// [`Self::try_new_with_upsert`].
+    pub fn new_with_upsert(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
+        Self::try_new_with_upsert(schema, partition, start_offset)
+            .expect("failed to create segment buffer")
     }
 
     /// Whether this segment has upsert support enabled (validity bitmap present).
@@ -1404,13 +1474,6 @@ impl MutableSegment {
         let PreparedAppend { batch, offset } = prepared;
         let row_count = batch.num_rows();
 
-        // Estimate byte size of the batch from Arrow column memory sizes.
-        let batch_bytes: u64 = batch
-            .columns()
-            .iter()
-            .map(|col| col.get_array_memory_size() as u64)
-            .sum();
-
         // Lock ordering: buffer before valid_doc_ids.
         let start_row = {
             let mut guard = self
@@ -1422,8 +1485,6 @@ impl MutableSegment {
 
             guard.append_batch(&batch)?;
             self.num_rows.fetch_add(row_count, Ordering::Relaxed);
-            self.estimated_bytes
-                .fetch_add(batch_bytes, Ordering::Relaxed);
 
             if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let mut bitmap_guard = bitmap_lock
@@ -1437,6 +1498,10 @@ impl MutableSegment {
             }
 
             guard.maybe_freeze_active()?;
+            self.estimated_bytes.store(
+                u64::try_from(guard.storage_bytes()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
 
             start
         };
@@ -1814,12 +1879,7 @@ impl MutableSegment {
             .map(|b| cast_to_table_schema(&b, &self.schema))
             .collect::<Result<Vec<_>>>()?;
 
-        Ok((
-            CapturedInput(Arc::new(CapturedBacking {
-                batches: cast_batches,
-            })),
-            offset,
-        ))
+        Ok((CapturedInput(Arc::new(cast_batches)), offset))
     }
 
     /// Test-only reset: clear the buffer, validity bitmap and snapshot cache.
@@ -1874,27 +1934,24 @@ impl MutableSegment {
         self.num_rows.load(Ordering::Relaxed)
     }
 
-    /// Estimated byte size of data appended to this segment (relaxed read).
+    /// Bytes this segment's storage currently holds (relaxed read).
     ///
-    /// Based on Arrow's `get_array_memory_size()` for each column in every
-    /// appended batch. This is an approximation — the actual in-memory
-    /// footprint may differ due to builder overhead, dictionary encoding, and
-    /// frozen batch compaction — but it is sufficient for backpressure
-    /// decisions.
+    /// Maintained incrementally per appended row: value bytes, validity bits,
+    /// string dictionary keys and new distinct values, plus exact Arrow memory
+    /// for frozen chunks. It deliberately does not count the input batches'
+    /// repeated string offsets and views. Used for the `max_segment_bytes`
+    /// sealing limit and the fixed worst-case reservation.
     pub fn estimated_bytes(&self) -> u64 {
         self.estimated_bytes.load(Ordering::Relaxed)
     }
 
-    /// Accurate measurement of the segment's in-memory footprint.
+    /// Independent measurement of the segment's in-memory footprint.
     ///
     /// Sums the memory of frozen `RecordBatch`es plus a `finish_cloned()`
-    /// measurement of the active column builders. This is significantly more
-    /// accurate than [`estimated_bytes`](Self::estimated_bytes) for
-    /// dictionary-encoded columns (which can report ~40x too large via raw
-    /// batch sizes) but more expensive due to the `finish_cloned()` call.
-    ///
-    /// Use this for precise byte-threshold checks; use `estimated_bytes()` as
-    /// a fast pre-filter to avoid calling this on every batch.
+    /// measurement of the active column builders, so it includes builder
+    /// capacity slack. [`estimated_bytes`](Self::estimated_bytes) is the
+    /// O(1)-per-append threshold measure; this is the reference tests compare
+    /// it against and costs one `finish_cloned()` per column per call.
     pub fn estimate_builder_memory(&self) -> u64 {
         let guard = self
             .buffer
@@ -4236,6 +4293,189 @@ mod tests {
 
     // ─── Segment::row_count() tests ──────────────────────────────────
 
+    /// The reported bytes must be the segment's own storage, not the input
+    /// batch's representation: FLA-200-shaped rows (17 columns, 5 mostly
+    /// distinct strings and 10 dictionary dimensions) measured ~2,888 B/row by
+    /// the old input-batch sum against ~259 B/row stored. This asserts the new
+    /// measure matches the buffers' real Arrow memory.
+    #[test]
+    fn estimated_bytes_measures_the_buffers_not_the_input_batch() {
+        use datafusion::arrow::array::TimestampMillisecondArray;
+        use datafusion::arrow::datatypes::TimeUnit;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_id", DataType::Utf8, false),
+            Field::new("event_type", DataType::Utf8, false),
+            Field::new("tenant_id", DataType::Utf8, false),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("canonical_id", DataType::Utf8, false),
+            Field::new("anonymous_id", DataType::Utf8, true),
+            Field::new("session_id", DataType::Utf8, true),
+            Field::new("user_id", DataType::Utf8, true),
+            Field::new("page_url", DataType::Utf8, true),
+            Field::new("device_type", DataType::Utf8, true),
+            Field::new("browser", DataType::Utf8, true),
+            Field::new("country", DataType::Utf8, true),
+            Field::new("referrer", DataType::Utf8, true),
+            Field::new("element_id", DataType::Utf8, true),
+            Field::new("feature_name", DataType::Utf8, true),
+            Field::new("os", DataType::Utf8, true),
+            Field::new("properties", DataType::Utf8, true),
+        ]));
+        let rows = BUILDER_FLUSH_THRESHOLD;
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let types = [
+            "page_view",
+            "click",
+            "feature_used",
+            "form_submit",
+            "scroll",
+        ];
+        let tenants: Vec<String> = (0..5).map(|i| format!("tenant-{i}")).collect();
+        let devices = ["desktop", "mobile", "tablet"];
+        let browsers = ["chrome", "safari", "firefox", "edge"];
+        let countries = ["US", "GB", "DE", "FR", "IN", "BR", "JP", "CA"];
+        let oses = ["macos", "windows", "linux", "ios", "android"];
+        let mut event_ids = Vec::new();
+        let mut event_types = Vec::new();
+        let mut tenant_ids = Vec::new();
+        let mut times = Vec::new();
+        let mut canonical_ids = Vec::new();
+        let mut anonymous_ids = Vec::new();
+        let mut session_ids = Vec::new();
+        let mut user_ids = Vec::new();
+        let mut page_urls = Vec::new();
+        let mut device_types = Vec::new();
+        let mut browser_names = Vec::new();
+        let mut country_names = Vec::new();
+        let mut referrers = Vec::new();
+        let mut element_ids = Vec::new();
+        let mut feature_names = Vec::new();
+        let mut oses_out = Vec::new();
+        let mut properties = Vec::new();
+        for index in 0..rows {
+            let hash = next();
+            event_ids.push(format!("evt-{index:012}-{:012x}", hash & 0xffff_ffff_ffff));
+            event_types.push(types[(hash as usize) % types.len()]);
+            tenant_ids.push(tenants[(hash >> 8) as usize % tenants.len()].clone());
+            times.push(1_788_220_800_000_i64 + i64::try_from(index).unwrap() * 300);
+            canonical_ids.push(format!("canon-{:08x}", (hash >> 16) as u32 % 50_000));
+            anonymous_ids.push(format!("anon-{hash:016x}"));
+            session_ids.push(
+                ((hash >> 20) & 3 != 0).then(|| format!("sess-{:010x}", hash & 0xff_ffff_ffff)),
+            );
+            user_ids.push((hash & 7 < 3).then(|| format!("user-{:08x}", (hash >> 24) as u32)));
+            page_urls.push(format!(
+                "https://app.example.com/{}/{}",
+                ["dashboard", "reports", "settings", "billing"][(hash >> 4) as usize % 4],
+                (hash >> 12) % 500
+            ));
+            device_types.push(devices[(hash >> 28) as usize % devices.len()]);
+            browser_names.push(browsers[(hash >> 32) as usize % browsers.len()]);
+            country_names.push(countries[(hash >> 36) as usize % countries.len()]);
+            referrers
+                .push(((hash >> 40) & 1 != 0).then(|| {
+                    format!("https://www.example.com/search?q={}", (hash >> 44) % 10_000)
+                }));
+            element_ids
+                .push(((hash >> 48) & 3 != 0).then(|| format!("el-{}", (hash >> 50) % 2000)));
+            feature_names.push(((hash >> 52) & 7 < 3).then(|| format!("feature-{}", hash % 60)));
+            oses_out.push(oses[(hash >> 56) as usize % oses.len()]);
+            properties.push(format!(
+                "{{\"plan\":\"{}\",\"seats\":{},\"ab\":\"{}\"}}",
+                ["free", "pro", "team"][(hash >> 3) as usize % 3],
+                (hash >> 6) % 200,
+                if hash & 1 == 0 { "a" } else { "b" }
+            ));
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(event_ids)) as ArrayRef,
+                Arc::new(StringArray::from(event_types)) as ArrayRef,
+                Arc::new(StringArray::from(tenant_ids)) as ArrayRef,
+                Arc::new(TimestampMillisecondArray::from(times)) as ArrayRef,
+                Arc::new(StringArray::from(canonical_ids)) as ArrayRef,
+                Arc::new(StringArray::from(anonymous_ids)) as ArrayRef,
+                Arc::new(StringArray::from(session_ids)) as ArrayRef,
+                Arc::new(StringArray::from(user_ids)) as ArrayRef,
+                Arc::new(StringArray::from(page_urls)) as ArrayRef,
+                Arc::new(StringArray::from(device_types)) as ArrayRef,
+                Arc::new(StringArray::from(browser_names)) as ArrayRef,
+                Arc::new(StringArray::from(country_names)) as ArrayRef,
+                Arc::new(StringArray::from(referrers)) as ArrayRef,
+                Arc::new(StringArray::from(element_ids)) as ArrayRef,
+                Arc::new(StringArray::from(feature_names)) as ArrayRef,
+                Arc::new(StringArray::from(oses_out)) as ArrayRef,
+                Arc::new(StringArray::from(properties)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let input_bytes: u64 = batch
+            .columns()
+            .iter()
+            .map(|column| column.get_array_memory_size() as u64)
+            .sum();
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        segment.append(batch, 0).unwrap();
+        assert_eq!(segment.num_rows(), rows);
+        let measured = segment.estimated_bytes();
+        let real = segment.estimate_builder_memory();
+        let per_row = measured / u64::try_from(rows).unwrap();
+        assert!(
+            per_row < 600,
+            "FLA-200-shaped rows must store as their buffers, not the input view: {per_row} B/row (input {} B/row)",
+            input_bytes / u64::try_from(rows).unwrap()
+        );
+        let difference = measured.abs_diff(real);
+        assert!(
+            difference * 10 <= real,
+            "estimated_bytes {} differs from the buffers' Arrow memory {} by more than 10%",
+            measured,
+            real
+        );
+    }
+
+    #[test]
+    fn estimated_bytes_measures_a_narrow_many_column_segment() {
+        let columns = 20_usize;
+        let fields: Vec<Field> = (0..columns)
+            .map(|index| Field::new(format!("c{index}"), DataType::Int64, true))
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let rows = BUILDER_FLUSH_THRESHOLD;
+        let arrays: Vec<ArrayRef> = (0..columns)
+            .map(|column| {
+                let values: Vec<i64> = (0..rows)
+                    .map(|row| i64::try_from(row * columns + column).unwrap())
+                    .collect();
+                Arc::new(Int64Array::from(values)) as ArrayRef
+            })
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).unwrap();
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        segment.append(batch, 0).unwrap();
+        let measured = segment.estimated_bytes();
+        let real = segment.estimate_builder_memory();
+        let difference = measured.abs_diff(real);
+        assert!(
+            difference * 10 <= real,
+            "estimated_bytes {} differs from the buffers' Arrow memory {} by more than 10%",
+            measured,
+            real
+        );
+    }
+
     #[test]
     fn row_count_append_only_returns_num_rows() {
         use crate::segment_query::Segment;
@@ -5237,9 +5477,7 @@ mod tests {
         let mut cache = SnapshotCache::new(0);
         let empty_snapshot = || {
             Arc::new(AggSnapshot {
-                batches: CapturedInput(Arc::new(CapturedBacking {
-                    batches: Vec::new(),
-                })),
+                batches: CapturedInput(Arc::new(Vec::new())),
                 values_map: Vec::new(),
             })
         };

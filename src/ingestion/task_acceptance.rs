@@ -1,5 +1,5 @@
 //! Broker-backed acceptance drives the production pooled dispatcher and local
-//! seal APIs. Native compressed receive/decompression remains outside the ledger.
+//! seal APIs. Native compressed receive/decompression remains unaccounted.
 use super::*;
 
 #[path = "task_polling_acceptance.rs"]
@@ -1315,10 +1315,10 @@ async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
     );
 }
 
-/// A time-due or emergency flush never waits for the table's seal lock: the
-/// processing lane serves every table of the node, so a `.load` holding the lock
-/// must not stop another table's admission. The flush stays due and runs once the
-/// load releases the lock.
+/// A time-due flush never waits for the table's seal lock: the processing lane
+/// serves every table of the node, so a `.load` holding the lock must not stop
+/// another table's admission. That partition holds (FLA-244 D3) and seals once
+/// the load releases the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
     let dir = tempfile::tempdir().unwrap();
@@ -1965,132 +1965,6 @@ pub(super) async fn large_record_fixture() {
     drop(broker);
 }
 
-/// FLA-244: ingestion reserves its worst case once. Continuous ingest into a
-/// table whose pool has just its own reservation plus query headroom never
-/// exceeds the pool, seals on `max_segment_bytes`, and queries succeed the
-/// whole time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn continuous_ingest_stays_inside_its_reservation_and_queries_succeed() {
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-    let max_segment_bytes = 4 * 1024 * 1024_u64;
-    let figure = usize::try_from(max_segment_bytes).unwrap() + super::NATIVE_QUEUE_KIB * 1024;
-    let pool = Arc::new(GreedyMemoryPool::new(figure + 8 * 1024 * 1024));
-    let runtime = Arc::new(IngestionRuntime::new(
-        Arc::clone(&pool) as Arc<dyn MemoryPool>
-    ));
-    let source = pipeline(
-        &runtime,
-        &catalog,
-        dir.path(),
-        "unused:9092",
-        "fixture",
-        "continuous",
-        &[0],
-        None,
-        false,
-        false,
-    );
-    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
-    contexts[0].config.max_segment_bytes = max_segment_bytes;
-    let ctx = &contexts[0];
-    let mut reservation = runtime.reserve_table(&ctx.config).unwrap();
-    reservation.grow(1).unwrap();
-    let limit = figure + 8 * 1024 * 1024;
-    assert_eq!(pool.reserved(), figure);
-    assert!(pool.reserved() <= limit);
-
-    let runtime_env = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
-        .build_arc()
-        .unwrap();
-    let query = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
-    query
-        .register_table(
-            "continuous",
-            Arc::clone(&source.provider) as Arc<dyn datafusion::catalog::TableProvider>,
-        )
-        .unwrap();
-
-    let total = 12_000_i64;
-    let mut seal_bytes: Vec<u64> = Vec::new();
-    let mut last_count = 0_i64;
-    for offset in 0..total {
-        // 1 KiB of string data per row, so the segment fills quickly.
-        let payload = format!(
-            "{{\"city\":\"{}{offset}\",\"country\":\"US\",\"population\":{offset}}}",
-            "C".repeat(1024)
-        );
-        IngestionTask::process_record(ctx, payload.as_bytes(), offset).unwrap();
-        assert!(
-            pool.reserved() <= limit,
-            "the reserved total must never exceed the pool"
-        );
-        if offset % 500 == 0 {
-            let batches = query
-                .sql("SELECT COUNT(*) FROM continuous")
-                .await
-                .unwrap()
-                .collect()
-                .await
-                .unwrap();
-            let count = batches[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::Int64Array>()
-                .unwrap()
-                .value(0);
-            assert!(count >= last_count, "a reader must never go backwards");
-            last_count = count;
-        }
-        if IngestionTask::flush_due(ctx).unwrap() {
-            let sealed = ctx.mutable_segment().unwrap().estimated_bytes();
-            assert!(
-                sealed >= max_segment_bytes,
-                "a segment seals only once it reaches max_segment_bytes: {sealed}"
-            );
-            seal_bytes.push(sealed);
-            IngestionTask::flush_segment(ctx).await.unwrap();
-            assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
-            assert_eq!(ctx.mutable_segment().unwrap().estimated_bytes(), 0);
-        }
-    }
-    if ctx.mutable_segment().unwrap().num_rows() > 0 {
-        IngestionTask::flush_segment(ctx).await.unwrap();
-    }
-    assert!(
-        seal_bytes.len() >= 2,
-        "the run must cross max_segment_bytes at least twice, seals: {seal_bytes:?}"
-    );
-    assert!(seal_bytes.iter().all(|bytes| *bytes >= max_segment_bytes));
-    assert_eq!(ctx.stats.rows_ingested(), total as u64);
-    let batches = query
-        .sql("SELECT COUNT(*) FROM continuous")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-    let count = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<datafusion::arrow::array::Int64Array>()
-        .unwrap()
-        .value(0);
-    assert_eq!(count, total, "every ingested row is queryable");
-    assert!(pool.reserved() <= limit);
-    drop(reservation);
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "stopping the table releases its reservation"
-    );
-    runtime.shutdown().await.unwrap();
-}
-
 /// FLA-244: stopping one table on the shared dispatcher seals only that
 /// table's partitions; another table's mutable segment is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2180,5 +2054,271 @@ async fn a_stop_of_one_table_leaves_the_other_tables_segment_untouched() {
     );
     assert_eq!(contexts[second_index].stats.durable_offset(), 0);
     drop((first, second));
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 D3: when the table's seal lock is held (a `.load`, or another
+/// partition sealing), the due partition pauses instead of growing past
+/// `max_segment_bytes`; other tables keep flowing. It resumes and seals as soon
+/// as the lock frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_after() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(16 * 1024 * 1024);
+    let first = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-topic",
+        "held",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let second = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "flowing-topic",
+        "flowing",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let held_index = contexts
+        .iter()
+        .position(|ctx| ctx.config.table_name == "held")
+        .unwrap();
+    let flowing_index = contexts
+        .iter()
+        .position(|ctx| ctx.config.table_name == "flowing")
+        .unwrap();
+    let max_segment_bytes = 512 * 1024_u64;
+    contexts[held_index].config.max_segment_bytes = max_segment_bytes;
+    let last_record = || {
+        format!(
+            r#"{{"city":"{}","country":"US","population":1}}"#,
+            "H".repeat(8 * 1024)
+        )
+    };
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "seal-hold")
+        .create()
+        .unwrap();
+
+    // The seal lock represents a `.load` or a sibling partition's seal.
+    let seal = contexts[held_index]
+        .table_provider
+        .seal_lock()
+        .lock_owned()
+        .await;
+    let mut offset = 0_i64;
+    let mut stopped = vec![false; contexts.len()];
+    while !contexts[held_index].seal_hold.load(Ordering::Acquire) {
+        let payload = last_record();
+        IngestionTask::process_record(&contexts[held_index], payload.as_bytes(), offset).unwrap();
+        offset += 1;
+        if IngestionTask::flush_due(&contexts[held_index]).unwrap() {
+            let before = contexts[held_index]
+                .mutable_segment()
+                .unwrap()
+                .estimated_bytes();
+            let resumed =
+                IngestionTask::service_partition(&contexts, held_index, &consumer, &mut stopped)
+                    .await;
+            assert!(!resumed, "a due partition must not serve while held");
+            assert!(
+                contexts[held_index].seal_hold.load(Ordering::Acquire),
+                "the due partition holds for the busy seal lock"
+            );
+            let before_freeze = contexts[held_index]
+                .mutable_segment()
+                .unwrap()
+                .estimated_bytes();
+            assert_eq!(
+                before, before_freeze,
+                "a held partition does not append more rows"
+            );
+            assert!(
+                before_freeze <= max_segment_bytes + 16 * 1024,
+                "a held segment stays within its limit plus one record: {before_freeze} > {max_segment_bytes}"
+            );
+        }
+        assert!(offset < 100_000, "the segment never became due");
+    }
+
+    // Another table keeps ingesting while the first is held.
+    IngestionTask::process_record(
+        &contexts[flowing_index],
+        br#"{"city":"flowing","country":"US","population":1}"#,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        contexts[flowing_index]
+            .mutable_segment()
+            .unwrap()
+            .num_rows(),
+        1
+    );
+
+    drop(seal);
+    let resumed =
+        IngestionTask::service_partition(&contexts, held_index, &consumer, &mut stopped).await;
+    assert!(resumed, "the partition resumes once its seal succeeds");
+    assert!(!contexts[held_index].seal_hold.load(Ordering::Acquire));
+    assert_eq!(
+        contexts[held_index].mutable_segment().unwrap().num_rows(),
+        0,
+        "the held partition sealed on resume"
+    );
+    assert!(contexts[held_index].stats.durable_offset() >= 0);
+    IngestionTask::process_record(&contexts[held_index], last_record().as_bytes(), offset).unwrap();
+    assert_eq!(
+        contexts[held_index].mutable_segment().unwrap().num_rows(),
+        1
+    );
+    drop((first, second));
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244: continuous ingest from one size-exact shared pool while reserving
+/// queries run. `runtime.reserve_table` + `grow` are the exact calls the
+/// production start path makes. The segment's own bytes stay inside its share
+/// after every append, it seals on `max_segment_bytes`, and the reader never
+/// fails or goes backwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let max_segment_bytes = 1024 * 1024_u64;
+    let figure = 2 * usize::try_from(max_segment_bytes).unwrap() + super::NATIVE_QUEUE_KIB * 1024;
+    let limit = figure + 32 * 1024 * 1024;
+    let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(limit));
+    let runtime = Arc::new(IngestionRuntime::new(
+        Arc::clone(&pool) as Arc<dyn MemoryPool>
+    ));
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "continuous",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_bytes = max_segment_bytes;
+    let ctx = &contexts[0];
+    let mut reservation = runtime.reserve_table(&ctx.config).unwrap();
+    reservation.grow(1).unwrap();
+    assert_eq!(pool.reserved(), figure);
+    assert_eq!(pool.limit_bytes(), limit);
+
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()
+        .unwrap();
+    let query = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
+    query
+        .register_table(
+            "continuous",
+            Arc::clone(&source.provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .unwrap();
+
+    let total = 200_000_i64;
+    let countries = ["US", "GB", "DE", "FR", "IN", "BR", "JP", "CA"];
+    let mut last_count = 0_i64;
+    let mut seals = 0_usize;
+    for offset in 0..total {
+        let payload = format!(
+            r#"{{"city":"{}","country":"{}","population":{offset}}}"#,
+            countries[usize::try_from(offset).unwrap() % countries.len()],
+            countries[usize::try_from(offset / 2).unwrap() % countries.len()]
+        );
+        IngestionTask::process_record(ctx, payload.as_bytes(), offset).unwrap();
+        let stored = ctx.mutable_segment().unwrap().estimated_bytes();
+        assert!(
+            stored <= 2 * max_segment_bytes,
+            "the segment must stay inside its share after every append: {stored}"
+        );
+        assert!(pool.reserved() <= limit);
+        if offset % 10_000 == 0 {
+            let batches = query
+                .sql(
+                    "SELECT country, COUNT(*) FROM continuous GROUP BY country \
+                     ORDER BY COUNT(*) DESC",
+                )
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let count: i64 = batches
+                .iter()
+                .map(|batch| {
+                    batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .sum::<i64>()
+                })
+                .sum();
+            assert!(count >= last_count, "a reader must never go backwards");
+            last_count = count;
+        }
+        if IngestionTask::flush_due(ctx).unwrap() {
+            let sealed = ctx.mutable_segment().unwrap().estimated_bytes();
+            assert!(
+                sealed >= max_segment_bytes,
+                "a segment seals only once it reaches max_segment_bytes: {sealed}"
+            );
+            IngestionTask::flush_segment(ctx).await.unwrap();
+            seals += 1;
+            assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
+            assert_eq!(ctx.mutable_segment().unwrap().estimated_bytes(), 0);
+        }
+    }
+    if ctx.mutable_segment().unwrap().num_rows() > 0 {
+        IngestionTask::flush_segment(ctx).await.unwrap();
+        seals += 1;
+    }
+    assert!(seals >= 2, "the run must seal more than once");
+    let batches = query
+        .sql("SELECT COUNT(*) FROM continuous")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(count, total, "every ingested row is queryable");
+    assert!(pool.reserved() <= limit);
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0, "stopping releases the reservation");
     runtime.shutdown().await.unwrap();
 }

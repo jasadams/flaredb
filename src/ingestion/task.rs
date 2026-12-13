@@ -33,7 +33,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::MemoryPool;
 use rdkafka::Message;
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
@@ -157,6 +157,10 @@ struct LoopContext {
     /// Set by a DROP: the dispatcher retires this partition without its final
     /// drain or another seal.
     abort: Arc<AtomicBool>,
+    /// A seal is due but the table's seal lock is held (a `.load`, or another
+    /// partition sealing). This partition stays paused until its seal succeeds;
+    /// other tables and partitions keep flowing.
+    seal_hold: AtomicBool,
     /// Index of this partition's consumer in the dispatcher's consumer list.
     consumer_slot: usize,
     stats: Arc<IngestionStats>,
@@ -464,26 +468,18 @@ impl IngestionRuntime {
         )
     }
 
-    /// The pool every table reserves its worst-case ingestion memory from.
-    pub fn memory_pool(&self) -> &Arc<dyn MemoryPool> {
-        &self.memory_pool
-    }
-
     /// Register `config.table_name`'s consumer on the shared pool. The caller
     /// reserves its partitions' figure before they start.
     ///
     /// # Errors
-    /// The table has no bounded segment size, so no worst case can be reserved.
+    /// The table's byte limit cannot be expressed in `usize`.
     pub fn reserve_table(&self, config: &IngestionConfig) -> Result<IngestMemoryReservation> {
         IngestMemoryReservation::register(&self.memory_pool, config)
     }
 
     /// Report the partition counts and the pool the tables reserve from.
     pub fn diagnostics(&self) -> String {
-        let limit = match self.memory_pool.memory_limit() {
-            MemoryLimit::Finite(limit) => limit.to_string(),
-            MemoryLimit::Infinite | MemoryLimit::Unknown => "unlimited".to_owned(),
-        };
+        let limit = super::reservation::format_memory_limit(&self.memory_pool.memory_limit());
         format!(
             "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} per_queue_kib={} processing_lanes=1; native decoding, storage/sealing, PK/validity and runtime control metadata are unaccounted",
             limit,
@@ -937,6 +933,7 @@ impl IngestionTask {
             shutdown: Arc::clone(&shutdown),
             completed: Arc::clone(&completed),
             abort: Arc::clone(&abort),
+            seal_hold: AtomicBool::new(false),
             consumer_slot: 0,
             stats: Arc::clone(&stats),
             config,
@@ -1221,12 +1218,17 @@ impl IngestionTask {
             }
             Self::pause(ctx, consumer, false);
             match Self::flush_due(ctx) {
-                Ok(true) => {
-                    if let Err(error) = Self::try_flush_segment(ctx).await {
+                Ok(true) => match Self::try_flush_segment(ctx).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ctx.seal_hold.store(true, Ordering::Release);
+                        Self::pause(ctx, consumer, true);
+                    }
+                    Err(error) => {
                         Self::fail(ctx, "persistence_failed", &error);
                         stop_table(contexts, stopped, &ctx.config.table_name);
                     }
-                }
+                },
                 Ok(false) => {}
                 Err(error) => {
                     Self::fail(ctx, "internal", &error);
@@ -1350,7 +1352,7 @@ impl IngestionTask {
                     .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
         });
         if let Some(index) = index {
-            if !stopped[index] {
+            if !stopped[index] && !contexts[index].seal_hold.load(Ordering::Acquire) {
                 let ctx = &contexts[index];
                 let offset = record.offset();
                 ctx.stats.source_offset.store(offset, Ordering::Relaxed);
@@ -1402,6 +1404,12 @@ impl IngestionTask {
     ) -> bool {
         let ctx = &contexts[index];
         let table = ctx.config.table_name.as_str();
+        if ctx.seal_hold.load(Ordering::Acquire)
+            && !ctx.shutdown.load(Ordering::Acquire)
+            && !ctx.abort.load(Ordering::Acquire)
+        {
+            return Self::service_held(ctx, consumer).await;
+        }
         if ctx.shutdown.load(Ordering::Acquire) {
             if !ctx.abort.load(Ordering::Acquire)
                 && let Err((failed, error)) = Self::drain_table(contexts, table).await
@@ -1426,13 +1434,19 @@ impl IngestionTask {
         Self::pause(ctx, consumer, false);
         // Time-triggered drain must not depend on another Kafka record.
         match Self::flush_due(ctx) {
-            Ok(true) => {
-                if let Err(error) = Self::try_flush_segment(ctx).await {
+            Ok(true) => match Self::try_flush_segment(ctx).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    ctx.seal_hold.store(true, Ordering::Release);
+                    Self::pause(ctx, consumer, true);
+                    return false;
+                }
+                Err(error) => {
                     Self::fail(ctx, "persistence_failed", &error);
                     stop_table(contexts, stopped, &ctx.config.table_name);
                     return false;
                 }
-            }
+            },
             Ok(false) => {}
             Err(error) => {
                 Self::fail(ctx, "internal", &error);
@@ -1441,6 +1455,35 @@ impl IngestionTask {
             }
         }
         true
+    }
+
+    /// A partition waiting for a busy seal lock. It stays paused while the seal
+    /// is still due, and resumes as soon as the lock frees and its rows are
+    /// sealed (or no longer due).
+    async fn service_held(ctx: &LoopContext, consumer: &StreamConsumer) -> bool {
+        match Self::flush_due(ctx) {
+            Ok(true) => match Self::try_flush_segment(ctx).await {
+                Ok(true) => {
+                    ctx.seal_hold.store(false, Ordering::Release);
+                    Self::pause(ctx, consumer, false);
+                    true
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    Self::fail(ctx, "persistence_failed", &error);
+                    false
+                }
+            },
+            Ok(false) => {
+                ctx.seal_hold.store(false, Ordering::Release);
+                Self::pause(ctx, consumer, false);
+                true
+            }
+            Err(error) => {
+                Self::fail(ctx, "internal", &error);
+                false
+            }
+        }
     }
 
     fn process_delivered_record(

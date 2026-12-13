@@ -209,7 +209,14 @@ pub async fn handle_stop(
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
 
-    active.stop().await?;
+    if let Err(error) = active.stop().await {
+        // Unsaved rows stay in the provider: keep the source (and its
+        // reservation) registered so the memory is still accounted.
+        repl_state
+            .active_ingestions
+            .insert(table_name.to_owned(), active);
+        return Err(error);
+    }
 
     {
         let mut registry = repl_state

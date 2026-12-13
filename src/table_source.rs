@@ -247,13 +247,18 @@ impl LiveSource {
         if count <= have {
             return Ok(());
         }
+        let added = usize::try_from(count - have).context("partition count")?;
+        // One reservation for the whole growth, so a refusal names the full
+        // figure for all requested partitions before anything registers.
+        self.grow_reservation(added)?;
         for partition in have..count {
-            // Reserve this partition's share before its task exists, and give
-            // exactly that share back if it does not register.
-            self.grow_reservation(1)?;
             let registered = self.register_partition(spec, partition);
             if let Err(error) = registered {
-                self.shrink_reservation(1);
+                // Give back the failed partition and every one not attempted;
+                // the ones that did register keep their share.
+                self.shrink_reservation(
+                    usize::try_from(count - partition).context("partition count")?,
+                );
                 return Err(error);
             }
         }
@@ -292,19 +297,20 @@ impl LiveSource {
             .watermark
             .as_ref()
             .and_then(|mark| mark.offset(partition));
-        let segment = Arc::new(if spec.upsert {
-            MutableSegment::new_with_upsert(
-                Arc::clone(&spec.schema),
-                partition,
-                committed.map_or(0, |offset| offset + 1),
-            )
-        } else {
-            MutableSegment::new(
-                Arc::clone(&spec.schema),
-                partition,
-                committed.map_or(0, |offset| offset + 1),
-            )
-        });
+        let offset = committed.map_or(0, |offset| offset + 1);
+        let segment = Arc::new(
+            if spec.upsert {
+                MutableSegment::try_new_with_upsert(Arc::clone(&spec.schema), partition, offset)
+            } else {
+                MutableSegment::try_new(Arc::clone(&spec.schema), partition, offset)
+            }
+            .with_context(|| {
+                format!(
+                    "table '{}' cannot buffer partition {partition}",
+                    spec.config.table_name
+                )
+            })?,
+        );
         let task = IngestionTask::start(
             spec.config.clone(),
             Arc::clone(&spec.schema),

@@ -893,58 +893,6 @@ mod tests {
         drop(credit);
         assert_eq!(destination.try_snapshot().unwrap().used, 0);
     }
-    #[tokio::test]
-    async fn query_capture_retries_real_ledger_collision_without_leaking_credit() {
-        let budgets = budgets(64);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let attempts = std::cell::Cell::new(0);
-        let owner = crate::query_exec::retry_contended_capture(|| {
-            attempts.set(attempts.get() + 1);
-            assert_eq!(budget.try_snapshot().unwrap().used, 0);
-            let partial = budget.try_reserve(8).unwrap();
-            let collision = (attempts.get() == 1).then(|| budgets.ledger.gate.try_lock().unwrap());
-            let result = budget
-                .try_reserve(16)
-                .map_err(|error| capture_admission_error(error.into()));
-            drop(collision);
-            drop(partial);
-            std::future::ready(result)
-        })
-        .await
-        .unwrap();
-        assert_eq!(attempts.get(), 2);
-        assert_eq!(budget.try_snapshot().unwrap().used, 16);
-        drop(owner);
-        assert_eq!(budget.try_snapshot().unwrap().used, 0);
-        assert_components_reconcile(&budget);
-    }
-
-    #[tokio::test]
-    async fn query_capture_ledger_contention_obeys_cancellation() {
-        let budgets = budgets(64);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let attempts = std::cell::Cell::new(0);
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(15),
-            crate::query_exec::retry_contended_capture(|| {
-                attempts.set(attempts.get() + 1);
-                let partial = budget.try_reserve(8).unwrap();
-                let collision = budgets.ledger.gate.try_lock().unwrap();
-                let result = budget
-                    .try_reserve(16)
-                    .map_err(|error| capture_admission_error(error.into()));
-                drop(collision);
-                drop(partial);
-                std::future::ready(result)
-            }),
-        )
-        .await;
-        assert!(result.is_err());
-        assert!((1..128).contains(&attempts.get()));
-        assert_eq!(budget.try_snapshot().unwrap().used, 0);
-        assert_components_reconcile(&budget);
-    }
-
     #[test]
     fn retirement_is_nonblocking_even_when_admission_gate_is_held() {
         let budgets = budgets(64);

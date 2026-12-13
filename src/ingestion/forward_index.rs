@@ -38,6 +38,9 @@ const NULL_ID: i32 = -1;
 pub(crate) struct MutableDictionary {
     value_to_id: HashMap<Arc<str>, i32>,
     id_to_value: Vec<Arc<str>>,
+    /// Heap bytes of the values plus their map/vec bookkeeping, maintained on
+    /// each new distinct value so reporting them is O(1).
+    bytes: usize,
 }
 
 impl MutableDictionary {
@@ -52,6 +55,8 @@ impl MutableDictionary {
         let shared: Arc<str> = Arc::from(value);
         self.id_to_value.push(Arc::clone(&shared));
         self.value_to_id.insert(shared, id);
+        // The value once plus its pointer/hash bookkeeping in both owners.
+        self.bytes += value.len() + 24;
         Ok(id)
     }
 
@@ -61,12 +66,9 @@ impl MutableDictionary {
         StringArray::from_iter_values(self.id_to_value.iter().map(|s| &**s))
     }
 
-    /// Approximate heap size: the value bytes plus per-entry map/vec overhead.
-    fn memory_bytes(&self) -> usize {
-        let value_bytes: usize = self.id_to_value.iter().map(|s| s.len()).sum();
-        // Each distinct value is held once (Arc<str>) and referenced from both
-        // the map and the vec; ~24 bytes/entry of pointer + hash bookkeeping.
-        value_bytes + self.id_to_value.len() * 24
+    /// Approximate heap size, maintained on each new distinct value.
+    const fn memory_bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -85,23 +87,21 @@ pub(crate) struct DictColumn {
     frozen_row_count: usize,
     /// Mutable keys for the current (un-frozen) batch.
     active_keys: Vec<i32>,
+    /// Stored key bytes (one i32 plus a packed null bit per row), maintained on
+    /// append and freeze so reporting them is O(1).
+    keys_bytes: usize,
 }
 
 impl DictColumn {
-    pub(crate) fn keys_slice_result(&self, start: usize, len: usize) -> Arc<Int32Array> {
-        self.keys_slice(start, len)
-    }
     pub(crate) fn lookup_id(&self, value: &str) -> Option<i32> {
         self.dict.value_to_id.get(value).copied()
-    }
-    pub(crate) fn values_array_ref(&self) -> ArrayRef {
-        self.values_array()
     }
 
     /// Append every row of an Arrow `StringArray` (nulls preserved), interning
     /// values into the segment dictionary.
     pub(crate) fn append_string_array(&mut self, arr: &StringArray) -> Result<()> {
         self.active_keys.reserve(arr.len());
+        self.keys_bytes += arr.len() * std::mem::size_of::<i32>() + arr.len().div_ceil(8);
         for i in 0..arr.len() {
             if arr.is_null(i) {
                 self.active_keys.push(NULL_ID);
@@ -120,6 +120,7 @@ impl DictColumn {
         self.frozen_keys.clear();
         self.frozen_row_count = 0;
         self.active_keys.clear();
+        self.keys_bytes = 0;
     }
 
     /// Freeze the current `active_keys` into an immutable `Arc<Int32Array>`
@@ -254,14 +255,9 @@ impl DictColumn {
         bitmap
     }
 
-    /// Approximate in-memory size: frozen chunks + active keys + dictionary.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        let frozen: usize = self
-            .frozen_keys
-            .iter()
-            .map(|c| c.get_array_memory_size())
-            .sum();
-        frozen + self.active_keys.capacity() * std::mem::size_of::<i32>() + self.dict.memory_bytes()
+    /// In-memory size: stored keys plus the dictionary, maintained per append.
+    pub(crate) const fn memory_bytes(&self) -> usize {
+        self.keys_bytes + self.dict.memory_bytes()
     }
 
     /// Arrow `StringArray` of the full dictionary values, ordered by ID.
@@ -280,7 +276,7 @@ impl DictColumn {
         len: usize,
         values: &ArrayRef,
     ) -> Result<DictionaryArray<Int32Type>> {
-        let keys_arc = self.keys_slice_result(start, len);
+        let keys_arc = self.keys_slice(start, len);
         // Clone is O(1) — Arrow arrays share underlying `Arc<Buffer>`s.
         let keys = (*keys_arc).clone();
         DictionaryArray::try_new(keys, Arc::clone(values))

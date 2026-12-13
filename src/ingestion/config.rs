@@ -61,6 +61,35 @@ pub struct IngestionConfig {
     pub format: MessageFormat,
 }
 
+/// Validate the ingestion environment overrides once, before startup, so an
+/// invalid value fails the process instead of a silently different table.
+///
+/// # Errors
+/// `FLAREDB_MAX_ROWS_PER_SEGMENT` or `FLAREDB_MAX_SEGMENT_BYTES` is set but is
+/// not a number.
+pub fn validate_environment() -> Result<()> {
+    validate_environment_values(
+        std::env::var("FLAREDB_MAX_ROWS_PER_SEGMENT").ok(),
+        std::env::var("FLAREDB_MAX_SEGMENT_BYTES").ok(),
+    )
+}
+
+/// Pure form of [`validate_environment`], so tests need not mutate the
+/// process-global environment.
+fn validate_environment_values(rows: Option<String>, bytes: Option<String>) -> Result<()> {
+    if let Some(val) = rows {
+        val.parse::<usize>().with_context(|| {
+            format!("FLAREDB_MAX_ROWS_PER_SEGMENT={val:?} is not a valid row count")
+        })?;
+    }
+    if let Some(val) = bytes {
+        val.parse::<u64>().with_context(|| {
+            format!("FLAREDB_MAX_SEGMENT_BYTES={val:?} is not a valid byte count")
+        })?;
+    }
+    Ok(())
+}
+
 impl IngestionConfig {
     /// Create a new `IngestionConfig` with default flush thresholds.
     pub const fn new(
@@ -121,19 +150,14 @@ impl IngestionConfig {
         env_max_rows: Option<String>,
         env_max_bytes: Option<String>,
     ) -> Result<Self> {
-        // max_rows_per_segment: per-table > env var > default
+        // max_rows_per_segment: per-table > env var > default. An invalid
+        // environment value is a startup error, never a silent fallback.
         if let Some(rows) = max_rows {
             self.max_rows_per_segment = rows;
         } else if let Some(val) = env_max_rows {
-            if let Ok(rows) = val.parse::<usize>() {
-                self.max_rows_per_segment = rows;
-            } else {
-                tracing::warn!(
-                    "FLAREDB_MAX_ROWS_PER_SEGMENT={val:?} is not a valid usize — \
-                     ignoring, using default ({})",
-                    self.max_rows_per_segment
-                );
-            }
+            self.max_rows_per_segment = val.parse::<usize>().with_context(|| {
+                format!("FLAREDB_MAX_ROWS_PER_SEGMENT={val:?} is not a valid row count")
+            })?;
         }
 
         // max_segment_bytes: per-table > env var > default. An invalid
@@ -622,14 +646,27 @@ mod tests {
     }
 
     #[test]
-    fn overrides_invalid_env_var_rows_falls_through_to_default() {
-        let config = valid_config()
+    fn overrides_invalid_env_var_rows_is_an_error() {
+        let error = valid_config()
             .apply_overrides(None, None, None, Some("not_a_number".to_owned()), None)
-            .unwrap();
-        assert_eq!(
-            config.max_rows_per_segment, DEFAULT_MAX_ROWS_PER_SEGMENT,
-            "unparseable row env var should fall through to default"
-        );
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("FLAREDB_MAX_ROWS_PER_SEGMENT"), "{error}");
+    }
+
+    #[test]
+    fn invalid_ingestion_environment_values_fail_validation() {
+        assert!(validate_environment_values(None, None).is_ok());
+        assert!(validate_environment_values(Some("500000".to_owned()), None).is_ok());
+        assert!(validate_environment_values(None, Some("134217728".to_owned())).is_ok());
+        let rows = validate_environment_values(Some("bad".to_owned()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(rows.contains("FLAREDB_MAX_ROWS_PER_SEGMENT"), "{rows}");
+        let bytes = validate_environment_values(None, Some("bad".to_owned()))
+            .unwrap_err()
+            .to_string();
+        assert!(bytes.contains("FLAREDB_MAX_SEGMENT_BYTES"), "{bytes}");
     }
 
     #[test]

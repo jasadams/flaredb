@@ -1,12 +1,15 @@
 //! One table's worst-case ingestion memory, reserved from the shared pool.
 //!
 //! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`],
-//! and each partition also holds its fixed native receive queue. That bounds a
-//! table's ingestion memory at `partitions × (max_segment_bytes + queue)`, so
-//! the table reserves that figure once, up front, against the same `DataFusion`
+//! and each partition also holds its fixed native receive queue. During a seal
+//! the frozen segment being written and its successor still filling coexist, so
+//! one partition can hold **two** full segments at once. That bounds a table's
+//! ingestion memory at `partitions × (2 × max_segment_bytes + queue)`, and the
+//! table reserves that figure once, up front, against the same `DataFusion`
 //! memory pool that queries and the decoded-column cache use. There is no
 //! per-batch accounting: a table either fits and runs inside its reservation or
-//! does not start.
+//! does not start. Segments kept alive by readers' snapshots after a seal, and
+//! the aggregation snapshot caches, are not part of the figure.
 
 use std::fmt;
 use std::sync::Arc;
@@ -22,13 +25,22 @@ use super::config::IngestionConfig;
 /// because the queue is memory the table owns for as long as it ingests.
 pub(crate) const NATIVE_QUEUE_KIB: usize = 256;
 
+/// Human-readable pool limit used by reservation errors and diagnostics.
+pub(crate) fn format_memory_limit(limit: &MemoryLimit) -> String {
+    match limit {
+        MemoryLimit::Finite(bytes) => format!("{bytes} bytes"),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => "unlimited".to_owned(),
+    }
+}
+
 /// Bytes of one partition's native receive queue.
 pub const fn native_queue_bytes() -> usize {
     NATIVE_QUEUE_KIB * 1024
 }
 
 /// Worst-case bytes one partition of this table holds:
-/// `max_segment_bytes` plus its native receive queue.
+/// `2 × max_segment_bytes` (the frozen segment being written and its successor
+/// filling) plus its native receive queue.
 ///
 /// A segment can exceed `max_segment_bytes` by at most the batch that crossed
 /// the threshold, because the check runs after every append; that overshoot is
@@ -37,8 +49,10 @@ pub const fn native_queue_bytes() -> usize {
 /// # Errors
 /// The byte limit does not fit `usize`.
 pub fn per_partition_bytes(config: &IngestionConfig) -> Result<usize> {
-    let segment =
-        usize::try_from(config.max_segment_bytes).context("max_segment_bytes exceeds usize")?;
+    let segment = usize::try_from(config.max_segment_bytes)
+        .context("max_segment_bytes exceeds usize")?
+        .checked_mul(2)
+        .context("2 x max_segment_bytes exceeds usize")?;
     segment
         .checked_add(native_queue_bytes())
         .context("per-partition ingestion reservation overflow")
@@ -100,7 +114,7 @@ impl IngestMemoryReservation {
         self.reservation.try_grow(added).map_err(|error| {
             IngestReservationError {
                 message: format!(
-                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (max_segment_bytes + {} byte native queue): pool limit {} with {} already reserved: {error}",
+                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (2 x max_segment_bytes + {} byte native queue for the frozen segment and its successor): pool limit {} with {} already reserved: {error}",
                     self.table,
                     needed,
                     partitions,
@@ -145,10 +159,7 @@ impl IngestMemoryReservation {
     }
 
     fn limit(&self) -> String {
-        match self.pool.memory_limit() {
-            MemoryLimit::Finite(limit) => format!("{limit} bytes"),
-            MemoryLimit::Infinite | MemoryLimit::Unknown => "unlimited".to_owned(),
-        }
+        format_memory_limit(&self.pool.memory_limit())
     }
 }
 
@@ -165,18 +176,6 @@ impl fmt::Display for IngestReservationError {
 }
 
 impl std::error::Error for IngestReservationError {}
-
-impl fmt::Display for IngestMemoryReservation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "ingest:{} {} bytes over {} partition(s)",
-            self.table,
-            self.bytes(),
-            self.partitions
-        )
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -209,12 +208,12 @@ mod tests {
         let default = usize::try_from(crate::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES).unwrap();
         assert_eq!(
             per_partition_bytes(&config).unwrap(),
-            default + native_queue_bytes()
+            2 * default + native_queue_bytes()
         );
-        let pool = pool(default + native_queue_bytes());
+        let pool = pool(2 * default + native_queue_bytes());
         let mut reservation = IngestMemoryReservation::register(&pool, &config).unwrap();
         reservation.grow(1).unwrap();
-        assert_eq!(reservation.bytes(), default + native_queue_bytes());
+        assert_eq!(reservation.bytes(), 2 * default + native_queue_bytes());
     }
 
     #[test]
@@ -222,13 +221,13 @@ mod tests {
         let config = config("events", 1_048_576);
         assert_eq!(
             per_partition_bytes(&config).unwrap(),
-            1_048_576 + native_queue_bytes()
+            2 * 1_048_576 + native_queue_bytes()
         );
     }
 
     #[test]
     fn two_tables_only_fit_one_and_the_second_is_refused_clearly() {
-        let pool = pool(3 * 1024 * 1024);
+        let pool = pool(5 * 1024 * 1024);
         let mut first =
             IngestMemoryReservation::register(&pool, &config("first", 1_048_576)).unwrap();
         first.grow(1).unwrap();
@@ -238,28 +237,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("table 'second'"), "{error}");
-        assert!(error.contains("3145728"), "{error}");
-        assert!(error.contains("pool limit 3145728 bytes"), "{error}");
+        assert!(error.contains("4456448"), "{error}");
+        assert!(error.contains("pool limit 5242880 bytes"), "{error}");
         assert_eq!(
             first.partitions(),
             1,
             "the refused table did not affect the first"
         );
-        assert_eq!(first.bytes(), 1_048_576 + native_queue_bytes());
+        assert_eq!(first.bytes(), 2 * 1_048_576 + native_queue_bytes());
         first.grow(1).unwrap();
-        assert_eq!(first.bytes(), 2 * (1_048_576 + native_queue_bytes()));
+        assert_eq!(first.bytes(), 2 * (2 * 1_048_576 + native_queue_bytes()));
     }
 
     #[test]
     fn partition_growth_that_does_not_fit_names_table_and_the_pool() {
-        let pool = pool(2 * 1024 * 1024);
+        let pool = pool(3 * 1024 * 1024);
         let mut reservation =
             IngestMemoryReservation::register(&pool, &config("events", 1_048_576)).unwrap();
         reservation.grow(1).unwrap();
         let error = reservation.grow(1).unwrap_err().to_string();
         assert!(error.contains("table 'events'"), "{error}");
         assert!(error.contains("2 partition(s)"), "{error}");
-        assert!(error.contains("pool limit 2097152 bytes"), "{error}");
+        assert!(error.contains("pool limit 3145728 bytes"), "{error}");
         assert_eq!(
             reservation.partitions(),
             1,
@@ -269,19 +268,19 @@ mod tests {
 
     #[test]
     fn a_failed_partition_registration_gives_exactly_its_share_back() {
-        let pool = pool(4 * 1024 * 1024);
+        let pool = pool(5 * 1024 * 1024);
         let mut reservation =
             IngestMemoryReservation::register(&pool, &config("events", 1_048_576)).unwrap();
         reservation.grow(2).unwrap();
         reservation.shrink(1).unwrap();
         assert_eq!(reservation.partitions(), 1);
-        assert_eq!(reservation.bytes(), 1_048_576 + native_queue_bytes());
+        assert_eq!(reservation.bytes(), 2 * 1_048_576 + native_queue_bytes());
         assert_eq!(pool.reserved(), reservation.bytes());
     }
 
     #[test]
     fn dropping_the_reservation_returns_its_bytes() {
-        let pool = pool(4 * 1024 * 1024);
+        let pool = pool(5 * 1024 * 1024);
         let mut reservation =
             IngestMemoryReservation::register(&pool, &config("events", 1_048_576)).unwrap();
         reservation.grow(2).unwrap();

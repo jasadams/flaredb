@@ -59,7 +59,11 @@ impl ActiveIngestion {
                 failures.push(format!("partition {i}: {error:#}"));
             }
         }
-        self.source.release_memory();
+        // A failed stop leaves unsealed rows in the provider: keep the table's
+        // worst-case reservation until they leave memory.
+        if failures.is_empty() {
+            self.source.release_memory();
+        }
         if failures.is_empty() {
             Ok(())
         } else {

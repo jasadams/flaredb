@@ -50,22 +50,22 @@ pub struct Cli {
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
 
-    /// Effective node envelope; cannot raise detected host/cgroup ceilings.
+    /// No longer affects ingestion (each table now reserves its worst case from
+    /// `--memory-limit`). Kept only until FLA-245 removes it.
     /// Environment: `FLAREDB_MEMORY_ENVELOPE`.
     #[arg(long)]
     pub memory_envelope: Option<String>,
 
-    /// Runtime/allocator headroom; defaults to max(64 MiB, 10% of envelope).
+    /// No longer affects ingestion (each table now reserves its worst case from
+    /// `--memory-limit`). Kept only until FLA-245 removes it.
     /// Environment: `FLAREDB_MEMORY_HEADROOM`.
     #[arg(long)]
     pub memory_headroom: Option<String>,
 
-    /// Retained ingestion backing cap; writer default 25% of node envelope.
+    /// No longer affects ingestion: each table reserves
+    /// `partitions × (2 × max_segment_bytes + 256 KiB native queue)` from
+    /// `--memory-limit` instead. Kept only until FLA-245 removes it.
     /// Environment: `FLAREDB_MEMORY_INGESTION`.
-    /// Minimum 64 MiB. Native Kafka/decoder workspace remains unmanaged, except
-    /// that each ingested partition admits a fixed 256 KiB native receive queue
-    /// against min(64 MiB, a quarter of this cap): 64 partitions per node at the
-    /// 64 MiB minimum, rising with the cap to 256 at 256 MiB or more.
     #[arg(long)]
     pub memory_ingestion: Option<String>,
 

@@ -83,7 +83,7 @@ json.dump(cfg, open(dst, "w"))
 PY
 
 NO_COLOR=1 "$BIN" --data-dir "$WORK/data" --http "127.0.0.1:$PORT_HTTP" --brokers "localhost:$PORT_KAFKA" \
-  --memory-envelope 4G --memory-ingestion 1G --memory-limit 3G --load-tables "$WORK/tables" \
+  --memory-limit 3G --load-tables "$WORK/tables" \
   >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 

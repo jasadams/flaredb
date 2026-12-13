@@ -154,25 +154,21 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   10, env `FLAREDB_INGESTION_METADATA_REFRESH_SECS`), the way a Kafka consumer refreshes its
   metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
   has no fixed registry: its dispatcher starts with the first table and takes sources as they
-  are activated, each partition admitting its registry slot and baseline from the ingestion
-  budget and returning them when it stops. Each partition also admits a fixed 256 KiB native
-  receive queue against the node's native queue allowance, `min(64 MiB, ingestion cap / 4)`:
-  64 partitions per node at the 64 MiB minimum budget, rising with `--memory-ingestion` to
-  256 at 256 MiB or more. The 256 KiB is what `native_queue_settings`
+  are activated. Each partition also holds a fixed 256 KiB native receive queue, which is part
+  of its table's reservation (section 10). The 256 KiB is what `native_queue_settings`
   (`src/ingestion/task.rs`) lets librdkafka hold for records of 300 B or more: 47,000 queued
   value bytes, at most 80 queued messages, one 24 KiB fetch response (up to 82 messages) and the
   pinned buffer of a partly consumed response, with 1 KiB of overhead per message (the 320 B
   fetch op, its share of the response buffer and headers, and framing and key up to about 500 B);
   262,040 bytes in all. `fetch.queue.backoff.ms` is 1. Not bounded
   by consumer settings (FLA-248): records under 300 B, large keys, compressed batches and a producer
-  batch larger than the fetch limit. A source that does not fit is
-  refused with "ingestion source cannot fit" and retried. A missing topic shows in `/health` and `.status`
+  batch larger than the fetch limit. A table whose reservation does not fit refuses to start with
+  its figure and the pool named. A missing topic shows in `/health` and `.status`
   as `waiting_for_topic`; a broker or capacity failure shows as `error` and is retried on the
   next refresh. One table's state never affects another's. FlareDB never creates the topic.
 - **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
-  memory per partition and serves query snapshots. Its buffers are the "managed" column
-  storage (`managed_*.rs`) charged to the ingestion memory budget (section 10); a forward
-  index supports upsert.
+  memory per partition in Arrow builders and serves query snapshots. String columns use a
+  segment-level dictionary forward index (stable integer IDs), which also supports upsert.
 - **Seal.** When a segment reaches `max_rows_per_segment` (default 500,000), a duration or
   `max_segment_bytes` (default 128 MiB, overridable per table and through
   `FLAREDB_MAX_SEGMENT_BYTES`; an invalid environment value fails startup),
@@ -202,9 +198,8 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   index state is read from its `indexes.json` while the file describes the committed data file and
   the index files are there; otherwise its indexes are rebuilt (the bloom filters are inside the
   data file). Tables are marked `Recovering` until ingestion resumes (`src/health.rs`); a table
-  whose committed state cannot be read is `Unavailable`: it serves no segments, queries and
-  managed admission are refused with the table and the cause, `/health` is degraded, and no
-  ingestion starts.
+  whose committed state cannot be read is `Unavailable`: it serves no segments, queries are
+  refused with the table and the cause, `/health` is degraded, and no ingestion starts.
 - **Files.** `.load` and the REPL load CSV or Parquet through the one seal function
   (`seal_loaded` in `src/file_load.rs`). `.load <path> <table>` takes a file, a directory
   (every `.parquet` and `.csv` file directly in it, hidden files skipped, a leading `~` expanded) or a glob; `load_files` loads the files one
@@ -337,12 +332,14 @@ primary-key columns, optional comparison column). It is merge-on-write:
   memory) creates one DataFusion memory pool shared by query operators and the column cache;
   a query reservation evicts idle cache entries before failing.
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
-  `partitions × (max_segment_bytes + 256 KiB native receive queue)` from the shared pool once,
-  when it starts, and grows the reservation by one partition's share when the metadata watcher
-  adds a partition. A table that does not fit does not start; stopping or dropping it releases
+  `partitions × (2 × max_segment_bytes + 256 KiB native receive queue)` from the shared pool
+  once, when it starts, and grows the reservation by one partition's share when the metadata
+  watcher adds a partition. The `2 ×` covers the frozen segment being written and its
+  successor filling at the same time during a seal. A table that does not fit does not start; stopping or dropping it releases
   the reservation. There is no per-batch accounting. The upsert primary-key index and validity
-  bitmaps are not part of this reservation (a later ticket moves the key map to a disk-backed
-  store with its own budget). The old `memory_budget.rs` / `memory_config*` ledger and the RSS
+  bitmaps, segments kept alive by readers' snapshots after a seal, and the aggregation
+  snapshot caches are not part of this reservation (a later ticket moves the key map to a
+  disk-backed store with its own budget). The old `memory_budget.rs` / `memory_config*` ledger and the RSS
   monitor remain for the query path until FLA-245 deletes them.
 
 ## 11. HTTP and Flight APIs

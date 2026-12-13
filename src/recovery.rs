@@ -569,6 +569,9 @@ pub fn start_ingestion_pipeline(
         transforms: transform_configs,
         upsert: upsert_config,
     } = table_pipeline_inputs(catalog, table_name)?;
+    // A schema ingestion cannot buffer never reserves memory or probes a topic.
+    MutableSegment::validate_schema(&schema)
+        .with_context(|| format!("table '{table_name}' cannot be ingested"))?;
     let runtime = ensure_runtime(repl_state)?;
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(Vec::new()));
     let mutable_provider =
@@ -622,28 +625,42 @@ pub fn start_ingestion_pipeline(
     // identity (FLA-108) and (for an upsert table) serve without validity
     // (FLA-127).
     let table_ref = format!("public.{table_name}");
-    if let Err(e) = ctx.deregister_table(&table_ref) {
-        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
-    }
-    ctx.register_table(
-        table_ref,
-        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
-    )
-    .context("failed to register MutableTableProvider with DataFusion")?;
+    let registered = (|| -> Result<()> {
+        if let Err(e) = ctx.deregister_table(&table_ref) {
+            eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+        }
+        ctx.register_table(
+            table_ref,
+            Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .context("failed to register MutableTableProvider with DataFusion")?;
 
-    // Register the live provider so background tasks (index builds) can refresh
-    // its immutable snapshot when the segment set changes outside the flush
-    // path.
-    rust_olap::ingestion::mutable_table_provider::register_table_provider(
-        &repl_state.table_provider_registry,
-        table_name,
-        Arc::clone(&mutable_provider),
-    )?;
-    repl_state
-        .mutable_segments_registry
-        .write()
-        .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?
-        .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
+        // Register the live provider so background tasks (index builds) can
+        // refresh its immutable snapshot when the segment set changes outside
+        // the flush path.
+        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+            &repl_state.table_provider_registry,
+            table_name,
+            Arc::clone(&mutable_provider),
+        )?;
+        repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?
+            .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
+        Ok(())
+    })();
+    if let Err(error) = registered {
+        // Activation already started: stop it before returning, so no task or
+        // reservation outlives the failed start.
+        source.request_shutdown();
+        source.release_pending();
+        for task in source.tasks() {
+            task.request_shutdown();
+        }
+        source.release_memory();
+        return Err(error);
+    }
 
     let watcher =
         tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));

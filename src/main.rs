@@ -42,6 +42,8 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // A bad ingestion override fails the process before any table reads it.
+    rust_olap::ingestion::config::validate_environment()?;
     let start_time = Instant::now();
 
     let metrics_handle = {
@@ -190,7 +192,7 @@ async fn main() -> Result<()> {
 
     repl_state.ingestion_memory_pool = Some(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>);
     tracing::info!(
-        "Ingestion memory is reserved per table from the shared pool (partitions x (max_segment_bytes + native queue)); the upsert primary-key index and validity bitmaps are unaccounted"
+        "Ingestion memory is reserved per table from the shared pool (partitions x (2 x max_segment_bytes + native queue) for the frozen segment and its successor); the upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots after a seal, and the aggregation snapshot caches are unaccounted"
     );
 
     if column_cache_bytes > 0 {

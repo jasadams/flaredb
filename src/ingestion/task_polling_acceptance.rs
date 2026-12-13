@@ -358,6 +358,20 @@ fn replace_test_column(batch: &RecordBatch, column: usize, value: ArrayRef) -> R
 }
 
 #[test]
+fn polling_literal_contract() {
+    for sequence in [0, ROWS - 1, ROWS + SUFFIX_ROWS - 1] {
+        let row = literal(sequence);
+        assert_eq!(row.as_object().unwrap().len(), 6);
+        assert_eq!(row["payload"].as_str().unwrap().len(), 2048);
+        assert_eq!(
+            &row["payload"].as_str().unwrap()[..8],
+            format!("{sequence:08x}")
+        );
+        assert_eq!(row["event_id"], format!("fla187-{sequence:06}"));
+    }
+}
+
+#[test]
 fn polling_literal_oracle_accepts_native_text_representations() -> Result<()> {
     for datatype in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
         let first = literal_test_batch(&[0, 1], &datatype)?;

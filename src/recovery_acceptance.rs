@@ -3088,8 +3088,8 @@ fn source_status(startup: &Startup, table: &str) -> Option<(String, Option<Strin
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_first() {
     let mut startup = Startup::new("127.0.0.1:1", &["events", "mirror"]).await;
-    // One partition is 4 MiB of segment + a 256 KiB queue; two do not fit.
-    let pool = ingestion_pool_at(5 * 1024 * 1024);
+    // One partition is 2 x 4 MiB of segment + a 256 KiB queue; two do not fit.
+    let pool = ingestion_pool_at(9 * 1024 * 1024);
     startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
     quiet_sources(&mut startup);
     let events = start_source(&mut startup, "events");
@@ -3098,7 +3098,7 @@ async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_f
     events.apply_probe(Ok(Some(1))).unwrap();
     assert_eq!(events.partition_count(), 1);
     let reserved = pool.reserved();
-    assert_eq!(reserved, 4 * 1024 * 1024 + 256 * 1024);
+    assert_eq!(reserved, 2 * 4 * 1024 * 1024 + 256 * 1024);
 
     // The second table's partition does not fit: it starts nothing, names the
     // table, its figure and the pool, and leaves the first table's rows alone.
@@ -3109,7 +3109,7 @@ async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_f
     let error = error.unwrap();
     assert!(error.contains("table 'mirror'"), "{error}");
     assert!(error.contains("cannot reserve"), "{error}");
-    assert!(error.contains("pool limit 5242880 bytes"), "{error}");
+    assert!(error.contains("pool limit 9437184 bytes"), "{error}");
     assert_eq!(pool.reserved(), reserved, "the first table is unaffected");
     assert_eq!(events.partition_count(), 1);
 
@@ -3132,6 +3132,49 @@ async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_f
         )
     });
     assert!(source_status(&startup, "mirror").is_none());
+    startup.shutdown().await;
+}
+
+/// A schema ingestion cannot buffer is refused before the table reserves
+/// memory or probes its topic; it does not panic the start path or the watcher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schema_ingestion_cannot_buffer_is_refused_cleanly() {
+    let mut startup = Startup::new("127.0.0.1:1", &[]).await;
+    let table = "unsupported";
+    startup
+        .sink
+        .create_table(
+            &startup.catalog,
+            table,
+            &Schema::new(vec![Field::new("payload", DataType::Binary, true)]),
+            rust_olap::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap();
+    let config = IngestionConfig::new(
+        "127.0.0.1:1".to_owned(),
+        TOPIC.to_owned(),
+        table.to_owned(),
+        "unsupported".to_owned(),
+    );
+    let error = start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        table,
+        &config,
+    )
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("table 'unsupported'"), "{error}");
+    assert!(error.contains("cannot be ingested"), "{error}");
+    assert!(error.contains("Binary"), "{error}");
+    assert!(!startup.state.active_ingestions.contains_key(table));
+    assert!(
+        startup.state.ingestion_runtime.is_none(),
+        "a refused schema creates no ingestion runtime"
+    );
     startup.shutdown().await;
 }
 
@@ -3160,7 +3203,8 @@ async fn a_table_with_the_default_byte_limit_starts_and_reserves_the_default_fig
         )
         .await
         .unwrap();
-    let figure = usize::try_from(rust_olap::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES).unwrap()
+    let figure = 2 * usize::try_from(rust_olap::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES)
+        .unwrap()
         + 256 * 1024;
     let pool = ingestion_pool_at(figure);
     startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
@@ -3178,24 +3222,52 @@ async fn a_table_with_the_default_byte_limit_starts_and_reserves_the_default_fig
     startup.shutdown().await;
 }
 
+/// A multi-partition registration reserves the whole figure once, before any
+/// partition exists; when it does not fit, no partition registers or activates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_partition_registration_that_does_not_fit_registers_nothing() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    // One partition is 2 x 4 MiB + 256 KiB; two need 17 MiB.
+    let pool = ingestion_pool_at(9 * 1024 * 1024);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
+    quiet_sources(&mut startup);
+    let events = start_source(&mut startup, "events");
+    let error = events
+        .register_without_activating(2)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("table 'events'"), "{error}");
+    assert!(error.contains("2 partition(s)"), "{error}");
+    assert!(error.contains("pool limit 9437184 bytes"), "{error}");
+    assert_eq!(events.partition_count(), 0, "no partition registered");
+    let runtime = startup.state.ingestion_runtime.as_ref().unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "a refused registration reserves nothing"
+    );
+    startup.shutdown().await;
+}
+
 /// Adding a partition to a running table grows its reservation by one
 /// partition's share; a further partition that does not fit is refused with the
 /// figure and the pool named, and the table keeps the partitions it had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adding_a_partition_to_a_running_table_grows_its_reservation() {
     let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
-    let pool = ingestion_pool_at(9 * 1024 * 1024);
+    let pool = ingestion_pool_at(17 * 1024 * 1024);
     startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
     quiet_sources(&mut startup);
     let events = start_source(&mut startup, "events");
 
     events.apply_probe(Ok(Some(1))).unwrap();
     assert_eq!(events.partition_count(), 1);
-    assert_eq!(pool.reserved(), 4 * 1024 * 1024 + 256 * 1024);
+    assert_eq!(pool.reserved(), 2 * 4 * 1024 * 1024 + 256 * 1024);
 
     events.apply_probe(Ok(Some(2))).unwrap();
     assert_eq!(events.partition_count(), 2);
-    assert_eq!(pool.reserved(), 2 * (4 * 1024 * 1024 + 256 * 1024));
+    assert_eq!(pool.reserved(), 2 * (2 * 4 * 1024 * 1024 + 256 * 1024));
 
     assert!(events.apply_probe(Ok(Some(3))).is_err());
     assert_eq!(
@@ -3207,7 +3279,7 @@ async fn adding_a_partition_to_a_running_table_grows_its_reservation() {
     assert_eq!(status, "error");
     let error = error.unwrap();
     assert!(error.contains("3 partition(s)"), "{error}");
-    assert!(error.contains("pool limit 9437184 bytes"), "{error}");
+    assert!(error.contains("pool limit 17825792 bytes"), "{error}");
 
     stop_command(&mut startup, "events").await;
     assert_eq!(pool.reserved(), 0, "stopping releases the reservation");
