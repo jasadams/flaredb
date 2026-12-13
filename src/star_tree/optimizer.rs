@@ -975,10 +975,11 @@ enum ResolvedRewrite {
 #[derive(Debug)]
 pub struct StarTreeOptimizer {
     catalog: Arc<RwLock<Catalog>>,
-    /// Star-tree configs defined on FOREIGN Iceberg tables, keyed by the
-    /// fully-qualified `catalog.namespace.table`. Consulted (SEAM 1) only on an
-    /// owned-catalog miss. `None` when no Iceberg catalog has been attached —
-    /// the optimizer then behaves exactly as before (owned-only).
+    /// Foreign Iceberg star-tree state keyed by the fully-qualified
+    /// `catalog.namespace.table`. Consulted (SEAM 1) for a scan pinned by our
+    /// `IcebergScanProvider`, at exactly that snapshot. `None` when no Iceberg
+    /// catalog has been attached — the optimizer then behaves exactly as
+    /// before (owned-only).
     iceberg_registry: Option<Arc<crate::iceberg_startree::IcebergStarTreeRegistry>>,
 }
 
@@ -3475,7 +3476,13 @@ mod tests {
             .register_catalog("lake", lake_catalog().await, None)
             .expect("register catalog");
         registry.register_config("lake.demo.events", foreign_events_config(), 100);
-        registry.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
+        let config = foreign_events_config();
+        assert!(registry.mark_ready(
+            "lake.demo.events",
+            100,
+            &config.config_hash(),
+            Arc::from("s3://idx/a.idx"),
+        ));
 
         let optimizer = StarTreeOptimizer::new(empty_owned_catalog())
             .with_iceberg_registry(Arc::clone(&registry));

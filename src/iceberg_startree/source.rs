@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use iceberg::Catalog;
+use sha2::{Digest, Sha256};
 
 use crate::iceberg_startree::registry::IcebergStarTreeRegistry;
 use crate::iceberg_startree::segment::IcebergStarTreeSegment;
@@ -132,12 +133,7 @@ impl IcebergSegmentSource {
     ) -> Result<Vec<Arc<dyn Segment>>> {
         let qualified = table.qualified();
         let index = self
-            .load_index(
-                &table.catalog,
-                &artifact.artifact_url,
-                snapshot_id,
-                &qualified,
-            )
+            .load_index(&table.catalog, &artifact.artifact_url, &qualified)
             .await?;
         let mut segment = IcebergStarTreeSegment::new(
             Arc::from(qualified.as_str()),
@@ -161,12 +157,14 @@ impl IcebergSegmentSource {
         &self,
         catalog_name: &str,
         artifact_url: &str,
-        snapshot_id: i64,
         qualified: &str,
     ) -> Result<Arc<crate::star_tree::builder::StarTreeIndex>> {
+        // Cache by artifact identity (config hash + unique build id in the URL),
+        // never by (table, snapshot): a rebuilt artifact is a different object.
+        let digest = Sha256::digest(artifact_url.as_bytes());
         let local_path = self
             .artifact_cache_dir
-            .join(format!("{qualified}.{snapshot_id}.startree-v1.idx"));
+            .join(format!("startree-{digest:x}.idx"));
 
         if !local_path.exists() {
             let (_, object_store) = self

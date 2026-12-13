@@ -300,8 +300,11 @@ async fn stream_snapshot_batches(
     Ok(all)
 }
 
-/// The object-store key under which a snapshot's artifact is written, e.g.
-/// `{prefix}/iceberg/{catalog}/{namespace}/{table}/{snapshot}/startree-v1.idx`.
+/// The object-store key under which one build's artifact is written.
+///
+/// `config_hash` fingerprints the config the bytes were built under and
+/// `build_id` makes every build unique, so a rebuild never overwrites another
+/// build's object and no reader can reuse stale bytes at the same URL.
 #[must_use]
 pub fn artifact_key(
     prefix: &str,
@@ -309,12 +312,15 @@ pub fn artifact_key(
     namespace: &str,
     table: &str,
     snapshot_id: i64,
+    config_hash: &str,
+    build_id: &str,
 ) -> String {
     let prefix = prefix.trim_matches('/');
+    let tail = format!("{snapshot_id}/{config_hash}/{build_id}/startree-v1.idx");
     if prefix.is_empty() {
-        format!("iceberg/{catalog}/{namespace}/{table}/{snapshot_id}/startree-v1.idx")
+        format!("iceberg/{catalog}/{namespace}/{table}/{tail}")
     } else {
-        format!("{prefix}/iceberg/{catalog}/{namespace}/{table}/{snapshot_id}/startree-v1.idx")
+        format!("{prefix}/iceberg/{catalog}/{namespace}/{table}/{tail}")
     }
 }
 
@@ -422,20 +428,43 @@ impl IcebergStarTreeBuildJob {
         let bytes = tokio::task::spawn_blocking(move || serialize_index(&index))
             .await
             .context("star-tree serialization task panicked")??;
+        let config_hash = self.config.config_hash();
+        let build_id = uuid::Uuid::new_v4().to_string();
         let key = artifact_key(
             &store.prefix,
             &self.catalog_name,
             &self.namespace,
             &self.table,
             snapshot.snapshot_id,
+            &config_hash,
+            &build_id,
         );
         crate::object_storage::put_object_bytes(&store.config, &key, bytes)
             .await
             .with_context(|| format!("failed to write star-tree artifact for '{qualified}'"))?;
 
-        // 5. Register the binding so SEAM 1/2 serve it.
+        // 5. Publish only if the config this build started under is still the
+        //    registered one. A later CREATE/change invalidates this build; its
+        //    object is unique and now unreferenced, so delete it.
         let url = artifact_url(&store, &key);
-        registry.mark_ready(&qualified, snapshot.snapshot_id, Arc::from(url.as_str()));
+        if !registry.mark_ready(
+            &qualified,
+            snapshot.snapshot_id,
+            &config_hash,
+            Arc::from(url.as_str()),
+        ) {
+            crate::object_storage::delete_object(&store.config, &key)
+                .await
+                .with_context(|| {
+                    format!("failed to delete superseded star-tree artifact for '{qualified}'")
+                })?;
+            tracing::info!(
+                table = %qualified,
+                snapshot = snapshot.snapshot_id,
+                build_id = %build_id,
+                "discarded star-tree build: its config was replaced while building"
+            );
+        }
 
         Ok(snapshot.snapshot_id)
     }
@@ -578,18 +607,18 @@ mod tests {
     #[test]
     fn artifact_key_layout() {
         assert_eq!(
-            artifact_key("flaredb-idx", "lake", "demo", "events", 42),
-            "flaredb-idx/iceberg/lake/demo/events/42/startree-v1.idx"
+            artifact_key("flaredb-idx", "lake", "demo", "events", 42, "cfg", "b1"),
+            "flaredb-idx/iceberg/lake/demo/events/42/cfg/b1/startree-v1.idx"
         );
         // Empty prefix still produces a clean key.
         assert_eq!(
-            artifact_key("", "lake", "demo", "events", 42),
-            "iceberg/lake/demo/events/42/startree-v1.idx"
+            artifact_key("", "lake", "demo", "events", 42, "cfg", "b1"),
+            "iceberg/lake/demo/events/42/cfg/b1/startree-v1.idx"
         );
-        // Slashes in the prefix are normalized.
+        // Slashes in the prefix are normalized; every build is a new key.
         assert_eq!(
-            artifact_key("/p/", "lake", "demo", "events", 42),
-            "p/iceberg/lake/demo/events/42/startree-v1.idx"
+            artifact_key("/p/", "lake", "demo", "events", 42, "cfg", "b2"),
+            "p/iceberg/lake/demo/events/42/cfg/b2/startree-v1.idx"
         );
     }
 
@@ -599,10 +628,10 @@ mod tests {
             config: Arc::new(base_config()),
             prefix: Arc::from("p"),
         };
-        let key = artifact_key(&store.prefix, "lake", "demo", "events", 1);
+        let key = artifact_key(&store.prefix, "lake", "demo", "events", 1, "cfg", "b1");
         assert_eq!(
             artifact_url(&store, &key),
-            "s3://flaredb-index/p/iceberg/lake/demo/events/1/startree-v1.idx"
+            "s3://flaredb-index/p/iceberg/lake/demo/events/1/cfg/b1/startree-v1.idx"
         );
     }
 }

@@ -2378,7 +2378,11 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             let plan = this.plan_foreign(session, query_node, pinned).await?;
             return Ok(Some(plan));
         }
-        if query_node.table_ref().catalog().is_some() {
+        if this
+            .iceberg_segment_source
+            .as_ref()
+            .is_some_and(|source| foreign_iceberg_ref(source, query_node.table_ref()).is_some())
+        {
             return Err(DataFusionError::Plan(format!(
                 "foreign reference '{}' carries a native statement capture",
                 query_node.table_ref()
