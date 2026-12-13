@@ -76,8 +76,11 @@ use rust_olap::query_exec::{QUERY_STATS, SegmentQueryPlanner};
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
-const MINIO_IMAGE: &str = "minio/minio";
-const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
+/// MinIO 2025.5.24 from Bitnami's frozen legacy namespace: Docker Hub no longer
+/// serves the `minio/minio` repository, and this is the same MinIO release the
+/// old `RELEASE.2025-05-24T17-08-30Z` tag carried.
+const MINIO_IMAGE: &str = "bitnamilegacy/minio";
+const MINIO_TAG: &str = "2025.5.24";
 const REST_IMAGE: &str = "apache/iceberg-rest-fixture";
 const REST_TAG: &str = "1.10.1";
 
@@ -331,7 +334,6 @@ fn collect_country_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
 struct IcebergTestEnv {
     // Kept alive for the duration of the test.
     _minio: testcontainers::ContainerAsync<GenericImage>,
-    _mc: testcontainers::ContainerAsync<GenericImage>,
     _rest: testcontainers::ContainerAsync<GenericImage>,
     rest_uri: String,
     object_store_config: ObjectStorageConfig,
@@ -349,8 +351,8 @@ impl IcebergTestEnv {
     async fn start(token: &str) -> Self {
         let uid = format!("{}-{token}", std::process::id());
         let network = format!("flaredb_iceberg_st_test_{uid}");
-        // The minio container name doubles as its on-network DNS alias; the mc
-        // and rest containers reach it by this name.
+        // The minio container name doubles as its on-network DNS alias; the
+        // rest container reaches it by this name.
         let minio_alias = format!("minio-{uid}");
 
         let minio = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
@@ -358,10 +360,13 @@ impl IcebergTestEnv {
             .with_wait_for(WaitFor::message_on_stderr("API:"))
             .with_env_var("MINIO_ROOT_USER", ACCESS_KEY)
             .with_env_var("MINIO_ROOT_PASSWORD", SECRET_KEY)
+            // Bitnami's entrypoint creates this bucket before starting the
+            // server, so no separate `mc` container is needed (`minio/mc` is
+            // also gone from Docker Hub).
+            .with_env_var("MINIO_DEFAULT_BUCKETS", BUCKET)
             .with_env_var("MINIO_DOMAIN", &minio_alias)
             .with_network(&network)
             .with_container_name(&minio_alias)
-            .with_cmd(["server", "/data"])
             .start()
             .await
             .expect("`MinIO` container should start (is DOCKER_HOST pointed at podman?)");
@@ -373,21 +378,8 @@ impl IcebergTestEnv {
         let minio_host = minio.get_host().await.expect("`MinIO` host");
         let minio_host_endpoint = format!("http://{minio_host}:{minio_host_port}");
 
-        let mc = GenericImage::new("minio/mc", "latest")
-            .with_entrypoint("/bin/sh")
-            .with_wait_for(WaitFor::message_on_stdout("MC_BUCKET_READY"))
-            .with_network(&network)
-            .with_cmd([
-                "-c".to_owned(),
-                format!(
-                    "until mc alias set m http://{minio_alias}:9000 {ACCESS_KEY} {SECRET_KEY}; \
-                     do sleep 1; done; mc mb --ignore-existing m/{BUCKET} && \
-                     echo MC_BUCKET_READY && sleep infinity"
-                ),
-            ])
-            .start()
-            .await
-            .expect("mc bucket-init should create the warehouse bucket");
+        // The warehouse bucket already exists: MINIO_DEFAULT_BUCKETS created it
+        // before the server started, and we waited for its "API:" line above.
 
         let rest = GenericImage::new(REST_IMAGE, REST_TAG)
             .with_exposed_port(ContainerPort::Tcp(8181))
@@ -427,7 +419,6 @@ impl IcebergTestEnv {
 
         Self {
             _minio: minio,
-            _mc: mc,
             _rest: rest,
             rest_uri,
             object_store_config,

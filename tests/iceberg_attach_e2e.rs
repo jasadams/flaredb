@@ -73,8 +73,11 @@ use testcontainers::{GenericImage, ImageExt};
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 use rust_olap::object_storage::ObjectStorageConfig;
 
-const MINIO_IMAGE: &str = "minio/minio";
-const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
+/// MinIO 2025.5.24 from Bitnami's frozen legacy namespace: Docker Hub no longer
+/// serves the `minio/minio` repository, and this is the same MinIO release the
+/// old `RELEASE.2025-05-24T17-08-30Z` tag carried.
+const MINIO_IMAGE: &str = "bitnamilegacy/minio";
+const MINIO_TAG: &str = "2025.5.24";
 const REST_IMAGE: &str = "apache/iceberg-rest-fixture";
 const REST_TAG: &str = "1.10.1";
 
@@ -99,10 +102,13 @@ async fn attach_iceberg_catalog_reads_seeded_unpartitioned_table() {
         .with_wait_for(WaitFor::message_on_stderr("API:"))
         .with_env_var("MINIO_ROOT_USER", ACCESS_KEY)
         .with_env_var("MINIO_ROOT_PASSWORD", SECRET_KEY)
+        // Bitnami's entrypoint creates this bucket before starting the server,
+        // so no separate `mc` container is needed (`minio/mc` is also gone from
+        // Docker Hub).
+        .with_env_var("MINIO_DEFAULT_BUCKETS", BUCKET)
         .with_env_var("MINIO_DOMAIN", MINIO_ALIAS)
         .with_network("flaredb_iceberg_test")
         .with_container_name("minio")
-        .with_cmd(["server", "/data"])
         .start()
         .await
         .expect("MinIO container should start (is DOCKER_HOST pointed at podman?)");
@@ -114,26 +120,10 @@ async fn attach_iceberg_catalog_reads_seeded_unpartitioned_table() {
     let minio_host = minio.get_host().await.expect("MinIO host");
     let minio_host_endpoint = format!("http://{minio_host}:{minio_host_port}");
 
-    // Create the warehouse bucket via a `minio/mc` one-shot on the same network.
-    // object_store has no create-bucket API, and MinIO does NOT auto-create a
-    // bucket on object PUT (it returns NoSuchBucket) — so we run `mc mb`, print a
-    // readiness marker, then idle so testcontainers' wait strategy is satisfied
-    // and the container stays up for the rest of the test.
-    let _mc_init = GenericImage::new("minio/mc", "latest")
-        .with_entrypoint("/bin/sh")
-        .with_wait_for(WaitFor::message_on_stdout("MC_BUCKET_READY"))
-        .with_network("flaredb_iceberg_test")
-        .with_cmd([
-            "-c".to_owned(),
-            format!(
-                "until mc alias set m http://{MINIO_ALIAS}:9000 {ACCESS_KEY} {SECRET_KEY}; \
-                 do sleep 1; done; mc mb --ignore-existing m/{BUCKET} && \
-                 echo MC_BUCKET_READY && sleep infinity"
-            ),
-        ])
-        .start()
-        .await
-        .expect("mc bucket-init should create the warehouse bucket");
+    // The warehouse bucket already exists: MINIO_DEFAULT_BUCKETS created it
+    // before the server started, and we waited for its "API:" line above.
+    // object_store has no create-bucket API, and MinIO does not create a bucket
+    // on object PUT (it returns NoSuchBucket), so this ordering matters.
 
     // ── 2. Bring up the REST catalog fixture, pointed at MinIO in-network ─────
     let rest = GenericImage::new(REST_IMAGE, REST_TAG)
