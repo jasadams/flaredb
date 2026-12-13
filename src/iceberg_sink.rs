@@ -35,7 +35,7 @@ use datafusion::arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
-use iceberg::spec::DataFileFormat;
+use iceberg::spec::{DataFileFormat, ManifestContentType};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -88,11 +88,12 @@ pub const PROP_DECLARED_SCHEMA: &str = "flaredb.declared_schema";
 /// reader needs to register it as a native-scan segment (single-copy step 2).
 #[derive(Debug, Clone)]
 pub struct CommittedDataFile {
-    /// The sealed segment id this data file belongs to (the file is named
-    /// `{segment_id}-{count}.parquet`). The reader registers its native-scan
-    /// catalog segment under THIS id so the aggregation path's `local_tail`
-    /// classifier excludes it (it is committed) — otherwise it would be served
-    /// twice (star-tree cold ∪ native local-tail).
+    /// The sealed segment id this data file belongs to, read from the snapshot
+    /// summary that added the file (`flaredb.segment_id`) — never from the file
+    /// name, which Iceberg's writers give a unique value per write. The reader
+    /// registers its native-scan catalog segment under THIS id so the aggregation
+    /// path's `local_tail` classifier excludes it (it is committed) — otherwise it
+    /// would be served twice (star-tree cold ∪ native local-tail).
     pub segment_id: String,
     /// The data file's object-store URL (e.g. `s3://bucket/wh/…parquet`).
     pub url: String,
@@ -980,7 +981,7 @@ impl IcebergSink {
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
         let data_files =
-            write_batches_as_data_files(&tbl, batches, segment_id, props, SEGMENT_FILE_TARGET_SIZE)
+            write_batches_as_data_files(&tbl, batches, props, SEGMENT_FILE_TARGET_SIZE)
                 .await
                 .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
@@ -1129,52 +1130,26 @@ impl IcebergSink {
         if tbl.metadata().current_snapshot_id().is_none() {
             return Ok(Vec::new());
         }
-        // Authoritative segment ids from the snapshot summaries; the data file is
-        // named `{segment_id}-{count}.parquet`, so we map file → segment id by the
-        // (unique, `-`-anchored) prefix match against this set.
-        let committed: Vec<String> = tbl
-            .metadata()
-            .snapshots()
-            .filter_map(|s| {
-                s.summary()
-                    .additional_properties
-                    .get(PROP_SEGMENT_ID)
-                    .cloned()
-            })
-            .collect();
-        let mut tasks = tbl
-            .scan()
-            .build()
-            .with_context(|| format!("build scan for '{table}'"))?
-            .plan_files()
-            .await
-            .with_context(|| format!("plan files for '{table}'"))?;
         let mut files = Vec::new();
-        while let Some(task) = tasks.next().await {
-            let task = task.with_context(|| format!("scan task for '{table}'"))?;
-            let url = task.data_file_path().to_owned();
-            let basename = url.rsplit('/').next().unwrap_or(&url);
-            // The segment id is the committed id that prefixes the file name up to
-            // the `-{count}` the writer appends (ids contain no `-`, so the match
-            // is unambiguous).
-            let Some(segment_id) = committed.iter().find(|id| {
-                basename
-                    .strip_prefix(id.as_str())
-                    .is_some_and(|rest| rest.starts_with('-'))
-            }) else {
+        for file in live_data_files(tbl).await? {
+            let Some(segment_id) = file.segment_id else {
+                // A file some other writer committed into an owned table has no
+                // segment identity. Skipping it is the safe choice: registering
+                // it under an invented segment would double-count with the local
+                // tail.
                 tracing::warn!(
                     table = %table,
-                    file = %url,
-                    "committed data file does not match any sealed segment id; skipping \
-                     (native-scan would risk double-count)",
+                    file = %file.url,
+                    "committed data file was added by a snapshot without a sealed segment id; \
+                     skipping (native-scan would risk double-count)",
                 );
                 continue;
             };
             files.push(CommittedDataFile {
-                segment_id: segment_id.clone(),
-                url,
-                record_count: task.record_count().unwrap_or(0),
-                size_bytes: task.length(),
+                segment_id,
+                url: file.url,
+                record_count: file.record_count,
+                size_bytes: file.size_bytes,
             });
         }
         Ok(files)
@@ -1276,54 +1251,123 @@ fn merge_ancestry_watermark(
     Ok(())
 }
 
+/// One live data file of a table's current snapshot, tagged with the commit that
+/// added it.
+struct LiveDataFile {
+    /// `flaredb.segment_id` of the snapshot whose manifest added the file, if
+    /// that snapshot carries one.
+    segment_id: Option<String>,
+    url: String,
+    record_count: u64,
+    size_bytes: u64,
+}
+
+/// Every live data file of `table`'s current snapshot, each tagged with the
+/// segment id of the commit that added it, in manifest-list order.
+///
+/// A data file is named the Iceberg way — after the write that created it, never
+/// after its segment — so the name carries no identity to parse. The identity is
+/// catalog metadata: each manifest entry inherits the id of the snapshot that
+/// added the file, and that snapshot's summary holds `flaredb.segment_id`.
+async fn live_data_files(table: &Table) -> Result<Vec<LiveDataFile>> {
+    let Some(snapshot) = table.metadata().current_snapshot() else {
+        return Ok(Vec::new());
+    };
+    let segment_ids: HashMap<i64, String> = table
+        .metadata()
+        .snapshots()
+        .filter_map(|snapshot| {
+            let segment_id = snapshot
+                .summary()
+                .additional_properties
+                .get(PROP_SEGMENT_ID)?;
+            Some((snapshot.snapshot_id(), segment_id.clone()))
+        })
+        .collect();
+    let manifests = table
+        .manifest_list_reader(snapshot)
+        .load()
+        .await
+        .context("read the current snapshot's manifest list")?;
+    for manifest_file in manifests.entries() {
+        anyhow::ensure!(
+            manifest_file.content == ManifestContentType::Data,
+            "owned append-only table holds a delete manifest: {}",
+            manifest_file.manifest_path,
+        );
+    }
+    // Manifest reads are I/O-bound and one per commit; read them concurrently
+    // under the same bound as segment scans, preserving manifest-list order.
+    let manifest_files: Vec<iceberg::spec::ManifestFile> = manifests.entries().to_vec();
+    let files = futures::stream::iter(manifest_files)
+        .map(|manifest_file| {
+            live_data_files_in_manifest(table.clone(), manifest_file, segment_ids.clone())
+        })
+        .buffered(crate::query_exec::max_concurrent_segment_scans())
+        .collect::<Vec<_>>()
+        .await;
+    let mut live = Vec::new();
+    for file in files {
+        live.extend(file?);
+    }
+    Ok(live)
+}
+
+/// The live data files of one manifest, tagged as [`live_data_files`] does.
+async fn live_data_files_in_manifest(
+    table: Table,
+    manifest_file: iceberg::spec::ManifestFile,
+    segment_ids: HashMap<i64, String>,
+) -> Result<Vec<LiveDataFile>> {
+    let manifest = table
+        .manifest_reader()
+        .read(&manifest_file)
+        .await
+        .with_context(|| format!("read manifest '{}'", manifest_file.manifest_path))?;
+    let mut files = Vec::new();
+    for entry in manifest.entries() {
+        if !entry.is_alive() {
+            continue;
+        }
+        let snapshot_id = entry
+            .snapshot_id()
+            .context("a live data file manifest entry has no adding snapshot id")?;
+        files.push(LiveDataFile {
+            segment_id: segment_ids.get(&snapshot_id).cloned(),
+            url: entry.file_path().to_owned(),
+            record_count: entry.record_count(),
+            size_bytes: entry.file_size_in_bytes(),
+        });
+    }
+    Ok(files)
+}
+
 async fn committed_files_in_table(
     table: &Table,
     segment_ids: &[String],
 ) -> Result<Vec<CommittedDataFile>> {
-    let Some(snapshot_id) = table.metadata().current_snapshot_id() else {
-        return Ok(Vec::new());
-    };
     let positions: HashMap<&str, usize> = segment_ids
         .iter()
         .enumerate()
         .map(|(position, id)| (id.as_str(), position))
         .collect();
     let mut files = vec![None; segment_ids.len()];
-    let mut tasks = table
-        .scan()
-        .snapshot_id(snapshot_id)
-        .build()?
-        .plan_files()
-        .await?;
-    while let Some(task) = tasks.next().await {
-        let task = task.context("plan committed owned data file")?;
-        anyhow::ensure!(
-            task.deletes().is_empty(),
-            "owned recovery cannot ignore Iceberg deletes"
-        );
-        let url = task.data_file_path();
-        let basename = url
-            .rsplit('/')
-            .next()
-            .context("data file has no basename")?;
-        let (segment_id, _) = basename
-            .strip_suffix(".parquet")
-            .and_then(|name| name.rsplit_once('-'))
-            .context("owned data file has no segment identity")?;
+    for file in live_data_files(table).await? {
+        let segment_id = file
+            .segment_id
+            .context("owned data file was added by a snapshot without a segment identity")?;
         let position = *positions
-            .get(segment_id)
+            .get(segment_id.as_str())
             .context("owned data file is outside the captured append ancestry")?;
         anyhow::ensure!(
             files[position].is_none(),
             "owned segment must have exactly one physical data file"
         );
         files[position] = Some(CommittedDataFile {
-            segment_id: segment_id.to_owned(),
-            url: url.to_owned(),
-            record_count: task
-                .record_count()
-                .context("owned file has no physical row count")?,
-            size_bytes: task.file_size_in_bytes(),
+            segment_id,
+            url: file.url,
+            record_count: file.record_count,
+            size_bytes: file.size_bytes,
         });
     }
     files
@@ -1509,21 +1553,27 @@ fn build_segment_writer_properties(
 /// `props` shapes the written Parquet (per-column bloom filters, sorted/no-dict
 /// encodings, row-group sizing). Single-copy sealed storage: the one Iceberg
 /// copy carries the SAME optimizations the local flush write used to apply.
+///
+/// Files are named the way Iceberg's own writers name them: a fresh UUID prefix
+/// under `DefaultFileNameGenerator`, which renders
+/// `{prefix}-{count:05}[-{suffix}].{format}`. Every write therefore gets unique
+/// names, so a path never comes to hold different contents — what the footer
+/// cache (and Phase 4's file metadata cache) relies on. The segment id lives
+/// only in the commit's snapshot summary (`flaredb.segment_id`), never in the
+/// file name.
 async fn write_batches_as_data_files(
     table: &Table,
     batches: &[RecordBatch],
-    file_prefix: &str,
     props: WriterProperties,
     target_file_size: usize,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let location_generator =
         DefaultLocationGenerator::new(table.metadata()).context("location generator")?;
-    // The file name prefix is the (unique) segment id so a second seal of the
-    // same table never collides on the data-file path. (`DefaultFileNameGenerator`
-    // names files `<prefix>-<counter>.parquet`, and each commit resets the
-    // counter — so a fixed prefix would re-emit the same path.)
-    let file_name_generator =
-        DefaultFileNameGenerator::new(file_prefix.to_owned(), None, DataFileFormat::Parquet);
+    let file_name_generator = DefaultFileNameGenerator::new(
+        uuid::Uuid::new_v4().to_string(),
+        None,
+        DataFileFormat::Parquet,
+    );
     let parquet_writer_builder =
         ParquetWriterBuilder::new(props, table.metadata().current_schema().clone());
     let rolling = RollingFileWriterBuilder::new(
@@ -1706,6 +1756,88 @@ mod tests {
         sink.create_iceberg_table("events", schema, &TableSettings::default(), "native-uuid")
             .await
             .expect("create the events table");
+    }
+
+    /// FLA-252: dropping a table, recreating it under the same name and sealing
+    /// the same source offsets must write a NEW data file. Before this ticket the
+    /// segment id (`events__p0__o10`) was the file-name prefix, so the second
+    /// table's seal overwrote the same path with different contents — exactly
+    /// what the footer cache trusts never happens. The identity now lives only in
+    /// the commit summary.
+    #[tokio::test]
+    async fn a_recreated_table_does_not_reuse_a_data_file_path() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (_directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().expect("script data dir");
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let rows = |ids: &[i64]| {
+            vec![
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(ids.to_vec()))],
+                )
+                .expect("sealed batch"),
+            ]
+        };
+
+        create_events_table(&sink, &schema).await;
+        let first = crate::test_utils::seal_plain(
+            &sink,
+            data.path(),
+            "events",
+            Arc::clone(&schema),
+            rows(&[1, 2, 3]),
+            0,
+            10,
+        )
+        .await;
+        sink.catalog
+            .drop_table(&sink.table_ident("events"))
+            .await
+            .expect("drop the events table");
+        create_events_table(&sink, &schema).await;
+        let second = crate::test_utils::seal_plain(
+            &sink,
+            data.path(),
+            "events",
+            Arc::clone(&schema),
+            rows(&[7, 8]),
+            0,
+            10,
+        )
+        .await;
+
+        assert_eq!(
+            second.id, first.id,
+            "the same source offsets name the same segment in the recreated table"
+        );
+        assert_ne!(
+            second.parquet_location, first.parquet_location,
+            "a later write must not reuse a data-file path"
+        );
+        let file_name = |url: &str| {
+            std::path::Path::new(url)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .expect("data file has a name")
+                .to_owned()
+        };
+        assert!(
+            !file_name(&first.parquet_location).contains(&first.id),
+            "the data file is named by Iceberg's write id, not by its segment id: {}",
+            first.parquet_location
+        );
+        assert!(
+            !file_name(&second.parquet_location).contains(&second.id),
+            "the data file is named by Iceberg's write id, not by its segment id: {}",
+            second.parquet_location
+        );
     }
 
     #[tokio::test]
@@ -2499,7 +2631,7 @@ mod tests {
         let props = || build_segment_writer_properties(&schema, SegmentWriteConfig::default());
 
         // A tiny target does roll: the premise of the test.
-        let rolled = write_batches_as_data_files(&table, &batches, "rolled", props(), 1)
+        let rolled = write_batches_as_data_files(&table, &batches, props(), 1)
             .await
             .unwrap();
         assert!(
@@ -2508,15 +2640,10 @@ mod tests {
         );
 
         // The target a seal uses never does, so the segment stays one file.
-        let sealed = write_batches_as_data_files(
-            &table,
-            &batches,
-            "sealed",
-            props(),
-            SEGMENT_FILE_TARGET_SIZE,
-        )
-        .await
-        .unwrap();
+        let sealed =
+            write_batches_as_data_files(&table, &batches, props(), SEGMENT_FILE_TARGET_SIZE)
+                .await
+                .unwrap();
         assert_eq!(sealed.len(), 1);
         assert_eq!(sealed[0].record_count(), 200_000);
     }

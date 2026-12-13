@@ -16,10 +16,11 @@
 //! `displayable(plan).indent(true)` ([`common::render_plan`]).
 //!
 //! Run-specific text is normalised with the same insta filters the harness
-//! recorder uses ([`common::plan_snapshot_settings`]): a local Parquet data
-//! file under the test warehouse
-//! (`{tmp}/data/warehouse/{catalog}/{table}/data/{write-id}-{count}.parquet`)
-//! becomes `<SCAN_FILE>`, because the temp directory and the Iceberg write id
+//! recorder uses ([`common::plan_snapshot_settings`]): an Iceberg data file
+//! under a table warehouse
+//! (`{tmp}/data/warehouse/{catalog}/{table}/data/{write-id}-{count}.parquet`
+//! locally, `{warehouse}/{catalog}/{table}/data/{write-id}-{count}.parquet` in
+//! S3) becomes `<SCAN_FILE>`, because the temp directory and the write id
 //! change on every run and machine. Stable text
 //! stays visible: the S3-backed segment path
 //! (`tables/{table}/{segment_id}/data.parquet`) is deterministic and

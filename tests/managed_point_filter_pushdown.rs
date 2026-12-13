@@ -3,7 +3,7 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
@@ -451,7 +451,34 @@ fn has_residual(plan: &dyn ExecutionPlan) -> bool {
             .iter()
             .any(|child| has_residual(child.as_ref()))
 }
-fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<String> {
+/// The sealed segment whose data file the object-store key `path` names, if any.
+///
+/// A data file's name is Iceberg's unique write id, never the segment id, so the
+/// fixture's published sealed set is the file→segment binding.
+fn sealed_segment_id<'a>(path: &str, cold: &'a [SegmentMetadata]) -> Option<&'a str> {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)?;
+    cold.iter()
+        .find(|segment| {
+            Path::new(segment.parquet_location.as_str())
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                == Some(name)
+        })
+        .map(|segment| segment.id.as_str())
+}
+
+/// The segment ids of the cold data files `plan` would scan.
+///
+/// The catalog is the file→segment binding: a data file's name is Iceberg's own
+/// (unique per write), so it carries no segment id to parse. `cold` is the
+/// fixture's published sealed set, whose `parquet_location` names each file.
+fn candidate_ids(
+    plan: &dyn ExecutionPlan,
+    cold: &[SegmentMetadata],
+    expected_columns: &[&str],
+) -> Vec<String> {
     let mut scans = Vec::new();
     cold_scans(plan, &mut scans);
     let mut ids = Vec::new();
@@ -479,10 +506,9 @@ fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<Str
         for group in &scan.file_groups {
             for file in group.iter() {
                 let location = file.object_meta.location.as_ref();
-                let path = PathBuf::from(format!("/{}", location.trim_start_matches('/')));
-                // Sealed data files are named `{segment_id}-{count}.parquet`.
-                let stem = path.file_stem().unwrap().to_str().unwrap();
-                ids.push(stem.rsplit_once('-').unwrap().0.to_owned());
+                let sealed = sealed_segment_id(location, cold)
+                    .expect("a scanned cold file is one of the published sealed segments");
+                ids.push(sealed.to_owned());
             }
         }
     }
@@ -553,7 +579,11 @@ async fn fla193_point_projects_eleven_fields_prunes_bloom_and_keeps_hot() {
         // pushes the filter into each child that accepts it (cold scan
         // predicate, FilterExec over the hot MemTable); `has_residual` above
         // still requires at least one exact residual somewhere.
-        let ids = candidate_ids(plan.as_ref(), &["tenant_id", "event_id", "event_date"]);
+        let ids = candidate_ids(
+            plan.as_ref(),
+            &h.cold,
+            &["tenant_id", "event_id", "event_date"],
+        );
         println!(
             "FLA193 managed point target={target} cold_candidates={ids:?} shared_bloom_loads={} expected={expected_candidates}",
             planned_bloom_loads
@@ -583,7 +613,7 @@ async fn fla193_residual_null_candidate_survivor_and_omitted_filter_projection()
     ] {
         let plan = h.plan(&sql).await;
         assert!(has_residual(plan.as_ref()));
-        assert_eq!(candidate_ids(plan.as_ref(), &expected_columns).len(), candidates);
+        assert_eq!(candidate_ids(plan.as_ref(), &h.cold, &expected_columns).len(), candidates);
         assert_eq!(rows(&collect(&h.ctx, plan).await), expected);
     }
 }
@@ -601,7 +631,7 @@ async fn fla193_empty_hot_and_direct_filtered_limit_keep_late_cold_match() {
         .await
         .unwrap();
     assert_eq!(
-        candidate_ids(plan.as_ref(), &["event_id", "event_date"]),
+        candidate_ids(plan.as_ref(), &h.cold, &["event_id", "event_date"]),
         vec![h.cold[1].id.clone()]
     );
     let plan = h.plan(&point("m500")).await;
@@ -699,7 +729,11 @@ async fn fla193_remote_point_uses_bloom_candidates_and_shared_range_reader() {
     );
     assert_eq!(actual, vec![output("m500", "cold-target", false)]);
     assert_eq!(
-        candidate_ids(plan.as_ref(), &["tenant_id", "event_id", "event_date"]),
+        candidate_ids(
+            plan.as_ref(),
+            &h.cold,
+            &["tenant_id", "event_id", "event_date"]
+        ),
         vec![h.cold[1].id.clone()]
     );
     // Remote Bloom columns are cached in per-segment OnceCells, not the local
@@ -734,14 +768,15 @@ async fn fla193_remote_point_uses_bloom_candidates_and_shared_range_reader() {
     // Every read of the candidate must be classified, so the checks below cannot
     // be satisfied by a read that escaped classification. The store resolves every
     // `GetRange` form (and a full-object get) against the recorded layout, so the
-    // counts must agree exactly.
+    // counts must agree exactly. A data file's name is Iceberg's write id, not the
+    // segment id, so each object key is resolved through the published sealed set.
     let candidate_read_paths = reads
         .iter()
-        .filter(|(path, _)| path.contains(cold_id.as_str()))
+        .filter(|(path, _)| sealed_segment_id(path, &h.cold) == Some(cold_id.as_str()))
         .count();
     let candidate_classified = classified
         .iter()
-        .filter(|read| read.object.contains(cold_id.as_str()))
+        .filter(|read| sealed_segment_id(&read.object, &h.cold) == Some(cold_id.as_str()))
         .count();
     assert_eq!(
         candidate_read_paths, candidate_classified,
@@ -750,7 +785,7 @@ async fn fla193_remote_point_uses_bloom_candidates_and_shared_range_reader() {
     );
     let candidate_reads: Vec<_> = classified
         .iter()
-        .filter(|read| read.object.contains(cold_id.as_str()))
+        .filter(|read| sealed_segment_id(&read.object, &h.cold) == Some(cold_id.as_str()))
         .collect();
     assert!(
         !candidate_reads.is_empty(),
