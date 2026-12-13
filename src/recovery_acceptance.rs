@@ -11,6 +11,7 @@ use std::time::Duration;
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::{CatalogBuilder, NamespaceIdent, TableIdent};
 use rdkafka::ClientConfig;
@@ -20,11 +21,6 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 use rust_olap::health::{RecoveryRegistry, RecoveryStatus};
 use rust_olap::iceberg_sink::{IcebergSink, SegmentCommit, SegmentWriteConfig};
 use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
-use rust_olap::memory_budget::{Budget, Group, MemoryBudgets};
-use rust_olap::memory_config::{
-    DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
-    ValueSources, resolve_profile,
-};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 use testcontainers::core::{ContainerPort, WaitFor};
@@ -33,38 +29,12 @@ use testcontainers::{GenericImage, ImageExt};
 
 const TOPIC: &str = "iceberg-recovery-acceptance";
 
-fn ingestion_budget() -> Budget {
-    ingestion_budget_at(64 * 1024 * 1024)
+fn ingestion_pool() -> Arc<dyn MemoryPool> {
+    ingestion_pool_at(64 * 1024 * 1024)
 }
 
-fn ingestion_budget_at(cap: usize) -> Budget {
-    let profile = resolve_profile(&ResolveInput {
-        envelope: NodeEnvelope {
-            explicit: ValueSources::fixed(cap),
-            ..NodeEnvelope::default()
-        },
-        headroom: ValueSources::fixed(0),
-        role: RuntimeRole::Writer,
-        registrations: [
-            Some(Registration {
-                group: Group::Ingestion,
-                state: RegistrationState::Managed {
-                    default: Some(DefaultCap::Fixed(cap)),
-                    minimum: 1,
-                },
-            }),
-            None,
-            None,
-            None,
-            None,
-            None,
-        ],
-        overrides: std::array::from_fn(|_| ValueSources::default()),
-    })
-    .unwrap();
-    MemoryBudgets::new(&profile)
-        .budget(Group::Ingestion)
-        .unwrap()
+fn ingestion_pool_at(cap: usize) -> Arc<dyn MemoryPool> {
+    Arc::new(GreedyMemoryPool::new(cap))
 }
 
 fn upsert_config() -> UpsertConfig {
@@ -117,7 +87,7 @@ impl Startup {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let catalog = Arc::new(RwLock::new(Catalog::new(data.path())));
         for table in tables {
-            let ingestion = IngestionConfig::new(
+            let mut ingestion = IngestionConfig::new(
                 brokers.to_owned(),
                 TOPIC.to_owned(),
                 (*table).to_owned(),
@@ -125,6 +95,7 @@ impl Startup {
                 // table replay assignments in the production pool.
                 "recovery-same-group".to_owned(),
             );
+            ingestion.max_segment_bytes = 4 * 1024 * 1024;
             sink.create_table(
                 &catalog,
                 table,
@@ -155,7 +126,7 @@ impl Startup {
                 range: None,
             },
         );
-        state.ingestion_budget = Some(ingestion_budget());
+        state.ingestion_memory_pool = Some(ingestion_pool());
         let recovery = rust_olap::health::new_recovery_registry();
         crate::seed_recovery_registry(&recovery, &catalog).unwrap();
         // As `main` does: the state's query-side registry is the server's.
@@ -715,12 +686,13 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
         .unwrap();
     assert!(rows.iter().all(|batch| batch.num_rows() == 0));
 
-    let config = IngestionConfig::new(
+    let mut config = IngestionConfig::new(
         "127.0.0.1:1".to_owned(),
         TOPIC.to_owned(),
         "events".to_owned(),
         "recreated".to_owned(),
     );
+    config.max_segment_bytes = 4 * 1024 * 1024;
     // The brokers are unreachable, which the table's source reports and retries
     // on the metadata interval; the recreated table is not refused as
     // unavailable.
@@ -1060,12 +1032,13 @@ async fn startup_keeps_local_state_of_a_table_whose_definition_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drop_stops_active_ingestion_and_releases_its_registrations() {
     let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
-    let config = IngestionConfig::new(
+    let mut config = IngestionConfig::new(
         "127.0.0.1:1".to_owned(),
         TOPIC.to_owned(),
         "events".to_owned(),
         "drop".to_owned(),
     );
+    config.max_segment_bytes = 4 * 1024 * 1024;
     start_ingestion_pipeline(
         &startup.context,
         startup.data.path(),
@@ -1200,12 +1173,13 @@ async fn a_drop_stops_active_ingestion_and_fences_later_seals() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
-    let config = IngestionConfig::new(
+    let mut config = IngestionConfig::new(
         "127.0.0.1:1".to_owned(),
         TOPIC.to_owned(),
         "events".to_owned(),
         "drop-race".to_owned(),
     );
+    config.max_segment_bytes = 4 * 1024 * 1024;
     start_ingestion_pipeline(
         &startup.context,
         startup.data.path(),
@@ -2248,14 +2222,6 @@ async fn assert_ingest_refused(startup: &mut Startup, table: &str, brokers: &str
     let queues = runtime
         .as_ref()
         .map(|runtime| runtime.native_queue_counts());
-    let used = startup
-        .state
-        .ingestion_budget
-        .as_ref()
-        .unwrap()
-        .try_snapshot()
-        .unwrap()
-        .used;
     let providers = startup
         .state
         .table_provider_registry
@@ -2314,18 +2280,6 @@ async fn assert_ingest_refused(startup: &mut Startup, table: &str, brokers: &str
             .map(|runtime| runtime.native_queue_counts()),
         queues
     );
-    assert_eq!(
-        startup
-            .state
-            .ingestion_budget
-            .as_ref()
-            .unwrap()
-            .try_snapshot()
-            .unwrap()
-            .used,
-        used,
-        "failed preparation refunds unpublished runtime/source backing"
-    );
     assert_eq!(startup.state.active_ingestions.len(), active_count);
     assert_eq!(
         startup.state.pk_index_registry.read().unwrap().len(),
@@ -2350,37 +2304,22 @@ async fn assert_ingest_refused(startup: &mut Startup, table: &str, brokers: &str
 
 async fn command_admission_refusals_preserve_state(brokers: &str) {
     let mut insufficient = Startup::new(brokers, &["events"]).await;
-    // Deliberately inject an allowance equal to completion workspace, with no
-    // room for the required source and directory backing. CLI minimum parsing
-    // is tested independently; this exercises command rollback at its ledger seam.
-    insufficient.state.ingestion_budget = Some(ingestion_budget_at(256 * 1024));
-    // Capacity is a state of the table's source, reported and retried, not a
-    // refusal of the command: the table is created and says why it is not
-    // consuming.
-    crate::repl::commands::ingestion::handle_ingest(
-        &insufficient.context,
-        &format!("{TOPIC} events --brokers {brokers}"),
-        insufficient.data.path(),
-        &insufficient.catalog,
-        &mut insufficient.state,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        insufficient.state.active_ingestions["events"].partition_count(),
-        0
-    );
-    {
-        let health = insufficient.state.health_registry.read().unwrap();
-        assert_eq!(health["events"].status, "error");
-        assert!(
-            health["events"]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("ingestion source cannot fit")
-        );
-    }
+    // A pool smaller than one partition's worst case refuses the table: it does
+    // not start, and the command rolls back the config it wrote.
+    insufficient.state.ingestion_memory_pool = Some(ingestion_pool_at(256 * 1024));
+    let before = published_ingestion(&insufficient, "events")
+        .await
+        .expect("the fixture table carries an ingestion config");
+    let error = assert_ingest_refused(&mut insufficient, "events", brokers).await;
+    assert!(error.contains("cannot reserve"), "{error}");
+    assert!(error.contains("table 'events'"), "{error}");
+    assert!(error.contains("pool limit 262144 bytes"), "{error}");
+    assert!(!insufficient.state.active_ingestions.contains_key("events"));
+    let after = published_ingestion(&insufficient, "events")
+        .await
+        .expect("a refused start keeps the fixture ingestion config");
+    assert_eq!(after.topic, before.topic);
+    assert_eq!(after.max_segment_bytes, before.max_segment_bytes);
     insufficient.shutdown().await;
 
     let mut unsupported = Startup::new(brokers, &[]).await;
@@ -2497,12 +2436,6 @@ async fn command_stop_reset_and_restart(startup: &mut Startup, brokers: &str) {
 }
 
 async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
-    let budget = startup.state.ingestion_budget.as_ref().unwrap().clone();
-    assert_eq!(
-        budget.try_snapshot().unwrap().used,
-        0,
-        "no unpinned source/runtime backing survives stop"
-    );
     crate::repl::commands::ingestion::handle_ingest(
         &startup.context,
         &format!("{TOPIC} events --brokers {brokers}"),
@@ -2518,16 +2451,6 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
             .expect("`.ingest` writes the ingestion property to Iceberg")
             .topic,
         TOPIC
-    );
-    assert_eq!(
-        startup
-            .state
-            .ingestion_runtime
-            .as_ref()
-            .unwrap()
-            .budget()
-            .limit(),
-        budget.limit()
     );
     startup.assert_start_offsets("events", &[(0, 26), (1, 8)]);
     deliver_after_restart(brokers).await;
@@ -2548,7 +2471,6 @@ async fn command_restart_and_replay(startup: &mut Startup, brokers: &str) {
     stop_command(startup, "events").await;
     assert_eq!(committed_offset(startup, "events", 0).await, Some(26));
     assert!(startup.state.ingestion_runtime.is_none());
-    assert!(budget.try_snapshot().unwrap().peak <= budget.limit());
 }
 
 async fn deliver_after_restart(brokers: &str) {
@@ -3158,62 +3080,356 @@ fn source_status(startup: &Startup, table: &str) -> Option<(String, Option<Strin
         .map(|health| (health.status.clone(), health.error.clone()))
 }
 
-/// A source the ingestion budget cannot hold reports why on its table, keeps
-/// the partitions it already has, and activates on a later refresh once another
-/// table gives capacity back. The metadata answers are handed to the sources
-/// directly: the brokers are unreachable, the request timeout is short and the
-/// watchers never refresh on their own.
+/// Two tables on one pool: the first reserves its partition's worst case and
+/// keeps working, the second is refused with the figure named, and the first
+/// is unaffected. The metadata answers are handed to the sources directly: the
+/// brokers are unreachable, the request timeout is short, and the watchers never
+/// refresh on their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_source_refused_for_capacity_reports_it_and_activates_when_capacity_frees() {
+async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_first() {
     let mut startup = Startup::new("127.0.0.1:1", &["events", "mirror"]).await;
-    startup.state.ingestion_budget = Some(ingestion_budget_at(4 * 1024 * 1024));
+    // One partition is 2 x 4 MiB of segment + a 256 KiB queue; two do not fit.
+    let pool = ingestion_pool_at(9 * 1024 * 1024);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
     quiet_sources(&mut startup);
     let events = start_source(&mut startup, "events");
     let mirror = start_source(&mut startup, "mirror");
 
-    // `events` doubles its partitions until the budget says no.
-    let mut wanted = 1;
-    let held = loop {
-        events.apply_probe(Ok(Some(wanted)));
-        if let Some((status, error)) = source_status(&startup, "events")
-            && error.as_deref().is_some_and(|e| e.contains("cannot fit"))
-        {
-            assert_eq!(status, "error");
-            break events.partition_count();
-        }
-        assert_eq!(events.partition_count(), wanted);
-        assert!(wanted < 100_000, "the budget never refused a partition");
-        wanted *= 2;
-    };
-    assert_eq!(held, wanted / 2, "the partitions it had are kept");
-    assert!(held > 0);
+    events.apply_probe(Ok(Some(1))).unwrap();
+    assert_eq!(events.partition_count(), 1);
+    let reserved = pool.reserved();
+    assert_eq!(reserved, 2 * 4 * 1024 * 1024 + 256 * 1024);
 
-    // As many more as `events` just asked for do not fit beside what it holds,
-    // so the next table cannot join either, and says so on its own entry.
-    mirror.apply_probe(Ok(Some(held)));
+    // The second table's partition does not fit: it starts nothing, names the
+    // table, its figure and the pool, and leaves the first table's rows alone.
+    assert!(mirror.apply_probe(Ok(Some(1))).is_err());
     assert_eq!(mirror.partition_count(), 0);
     let (status, error) = source_status(&startup, "mirror").unwrap();
     assert_eq!(status, "error");
-    assert!(error.unwrap().contains("cannot fit"));
+    let error = error.unwrap();
+    assert!(error.contains("table 'mirror'"), "{error}");
+    assert!(error.contains("cannot reserve"), "{error}");
+    assert!(error.contains("pool limit 9437184 bytes"), "{error}");
+    assert_eq!(pool.reserved(), reserved, "the first table is unaffected");
+    assert_eq!(events.partition_count(), 1);
 
-    // Capacity returns when `events` stops: the next refresh of `mirror`
-    // activates it and clears its status.
+    // Stopping the first table returns its reservation; the second then fits.
     stop_command(&mut startup, "events").await;
     tokio::time::timeout(Duration::from_secs(30), async {
-        while mirror.partition_count() < held {
-            mirror.apply_probe(Ok(Some(held)));
+        loop {
+            let _ = mirror.apply_probe(Ok(Some(1)));
+            if mirror.partition_count() == 1 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "capacity never came back: {} of {held}, {:?}",
-            mirror.partition_count(),
+            "capacity never came back: {:?}",
             source_status(&startup, "mirror")
         )
     });
     assert!(source_status(&startup, "mirror").is_none());
+    startup.shutdown().await;
+}
+
+/// A failed stop still finishes the stop: the watcher panic is returned, the
+/// table's rows/registration are cleared, the reservation is released, and the
+/// table can be ingested again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_stop_clears_the_table_and_releases_its_reservation() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let pool = startup
+        .state
+        .ingestion_memory_pool
+        .as_ref()
+        .unwrap()
+        .clone();
+    let config = table_ingestion_config(&startup, "events");
+    crate::recovery::start_ingestion_pipeline_with_probe(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+        Ok(Some(1)),
+    )
+    .unwrap();
+    let figure = pool.reserved();
+    assert!(figure > 0);
+    // One unsealed row: the failed stop must clear it, not leave it active.
+    {
+        let registry = startup.state.mutable_segments_registry.read().unwrap();
+        let segments = registry.get("events").unwrap().read().unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&startup.schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        segments[0].append(batch, 0).unwrap();
+        assert_eq!(segments[0].num_rows(), 1);
+    }
+    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+        &startup.state.table_provider_registry,
+        "events",
+    )
+    .unwrap();
+    provider.publish_current("events").unwrap();
+    assert_eq!(event_count(&startup.context).await, 1);
+    // The partition is aborted, so stop does not drain the row; a panicked
+    // watcher makes `stop` return an error after the source stopped.
+    let source = Arc::clone(&startup.state.active_ingestions["events"].source);
+    for task in source.tasks() {
+        task.abort();
+    }
+    startup
+        .state
+        .active_ingestions
+        .get_mut("events")
+        .unwrap()
+        .watcher = Some(tokio::spawn(async { panic!("forced watcher failure") }));
+    let error = crate::repl::commands::ingestion::handle_stop(
+        &startup.context,
+        "events",
+        &startup.catalog,
+        &mut startup.state,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("watcher"), "{error}");
+    assert!(!startup.state.active_ingestions.contains_key("events"));
+    assert!(
+        !startup
+            .state
+            .mutable_segments_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "the failed stop releases the reservation"
+    );
+    assert_eq!(
+        event_count(&startup.context).await,
+        0,
+        "the failed stop clears the provider's mutable rows"
+    );
+
+    // The table can start again, with a fresh reservation.
+    crate::recovery::start_ingestion_pipeline_with_probe(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+        Ok(Some(1)),
+    )
+    .unwrap();
+    assert!(startup.state.active_ingestions.contains_key("events"));
+    assert_eq!(pool.reserved(), figure);
+    startup.shutdown().await;
+}
+
+/// A schema ingestion cannot buffer is refused before the table reserves
+/// memory or probes its topic; it does not panic the start path or the watcher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schema_ingestion_cannot_buffer_is_refused_cleanly() {
+    let mut startup = Startup::new("127.0.0.1:1", &[]).await;
+    let table = "unsupported";
+    startup
+        .sink
+        .create_table(
+            &startup.catalog,
+            table,
+            &Schema::new(vec![Field::new("payload", DataType::Binary, true)]),
+            rust_olap::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap();
+    let config = IngestionConfig::new(
+        "127.0.0.1:1".to_owned(),
+        TOPIC.to_owned(),
+        table.to_owned(),
+        "unsupported".to_owned(),
+    );
+    let error = start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        table,
+        &config,
+    )
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("table 'unsupported'"), "{error}");
+    assert!(error.contains("cannot be ingested"), "{error}");
+    assert!(error.contains("Binary"), "{error}");
+    assert!(!startup.state.active_ingestions.contains_key(table));
+    assert!(
+        startup.state.ingestion_runtime.is_none(),
+        "a refused schema creates no ingestion runtime"
+    );
+    startup.shutdown().await;
+}
+
+/// A table configured with the default byte limit starts and reserves exactly
+/// `partitions × (128 MiB + native queue)`: the default is a real figure, not
+/// an absent setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_with_the_default_byte_limit_starts_and_reserves_the_default_figure() {
+    let mut startup = Startup::new("127.0.0.1:1", &[]).await;
+    let table = "defaulted";
+    startup
+        .sink
+        .create_table(
+            &startup.catalog,
+            table,
+            &startup.schema,
+            rust_olap::table_settings::TableSettings {
+                ingestion: Some(IngestionConfig::new(
+                    "127.0.0.1:1".to_owned(),
+                    TOPIC.to_owned(),
+                    table.to_owned(),
+                    "defaulted".to_owned(),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let figure = 2 * usize::try_from(rust_olap::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES)
+        .unwrap()
+        + 256 * 1024;
+    let pool = ingestion_pool_at(figure);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
+    quiet_sources(&mut startup);
+    let source = start_source(&mut startup, table);
+    source.apply_probe(Ok(Some(1))).unwrap();
+    assert_eq!(source.partition_count(), 1);
+    assert_eq!(
+        pool.reserved(),
+        figure,
+        "the default byte limit drives the reservation"
+    );
+    stop_command(&mut startup, table).await;
+    assert_eq!(pool.reserved(), 0);
+    startup.shutdown().await;
+}
+
+/// FLA-244 M2: a multi-partition table that does not fit is refused through the
+/// real start path: no partition registers or activates, and the table is not
+/// registered in the session or either registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_partition_table_that_does_not_fit_is_not_registered_by_start() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    // One partition is 2 x 4 MiB + 256 KiB; two need 17 MiB.
+    let pool = ingestion_pool_at(9 * 1024 * 1024);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
+    let config = table_ingestion_config(&startup, "events");
+    let error = crate::recovery::start_ingestion_pipeline_with_probe(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+        Ok(Some(2)),
+    )
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("2 partition(s)"), "{error}");
+    assert!(error.contains("pool limit 9437184 bytes"), "{error}");
+    assert!(!startup.state.active_ingestions.contains_key("events"));
+    assert!(!startup.context.table_exist("public.events").unwrap());
+    assert!(
+        !startup
+            .state
+            .table_provider_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert!(
+        !startup
+            .state
+            .mutable_segments_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert_eq!(pool.reserved(), 0);
+    startup.shutdown().await;
+}
+
+/// A multi-partition registration reserves the whole figure once, before any
+/// partition exists; when it does not fit, no partition registers or activates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_partition_registration_that_does_not_fit_registers_nothing() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    // One partition is 2 x 4 MiB + 256 KiB; two need 17 MiB.
+    let pool = ingestion_pool_at(9 * 1024 * 1024);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
+    quiet_sources(&mut startup);
+    let events = start_source(&mut startup, "events");
+    let error = events
+        .register_without_activating(2)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("table 'events'"), "{error}");
+    assert!(error.contains("2 partition(s)"), "{error}");
+    assert!(error.contains("pool limit 9437184 bytes"), "{error}");
+    assert_eq!(events.partition_count(), 0, "no partition registered");
+    let runtime = startup.state.ingestion_runtime.as_ref().unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "a refused registration reserves nothing"
+    );
+    startup.shutdown().await;
+}
+
+/// Adding a partition to a running table grows its reservation by one
+/// partition's share; a further partition that does not fit is refused with the
+/// figure and the pool named, and the table keeps the partitions it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_a_partition_to_a_running_table_grows_its_reservation() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let pool = ingestion_pool_at(17 * 1024 * 1024);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
+    quiet_sources(&mut startup);
+    let events = start_source(&mut startup, "events");
+
+    events.apply_probe(Ok(Some(1))).unwrap();
+    assert_eq!(events.partition_count(), 1);
+    assert_eq!(pool.reserved(), 2 * 4 * 1024 * 1024 + 256 * 1024);
+
+    events.apply_probe(Ok(Some(2))).unwrap();
+    assert_eq!(events.partition_count(), 2);
+    assert_eq!(pool.reserved(), 2 * (2 * 4 * 1024 * 1024 + 256 * 1024));
+
+    assert!(events.apply_probe(Ok(Some(3))).is_err());
+    assert_eq!(
+        events.partition_count(),
+        2,
+        "the partitions it had are kept"
+    );
+    let (status, error) = source_status(&startup, "events").unwrap();
+    assert_eq!(status, "error");
+    let error = error.unwrap();
+    assert!(error.contains("3 partition(s)"), "{error}");
+    assert!(error.contains("pool limit 17825792 bytes"), "{error}");
+
+    stop_command(&mut startup, "events").await;
+    assert_eq!(pool.reserved(), 0, "stopping releases the reservation");
     startup.shutdown().await;
 }
 
@@ -3254,16 +3470,7 @@ async fn a_partition_the_provider_refuses_is_unregistered_and_retried() {
     )
     .unwrap();
     // The provider already has a source for partition 0, so it refuses another.
-    let occupant = Arc::new(
-        MutableSegment::new_managed(
-            Arc::clone(&startup.schema),
-            0,
-            0,
-            startup.state.ingestion_budget.clone().unwrap(),
-            false,
-        )
-        .unwrap(),
-    );
+    let occupant = Arc::new(MutableSegment::new(Arc::clone(&startup.schema), 0, 0));
     provider.add_partition("events", &occupant).unwrap();
 
     for _ in 0..2 {

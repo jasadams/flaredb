@@ -101,42 +101,6 @@ pub(crate) mod selection_hook {
     }
 }
 
-pub(crate) fn is_contended_capture_error(error: &DataFusionError) -> bool {
-    std::iter::successors(Some(error as &dyn std::error::Error), |error| {
-        error.source()
-    })
-    .any(|error| {
-        error
-            .downcast_ref::<crate::memory_budget::CapacityError>()
-            .is_some_and(|error| error.kind == crate::memory_budget::CapacityErrorKind::Contended)
-    })
-}
-
-/// Retry only a transient memory-ledger collision; every other failure is
-/// returned unchanged.
-///
-/// This is the remaining retry after FLA-239 removed the publication fence.
-/// FLA-245 deletes the ledger that produces it.
-pub(crate) async fn retry_contended_capture<T, F, Fut>(mut capture: F) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
-{
-    const MAX_ATTEMPTS: u32 = 128;
-    for attempt in 0..MAX_ATTEMPTS - 1 {
-        match capture().await {
-            Err(error) if is_contended_capture_error(&error) => {
-                tokio::time::sleep(std::time::Duration::from_millis(u64::from(
-                    (attempt + 1).min(10),
-                )))
-                .await;
-            }
-            result => return result,
-        }
-    }
-    capture().await
-}
-
 /// Default cap on concurrent segment Parquet scans during a query's fan-out.
 /// These scans are I/O-bound on object storage, so the cap is deliberately
 /// higher than the CPU count (threads mostly wait on S3); it bounds how many
@@ -2445,19 +2409,6 @@ mod tests {
 
     use super::*;
 
-    use crate::memory_budget::capture_test_admission_error as capture_admission_error;
-
-    /// Whether the error is the memory ledger's transient `Contended` refusal.
-    fn is_contended_admission_error(error: &anyhow::Error) -> bool {
-        error.chain().any(|cause| {
-            cause
-                .downcast_ref::<crate::memory_budget::CapacityError>()
-                .is_some_and(|capacity| {
-                    capacity.kind == crate::memory_budget::CapacityErrorKind::Contended
-                })
-        })
-    }
-
     #[tokio::test]
     async fn local_scan_context_creates_private_custom_catalog() {
         let original = datafusion::prelude::SessionContext::new();
@@ -2495,97 +2446,6 @@ mod tests {
             .unwrap();
         assert_eq!(rows[0].num_rows(), 1);
         assert!(original.catalog("tenant").is_none());
-    }
-
-    #[tokio::test]
-    async fn capture_retries_typed_contention_but_not_capacity_refusal() {
-        use crate::memory_budget::{CapacityError, CapacityErrorKind, Group};
-        for kind in [
-            CapacityErrorKind::Contended,
-            CapacityErrorKind::Saturated,
-            CapacityErrorKind::Oversized,
-            CapacityErrorKind::Disabled,
-            CapacityErrorKind::Internal,
-            CapacityErrorKind::Overflow,
-            CapacityErrorKind::Misuse,
-        ] {
-            let attempts = std::cell::Cell::new(0);
-            let result = retry_contended_capture(|| {
-                attempts.set(attempts.get() + 1);
-                let result = if attempts.get() == 1 {
-                    Err(capture_admission_error(
-                        anyhow::Error::new(CapacityError {
-                            kind,
-                            group: Group::Ingestion,
-                            requested: 4,
-                            used: 16,
-                            limit: 1024,
-                        })
-                        .context("snapshot backing admission"),
-                    ))
-                } else {
-                    Ok(42)
-                };
-                std::future::ready(result)
-            })
-            .await;
-            if kind == CapacityErrorKind::Contended {
-                assert_eq!(result.unwrap(), 42);
-                assert_eq!(attempts.get(), 2);
-            } else {
-                let error = result.unwrap_err();
-                assert_eq!(attempts.get(), 1);
-                let DataFusionError::External(error) = error else {
-                    panic!("typed capacity error lost")
-                };
-                assert_eq!(error.downcast_ref::<CapacityError>().unwrap().kind, kind);
-            }
-        }
-    }
-
-    #[test]
-    fn capture_contention_keeps_type_through_datafusion_and_anyhow_context() {
-        use crate::memory_budget::{CapacityError, CapacityErrorKind, Group};
-        let capacity = CapacityError {
-            kind: CapacityErrorKind::Contended,
-            group: Group::Ingestion,
-            requested: 4,
-            used: 16,
-            limit: 1024,
-        };
-        let nested = anyhow::Error::new(crate::memory_budget::AllocationError::Capacity(capacity))
-            .context("backing allocation");
-        assert!(is_contended_admission_error(&nested));
-        assert!(is_contended_capture_error(&capture_admission_error(nested)));
-        let wrapped = anyhow::Error::new(DataFusionError::External(Box::new(capacity)))
-            .context("snapshot preparation");
-        let error = capture_admission_error(wrapped);
-        assert!(is_contended_capture_error(&error));
-        let lookalike = DataFusionError::Execution(capacity.to_string());
-        assert!(!is_contended_capture_error(&lookalike));
-    }
-
-    #[tokio::test]
-    async fn contended_capture_backoff_is_cancellable() {
-        use crate::memory_budget::{CapacityError, CapacityErrorKind, Group};
-        let attempts = std::cell::Cell::new(0usize);
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(15),
-            retry_contended_capture(|| {
-                attempts.set(attempts.get() + 1);
-                let contended = CapacityError {
-                    kind: CapacityErrorKind::Contended,
-                    group: Group::Ingestion,
-                    requested: 4,
-                    used: 16,
-                    limit: 1024,
-                };
-                async move { Err::<(), _>(capture_admission_error(contended.into())) }
-            }),
-        )
-        .await;
-        assert!(result.is_err());
-        assert!((1..128).contains(&attempts.get()));
     }
 
     // ─── SegmentQueryNode tests ────────────────────────────────────────

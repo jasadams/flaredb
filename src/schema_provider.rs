@@ -127,42 +127,30 @@ impl TableProvider for CapturedProvider {
 
 /// Freeze the published snapshot of a live streaming provider into one provider
 /// that both scans of a query statement share. The capture runs off the async
-/// workers; a transient memory-ledger collision retries a bounded fresh capture.
+/// workers.
 async fn freeze_live_provider(
     provider: Arc<dyn TableProvider>,
     metadata_cache: Arc<ParquetMetadataCache>,
     upsert: bool,
 ) -> Result<CapturedProvider, DataFusionError> {
-    crate::query_exec::retry_contended_capture(|| {
-        let provider = Arc::clone(&provider);
-        let metadata_cache = Arc::clone(&metadata_cache);
-        async move {
-            tokio::task::spawn_blocking(move || -> anyhow::Result<CapturedProvider> {
-                let mutable = provider
-                    .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>(
-                    )
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("live table provider changed type during capture")
-                    })?;
-                let snapshot = mutable.snapshot()?;
-                crate::table_snapshot::ensure_upsert_validity(
-                    upsert,
-                    snapshot.sealed_metadata(),
-                    snapshot.validity(),
-                )?;
-                let immutable = snapshot.sealed_table(mutable.schema(), metadata_cache);
-                let hot = snapshot.materialize_mutable(None)?;
-                let inner = mutable.admit_with_immutable(Arc::new(immutable), hot)?;
-                Ok(CapturedProvider::new(inner, snapshot))
-            })
-            .await
-            .map_err(|error| {
-                DataFusionError::Execution(format!("table snapshot capture failed: {error}"))
-            })?
-            .map_err(|error| DataFusionError::External(error.into()))
-        }
+    tokio::task::spawn_blocking(move || -> anyhow::Result<CapturedProvider> {
+        let mutable = provider
+            .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
+            .ok_or_else(|| anyhow::anyhow!("live table provider changed type during capture"))?;
+        let snapshot = mutable.snapshot()?;
+        crate::table_snapshot::ensure_upsert_validity(
+            upsert,
+            snapshot.sealed_metadata(),
+            snapshot.validity(),
+        )?;
+        let immutable = snapshot.sealed_table(mutable.schema(), metadata_cache);
+        let hot = snapshot.materialize_mutable(None)?;
+        let inner = mutable.admit_with_immutable(Arc::new(immutable), hot)?;
+        Ok(CapturedProvider::new(inner, snapshot))
     })
     .await
+    .map_err(|error| DataFusionError::Execution(format!("table snapshot capture failed: {error}")))?
+    .map_err(|error| DataFusionError::External(error.into()))
 }
 
 /// The refusal a query against a gated table gets, or `None` when it may proceed.

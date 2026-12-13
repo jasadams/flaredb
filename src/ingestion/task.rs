@@ -19,19 +19,21 @@
 //! Shutdown is cooperative: an `AtomicBool` flag is set, the loop exits, and
 //! any remaining data is flushed before the task completes.
 
-use crate::memory_budget::{Budget, OwnedMutableBytes, Reservation};
 use rdkafka::consumer::DefaultConsumerContext;
 use rdkafka::consumer::stream_consumer::StreamPartitionQueue;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::MemoryPool;
 use rdkafka::Message;
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
@@ -47,6 +49,7 @@ use polling::{Probe, ReceiverProbe};
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
 use super::mutable_segment::MutableSegment;
+use super::reservation::{IngestMemoryReservation, NATIVE_QUEUE_KIB};
 use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
@@ -70,15 +73,11 @@ pub struct IngestionStats {
     /// Whether a flush failed after all retries, causing consumption to stop.
     flush_failed: AtomicBool,
     manual_flush_completed: AtomicU64,
-    capacity_pauses: AtomicU64,
 }
 
 impl IngestionStats {
     pub fn source_offset(&self) -> i64 {
         self.source_offset.load(Ordering::Relaxed)
-    }
-    pub fn capacity_pauses(&self) -> u64 {
-        self.capacity_pauses.load(Ordering::Relaxed)
     }
     pub fn durable_offset(&self) -> i64 {
         self.durable_offset.load(Ordering::Relaxed)
@@ -93,7 +92,6 @@ impl IngestionStats {
             flushes: AtomicU64::new(0),
             flush_failed: AtomicBool::new(false),
             manual_flush_completed: AtomicU64::new(0),
-            capacity_pauses: AtomicU64::new(0),
         }
     }
 
@@ -151,14 +149,6 @@ impl PersistenceBarrier {
 struct LoopContext {
     #[cfg(test)]
     persistence_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
-    /// Pause the next delivered record before the emergency check, so a test
-    /// can enter it with Critical pressure and another table aborted.
-    #[cfg(test)]
-    emergency_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
-    /// Pause the next delivered record before its admission, so a test can set
-    /// another table's abort while this partition is inside the sweep.
-    #[cfg(test)]
-    admission_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
     #[cfg(test)]
     fail_point: AtomicU8,
     manual_flush_requested: Arc<AtomicU64>,
@@ -167,12 +157,10 @@ struct LoopContext {
     /// Set by a DROP: the dispatcher retires this partition without its final
     /// drain or another seal.
     abort: Arc<AtomicBool>,
-    /// Registry and baseline bytes the runtime held when this partition was
-    /// admitted: a lower bound used only for the early oversize check; the
-    /// ledger admission is the authority.
-    fixed_bytes_at_admission: usize,
-    /// The source baseline this partition added to the runtime's total.
-    admitted_source_baseline: usize,
+    /// A seal is due but the table's seal lock is held (a `.load`, or another
+    /// partition sealing). This partition stays paused until its seal succeeds;
+    /// other tables and partitions keep flowing.
+    seal_hold: AtomicBool,
     /// Index of this partition's consumer in the dispatcher's consumer list.
     consumer_slot: usize,
     stats: Arc<IngestionStats>,
@@ -181,8 +169,7 @@ struct LoopContext {
     schema: SchemaRef,
     deser_schema: SchemaRef,
     /// The live partition source. A seal switches this to a fresh empty
-    /// successor and retires the old segment from the published snapshot. The
-    /// successor's managed baseline is charged on its first append.
+    /// successor and retires the old segment from the published snapshot.
     segment: RwLock<Arc<MutableSegment>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
@@ -197,11 +184,6 @@ struct LoopContext {
     /// Shared health registry for reporting ingestion status to the
     /// `/health` endpoint.
     health_registry: HealthRegistry,
-    /// Shared pressure level set by [`super::memory_pressure::MemoryPressureMonitor`]
-    /// when process RSS approaches the memory limit. When
-    /// [`PressureLevel::Critical`], the ingestion loop triggers an emergency
-    /// flush and pauses consumption. Ordinary control uses managed admission.
-    memory_pressure: Arc<AtomicU8>,
     /// In-memory bitmap registry for upsert invalidation: the one validity store.
     /// Bitmaps are flipped in memory during upsert processing; nothing is
     /// persisted, and startup rebuilds them from Iceberg.
@@ -209,6 +191,10 @@ struct LoopContext {
     /// The Iceberg sink every seal commits through: the one durable copy of a
     /// sealed segment.
     iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
+    /// The table's reservation slot, shared with every partition context. It
+    /// keeps the reservation alive until the last running context drops, so a
+    /// failed start cannot release memory while its tasks still run.
+    _reservation: Arc<std::sync::Mutex<Option<IngestMemoryReservation>>>,
 }
 
 impl LoopContext {
@@ -245,6 +231,27 @@ impl std::fmt::Display for MalformedInput {
     }
 }
 impl std::error::Error for MalformedInput {}
+
+/// A record batch that cannot fit one segment's byte limit.
+#[derive(Debug)]
+struct RecordCannotFit {
+    table: String,
+    topic: String,
+    partition: i32,
+    offset: i64,
+    required: u64,
+    limit: u64,
+}
+impl std::fmt::Display for RecordCannotFit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "record cannot fit: table={} topic={} partition={} offset={} required={} bytes cap=max_segment_bytes {} bytes; a fresh mutable segment cannot hold this record",
+            self.table, self.topic, self.partition, self.offset, self.required, self.limit
+        )
+    }
+}
+impl std::error::Error for RecordCannotFit {}
 
 /// A long-lived metadata client for one ingestion source's topic.
 ///
@@ -320,10 +327,11 @@ impl TopicMetadata {
     }
 }
 
-/// One finite node-wide processing and persistence lane. Native Kafka queues
-/// are deliberately outside retained backing accounting.
+/// One finite node-wide processing and persistence lane.
 pub struct IngestionRuntime {
-    budget: Budget,
+    /// The session's shared memory pool: every table reserves its worst-case
+    /// ingestion memory here once, when it starts.
+    memory_pool: Arc<dyn MemoryPool>,
     pending: Mutex<Vec<LoopContext>>,
     /// Held while the dispatcher is spawned or fed, so concurrent activations
     /// do not interleave.
@@ -336,31 +344,20 @@ pub struct IngestionRuntime {
     /// Serializes one table's whole registration (all its partitions and the
     /// activation), so a concurrent table never activates half of it.
     registration: Mutex<()>,
-    baseline: Mutex<Reservation>,
     /// Every partition registered and not yet retired, active or pending: a
     /// partition has at most one source.
     assigned: Mutex<std::collections::HashSet<(String, i32)>>,
     registered_partitions: AtomicUsize,
-    source_baseline_bytes: AtomicUsize,
-    minimum_input_capture: AtomicUsize,
     active_consumers: AtomicUsize,
     active_partition_queues: AtomicUsize,
-    /// Native queue bytes admitted by the registered partitions.
-    native_queue_bytes: AtomicUsize,
-    completion: OwnedMutableBytes,
 }
-
-/// Native receive queue admitted for every partition, whenever its source
-/// joins: the most librdkafka's queue can hold under
-/// [`native_queue_settings`], in KiB.
-const NATIVE_QUEUE_KIB: usize = 256;
 
 /// Heap bytes librdkafka holds per queued message beyond its value, charged
 /// as 1 KiB: the fetch op (320 B as allocated), the message's share of its
 /// response's overhead (a 512 B `rd_kafka_buf_t`, two 72 B segments and the
 /// protocol and batch headers) and its framing and key up to about 500 B. Keys
 /// are not separate allocations. librdkafka's byte limit counts values only,
-/// so this is charged per message in [`native_queue_worst_case_bytes`].
+/// so this is charged per message in the native queue worst case.
 const NATIVE_MESSAGE_OVERHEAD_BYTES: usize = 1024;
 
 /// Smallest record, framing included, the admitted figure holds for. Below it
@@ -403,7 +400,7 @@ const NATIVE_FETCH_BACKOFF_MS: &str = "1";
 /// librdkafka settings that size a partition's native queue and its fetches.
 ///
 /// For records of at least [`NATIVE_RECORD_FLOOR_BYTES`] what the queue can
-/// hold is [`native_queue_worst_case_bytes`], within the admitted
+/// hold is the native queue worst case, within the admitted
 /// [`NATIVE_QUEUE_KIB`]. Not bounded by any consumer setting (FLA-248): records
 /// under 300 B, large keys, compressed batches and a producer batch larger than the
 /// fetch limit.
@@ -423,67 +420,21 @@ fn native_queue_settings() -> [(&'static str, String); 6] {
     ]
 }
 
-/// What a partition's queue holds at the record floor: queued value bytes, the
-/// 1 KiB overhead of each queued message and of each message of a full response, the response, and
-/// one partly consumed response buffer pinned by its queued messages.
-#[cfg(test)]
-const fn native_queue_worst_case_bytes() -> usize {
-    NATIVE_QUEUE_VALUE_KB * 1000
-        + (NATIVE_QUEUE_MAX_MESSAGES + NATIVE_RESPONSE_MAX_MESSAGES) * NATIVE_MESSAGE_OVERHEAD_BYTES
-        + 2 * NATIVE_FETCH_BYTES
-}
-
-/// The node's native queue allowance: `min(64 MiB, cap / 4)`. Each partition
-/// admits [`NATIVE_QUEUE_KIB`] against it, so 256 partitions fit an
-/// ingestion budget of 256 MiB or more and 64 fit the 64 MiB minimum.
-fn native_queue_allowance(cap: usize) -> usize {
-    (64 * 1024 * 1024_usize).min(cap / 4)
-}
-
-/// Directory bytes one registered partition occupies in the runtime.
-const fn partition_entry_bytes() -> usize {
-    std::mem::size_of::<LoopContext>()
-        + std::mem::size_of::<
-            Option<(
-                Arc<StreamConsumer>,
-                StreamPartitionQueue<DefaultConsumerContext>,
-            )>,
-        >()
-        + std::mem::size_of::<Option<Arc<StreamConsumer>>>()
-        + std::mem::size_of::<bool>()
-}
-
 impl std::fmt::Debug for IngestionRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IngestionRuntime")
-            .field("limit", &self.budget.limit())
+            .field("memory_pool", &self.memory_pool.name())
             .finish_non_exhaustive()
     }
 }
 
 impl IngestionRuntime {
-    /// Admit the completion workspace before intake. Registry slots and source
-    /// baselines are admitted as sources join.
-    ///
-    /// # Errors
-    /// The completion workspace does not fit the budget.
-    pub fn new(budget: Budget) -> Result<Self> {
-        let minimum = 256 * 1024_usize;
-        anyhow::ensure!(
-            minimum <= budget.limit(),
-            "ingestion startup cannot fit: completion={minimum} cap={}",
-            budget.limit()
-        );
-        let baseline =
-            budget.try_reserve_class(0, crate::memory_budget::AllocationClass::RuntimeOverhead)?;
-        let completion = budget.try_allocate_mutable_class(
-            minimum,
-            crate::memory_budget::AllocationClass::RuntimeOverhead,
-        )?;
+    /// Create the node-wide runtime over the session's shared memory pool.
+    pub fn new(memory_pool: Arc<dyn MemoryPool>) -> Self {
         let pending = Vec::new();
         let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
-        Ok(Self {
-            budget,
+        Self {
+            memory_pool,
             pending: Mutex::new(pending),
             handle: Mutex::new(None),
             incoming,
@@ -491,16 +442,11 @@ impl IngestionRuntime {
             closed: AtomicBool::new(false),
             closed_signal: tokio::sync::Notify::new(),
             registration: Mutex::new(()),
-            baseline: Mutex::new(baseline),
             assigned: Mutex::new(std::collections::HashSet::new()),
             registered_partitions: AtomicUsize::new(0),
-            source_baseline_bytes: AtomicUsize::new(0),
-            minimum_input_capture: AtomicUsize::new(0),
             active_consumers: AtomicUsize::new(0),
             active_partition_queues: AtomicUsize::new(0),
-            native_queue_bytes: AtomicUsize::new(0),
-            completion,
-        })
+        }
     }
 
     /// Await the dispatcher and native teardown after all task flags are set.
@@ -526,88 +472,27 @@ impl IngestionRuntime {
         )
     }
 
-    pub fn budget(&self) -> Budget {
-        self.budget.clone()
-    }
-
-    /// Report retained backing and the bounded runtime components.
+    /// Register `config.table_name`'s consumer on the shared pool. The caller
+    /// reserves its partitions' figure before they start.
     ///
     /// # Errors
-    /// The shared ledger could not be read without blocking.
-    pub fn diagnostics(&self) -> Result<String> {
-        let sample = self.budget.try_component_snapshot()?;
-        let snapshot = sample.group;
-        let components = sample.components;
-        Ok(format!(
-            "Ingestion cap={} used={} peak={} registry={} source_baseline={} completion={} minimum_input_capture={} partition_slots={} consumers={} partition_queues={} native_queue_allowance={} native_queue_admitted={} per_queue_kib={} processing_lanes=1 components={components:?}; native decoding, storage/sealing, PK/validity and runtime control metadata are unmanaged",
-            self.budget.limit(),
-            snapshot.used,
-            snapshot.peak,
-            self.baseline_bytes()?,
-            self.source_baseline_bytes.load(Ordering::Acquire),
-            self.completion.as_slice().len(),
-            self.minimum_input_capture.load(Ordering::Acquire),
+    /// The table's byte limit cannot be expressed in `usize`.
+    pub fn reserve_table(&self, config: &IngestionConfig) -> Result<IngestMemoryReservation> {
+        IngestMemoryReservation::register(&self.memory_pool, config)
+    }
+
+    /// Report the partition counts and the pool the tables reserve from.
+    pub fn diagnostics(&self) -> String {
+        let limit = super::reservation::format_memory_limit(&self.memory_pool.memory_limit());
+        format!(
+            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} per_queue_kib={} processing_lanes=1; native decoding, storage/sealing, PK/validity and runtime control metadata are unaccounted",
+            limit,
+            self.memory_pool.reserved(),
             self.registered_partitions.load(Ordering::Acquire),
             self.active_consumers.load(Ordering::Acquire),
             self.active_partition_queues.load(Ordering::Acquire),
-            native_queue_allowance(self.budget.limit()),
-            self.native_queue_bytes.load(Ordering::Acquire),
             NATIVE_QUEUE_KIB,
-        ))
-    }
-
-    fn baseline_bytes(&self) -> Result<usize> {
-        Ok(self
-            .baseline
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion baseline poisoned: {e}"))?
-            .bytes())
-    }
-
-    /// Whether `partitions` more partitions of a table with this schema fit the
-    /// ingestion budget, beside everything already registered.
-    ///
-    /// # Errors
-    /// The registered partitions, source baselines and completion workspace no longer
-    /// fit the budget.
-    pub fn check_registration(
-        &self,
-        partitions: usize,
-        source_baseline_bytes: usize,
-        minimum_input_capture: usize,
-    ) -> Result<()> {
-        let registered = self.registered_partitions.load(Ordering::Acquire);
-        let directory = registered
-            .checked_add(partitions)
-            .and_then(|total| total.checked_mul(partition_entry_bytes()))
-            .context("ingestion registry size overflow")?;
-        let required = directory
-            .checked_add(self.source_baseline_bytes.load(Ordering::Acquire))
-            .and_then(|bytes| bytes.checked_add(source_baseline_bytes))
-            .and_then(|bytes| bytes.checked_add(self.completion.as_slice().len()))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    self.minimum_input_capture
-                        .load(Ordering::Acquire)
-                        .max(minimum_input_capture),
-                )
-            })
-            .context("ingestion registration requirement overflow")?;
-        anyhow::ensure!(
-            required <= self.budget.limit(),
-            "ingestion source cannot fit: registered_partitions={registered} adding={partitions} required={required} cap={}",
-            self.budget.limit()
-        );
-        let queues = partitions
-            .checked_mul(NATIVE_QUEUE_KIB * 1024)
-            .and_then(|bytes| bytes.checked_add(self.native_queue_bytes.load(Ordering::Acquire)))
-            .context("native queue requirement overflow")?;
-        anyhow::ensure!(
-            queues <= native_queue_allowance(self.budget.limit()),
-            "ingestion source cannot fit: native partition queues need {queues} bytes of the {} byte allowance (registered_partitions={registered} adding={partitions})",
-            native_queue_allowance(self.budget.limit())
-        );
-        Ok(())
+        )
     }
 
     /// Serialize one table's registration of partitions and their activation.
@@ -620,47 +505,14 @@ impl IngestionRuntime {
             .map_err(|e| anyhow::anyhow!("ingestion registration lock poisoned: {e}"))
     }
 
-    /// Admit one more partition: its directory slot and the source baseline its
-    /// mutable segment holds. Returns the registry bytes held after admission
-    /// and the source baseline this partition added.
-    fn admit_partition(&self, ctx: &LoopContext) -> Result<(usize, usize)> {
-        let source_baseline =
-            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
-        let minimum_capture =
-            crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
-                &ctx.schema,
-            )?;
-        let mut baseline = self
-            .baseline
-            .lock()
-            .map_err(|e| anyhow::anyhow!("ingestion baseline poisoned: {e}"))?;
-        baseline.try_grow(partition_entry_bytes())?;
-        self.minimum_input_capture
-            .fetch_max(minimum_capture, Ordering::AcqRel);
+    /// Count one more registered partition.
+    fn admit_partition(&self) {
         self.registered_partitions.fetch_add(1, Ordering::AcqRel);
-        self.native_queue_bytes
-            .fetch_add(NATIVE_QUEUE_KIB * 1024, Ordering::AcqRel);
-        self.source_baseline_bytes
-            .fetch_add(source_baseline, Ordering::AcqRel);
-        Ok((baseline.bytes(), source_baseline))
     }
 
-    /// Return the admission of one partition whose source was removed, exactly
-    /// as it was admitted.
+    /// Count one partition whose source was removed.
     fn release_partition(&self, ctx: &LoopContext) {
         self.registered_partitions.fetch_sub(1, Ordering::AcqRel);
-        self.native_queue_bytes
-            .fetch_sub(NATIVE_QUEUE_KIB * 1024, Ordering::AcqRel);
-        self.source_baseline_bytes
-            .fetch_sub(ctx.admitted_source_baseline, Ordering::AcqRel);
-        match self.baseline.lock() {
-            Ok(mut baseline) => {
-                if let Err(error) = baseline.shrink(partition_entry_bytes()) {
-                    tracing::warn!("ingestion registry accounting out of step: {error}");
-                }
-            }
-            Err(error) => tracing::warn!("ingestion baseline poisoned on release: {error}"),
-        }
         match self.assigned.lock() {
             Ok(mut assigned) => {
                 assigned.remove(&(ctx.config.table_name.clone(), ctx.partition));
@@ -669,7 +521,7 @@ impl IngestionRuntime {
         }
     }
 
-    fn register(&self, mut ctx: LoopContext) -> Result<()> {
+    fn register(&self, ctx: LoopContext) -> Result<()> {
         anyhow::ensure!(
             !self.closed.load(Ordering::Acquire),
             "ingestion runtime has shut down"
@@ -687,20 +539,7 @@ impl IngestionRuntime {
             !assigned.contains(&key),
             "duplicate source partition assignment"
         );
-        let baseline =
-            crate::ingestion::mutable_segment::MutableSegment::managed_baseline_bytes(&ctx.schema)?;
-        self.check_registration(
-            1,
-            baseline,
-            crate::ingestion::mutable_segment::MutableSegment::minimum_managed_input_capture(
-                &ctx.schema,
-            )?,
-        )?;
-        let (baseline, source_baseline) = self.admit_partition(&ctx)?;
-        ctx.admitted_source_baseline = source_baseline;
-        ctx.fixed_bytes_at_admission = baseline
-            + self.source_baseline_bytes.load(Ordering::Acquire)
-            + self.completion.as_slice().len();
+        self.admit_partition();
         assigned.insert(key);
         drop(assigned);
         pending.push(ctx);
@@ -811,11 +650,9 @@ impl IngestionRuntime {
             consumer_count = group.consumers.len(),
             partition_queue_count = group.queues.len(),
             per_queue_kib = NATIVE_QUEUE_KIB,
-            baseline = self.baseline_bytes()?,
-            completion = self.completion.as_slice().len(),
             processing_lanes = 1,
             persistence_lanes = 1,
-            "ingestion sources activated; native broker/in-flight/decompression and decoder scratch remain unmanaged"
+            "ingestion sources activated; native broker/in-flight/decompression and decoder scratch remain unaccounted"
         );
         if running {
             self.incoming
@@ -1004,18 +841,6 @@ fn stop_table(contexts: &[LoopContext], stopped: &mut [bool], table: &str) {
     }
 }
 
-fn capacity_error(error: &anyhow::Error) -> Option<crate::memory_budget::CapacityError> {
-    error
-        .downcast_ref::<crate::memory_budget::CapacityError>()
-        .copied()
-        .or_else(
-            || match error.downcast_ref::<crate::memory_budget::AllocationError>() {
-                Some(crate::memory_budget::AllocationError::Capacity(capacity)) => Some(*capacity),
-                _ => None,
-            },
-        )
-}
-
 fn same_replay_source(a: &IngestionConfig, b: &IngestionConfig) -> bool {
     a.table_name == b.table_name
         && a.topic == b.topic
@@ -1036,18 +861,6 @@ pub struct IngestionTask {
     stats: Arc<IngestionStats>,
     completed: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
-}
-
-/// What a failed admission asks the partition to do next.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AdmissionOutcome {
-    /// Retry the same in-memory record now.
-    Retry,
-    /// Return to the dispatcher (the record is rewound) so aborted contexts can
-    /// be retired and their reservations released.
-    Defer,
-    /// This partition or table is stopped; do not retry.
-    Stopped,
 }
 
 impl IngestionTask {
@@ -1076,11 +889,11 @@ impl IngestionTask {
         transforms: Option<Vec<TransformConfig>>,
         shared_upsert_manager: Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>,
         health_registry: HealthRegistry,
-        memory_pressure: Arc<AtomicU8>,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
         iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
         shutdown: &Arc<AtomicBool>,
         runtime: &Arc<IngestionRuntime>,
+        reservation: Arc<std::sync::Mutex<Option<IngestMemoryReservation>>>,
     ) -> Result<Self> {
         // Retain the generation selected when this task was created. A queued
         // seal cannot adopt a later DROP/recreate generation at publication.
@@ -1120,17 +933,12 @@ impl IngestionTask {
             #[cfg(test)]
             persistence_barrier: Mutex::new(None),
             #[cfg(test)]
-            emergency_barrier: Mutex::new(None),
-            #[cfg(test)]
-            admission_barrier: Mutex::new(None),
-            #[cfg(test)]
             fail_point: AtomicU8::new(0),
             manual_flush_requested: Arc::clone(&manual_flush_requested),
             shutdown: Arc::clone(&shutdown),
             completed: Arc::clone(&completed),
             abort: Arc::clone(&abort),
-            fixed_bytes_at_admission: 0,
-            admitted_source_baseline: 0,
+            seal_hold: AtomicBool::new(false),
             consumer_slot: 0,
             stats: Arc::clone(&stats),
             config,
@@ -1145,9 +953,9 @@ impl IngestionTask {
             transforms,
             upsert_manager: shared_upsert_manager,
             health_registry,
-            memory_pressure,
             bitmap_registry,
             iceberg_sink,
+            _reservation: reservation,
         };
 
         runtime.register(ctx)?;
@@ -1405,55 +1213,33 @@ impl IngestionTask {
             Self::process_delivered_record(
                 contexts,
                 index,
-                consumer,
                 stopped,
                 record.payload().unwrap_or_default(),
                 offset,
-            )
-            .await;
+            );
             drop(record);
-            if contexts
-                .iter()
-                .any(|other| other.abort.load(Ordering::Acquire))
-            {
-                // The record was rewound (or the partition stopped); stay
-                // paused and let the dispatcher retire the aborted table and
-                // release its reservations before serving this one again.
-                for (index, other) in contexts.iter().enumerate() {
-                    if other.abort.load(Ordering::Acquire) {
-                        stopped[index] = true;
-                    }
-                }
-                Self::pause(ctx, consumer, true);
-                return processed_data;
-            }
-            if stopped[index] {
+            if stopped[index] || ctx.abort.load(Ordering::Acquire) {
                 Self::pause(ctx, consumer, true);
                 continue;
             }
             Self::pause(ctx, consumer, false);
             match Self::flush_due(ctx) {
-                Ok(true) => {
-                    if let Err(error) = Self::try_flush_segment(ctx).await {
+                Ok(true) => match Self::try_flush_segment(ctx).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ctx.seal_hold.store(true, Ordering::Release);
+                        Self::pause(ctx, consumer, true);
+                    }
+                    Err(error) => {
                         Self::fail(ctx, "persistence_failed", &error);
                         stop_table(contexts, stopped, &ctx.config.table_name);
                     }
-                }
+                },
                 Ok(false) => {}
                 Err(error) => {
                     Self::fail(ctx, "internal", &error);
                     stop_table(contexts, stopped, &ctx.config.table_name);
                 }
-            }
-            if contexts.iter().any(|ctx| ctx.abort.load(Ordering::Acquire)) {
-                // Return to the dispatcher so it can retire aborted contexts
-                // and release their reservations before serving more input.
-                for (index, ctx) in contexts.iter().enumerate() {
-                    if ctx.abort.load(Ordering::Acquire) {
-                        stopped[index] = true;
-                    }
-                }
-                return processed_data;
             }
         }
         processed_data
@@ -1573,32 +1359,15 @@ impl IngestionTask {
         });
         if let Some(index) = index {
             if !stopped[index] {
-                let ctx = &contexts[index];
-                let offset = record.offset();
-                ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-                Self::update_health(ctx, |health| health.latest_offset = Some(offset));
-                Self::process_delivered_record(
+                Self::process_main_record(
                     contexts,
                     index,
                     consumer,
                     stopped,
                     record.payload().unwrap_or_default(),
-                    offset,
+                    record.offset(),
                 )
                 .await;
-                match Self::flush_due(ctx) {
-                    Ok(true) => {
-                        if let Err(error) = Self::try_flush_segment(ctx).await {
-                            Self::fail(ctx, "persistence_failed", &error);
-                            stop_table(contexts, stopped, &ctx.config.table_name);
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        Self::fail(ctx, "internal", &error);
-                        stop_table(contexts, stopped, &ctx.config.table_name);
-                    }
-                }
             }
         } else {
             for (index, queue) in queues.iter().enumerate() {
@@ -1618,6 +1387,41 @@ impl IngestionTask {
         Probe::Ready(())
     }
 
+    /// Ingest one record already taken from a consumer's main queue. A held
+    /// partition still ingests it (at most one over the limit) and then holds
+    /// again if its seal lock is busy.
+    async fn process_main_record(
+        contexts: &[LoopContext],
+        index: usize,
+        consumer: &StreamConsumer,
+        stopped: &mut [bool],
+        payload: &[u8],
+        offset: i64,
+    ) {
+        let ctx = &contexts[index];
+        ctx.stats.source_offset.store(offset, Ordering::Relaxed);
+        Self::update_health(ctx, |health| health.latest_offset = Some(offset));
+        Self::process_delivered_record(contexts, index, stopped, payload, offset);
+        match Self::flush_due(ctx) {
+            Ok(true) => match Self::try_flush_segment(ctx).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    ctx.seal_hold.store(true, Ordering::Release);
+                    Self::pause(ctx, consumer, true);
+                }
+                Err(error) => {
+                    Self::fail(ctx, "persistence_failed", &error);
+                    stop_table(contexts, stopped, &ctx.config.table_name);
+                }
+            },
+            Ok(false) => {}
+            Err(error) => {
+                Self::fail(ctx, "internal", &error);
+                stop_table(contexts, stopped, &ctx.config.table_name);
+            }
+        }
+    }
+
     async fn service_partition(
         contexts: &[LoopContext],
         index: usize,
@@ -1625,9 +1429,16 @@ impl IngestionTask {
         stopped: &mut [bool],
     ) -> bool {
         let ctx = &contexts[index];
+        let table = ctx.config.table_name.as_str();
+        if ctx.seal_hold.load(Ordering::Acquire)
+            && !ctx.shutdown.load(Ordering::Acquire)
+            && !ctx.abort.load(Ordering::Acquire)
+        {
+            return Self::service_held(contexts, index, consumer, stopped).await;
+        }
         if ctx.shutdown.load(Ordering::Acquire) {
             if !ctx.abort.load(Ordering::Acquire)
-                && let Err((failed, error)) = Self::drain_all(contexts).await
+                && let Err((failed, error)) = Self::drain_table(contexts, table).await
             {
                 Self::fail(&contexts[failed], "persistence_failed", &error);
                 stop_table(contexts, stopped, &contexts[failed].config.table_name);
@@ -1637,7 +1448,7 @@ impl IngestionTask {
         }
         let requested = ctx.manual_flush_requested.load(Ordering::Acquire);
         if requested > ctx.stats.manual_flush_completed.load(Ordering::Acquire) {
-            if let Err((failed, error)) = Self::drain_all(contexts).await {
+            if let Err((failed, error)) = Self::drain_table(contexts, table).await {
                 Self::fail(&contexts[failed], "persistence_failed", &error);
                 stop_table(contexts, stopped, &contexts[failed].config.table_name);
                 return false;
@@ -1646,38 +1457,22 @@ impl IngestionTask {
                 .manual_flush_completed
                 .store(requested, Ordering::Release);
         }
-        let emergency = super::memory_pressure::PressureLevel::from_u8(
-            ctx.memory_pressure.load(Ordering::Relaxed),
-        ) == super::memory_pressure::PressureLevel::Critical;
-        if emergency {
-            Self::pause(ctx, consumer, true);
-            Self::update_health(ctx, |h| "node_emergency".clone_into(&mut h.status));
-            match ctx.mutable_segment() {
-                Ok(segment) if segment.num_rows() > 0 => {
-                    if let Err(error) = Self::try_flush_segment(ctx).await {
-                        Self::fail(ctx, "persistence_failed", &error);
-                        stop_table(contexts, stopped, &ctx.config.table_name);
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    Self::fail(ctx, "internal", &error);
-                    stop_table(contexts, stopped, &ctx.config.table_name);
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            return false;
-        }
         Self::pause(ctx, consumer, false);
         // Time-triggered drain must not depend on another Kafka record.
         match Self::flush_due(ctx) {
-            Ok(true) => {
-                if let Err(error) = Self::try_flush_segment(ctx).await {
+            Ok(true) => match Self::try_flush_segment(ctx).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    ctx.seal_hold.store(true, Ordering::Release);
+                    Self::pause(ctx, consumer, true);
+                    return false;
+                }
+                Err(error) => {
                     Self::fail(ctx, "persistence_failed", &error);
                     stop_table(contexts, stopped, &ctx.config.table_name);
                     return false;
                 }
-            }
+            },
             Ok(false) => {}
             Err(error) => {
                 Self::fail(ctx, "internal", &error);
@@ -1688,313 +1483,92 @@ impl IngestionTask {
         true
     }
 
-    /// Whether returning now lets the dispatcher retire an aborted context while
-    /// this partition's record stays pending (and is rewound by the caller).
-    fn defer_to_retirement(contexts: &[LoopContext], index: usize, stopped: &[bool]) -> bool {
-        !stopped[index]
-            && !contexts[index].shutdown.load(Ordering::Acquire)
-            && !contexts[index].abort.load(Ordering::Acquire)
-            && contexts.iter().any(|ctx| ctx.abort.load(Ordering::Acquire))
-    }
-
-    /// Test-only: pause one delivered record before the emergency check so a
-    /// test can set Critical pressure and another table's abort before it.
-    #[cfg(test)]
-    async fn hold_before_emergency(ctx: &LoopContext) {
-        let barrier = ctx
-            .emergency_barrier
-            .lock()
-            .expect("emergency barrier poisoned")
-            .take();
-        if let Some(barrier) = barrier {
-            barrier.entered.notify_one();
-            barrier
-                .release
-                .acquire()
-                .await
-                .expect("emergency barrier closed")
-                .forget();
-        }
-    }
-
-    /// Test-only: pause one delivered record after the emergency check and
-    /// before admission so another table's DROP can abort mid-sweep.
-    #[cfg(test)]
-    async fn hold_before_admission(ctx: &LoopContext) {
-        let barrier = ctx
-            .admission_barrier
-            .lock()
-            .expect("admission barrier poisoned")
-            .take();
-        if let Some(barrier) = barrier {
-            barrier.entered.notify_one();
-            barrier
-                .release
-                .acquire()
-                .await
-                .expect("admission barrier closed")
-                .forget();
-        }
-    }
-
-    /// Rewind a deferred record so the next sweep re-reads it after aborted
-    /// contexts have been retired and their reservations released. A seek
-    /// failure fails the partition: its committed offset stays replayable
-    /// rather than dropping the delivered record and advancing past it.
-    fn rewind_record(
-        ctx: &LoopContext,
-        consumer: &StreamConsumer,
-        offset: i64,
-        stopped: &mut [bool],
-        index: usize,
-    ) {
-        // An aborted table is recreated from its committed position; it must
-        // not seek its own in-memory record.
-        if ctx.abort.load(Ordering::Acquire) {
-            stopped[index] = true;
-            return;
-        }
-        #[cfg(test)]
-        if let Err(error) = Self::inject_failure(ctx, 9) {
-            Self::fail(ctx, "rewind_failed", &error);
-            stopped[index] = true;
-            return;
-        }
-        let topic = ctx.config.topic.clone();
-        let partition = ctx.partition;
-        let seek = tokio::task::block_in_place(|| {
-            consumer.seek(
-                &topic,
-                partition,
-                Offset::Offset(offset),
-                Duration::from_secs(5),
-            )
-        });
-        if let Err(error) = seek {
-            let failure = anyhow::anyhow!(
-                "failed to rewind topic={topic} partition={partition} offset={offset}: {error}"
-            );
-            Self::fail(ctx, "rewind_failed", &failure);
-            stopped[index] = true;
-            return;
-        }
-        Self::pause(ctx, consumer, true);
-    }
-
-    async fn process_delivered_record(
-        contexts: &[LoopContext],
-        index: usize,
-        consumer: &StreamConsumer,
-        stopped: &mut [bool],
-        payload: &[u8],
-        offset: i64,
-    ) {
-        let ctx = &contexts[index];
-        loop {
-            // Test-only: pause here before the emergency check, so a test can
-            // enter it with Critical pressure and another table aborted.
-            #[cfg(test)]
-            Self::hold_before_emergency(ctx).await;
-            if !Self::wait_for_emergency_clear(contexts, index, consumer, stopped).await {
-                if Self::defer_to_retirement(contexts, index, stopped) {
-                    Self::rewind_record(ctx, consumer, offset, stopped, index);
-                }
-                break;
-            }
-            // Test-only: pause before admission, so a test can abort another
-            // table after this one passed the emergency check.
-            #[cfg(test)]
-            Self::hold_before_admission(ctx).await;
-            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                Self::process_record(ctx, payload, offset)
-            }));
-            match result {
-                Ok(Ok(())) => break,
-                Ok(Err(error)) => {
-                    if let Some(capacity) = capacity_error(&error) {
-                        match Self::handle_admission_failure(
-                            contexts, index, consumer, stopped, offset, &error, &capacity,
-                        )
-                        .await
-                        {
-                            // The record was not admitted; the loop retries it.
-                            AdmissionOutcome::Retry => {}
-                            AdmissionOutcome::Defer => {
-                                Self::rewind_record(ctx, consumer, offset, stopped, index);
-                                break;
-                            }
-                            AdmissionOutcome::Stopped => break,
-                        }
-                    } else {
-                        // Documented malformed-input skipping is separate
-                        // from managed-capacity failure.
-                        if error.downcast_ref::<MalformedInput>().is_some() {
-                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                            Self::update_health(ctx, |h| h.error = Some(format!("{error:#}")));
-                        } else {
-                            Self::fail(ctx, "publication_failed", &error);
-                            stopped[index] = true;
-                        }
-                        break;
-                    }
-                }
-                Err(_) => {
-                    Self::fail(
-                        ctx,
-                        "error",
-                        &anyhow::anyhow!("ingestion processing panic; offset remains replayable"),
-                    );
-                    stopped[index] = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    async fn wait_for_emergency_clear(
+    /// A partition waiting for a busy seal lock. It stays paused while the seal
+    /// is still due, and resumes as soon as the lock frees and its rows are
+    /// sealed (or no longer due).
+    async fn service_held(
         contexts: &[LoopContext],
         index: usize,
         consumer: &StreamConsumer,
         stopped: &mut [bool],
     ) -> bool {
         let ctx = &contexts[index];
-        loop {
-            if ctx.shutdown.load(Ordering::Acquire)
-                || ctx.abort.load(Ordering::Acquire)
-                || stopped[index]
-            {
-                return false;
+        match Self::flush_due(ctx) {
+            Ok(true) => match Self::try_flush_segment(ctx).await {
+                Ok(true) => {
+                    ctx.seal_hold.store(false, Ordering::Release);
+                    Self::pause(ctx, consumer, false);
+                    true
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    Self::fail(ctx, "persistence_failed", &error);
+                    stop_table(contexts, stopped, &ctx.config.table_name);
+                    false
+                }
+            },
+            Ok(false) => {
+                ctx.seal_hold.store(false, Ordering::Release);
+                Self::pause(ctx, consumer, false);
+                true
             }
-            if contexts
-                .iter()
-                .any(|other| other.abort.load(Ordering::Acquire))
-            {
-                // Let the dispatcher retire an aborted table so its memory is
-                // released; the caller rewinds this record for the next sweep.
-                return false;
+            Err(error) => {
+                Self::fail(ctx, "internal", &error);
+                stop_table(contexts, stopped, &ctx.config.table_name);
+                false
             }
-            if super::memory_pressure::PressureLevel::from_u8(
-                ctx.memory_pressure.load(Ordering::Relaxed),
-            ) != super::memory_pressure::PressureLevel::Critical
-            {
-                return true;
-            }
-            Self::pause(ctx, consumer, true);
-            Self::update_health(ctx, |health| {
-                "node_emergency".clone_into(&mut health.status);
-            });
-            if let Err((failed, error)) = Self::drain_all(contexts).await {
-                Self::fail(&contexts[failed], "persistence_failed", &error);
-                stop_table(contexts, stopped, &contexts[failed].config.table_name);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    async fn handle_admission_failure(
+    fn process_delivered_record(
         contexts: &[LoopContext],
         index: usize,
-        consumer: &StreamConsumer,
         stopped: &mut [bool],
+        payload: &[u8],
         offset: i64,
-        error: &anyhow::Error,
-        capacity: &crate::memory_budget::CapacityError,
-    ) -> AdmissionOutcome {
-        use crate::memory_budget::CapacityErrorKind;
+    ) {
         let ctx = &contexts[index];
-        if ctx.abort.load(Ordering::Acquire) {
-            stopped[index] = true;
-            return AdmissionOutcome::Stopped;
-        }
-        if capacity.kind == CapacityErrorKind::Contended {
-            Self::update_health(ctx, |h| "admission_contention".clone_into(&mut h.status));
-            tokio::task::yield_now().await;
-            return AdmissionOutcome::Retry;
-        }
-        if !matches!(
-            capacity.kind,
-            CapacityErrorKind::Saturated | CapacityErrorKind::Oversized
-        ) {
-            Self::fail(ctx, "error", error);
-            stopped[index] = true;
-            return AdmissionOutcome::Stopped;
-        }
-        ctx.stats.capacity_pauses.fetch_add(1, Ordering::Relaxed);
-        Self::pause(ctx, consumer, true);
-        Self::update_health(ctx, |h| "ingestion_capacity".clone_into(&mut h.status));
-        // Source input in another partition can consume this row's capacity;
-        // drain every reclaimable, non-aborted source serially before
-        // classifying an oversized record or a reader pin. An aborted table is
-        // not drainable work.
-        let mut any_rows = false;
-        for other in contexts {
-            if other.abort.load(Ordering::Acquire) || other.stats.flush_failed() {
-                continue;
-            }
-            match other.mutable_segment() {
-                Ok(segment) if segment.num_rows() > 0 => {
-                    any_rows = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    Self::fail(other, "internal", &error);
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            Self::process_record(ctx, payload, offset)
+        }));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                if error.downcast_ref::<RecordCannotFit>().is_some() {
+                    Self::fail(ctx, "record_cannot_fit", &error);
                     stopped[index] = true;
-                    return AdmissionOutcome::Stopped;
+                } else if error.downcast_ref::<MalformedInput>().is_some() {
+                    // Documented malformed-input skipping is not a task failure.
+                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    Self::update_health(ctx, |h| h.error = Some(format!("{error:#}")));
+                } else {
+                    Self::fail(ctx, "publication_failed", &error);
+                    stopped[index] = true;
                 }
             }
-        }
-        if any_rows {
-            if let Err((failed, seal_error)) = Self::drain_all(contexts).await {
-                Self::fail(&contexts[failed], "persistence_failed", &seal_error);
-                stop_table(contexts, stopped, &contexts[failed].config.table_name);
+            Err(_) => {
+                Self::fail(
+                    ctx,
+                    "error",
+                    &anyhow::anyhow!("ingestion processing panic; offset remains replayable"),
+                );
                 stopped[index] = true;
-                return AdmissionOutcome::Stopped;
-            }
-            if capacity.kind != CapacityErrorKind::Oversized {
-                // Capacity was released; retry the record now. An oversized
-                // record still cannot fit and is failed below, after the
-                // partition's earlier admitted rows were sealed.
-                return AdmissionOutcome::Retry;
             }
         }
-        if stopped[index] {
-            return AdmissionOutcome::Stopped;
-        }
-        if capacity.kind == CapacityErrorKind::Oversized {
-            let failure = anyhow::anyhow!(
-                "record cannot fit topic={} partition={} offset={} required={} cap={}: {error:#}",
-                ctx.config.topic,
-                ctx.partition,
-                offset,
-                capacity.requested,
-                capacity.limit
-            );
-            Self::fail(ctx, "record_cannot_fit", &failure);
-            stopped[index] = true;
-            return AdmissionOutcome::Stopped;
-        }
-        if contexts
-            .iter()
-            .any(|other| other.abort.load(Ordering::Acquire))
-        {
-            // Get back to the dispatcher so it retires the aborted table and
-            // releases its reservation. The caller rewinds this record.
-            return AdmissionOutcome::Defer;
-        }
-        // Nothing can be drained: a reader still holds the capacity.
-        Self::update_health(ctx, |h| "reader_pinned".clone_into(&mut h.status));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        AdmissionOutcome::Retry
     }
 
-    /// Persist live winners before reclaiming an entirely invalidated source.
-    /// The node processing lane is stopped throughout this durability boundary.
-    async fn drain_all(
+    /// Persist the admitted rows of every partition of one table, and only that
+    /// table: a stop or manual flush of one table never seals another table's
+    /// mutable segment.
+    async fn drain_table(
         contexts: &[LoopContext],
+        table: &str,
     ) -> std::result::Result<(), (usize, anyhow::Error)> {
         for (index, ctx) in contexts.iter().enumerate() {
-            if ctx.stats.flush_failed() || ctx.abort.load(Ordering::Acquire) {
+            if ctx.config.table_name != table
+                || ctx.stats.flush_failed()
+                || ctx.abort.load(Ordering::Acquire)
+            {
                 continue;
             }
             let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
@@ -2007,7 +1581,10 @@ impl IngestionTask {
             }
         }
         for (index, ctx) in contexts.iter().enumerate() {
-            if ctx.stats.flush_failed() || ctx.abort.load(Ordering::Acquire) {
+            if ctx.config.table_name != table
+                || ctx.stats.flush_failed()
+                || ctx.abort.load(Ordering::Acquire)
+            {
                 continue;
             }
             let segment = ctx.mutable_segment().map_err(|error| (index, error))?;
@@ -2050,10 +1627,7 @@ impl IngestionTask {
                     .config
                     .max_segment_duration
                     .is_some_and(|d| segment.created_at().elapsed() >= d)
-                || ctx
-                    .config
-                    .max_segment_bytes
-                    .is_some_and(|max| segment.estimated_bytes() >= max)))
+                || segment.estimated_bytes() >= ctx.config.max_segment_bytes))
     }
 
     #[cfg(test)]
@@ -2083,19 +1657,19 @@ impl IngestionTask {
             )
             .map_err(MalformedInput)?;
         let segment = ctx.mutable_segment()?;
-        let required = segment
-            .required_append_peak(&batch)?
-            .checked_add(ctx.fixed_bytes_at_admission)
-            .context("record input/capture/startup peak overflow")?;
-        if let Some(budget) = segment.ingestion_budget()?
-            && required > budget.limit()
-        {
-            return Err(crate::memory_budget::CapacityError {
-                kind: crate::memory_budget::CapacityErrorKind::Oversized,
-                group: crate::memory_budget::Group::Ingestion,
-                requested: required,
-                used: budget.try_snapshot()?.used,
-                limit: budget.limit(),
+        let required: u64 = batch
+            .columns()
+            .iter()
+            .map(|column| column.get_array_memory_size() as u64)
+            .sum();
+        if required > ctx.config.max_segment_bytes {
+            return Err(RecordCannotFit {
+                table: ctx.config.table_name.clone(),
+                topic: ctx.config.topic.clone(),
+                partition: ctx.partition,
+                offset,
+                required,
+                limit: ctx.config.max_segment_bytes,
             }
             .into());
         }
@@ -2184,7 +1758,7 @@ impl IngestionTask {
         // successor and the captured segment stays queryable for older
         // snapshots. On a flush failure the same rows remain live for the retry.
         let (frozen, latest_offset) = segment
-            .freeze_capture()
+            .freeze_capture_encoded()
             .context("failed to capture mutable segment for flush")?;
 
         if frozen.is_empty() {
@@ -2542,7 +2116,6 @@ mod tests {
         let worst_case = number("queued.max.messages.kbytes") * 1000
             + (number("queued.min.messages") + response_messages) * NATIVE_MESSAGE_OVERHEAD_BYTES
             + 2 * number("fetch.max.bytes");
-        assert_eq!(worst_case, native_queue_worst_case_bytes());
         assert!(
             worst_case <= NATIVE_QUEUE_KIB * 1024,
             "queue worst case {worst_case} B exceeds the admitted {NATIVE_QUEUE_KIB} KiB"
@@ -2672,7 +2245,7 @@ mod tests {
         assert!(stats.flush_failed());
     }
 
-    // -- legacy unmanaged mutable compatibility --
+    // -- mutable segment compatibility --
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
 
@@ -2698,7 +2271,7 @@ mod tests {
     }
 
     #[test]
-    fn pressure_flush_reduces_memory_to_zero() {
+    fn freeze_resets_estimated_bytes_and_rows() {
         let schema = test_schema();
         let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
 
@@ -2714,8 +2287,7 @@ mod tests {
         let bytes_after = seg.estimated_bytes();
         assert_eq!(
             bytes_after, 0,
-            "estimated_bytes must drop to zero after freeze — \
-             this is what makes memory pressure flush effective"
+            "estimated_bytes must drop to zero after freeze"
         );
         assert_eq!(seg.num_rows(), 0, "row count should reset after freeze");
     }

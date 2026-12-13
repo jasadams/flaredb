@@ -31,6 +31,14 @@ use datafusion::arrow::datatypes::Int32Type;
 /// Sentinel dict ID marking a null row in the forward index.
 const NULL_ID: i32 = -1;
 
+/// Allocator bytes for one shared string value: the `Arc` header, the bytes and
+/// terminator, rounded up to the allocator's 16-byte granularity.
+const fn string_allocation_bytes(len: usize) -> usize {
+    // Arc header, bytes and terminator, allocator metadata, rounded to 16 B.
+    let raw = std::mem::size_of::<usize>() * 2 + len + 1 + 16;
+    raw.div_ceil(16) * 16
+}
+
 /// Monotonic value→id interner for a single string column. IDs are assigned in
 /// first-seen order and never change for the life of the segment (mirrors
 /// Pinot's `BaseOnHeapMutableDictionary`).
@@ -38,6 +46,13 @@ const NULL_ID: i32 = -1;
 pub(crate) struct MutableDictionary {
     value_to_id: HashMap<Arc<str>, i32>,
     id_to_value: Vec<Arc<str>>,
+    /// Rounded allocator bytes of the distinct string allocations.
+    value_bytes: usize,
+    /// The hash map's bucket array at its current capacity, including the
+    /// control byte per slot.
+    map_bytes: usize,
+    /// The value vector's slots at its current capacity.
+    vec_bytes: usize,
 }
 
 impl MutableDictionary {
@@ -50,8 +65,12 @@ impl MutableDictionary {
         let id = i32::try_from(self.id_to_value.len())
             .context("string column cardinality exceeds i32::MAX")?;
         let shared: Arc<str> = Arc::from(value);
+        self.value_bytes += string_allocation_bytes(value.len());
         self.id_to_value.push(Arc::clone(&shared));
+        self.vec_bytes = self.id_to_value.capacity() * std::mem::size_of::<Arc<str>>();
         self.value_to_id.insert(shared, id);
+        // `HashMap::capacity` is slots, and every slot carries one control byte.
+        self.map_bytes = self.value_to_id.capacity() * (std::mem::size_of::<(Arc<str>, i32)>() + 1);
         Ok(id)
     }
 
@@ -61,12 +80,10 @@ impl MutableDictionary {
         StringArray::from_iter_values(self.id_to_value.iter().map(|s| &**s))
     }
 
-    /// Approximate heap size: the value bytes plus per-entry map/vec overhead.
-    fn memory_bytes(&self) -> usize {
-        let value_bytes: usize = self.id_to_value.iter().map(|s| s.len()).sum();
-        // Each distinct value is held once (Arc<str>) and referenced from both
-        // the map and the vec; ~24 bytes/entry of pointer + hash bookkeeping.
-        value_bytes + self.id_to_value.len() * 24
+    /// Real heap size of the values, map buckets and vector slots, maintained
+    /// on each new distinct value so reporting it is O(1).
+    const fn memory_bytes(&self) -> usize {
+        self.value_bytes + self.map_bytes + self.vec_bytes
     }
 }
 
@@ -78,7 +95,6 @@ impl MutableDictionary {
 /// tail (`active_keys`) holds rows since the last freeze.
 #[derive(Debug, Default)]
 pub(crate) struct DictColumn {
-    managed: Option<super::managed_dictionary::ManagedDictionary>,
     dict: MutableDictionary,
     /// Frozen key chunks, each produced by [`Self::freeze_active`].
     frozen_keys: Vec<Arc<Int32Array>>,
@@ -89,83 +105,8 @@ pub(crate) struct DictColumn {
 }
 
 impl DictColumn {
-    pub(crate) fn truncate_managed(&mut self, rows: usize) {
-        self.managed
-            .as_mut()
-            .expect("managed dictionary")
-            .truncate(rows);
-    }
-    pub(crate) fn managed_value_view(&self, value: &str) -> bytes::Bytes {
-        self.managed
-            .as_ref()
-            .expect("managed dictionary")
-            .value_view(value)
-    }
-    pub(crate) fn managed_value_at(&self, row: usize) -> Option<&str> {
-        self.managed
-            .as_ref()
-            .expect("managed dictionary")
-            .value_at(row)
-    }
-    pub(crate) fn managed(budget: crate::memory_budget::Budget) -> Self {
-        Self {
-            managed: Some(super::managed_dictionary::ManagedDictionary::new(budget)),
-            ..Self::default()
-        }
-    }
-    pub(crate) fn prepare_managed(
-        &self,
-        arr: &StringArray,
-    ) -> Result<super::managed_dictionary::PreparedDictionary> {
-        self.managed
-            .as_ref()
-            .context("managed dictionary required")?
-            .prepare(arr)
-    }
-    pub(crate) fn commit_managed_values(
-        &mut self,
-        prepared: &mut super::managed_dictionary::PreparedDictionary,
-    ) {
-        self.managed
-            .as_mut()
-            .expect("managed dictionary")
-            .commit_values(prepared);
-    }
-    pub(crate) fn append_managed_window(
-        &mut self,
-        arr: &StringArray,
-        start: usize,
-        len: usize,
-        prepared: &mut super::managed_dictionary::PreparedDictionary,
-    ) {
-        self.managed
-            .as_mut()
-            .expect("managed dictionary")
-            .append_window(arr, start, len, prepared);
-    }
-    pub(crate) fn freeze_managed(&mut self) -> Result<()> {
-        self.managed
-            .as_mut()
-            .context("managed dictionary required")?
-            .freeze()
-    }
-    pub(crate) fn try_keys_slice(&self, start: usize, len: usize) -> Result<Arc<Int32Array>> {
-        self.managed.as_ref().map_or_else(
-            || Ok(self.keys_slice(start, len)),
-            |managed| managed.keys_slice(start, len),
-        )
-    }
     pub(crate) fn lookup_id(&self, value: &str) -> Option<i32> {
-        self.managed.as_ref().map_or_else(
-            || self.dict.value_to_id.get(value).copied(),
-            |managed| managed.lookup_id(value),
-        )
-    }
-    pub(crate) fn try_values_array(&self) -> Result<ArrayRef> {
-        self.managed.as_ref().map_or_else(
-            || Ok(self.values_array()),
-            super::managed_dictionary::ManagedDictionary::values_array,
-        )
+        self.dict.value_to_id.get(value).copied()
     }
 
     /// Append every row of an Arrow `StringArray` (nulls preserved), interning
@@ -186,10 +127,6 @@ impl DictColumn {
     /// Reset to empty (used when the segment is frozen/flushed).
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
-        if let Some(managed) = self.managed.as_mut() {
-            managed.clear();
-            return;
-        }
         self.dict = MutableDictionary::default();
         self.frozen_keys.clear();
         self.frozen_row_count = 0;
@@ -305,9 +242,6 @@ impl DictColumn {
     /// allocating an intermediate array — O(rows) time, O(1) extra memory
     /// (beyond the bitmap itself).
     pub(crate) fn matching_row_ids(&self, target_id: i32) -> roaring::RoaringBitmap {
-        if let Some(managed) = self.managed.as_ref() {
-            return managed.matching_row_ids(target_id);
-        }
         let mut bitmap = roaring::RoaringBitmap::new();
         let mut row_offset = 0u32;
 
@@ -331,17 +265,14 @@ impl DictColumn {
         bitmap
     }
 
-    /// Approximate in-memory size: frozen chunks + active keys + dictionary.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        if let Some(managed) = self.managed.as_ref() {
-            return managed.memory_bytes();
-        }
-        let frozen: usize = self
-            .frozen_keys
-            .iter()
-            .map(|c| c.get_array_memory_size())
-            .sum();
-        frozen + self.active_keys.capacity() * std::mem::size_of::<i32>() + self.dict.memory_bytes()
+    /// In-memory size: frozen key chunks, the active key vector at its current
+    /// capacity, and the dictionary.
+    pub(crate) const fn memory_bytes(&self) -> usize {
+        let frozen =
+            self.frozen_row_count * std::mem::size_of::<i32>() + self.frozen_row_count.div_ceil(8);
+        let active = self.active_keys.capacity() * std::mem::size_of::<i32>()
+            + self.active_keys.len().div_ceil(8);
+        frozen + active + self.dict.memory_bytes()
     }
 
     /// Arrow `StringArray` of the full dictionary values, ordered by ID.
@@ -360,7 +291,7 @@ impl DictColumn {
         len: usize,
         values: &ArrayRef,
     ) -> Result<DictionaryArray<Int32Type>> {
-        let keys_arc = self.try_keys_slice(start, len)?;
+        let keys_arc = self.keys_slice(start, len);
         // Clone is O(1) — Arrow arrays share underlying `Arc<Buffer>`s.
         let keys = (*keys_arc).clone();
         DictionaryArray::try_new(keys, Arc::clone(values))
@@ -392,6 +323,25 @@ mod tests {
         (0..arr.len())
             .map(|i| (!arr.is_null(i)).then(|| arr.value(i).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn dictionary_memory_is_its_real_allocations_and_capacities() {
+        let mut dict = MutableDictionary::default();
+        for index in 0..1_000 {
+            dict.intern(&format!("value-{index:06}")).unwrap();
+        }
+        let strings: usize = (0..1_000)
+            .map(|index| super::string_allocation_bytes(format!("value-{index:06}").len()))
+            .sum();
+        let map = dict.value_to_id.capacity() * (std::mem::size_of::<(Arc<str>, i32)>() + 1);
+        let vec = dict.id_to_value.capacity() * std::mem::size_of::<Arc<str>>();
+        assert_eq!(dict.memory_bytes(), strings + map + vec);
+        assert!(
+            dict.memory_bytes() / 1_000 >= 64,
+            "a distinct value must carry its string, map slot and vector slot: {} B",
+            dict.memory_bytes() / 1_000
+        );
     }
 
     #[test]

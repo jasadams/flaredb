@@ -63,9 +63,13 @@ struct IngestionConfigDef {
     max_rows_per_segment: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_segment_duration_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_segment_bytes: Option<u64>,
+    #[serde(default = "default_max_segment_bytes")]
+    max_segment_bytes: u64,
     format: String,
+}
+
+const fn default_max_segment_bytes() -> u64 {
+    crate::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES
 }
 
 impl IngestionConfigDef {
@@ -212,7 +216,7 @@ mod tests {
         );
         ingestion.max_rows_per_segment = 1234;
         ingestion.max_segment_duration = Some(std::time::Duration::from_millis(15_500));
-        ingestion.max_segment_bytes = Some(1_500_000);
+        ingestion.max_segment_bytes = 1_500_000;
         TableSettings {
             star_tree: Some(
                 serde_json::from_value(serde_json::json!({
@@ -266,7 +270,7 @@ mod tests {
             ingestion.max_segment_duration,
             Some(std::time::Duration::from_millis(15_500))
         );
-        assert_eq!(ingestion.max_segment_bytes, Some(1_500_000));
+        assert_eq!(ingestion.max_segment_bytes, 1_500_000);
     }
 
     #[test]

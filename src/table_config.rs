@@ -34,7 +34,7 @@ pub struct IngestionSource {
     #[serde(default)]
     pub max_segment_duration_secs: Option<u64>,
     /// Maximum segment size in bytes before triggering a flush.
-    /// `None` means byte-size–based flushing is disabled for this table.
+    /// Absent means the documented 128 MiB default.
     #[serde(default)]
     pub max_segment_bytes: Option<u64>,
 }

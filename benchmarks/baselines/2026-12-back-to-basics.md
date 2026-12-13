@@ -209,6 +209,24 @@ jq '.ingestionConfig.maxRowsPerSegment=126900'  $WORK/tables/profiles.json > $WO
 jq '.ingestionConfig.maxRowsPerSegment=31600'   $WORK/tables/sessions.json > $WORK/t && mv $WORK/t $WORK/tables/sessions.json
 ```
 
+These row settings are shared by the baseline and the candidate. The baseline
+binary (`088a46e`) still measures segments by the old inflated input-batch sum,
+so do **not** give it a `maxSegmentBytes` – it would seal at ~42k rows. Only the
+candidate run (FLA-244+, after step 6) applies a byte limit, and with headroom
+above the row target so rows still govern:
+
+```bash
+# Candidate only: the real segment measure is ~512 B/row, so 1,425,000 rows is
+# ~730 MB. 1.1 GB gives 1.5x headroom, keeping the row limit in charge while
+# bounding a segment.
+jq '.ingestionConfig.maxSegmentBytes=1100000000' $WORK/tables/events.json > $WORK/t && mv $WORK/t $WORK/tables/events.json
+```
+
+Each topic has one partition. The candidate's fixed reservation is then
+`events` 2 x 1.1 GB = 2.2 GB, `profiles` and `sessions` 2 x 128 MiB each
+(0.5 GB) and three 256 KiB queues: about 2.7 GB of the recipe's
+`--memory-limit 18G`, leaving query and cache headroom.
+
 **6. Build FlareDB at the baseline commit and start it once.** Do not stop it between ingest and
 the two timing runs: stopping flushes the tail segments into extra sealed segments.
 

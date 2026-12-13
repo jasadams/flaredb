@@ -1660,6 +1660,8 @@ async fn write_batches_as_data_files(
             .context("derive arrow schema from table")?,
     );
     for batch in batches {
+        // One cast handles both the dictionary-encoded capture columns and the
+        // Iceberg timestamp/narrowing bridge.
         let aligned = crate::iceberg_schema::cast_batch_to_schema(batch, &table_arrow)
             .context("align batch to table schema")?;
         writer.write(aligned).await.context("write batch")?;

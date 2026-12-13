@@ -38,7 +38,7 @@ pub async fn handle_ingest(
         table_name.to_owned(),
         format!("rust-olap-{table_name}"),
     )
-    .with_table_overrides(None, None, None);
+    .with_table_overrides(None, None, None)?;
     config
         .validate()
         .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
@@ -209,7 +209,23 @@ pub async fn handle_stop(
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
 
-    active.stop().await?;
+    if let Err(stop_error) = active.stop().await {
+        // A failed stop still finishes the stop: the rows past the committed
+        // offset are discarded (Kafka replays them), the provider's mutable
+        // rows are cleared, and only then is the reservation released. The
+        // exception is a poisoned registry lock or a missing provider, where
+        // clearing fails; the release still runs because the dropped source
+        // would release anyway, and the error names both failures. The table
+        // can be ingested again.
+        let cleared = clear_stopped_table(table_name, repl_state);
+        active.source.release_memory();
+        return Err(match cleared {
+            Ok(()) => stop_error,
+            Err(error) => anyhow::anyhow!(
+                "stopping '{table_name}' failed ({stop_error:#}) and clearing its rows failed ({error:#})"
+            ),
+        });
+    }
 
     {
         let mut registry = repl_state
@@ -251,6 +267,25 @@ pub async fn handle_stop(
     Ok(())
 }
 
+/// Finish a stop whose tasks failed to persist: release the table's mutable
+/// segment registration and rows. The caller releases the reservation after this
+/// succeeds, so unsealed memory is accounted until it is actually gone.
+fn clear_stopped_table(table_name: &str, repl_state: &ReplState) -> Result<()> {
+    {
+        let mut registry = repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?;
+        registry.remove(table_name);
+    }
+    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+    )
+    .context("published ingestion provider missing while finishing a failed stop")?;
+    provider.clear_mutable(table_name)
+}
+
 pub async fn handle_flush(
     table_name: &str,
     _data_dir: &Path,
@@ -270,10 +305,7 @@ pub async fn handle_flush(
 
 pub fn handle_status(repl_state: &ReplState) {
     if let Some(runtime) = repl_state.ingestion_runtime.as_ref() {
-        match runtime.diagnostics() {
-            Ok(diagnostics) => println!("  {diagnostics}"),
-            Err(error) => eprintln!("Ingestion ledger temporarily unavailable: {error}"),
-        }
+        println!("  {}", runtime.diagnostics());
     }
 
     if repl_state.active_ingestions.is_empty() {
@@ -331,10 +363,9 @@ pub fn handle_status(repl_state: &ReplState) {
         println!("    mutable segments: {seg_rows} rows ({seg_age_secs:.1}s old)");
         for task in &tasks {
             println!(
-                "    source offset: {}  durable offset: {}  capacity pauses: {}",
+                "    source offset: {}  durable offset: {}",
                 task.stats().source_offset(),
-                task.stats().durable_offset(),
-                task.stats().capacity_pauses()
+                task.stats().durable_offset()
             );
         }
     }

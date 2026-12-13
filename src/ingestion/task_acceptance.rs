@@ -1,16 +1,13 @@
 //! Broker-backed acceptance drives the production pooled dispatcher and local
-//! seal APIs. Native compressed receive/decompression remains outside the ledger.
+//! seal APIs. Native compressed receive/decompression remains unaccounted.
 use super::*;
 
 #[path = "task_polling_acceptance.rs"]
 mod polling;
-use crate::memory_budget::{CapacityErrorKind, Group, MemoryBudgets};
-use crate::memory_config::{
-    DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
-    ValueSources, resolve_profile,
-};
+
 use crate::upsert::manager::SegmentRef;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::SessionContext;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
@@ -20,44 +17,6 @@ use std::sync::RwLock;
 use testcontainers::core::{ContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
-
-pub(super) fn budgets(cap: usize) -> MemoryBudgets {
-    budgets_with_query(cap, false)
-}
-
-fn budgets_with_query(cap: usize, query: bool) -> MemoryBudgets {
-    let profile = resolve_profile(&ResolveInput {
-        envelope: NodeEnvelope {
-            explicit: ValueSources::fixed(if query { cap * 2 } else { cap }),
-            ..NodeEnvelope::default()
-        },
-        headroom: ValueSources::fixed(0),
-        role: RuntimeRole::Writer,
-        registrations: [
-            Some(Registration {
-                group: Group::Ingestion,
-                state: RegistrationState::Managed {
-                    default: Some(DefaultCap::Fixed(cap)),
-                    minimum: 1,
-                },
-            }),
-            None,
-            None,
-            None,
-            query.then_some(Registration {
-                group: Group::Query,
-                state: RegistrationState::Managed {
-                    default: Some(DefaultCap::Fixed(cap)),
-                    minimum: 1,
-                },
-            }),
-            None,
-        ],
-        overrides: std::array::from_fn(|_| ValueSources::default()),
-    })
-    .unwrap();
-    MemoryBudgets::new(&profile)
-}
 
 pub(super) fn fixture_schema(derived: bool) -> Arc<Schema> {
     let mut fields = vec![
@@ -175,16 +134,19 @@ pub(super) fn pipeline(
     let segments: Vec<_> = partitions
         .iter()
         .map(|p| {
-            Arc::new(
-                MutableSegment::new_managed(
+            Arc::new(if upsert {
+                MutableSegment::new_with_upsert(
                     Arc::clone(&schema),
                     *p,
                     resume.map_or(0, |offset| offset + 1),
-                    runtime.budget(),
-                    upsert,
                 )
-                .unwrap(),
-            )
+            } else {
+                MutableSegment::new(
+                    Arc::clone(&schema),
+                    *p,
+                    resume.map_or(0, |offset| offset + 1),
+                )
+            })
         })
         .collect();
     let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(16));
@@ -207,6 +169,7 @@ pub(super) fn pipeline(
     provider.refresh_from_catalog(catalog, table).unwrap();
     let health = Arc::new(RwLock::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let reservation = Arc::new(std::sync::Mutex::new(None));
     let tasks = partitions
         .iter()
         .zip(&segments)
@@ -228,11 +191,11 @@ pub(super) fn pipeline(
                 transforms.clone(),
                 manager.as_ref().map(Arc::clone),
                 Arc::clone(&health),
-                Arc::new(AtomicU8::new(0)),
                 Arc::clone(&bitmaps),
                 Arc::clone(&sink),
                 &shutdown,
                 runtime,
+                Arc::clone(&reservation),
             )
             .unwrap()
         })
@@ -352,14 +315,7 @@ pub(super) async fn broker_fixture() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-    let budgets = budgets_with_query(64 * 1024 * 1024, true);
-    let query_saturated = budgets
-        .budget(Group::Query)
-        .unwrap()
-        .try_reserve(64 * 1024 * 1024)
-        .unwrap();
-    let runtime =
-        Arc::new(IngestionRuntime::new(budgets.budget(Group::Ingestion).unwrap()).unwrap());
+    let runtime = local_runtime(64 * 1024 * 1024);
     let mut a = pipeline(
         &runtime,
         &catalog,
@@ -512,12 +468,8 @@ pub(super) async fn broker_fixture() {
     }
     wait_until(|| a.tasks[1].stats().rows_ingested() == 5).await;
     assert!(
-        a.tasks[1].stats().capacity_pauses() > 0,
-        "actual consumer must pause under own-cap saturation"
-    );
-    assert!(
         a.tasks[1].stats().flushes() > 0,
-        "saturation must drain admitted source before retry"
+        "sealing must release the admitted source"
     );
     assert!(a.tasks[1].stats().durable_offset() >= 0);
     assert_eq!(old_child.len(), 1);
@@ -532,23 +484,6 @@ pub(super) async fn broker_fixture() {
     runtime.shutdown().await.unwrap();
     assert_eq!(runtime.active_consumers.load(Ordering::Acquire), 0);
     assert_eq!(runtime.active_partition_queues.load(Ordering::Acquire), 0);
-    let managed_peak = budgets.try_snapshot().unwrap().groups[Group::Ingestion.index()].peak;
-    let rss = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let process_memory: Vec<_> = rss
-        .lines()
-        .filter(|line| line.starts_with("VmHWM:") || line.starts_with("VmRSS:"))
-        .collect();
-    eprintln!(
-        "large/compressed broker fixture: managed_peak={managed_peak} cap={} process_memory={process_memory:?}; process RSS includes unmanaged native/decoder/storage/query workspace",
-        runtime.budget.limit()
-    );
-    assert!(
-        budgets.try_snapshot().unwrap().groups[Group::Ingestion.index()].peak <= 64 * 1024 * 1024
-    );
-    assert!(
-        budgets.try_snapshot().unwrap().groups[Group::Ingestion.index()].used > 0,
-        "reader-held backing refunded early"
-    );
     assert_eq!(committed_offset(&a.sink, "table_a", 0).await, Some(1999));
     assert_eq!(committed_offset(&a.sink, "table_a", 2).await, Some(1));
     assert_eq!(committed_offset(&b.sink, "table_b", 0).await, Some(1999));
@@ -564,10 +499,6 @@ pub(super) async fn broker_fixture() {
     drop(old_child);
     drop(runtime);
     drop((a, b, c));
-    drop(query_saturated);
-    reader_pin_cancel_restart(&producer, &catalog, dir.path(), &brokers, topic).await;
-    emergency_pause_drains_without_new_record(&producer, &catalog, dir.path(), &brokers, topic)
-        .await;
     immutable_oversize_broker_record_replays_at_larger_cap(
         &producer,
         &catalog,
@@ -583,7 +514,7 @@ pub(super) async fn broker_fixture() {
 }
 
 pub(super) fn local_runtime(cap: usize) -> Arc<IngestionRuntime> {
-    Arc::new(IngestionRuntime::new(budgets(cap).budget(Group::Ingestion).unwrap()).unwrap())
+    Arc::new(IngestionRuntime::new(Arc::new(GreedyMemoryPool::new(cap))))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -603,20 +534,21 @@ async fn permanent_oversize_preserves_offset_and_backing_then_smaller_record_sea
         false,
         false,
     );
-    let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_bytes = 512 * 1024;
     let ctx = &contexts[0];
-    let before = runtime.budget.try_snapshot().unwrap().used;
     let large = format!(
         "{{\"city\":\"{}\",\"country\":\"US\",\"population\":1}}",
         "L".repeat(1024 * 1024)
     );
     let error = IngestionTask::process_record(ctx, large.as_bytes(), 0).unwrap_err();
-    assert_eq!(
-        capacity_error(&error).unwrap().kind,
-        CapacityErrorKind::Oversized
+    assert!(
+        error.downcast_ref::<RecordCannotFit>().is_some(),
+        "{error:#}"
     );
+    assert!(format!("{error:#}").contains("record cannot fit"));
+    assert!(format!("{error:#}").contains("table=oversize"));
     assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
-    assert_eq!(runtime.budget.try_snapshot().unwrap().used, before);
     assert_eq!(ctx.stats.durable_offset(), -1);
     IngestionTask::process_record(ctx, br#"{"city":"small","country":"US","population":1}"#, 0)
         .unwrap();
@@ -778,92 +710,6 @@ async fn validity_publish_failure_restores_sealed_winner_and_bitmap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn successive_seals_charge_each_successor_on_its_first_append() {
-    use datafusion::arrow::array::{Int64Array, StringArray};
-
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-    let schema = fixture_schema(false);
-    let baseline = MutableSegment::managed_baseline_bytes(&schema).unwrap();
-    // One live managed segment plus room for data; a seal must not need a
-    // second baseline while the retired segment is still held by a reader.
-    let runtime = local_runtime(baseline + 4 * 1024 * 1024);
-    let mut pipeline = pipeline(
-        &runtime,
-        &catalog,
-        dir.path(),
-        "unused:9092",
-        "fixture",
-        "full-budget",
-        &[0],
-        None,
-        false,
-        false,
-    );
-    // The pipeline's construction list is not a reader; keep only the provider.
-    pipeline.segments.clear();
-    let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
-    let ctx = &contexts[0];
-    let budget = runtime.budget();
-    let limit = budget.limit();
-
-    for seal in 0..3_i64 {
-        // Fill the live segment until the budget refuses another batch.
-        let segment = ctx.mutable_segment().unwrap();
-        let mut offset = ctx.stats.durable_offset() + 1;
-        loop {
-            let rows = 64;
-            let city: Vec<&str> = (0..rows).map(|_| "Tokyo").collect();
-            let country: Vec<&str> = (0..rows).map(|_| "Japan").collect();
-            let population: Vec<i64> = (0..rows).map(|_| seal).collect();
-            let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(StringArray::from(city)),
-                    Arc::new(StringArray::from(country)),
-                    Arc::new(Int64Array::from(population)),
-                ],
-            )
-            .unwrap();
-            if segment.append(batch, offset).is_err() {
-                break;
-            }
-            offset += 64;
-        }
-        let used = budget.try_snapshot().unwrap().used;
-        assert!(
-            limit.saturating_sub(used) < baseline,
-            "round {seal} must fill the budget: used={used} limit={limit} baseline={baseline}"
-        );
-
-        drop(segment);
-        // A reader pins the retired segment across the seal, so the budget stays
-        // full when the successor is created.
-        let reader = pipeline.provider.snapshot().unwrap();
-        IngestionTask::flush_segment(ctx).await.unwrap();
-        let successor = ctx.mutable_segment().unwrap();
-        assert_eq!(successor.num_rows(), 0);
-        assert_eq!(successor.latest_offset(), ctx.stats.durable_offset() + 1);
-
-        // The deferred baseline is refused while the reader holds the retired
-        // segment: ordinary append backpressure, not a failed seal.
-        let record = format!(r#"{{"city":"post-seal-{seal}","country":"JP","population":1}}"#);
-        let error = IngestionTask::process_record(ctx, record.as_bytes(), offset).unwrap_err();
-        assert!(
-            capacity_error(&error).is_some(),
-            "round {seal}: a full budget must backpressure the first successor append, got {error:#}"
-        );
-        assert_eq!(successor.num_rows(), 0);
-
-        // Once the reader drops the retired segment the deferred baseline fits
-        // and the same append succeeds.
-        drop(reader);
-        IngestionTask::process_record(ctx, record.as_bytes(), offset).unwrap();
-        assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 1);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seal_successor_takes_its_created_at_at_seal_time() {
     use std::time::Duration;
 
@@ -961,9 +807,9 @@ async fn seal_publication_stage_failures_remain_replayable() {
 async fn partition_seal_preserves_other_partition_pk_and_restart_winner() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-    let runtime = Arc::new(
-        IngestionRuntime::new(budgets(4 * 1024 * 1024).budget(Group::Ingestion).unwrap()).unwrap(),
-    );
+    let runtime = Arc::new(IngestionRuntime::new(Arc::new(GreedyMemoryPool::new(
+        4 * 1024 * 1024,
+    ))));
     let _pipeline = pipeline(
         &runtime,
         &catalog,
@@ -1471,10 +1317,10 @@ async fn load_waits_for_a_flush_in_flight_and_wins_in_commit_order() {
     );
 }
 
-/// A time-due or emergency flush never waits for the table's seal lock: the
-/// processing lane serves every table of the node, so a `.load` holding the lock
-/// must not stop another table's admission. The flush stays due and runs once the
-/// load releases the lock.
+/// A time-due flush never waits for the table's seal lock: the processing lane
+/// serves every table of the node, so a `.load` holding the lock must not stop
+/// another table's admission. That partition holds (FLA-244 D3) and seals once
+/// the load releases the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
     let dir = tempfile::tempdir().unwrap();
@@ -1564,229 +1410,6 @@ async fn an_append_only_load_is_visible_through_the_live_provider() {
     assert_eq!(
         city_rows(&query, "SELECT * FROM events ORDER BY city").await,
         ["a,US,1", "b,US,2"]
-    );
-}
-
-async fn reader_pin_cancel_restart(
-    producer: &FutureProducer,
-    catalog: &Arc<RwLock<Catalog>>,
-    dir: &std::path::Path,
-    brokers: &str,
-    topic: &str,
-) {
-    let runtime = local_runtime(3 * 1024 * 1024);
-    let mut pinned = pipeline(
-        &runtime,
-        catalog,
-        dir,
-        brokers,
-        topic,
-        "pinned",
-        &[0],
-        Some(1999),
-        false,
-        false,
-    );
-    let flag = Arc::clone(&runtime.pending.lock().unwrap()[0].memory_pressure);
-    let health = Arc::clone(&runtime.pending.lock().unwrap()[0].health_registry);
-    runtime.start().unwrap();
-    let mut children = Vec::new();
-    for index in 0..2 {
-        let payload = format!(
-            "{{\"city\":\"{index}{}\",\"country\":\"US\",\"population\":1}}",
-            "P".repeat(600 * 1024)
-        );
-        producer
-            .send(
-                FutureRecord::to(topic)
-                    .partition(0)
-                    .key("pin")
-                    .payload(&payload),
-                Duration::from_secs(30),
-            )
-            .await
-            .unwrap();
-        wait_until(|| pinned.tasks[0].stats().rows_ingested() == index + 1).await;
-        children.push(
-            pinned.segments[0].snapshot_projected(None).unwrap()[0]
-                .column(0)
-                .clone(),
-        );
-        pinned.tasks[0].flush().await.unwrap();
-    }
-    let payload = format!(
-        "{{\"city\":\"pending{}\",\"country\":\"US\",\"population\":1}}",
-        "P".repeat(900 * 1024)
-    );
-    producer
-        .send(
-            FutureRecord::to(topic)
-                .partition(0)
-                .key("pending")
-                .payload(&payload),
-            Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    wait_until(|| pinned.tasks[0].stats().capacity_pauses() > 0).await;
-    assert_eq!(pinned.tasks[0].stats().rows_ingested(), 2);
-    assert_eq!(pinned.tasks[0].stats().source_offset(), 2002);
-    assert_eq!(pinned.tasks[0].stats().durable_offset(), 2001);
-    flag.store(
-        super::super::memory_pressure::PressureLevel::Critical as u8,
-        Ordering::Release,
-    );
-    wait_until(|| {
-        health
-            .read()
-            .unwrap()
-            .get("pinned:p0")
-            .is_some_and(|entry| entry.status == "node_emergency")
-    })
-    .await;
-    drop(children.pop());
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(pinned.tasks[0].stats().rows_ingested(), 2);
-    assert_eq!(pinned.tasks[0].stats().durable_offset(), 2001);
-    // Keep actual backing charged so clearing emergency returns to admission wait.
-    let held_backing = runtime.budget.try_allocate_mutable(600 * 1024).unwrap();
-    flag.store(0, Ordering::Release);
-    wait_until(|| {
-        health
-            .read()
-            .unwrap()
-            .get("pinned:p0")
-            .is_some_and(|entry| entry.status == "reader_pinned")
-    })
-    .await;
-    pinned.tasks[0].shutdown().await.unwrap();
-    runtime.shutdown().await.unwrap();
-    assert!(pinned.tasks[0].completed.load(Ordering::Acquire));
-    assert_eq!(
-        committed_offset(&pinned.sink, "pinned", 0).await,
-        Some(2001)
-    );
-    assert!(runtime.budget.try_snapshot().unwrap().used >= 1200 * 1024);
-    drop(children);
-    drop(held_backing);
-    drop(pinned);
-    drop(runtime);
-    let restart = local_runtime(4 * 1024 * 1024);
-    let mut recovered = pipeline(
-        &restart,
-        catalog,
-        dir,
-        brokers,
-        topic,
-        "pinned",
-        &[0],
-        Some(2001),
-        false,
-        false,
-    );
-    restart.start().unwrap();
-    wait_until(|| recovered.tasks[0].stats().rows_ingested() == 1).await;
-    recovered.tasks[0].shutdown().await.unwrap();
-    restart.shutdown().await.unwrap();
-    assert_eq!(
-        committed_offset(&recovered.sink, "pinned", 0).await,
-        Some(2002)
-    );
-}
-
-async fn emergency_pause_drains_without_new_record(
-    producer: &FutureProducer,
-    catalog: &Arc<RwLock<Catalog>>,
-    dir: &std::path::Path,
-    brokers: &str,
-    topic: &str,
-) {
-    let runtime = local_runtime(4 * 1024 * 1024);
-    let mut source = pipeline(
-        &runtime,
-        catalog,
-        dir,
-        brokers,
-        topic,
-        "emergency",
-        &[0],
-        Some(2002),
-        false,
-        false,
-    );
-    let (flag, health) = {
-        let pending = runtime.pending.lock().unwrap();
-        (
-            Arc::clone(&pending[0].memory_pressure),
-            Arc::clone(&pending[0].health_registry),
-        )
-    };
-    flag.store(
-        super::super::memory_pressure::PressureLevel::Critical as u8,
-        Ordering::Release,
-    );
-    runtime.start().unwrap();
-    let payload = r#"{"city":"emergency","country":"US","population":1}"#;
-    producer
-        .send(
-            FutureRecord::to(topic)
-                .partition(0)
-                .key("emergency")
-                .payload(payload),
-            Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    wait_until(|| {
-        health
-            .read()
-            .unwrap()
-            .get("emergency:p0")
-            .is_some_and(|entry| entry.status == "node_emergency")
-    })
-    .await;
-    assert_eq!(source.tasks[0].stats().rows_ingested(), 0);
-    flag.store(0, Ordering::Release);
-    wait_until(|| source.tasks[0].stats().rows_ingested() == 1).await;
-    flag.store(
-        super::super::memory_pressure::PressureLevel::Critical as u8,
-        Ordering::Release,
-    );
-    wait_until(|| source.tasks[0].stats().durable_offset() == 2003).await;
-    source.tasks[0].shutdown().await.unwrap();
-    runtime.shutdown().await.unwrap();
-    assert_eq!(source.tasks[0].stats().capacity_pauses(), 0);
-}
-
-#[test]
-fn startup_feasibility_and_queue_counts_use_checked_exact_terms() {
-    let budget = budgets(1024 * 1024).budget(Group::Ingestion).unwrap();
-    // The native queue allowance is min(64 MiB, cap / 4); each partition admits
-    // a fixed 256 KiB of it: 256 partitions at the default budget, 64 at the
-    // 64 MiB minimum.
-    assert_eq!(
-        native_queue_allowance(64 * 1024 * 1024) / (NATIVE_QUEUE_KIB * 1024),
-        64
-    );
-    assert_eq!(
-        native_queue_allowance(1024 * 1024 * 1024) / (NATIVE_QUEUE_KIB * 1024),
-        256
-    );
-    let runtime = IngestionRuntime::new(budget.clone()).unwrap();
-    assert_eq!(runtime.native_queue_counts(), (0, 0));
-    assert!(runtime.check_registration(1, 0, 1).is_ok());
-    assert!(runtime.check_registration(usize::MAX, 0, 1).is_err());
-    assert!(runtime.check_registration(1, 0, 64 * 1024 * 1024).is_err());
-    assert!(runtime.diagnostics().is_ok());
-    assert_eq!(
-        budget
-            .try_component_snapshot()
-            .unwrap()
-            .components
-            .iter()
-            .map(|component| component.used)
-            .sum::<usize>(),
-        budget.try_snapshot().unwrap().used
     );
 }
 
@@ -2032,11 +1655,6 @@ async fn shutdown_during_frozen_persistence(
     assert_eq!(runtime.native_queue_counts(), (1, 1));
     assert_eq!(stats.durable_offset(), 2006);
     assert_eq!(source.segments[0].num_rows(), 1);
-    let credit = runtime.budget.try_component_snapshot().unwrap();
-    assert!(
-        credit.components[crate::memory_budget::AllocationClass::FrozenInput as usize].used > 0
-    );
-    assert!(credit.group.used <= credit.group.limit);
     let child = source.segments[0].snapshot_projected(None).unwrap()[0]
         .column(0)
         .clone();
@@ -2054,23 +1672,15 @@ async fn shutdown_during_frozen_persistence(
     assert_eq!(stats.durable_offset(), 2007);
     assert_eq!(query_count(&session, "slowseal").await, 1);
     assert_eq!(child.len(), 1);
-    assert!(
-        runtime.budget.try_component_snapshot().unwrap().components
-            [crate::memory_budget::AllocationClass::RetiredInput as usize]
-            .used
-            >= 500 * 1024
-    );
     assert_eq!(
         committed_offset(&source.sink, "slowseal", 0).await,
         Some(2007)
     );
-    let budget = runtime.budget.clone();
     drop(child);
     drop(session);
     drop(task);
     drop(source);
     drop(runtime);
-    assert_eq!(budget.try_snapshot().unwrap().used, 0);
 }
 
 async fn query_count(session: &SessionContext, table: &str) -> i64 {
@@ -2136,96 +1746,20 @@ async fn sources_join_a_running_pool_and_release_their_admission() {
     runtime.start().unwrap();
     wait_until(|| runtime.native_queue_counts() == (2, 2)).await;
     assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 2);
-    assert_eq!(
-        runtime.baseline_bytes().unwrap(),
-        2 * partition_entry_bytes()
-    );
-    assert!(runtime.native_queue_bytes.load(Ordering::Acquire) > 0);
 
-    // Stopping one source releases its consumer, queue allowance and slot.
+    // Stopping one source releases its consumer and slot.
     first.tasks[0].shutdown().await.unwrap();
     wait_until(|| runtime.native_queue_counts() == (1, 1)).await;
     wait_until(|| runtime.registered_partitions.load(Ordering::Acquire) == 1).await;
-    assert_eq!(runtime.baseline_bytes().unwrap(), partition_entry_bytes());
 
     second.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
     assert_eq!(runtime.native_queue_counts(), (0, 0));
     assert_eq!(runtime.registered_partitions.load(Ordering::Acquire), 0);
-    assert_eq!(runtime.native_queue_bytes.load(Ordering::Acquire), 0);
     assert!(
         runtime.start().is_err(),
         "a shut-down pool takes no further source"
     );
-}
-
-/// Native queue memory is bounded by the node allowance whatever order sources
-/// join in: a source that would exceed it is refused (and reported by its
-/// table), and joins once capacity frees.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_queues_are_admitted_against_the_allowance_and_free_with_their_sources() {
-    // 64 MiB cap: allowance 16 MiB, 256 KiB per queue, 64 partitions.
-    let runtime = local_runtime(64 * 1024 * 1024);
-    let first_dir = tempfile::tempdir().unwrap();
-    let first_catalog = Arc::new(RwLock::new(Catalog::new(first_dir.path())));
-    let first = pipeline(
-        &runtime,
-        &first_catalog,
-        first_dir.path(),
-        "unused:9092",
-        "first-topic",
-        "first",
-        &(0..40).collect::<Vec<_>>(),
-        None,
-        false,
-        false,
-    );
-    runtime.start().unwrap();
-    wait_until(|| runtime.native_queue_counts() == (1, 40)).await;
-
-    // 24 more fit exactly, whatever joined before.
-    let later_dir = tempfile::tempdir().unwrap();
-    let later_catalog = Arc::new(RwLock::new(Catalog::new(later_dir.path())));
-    let later = pipeline(
-        &runtime,
-        &later_catalog,
-        later_dir.path(),
-        "unused:9092",
-        "later-topic",
-        "later",
-        &(0..24).collect::<Vec<_>>(),
-        None,
-        false,
-        false,
-    );
-    runtime.start().unwrap();
-    wait_until(|| runtime.native_queue_counts() == (2, 64)).await;
-    assert_eq!(
-        runtime.native_queue_bytes.load(Ordering::Acquire),
-        16 * 1024 * 1024
-    );
-
-    // One more does not: it is refused with the allowance named.
-    let refused = runtime.check_registration(1, 0, 1).unwrap_err();
-    assert!(
-        format!("{refused:#}").contains("ingestion source cannot fit")
-            && format!("{refused:#}").contains("native partition queues"),
-        "{refused:#}"
-    );
-
-    // Stopping a source gives its queues back and the refused source fits.
-    for task in &first.tasks {
-        task.shutdown().await.unwrap();
-    }
-    wait_until(|| runtime.check_registration(1, 0, 1).is_ok()).await;
-    assert_eq!(
-        runtime.native_queue_bytes.load(Ordering::Acquire),
-        24 * 256 * 1024
-    );
-    for task in &later.tasks {
-        task.shutdown().await.unwrap();
-    }
-    runtime.shutdown().await.unwrap();
 }
 
 /// A partition has at most one source: registering an active partition again is
@@ -2433,242 +1967,572 @@ pub(super) async fn large_record_fixture() {
     drop(broker);
 }
 
-/// FLA-240 round 7: a DROP of a table whose unsaved rows saturate the shared
-/// budget must not spin while another table is blocked. The aborted table is
-/// not drainable work: the blocked record is rewound, the dispatcher retires
-/// the aborted table and releases its memory, and the record is then ingested
-/// exactly once (a second record proves the stream continues once). Under
-/// Critical pressure the blocked table is already at the emergency check when
-/// the abort arrives, so the abort check there must hand control back to the
-/// dispatcher; without it the DROP hangs.
-///
-/// A third mode fails the rewind through a fail point: the partition must stop
-/// with its committed offset still replayable instead of dropping the record.
-///
-/// The admission barrier pauses the second table after its record was delivered
-/// and before the emergency check/admission, so the abort is set inside one
-/// dispatcher sweep: that is the only window in which the retired context is
-/// still counted by the old `any_rows`/`drain_all` pair.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_drop_of_a_saturated_table_retires_it_and_the_blocked_table_ingests_once() {
-    use rdkafka::mocking::MockCluster;
-    use rdkafka::producer::FutureRecord;
+/// FLA-244: stopping one table on the shared dispatcher seals only that
+/// table's partitions; another table's mutable segment is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_of_one_table_leaves_the_other_tables_segment_untouched() {
+    use rdkafka::consumer::StreamConsumer;
 
-    for (critical, rewind_fails) in [(false, false), (true, false), (false, true)] {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mock = MockCluster::new(1).unwrap();
-            mock.create_topic("topic-a", 1, 1).unwrap();
-            mock.create_topic("topic-b", 1, 1).unwrap();
-            let brokers = mock.bootstrap_servers();
-            let dir = tempfile::tempdir().unwrap();
-            let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
-            let runtime = local_runtime(8 * 1024 * 1024);
-            let saturated = pipeline(
-                &runtime,
-                &catalog,
-                dir.path(),
-                &brokers,
-                "topic-a",
-                "saturated",
-                &[0],
-                None,
-                false,
-                false,
-            );
-            let blocked = pipeline(
-                &runtime,
-                &catalog,
-                dir.path(),
-                &brokers,
-                "topic-b",
-                "blocked",
-                &[0],
-                None,
-                false,
-                false,
-            );
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(16 * 1024 * 1024);
+    let first = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "first-topic",
+        "first-table",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let second = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "second-topic",
+        "second-table",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let first_index = contexts
+        .iter()
+        .position(|ctx| ctx.config.table_name == "first-table")
+        .unwrap();
+    let second_index = contexts
+        .iter()
+        .position(|ctx| ctx.config.table_name == "second-table")
+        .unwrap();
+    for (index, name) in [(first_index, "first"), (second_index, "second")] {
+        let payload = format!(r#"{{"city":"{name}","country":"US","population":1}}"#);
+        IngestionTask::process_record(&contexts[index], payload.as_bytes(), 0).unwrap();
+        assert_eq!(contexts[index].mutable_segment().unwrap().num_rows(), 1);
+    }
 
-            // Seed `saturated` directly until the shared budget refuses one more
-            // row. Its rows stay unsaved, so the table holds the credit.
-            let barrier = Arc::new(PersistenceBarrier::new());
-            let (pressure, rows) = {
-                let contexts = runtime.pending.lock().unwrap();
-                let saturated_index = contexts
-                    .iter()
-                    .position(|ctx| ctx.config.table_name == "saturated")
-                    .expect("saturated context is registered");
-                let blocked_index = contexts
-                    .iter()
-                    .position(|ctx| ctx.config.table_name == "blocked")
-                    .expect("blocked context is registered");
-                if critical {
-                    *contexts[blocked_index].emergency_barrier.lock().unwrap() =
-                        Some(Arc::clone(&barrier));
-                } else {
-                    *contexts[blocked_index].admission_barrier.lock().unwrap() =
-                        Some(Arc::clone(&barrier));
-                }
-                if rewind_fails {
-                    // Fail the deferred record's seek once, so the partition
-                    // must stop rather than skip the record.
-                    contexts[blocked_index]
-                        .fail_point
-                        .store(9, Ordering::Release);
-                }
-                let pressure = Arc::clone(&contexts[blocked_index].memory_pressure);
-                let mut rows = 0_i64;
-                loop {
-                    let payload = format!(
-                        r#"{{"city":"fill-{rows}{}","country":"US","population":1}}"#,
-                        "R".repeat(4 * 1024)
-                    );
-                    match IngestionTask::process_record(
-                        &contexts[saturated_index],
-                        payload.as_bytes(),
-                        rows,
-                    ) {
-                        Ok(()) => rows += 1,
-                        Err(error) => {
-                            assert_eq!(
-                                capacity_error(&error).map(|capacity| capacity.kind),
-                                Some(crate::memory_budget::CapacityErrorKind::Saturated),
-                                "the fill stops on a capacity refusal: {error:#}"
-                            );
-                            break;
-                        }
-                    }
-                    assert!(rows < 1_000_000, "the budget never filled");
-                }
-                assert!(rows > 0, "the budget admitted no fill rows");
-                (pressure, rows)
-            };
-            runtime.start().unwrap();
+    // A stop of the first table, through the production service path.
+    contexts[first_index]
+        .shutdown
+        .store(true, Ordering::Release);
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "stop-scope")
+        .create()
+        .unwrap();
+    let mut stopped = vec![false; contexts.len()];
+    assert!(
+        !IngestionTask::service_partition(&contexts, first_index, &consumer, &mut stopped).await
+    );
+    assert!(stopped[first_index]);
+    assert!(!stopped[second_index]);
 
-            let producer: FutureProducer = ClientConfig::new()
-                .set("bootstrap.servers", &brokers)
-                .set("message.timeout.ms", "30000")
-                .create()
-                .unwrap();
-            let pending_payload = format!(
-                r#"{{"city":"pending{}","country":"US","population":1}}"#,
-                "R".repeat(16 * 1024)
+    assert_eq!(
+        contexts[first_index].mutable_segment().unwrap().num_rows(),
+        0,
+        "the stopping table's partition is sealed"
+    );
+    assert_eq!(contexts[first_index].stats.durable_offset(), 0);
+    assert_eq!(
+        contexts[second_index].mutable_segment().unwrap().num_rows(),
+        1,
+        "the other table's rows are untouched by the stop"
+    );
+    assert_eq!(contexts[second_index].stats.durable_offset(), -1);
+
+    // A manual flush of the second table is just as narrow.
+    assert!(
+        IngestionTask::drain_table(&contexts, "second-table")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        contexts[second_index].mutable_segment().unwrap().num_rows(),
+        0
+    );
+    assert_eq!(contexts[second_index].stats.durable_offset(), 0);
+    drop((first, second));
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 D3: when the table's seal lock is held (a `.load`, or another
+/// partition sealing), the due partition pauses instead of growing past
+/// `max_segment_bytes`; other tables keep flowing. It resumes and seals as soon
+/// as the lock frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_after() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(16 * 1024 * 1024);
+    let first = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-topic",
+        "held",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let second = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "flowing-topic",
+        "flowing",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let held_index = contexts
+        .iter()
+        .position(|ctx| ctx.config.table_name == "held")
+        .unwrap();
+    let flowing_index = contexts
+        .iter()
+        .position(|ctx| ctx.config.table_name == "flowing")
+        .unwrap();
+    let max_segment_bytes = 512 * 1024_u64;
+    contexts[held_index].config.max_segment_bytes = max_segment_bytes;
+    let last_record = || {
+        format!(
+            r#"{{"city":"{}","country":"US","population":1}}"#,
+            "H".repeat(8 * 1024)
+        )
+    };
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "seal-hold")
+        .create()
+        .unwrap();
+
+    // The seal lock represents a `.load` or a sibling partition's seal.
+    let seal = contexts[held_index]
+        .table_provider
+        .seal_lock()
+        .lock_owned()
+        .await;
+    let mut offset = 0_i64;
+    let mut stopped = vec![false; contexts.len()];
+    while !contexts[held_index].seal_hold.load(Ordering::Acquire) {
+        let payload = last_record();
+        IngestionTask::process_record(&contexts[held_index], payload.as_bytes(), offset).unwrap();
+        offset += 1;
+        if IngestionTask::flush_due(&contexts[held_index]).unwrap() {
+            let before = contexts[held_index]
+                .mutable_segment()
+                .unwrap()
+                .estimated_bytes();
+            let resumed =
+                IngestionTask::service_partition(&contexts, held_index, &consumer, &mut stopped)
+                    .await;
+            assert!(!resumed, "a due partition must not serve while held");
+            assert!(
+                contexts[held_index].seal_hold.load(Ordering::Acquire),
+                "the due partition holds for the busy seal lock"
             );
-            producer
-                .send(
-                    FutureRecord::to("topic-b")
-                        .partition(0)
-                        .key("pending")
-                        .payload(&pending_payload),
-                    Duration::from_secs(30),
+            let before_freeze = contexts[held_index]
+                .mutable_segment()
+                .unwrap()
+                .estimated_bytes();
+            assert_eq!(
+                before, before_freeze,
+                "a held partition does not append more rows"
+            );
+            assert!(
+                before_freeze <= max_segment_bytes + 16 * 1024,
+                "a held segment stays within its limit plus one record: {before_freeze} > {max_segment_bytes}"
+            );
+        }
+        assert!(offset < 100_000, "the segment never became due");
+    }
+
+    // Another table keeps ingesting while the first is held.
+    IngestionTask::process_record(
+        &contexts[flowing_index],
+        br#"{"city":"flowing","country":"US","population":1}"#,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        contexts[flowing_index]
+            .mutable_segment()
+            .unwrap()
+            .num_rows(),
+        1
+    );
+
+    drop(seal);
+    let resumed =
+        IngestionTask::service_partition(&contexts, held_index, &consumer, &mut stopped).await;
+    assert!(resumed, "the partition resumes once its seal succeeds");
+    assert!(!contexts[held_index].seal_hold.load(Ordering::Acquire));
+    assert_eq!(
+        contexts[held_index].mutable_segment().unwrap().num_rows(),
+        0,
+        "the held partition sealed on resume"
+    );
+    assert!(contexts[held_index].stats.durable_offset() >= 0);
+    IngestionTask::process_record(&contexts[held_index], last_record().as_bytes(), offset).unwrap();
+    assert_eq!(
+        contexts[held_index].mutable_segment().unwrap().num_rows(),
+        1
+    );
+    drop((first, second));
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244: continuous ingest from one size-exact shared pool while reserving
+/// queries run. `runtime.reserve_table` + `grow` are the exact calls the
+/// production start path makes. The segment's own bytes stay inside its share
+/// after every append, it seals on `max_segment_bytes`, and the reader never
+/// fails or goes backwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let max_segment_bytes = 1024 * 1024_u64;
+    let figure = 2 * usize::try_from(max_segment_bytes).unwrap() + super::NATIVE_QUEUE_KIB * 1024;
+    let limit = figure + 32 * 1024 * 1024;
+    let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(limit));
+    let runtime = Arc::new(IngestionRuntime::new(
+        Arc::clone(&pool) as Arc<dyn MemoryPool>
+    ));
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "fixture",
+        "continuous",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_bytes = max_segment_bytes;
+    let ctx = &contexts[0];
+    let mut reservation = runtime.reserve_table(&ctx.config).unwrap();
+    reservation.grow(1).unwrap();
+    assert_eq!(pool.reserved(), figure);
+    assert_eq!(pool.limit_bytes(), limit);
+
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()
+        .unwrap();
+    let query = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
+    query
+        .register_table(
+            "continuous",
+            Arc::clone(&source.provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .unwrap();
+
+    let total = 200_000_i64;
+    let countries = ["US", "GB", "DE", "FR", "IN", "BR", "JP", "CA"];
+    let mut last_count = 0_i64;
+    let mut seals = 0_usize;
+    for offset in 0..total {
+        let payload = format!(
+            r#"{{"city":"{}","country":"{}","population":{offset}}}"#,
+            countries[usize::try_from(offset).unwrap() % countries.len()],
+            countries[usize::try_from(offset / 2).unwrap() % countries.len()]
+        );
+        let previous = ctx.mutable_segment().unwrap().estimated_bytes();
+        IngestionTask::process_record(ctx, payload.as_bytes(), offset).unwrap();
+        let stored = ctx.mutable_segment().unwrap().estimated_bytes();
+        let added = stored.saturating_sub(previous);
+        assert!(
+            stored <= max_segment_bytes + added,
+            "a segment may exceed max_segment_bytes by at most the appending record: {stored} > {max_segment_bytes} + {added}"
+        );
+        assert!(pool.reserved() <= limit);
+        if offset % 10_000 == 0 {
+            let batches = query
+                .sql(
+                    "SELECT country, COUNT(*) FROM continuous GROUP BY country \
+                     ORDER BY COUNT(*) DESC",
                 )
                 .await
-                .unwrap();
-            // The record is delivered and paused before the emergency check.
-            tokio::time::timeout(Duration::from_secs(10), barrier.entered.notified())
+                .unwrap()
+                .collect()
                 .await
-                .expect("the blocked table receives its record");
-
-            if critical {
-                pressure.store(
-                    super::super::memory_pressure::PressureLevel::Critical as u8,
-                    Ordering::Release,
-                );
-            }
-            // What a DROP of `saturated` does: abort every task, then wait
-            // without a deadline for the dispatcher to retire it. The blocked
-            // record may only proceed after that retirement.
-            saturated.tasks[0].abort();
-            saturated.tasks[0].request_shutdown();
-            barrier.release.add_permits(1);
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                saturated.tasks[0].abort_and_wait(),
-            )
-            .await
-            .expect("the DROP must not spin while the blocked table retries admission");
-            assert!(saturated.tasks[0].is_completed());
-            assert_eq!(saturated.tasks[0].stats().rows_ingested(), rows as u64);
-            if critical {
-                // The emergency ends, as it must for the blocked table to make
-                // progress; the DROP had to finish and release A first.
-                pressure.store(
-                    super::super::memory_pressure::PressureLevel::None as u8,
-                    Ordering::Release,
-                );
-            }
-
-            // The DROP releases the table's provider and mutable segments.
-            drop(saturated);
-            if rewind_fails {
-                wait_until(|| blocked.tasks[0].is_completed()).await;
-                assert!(
-                    blocked.tasks[0].stats().flush_failed(),
-                    "a failed rewind stops the partition"
-                );
-                assert_eq!(
-                    blocked.tasks[0].stats().durable_offset(),
-                    -1,
-                    "the record stays replayable from the committed position"
-                );
-                assert_eq!(blocked.tasks[0].stats().rows_ingested(), 0);
-                let health = blocked.health.read().unwrap();
-                assert_eq!(health["blocked:p0"].status, "rewind_failed");
-            } else {
-                wait_until(|| blocked.tasks[0].stats().rows_ingested() == 1).await;
-                assert_eq!(
-                    blocked.tasks[0].stats().rows_ingested(),
-                    1,
-                    "the rewound record is ingested exactly once"
-                );
-                if critical {
-                    assert_eq!(
-                        blocked.tasks[0].stats().capacity_pauses(),
-                        0,
-                        "the emergency check deferred before admission"
-                    );
-                } else {
-                    assert!(
-                        blocked.tasks[0].stats().capacity_pauses() > 0,
-                        "the blocked table did hit admission"
-                    );
-                }
-                // The stream continues: one more record makes exactly two.
-                let next_payload = format!(
-                    r#"{{"city":"after{}","country":"US","population":1}}"#,
-                    "R".repeat(16 * 1024)
-                );
-                producer
-                    .send(
-                        FutureRecord::to("topic-b")
-                            .partition(0)
-                            .key("after")
-                            .payload(&next_payload),
-                        Duration::from_secs(30),
-                    )
-                    .await
-                    .unwrap();
-                wait_until(|| blocked.tasks[0].stats().rows_ingested() == 2).await;
-                assert_eq!(
-                    blocked.tasks[0].stats().rows_ingested(),
-                    2,
-                    "the deferred record was replayed once and the next one once"
-                );
-            }
-
-            blocked.tasks[0].request_shutdown();
-            if blocked.tasks[0].shutdown().await.is_err() {
-                assert!(
-                    rewind_fails,
-                    "the healthy blocked table shuts down cleanly"
-                );
-            }
-            runtime.shutdown().await.unwrap();
-        })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "DROP of a saturated table hung while another table was blocked (critical={critical}, rewind_fails={rewind_fails})"
-            )
-        });
+                .unwrap();
+            let count: i64 = batches
+                .iter()
+                .map(|batch| {
+                    batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .sum::<i64>()
+                })
+                .sum();
+            assert!(count >= last_count, "a reader must never go backwards");
+            last_count = count;
+        }
+        if IngestionTask::flush_due(ctx).unwrap() {
+            let sealed = ctx.mutable_segment().unwrap().estimated_bytes();
+            assert!(
+                sealed >= max_segment_bytes,
+                "a segment seals only once it reaches max_segment_bytes: {sealed}"
+            );
+            IngestionTask::flush_segment(ctx).await.unwrap();
+            seals += 1;
+            assert_eq!(ctx.mutable_segment().unwrap().num_rows(), 0);
+            assert_eq!(ctx.mutable_segment().unwrap().estimated_bytes(), 0);
+        }
     }
+    if ctx.mutable_segment().unwrap().num_rows() > 0 {
+        IngestionTask::flush_segment(ctx).await.unwrap();
+        seals += 1;
+    }
+    assert!(seals >= 2, "the run must seal more than once");
+    let batches = query
+        .sql("SELECT COUNT(*) FROM continuous")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(count, total, "every ingested row is queryable");
+    assert!(pool.reserved() <= limit);
+    assert!(
+        pool.peak_reserved_bytes() > figure,
+        "the queries must actually reserve from the same pool: peak {} vs ingest figure {figure}",
+        pool.peak_reserved_bytes()
+    );
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0, "stopping releases the reservation");
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 major 2: a main-queue record already taken from the consumer is
+/// ingested for a held partition, at most one over the limit, and the hold
+/// stays while the seal lock is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_queue_record_taken_for_a_held_partition_is_ingested_once() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-main",
+        "held-main",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_bytes = 512 * 1024;
+    contexts[0].seal_hold.store(true, Ordering::Release);
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "held-main")
+        .create()
+        .unwrap();
+    let mut stopped = vec![false];
+    let payload = format!(
+        r#"{{"city":"{}","country":"US","population":1}}"#,
+        "M".repeat(8 * 1024)
+    );
+    // One taken record is delivered to the held partition.
+    super::IngestionTask::process_main_record(
+        &contexts,
+        0,
+        &consumer,
+        &mut stopped,
+        payload.as_bytes(),
+        0,
+    )
+    .await;
+    assert_eq!(
+        contexts[0].mutable_segment().unwrap().num_rows(),
+        1,
+        "the taken main-queue record is ingested exactly once"
+    );
+    assert_eq!(contexts[0].stats.rows_ingested(), 1);
+    assert!(
+        contexts[0].seal_hold.load(Ordering::Acquire),
+        "a busy seal lock keeps the partition held after the one record"
+    );
+    drop(source);
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 round-4 minor 3: a main-queue record that makes the segment due while
+/// the seal lock is busy takes the `Ok(false)` branch and sets the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_queue_record_that_makes_the_segment_due_while_held_sets_the_hold() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-due",
+        "held-due",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let max_segment_bytes = 512 * 1024_u64;
+    contexts[0].config.max_segment_bytes = max_segment_bytes;
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "held-due")
+        .create()
+        .unwrap();
+    // A distinct city per row grows the dictionary, so the measure tracks rows.
+    let payload = |offset: i64| {
+        format!(
+            r#"{{"city":"{}-{offset}","country":"US","population":1}}"#,
+            "D".repeat(8 * 1024)
+        )
+    };
+
+    // Fill to just under the limit, then stop before this segment is due.
+    let mut offset = 0_i64;
+    while contexts[0].mutable_segment().unwrap().estimated_bytes() < max_segment_bytes - 8 * 1024 {
+        IngestionTask::process_record(&contexts[0], payload(offset).as_bytes(), offset).unwrap();
+        offset += 1;
+    }
+    assert!(!IngestionTask::flush_due(&contexts[0]).unwrap());
+    let before = contexts[0].mutable_segment().unwrap().estimated_bytes();
+
+    // The seal lock is busy (a `.load` or a sibling partition's seal) and the
+    // partition is not held yet. One taken main-queue record makes it due.
+    let seal = contexts[0].table_provider.seal_lock().lock_owned().await;
+    let mut stopped = vec![false];
+    let delivered = payload(offset);
+    super::IngestionTask::process_main_record(
+        &contexts,
+        0,
+        &consumer,
+        &mut stopped,
+        delivered.as_bytes(),
+        offset,
+    )
+    .await;
+    offset += 1;
+
+    assert!(
+        contexts[0].seal_hold.load(Ordering::Acquire),
+        "a busy seal lock sets the hold when the taken record makes the segment due"
+    );
+    assert_eq!(
+        contexts[0].stats.rows_ingested(),
+        u64::try_from(offset).unwrap(),
+        "the taken record is ingested exactly once"
+    );
+    assert_eq!(
+        contexts[0].mutable_segment().unwrap().num_rows(),
+        usize::try_from(offset).unwrap()
+    );
+    let after = contexts[0].mutable_segment().unwrap().estimated_bytes();
+    assert!(after > before, "the taken record was appended");
+    assert!(
+        after <= max_segment_bytes + 16 * 1024,
+        "the held segment stays within its limit plus one record: {after} > {max_segment_bytes}"
+    );
+    assert!(!stopped[0], "the hold is not a stop");
+    drop(seal);
+    drop(source);
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 major 3: a held partition whose seal fails stops the table like the
+/// unheld path, instead of retrying every sweep on the shared dispatcher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_partition_whose_seal_fails_stops_the_table() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-fail",
+        "held-fail",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_bytes = 512 * 1024;
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "held-fail")
+        .create()
+        .unwrap();
+    let seal = contexts[0].table_provider.seal_lock().lock_owned().await;
+    let mut stopped = vec![false];
+    let mut offset = 0_i64;
+    while !contexts[0].seal_hold.load(Ordering::Acquire) {
+        let payload = format!(
+            r#"{{"city":"{}","country":"US","population":1}}"#,
+            "F".repeat(8 * 1024)
+        );
+        super::IngestionTask::process_record(&contexts[0], payload.as_bytes(), offset).unwrap();
+        offset += 1;
+        if super::IngestionTask::flush_due(&contexts[0]).unwrap() {
+            assert!(
+                !super::IngestionTask::service_partition(&contexts, 0, &consumer, &mut stopped)
+                    .await
+            );
+        }
+        assert!(offset < 100_000);
+    }
+    drop(seal);
+    contexts[0].fail_point.store(4, Ordering::Release);
+    assert!(!super::IngestionTask::service_partition(&contexts, 0, &consumer, &mut stopped).await);
+    assert!(
+        contexts[0].stats.flush_failed(),
+        "a failed held seal stops the table"
+    );
+    assert!(stopped[0]);
+    contexts[0].fail_point.store(0, Ordering::Release);
+    drop(source);
+    runtime.shutdown().await.unwrap();
 }

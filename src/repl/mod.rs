@@ -59,6 +59,11 @@ impl ActiveIngestion {
                 failures.push(format!("partition {i}: {error:#}"));
             }
         }
+        // A failed stop leaves unsealed rows in the provider: keep the table's
+        // worst-case reservation until they leave memory.
+        if failures.is_empty() {
+            self.source.release_memory();
+        }
         if failures.is_empty() {
             Ok(())
         } else {
@@ -104,6 +109,7 @@ impl ActiveIngestion {
                 task.abort_and_wait().await;
             }
         }
+        self.source.release_memory();
     }
 
     /// Ask the source and its watcher to stop, release partitions that never
@@ -170,7 +176,9 @@ pub struct StorageWiring {
 
 /// Mutable REPL state shared across command handlers.
 pub struct ReplState {
-    pub ingestion_budget: Option<rust_olap::memory_budget::Budget>,
+    /// The session's shared memory pool: ingestion tables reserve their
+    /// worst-case memory here once, when they start.
+    pub ingestion_memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub ingestion_runtime: Option<Arc<rust_olap::ingestion::task::IngestionRuntime>>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
     /// How often each ingestion source asks the brokers whether its topic or
@@ -186,16 +194,6 @@ pub struct ReplState {
     pub recovery: rust_olap::health::RecoveryRegistry,
     /// Shared startup and background-task failures exposed by `AppState`.
     pub task_health: TaskHealthRegistry,
-    /// Optional memory pressure monitor (only active when `--memory-limit` is
-    /// set). Kept alive so the background polling task continues running and
-    /// `shutdown()` can be called on cleanup. Not read directly — the shared
-    /// `memory_pressure_flag` is what ingestion tasks poll.
-    pub memory_pressure_monitor:
-        Option<rust_olap::ingestion::memory_pressure::MemoryPressureMonitor>,
-    /// Shared pressure level set by the memory pressure monitor. Ingestion
-    /// tasks poll this to decide whether to throttle or trigger emergency
-    /// flushes.
-    pub memory_pressure_flag: Arc<std::sync::atomic::AtomicU8>,
     /// Shared PK index registry for upsert tables. Ingestion tasks register
     /// their `PartitionUpsertManager` here; the PK optimizer reads from it.
     pub pk_index_registry: rust_olap::upsert::PkIndexRegistry,
@@ -286,7 +284,7 @@ impl ReplState {
             rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
 
         Self {
-            ingestion_budget: None,
+            ingestion_memory_pool: None,
             ingestion_runtime: None,
             active_ingestions: HashMap::new(),
             source_refresh_interval: std::time::Duration::from_secs(
@@ -300,8 +298,6 @@ impl ReplState {
             health_registry,
             recovery: rust_olap::health::new_recovery_registry(),
             task_health,
-            memory_pressure_monitor: None,
-            memory_pressure_flag: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             pk_index_registry,
             bitmap_registry,
             table_provider_registry,

@@ -543,6 +543,61 @@ fn resume_ingestion(
     Ok(())
 }
 
+/// Probe/register/activate one started source. Test-only probe injection lets a
+/// test supply a multi-partition answer without a broker.
+fn probe_and_start(
+    source: &crate::table_source::LiveSource,
+    metadata: &rust_olap::ingestion::task::TopicMetadata,
+    probe: Option<Result<Option<i32>>>,
+) -> Result<()> {
+    probe.map_or_else(
+        || source.refresh_now(metadata),
+        |probe| source.apply_probe(probe),
+    )
+}
+
+/// Undo the session/provider/mutable registrations of a table whose activation
+/// failed. Every step is attempted; the error is only for a poisoned registry.
+fn unregister_started_table(ctx: &SessionContext, repl_state: &ReplState, table_name: &str) {
+    if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
+        tracing::warn!(table = %table_name, "failed to deregister table after failed start: {error:#}");
+    }
+    if let Err(error) = rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+    ) {
+        tracing::warn!(table = %table_name, "provider registry after failed start: {error:#}");
+    }
+    match repl_state.mutable_segments_registry.write() {
+        Ok(mut registry) => {
+            registry.remove(table_name);
+        }
+        Err(error) => {
+            tracing::warn!(table = %table_name, "mutable segments registry after failed start: {error}");
+        }
+    }
+}
+
+/// Stop a source whose start failed after registration and give back the
+/// partitions that never activated.
+///
+/// Registration succeeded before this runs. A partition registration failure is
+/// recorded in the table's health and does not fail activation; the failure
+/// that reaches here after activation is the health report itself (a poisoned
+/// health registry lock). Every partition context shares the source's
+/// reservation slot, so dropping the source on return releases the reservation
+/// only after the last context drops: a running task keeps it alive until the
+/// dispatcher retires it, and pending contexts release it immediately. A
+/// reservation refusal happens before any partition registers and leaves
+/// nothing to retire.
+fn stop_unregistered_source(source: &crate::table_source::LiveSource) {
+    source.request_shutdown();
+    source.release_pending();
+    for task in source.tasks() {
+        task.request_shutdown();
+    }
+}
+
 /// Start the pipeline of one ingestion table: one mutable segment and task per
 /// source partition, resuming one past the offset each partition last committed
 /// to Iceberg.
@@ -558,6 +613,41 @@ pub fn start_ingestion_pipeline(
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
+    start_ingestion_pipeline_with(ctx, data_dir, catalog, repl_state, table_name, config, None)
+}
+
+/// Test-only entry point that supplies the topic metadata answer, so a
+/// multi-partition refusal is exercised through the real start path.
+#[cfg(test)]
+pub(crate) fn start_ingestion_pipeline_with_probe(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: &IngestionConfig,
+    probe: Result<Option<i32>>,
+) -> Result<()> {
+    start_ingestion_pipeline_with(
+        ctx,
+        data_dir,
+        catalog,
+        repl_state,
+        table_name,
+        config,
+        Some(probe),
+    )
+}
+
+fn start_ingestion_pipeline_with(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: &IngestionConfig,
+    probe: Option<Result<Option<i32>>>,
+) -> Result<()> {
     anyhow::ensure!(
         rust_olap::health::status_nonblocking(&repl_state.recovery, table_name)
             != Some(rust_olap::health::RecoveryStatus::Unavailable),
@@ -569,11 +659,9 @@ pub fn start_ingestion_pipeline(
         transforms: transform_configs,
         upsert: upsert_config,
     } = table_pipeline_inputs(catalog, table_name)?;
-    // A schema the managed buffers cannot hold never ingests: refuse it here
-    // rather than report it as a retried source state.
-    MutableSegment::managed_baseline_bytes(&schema)
-        .and_then(|_| MutableSegment::minimum_managed_input_capture(&schema))
-        .with_context(|| format!("table '{table_name}' has a schema ingestion cannot hold"))?;
+    // A schema ingestion cannot buffer never reserves memory or probes a topic.
+    MutableSegment::validate_schema(&schema)
+        .with_context(|| format!("table '{table_name}' cannot be ingested"))?;
     let runtime = ensure_runtime(repl_state)?;
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(Vec::new()));
     let mutable_provider =
@@ -582,6 +670,31 @@ pub fn start_ingestion_pipeline(
     let shared_upsert_manager =
         shared_upsert_manager(repl_state, table_name, upsert_config.as_ref())?;
 
+    // The table reserves its worst case and probes its topic before it becomes
+    // query-visible: a table that does not fit the shared pool does not start.
+    let metadata = Arc::new(rust_olap::ingestion::task::TopicMetadata::new(
+        config,
+        repl_state.source_metadata_timeout,
+    )?);
+    let reservation = runtime.reserve_table(config)?;
+    let source = crate::table_source::LiveSource::new(
+        crate::table_source::TableSource {
+            config: config.clone(),
+            schema,
+            upsert: upsert_config.is_some(),
+            transforms: transform_configs,
+            catalog: Arc::clone(catalog),
+            data_dir: data_dir.to_path_buf(),
+            provider: Arc::clone(&mutable_provider),
+            upsert_manager: shared_upsert_manager,
+            health_registry: Arc::clone(&repl_state.health_registry),
+            bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
+            iceberg_sink: Arc::clone(&repl_state.iceberg_sink),
+            runtime,
+            watermark,
+        },
+        reservation,
+    );
     // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
     // its immutable snapshot has been refreshed in `live_provider`. The HTTP
     // server serves during background recovery, and `seed_recovery_registry`
@@ -591,52 +704,45 @@ pub fn start_ingestion_pipeline(
     // identity (FLA-108) and (for an upsert table) serve without validity
     // (FLA-127).
     let table_ref = format!("public.{table_name}");
-    if let Err(e) = ctx.deregister_table(&table_ref) {
-        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+    let registered = (|| -> Result<()> {
+        if let Err(e) = ctx.deregister_table(&table_ref) {
+            eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+        }
+        ctx.register_table(
+            table_ref,
+            Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .context("failed to register MutableTableProvider with DataFusion")?;
+
+        // Register the live provider so background tasks (index builds) can
+        // refresh its immutable snapshot when the segment set changes outside
+        // the flush path.
+        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+            &repl_state.table_provider_registry,
+            table_name,
+            Arc::clone(&mutable_provider),
+        )?;
+        repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?
+            .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
+        Ok(())
+    })();
+    if let Err(error) = registered {
+        // A partial registration (session table done, provider registry or
+        // mutable registry failed) must be undone before returning.
+        unregister_started_table(ctx, repl_state, table_name);
+        return Err(error);
     }
-    ctx.register_table(
-        table_ref,
-        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
-    )
-    .context("failed to register MutableTableProvider with DataFusion")?;
+    // Register before activating: on a registration failure nothing was
+    // started, and on an activation failure the registrations are undone.
+    if let Err(error) = probe_and_start(&source, &metadata, probe) {
+        stop_unregistered_source(&source);
+        unregister_started_table(ctx, repl_state, table_name);
+        return Err(error);
+    }
 
-    // Register the live provider so background tasks (index builds) can refresh
-    // its immutable snapshot when the segment set changes outside the flush
-    // path.
-    rust_olap::ingestion::mutable_table_provider::register_table_provider(
-        &repl_state.table_provider_registry,
-        table_name,
-        Arc::clone(&mutable_provider),
-    )?;
-    repl_state
-        .mutable_segments_registry
-        .write()
-        .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?
-        .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
-
-    // The table exists and is queryable now. Its partitions join as the topic
-    // is found: at once if it exists, otherwise when it appears.
-    let source = crate::table_source::LiveSource::new(crate::table_source::TableSource {
-        config: config.clone(),
-        schema,
-        upsert: upsert_config.is_some(),
-        transforms: transform_configs,
-        catalog: Arc::clone(catalog),
-        data_dir: data_dir.to_path_buf(),
-        provider: mutable_provider,
-        upsert_manager: shared_upsert_manager,
-        health_registry: Arc::clone(&repl_state.health_registry),
-        memory_pressure: Arc::clone(&repl_state.memory_pressure_flag),
-        bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
-        iceberg_sink: Arc::clone(&repl_state.iceberg_sink),
-        runtime,
-        watermark,
-    });
-    let metadata = Arc::new(rust_olap::ingestion::task::TopicMetadata::new(
-        config,
-        repl_state.source_metadata_timeout,
-    )?);
-    source.refresh_now(&metadata);
     let watcher =
         tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));
     repl_state.active_ingestions.insert(
@@ -722,13 +828,13 @@ fn ensure_runtime(
     repl_state: &mut ReplState,
 ) -> Result<Arc<rust_olap::ingestion::task::IngestionRuntime>> {
     if repl_state.ingestion_runtime.is_none() {
-        let budget = repl_state
-            .ingestion_budget
+        let memory_pool = repl_state
+            .ingestion_memory_pool
             .as_ref()
-            .context("writer ingestion budget missing")?
+            .context("writer ingestion memory pool missing")?
             .clone();
         repl_state.ingestion_runtime = Some(Arc::new(
-            rust_olap::ingestion::task::IngestionRuntime::new(budget)?,
+            rust_olap::ingestion::task::IngestionRuntime::new(memory_pool),
         ));
     }
     repl_state
