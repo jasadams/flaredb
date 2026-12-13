@@ -24,6 +24,61 @@ catalog with an `s3://` warehouse in the in-memory object store, so they run in 
 `cargo test` with no container runtime. `iceberg_sink_e2e` includes a restart (a sink reopened
 over the same directory).
 
+### Iceberg interoperability tests (an independent engine)
+
+`tests/iceberg_interop_e2e.rs` proves both directions against **PyIceberg**, an independent
+Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
+
+- FlareDB writes an append-only table over every type it ingests through its REST sink, in
+  two sealed segments. The reads must agree: FlareDB's **owned** read path (recovered from
+  Iceberg on the production session) returns the declared input rows, and `ATTACH ICEBERG
+  CATALOG` restores those same declared rows for a table FlareDB wrote (the scan provider
+  applies the recorded declared schema). Mapping either through `src/iceberg_schema.rs`
+  returns the stored rows, which PyIceberg reads exactly, including NULLs. A foreign table
+  has no recorded schema, so its attached read returns the stored types.
+- PyIceberg writes the same mapped column types; FlareDB attaches the catalog and its
+  `SELECT *` must match.
+- The upsert case is `#[ignore]`d with the reason `FLA-254`: upsert validity lives in
+  FlareDB's memory and no Iceberg delete files are written, so another engine still sees
+  superseded rows. Its writes go through the production upsert ingest/seal path (`Admission`
+  + `seal_segment` + `SealedPublication`), so FLA-254's delete commits turn it green without
+  editing the test.
+- Types covered, per FlareDB write path (a second case loads a Parquet file through the real
+  `.load` path, `file_load::load_file` -> `seal_segment`, exactly as the REPL runs it):
+  - streaming ingest: Boolean, Int8/Int16/Int32/Int64, UInt8/UInt16/UInt32/UInt64,
+    Float32/Float64, Utf8, Utf8View, `List<Utf8>`, Date32, Date64, Timestamp(second,
+    millisecond, microsecond, and microsecond with UTC), and NULLs (including a NULL list
+    element).
+  - `.load`: Decimal128(10, 2), BinaryView, Time64(microsecond), Struct, `List<Int64>`,
+    FixedSizeBinary(2), and NULLs. PyIceberg 0.12.0 can write all of these, so the reverse
+    direction covers them too.
+- Types not covered, and why: Timestamp(nanosecond) — Iceberg v2 has no nanosecond
+  timestamp, and FlareDB creates v2 tables and rejects a declared `Timestamp(ns)` column at
+  creation (`timestamp_ns is not supported until v3`), so that is an explicit error rather
+  than a lossy mapping; LargeUtf8 — the file read returns it as Utf8View, which the
+  streaming case covers.
+- Note: `.load` accepts column types streaming ingest does not (Decimal, Time, Binary,
+  Struct...). Whether that difference is intended is a product question; the tests cover
+  what FlareDB writes today on both paths.
+- Position deletes are not covered yet: PyIceberg 0.12.0 does not implement merge-on-read
+  deletes (it warns and rewrites copy-on-write), so it cannot write position delete files.
+
+Both prerequisites are checked by the tests: a missing or wrongly versioned tool fails the
+test with the setup command, locally and in CI, so the cases cannot silently drop out of a
+local full-suite run or a review. The PyIceberg child is killed after 120 s, naming the
+subcommand and its stderr, so a stalled catalog fails instead of hanging CI.
+
+1. `scripts/iceberg-interop/setup-venv.sh` creates the pinned PyIceberg venv at
+   `$HOME/.cache/flaredb/iceberg-interop-venv` (override with
+   `FLAREDB_ICEBERG_INTEROP_VENV`, or point `FLAREDB_ICEBERG_INTEROP_PYTHON` at an
+   interpreter that already has the pinned versions). It needs Python >= 3.10, installs
+   PyIceberg 0.12.0 / pyarrow 26.0.1, and applies the frozen `constraints.txt`.
+2. A container runtime for `testcontainers`: the tests start their own private
+   `apache/iceberg-rest-fixture` REST catalog and MinIO on a unique network and ports.
+   Podman socket/Ryuk setup and the pinned images are in `docs/ICEBERG.md`.
+
+CI installs the venv before the test step, so the cases run in the default suite.
+
 ### Kafka ingest throughput
 
 `benchmarks/ingest_throughput.sh` (about a minute; needs a container runtime, `docker` by default or

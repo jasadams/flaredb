@@ -25,16 +25,15 @@
 //!
 //! Every case here attaches a **foreign** Iceberg REST catalog (`lake.bench.events`), so
 //! the real service is the thing under test. It needs a container runtime
-//! (podman/docker) and pulls `MinIO` + iceberg-rest images; the owned-sink cases that need
-//! no service live in `iceberg_sink_e2e` and `iceberg_hybrid_e2e`. Run it explicitly
-//! (podman socket example):
+//! (podman/docker) and pulls the pinned `MinIO` + iceberg-rest images; the owned-sink
+//! cases that need no service live in `iceberg_sink_e2e` and `iceberg_hybrid_e2e`.
+//! Run it explicitly:
 //!
 //! ```sh
-//! systemctl --user start podman.socket
-//! export DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/podman/podman.sock"
-//! export TESTCONTAINERS_RYUK_DISABLED=true
 //! cargo test --test iceberg_startree_e2e -- --ignored --nocapture
 //! ```
+//!
+//! Podman socket/Ryuk setup and the pinned images are in `docs/ICEBERG.md`.
 
 mod common;
 
@@ -56,14 +55,9 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
-use iceberg_catalog_rest::{
-    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
-};
+use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
-use testcontainers::core::{ContainerPort, WaitFor};
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{GenericImage, ImageExt};
 
 use rust_olap::iceberg_attach::{
     attach_iceberg_catalog_with_registry, parse_attach_iceberg_catalog,
@@ -76,15 +70,10 @@ use rust_olap::query_exec::{QUERY_STATS, SegmentQueryPlanner};
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
-const MINIO_IMAGE: &str = "minio/minio";
-const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
-const REST_IMAGE: &str = "apache/iceberg-rest-fixture";
-const REST_TAG: &str = "1.10.1";
+#[path = "common/iceberg_rest_stack.rs"]
+mod iceberg_rest_stack;
 
-const ACCESS_KEY: &str = "admin";
-const SECRET_KEY: &str = "password";
-const REGION: &str = "us-east-1";
-const BUCKET: &str = "warehouse";
+use iceberg_rest_stack::IcebergRestStack;
 
 /// How long to wait for the async background star-tree build to complete.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(90);
@@ -329,130 +318,25 @@ fn collect_country_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
 
 /// The running container environment + connection facts.
 struct IcebergTestEnv {
-    // Kept alive for the duration of the test.
-    _minio: testcontainers::ContainerAsync<GenericImage>,
-    _mc: testcontainers::ContainerAsync<GenericImage>,
-    _rest: testcontainers::ContainerAsync<GenericImage>,
-    rest_uri: String,
-    object_store_config: ObjectStorageConfig,
+    // Kept alive for the duration of the test; the connection facts come from it.
+    stack: IcebergRestStack,
 }
 
 impl IcebergTestEnv {
     /// Start a fully isolated container environment for ONE test.
     ///
-    /// `token` must be unique per test in the suite. Ryuk is disabled in this
-    /// project (see module docs), so the 3 tests run in the same process and
-    /// libtest parallelizes them — a fixed `minio` container name / network /
-    /// DNS alias would collide. We derive a per-test, per-process-unique id from
-    /// `token` + the PID so the suite runs concurrently and a crashed run's
-    /// leftovers don't collide with the next run's containers.
+    /// Every environment gets its own network, container names and host ports
+    /// (`tests/common/iceberg_rest_stack.rs`), so libtest may run these tests in
+    /// parallel and a crashed run's leftovers never collide with the next run.
     async fn start(token: &str) -> Self {
-        let uid = format!("{}-{token}", std::process::id());
-        let network = format!("flaredb_iceberg_st_test_{uid}");
-        // The minio container name doubles as its on-network DNS alias; the mc
-        // and rest containers reach it by this name.
-        let minio_alias = format!("minio-{uid}");
-
-        let minio = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
-            .with_exposed_port(ContainerPort::Tcp(9000))
-            .with_wait_for(WaitFor::message_on_stderr("API:"))
-            .with_env_var("MINIO_ROOT_USER", ACCESS_KEY)
-            .with_env_var("MINIO_ROOT_PASSWORD", SECRET_KEY)
-            .with_env_var("MINIO_DOMAIN", &minio_alias)
-            .with_network(&network)
-            .with_container_name(&minio_alias)
-            .with_cmd(["server", "/data"])
-            .start()
+        let stack = IcebergRestStack::start(&format!("startree-{token}"))
             .await
-            .expect("`MinIO` container should start (is DOCKER_HOST pointed at podman?)");
-
-        let minio_host_port = minio
-            .get_host_port_ipv4(9000)
-            .await
-            .expect("`MinIO` host port");
-        let minio_host = minio.get_host().await.expect("`MinIO` host");
-        let minio_host_endpoint = format!("http://{minio_host}:{minio_host_port}");
-
-        let mc = GenericImage::new("minio/mc", "latest")
-            .with_entrypoint("/bin/sh")
-            .with_wait_for(WaitFor::message_on_stdout("MC_BUCKET_READY"))
-            .with_network(&network)
-            .with_cmd([
-                "-c".to_owned(),
-                format!(
-                    "until mc alias set m http://{minio_alias}:9000 {ACCESS_KEY} {SECRET_KEY}; \
-                     do sleep 1; done; mc mb --ignore-existing m/{BUCKET} && \
-                     echo MC_BUCKET_READY && sleep infinity"
-                ),
-            ])
-            .start()
-            .await
-            .expect("mc bucket-init should create the warehouse bucket");
-
-        let rest = GenericImage::new(REST_IMAGE, REST_TAG)
-            .with_exposed_port(ContainerPort::Tcp(8181))
-            .with_wait_for(WaitFor::message_on_stderr("Started ServerConnector"))
-            .with_env_var("AWS_ACCESS_KEY_ID", ACCESS_KEY)
-            .with_env_var("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
-            .with_env_var("AWS_REGION", REGION)
-            .with_env_var(
-                "CATALOG_CATALOG__IMPL",
-                "org.apache.iceberg.jdbc.JdbcCatalog",
-            )
-            .with_env_var(
-                "CATALOG_URI",
-                "jdbc:sqlite:file:/tmp/iceberg_rest_mode=memory",
-            )
-            .with_env_var("CATALOG_WAREHOUSE", format!("s3://{BUCKET}/wh"))
-            .with_env_var("CATALOG_IO__IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
-            .with_env_var("CATALOG_S3_ENDPOINT", format!("http://{minio_alias}:9000"))
-            .with_env_var("CATALOG_S3_PATH__STYLE__ACCESS", "true")
-            .with_network(&network)
-            .start()
-            .await
-            .expect("iceberg-rest fixture should start");
-
-        let rest_host_port = rest.get_host_port_ipv4(8181).await.expect("REST host port");
-        let rest_host = rest.get_host().await.expect("REST host");
-        let rest_uri = format!("http://{rest_host}:{rest_host_port}");
-
-        let object_store_config = ObjectStorageConfig {
-            endpoint: minio_host_endpoint,
-            bucket: BUCKET.to_owned(),
-            access_key_id: ACCESS_KEY.to_owned(),
-            secret_access_key: SECRET_KEY.to_owned(),
-            region: REGION.to_owned(),
-            allow_http: true,
-        };
-
-        Self {
-            _minio: minio,
-            _mc: mc,
-            _rest: rest,
-            rest_uri,
-            object_store_config,
-        }
+            .expect("start the REST catalog and MinIO stack");
+        Self { stack }
     }
 
     fn catalog_props(&self) -> HashMap<String, String> {
-        use iceberg::io::{
-            S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
-        };
-        HashMap::from([
-            (REST_CATALOG_PROP_URI.to_owned(), self.rest_uri.clone()),
-            (
-                REST_CATALOG_PROP_WAREHOUSE.to_owned(),
-                format!("s3://{BUCKET}/wh"),
-            ),
-            (
-                S3_ENDPOINT.to_owned(),
-                self.object_store_config.endpoint.clone(),
-            ),
-            (S3_ACCESS_KEY_ID.to_owned(), ACCESS_KEY.to_owned()),
-            (S3_SECRET_ACCESS_KEY.to_owned(), SECRET_KEY.to_owned()),
-            (S3_REGION.to_owned(), REGION.to_owned()),
-            (S3_PATH_STYLE_ACCESS.to_owned(), "true".to_owned()),
-        ])
+        self.stack.catalog_props()
     }
 
     async fn seed_catalog(&self) -> impl Catalog {
@@ -590,7 +474,7 @@ impl Engine {
             tempfile::tempdir().expect("tmp").path(),
         ))));
         let registry = Arc::new(IcebergStarTreeRegistry::new());
-        let s3 = Arc::new(env.object_store_config.clone());
+        let s3 = Arc::new(env.stack.object_store.clone());
         // Index store = FlareDB's own bucket/prefix. For the test we reuse the
         // same `MinIO` bucket under a dedicated prefix (never co-located with the
         // table's data path).
@@ -629,20 +513,21 @@ impl Engine {
             query_planner,
             Arc::clone(&planner_sink),
         );
-        parts.object_store = Some(Arc::new(env.object_store_config.clone()));
+        parts.object_store = Some(Arc::new(env.stack.object_store.clone()));
         let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 
         Self {
             ctx,
             registry,
-            object_store_config: env.object_store_config.clone(),
+            object_store_config: env.stack.object_store.clone(),
         }
     }
 
     async fn attach(&self, env: &IcebergTestEnv) {
         let attach_sql = format!(
-            "ATTACH ICEBERG CATALOG lake OPTIONS (uri='{}', warehouse='s3://{BUCKET}/wh')",
-            env.rest_uri
+            "ATTACH ICEBERG CATALOG lake OPTIONS (uri='{}', warehouse='{}')",
+            env.stack.rest_uri,
+            env.stack.warehouse()
         );
         let request = parse_attach_iceberg_catalog(&attach_sql)
             .expect("attach parse")

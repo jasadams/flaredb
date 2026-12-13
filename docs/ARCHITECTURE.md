@@ -364,11 +364,16 @@ The read replica was removed in Phase 2 (FLA-225) and is to be restored after Ph
 
 - `scripts/dev-build cargo test --locked`; layout and commands in `.claude/build-test.md` and
   [`TESTING.md`](TESTING.md). The Iceberg end-to-end tests over the writer's file catalog (local or in-memory `s3://`
-  warehouse) run by default, including a restart. Only tests that need a real external
-  service are `#[ignore]`d: a foreign REST catalog with MinIO (`iceberg_attach_e2e`,
-  `iceberg_startree_e2e`), real MinIO (`s3_upsert_concurrent_e2e`),
-  a Kafka broker (`src/recovery_acceptance.rs`, `src/ingestion/`), and one case blocked
-  upstream (`startree_refuses_deletion_vector_table`).
+  warehouse) run by default, including a restart. The default suite also runs
+  `iceberg_interop_e2e`, which proves both directions against PyIceberg: it needs a
+  container runtime (its own REST catalog + MinIO) and the pinned PyIceberg venv
+  (`scripts/iceberg-interop/setup-venv.sh`), and fails rather than skips when either is
+  missing. Its upsert case is `#[ignore]`d for FLA-254 (upsert deletes are not written to
+  Iceberg). Only tests that need a real external service are `#[ignore]`d: a foreign REST
+  catalog with MinIO (`iceberg_attach_e2e`, `iceberg_startree_e2e`), real MinIO
+  (`s3_upsert_concurrent_e2e`), a Kafka broker (`src/recovery_acceptance.rs`,
+  `src/ingestion/`), and one case blocked upstream
+  (`startree_refuses_deletion_vector_table`).
 - `tests/query_path_e2e.rs` (index use), `tests/plan_baseline.rs` and `tests/snapshots/`
   (plan snapshots, `cargo insta test --unreferenced=reject`).
 - Benchmarks use ClickBench: `benchmarks/clickbench_benchmark.sh`, table and star-tree

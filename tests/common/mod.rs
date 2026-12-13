@@ -1238,6 +1238,81 @@ pub fn new_harness_catalog(data_dir: &Path) -> Arc<RwLock<Catalog>> {
     Arc::new(RwLock::new(Catalog::new(data_dir)))
 }
 
+/// The caches a restarted server's startup step invalidates.
+pub struct RecoveryCaches {
+    pub metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache,
+    pub star_tree: rust_olap::index_cache::StarTreeIndexCache,
+    pub inverted: rust_olap::index_cache::InvertedIndexCache,
+    pub bloom: rust_olap::index_cache::BloomFilterCache,
+}
+
+impl RecoveryCaches {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
+            star_tree: rust_olap::index_cache::StarTreeIndexCache::new(1 << 20),
+            inverted: rust_olap::index_cache::InvertedIndexCache::new(1 << 20),
+            bloom: rust_olap::index_cache::BloomFilterCache::new(1 << 20),
+        }
+    }
+}
+
+impl Default for RecoveryCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What the startup step rebuilds in memory: the catalog, the validity registry
+/// and the upsert key indexes.
+pub struct RecoveredTables {
+    pub catalog: Arc<RwLock<Catalog>>,
+    pub bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
+    pub pk: rust_olap::upsert::PkIndexRegistry,
+}
+
+/// Rebuild the in-memory catalog and every committed segment from Iceberg — the
+/// startup step a restarted server runs. Panics with the table names when a
+/// catalog load or a recovery fails: a test must not serve from partial state.
+pub async fn recover_from_iceberg(
+    data_dir: &Path,
+    sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
+    caches: &RecoveryCaches,
+) -> RecoveredTables {
+    let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
+    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    let pk = rust_olap::upsert::new_pk_index_registry();
+    let definitions =
+        rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, sink.as_ref())
+            .await
+            .expect("load the catalog from Iceberg")
+            .failures;
+    assert!(definitions.is_empty(), "catalog loads: {definitions:?}");
+    let failures = rust_olap::committed_recovery::recover_committed_tables(
+        data_dir,
+        &catalog,
+        rust_olap::committed_recovery::RecoveryTargets {
+            sink: sink.as_ref(),
+            bitmap_registry: &bitmaps,
+            pk_index_registry: &pk,
+            parquet_metadata_cache: &caches.metadata,
+            star_tree_cache: &caches.star_tree,
+            inverted_cache: &caches.inverted,
+            bloom_cache: &caches.bloom,
+            range_cache: None,
+        },
+    )
+    .await
+    .expect("recover committed tables");
+    assert!(failures.is_empty(), "recoveries: {failures:?}");
+    RecoveredTables {
+        catalog,
+        bitmaps,
+        pk,
+    }
+}
+
 /// A writer sink over a file catalog with a local warehouse, both under
 /// `data_dir` — what the server opens without `--iceberg-warehouse`.
 pub async fn local_warehouse_sink(data_dir: &Path) -> Arc<rust_olap::iceberg_sink::IcebergSink> {

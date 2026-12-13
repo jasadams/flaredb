@@ -19,7 +19,7 @@ use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use rust_olap::bitmap_registry::{BitmapRegistry, get_bitmap, new_bitmap_registry};
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
 use rust_olap::committed_recovery::{
-    RecoveryTargets, load_catalog_from_iceberg, recover_committed_table, recover_committed_tables,
+    RecoveryTargets, load_catalog_from_iceberg, recover_committed_table,
 };
 use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
 use rust_olap::index_state::{
@@ -227,62 +227,19 @@ struct Restarted {
     pk: rust_olap::upsert::PkIndexRegistry,
 }
 
-/// The caches a restarted server's startup step invalidates.
-struct Caches {
-    metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache,
-    star_tree: rust_olap::index_cache::StarTreeIndexCache,
-    inverted: rust_olap::index_cache::InvertedIndexCache,
-    bloom: rust_olap::index_cache::BloomFilterCache,
-}
-
-impl Caches {
-    fn new() -> Self {
-        Self {
-            metadata: rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
-            star_tree: rust_olap::index_cache::StarTreeIndexCache::new(1 << 20),
-            inverted: rust_olap::index_cache::InvertedIndexCache::new(1 << 20),
-            bloom: rust_olap::index_cache::BloomFilterCache::new(1 << 20),
-        }
-    }
-}
-
 /// Reopen `data_dir` and run the startup step with fresh in-memory state.
 async fn restart(data_dir: &Path) -> Restarted {
-    restart_with(data_dir, &Caches::new()).await
+    restart_with(data_dir, &common::RecoveryCaches::new()).await
 }
 
-async fn restart_with(data_dir: &Path, caches: &Caches) -> Restarted {
+async fn restart_with(data_dir: &Path, caches: &common::RecoveryCaches) -> Restarted {
     let sink = common::local_warehouse_sink(data_dir).await;
-    let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
-    let bitmaps = new_bitmap_registry();
-    let pk = rust_olap::upsert::new_pk_index_registry();
-    let definitions = load_catalog_from_iceberg(&catalog, &sink)
-        .await
-        .unwrap()
-        .failures;
-    assert!(definitions.is_empty(), "{definitions:?}");
-    let failures = recover_committed_tables(
-        data_dir,
-        &catalog,
-        RecoveryTargets {
-            sink: &sink,
-            bitmap_registry: &bitmaps,
-            pk_index_registry: &pk,
-            parquet_metadata_cache: &caches.metadata,
-            star_tree_cache: &caches.star_tree,
-            inverted_cache: &caches.inverted,
-            bloom_cache: &caches.bloom,
-            range_cache: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(failures.is_empty(), "{failures:?}");
+    let recovered = common::recover_from_iceberg(data_dir, &sink, caches).await;
     Restarted {
-        catalog,
+        catalog: recovered.catalog,
         sink,
-        bitmaps,
-        pk,
+        bitmaps: recovered.bitmaps,
+        pk: recovered.pk,
     }
 }
 
@@ -705,7 +662,7 @@ async fn a_record_for_another_file_is_reset_and_its_old_sidecars_retired() {
     record.parquet_location = "/an/older/generation.parquet".to_owned();
     record.write(&stale_dir).unwrap();
 
-    let caches = Caches::new();
+    let caches = common::RecoveryCaches::new();
     caches.inverted.get_or_load(&inverted_file).unwrap();
     assert_eq!(caches.inverted.entry_count(), 1);
 
@@ -987,7 +944,7 @@ async fn a_runtime_recovery_leaves_superseded_index_files_in_place() {
     let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
-    let caches = Caches::new();
+    let caches = common::RecoveryCaches::new();
     let failures = load_catalog_from_iceberg(&catalog, &sink)
         .await
         .unwrap()
