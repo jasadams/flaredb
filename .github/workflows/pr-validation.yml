@@ -71,6 +71,18 @@ jobs:
       - name: Install pinned cargo-insta
         run: cargo install cargo-insta --version 1.49.0 --locked
 
+      # The Iceberg interoperability tests (FLA-253) use an independent Iceberg
+      # implementation, PyIceberg, as test tooling (FlareDB stays pure Rust) and
+      # start their own REST catalog and MinIO containers. A missing interpreter
+      # or container runtime fails those tests instead of skipping them.
+      - name: Install Python for the Iceberg interoperability tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the pinned PyIceberg interoperability tooling
+        run: scripts/iceberg-interop/setup-venv.sh
+
       # One test run covering both contracts: `cargo insta test` runs the
       # same default-profile suite as `cargo test --no-fail-fast` (it passes
       # --no-fail-fast itself and lets every target run), then fails on any

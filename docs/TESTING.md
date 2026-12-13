@@ -24,6 +24,35 @@ catalog with an `s3://` warehouse in the in-memory object store, so they run in 
 `cargo test` with no container runtime. `iceberg_sink_e2e` includes a restart (a sink reopened
 over the same directory).
 
+### Iceberg interoperability tests (an independent engine)
+
+`tests/iceberg_interop_e2e.rs` proves both directions against **PyIceberg**, an independent
+Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
+
+- FlareDB writes an append-only table over every scalar type it ingests through its REST
+  sink; PyIceberg reads it through the REST catalog, and both PyIceberg and FlareDB's
+  `ATTACH ICEBERG CATALOG` `SELECT *` must return the same exact rows, including NULLs.
+- PyIceberg writes the same mapped column types; FlareDB attaches the catalog and its
+  `SELECT *` must match.
+- The upsert case is `#[ignore]`d with the reason `FLA-254`: upsert validity lives in
+  FlareDB's memory and no Iceberg delete files are written, so another engine still sees
+  superseded rows. Remove the ignore when FLA-254 lands.
+- Position deletes are not covered yet: PyIceberg 0.12.0 does not implement merge-on-read
+  deletes (it warns and rewrites copy-on-write), so it cannot write position delete files.
+
+Both prerequisites are checked by the tests: a missing tool fails the test with the setup command,
+locally and in CI, so the cases cannot silently drop out of a local full-suite run or a review.
+
+1. `scripts/iceberg-interop/setup-venv.sh` creates the pinned PyIceberg venv at
+   `$HOME/.cache/flaredb/iceberg-interop-venv` (override with
+   `FLAREDB_ICEBERG_INTEROP_VENV`, or point `FLAREDB_ICEBERG_INTEROP_PYTHON` at an
+   interpreter that already has PyIceberg 0.12.0). It needs Python >= 3.10.
+2. A container runtime for `testcontainers`: the tests start their own private
+   `apache/iceberg-rest-fixture` REST catalog and MinIO on a unique network and ports.
+   Podman setup is the same as for the ignored tests above.
+
+CI installs the venv before the test step, so the cases run in the default suite.
+
 ### Kafka ingest throughput
 
 `benchmarks/ingest_throughput.sh` (about a minute; needs a container runtime, `docker` by default or

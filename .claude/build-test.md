@@ -77,6 +77,11 @@ Tests use the default profile and features. Strict clippy covers production
 library/binary targets; the separate test/example lint backlog remains FLA-140.
 The Iceberg end-to-end tests that use the writer's own file catalog (a local or
 in-memory `s3://` warehouse) run in the regular suite with no container runtime.
+The Iceberg interoperability tests (`tests/iceberg_interop_e2e.rs`) also run in
+the regular suite, but they start their own REST catalog and MinIO containers and
+need the pinned PyIceberg venv (`scripts/iceberg-interop/setup-venv.sh`); CI
+installs it, and a missing interpreter or container runtime fails the test
+(never skips), so a local full-suite run and a review see the same gate.
 The regular suite leaves `#[ignore]` cases unexecuted: the ones that need a real
 external service (a foreign REST catalog with MinIO, real MinIO, a Kafka broker)
 and one blocked upstream. Each carries a one-line reason and, in its module docs,

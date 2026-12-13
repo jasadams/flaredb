@@ -68,6 +68,10 @@ The end-to-end test (`tests/iceberg_attach_e2e.rs`) brings up MinIO + an
 unpartitioned table with iceberg-rust's own writer, then attaches and queries it.
 It is `#[ignore]`d so plain `cargo test` stays fast.
 
+The interoperability tests (`tests/iceberg_interop_e2e.rs`) prove the other
+direction with an independent Iceberg implementation, PyIceberg, and run in the
+default suite; see `docs/TESTING.md` for their prerequisites.
+
 This project uses **podman**, not docker. Point testcontainers at the podman
 socket and disable the Ryuk reaper (rootless podman can't run it):
 
