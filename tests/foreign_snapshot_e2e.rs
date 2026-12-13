@@ -636,11 +636,22 @@ async fn publish_ready_foreign_artifact(
     config: &StarTreeConfig,
     batches: &[RecordBatch],
 ) {
-    let key = artifact_key("index-store", catalog, &namespace, table, snapshot);
+    let key = artifact_key(
+        "index-store",
+        catalog,
+        &namespace,
+        table,
+        snapshot,
+        &config.config_hash(),
+        &uuid::Uuid::new_v4().to_string(),
+    );
     let url = upload_foreign_artifact(s3, &key, config, batches).await;
     let qualified = format!("{catalog}.{namespace}.{table}");
     registry.register_config(&qualified, config.clone(), snapshot);
-    registry.mark_ready(&qualified, snapshot, url);
+    assert!(
+        registry.mark_ready(&qualified, snapshot, &config.config_hash(), url),
+        "the configured build must publish"
+    );
 }
 
 fn collect_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
@@ -772,23 +783,19 @@ async fn the_artifact_chosen_by_the_rewrite_is_the_one_planned() {
     changed.metric_aggregations[0]
         .functions
         .push(AggregationFunction::Count);
-    // Upload the replacement under a DIFFERENT key so the statement's captured
-    // URL still points at the original bytes.
-    let alt_key = format!(
-        "{}.replaced",
-        artifact_key(
-            "index-store",
-            "lake",
-            &sink.namespace().to_url_string(),
-            "events",
-            snapshot,
-        )
-    );
-    let alt_url =
-        upload_foreign_artifact(&s3, &alt_key, &changed, &[events_batch(&[("US", 999)])]).await;
-    let qualified = format!("lake.{}.events", sink.namespace().to_url_string());
-    registry.register_config(&qualified, changed, snapshot);
-    registry.mark_ready(&qualified, snapshot, alt_url);
+    // Production key derivation gives every build a unique URL, so publishing
+    // the replacement cannot overwrite the statement's captured bytes.
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        snapshot,
+        &changed,
+        &[events_batch(&[("US", 999)])],
+    )
+    .await;
 
     let plan = state
         .create_physical_plan(&optimized)
@@ -880,4 +887,120 @@ async fn a_ready_artifact_for_an_unregistered_catalog_does_not_rewrite() {
         vec![("DE".to_owned(), 20), ("US".to_owned(), 10)],
         "the plain scan returns the correct result"
     );
+}
+
+/// Rebuilding the same snapshot after DROP+CREATE STARTREE must serve the new
+/// config's bytes: production keys include the config fingerprint and a unique
+/// build id, and the local cache is keyed by the artifact URL, so the C1 object
+/// is never reused for C2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuilding_the_same_snapshot_serves_the_new_config_artifact() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = common::new_harness_catalog(&data_dir);
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let events = events_schema();
+    sink.create_table(
+        &catalog,
+        "events",
+        &events,
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create table");
+    let rows = events_batch(&[("US", 10), ("DE", 20)]);
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![rows.clone()],
+        0,
+        0,
+    )
+    .await;
+    let snapshot = sink.current_snapshot_id("events").await.expect("snapshot");
+    let s3 = common::in_memory_s3_config("foreign-index");
+    let registry = Arc::new(IcebergStarTreeRegistry::new());
+    registry
+        .register_catalog("lake", sink.catalog(), Some(Arc::clone(&s3)))
+        .expect("register catalog");
+    registry
+        .set_index_store(Arc::clone(&s3), "index-store")
+        .expect("index store");
+    let c1 = star_tree_config();
+    let namespace = sink.namespace().to_url_string();
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        namespace.clone(),
+        "events",
+        snapshot,
+        &c1,
+        &[rows.clone()],
+    )
+    .await;
+
+    let ctx = star_tree_session(
+        &catalog,
+        &data_dir,
+        Arc::clone(&sink),
+        new_bitmap_registry(),
+        Arc::clone(&registry),
+    );
+    attach_iceberg_catalog_from_handle(&ctx, "lake", sink.catalog())
+        .await
+        .expect("attach");
+    assert_eq!(
+        count(&ctx, "SELECT SUM(duration_ms) FROM lake.flaredb.events").await,
+        30,
+        "C1 SUM works before the rebuild"
+    );
+
+    // DROP + CREATE STARTREE with a new config (SUM + COUNT), same snapshot.
+    let qualified = format!("lake.{namespace}.events");
+    registry.drop_config(&qualified);
+    let mut c2 = c1.clone();
+    c2.metric_aggregations[0]
+        .functions
+        .push(AggregationFunction::Count);
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        namespace,
+        "events",
+        snapshot,
+        &c2,
+        &[rows],
+    )
+    .await;
+
+    let sql = "SELECT COUNT(duration_ms) FROM lake.flaredb.events";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    assert_eq!(
+        extract_query_path(&plan).path,
+        QueryPath::SegmentQuery,
+        "the rebuilt C2 artifact must serve"
+    );
+    let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+    let total: i64 = batches
+        .iter()
+        .map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0)
+        })
+        .sum();
+    assert_eq!(total, 2, "the C2-only metric comes from the C2 artifact");
 }

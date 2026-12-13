@@ -545,6 +545,8 @@ impl Engine {
             &namespace,
             "events",
             snapshot,
+            &serving_config.config_hash(),
+            &uuid::Uuid::new_v4().to_string(),
         );
         rust_olap::object_storage::put_object_bytes(&store, &key, bytes)
             .await
@@ -552,10 +554,14 @@ impl Engine {
         let qualified = format!("{OWNED_CATALOG_NAME}.{namespace}.events");
         self.registry
             .register_config(&qualified, serving_config.clone(), snapshot);
-        self.registry.mark_ready(
-            &qualified,
-            snapshot,
-            Arc::from(format!("s3://{}/{}", store.bucket, key).as_str()),
+        assert!(
+            self.registry.mark_ready(
+                &qualified,
+                snapshot,
+                &serving_config.config_hash(),
+                Arc::from(format!("s3://{}/{}", store.bucket, key).as_str()),
+            ),
+            "the serving config must publish"
         );
     }
 

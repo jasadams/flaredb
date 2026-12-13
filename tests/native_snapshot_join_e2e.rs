@@ -360,3 +360,51 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
         "names the generation change, got: {error}"
     );
 }
+
+/// A fully-qualified native reference (`datafusion.public.events`) is still a
+/// native table: it must take the owned path, rewrite and return the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fully_qualified_native_reference_still_rewrites() {
+    let h = common::build_events_harness().await;
+    let bare = "SELECT event_date, SUM(duration_ms) FROM events GROUP BY event_date";
+    let qualified =
+        "SELECT event_date, SUM(duration_ms) FROM datafusion.public.events GROUP BY event_date";
+
+    let plan = h
+        .ctx
+        .sql(qualified)
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let path = rust_olap::query_path::extract_query_path(&plan);
+    assert_eq!(
+        path.path,
+        rust_olap::query_path::QueryPath::SegmentQuery,
+        "a 3-part native reference must still be rewritten: {path:?}"
+    );
+    assert!(path.indexed_segments > 0, "index used: {path:?}");
+
+    let qualified_rows = collect(plan, h.ctx.task_ctx())
+        .await
+        .expect("qualified collect");
+    let bare_rows = h
+        .ctx
+        .sql(bare)
+        .await
+        .expect("bare plan")
+        .collect()
+        .await
+        .expect("bare collect");
+    let render = |batches: &[RecordBatch]| {
+        datafusion::arrow::util::pretty::pretty_format_batches(batches)
+            .expect("pretty")
+            .to_string()
+    };
+    assert_eq!(
+        render(&qualified_rows),
+        render(&bare_rows),
+        "the 3-part native reference returns the same aggregate"
+    );
+}
