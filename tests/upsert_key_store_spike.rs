@@ -19,21 +19,33 @@
 //! - **memory** — today's map exactly as `src/upsert/manager.rs` keeps it:
 //!   `HashMap<u64, RecordLocation>` keyed by the manager's own
 //!   [`hash_pk_bytes`] (xxh64 over the PK's LE bytes). The value is the real
-//!   [`RecordLocation`] (`SegmentRef::Immutable` with an owned, per-entry
-//!   `segment_id: String`, plus `doc_id`), built the way
-//!   `stage_segment_index` builds it during a rebuild. `HashMap::new` starts
+//!   [`RecordLocation`] for a rebuilt map (`SegmentRef::Immutable` with an
+//!   owned, per-entry `segment_id: String`, plus `doc_id`), built the way
+//!   `stage_segment_index` builds it during a rebuild. Live ingestion stores
+//!   `SegmentRef::Mutable(Arc)` and is cheaper per entry; this baseline is the
+//!   rebuilt-from-Iceberg state that FLA-251 replaces. `HashMap::new` starts
 //!   empty, like `PartitionUpsertManager::new`.
-//! - **fjall-whole** — a fjall keyspace configured as FLA-251 would use it,
-//!   with a budget that holds the whole map: 1.5× the measured whole-map
-//!   memtable footprint for the memtable (50% headroom for update versions)
-//!   and the same again for the shared block cache.
-//! - **fjall-tenth** — one tenth of that budget at the same split, so the
-//!   workload runs in the spilled regime.
+//! - **fjall-whole** — a fjall keyspace with a budget that holds the whole
+//!   map: 3× the measured whole-map memtable footprint, 70% memtable (2.1× the
+//!   map, enough for the map plus the update versions the workloads add) and
+//!   30% block cache.
+//! - **fjall-tenth** — one tenth of the whole-map budget total, split 50/50,
+//!   so the workload runs in the spilled regime. `FLA250_BUDGET_TOTAL_BYTES`
+//!   overrides the total with a fixed absolute budget.
+//! - **fjall-tenth-manual-journal** — `fjall-tenth` opened with
+//!   `manual_journal_persist(true)`: the journal is never persisted per insert,
+//!   only when its buffer fills or the database closes (a disposable cache
+//!   would choose this). Insert and uniform-update workloads only.
 //! - **rebuild-row-by-row**, **rebuild-bulk** — rebuild of the largest size
 //!   from scratch, through the normal `insert` API and through fjall's sorted
-//!   bulk ingestion. The sort the bulk path needs is timed separately.
-//! - **sweep-25**, **sweep-50**, **sweep-75** — the same spilled budget split
-//!   with different memtable shares, to recommend a split.
+//!   bulk ingestion. The bulk path sorts the real `(key, value)` pairs itself;
+//!   prepare, sort and ingest are timed separately and the memory they need is
+//!   inside the sampled window. `FLA250_REBUILD_BUDGET` selects `whole` or
+//!   `tenth` (default `tenth`).
+//! - **sweep-25**, **sweep-50**, **sweep-75** — the spilled budget total with
+//!   different memtable shares, to compare split strategies. Sweep 50/50 is the
+//!   same configuration as `fjall-tenth`, which gives a run-to-run variance
+//!   check.
 //! - **calibrate** — measures the whole-map memtable bytes per key, so later
 //!   arms can be given the same budget through
 //!   `FLA250_MEMTABLE_BYTES_PER_KEY`.
@@ -60,26 +72,29 @@
 //! 3. **update-recent** — 90% of updates on the newest 10% of inserted keys,
 //!    the rest uniform.
 //!
-//! Per-row cost is the median over batches, reported with throughput. Disk is
-//! read from fjall after the memtable is rotated and `major_compact` settles;
-//! journals are reported separately because fjall preallocates 64 MiB per
-//! journal. Peak RSS is sampled from the OS (`ps -o rss`) every 250 ms as
+//! Per-row wall cost and per-row process CPU cost (from `ps -o time`, which
+//! includes fjall's background flush/compaction threads) are medians over
+//! batches; batch size is 100k rows at 1M keys and 1M rows at 10M/100M. Disk
+//! is read from fjall after the memtable is rotated and `major_compact`
+//! settles; journals are reported separately because fjall preallocates 64 MiB
+//! per journal. Peak RSS is sampled from the OS (`ps -o rss`) every 250 ms as
 //! growth over the arm's baseline, and fjall's own accounting (`cache_size`,
-//! `write_buffer_size`) is reported next to it.
+//! `write_buffer_size`) is reported next to it. Room the two do not explain is
+//! reported as one "unattributed" number, not split by guess.
 //!
 //! # fjall configuration (what FLA-251 would use)
 //!
 //! One database per process (one directory), one keyspace per upsert table,
 //! write-ahead log not fsynced (fjall's default per-write
-//! `PersistMode::Buffer`: flush to OS buffers, no `fsync`), memory budget split
+//! `PersistMode::Buffer`: flush to OS buffers, no `fsync`; the
+//! `fjall-tenth-manual-journal` arm compares the manual variant), memory budget split
 //! between the keyspace's memtable (`max_memtable_size`) and the shared block
 //! cache (`cache_size`), default block/filter/compaction policies, `lz4` data
 //! block compression (fjall's default features).
 //!
 //! # Running it
 //!
-//! One process per arm, from the built test binary (see the module docs of the
-//! PR for the exact commands):
+//! One process per arm, from the built test binary:
 //!
 //! ```text
 //! FLA250_ARM=memory FLA250_SIZES=1m <test-binary> --ignored --nocapture
@@ -93,6 +108,9 @@
 //! lockf -k ~/.cache/build-locks/flaredb.lock scripts/dev-build cargo test \
 //!     --locked --release --test upsert_key_store_spike --no-run
 //! ```
+//!
+//! The test refuses to run without `--release`, because none of these numbers
+//! are meaningful in a debug build.
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -112,17 +130,17 @@ use rust_olap::upsert::manager::{RecordLocation, SegmentRef, hash_pk_bytes};
 /// silently refer to a different store.
 const FJALL_VERSION: &str = "3.1.13";
 
-const ARMS: [&str; 9] = [
+const ARMS: [&str; 10] = [
     "calibrate",
     "memory",
     "fjall-whole",
     "fjall-tenth",
+    "fjall-tenth-manual-journal",
     "rebuild-row-by-row",
     "rebuild-bulk",
     "sweep-25",
     "sweep-50",
     "sweep-75",
-    // Listed last so the error message reads naturally.
 ];
 
 /// Rows per sealed segment in production. Only shapes the `(segment, row)`
@@ -346,6 +364,52 @@ fn current_rss_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
+/// Cumulative process CPU seconds (user + system, all threads) from
+/// `ps -o time`. Unlike a per-row wall clock this includes fjall's background
+/// flush and compaction threads, so it is the figure to compare with an
+/// existing ingest CPU-per-row baseline.
+fn process_cpu_secs() -> Option<f64> {
+    let pid = std::process::id().to_string();
+    let output = std::process::Command::new("ps")
+        .args(["-o", "time=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_cpu_time(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// Parse `[[dd-]hh:]mm:ss.cc` as printed by `ps -o time`.
+fn parse_cpu_time(text: &str) -> Option<f64> {
+    let (days, rest) = match text.split_once('-') {
+        Some((days, rest)) => (days.parse::<f64>().ok()?, rest),
+        None => (0.0, text),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (secs, rest) = match parts.split_last() {
+        Some((secs, rest)) => (secs.parse::<f64>().ok()?, rest),
+        None => return None,
+    };
+    let mins = match rest.last() {
+        Some(v) => v.parse::<f64>().ok()?,
+        None => 0.0,
+    };
+    let hours = match rest.first() {
+        Some(v) if rest.len() == 2 => v.parse::<f64>().ok()?,
+        _ => 0.0,
+    };
+    Some(days * 86_400.0 + hours * 3_600.0 + mins * 60.0 + secs)
+}
+
+/// CPU consumed since `since`, if both probes worked.
+fn cpu_delta(since: Option<f64>) -> Option<f64> {
+    match (since, process_cpu_secs()) {
+        (Some(before), Some(after)) => Some((after - before).max(0.0)),
+        _ => None,
+    }
+}
+
 /// Samples process RSS on a background thread while an arm runs.
 struct RssSampler {
     stop: Arc<AtomicBool>,
@@ -414,6 +478,7 @@ struct Workload {
     miss_rows: usize,
     batch_secs: Vec<f64>,
     per_row_ns: Vec<f64>,
+    cpu_per_row_ns: Vec<f64>,
     /// Largest `Database::write_buffer_size()` seen at a batch boundary.
     write_buffer_bytes: u64,
 }
@@ -424,6 +489,24 @@ impl Workload {
         self.batch_secs.push(elapsed.as_secs_f64());
         self.per_row_ns
             .push(elapsed.as_secs_f64() * 1e9 / rows as f64);
+    }
+
+    /// Process CPU for the batch, including background flush/compaction.
+    fn record_cpu(&mut self, rows: usize, cpu_secs: Option<f64>) {
+        if let Some(cpu_secs) = cpu_secs {
+            self.cpu_per_row_ns.push(cpu_secs * 1e9 / rows as f64);
+        }
+    }
+
+    fn median_cpu_per_row_ns(&self) -> f64 {
+        let mut sorted = self.cpu_per_row_ns.clone();
+        sorted.sort_unstable_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 0 {
+            (sorted[mid - 1] + sorted[mid]) / 2.0
+        } else {
+            sorted[mid]
+        }
     }
 
     fn total_secs(&self) -> f64 {
@@ -461,6 +544,14 @@ impl Workload {
             self.per_row_ns.iter().all(|ns| ns.is_finite() && *ns > 0.0),
             "{context}: every batch must take measurable time"
         );
+        assert!(
+            !self.cpu_per_row_ns.is_empty()
+                && self
+                    .cpu_per_row_ns
+                    .iter()
+                    .all(|ns| ns.is_finite() && *ns >= 0.0),
+            "{context}: ps -o time must provide a CPU sample per batch"
+        );
     }
 }
 
@@ -497,6 +588,10 @@ fn report_workload(arm: &str, keys: usize, name: &str, workload: &Workload) {
         (
             "throughput_rows_per_sec",
             format!("{:.0}", workload.throughput_rows_per_sec()),
+        ),
+        (
+            "median_cpu_ns_per_row",
+            format!("{:.0}", workload.median_cpu_per_row_ns()),
         ),
         ("hit_rows", workload.hit_rows.to_string()),
         ("miss_rows", workload.miss_rows.to_string()),
@@ -562,6 +657,14 @@ fn report_environment(base: &Path, arm: &str, sizes: &[usize]) {
             free_bytes.map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
         ),
         ("rustc", rustc_version()),
+        (
+            "profile",
+            if cfg!(debug_assertions) {
+                "debug".to_owned()
+            } else {
+                "release".to_owned()
+            },
+        ),
         ("fjall", lockfile_package_version("fjall")),
         ("lsm_tree", lockfile_package_version("lsm-tree")),
         (
@@ -682,9 +785,29 @@ fn whole_budget(memtable_bytes_per_key: u64, keys: usize) -> ArmBudget {
     ArmBudget::split(need.saturating_mul(3), 70)
 }
 
-/// One tenth of the whole-map budget, at the same split: the spilled case.
+/// The spilled case: one tenth of the whole-map budget total, split 50/50.
+/// `FLA250_BUDGET_TOTAL_BYTES` replaces the total with a fixed absolute
+/// budget, which is how a fixed FLA-251 budget is tested across key counts.
 fn tenth_budget(whole: ArmBudget) -> ArmBudget {
-    ArmBudget::split(whole.total_bytes() / 10, 50)
+    let total = std::env::var("FLA250_BUDGET_TOTAL_BYTES")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("FLA250_BUDGET_TOTAL_BYTES must be bytes")
+        })
+        .unwrap_or_else(|| whole.total_bytes() / 10);
+    ArmBudget::split(total, 50)
+}
+
+fn budget_total_override() -> Option<u64> {
+    std::env::var("FLA250_BUDGET_TOTAL_BYTES")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("FLA250_BUDGET_TOTAL_BYTES must be bytes")
+        })
 }
 
 /// Bytes of memtable a whole map of [`CALIBRATION_KEYS`] keys needs, measured
@@ -767,6 +890,7 @@ impl MemoryArm {
     fn preload(&mut self, keys: &[u64], batches: &[usize], workload: &mut Workload) {
         let mut offset = 0;
         for &rows in batches {
+            let cpu_start = process_cpu_secs();
             let start = Instant::now();
             for index in offset..offset + rows {
                 let key = keys[index];
@@ -781,6 +905,7 @@ impl MemoryArm {
                     .insert(key, fixture_location(&self.segment_ids, index));
             }
             workload.record(rows, start.elapsed());
+            workload.record_cpu(rows, cpu_delta(cpu_start));
             offset += rows;
         }
         assert_eq!(
@@ -792,6 +917,7 @@ impl MemoryArm {
     /// Updates: lookup must find the key, then the write replaces it.
     fn update(&mut self, keys: &[u64], targets: &[Vec<usize>], workload: &mut Workload) {
         for batch in targets {
+            let cpu_start = process_cpu_secs();
             let start = Instant::now();
             for &index in batch {
                 let key = keys[index];
@@ -806,6 +932,7 @@ impl MemoryArm {
                     .insert(key, fixture_location(&self.segment_ids, index));
             }
             workload.record(batch.len(), start.elapsed());
+            workload.record_cpu(batch.len(), cpu_delta(cpu_start));
         }
         assert_eq!(
             workload.miss_rows, 0,
@@ -828,14 +955,25 @@ struct FjallArm {
 }
 
 impl FjallArm {
-    fn open(dir: PathBuf, budget: ArmBudget, segment_ids: Vec<String>) -> Self {
+    fn open(
+        dir: PathBuf,
+        budget: ArmBudget,
+        segment_ids: Vec<String>,
+        manual_journal: bool,
+    ) -> Self {
         let db = Database::builder(&dir)
             .cache_size(budget.cache_bytes)
             .open()
             .expect("open fjall database");
         let keyspace = db
             .keyspace(KEYSPACE_NAME, || {
-                KeyspaceCreateOptions::default().max_memtable_size(budget.memtable_bytes)
+                let options =
+                    KeyspaceCreateOptions::default().max_memtable_size(budget.memtable_bytes);
+                if manual_journal {
+                    options.manual_journal_persist(true)
+                } else {
+                    options
+                }
             })
             .expect("open fjall keyspace");
         Self {
@@ -857,6 +995,7 @@ impl FjallArm {
     fn preload(&mut self, keys: &[u64], batches: &[usize], workload: &mut Workload) {
         let mut offset = 0;
         for &rows in batches {
+            let cpu_start = process_cpu_secs();
             let start = Instant::now();
             for index in offset..offset + rows {
                 let key = keys[index].to_be_bytes();
@@ -871,6 +1010,7 @@ impl FjallArm {
                 self.keyspace.insert(key, value).expect("fjall insert");
             }
             workload.record(rows, start.elapsed());
+            workload.record_cpu(rows, cpu_delta(cpu_start));
             self.note_write_buffer(workload);
             offset += rows;
         }
@@ -883,6 +1023,7 @@ impl FjallArm {
     /// Updates: lookup must find the key, then the write replaces it.
     fn update(&mut self, keys: &[u64], targets: &[Vec<usize>], workload: &mut Workload) {
         for batch in targets {
+            let cpu_start = process_cpu_secs();
             let start = Instant::now();
             for &index in batch {
                 let key = keys[index].to_be_bytes();
@@ -897,6 +1038,7 @@ impl FjallArm {
                 self.keyspace.insert(key, value).expect("fjall insert");
             }
             workload.record(batch.len(), start.elapsed());
+            workload.record_cpu(batch.len(), cpu_delta(cpu_start));
             self.note_write_buffer(workload);
         }
         assert_eq!(
@@ -1077,12 +1219,26 @@ fn run_fjall_arm(
     keys: &[u64],
     budget: ArmBudget,
     segment_ids: Vec<String>,
+    manual_journal: bool,
+    include_recent_workload: bool,
 ) {
     let count = keys.len();
     let dir = fresh_dir(base, arm_name);
     let (uniform, recent) = pregenerated_targets(count);
     let sampler = RssSampler::start(arm_name);
-    let mut arm = FjallArm::open(dir, budget, segment_ids);
+    let mut arm = FjallArm::open(dir, budget, segment_ids, manual_journal);
+    report_line(&[
+        ("arm", arm_name.to_owned()),
+        ("keys", count.to_string()),
+        (
+            "journal_mode",
+            if manual_journal {
+                "manual (persist only on buffer fill or close)".to_owned()
+            } else {
+                "per-write PersistMode::Buffer (no fsync)".to_owned()
+            },
+        ),
+    ]);
     let batches = preload_batches(count);
     let mut insert = Workload::default();
     arm.preload(keys, &batches, &mut insert);
@@ -1099,9 +1255,11 @@ fn run_fjall_arm(
     let mut update_uniform = Workload::default();
     arm.update(keys, &uniform, &mut update_uniform);
     report_workload(arm_name, count, "update-uniform", &update_uniform);
-    let mut update_recent = Workload::default();
-    arm.update(keys, &recent, &mut update_recent);
-    report_workload(arm_name, count, "update-recent", &update_recent);
+    if include_recent_workload {
+        let mut update_recent = Workload::default();
+        arm.update(keys, &recent, &mut update_recent);
+        report_workload(arm_name, count, "update-recent", &update_recent);
+    }
     report_rss(arm_name, count, &sampler, Some(budget.total_bytes()));
     arm.report_accounting(arm_name, count, "after_updates", sampler.growth());
 
@@ -1178,19 +1336,28 @@ fn run_fjall_whole(base: &Path, keys: &[u64]) {
         keys,
         budget,
         fixture_segment_ids(keys.len()),
+        false,
+        true,
     );
 }
 
-fn run_fjall_tenth(base: &Path, keys: &[u64]) {
+fn run_fjall_tenth(base: &Path, keys: &[u64], manual_journal: bool) {
     let whole = whole_budget(memtable_bytes_per_key(base), keys.len());
     let budget = tenth_budget(whole);
-    report_budgets("fjall-tenth", keys.len(), whole, budget);
+    let arm = if manual_journal {
+        "fjall-tenth-manual-journal"
+    } else {
+        "fjall-tenth"
+    };
+    report_budgets(arm, keys.len(), whole, budget);
     run_fjall_arm(
         base,
-        "fjall-tenth",
+        arm,
         keys,
         budget,
         fixture_segment_ids(keys.len()),
+        manual_journal,
+        !manual_journal,
     );
 }
 
@@ -1210,6 +1377,10 @@ fn report_budgets(arm: &str, keys: usize, whole: ArmBudget, budget: ArmBudget) {
         ("arm_budget_cache_bytes", budget.cache_bytes.to_string()),
         ("arm_budget_bytes", budget.total_bytes().to_string()),
         (
+            "budget_total_override_bytes",
+            budget_total_override().map_or_else(|| "none".to_owned(), |v| v.to_string()),
+        ),
+        (
             "arm_budget_percent_of_whole",
             format!(
                 "{:.1}",
@@ -1220,30 +1391,26 @@ fn report_budgets(arm: &str, keys: usize, whole: ArmBudget, budget: ArmBudget) {
 }
 
 /// The budget a rebuild arm uses: `FLA250_REBUILD_BUDGET` is `tenth` (the
-/// spilled, realistic FLA-251 budget) or `whole`.
-fn rebuild_budget_label() -> String {
-    std::env::var("FLA250_REBUILD_BUDGET").unwrap_or_else(|_| "tenth".to_owned())
-}
-
-fn rebuild_arm_budget(base: &Path, keys: usize) -> ArmBudget {
+/// spilled, realistic FLA-251 budget) or `whole`, and
+/// `FLA250_BUDGET_TOTAL_BYTES` overrides the total.
+fn rebuild_arm_budget(base: &Path, keys: usize) -> (ArmBudget, ArmBudget, String) {
+    let kind = std::env::var("FLA250_REBUILD_BUDGET").unwrap_or_else(|_| "tenth".to_owned());
     let whole = whole_budget(memtable_bytes_per_key(base), keys);
-    match std::env::var("FLA250_REBUILD_BUDGET")
-        .unwrap_or_else(|_| "tenth".to_owned())
-        .as_str()
-    {
+    let budget = match kind.as_str() {
         "whole" => whole,
         "tenth" => tenth_budget(whole),
         other => panic!("FLA250_REBUILD_BUDGET={other} must be `whole` or `tenth`"),
-    }
+    };
+    (whole, budget, kind)
 }
 
 fn run_rebuild_row_by_row(base: &Path, keys: &[u64]) {
-    let budget = rebuild_arm_budget(base, keys.len());
-    report_budgets("rebuild-row-by-row", keys.len(), budget, budget);
+    let (whole, budget, budget_kind) = rebuild_arm_budget(base, keys.len());
+    report_budgets("rebuild-row-by-row", keys.len(), whole, budget);
     let dir = fresh_dir(base, "rebuild-row-by-row");
     let segment_ids = fixture_segment_ids(keys.len());
     let sampler = RssSampler::start("rebuild-row-by-row");
-    let arm = FjallArm::open(dir, budget, segment_ids);
+    let arm = FjallArm::open(dir, budget, segment_ids, false);
     let start = Instant::now();
     for (index, key) in keys.iter().enumerate() {
         let value = encode_fixture_value(&arm.segment_ids, index);
@@ -1253,6 +1420,7 @@ fn run_rebuild_row_by_row(base: &Path, keys: &[u64]) {
     }
     let elapsed = start.elapsed();
     let memtable_peak = arm.db.write_buffer_size();
+    let tables_after_insert = arm.table_counts();
     let rss_growth = sampler.growth();
     let (baseline, peak) = sampler.stop();
     let (keyspace_bytes, journal_bytes) = arm.settle_and_measure_disk();
@@ -1260,7 +1428,7 @@ fn run_rebuild_row_by_row(base: &Path, keys: &[u64]) {
     remove_dir(&dir);
     report_line(&[
         ("rebuild", "row-by-row".to_owned()),
-        ("rebuild_budget", rebuild_budget_label()),
+        ("rebuild_budget", budget_kind),
         ("keys", keys.len().to_string()),
         ("seconds", format!("{:.3}", elapsed.as_secs_f64())),
         (
@@ -1268,6 +1436,7 @@ fn run_rebuild_row_by_row(base: &Path, keys: &[u64]) {
             format!("{:.0}", keys.len() as f64 / elapsed.as_secs_f64()),
         ),
         ("memtable_peak_bytes", memtable_peak.to_string()),
+        ("after_insert", tables_after_insert),
         ("rss_baseline_bytes", baseline.to_string()),
         ("rss_peak_bytes", peak.to_string()),
         ("rss_growth_bytes", rss_growth.to_string()),
@@ -1281,38 +1450,64 @@ fn run_rebuild_row_by_row(base: &Path, keys: &[u64]) {
 }
 
 fn run_rebuild_bulk(base: &Path, keys: &[u64]) {
-    let budget = rebuild_arm_budget(base, keys.len());
-    report_budgets("rebuild-bulk", keys.len(), budget, budget);
+    let (whole, budget, budget_kind) = rebuild_arm_budget(base, keys.len());
+    report_budgets("rebuild-bulk", keys.len(), whole, budget);
     let dir = fresh_dir(base, "rebuild-bulk");
     let segment_ids = fixture_segment_ids(keys.len());
-    let mut sorted = keys.to_vec();
-    let sort_start = Instant::now();
-    sorted.sort_unstable();
-    let sort_elapsed = sort_start.elapsed();
+    // The sorted ingestion needs the (key, value) pairs themselves: the key
+    // carries the real location, so a bare key sort would ingest the wrong
+    // values. That pair vector is the rebuild's memory bound and is inside
+    // the sampled window.
+    let pair_bytes = std::mem::size_of::<(u64, [u8; RECORD_VALUE_BYTES])>();
+    report_line(&[
+        ("rebuild", "sorted-bulk-ingest".to_owned()),
+        ("rebuild_budget", budget_kind.clone()),
+        ("keys", keys.len().to_string()),
+        ("pair_bytes", pair_bytes.to_string()),
+        (
+            "pairs_bytes",
+            pair_bytes.saturating_mul(keys.len()).to_string(),
+        ),
+    ]);
     let sampler = RssSampler::start("rebuild-bulk");
-    let arm = FjallArm::open(dir, budget, segment_ids);
+    let prepare_start = Instant::now();
+    let mut pairs: Vec<(u64, [u8; RECORD_VALUE_BYTES])> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (*key, encode_fixture_value(&segment_ids, index)))
+        .collect();
+    let prepare_elapsed = prepare_start.elapsed();
+    let sort_start = Instant::now();
+    pairs.sort_unstable_by_key(|(key, _)| *key);
+    let sort_elapsed = sort_start.elapsed();
+    let rss_after_sort = sampler.growth();
+    let arm = FjallArm::open(dir, budget, segment_ids, false);
     let start = Instant::now();
     let mut ingestion = arm
         .keyspace
         .start_ingestion()
         .expect("start fjall bulk ingestion");
-    for (index, key) in sorted.iter().enumerate() {
-        let value = encode_fixture_value(&arm.segment_ids, index);
+    for (key, value) in &pairs {
         ingestion
-            .write(key.to_be_bytes(), value)
+            .write(key.to_be_bytes(), *value)
             .expect("bulk ingest row");
     }
     ingestion.finish().expect("finish fjall bulk ingestion");
     let elapsed = start.elapsed();
     let rss_growth = sampler.growth();
     let (baseline, peak) = sampler.stop();
+    drop(pairs);
     let (keyspace_bytes, journal_bytes) = arm.settle_and_measure_disk();
     let dir = arm.take_dir();
     remove_dir(&dir);
     report_line(&[
         ("rebuild", "sorted-bulk-ingest".to_owned()),
-        ("rebuild_budget", rebuild_budget_label()),
+        ("rebuild_budget", budget_kind),
         ("keys", keys.len().to_string()),
+        (
+            "prepare_seconds",
+            format!("{:.3}", prepare_elapsed.as_secs_f64()),
+        ),
         ("sort_seconds", format!("{:.3}", sort_elapsed.as_secs_f64())),
         ("ingest_seconds", format!("{:.3}", elapsed.as_secs_f64())),
         (
@@ -1321,6 +1516,7 @@ fn run_rebuild_bulk(base: &Path, keys: &[u64]) {
         ),
         ("rss_baseline_bytes", baseline.to_string()),
         ("rss_peak_bytes", peak.to_string()),
+        ("rss_after_sort_bytes", rss_after_sort.to_string()),
         ("rss_growth_bytes", rss_growth.to_string()),
         ("keyspace_disk_bytes", keyspace_bytes.to_string()),
         (
@@ -1348,7 +1544,7 @@ fn run_split_sweep(base: &Path, keys: &[u64], memtable_share: u64) {
     ]);
     let dir = fresh_dir(base, &arm_name);
     let segment_ids = fixture_segment_ids(keys.len());
-    let mut arm = FjallArm::open(dir, budget, segment_ids);
+    let mut arm = FjallArm::open(dir, budget, segment_ids, false);
     let batches = preload_batches(keys.len());
     let mut insert = Workload::default();
     arm.preload(keys, &batches, &mut insert);
@@ -1399,8 +1595,13 @@ fn run_calibration(base: &Path) {
 // ─── Test ───────────────────────────────────────────────────────────
 
 #[test]
-#[ignore = "measurement; run one FLA250_ARM per process with --ignored --nocapture"]
+#[ignore = "measurement; run with --release --ignored --nocapture, one FLA250_ARM per process"]
 fn upsert_key_store_costs() {
+    assert!(
+        !cfg!(debug_assertions),
+        "these are release measurements; build and run with \
+         `scripts/dev-build cargo test --locked --release --test upsert_key_store_spike --no-run`"
+    );
     assert_recorded_fjall_version();
     let arm = arm_from_env();
     let sizes = sizes_from_env();
@@ -1436,7 +1637,8 @@ fn upsert_key_store_costs() {
         match arm.as_str() {
             "memory" => run_memory_arm_entry(&base, &keys),
             "fjall-whole" => run_fjall_whole(&base, &keys),
-            "fjall-tenth" => run_fjall_tenth(&base, &keys),
+            "fjall-tenth" => run_fjall_tenth(&base, &keys, false),
+            "fjall-tenth-manual-journal" => run_fjall_tenth(&base, &keys, true),
             "rebuild-row-by-row" => run_rebuild_row_by_row(&base, &keys),
             "rebuild-bulk" => run_rebuild_bulk(&base, &keys),
             "sweep-25" => run_split_sweep(&base, &keys, 25),
