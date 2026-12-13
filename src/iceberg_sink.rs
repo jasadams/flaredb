@@ -1960,12 +1960,18 @@ mod tests {
             .await;
         }
         let table = sink.load_owned_table("events").await.expect("load events");
+        // The parent of the current snapshot: expiring the current one is
+        // refused, and snapshot ids are not monotonic within one millisecond.
+        let current = table
+            .metadata()
+            .current_snapshot_id()
+            .expect("the second seal is the current snapshot");
         let expired = table
             .metadata()
             .snapshots()
             .map(|snapshot| snapshot.snapshot_id())
-            .min()
-            .expect("two committed snapshots");
+            .find(|id| *id != current)
+            .expect("the first seal is the parent snapshot");
         let tx = Transaction::new(&table);
         let applied = tx
             .expire_snapshots()
