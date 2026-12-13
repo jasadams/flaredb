@@ -73,6 +73,13 @@ pub(crate) trait SnapshotProduceOperation: Send + Sync {
         snapshot_produce: &SnapshotProducer,
     ) -> impl Future<Output = Result<Vec<ManifestEntry>>> + Send;
 
+    /// Whether this operation replaces the whole table and should reset the
+    /// running totals in the snapshot summary. Additive operations (fast append
+    /// and row delta) keep the previous totals.
+    fn is_truncate_full_table(&self) -> bool {
+        false
+    }
+
     /// Returns existing manifest files that should be included in the new snapshot.
     ///
     /// This method determines which manifest files from the current snapshot should be
@@ -105,60 +112,6 @@ pub(crate) trait ManifestProcess: Send + Sync {
         snapshot_produce: &SnapshotProducer<'_>,
         manifests: Vec<ManifestFile>,
     ) -> Vec<ManifestFile>;
-}
-
-/// Snapshot operation shared by append-like actions that only add files: a fast
-/// append adds data files, a row delta adds data and/or delete files. Both carry
-/// every live manifest of the parent snapshot forward, and both record the
-/// operation the action names (append or overwrite).
-pub(crate) struct AppendSnapshotOperation {
-    operation: Operation,
-}
-
-impl AppendSnapshotOperation {
-    pub(crate) const fn new(operation: Operation) -> Self {
-        Self { operation }
-    }
-}
-
-impl SnapshotProduceOperation for AppendSnapshotOperation {
-    fn operation(&self) -> Operation {
-        self.operation.clone()
-    }
-
-    async fn delete_entries(
-        &self,
-        _snapshot_produce: &SnapshotProducer<'_>,
-    ) -> Result<Vec<ManifestEntry>> {
-        Ok(vec![])
-    }
-
-    async fn existing_manifest(
-        &self,
-        snapshot_produce: &SnapshotProducer<'_>,
-    ) -> Result<Vec<ManifestFile>> {
-        let Some(snapshot) = snapshot_produce.table.metadata().current_snapshot() else {
-            return Ok(vec![]);
-        };
-
-        let manifest_list = snapshot_produce
-            .table
-            .manifest_list_reader(snapshot)
-            .load()
-            .await?;
-
-        Ok(manifest_list
-            .entries()
-            .iter()
-            .filter(|entry| {
-                // Keep delete-only manifests too: they record which files were removed and
-                // must persist across snapshots until `expire_snapshots` cleans them up.
-                // Dropping them lets the removed files reappear as live data (see #2148).
-                entry.has_added_files() || entry.has_existing_files() || entry.has_deleted_files()
-            })
-            .cloned()
-            .collect())
-    }
 }
 
 pub(crate) struct SnapshotProducer<'a> {
@@ -521,7 +474,7 @@ impl<'a> SnapshotProducer<'a> {
         update_snapshot_summaries(
             summary,
             previous_snapshot.map(|s| s.summary()),
-            snapshot_produce_operation.operation() == Operation::Overwrite,
+            snapshot_produce_operation.is_truncate_full_table(),
         )
     }
 
@@ -629,21 +582,18 @@ impl<'a> SnapshotProducer<'a> {
             })
             .unwrap_or_default();
 
-        let updates = [
-            encryption_key_updates,
-            vec![
-                TableUpdate::AddSnapshot {
-                    snapshot: new_snapshot,
-                },
-                TableUpdate::SetSnapshotRef {
-                    ref_name: MAIN_BRANCH.to_string(),
-                    reference: SnapshotReference::new(
-                        self.snapshot_id,
-                        SnapshotRetention::branch(None, None, None),
-                    ),
-                },
-            ],
-        ]
+        let updates = [encryption_key_updates, vec![
+            TableUpdate::AddSnapshot {
+                snapshot: new_snapshot,
+            },
+            TableUpdate::SetSnapshotRef {
+                ref_name: MAIN_BRANCH.to_string(),
+                reference: SnapshotReference::new(
+                    self.snapshot_id,
+                    SnapshotRetention::branch(None, None, None),
+                ),
+            },
+        ]]
         .concat();
 
         let requirements = vec![
