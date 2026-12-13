@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use bytes::Bytes;
 use datafusion::arrow::array::ArrayData;
 use datafusion::arrow::array::{Array, RecordBatch, RecordBatchOptions, make_array};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -23,6 +24,8 @@ use crate::column_cache::DecodedColumnCache;
 
 /// Consumer name of the reservations that hold decoded column buffers.
 const CACHE_FILL_CONSUMER: &str = "decoded-column-buffers";
+/// Consumer name of the byte ranges the Parquet decoder has read but not decoded.
+const PARQUET_DECODE_CONSUMER: &str = "parquet-decode-buffers";
 
 /// Retains spill fairness and consumer diagnostics while enforcing the total
 /// across both spillable query reservations and unspillable decoded buffers.
@@ -101,6 +104,52 @@ impl SharedCacheMemoryPool {
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
+    }
+
+    /// Claim one storage read's byte ranges with a single reservation. The
+    /// Parquet push decoder buffers a whole row group's projected column chunks
+    /// before decoding any batch, so these bytes are decode memory that must be
+    /// inside the pool's total. A partial grant must never hold memory, hence
+    /// one reservation for the whole call.
+    ///
+    /// The reservation follows the returned buffers: it is released when the
+    /// decoder has consumed and dropped every range of the call.
+    ///
+    /// # Errors
+    /// Returns an admission error naming the requested bytes and the shared
+    /// limit if the ranges do not fit; nothing is charged on failure.
+    pub fn claim_byte_ranges(self: &Arc<Self>, ranges: Vec<Bytes>) -> Result<Vec<Bytes>> {
+        let total = ranges.iter().map(Bytes::len).sum::<usize>();
+        if total == 0 {
+            return Ok(ranges);
+        }
+        let pool: Arc<dyn MemoryPool> = Arc::clone(self) as Arc<dyn MemoryPool>;
+        let reservation = MemoryConsumer::new(PARQUET_DECODE_CONSUMER).register(&pool);
+        reservation
+            .try_grow(total)
+            .map_err(|error| DataFusionError::External(Box::new(CacheAdmissionDenied(error))))?;
+        let lease = Arc::new(SharedByteRangeLease {
+            _reservation: reservation,
+        });
+        Ok(ranges
+            .into_iter()
+            .map(|bytes| {
+                Bytes::from_owner(SharedRange {
+                    bytes,
+                    _lease: Arc::clone(&lease),
+                })
+            })
+            .collect())
+    }
+
+    /// Claim a single storage range. See [`Self::claim_byte_ranges`].
+    ///
+    /// # Errors
+    /// Returns an admission error if the range does not fit.
+    pub fn claim_bytes(self: &Arc<Self>, bytes: Bytes) -> Result<Bytes> {
+        self.claim_byte_ranges(vec![bytes])?
+            .pop()
+            .ok_or_else(|| DataFusionError::Internal("claimed range disappeared".into()))
     }
 
     /// Bytes-owned buffers report zero Arrow capacity. Restore their charged
@@ -284,7 +333,7 @@ impl MemoryPool for SharedCacheMemoryPool {
                     let reserved = *total;
                     drop(total);
                     Err(DataFusionError::ResourcesExhausted(format!(
-                        "shared memory budget {} bytes: {} reserved, {} requested",
+                        "shared memory budget (--memory-limit) {} bytes: {} reserved, {} requested",
                         self.limit, reserved, additional
                     )))
                 } else {
@@ -366,6 +415,23 @@ impl AsRef<[u8]> for BufferOwner {
     }
 }
 
+/// One reservation shared by every range of a decoder read.
+struct SharedByteRangeLease {
+    _reservation: MemoryReservation,
+}
+
+/// A byte range whose lifetime keeps the call's shared reservation alive.
+struct SharedRange {
+    bytes: Bytes,
+    _lease: Arc<SharedByteRangeLease>,
+}
+
+impl AsRef<[u8]> for SharedRange {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
 /// The error for a cache fill that must stream uncached instead.
 pub(crate) fn admission_denied(reason: impl Into<String>) -> DataFusionError {
     DataFusionError::External(Box::new(CacheAdmissionDenied(
@@ -373,17 +439,14 @@ pub(crate) fn admission_denied(reason: impl Into<String>) -> DataFusionError {
     )))
 }
 
-/// A cache-fill admission failure, distinguishable from errors in the reader.
+/// A cache-fill or decode-buffer admission failure, distinguishable from
+/// errors in the reader.
 #[derive(Debug)]
 struct CacheAdmissionDenied(DataFusionError);
 
 impl fmt::Display for CacheAdmissionDenied {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "decoded column cache admission denied: {}",
-            self.0
-        )
+        write!(formatter, "shared memory admission denied: {}", self.0)
     }
 }
 
@@ -394,7 +457,19 @@ impl std::error::Error for CacheAdmissionDenied {
 }
 
 pub(crate) fn is_cache_admission_denied(error: &DataFusionError) -> bool {
-    matches!(error, DataFusionError::External(error) if error.is::<CacheAdmissionDenied>())
+    if matches!(error, DataFusionError::External(error) if error.is::<CacheAdmissionDenied>()) {
+        return true;
+    }
+    // A reader is wrapped by Parquet and DataFusion error types, so the marker
+    // sits below the outer error; admission still means "stream uncached".
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        if error.is::<CacheAdmissionDenied>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -475,6 +550,72 @@ mod tests {
         drop(batch);
         assert_eq!(pool.reserved(), 0);
     }
+
+    #[test]
+    fn claimed_byte_ranges_hold_one_reservation_until_every_range_drops() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1 << 20));
+        let claimed = pool
+            .claim_byte_ranges(vec![
+                Bytes::from(vec![7u8; 4096]),
+                Bytes::from(vec![8u8; 1024]),
+            ])
+            .unwrap();
+        assert_eq!(
+            pool.reserved(),
+            5120,
+            "one decoder read reserves the sum of its ranges"
+        );
+        let slice = claimed[0].slice(0..1024);
+        drop(claimed);
+        assert_eq!(
+            pool.reserved(),
+            5120,
+            "a page slice keeps the call's ranges reserved"
+        );
+        drop(slice);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "the last reference releases every range of the call"
+        );
+    }
+
+    #[test]
+    fn a_byte_range_that_does_not_fit_is_denied_without_charging() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024));
+        let error = pool.claim_bytes(Bytes::from(vec![7u8; 2048])).unwrap_err();
+        assert!(is_cache_admission_denied(&error));
+        assert!(
+            error
+                .to_string()
+                .contains("shared memory budget (--memory-limit) 1024 bytes"),
+            "the refusal names the pool size: {error}"
+        );
+        assert_eq!(pool.reserved(), 0, "a refused range charges nothing");
+        assert_eq!(
+            pool.peak_reserved_bytes(),
+            0,
+            "a refused range never raises the peak"
+        );
+    }
+
+    #[test]
+    fn a_multi_range_read_that_does_not_fit_charges_nothing() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(4096));
+        let error = pool
+            .claim_byte_ranges(vec![
+                Bytes::from(vec![7u8; 2048]),
+                Bytes::from(vec![8u8; 4096]),
+            ])
+            .unwrap_err();
+        assert!(is_cache_admission_denied(&error));
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "a call that does not fit its whole read holds no partial grant"
+        );
+    }
+
     #[test]
     fn dictionary_keys_and_values_are_zero_copy_and_accounted() {
         use datafusion::arrow::array::{DictionaryArray, Int8Array};

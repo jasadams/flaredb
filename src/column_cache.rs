@@ -111,8 +111,10 @@ pub struct ColumnCacheStats {
 /// What one fill in flight was granted and has used.
 #[derive(Debug, Default, Clone, Copy)]
 struct FillAccount {
-    /// Room granted and not yet stored.
+    /// Decoded-column room granted and not yet stored.
     remaining: usize,
+    /// One row group of decoder read-ahead, held for the fill's whole decode.
+    read_ahead: usize,
     /// Bytes this fill has charged to the shared pool, so already out of the
     /// pool's own free figure, and not yet stored.
     charged: usize,
@@ -188,7 +190,10 @@ impl Inner {
 
     /// Room granted to fills that have not stored it yet.
     fn pending_total(&self) -> usize {
-        self.fills.values().map(|fill| fill.remaining).sum()
+        self.fills
+            .values()
+            .map(|fill| fill.remaining.saturating_add(fill.read_ahead))
+            .sum()
     }
 
     /// Room the pool still owes to fills in flight: per fill, what it was
@@ -197,7 +202,11 @@ impl Inner {
     fn pool_owed(&self) -> usize {
         self.fills
             .values()
-            .map(|fill| fill.remaining.saturating_sub(fill.charged))
+            .map(|fill| {
+                fill.remaining
+                    .saturating_add(fill.read_ahead)
+                    .saturating_sub(fill.charged)
+            })
             .sum()
     }
 
@@ -283,14 +292,6 @@ pub(crate) struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    /// Room this fill was granted and has not stored yet.
-    fn remaining(&self, inner: &Inner) -> usize {
-        inner
-            .fills
-            .get(&self.file_key)
-            .map_or(0, |fill| fill.remaining)
-    }
-
     /// A column of `bytes` now counts in the cache's own accounting (or was
     /// dropped): take that much out of the grant, and out of what the fill has
     /// charged to the pool, so it is not counted twice. Runs under the cache
@@ -350,6 +351,16 @@ impl Drop for FileLoadLease<'_> {
 struct CacheLookup {
     columns: HashMap<usize, Arc<Column>>,
     missing: Vec<usize>,
+}
+
+/// The sizes admission uses for one fill: each missing column's expected
+/// decoded bytes, and the largest row group's encoded column bytes.
+#[derive(Debug)]
+pub struct FillSizes<'a> {
+    /// Expected decoded size by column index, from the file's own metadata.
+    pub estimated_bytes: &'a HashMap<usize, usize>,
+    /// One row group of decoder read-ahead that the fill holds while decoding.
+    pub read_ahead_bytes: usize,
 }
 
 /// A process-shared LRU cache. A zero-byte budget disables retention.
@@ -665,7 +676,10 @@ impl DecodedColumnCache {
             file_key,
             schema,
             projection,
-            estimated_bytes,
+            FillSizes {
+                estimated_bytes,
+                read_ahead_bytes: 0,
+            },
             loader,
         )
         .await
@@ -675,10 +689,12 @@ impl DecodedColumnCache {
     /// Lifecycle invalidation uses the location; ordinary lookups use the
     /// immutable version fingerprint and retain per-column reuse.
     ///
-    /// `estimated_bytes` maps a column index to its expected decoded size
-    /// (from the file's own metadata). Admission uses it, or the size measured
-    /// the last time the column was decoded, to decide before decoding whether
-    /// the fill may enter the cache; a column with neither is an internal error.
+    /// `sizes` holds each column's expected decoded size (from the file's own
+    /// metadata) and the largest row group's encoded size for the same columns:
+    /// the decoder buffers one whole row group before decoding any batch, so
+    /// the grant includes it as well as the decoded result. Admission uses a
+    /// measured size first, then the estimate; a column with neither is an
+    /// internal error.
     ///
     /// # Errors
     /// Propagates loader errors and rejects mismatched schemas or row counts.
@@ -688,7 +704,7 @@ impl DecodedColumnCache {
         file_key: &str,
         schema: SchemaRef,
         projection: &[usize],
-        estimated_bytes: &HashMap<usize, usize>,
+        sizes: FillSizes<'_>,
         loader: F,
     ) -> Result<Vec<RecordBatch>>
     where
@@ -715,7 +731,12 @@ impl DecodedColumnCache {
             })?;
             // Held until the columns are stored (or the fill fails or is
             // cancelled), so concurrent fills see what this one was granted.
-            let admission = self.admit(file_key, &missing, estimated_bytes)?;
+            let admission = self.admit_with_read_ahead(
+                file_key,
+                &missing,
+                sizes.estimated_bytes,
+                sizes.read_ahead_bytes,
+            )?;
             let batches = loader(missing.clone())
                 .await?
                 .into_iter()
@@ -751,18 +772,22 @@ impl DecodedColumnCache {
     /// caller streams the file once instead of decoding it twice.
     ///
     /// Sizes come from the size measured when the column was last decoded,
-    /// else from `estimated_bytes`; a column with neither is an error.
-    pub(crate) fn admit(
+    /// else from `estimated_bytes`; a column with neither is an error. The
+    /// grant also covers `read_ahead_bytes`, the largest row group's encoded
+    /// column bytes, because the Parquet decoder buffers a whole row group
+    /// before it yields the batches those columns are decoded into.
+    fn admit_with_read_ahead(
         &self,
         file_key: &str,
         missing: &[usize],
         estimated_bytes: &HashMap<usize, usize>,
+        read_ahead_bytes: usize,
     ) -> Result<Admission<'_>> {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let needed: usize = missing
+        let decoded: usize = missing
             .iter()
             .map(|&index| {
                 inner
@@ -776,11 +801,12 @@ impl DecodedColumnCache {
                     })
             })
             .sum::<Result<usize>>()?;
-        if needed > self.budget {
+        if decoded > self.budget {
             return Err(crate::cache_memory_pool::admission_denied(
                 "the file's columns are larger than the cache budget",
             ));
         }
+        let needed = decoded.saturating_add(read_ahead_bytes);
         let pending = inner.pending_total();
         // Only what the pool still owes to fills counts against its free
         // memory: the rest of a grant is already out of that figure.
@@ -813,7 +839,8 @@ impl DecodedColumnCache {
         inner.fills.insert(
             file_key.to_owned(),
             FillAccount {
-                remaining: needed,
+                remaining: decoded,
+                read_ahead: read_ahead_bytes,
                 charged: 0,
             },
         );
@@ -822,6 +849,18 @@ impl DecodedColumnCache {
             cache: self,
             file_key: file_key.to_owned(),
         })
+    }
+
+    /// Admit a fill without a decoder read-ahead grant. Test and utility entry;
+    /// production scans pass the largest row group's encoded bytes.
+    #[cfg(test)]
+    pub(crate) fn admit(
+        &self,
+        file_key: &str,
+        missing: &[usize],
+        estimated_bytes: &HashMap<usize, usize>,
+    ) -> Result<Admission<'_>> {
+        self.admit_with_read_ahead(file_key, missing, estimated_bytes, 0)
     }
 
     fn begin_load<'a>(&'a self, location: &str, file_key: &str) -> FileLoadLease<'a> {
@@ -1049,10 +1088,13 @@ impl DecodedColumnCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Room granted to other fills is theirs; this fill's own grant is free
-        // for its own columns.
-        let others = inner
-            .pending_total()
-            .saturating_sub(admission.remaining(&inner));
+        // for its own columns. The row-group read-ahead is this fill's own room
+        // too and is not charged per stored column.
+        let this_grant = inner
+            .fills
+            .get(&admission.file_key)
+            .map_or(0, |fill| fill.remaining.saturating_add(fill.read_ahead));
+        let others = inner.pending_total().saturating_sub(this_grant);
         self.store_column(&mut inner, key, column, lease, others);
         // Stored or dropped, the column leaves the grant in the same critical
         // section, so no other fill ever sees it counted twice.
@@ -1284,7 +1326,10 @@ mod tests {
                 key,
                 schema(),
                 &[0],
-                &HashMap::from([(0, estimate)]),
+                FillSizes {
+                    estimated_bytes: &HashMap::from([(0, estimate)]),
+                    read_ahead_bytes: 0,
+                },
                 |missing| async move { Ok(data(&missing, rows)) },
             )
             .await
@@ -1303,7 +1348,10 @@ mod tests {
                 "new",
                 schema(),
                 &[0],
-                &HashMap::from([(0, one_column_bytes)]),
+                FillSizes {
+                    estimated_bytes: &HashMap::from([(0, one_column_bytes)]),
+                    read_ahead_bytes: 0,
+                },
                 |_| async move {
                     Err(DataFusionError::Internal(
                         "a refused fill must not decode".into(),
@@ -1410,6 +1458,32 @@ mod tests {
         cache.inner.lock().unwrap().pending_total()
     }
 
+    #[test]
+    fn a_fill_grant_includes_one_row_groups_decoder_read_ahead() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1000));
+        let cache =
+            DecodedColumnCache::with_memory_pool(10_000, Arc::clone(&pool), NonZeroUsize::MIN);
+        // Without read-ahead the decoded columns fit the pool.
+        drop(
+            cache
+                .admit_with_read_ahead("decoded", &[0], &HashMap::from([(0, 800)]), 0)
+                .unwrap(),
+        );
+        assert_eq!(pending(&cache), 0);
+        // The same columns plus a 300-byte row group do not.
+        let denied =
+            cache.admit_with_read_ahead("read-ahead", &[0], &HashMap::from([(0, 800)]), 300);
+        assert!(denied.is_err());
+        assert_eq!(pending(&cache), 0, "a refused fill grants nothing");
+        // The grant carries the read-ahead, so other fills see it as taken.
+        let admitted = cache
+            .admit_with_read_ahead("fits", &[0], &HashMap::from([(0, 800)]), 100)
+            .unwrap();
+        assert_eq!(pending(&cache), 900);
+        drop(admitted);
+        assert_eq!(pending(&cache), 0);
+    }
+
     #[tokio::test]
     async fn one_fills_overcharge_does_not_hide_another_fills_grant() {
         let pool = Arc::new(SharedCacheMemoryPool::new(4000));
@@ -1488,19 +1562,37 @@ mod tests {
         assert_eq!(pending(&cache), 0, "after a stored fill");
 
         let failed = cache
-            .get_or_load_at("failed", "failed", schema(), &[0], &estimate, |_| async {
-                Err(DataFusionError::Internal("loader failed".into()))
-            })
+            .get_or_load_at(
+                "failed",
+                "failed",
+                schema(),
+                &[0],
+                FillSizes {
+                    estimated_bytes: &estimate,
+                    read_ahead_bytes: 0,
+                },
+                |_| async { Err(DataFusionError::Internal("loader failed".into())) },
+            )
             .await;
         assert!(failed.is_err());
         assert_eq!(pending(&cache), 0, "after a loader error");
 
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            cache.get_or_load_at("cancelled", "cancelled", schema(), &[0], &estimate, |_| {
-                assert_eq!(pending(&cache), col, "the grant is held while decoding");
-                std::future::pending::<Result<Vec<RecordBatch>>>()
-            }),
+            cache.get_or_load_at(
+                "cancelled",
+                "cancelled",
+                schema(),
+                &[0],
+                FillSizes {
+                    estimated_bytes: &estimate,
+                    read_ahead_bytes: 0,
+                },
+                |_| {
+                    assert_eq!(pending(&cache), col, "the grant is held while decoding");
+                    std::future::pending::<Result<Vec<RecordBatch>>>()
+                },
+            ),
         )
         .await;
         assert!(cancelled.is_err(), "the fill was still decoding");
@@ -1602,7 +1694,10 @@ mod tests {
                 "huge",
                 schema(),
                 &[0],
-                &HashMap::from([(0, one_column_bytes)]),
+                FillSizes {
+                    estimated_bytes: &HashMap::from([(0, one_column_bytes)]),
+                    read_ahead_bytes: 0,
+                },
                 |_| async move { Err(DataFusionError::Internal("must not decode".into())) },
             )
             .await
@@ -1752,7 +1847,10 @@ mod tests {
                     key,
                     schema(),
                     &[0],
-                    &est(&[0]),
+                    FillSizes {
+                        estimated_bytes: &est(&[0]),
+                        read_ahead_bytes: 0,
+                    },
                     |missing| async move { Ok(data(&missing, 10)) },
                 )
                 .await
@@ -1796,7 +1894,10 @@ mod tests {
                         "v1",
                         schema(),
                         &[0],
-                        &est(&[0]),
+                        FillSizes {
+                            estimated_bytes: &est(&[0]),
+                            read_ahead_bytes: 0,
+                        },
                         |missing| async move {
                             started.notify_one();
                             finish.notified().await;

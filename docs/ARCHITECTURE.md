@@ -356,7 +356,15 @@ primary-key columns, optional comparison column). It is merge-on-write:
   memory on Linux; elsewhere there is no limit unless `--memory-limit` is set) creates one
   DataFusion memory pool shared by query operators, the column cache and ingestion's
   segment reservations; a query reservation evicts idle cache entries before failing.
-  Kafka client buffers are outside this pool (see the read-ahead bullet in section 7).
+  Kafka client buffers are outside this pool (see the read-ahead bullet in section 7). The
+  Parquet decoder's buffered fetches are reserved from the same pool on every Parquet scan path
+  (native segments, filtered scans, cache fills, sort pushdown and foreign Iceberg scans):
+  one `get_byte_ranges` call is one reservation, released when the decoder moves on to its
+  next fetch or the stream ends, not when downstream view buffers are dropped. A fetch larger
+  than the pool is refused without evicting any cache entry; one that does not fit after
+  reclaiming idle cache fails the query with the root resources-exhausted error naming the
+  bytes wanted, the pool size and `--memory-limit`. Decoded batches handed downstream are the
+  consumer's to account, as any other Arrow batch in a DataFusion plan.
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata

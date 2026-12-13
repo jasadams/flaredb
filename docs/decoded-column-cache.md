@@ -52,11 +52,24 @@ columns, the scan resumes its ordered reader after the rows already emitted,
 checking file identity before continuation.
 
 Cold fills reserve memory incrementally before retaining each decoded batch.
-Fill concurrency is bounded. If complete-file caching cannot be admitted, the
-native scan uses its streaming reader without retaining the partial fill. Actual
-storage or decoding errors remain errors. Cancellation and failed fills release
-their reservations. Predicates, row selections and other selective scan paths
-continue to use their selective readers.
+Fill concurrency is bounded. A fill's grant also covers the largest row group's
+encoded column bytes, because the Parquet push decoder buffers one whole row
+group before it decodes any batch from it. If complete-file caching cannot be
+admitted, the native scan uses its streaming reader without retaining the
+partial fill. Actual storage or decoding errors remain errors. Cancellation and
+failed fills release their reservations. Predicates, row selections and other
+selective scan paths continue to use their selective readers.
+
+Every byte range the decoder pulls from storage is reserved from the shared pool
+for as long as the decoder or a page slice references it; one `get_byte_ranges`
+call is one reservation, so a partial read never holds memory. A read that does
+not fit reclaims idle cached columns first and, if it still does not fit, fails
+the query with DataFusion's resources-exhausted error naming the bytes wanted
+and the shared limit. It is never admitted by overcommitting. The batches the
+scan decodes from those ranges and hands downstream are not retained by the
+scan, so they are owned by the consumer or the operator that keeps them, as with
+any other Arrow batch flowing through a DataFusion plan; they are a separate
+allocation from the reserved input ranges.
 
 The writer engine installs the memory policy. Legacy local
 aggregation contexts inherit the worker runtime or the shared pool; they do not
@@ -67,12 +80,15 @@ worker-local memory policy arbitrates reservations; DataFusion operators own
 local execution and spilling. Cluster scheduling and network exchanges do not
 belong to either layer.
 
-This is a shared budget for managed query reservations and decoded columns, not
-a process RSS cap. Parquet decoder/I/O buffers, allocations outside DataFusion's
-reservation APIs, ingestion and other index caches also consume memory. The
-DataFusion trait includes infallible reservations; those can exceed the limit
-when pinned or other non-reclaimable memory prevents eviction. Checked operator
-reservations and cache fills enforce admission against the shared limit.
+This is a shared budget for managed query reservations, decoded columns and the
+Parquet decoder's buffered row groups, not a process RSS cap. Allocations
+outside DataFusion's reservation APIs, ingestion and other index caches also
+consume memory; the default 75% limit leaves the rest of the container for the
+process, batches held downstream and allocator overhead. The DataFusion trait
+includes infallible reservations; those can exceed the limit when pinned or
+other non-reclaimable memory prevents eviction. Checked operator reservations,
+cache fills and streaming decoder ranges enforce admission against the shared
+limit.
 
 The current validation and observed timings on the frozen 20-million-row
 Arcstream dataset are in [the shared-memory benchmark report](archive/benchmarks/fla18-shared-memory-cache.md).
