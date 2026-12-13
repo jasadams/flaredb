@@ -112,10 +112,12 @@ operation between `fast_append` and the row delta. Snapshot summaries stay
 non-truncating for additive operations (`is_truncate_full_table()` defaults to
 false), so running totals do not reset. The action refuses v3 tables and, on
 every commit attempt (including a retry after a conflict), re-checks a delete
-file's `referenced_data_file` against every live data file, read once through the
-same concurrent manifest walk the duplicate check uses. A position delete file
-should therefore name one data file and set `referenced_data_file`; a multi-file
-delete has no manifest-level reference and cannot be race-checked. Position
+file's `referenced_data_file`. It runs its own concurrent manifest walk collecting
+only the wanted paths (its added data files plus referenced data files); the
+duplicate check remains upstream's unchanged function, and a delete may reference
+a data file added in the same row delta. A position delete file should therefore
+name one data file and set `referenced_data_file`; a multi-file delete has no
+manifest-level reference and cannot be race-checked. Position
 delete Parquet files themselves need no fork support: the generic
 `ParquetWriter` writes the canonical `file_path`/`pos` schema, and the pinned rev
 already reads position deletes.

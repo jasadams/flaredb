@@ -241,9 +241,11 @@ impl<'a> SnapshotProducer<'a> {
 
     /// Validate a row delta's added data files and delete references in one
     /// concurrent manifest walk. Only paths in `wanted` (the new data files and
-    /// the delete files' referenced data files) are collected, so the cost does
-    /// not grow with the table's live-file history. A delete may reference a data
-    /// file added in the same row delta; that path is treated as live.
+    /// the delete files' referenced data files) are collected, so memory is
+    /// bounded by the wanted set. The prototype still reads every data manifest
+    /// per commit attempt; ticket 2 requires incremental validation from the base
+    /// snapshot (O(changes), not O(every seal so far)). A delete may reference a
+    /// data file added in the same row delta; that path is treated as live.
     ///
     /// Runs inside every commit attempt (including a retry after a conflict), so
     /// a concurrent rewrite cannot leave a delete pointed at a dead file.
