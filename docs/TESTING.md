@@ -30,10 +30,12 @@ over the same directory).
 Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
 
 - FlareDB writes an append-only table over every type it ingests through its REST sink, in
-  two sealed segments. Three reads must agree: FlareDB's **owned** read path (recovered from
-  Iceberg on the production session) returns the declared input rows, and mapping those rows
-  through `src/iceberg_schema.rs` returns the stored rows; PyIceberg and FlareDB's
-  `ATTACH ICEBERG CATALOG` `SELECT *` return those stored rows exactly, including NULLs.
+  two sealed segments. The reads must agree: FlareDB's **owned** read path (recovered from
+  Iceberg on the production session) returns the declared input rows, and `ATTACH ICEBERG
+  CATALOG` restores those same declared rows for a table FlareDB wrote (the scan provider
+  applies the recorded declared schema). Mapping either through `src/iceberg_schema.rs`
+  returns the stored rows, which PyIceberg reads exactly, including NULLs. A foreign table
+  has no recorded schema, so its attached read returns the stored types.
 - PyIceberg writes the same mapped column types; FlareDB attaches the catalog and its
   `SELECT *` must match.
 - The upsert case is `#[ignore]`d with the reason `FLA-254`: upsert validity lives in

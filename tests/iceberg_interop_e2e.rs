@@ -31,7 +31,9 @@
 //!    millisecond timestamps from microseconds, Date64 from date, Utf8View from
 //!    string). It must return the declared input rows, and mapping those rows
 //!    through [`rust_olap::iceberg_schema`] must give the stored rows.
-//! 2. `ATTACH ICEBERG CATALOG` returns the stored Iceberg types.
+//! 2. `ATTACH ICEBERG CATALOG` restores the declared types for a table FlareDB
+//!    wrote (the scan provider applies the recorded declared schema) and returns
+//!    the stored Iceberg types for a foreign table.
 //! 3. PyIceberg returns the stored Iceberg types.
 //!
 //! # Requirements
@@ -93,9 +95,6 @@ use tempfile::TempDir;
 use tokio::io::AsyncReadExt as _;
 
 use rust_olap::bitmap_registry::new_bitmap_registry;
-use rust_olap::committed_recovery::{
-    RecoveryTargets, load_catalog_from_iceberg, recover_committed_tables,
-};
 use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 use rust_olap::iceberg_schema::{
@@ -104,11 +103,9 @@ use rust_olap::iceberg_schema::{
 use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
 };
-use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::ingestion::publish::SealedPublication;
-use rust_olap::managed_query::ManagedQuery;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_provider::SegmentTable;
 use rust_olap::table_settings::TableSettings;
@@ -1033,73 +1030,32 @@ async fn owned_read_batches(
     data_dir: &Path,
     table: &str,
 ) -> Vec<RecordBatch> {
-    let catalog = common::new_harness_catalog(data_dir, true);
-    let bitmaps = new_bitmap_registry();
-    let pk = new_pk_index_registry();
-    let metadata = ParquetMetadataCache::new(16);
-    let star_tree = StarTreeIndexCache::new(1 << 20);
-    let inverted = InvertedIndexCache::new(1 << 20);
-    let bloom = BloomFilterCache::new(1 << 20);
-
-    let loaded = load_catalog_from_iceberg(&catalog, sink)
-        .await
-        .expect("load the owned catalog from Iceberg");
-    assert!(
-        loaded.failures.is_empty(),
-        "catalog loads: {:?}",
-        loaded.failures
-    );
-    let failures = recover_committed_tables(
-        data_dir,
-        &catalog,
-        RecoveryTargets {
-            sink: sink.as_ref(),
-            bitmap_registry: &bitmaps,
-            pk_index_registry: &pk,
-            parquet_metadata_cache: &metadata,
-            star_tree_cache: &star_tree,
-            inverted_cache: &inverted,
-            bloom_cache: &bloom,
-            range_cache: None,
-        },
-    )
-    .await
-    .expect("recover the committed segments");
-    assert!(failures.is_empty(), "recoveries: {failures:?}");
-
+    let recovered =
+        common::recover_from_iceberg(data_dir, sink, &common::RecoveryCaches::new()).await;
     let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
-        &catalog,
+        &recovered.catalog,
         data_dir,
         None,
         None,
         Some(Arc::new(stack.object_store.clone())),
         Arc::clone(sink),
-        Arc::clone(&bitmaps),
+        Arc::clone(&recovered.bitmaps),
     );
-    // Managed queries are the production read entry (the HTTP API uses the
-    // same `ManagedQuery`), and they carry the explicit read lifetime the scan
-    // requires.
-    let query = ManagedQuery::begin(&ctx, None)
+    ctx.sql(&format!("SELECT * FROM {table} ORDER BY id"))
         .await
-        .expect("begin the managed query");
-    let plan = query
-        .plan(
-            query
-                .sql(&format!("SELECT * FROM {table} ORDER BY id"))
-                .await
-                .expect("the owned table plans"),
-        )
-        .await
-        .expect("plan the owned table");
-    datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+        .expect("the owned table plans")
+        .collect()
         .await
         .expect("the owned table runs")
 }
 
 /// `SELECT *` through `ATTACH ICEBERG CATALOG`, i.e. how a FlareDB user reads a
-/// foreign Iceberg table (the stored Iceberg types). `table` is a full
-/// `namespace.table` identifier.
-async fn attached_rows(stack: &IcebergRestStack, table: &str) -> Vec<Vec<String>> {
+/// catalog table. `table` is a full `namespace.table` identifier.
+///
+/// For a table FlareDB wrote, the attached read restores the declared schema from
+/// the `flaredb.declared_schema` property (FLA-243's scan provider); a foreign
+/// table has no such property and returns the stored Iceberg types.
+async fn attached_batches(stack: &IcebergRestStack, table: &str) -> Vec<RecordBatch> {
     let ctx = SessionContext::new();
     let attach = format!(
         "ATTACH ICEBERG CATALOG lake OPTIONS (uri='{}', warehouse='{}')",
@@ -1112,14 +1068,12 @@ async fn attached_rows(stack: &IcebergRestStack, table: &str) -> Vec<Vec<String>
     attach_iceberg_catalog(&ctx, &request, Some(&stack.object_store))
         .await
         .expect("FlareDB attaches the REST catalog");
-    let batches = ctx
-        .sql(&format!("SELECT * FROM lake.{table} ORDER BY id"))
+    ctx.sql(&format!("SELECT * FROM lake.{table} ORDER BY id"))
         .await
         .expect("the attached table plans")
         .collect()
         .await
-        .expect("the attached table runs");
-    canonical_rows(&batches)
+        .expect("the attached table runs")
 }
 
 fn assert_pyiceberg_read(read: &PyIcebergRead) {
@@ -1223,10 +1177,23 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
     );
     let read = pyiceberg_read(&python, &stack, &flaredb_ident).await;
     assert_pyiceberg_read(&read);
+    let attached = attached_batches(&stack, &flaredb_ident).await;
     assert_eq!(
-        attached_rows(&stack, &flaredb_ident).await,
+        canonical_rows(&attached),
+        expected_declared_rows(),
+        "FlareDB's ATTACH SELECT * over its own table restores the declared rows"
+    );
+    let attached_mapped: Vec<RecordBatch> = attached
+        .iter()
+        .map(|batch| {
+            cast_batch_to_schema(batch, &stored_schema)
+                .expect("map the attached declared row to the documented stored schema")
+        })
+        .collect();
+    assert_eq!(
+        canonical_rows(&attached_mapped),
         expected_rows(),
-        "FlareDB's ATTACH SELECT * over the table it wrote must equal the expected rows"
+        "mapped as documented, FlareDB's ATTACH SELECT * equals PyIceberg's rows"
     );
 
     // ── 2. The other engine writes the streaming schema ─────────────────────
@@ -1242,7 +1209,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
     let read = pyiceberg_read(&python, &stack, &pyiceberg_ident).await;
     assert_pyiceberg_read(&read);
     assert_eq!(
-        attached_rows(&stack, &pyiceberg_ident).await,
+        canonical_rows(&attached_batches(&stack, &pyiceberg_ident).await),
         expected_rows(),
         "FlareDB's ATTACH SELECT * over the table PyIceberg wrote must equal the expected rows"
     );
@@ -1321,7 +1288,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
         "PyIceberg's rows over the `.load` table must equal the expected rows"
     );
     assert_eq!(
-        attached_rows(&stack, &load_ident).await,
+        canonical_rows(&attached_batches(&stack, &load_ident).await),
         expected_nested_rows(),
         "FlareDB's ATTACH SELECT * over the `.load` table must equal the expected rows"
     );
@@ -1349,7 +1316,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
         "PyIceberg's rows over the table it wrote must equal the expected rows"
     );
     assert_eq!(
-        attached_rows(&stack, &pyiceberg_nested_ident).await,
+        canonical_rows(&attached_batches(&stack, &pyiceberg_nested_ident).await),
         expected_nested_rows(),
         "FlareDB's ATTACH SELECT * over the PyIceberg nested table must equal the expected rows"
     );
