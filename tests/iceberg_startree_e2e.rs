@@ -191,14 +191,16 @@ async fn startree_serves_foreign_iceberg_aggregation() {
 /// time, and the aggregation must scan (correct, unaccelerated).
 ///
 /// BLOCKED LIVE on the same limitation as [`IcebergTestEnv::apply_delete_on_events`]:
-/// authoring a *committed* delete (let alone a deletion vector — there is no
-/// position-delete/DV writer at `b4c73df`) is not possible through iceberg-rust's
-/// public API at this rev. The fail-closed classifier itself is proven by the
+/// authoring a *committed* deletion vector is not possible through iceberg-rust's
+/// public API at this rev (`665c64e`). FLA-254 carries a prototype `RowDeltaAction`
+/// that commits v2 position-delete files, but it deliberately refuses v3 tables and
+/// there is no DV writer. The fail-closed classifier itself is proven by the
 /// `classify_delete` unit tests in `src/iceberg_startree/build.rs`. Un-`#[ignore]`
 /// and wire the DV fixture when upstream PR #2203/#2678 lands (Phase 2b design §7-A).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "BLOCKED: iceberg-rust b4c73df cannot commit a deletion vector (no DV/position-delete \
-            writer, no delete-commit). Covered by classify_delete unit tests until the dep unblocks."]
+#[ignore = "BLOCKED: iceberg-rust 665c64e cannot commit a deletion vector (no DV writer; the \
+            carried FLA-254 RowDeltaAction commits v2 position deletes only). Covered by \
+            classify_delete unit tests until the dep unblocks."]
 async fn startree_refuses_deletion_vector_table() {
     let env = IcebergTestEnv::start("refuses-dv").await;
     env.seed_events().await;
@@ -437,15 +439,13 @@ impl IcebergTestEnv {
 
     /// Apply a row delete to `bench.events` so the current snapshot is `MoR`.
     ///
-    /// BLOCKED at the pinned iceberg-rust rev (`b4c73df`): there is **no public
-    /// API to commit a delete file**. `FastAppendAction` is the only snapshot
-    /// producer and it hard-rejects non-`Data` content
-    /// (`transaction/snapshot.rs:144`); there is no `RowDelta` / `add_delete_files`
-    /// / `MergeAppend` / `RewriteFiles`. (The equality-delete *writer* exists, but
-    /// the authored delete file cannot be committed into a snapshot.) Delete-commit
-    /// support is in-flight upstream — iceberg-rust PR #2203 (`RowDelta`) + #2678
-    /// (deletion vectors), both OPEN/unmerged as of 2026-06-21. When that lands on
-    /// `main`, bump the `rev` (version-safe — main still pins arrow 58 /
+    /// BLOCKED at the pinned iceberg-rust rev (`665c64e`): there is **no public
+    /// API to commit a deletion vector**, and no DV writer. FLA-254 carries a
+    /// prototype `RowDeltaAction` (`transaction/row_delta.rs`) that commits v2
+    /// position-delete files; it refuses v3 tables, so it cannot author this
+    /// fixture. Delete-commit support is still in-flight upstream — iceberg-rust
+    /// PR #2203 (`RowDelta`) + #2678 (deletion vectors), both unmerged. When that
+    /// lands on `main`, bump the `rev` (version-safe — main still pins arrow 58 /
     /// datafusion 53.1.0) and wire this helper to author + commit the delete.
     ///
     /// Left as an explicit failure so a silent no-op can never mask a `MoR` test.
@@ -453,10 +453,11 @@ impl IcebergTestEnv {
     async fn apply_delete_on_events(&self) {
         let _catalog = self.seed_catalog().await;
         panic!(
-            "apply_delete_on_events: BLOCKED — iceberg-rust {} has no delete-commit API \
-             (FastAppendAction rejects non-Data content). Tracked by upstream PR #2203/#2678; \
-             bump the rev when merged. See the Phase 2b design §7-A.",
-            "b4c73df"
+            "apply_delete_on_events: BLOCKED — iceberg-rust {} has no deletion-vector \
+             writer/commit (the carried FLA-254 RowDeltaAction commits v2 position deletes \
+             only). Tracked by upstream PR #2203/#2678; bump the rev when merged. See the \
+             Phase 2b design §7-A.",
+            "665c64e"
         );
     }
 }

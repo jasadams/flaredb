@@ -40,7 +40,7 @@ mod iceberg_rest_stack;
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,15 +68,14 @@ use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
-use rust_olap::catalog::Catalog as OlapCatalog;
+use roaring::RoaringBitmap;
+use rust_olap::catalog::{Catalog as OlapCatalog, SegmentMetadata};
 use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::iceberg_sink::{CommittedSnapshot, IcebergSink};
+use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
 use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
 use rust_olap::index_catalog::SnapshotId;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::SegmentTable;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::{PartitionUpsertManager, SegmentRef};
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
@@ -359,6 +358,15 @@ async fn write_position_delete_file(table: &Table, entries: &[(String, i64)]) ->
     if let Some(key_metadata) = file.key_metadata() {
         builder.key_metadata(Some(key_metadata.to_vec()));
     }
+    let unique_paths: HashSet<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();
+    if unique_paths.len() == 1 {
+        let path = unique_paths
+            .into_iter()
+            .next()
+            .expect("one unique path")
+            .to_owned();
+        builder.referenced_data_file(Some(path));
+    }
     builder.build().context("build position delete descriptor")
 }
 
@@ -384,38 +392,52 @@ async fn commit_row_delta(
     let summary = snapshot.summary();
     println!(
         "row delta snapshot {}: operation={:?} added-data-files={:?} \
-         added-delete-files={:?} added-position-deletes={:?} total-delete-files={:?}",
+         added-delete-files={:?} added-position-deletes={:?} total-data-files={:?} \
+         total-records={:?} total-delete-files={:?} total-position-deletes={:?}",
         snapshot.snapshot_id(),
         summary.operation,
         summary.additional_properties.get("added-data-files"),
         summary.additional_properties.get("added-delete-files"),
         summary.additional_properties.get("added-position-deletes"),
+        summary.additional_properties.get("total-data-files"),
+        summary.additional_properties.get("total-records"),
         summary.additional_properties.get("total-delete-files"),
+        summary.additional_properties.get("total-position-deletes"),
     );
     Ok(snapshot.snapshot_id())
 }
 
-/// Index a committed segment's rows (in physical file order) and return its
-/// physical row count. The manager's `doc_id` is the Parquet row position, the
-/// same position a position delete needs.
-async fn index_committed_segment(
-    manager: &mut PartitionUpsertManager,
-    captured: &CommittedSnapshot,
-    segment_id: &str,
-) -> Result<usize> {
-    let file = captured
-        .data_files
-        .iter()
-        .find(|file| file.segment_id == segment_id)
-        .with_context(|| format!("sealed segment {segment_id} is missing"))?;
-    let batches = captured
-        .read_pk_batches(file, &["id".to_owned()])
+/// The physical positions of one committed segment that the rebuilt validity
+/// marks invalid: every superseded row, derived from the manager's winner set
+/// rather than from hand-picked keys.
+fn replaced_positions(
+    segment: &SegmentMetadata,
+    validity: &HashMap<String, RoaringBitmap>,
+) -> Result<Vec<u32>> {
+    let row_count = u32::try_from(segment.row_count).context("segment row count fits u32")?;
+    let valid = validity.get(&segment.id).cloned().unwrap_or_default();
+    Ok((0..row_count).filter(|pos| !valid.contains(*pos)).collect())
+}
+
+/// Run the production owned-query path (`SELECT COUNT(*)` takes the upsert
+/// SegmentQuery branch, whose hybrid split captures the committed generation).
+async fn owned_count(ctx: &SessionContext) -> Result<usize> {
+    let batches = ctx
+        .sql("SELECT COUNT(*) FROM accounts")
         .await
-        .context("read sealed primary keys")?;
-    manager
-        .rebuild_segment_index_from_batches(segment_id, &batches, None)
-        .context("index committed segment")?;
-    Ok(batches.iter().map(RecordBatch::num_rows).sum())
+        .context("plan owned query")?
+        .collect()
+        .await
+        .context("execute owned query")?;
+    let count = batches
+        .first()
+        .context("count batch")?
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .context("count is Int64")?
+        .value(0);
+    usize::try_from(count).context("count fits usize")
 }
 
 /// The committed row position of `key` if it currently points at `segment_id`.
@@ -441,9 +463,9 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
     let tmp = TempDir::new().context("temp dir")?;
     let data_dir = tmp.path().join("data");
     let (raw_catalog, sink) = raw_warehouse(&data_dir).await?;
-    let catalog = std::sync::RwLock::new(OlapCatalog::new(&data_dir));
+    let catalog = Arc::new(std::sync::RwLock::new(OlapCatalog::new(&data_dir)));
     sink.create_table(
-        &catalog,
+        catalog.as_ref(),
         TABLE,
         &schema(),
         TableSettings {
@@ -467,21 +489,10 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
         ),
     )
     .await;
-    let captured = sink
-        .capture_committed_snapshot(TABLE)
-        .await
-        .context("capture segment one")?
-        .context("committed table")?;
-    let mut manager = PartitionUpsertManager::new(vec!["id".to_owned()]);
-    let first_rows = index_committed_segment(&mut manager, &captured, &segment_one.id).await?;
-    let replaced_one = [
-        (2, committed_position(&manager, &segment_one.id, 2)?),
-        (3, committed_position(&manager, &segment_one.id, 3)?),
-    ];
-    println!(
-        "segment one {}: {} rows, replaced key positions {:?}",
-        segment_one.id, first_rows, replaced_one
-    );
+    catalog
+        .write()
+        .expect("catalog write")
+        .add_segment(TABLE, segment_one.clone())?;
 
     // Segment two: keys 2 and 3 are replaced, 4 is new. Also a production seal.
     let segment_two = seal_with(
@@ -496,17 +507,33 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
         ),
     )
     .await;
+    catalog
+        .write()
+        .expect("catalog write")
+        .add_segment(TABLE, segment_two.clone())?;
+
+    // Derive the replaced positions the way startup does: `rebuild_upsert` reads
+    // every committed row in commit order and returns the winner bitmaps. The
+    // complement of a segment's bitmap is exactly the set a seal must delete.
     let captured = sink
         .capture_committed_snapshot(TABLE)
         .await
-        .context("capture segment two")?
+        .context("capture both segments")?
         .context("committed table")?;
-    let second_rows = index_committed_segment(&mut manager, &captured, &segment_two.id).await?;
-    let replaced_two = [(2, committed_position(&manager, &segment_two.id, 2)?)];
+    let rebuilt = captured
+        .rebuild_upsert(&["id".to_owned()])
+        .await
+        .context("rebuild upsert validity")?;
+    let validity: HashMap<String, RoaringBitmap> = rebuilt.validity.into_iter().collect();
+    let manager = rebuilt.manager;
+    let replaced_one = replaced_positions(&segment_one, &validity)?;
     println!(
-        "segment two {}: {} rows, replaced key positions {:?}",
-        segment_two.id, second_rows, replaced_two
+        "segment one {}: {} rows, replaced positions {:?}",
+        segment_one.id, segment_one.row_count, replaced_one
     );
+    assert_eq!(replaced_one, [1, 2], "segment two replaced keys 2 and 3");
+    let replaced_two = [(2, committed_position(&manager, &segment_two.id, 2)?)];
+
     let table = load_table(&sink).await?;
     let before = read_with_iceberg(&table).await?;
     println!(
@@ -530,23 +557,76 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
     );
     assert_eq!(hooked_before.len(), 6);
 
+    // The real owned-query path works before deletes; this is the path that must
+    // be corrected after deletes, not a hand-built SegmentTable.
+    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+    rust_olap::bitmap_registry::register_bitmaps(
+        &bitmaps,
+        TABLE,
+        validity
+            .iter()
+            .map(|(segment, bitmap)| (segment.clone(), bitmap.clone())),
+    )?;
+    let (owned_ctx, _, _) = common::create_test_session_with_bitmaps(
+        &catalog,
+        &data_dir,
+        None,
+        None,
+        None,
+        Arc::clone(&sink),
+        Arc::clone(&bitmaps),
+    );
+    let count_before = owned_count(&owned_ctx).await?;
+    println!("before any deletes, owned query path COUNT(*)={count_before}");
+    assert_eq!(count_before, 4);
+
+    // The row delta refuses a delete whose referenced data file is not live.
+    let bogus =
+        write_position_delete_file(&table, &[("s3://warehouse/missing.parquet".to_owned(), 0)])
+            .await?;
+    let error = commit_row_delta(raw_catalog.as_ref(), &table, Vec::new(), vec![bogus])
+        .await
+        .expect_err("a delete for a non-live data file must be refused");
+    let rendered = format!("{error:#}");
+    println!("row delta with a stale data-file reference refused: {rendered}");
+    assert!(rendered.contains("not live"));
+
     // Shape one: a delete-only row-delta snapshot. Every delete names the exact
     // data file and physical row position of the version it replaces.
     let delete_one = write_position_delete_file(
         &table,
         &replaced_one
             .iter()
-            .map(|(_, pos)| (segment_one.parquet_location.clone(), i64::from(*pos)))
+            .map(|pos| (segment_one.parquet_location.clone(), i64::from(*pos)))
             .collect::<Vec<_>>(),
     )
     .await?;
     println!(
-        "position delete file: path={} rows={}",
+        "position delete file: path={} rows={} bytes={}",
         delete_one.file_path(),
-        delete_one.record_count()
+        delete_one.record_count(),
+        delete_one.file_size_in_bytes()
     );
     let delete_snapshot =
         commit_row_delta(raw_catalog.as_ref(), &table, Vec::new(), vec![delete_one]).await?;
+    let after_delete = load_table(&sink).await?;
+    let delete_summary = after_delete
+        .metadata()
+        .snapshot_by_id(delete_snapshot)
+        .context("delete snapshot")?
+        .summary()
+        .additional_properties
+        .clone();
+    assert_eq!(
+        delete_summary.get("total-delete-files").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        delete_summary
+            .get("total-position-deletes")
+            .map(String::as_str),
+        Some("2")
+    );
 
     // Shape two: data files and delete files in ONE snapshot, the seal-time
     // shape the design recommends. New row for key 2 replaces segment two's
@@ -561,16 +641,47 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
             .collect::<Vec<_>>(),
     )
     .await?;
-    commit_row_delta(
+    println!(
+        "same-commit position delete file: path={} rows={} bytes={}",
+        delete_two.file_path(),
+        delete_two.record_count(),
+        delete_two.file_size_in_bytes()
+    );
+    let same_commit = commit_row_delta(
         raw_catalog.as_ref(),
         &table,
         vec![new_data],
         vec![delete_two],
     )
     .await?;
+    let table = load_table(&sink).await?;
+    let same_summary = table
+        .metadata()
+        .snapshot_by_id(same_commit)
+        .context("same-commit snapshot")?
+        .summary()
+        .additional_properties
+        .clone();
+    assert_eq!(
+        same_summary.get("total-data-files").map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        same_summary.get("total-records").map(String::as_str),
+        Some("7")
+    );
+    assert_eq!(
+        same_summary.get("total-delete-files").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        same_summary
+            .get("total-position-deletes")
+            .map(String::as_str),
+        Some("3")
+    );
 
     // Reader one: iceberg-rust's own TableScan, which applies the deletes.
-    let table = load_table(&sink).await?;
     let latest = read_with_iceberg(&table).await?;
     println!("after deletes, iceberg reader sees: {latest:?}");
     assert_eq!(latest, ["1,a1", "2,c2", "3,b3", "4,a4"]);
@@ -610,73 +721,21 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
         "position deletes must be an applied delete kind for a star-tree build"
     );
 
-    // FlareDB's native all-local upsert path ignores Iceberg delete files and
-    // keeps returning only the latest versions from its in-memory validity. The
-    // validity below is the pre-delete winner set, built the way startup builds
-    // it: every committed row read back in commit order.
-    let captured = sink
-        .capture_committed_snapshot(TABLE)
+    // The real owned-query path after the first delete commit must now fail: the
+    // hybrid split captures the committed generation, and recovery refuses a
+    // row-delta snapshot in the owned append ancestry. This is the gap ticket 4
+    // must close; the hand-built SegmentTable this test used to assert around
+    // bypassed the real planner.
+    let error = owned_count(&owned_ctx)
         .await
-        .context("capture for native validity");
-    match &captured {
-        Ok(Some(_)) => println!("capture_committed_snapshot accepted the row-delta history"),
-        Ok(None) => println!("capture_committed_snapshot found no table"),
-        Err(error) => {
-            println!("capture_committed_snapshot refused the row-delta history: {error:#}")
-        }
-    }
-    let winners = manager.valid_doc_ids_by_segment();
-    let segment_dir = |seg: &rust_olap::catalog::SegmentMetadata| {
-        data_dir.join("tables").join(TABLE).join(&seg.id)
-    };
-    let native_segments = vec![
-        Arc::new(ParquetSegment::new(
-            segment_dir(&segment_one),
-            segment_one.parquet_location.clone(),
-            schema(),
-            None,
-            winners.get(&segment_one.id).cloned(),
-            segment_one.row_count,
-        )),
-        Arc::new(ParquetSegment::new(
-            segment_dir(&segment_two),
-            segment_two.parquet_location.clone(),
-            schema(),
-            None,
-            winners.get(&segment_two.id).cloned(),
-            segment_two.row_count,
-        )),
-    ];
-    let native = Arc::new(SegmentTable::new(
-        schema(),
-        native_segments,
-        Arc::new(ParquetMetadataCache::new(0)),
-    ));
-    let ctx = SessionContext::new();
-    ctx.register_table(TABLE, native)
-        .context("register native segment table")?;
-    let native_batches = ctx
-        .sql("SELECT id, name FROM accounts ORDER BY id")
-        .await
-        .context("plan native scan")?
-        .collect()
-        .await
-        .context("execute native scan")?;
-    let native_rows = rows(&native_batches)?;
-    println!("after deletes, FlareDB native validity scan sees: {native_rows:?}");
-    assert_eq!(native_rows, ["1,a1", "2,b2", "3,b3", "4,a4"]);
-
-    // The delete-only snapshot is now visible to FlareDB recovery, and the
-    // current startup capture refuses it: `committed_ancestry` requires every
-    // snapshot to be `Operation::Append` with a `flaredb.segment_id`. This is
-    // the production change the design names (accept row-delta/replace
-    // snapshots), not a test failure.
-    println!(
-        "delete-only snapshot {delete_snapshot} is in the current table's ancestry: {}",
-        table.metadata().snapshot_by_id(delete_snapshot).is_some()
+        .expect_err("owned query path must fail on the row-delta ancestry today");
+    let rendered = format!("{error:#}");
+    println!("after deletes, owned query path error: {rendered}");
+    assert!(
+        rendered.contains("append-only snapshot history"),
+        "expected the recovery refusal, got: {rendered}"
     );
 
-    // Leave the temporary warehouse behind only if a caller asks for it.
     Ok(())
 }
 
@@ -877,17 +936,6 @@ async fn pyiceberg_sees_only_latest_after_position_deletes() -> Result<()> {
         ),
     )
     .await;
-    let captured = sink
-        .capture_committed_snapshot(TABLE)
-        .await
-        .context("capture segment one")?
-        .context("committed table")?;
-    let mut manager = PartitionUpsertManager::new(vec!["id".to_owned()]);
-    index_committed_segment(&mut manager, &captured, &segment_one.id).await?;
-    let replaced = [
-        (2, committed_position(&manager, &segment_one.id, 2)?),
-        (3, committed_position(&manager, &segment_one.id, 3)?),
-    ];
     let _segment_two = seal_with(
         &sink,
         SealSpec::new(
@@ -900,6 +948,21 @@ async fn pyiceberg_sees_only_latest_after_position_deletes() -> Result<()> {
         ),
     )
     .await;
+    let captured = sink
+        .capture_committed_snapshot(TABLE)
+        .await
+        .context("capture both segments")?
+        .context("committed table")?;
+    let rebuilt = captured
+        .rebuild_upsert(&["id".to_owned()])
+        .await
+        .context("rebuild upsert validity")?;
+    let validity: HashMap<String, RoaringBitmap> = rebuilt.validity.into_iter().collect();
+    let replaced = replaced_positions(&segment_one, &validity)?;
+    println!(
+        "PyIceberg scenario segment one {}: replaced positions {:?}",
+        segment_one.id, replaced
+    );
 
     let ident = TableIdent::new(NamespaceIdent::new("interop".to_owned()), TABLE.to_owned());
     let table = raw_catalog
@@ -910,10 +973,16 @@ async fn pyiceberg_sees_only_latest_after_position_deletes() -> Result<()> {
         &table,
         &replaced
             .iter()
-            .map(|(_, pos)| (segment_one.parquet_location.clone(), i64::from(*pos)))
+            .map(|pos| (segment_one.parquet_location.clone(), i64::from(*pos)))
             .collect::<Vec<_>>(),
     )
     .await?;
+    println!(
+        "PyIceberg scenario position delete file: path={} rows={} bytes={}",
+        delete_file.file_path(),
+        delete_file.record_count(),
+        delete_file.file_size_in_bytes()
+    );
     commit_row_delta(raw_catalog.as_ref(), &table, Vec::new(), vec![delete_file]).await?;
 
     let read: PyIcebergRead =

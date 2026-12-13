@@ -734,10 +734,11 @@ The smallest addition is therefore a **row-delta action**, not a new file format
 The prototype adds `Transaction::row_delta()` and `RowDeltaAction`; it generalizes
 `SnapshotProducer` to carry `added_delete_files`, writes the delete files as one
 `deletes` manifest, and shares the append-like snapshot operation between
-`fast_append` and the row delta. Measured with `git show --numstat` on the
-prototype commit: **270 added lines, 82 removed (188 net)**, of which 113 are the
-new `row_delta.rs`; PATCHES.md's production patch is 381 added lines, so the
-prototype fork would be 651. No new dependency and no change to the reader.
+`fast_append` and the row delta. Measured with PATCHES.md's method (added lines
+outside the first top-level `#[cfg(test)] mod tests`): **263 added lines, 23
+removed (240 net)**, of which 165 are the new `row_delta.rs`; PATCHES.md's
+production patch is 381 added lines, so the carried fork is 644. No new
+dependency and no change to the reader.
 
 Upstream status on 2026-12-13 (`main` head `07e77ea`):
 
@@ -747,15 +748,27 @@ Upstream status on 2026-12-13 (`main` head `07e77ea`):
 | Delete-file commit action | absent | still absent: `fast_append` still rejects delete files (`test_fast_append_rejects_delete_files`), `main` has no `RowDelta`; issue #1104, PR #2203 open, #2678 and #2785 closed unmerged (#2785 was 766 added lines) |
 | v3 deletion vector writer | read only | read only; issue #2580 open ("Deletion-vector writer + RowDelta action") |
 
-So a fork bump to upstream `main` buys the writer but not the commit; the
-recommendation is to upstream a version of this action (or wait for #2203) rather
-than carry the prototype. The prototype is deliberately not minimized for
-merge: it has no fork tests, no duplicate-file check on the delete path, and it
-refuses v3 tables.
+So a fork bump to upstream `main` buys the writer but not the commit. The
+prototype is **carried** until upstream #2203 (or its successor) lands or the
+implementation ticket replaces it; it has no fork tests (the ignored prototype
+test is its evidence), validates only the single-file `referenced_data_file`
+case, and refuses v3 tables. Prefer upstreaming it over carrying it long-term.
 
-### 2. Reading: iceberg-rust applies position deletes; FlareDB's native path relies on validity
+### 2. Reading: iceberg-rust applies position deletes; FlareDB's owned path breaks first
 
-- **iceberg-rust's reader applies them.** Delete files are planned into
+This is not only a reader question. **After the first delete commit the real
+FlareDB owned-aggregate path errors before any reader runs.** The prototype's
+hand-built `SegmentTable` in an earlier revision bypassed the planner and was
+therefore not evidence; the current test drives the production owned path
+(`SELECT COUNT(*)` routes an upsert aggregate through `SegmentQueryExec`, whose
+hybrid split calls `capture_committed_snapshot`) and prints the refusal:
+
+```text
+before any deletes, owned query path COUNT(*)=4
+after deletes, owned query path error: execute owned query: External error: owned recovery requires append-only snapshot history
+```
+
+- **iceberg-rust's reader itself applies them.** Delete files are planned into
   `FileScanTask`s (`scan/mod.rs`), routed by exact path and sequence number
   (`delete_file_index.rs:372-398`), loaded by `arrow/delete_file_loader.rs`, and
   applied as a Parquet row selection
@@ -763,11 +776,41 @@ refuses v3 tables.
   `positional_deletes.rs:934` covers a v3 deletion vector, and the
   equality-delete path is already exercised by
   `tests/iceberg_mor_postdelete.rs`). The position-delete rule is
-  `delete.sequence_number >= data.sequence_number`, so a seal-time delete applies
-  both to older data files and, only if it named them, to the same commit's new
-  file.
-- **FlareDB's own paths, audited with deletes present.**
-  - *Native all-local read* (`SegmentTable`): turns the validity registry into a
+  `delete.sequence_number >= data.sequence_number`. The prototype reads the
+  table through iceberg-rust's `TableScan` and through FlareDB's
+  `IcebergScanProvider` and gets only the latest rows.
+- **The owned query path fails because it assumes append-only history.**
+  `hybrid_split` (`query_exec.rs:1814-1840`) calls
+  `capture_committed_snapshot` for every owned aggregate; `committed_ancestry`
+  (`iceberg_sink.rs:1207-1240`) accepts only `Operation::Append`, so a row-delta
+  snapshot (operation `Overwrite`, as iceberg-java's `RowDelta` records) makes
+  the query fail. Relaxing that one check is **not** enough:
+  `live_data_files` (`iceberg_sink.rs:1302-1361`) rejects any delete manifest
+  outright, and `live_data_files_in_manifest` (`:1364-1403`) treats a live entry
+  with no adding snapshot or no `flaredb.segment_id` as an error. Those affect
+  `capture_committed_snapshot`, `committed_data_files_from`
+  (`:1153-1173`), startup recovery (`committed_recovery.rs`), `file_load`'s
+  post-seal capture (`file_load.rs:386-397`) and
+  `SealedPublication::read_sealed_keys` (`ingestion/publish.rs:109-118`).
+- **The extra recovery/idempotency surface is larger than one check.**
+  - `committed_ancestry` must accept a seal-shaped row-delta snapshot (segment
+    id + watermark) and decide what to do with a delete-only reconciliation
+    snapshot (skip it or give it a marker).
+  - `live_data_files` must skip delete manifests and `live_data_files_in_manifest`
+    must skip delete entries, while still requiring the adding snapshot/segment id
+    for data entries. An externally rewritten/foreign data manifest must not make
+    startup fail; it is either adopted under a segment id or explicitly rejected.
+  - `files_added_by_snapshot` (`iceberg_sink.rs:1547-1584`) currently collects
+    every added entry in every manifest of the snapshot. A row-delta seal that
+    adds both a data manifest and a delete manifest would return two "data files";
+    the reseal idempotency check (`commit_segment_internal`, `:970-980`) then fails
+    "committed as 2 data files" and the partition stops. It must filter
+    `ManifestContentType::Data`, so "idempotency unchanged" is false.
+  - `SealedPublication::read_sealed_keys` and `publish_loaded_upsert` both capture
+    the committed generation after a seal; they need the same accept-row-delta
+    change before the next seal/load can proceed.
+- **What the owned read paths do once the planner can capture the generation.**
+  - *Native all-local read* (`SegmentTable`) turns the validity registry into a
     Parquet access plan and never reads delete manifests. It is correct while
     validity exists; it would serve replaced rows only if validity were dropped
     without a delete-aware native plan.
@@ -775,21 +818,29 @@ refuses v3 tables.
     star-tree while its validity has invalidated rows (`can_use_star_tree` and
     `star_tree_request`, `parquet_segment.rs:1269-1318`), because a pre-aggregated
     value would include dead rows (the FLA-96 bug class). Inverted and range
-    filters are composed with validity in `index_filter.rs`, and every aggregate
-    on an upsert table is routed through `SegmentQueryExec`
-    (`star_tree/optimizer.rs:1235-1250`). No index answers over dead rows.
+    filters are composed with validity in `index_filter.rs`; every aggregate on an
+    upsert table is routed through `SegmentQueryExec`
+    (`star_tree/optimizer.rs:1235-1250`).
+  - *Owned cold star-tree (incomplete).* `owned_hybrid_split` asks
+    `segments_for_snapshot` for a Ready owned star-tree before the
+    upsert gate (`query_exec.rs:1952-1966`), and that branch is not gated on
+    upsert; a Ready artifact would serve cold `IcebergScanSegment`s whose
+    `IcebergScanProvider` fallback does not apply validity. Today no production
+    path builds an owned upsert star-tree, but this is a latent deleted-row path;
+    the coordinator is raising it separately, not fixing it in this spike.
   - *Iceberg scan and foreign tables* (`IcebergScanProvider`):
     `to_arrow_with_hooks` applies deletes first; FlareDB's
-    `VisibilityHooks::row_selection` intersects the validity bitmap after the
-    delete row selection (`iceberg_startree/scan_segment.rs:388-470`). The
-    prototype reads through this provider with and without the decoded-column
-    hooks and gets the latest rows both ways.
-  - *Decoded-column cache*: the vendored pipeline makes the raw/cache replacement
-    eligible only when `task.deletes().is_empty()` and no other row selection is
-    needed (`arrow/reader/pipeline.rs:711-731`), and `VisibilityHooks::read_raw`
-    returns `None` for a file with a validity bitmap
-    (`scan_segment.rs:396-407`). The cached raw stream therefore cannot bypass
-    either deletes or validity. The prototype shares one decoded cache across a
+    `VisibilityHooks::row_selection` intersects validity after the delete row
+    selection (`iceberg_startree/scan_segment.rs:388-470`). The prototype reads
+    through this provider with and without the decoded-column hooks.
+  - *Decoded-column cache and row-count proofs*: the vendored pipeline makes the
+    raw/cache replacement eligible only when `task.deletes().is_empty()` and no
+    other row selection is needed (`arrow/reader/pipeline.rs:711-731`), and
+    `VisibilityHooks::read_raw` returns `None` for a file with a validity bitmap
+    (`scan_segment.rs:396-407`). Metadata-only `COUNT(*)` cannot undercount a
+    deleted table either: `IcebergScanSegment` inherits the default
+    `row_count() == None` (`segment_query.rs:439-444`), so the metadata path
+    falls through to a real read. The prototype shares one decoded cache across a
     pre-delete read (6 versions, cache path exercised) and a post-delete read
     (4 latest rows, cache path declined).
   - *Star-tree over foreign Iceberg*: `classify_delete` accepts Parquet position
@@ -798,30 +849,18 @@ refuses v3 tables.
     (`iceberg_startree/build.rs:116-149,158-205`); the prototype exercises the
     gate and `tests/iceberg_mor_postdelete.rs` proves build/serve for deletes.
     Puffin deletion vectors are still refused there (the v3 note above).
-  - **Key finding:** no audited path serves a deleted row while in-memory validity
-    is authoritative, because every owned path applies validity and the Iceberg
-    path applies deletes. The PyIceberg variant below confirms the external
-    contract. The risk is the reverse direction: any future path that drops
-    validity (section 4) must first learn to apply position deletes.
-- **Recovery has one required change.** `committed_ancestry`
-  (`iceberg_sink.rs:1207-1237`) requires every snapshot in the owned history to be
-  `Operation::Append` and to carry `flaredb.segment_id` and the Kafka watermark.
-  A row delta records `Operation::Overwrite` (as iceberg-java's `RowDelta` does),
-  so `capture_committed_snapshot` currently refuses a table after its first
-  delete commit; the prototype prints the exact error
-  ("owned recovery requires append-only snapshot history"). That breaks startup
-  recovery and `SealedPublication::read_sealed_keys`, which both use the capture.
-  **The fix is to accept a row-delta snapshot that carries a segment id and
-  watermark**, which the seal-time design below guarantees. If deletes are
-  instead committed by a timer as delete-only snapshots, recovery must also learn
-  to skip snapshots with no segment id; that is strictly more special-casing and
-  is a reason not to choose a timer.
+  - **Key finding:** no audited read path serves a deleted row while validity is
+    authoritative, and PyIceberg + iceberg-rust readers apply the deletes
+    correctly. The blocking gap is the owned planner/recovery path above, which
+    errors until it learns row-delta snapshots and delete manifests. The reverse
+    risk remains: a future path that drops validity (section 4) must first learn
+    to apply position deletes.
 - **Validity rebuild is already delete-insensitive.** `rebuild_upsert`
   (`iceberg_sink.rs:203-223`) reads primary-key columns directly through
   `FileIO` (`read_pk_columns_via_file_io`, `iceberg_sink.rs:1449`) rather than
   through an Iceberg scan, so it still sees every physical row after deletes
-  exist and derives the same winner bitmaps. That is what lets the native path
-  stay correct.
+  exist and derives the same winner bitmaps. That is what lets the owned
+  validity remain correct once the planner is repaired.
 
 ### 3. Shape of the design: deletes at each seal, in the seal's own commit
 
@@ -846,8 +885,11 @@ worse for the reasons below.
   pending positions in the shared `PartitionUpsertManager`; `SealInput`/`seal_segment`
   (the one seal) carry them to a new gated `IcebergSink` commit method that writes
   one position delete file and commits it with the segment's data file in one row
-  delta; `SealedPublication` and the existing segment-id idempotency check are
-  unchanged. The sink is the right owner: delete-file writing and the commit are
+  delta; `SealedPublication` then publishes the result. **The existing segment-id
+  idempotency is not unchanged**: `snapshot_id_for_segment` still finds the
+  snapshot by `flaredb.segment_id`, but `files_added_by_snapshot` must filter
+  `ManifestContentType::Data` before the "exactly one data file" check, or a
+  reseal of a row-delta seal fails and the partition stops. The sink is the right owner: delete-file writing and the commit are
   storage access, while the seal's ordering and retry stay in ingestion. The raw
   catalog cannot be used for this today: `IcebergSink::catalog()` returns
   `ReadOnlyOwnedCatalog` (`owned_catalog_read.rs`), which rejects direct
@@ -862,6 +904,30 @@ worse for the reasons below.
     in `read_sealed_keys(&sink, ...)`; that turns the FLA-253 case green with no
     test change but adds a second snapshot per seal and a crash window between the
     data append and the delete commit. The atomic `SealInput` route is recommended.
+- **Pending-buffer lifecycle.** (1) Add a batch's positions to the pending buffer
+  only in the same successful path that publishes the batch's sealed-row
+  invalidations; `Admission::rollback_admission` must discard them on any failed
+  row. (2) Drain a partition's positions only after `seal_segment` returns a
+  commit outcome (`New` or `Existing`); `seal_with_retry` keeps them across
+  retries. An `Existing` snapshot that predates the delete feature (a fast append
+  with no delete files) cannot satisfy the deletes without a delete-only catch-up
+  commit; the implementation must either commit that catch-up or fail the seal
+  rather than silently drop the positions. (3) Buffer per table AND per replacing
+  row's Kafka partition: the manager is table-wide, while seals and offset
+  idempotency are per partition, so one partition's seal must not drain another's
+  pending set. (4) Discard the buffer with the table generation on DROP, before
+  a re-created table can reuse the name. (5) Crash argument: the buffer is
+  memory-only; after a crash the startup PK rebuild plus Kafka replay from the
+  committed watermark recompute the same invalidations (last-writer-wins), so
+  the same positions are regenerated *except* when eviction discarded the prior
+  location (section 4). The delete commit must therefore be idempotent per
+  replacing row/segment, and startup reconciliation is the safety net.
+- **Same-partition assumption (pre-existing).** This design assumes a primary key
+  always arrives on one Kafka partition, as upsert already does:
+  `apply_staged_segment_index` overwrites the shared table-wide index, and the
+  topic must be partitioned by primary key (`docs/ARCHITECTURE.md` §9). If that
+  assumption is ever relaxed, the pending buffer and the PK index both need
+  cross-partition ownership; this spike does not change it.
 - **Why not a timer or a separate delete-only commit.** A separate snapshot has
   no segment id/watermark, grows the snapshot history at a different cadence from
   seals, and makes recovery handle two snapshot shapes. A timer also widens the
@@ -875,21 +941,41 @@ worse for the reasons below.
   small Parquet delete file and one extra manifest list entry per sealing segment.
   A position delete row is a data-file path plus an 8-byte position; the path is
   repeated per row in the file but dictionary/compression keeps it small (the
-  prototype's two-row file is a few hundred bytes), so the cost is far below an
-  equality delete (which needs the key columns and gives readers a key-set join).
-  Readers prune delete files by partition and by the `file_path` lower/upper
-  bounds (`delete_file_index.rs:259-266`), so a delete file only affects the data
-  files it names. **Without compaction the delete files accumulate**: each old
-  data file acquires the deletes from every later seal that replaced one of its
-  rows, so a long-lived hot key's original file is read with a growing set of
-  delete files. That is a reader-cost linear in the number of seals that touched
-  the file, not in table size; it is the same accumulation that makes open
-  decision 2 (compaction/expiry) more urgent once deletes exist. Position deletes
+  prototype's two-row file is 1553 bytes on disk; the PyIceberg variant's is
+  1496), so the cost is far below an equality delete (which needs the key columns
+  and gives readers a key-set join). Readers prune delete files by partition and
+  by the `file_path` lower/upper bounds (`delete_file_index.rs:259-266`), so a
+  delete file only affects the data files it names. **Without compaction the
+  delete files accumulate**: each old data file acquires the deletes from every
+  later seal that replaced one of its rows, so a long-lived hot key's original
+  file is read with a growing set of delete files. That is a reader-cost linear
+  in the number of seals that touched the file, not in table size; it is the same
+  accumulation that makes open decision 2 (compaction/expiry) more urgent once
+  deletes exist. **Metadata growth is separate:** every existing delete manifest
+  is carried forward, so a manifest list grows by up to two entries per seal that
+  replaces rows (one data + one delete manifest); `live_data_files` walk and
+  scan planning read every delete manifest, roughly doubling that metadata cost.
+  A seal with no replacements adds no delete file. Position deletes
   are still preferred over equality deletes: FlareDB knows the exact position, so
   the writer never reads or sorts keys and the reader never materializes a
   key-set; equality deletes would also apply to every data file in the partition
   by key, which is strictly more reader work for exactly the information
   FlareDB already has.
+- **External maintenance is not compatible with recovery today.** The
+  recommendation elsewhere in this document lets another engine run
+  `rewrite_position_delete_files`, `rewrite_data_files` and `expire_snapshots`
+  under principle 9, but the current recovery rejects the resulting history:
+  `committed_ancestry` requires every ancestor to carry `flaredb.segment_id` and
+  the Kafka watermark, and `live_data_files_in_manifest` bails when a data
+  entry's adding snapshot is absent (expired) or foreign (a rewrite not authored
+  by a seal). An external rewrite can also race a seal: a delete authored from a
+  position in a file the rewrite replaced would fail the new
+  `validate_delete_references` check (or, without it, silently target a dead
+  file). External maintenance therefore needs (a) a recovery rule for
+  rewritten/expired data files, (b) a commit-race check against the current
+  live-file set, and (c) a decision on whether an external writer may create the
+  snapshot/segment identity the owned reader needs. This is part of open
+  decision 8.
 - **FLA-253.** Its ignored upsert case drives `Admission -> seal_segment ->
   SealedPublication`; producing the delete file inside the same seal is what
   turns it green, because the test then seals and reads through another engine.
@@ -913,14 +999,55 @@ primary-key index**, and it is not simpler today:
   native read path ignores deletes, so validity would cease to be the read-side
   truth only if every owned upsert read moved onto the Iceberg scan/was taught to
   apply deletes. That is a bigger change and a performance question.
-- The trade-off to keep on the table: delete files give a durable, engine-neutral
-  record of replaced rows; validity is today's single in-memory truth and is
-  cheaper to query. Keeping both means a failure to write a delete leaves
-  other engines stale while FlareDB is correct; that is acceptable for a
-  best-effort interoperability feature only if the design says so explicitly.
-  The recommendation is to keep validity authoritative for FlareDB reads and to
-  treat delete files as the external-consistency projection. Revisit
-  delete-based validity with FLA-251.
+
+**The failure model is not "validity is correct, deletes may lag".** Because
+validity is rebuilt at startup from all committed rows while deletes are written
+only on the admission path, three populations can diverge permanently — FlareDB
+continues to hide a row that other engines still see:
+
+- **Evicted key locations.** `enforce_max_entries`/`evict_if_over_cap`
+  (`upsert/manager.rs:183-260`) removes the oldest segments' PK entries. A later
+  update of an evicted key finds no previous location, so no delete is produced;
+  the validity bitmap still hides the old row. This is a silent, permanent
+  divergence and the main reason a startup reconciliation is needed.
+- **Existing upsert tables.** Their committed history has no delete files and
+  nothing backfills them. Enabling delete writing only fixes new admissions;
+  a one-time backfill (rebuilt validity vs committed rows) is required before
+  claiming principle 9 for a table written by an older server.
+- **`.load` into an upsert table.** It does not go through `Admission`:
+  `publish_loaded_upsert` (`file_load.rs:426-514`) reads the committed rows back
+  after the seal commit and only then computes the invalidation set and the
+  invalid-at-birth duplicates inside the loaded file. The positions of the
+  superseded older rows are known only after that read-back, so a same-commit
+  delete is impossible in the current shape; a follow-up delete-only commit (or
+  moving winner computation before the seal, including the sorted-column order)
+  is needed. Duplicate keys within the same loaded file are invalid at birth in
+  that same file and need a position delete too.
+
+The design therefore needs a **reconciliation path** rather than a promise that
+admission-order deletes are complete:
+
+1. At startup (and after `.load`), rebuild validity from the committed rows as
+   today, read every committed delete file into a per-data-file position set, and
+   diff. Every invalid position without a delete is a candidate.
+2. Commit the missing positions as a delete-only row delta (or fold them into the
+   next seal and accept a bounded staleness). Delete-only snapshots conflict with
+   the "deletes only at seal" argument, so recovery must either skip a snapshot
+   marked `flaredb.delete_only` (no segment id) or reconciliation must be limited
+   to positions that can be attached to a forthcoming seal. This is a decision
+   for Jason (open decision 8), not something this spike can resolve.
+3. Backfill existing tables with the same diff once, as an explicit operation, or
+   refuse to claim interop for tables that predate delete writing.
+4. For `.load`, either compute winners before the seal (so the data file and its
+   intra-file deletes commit together) or commit the post-read-back deletes
+   immediately; the current "publish validity after the commit" order leaves a
+   window and needs the follow-up ticket.
+
+Without reconciliation, keeping validity authoritative is correct for FlareDB
+only. It cannot be described as a best-effort external projection under principle
+9, because the divergence is silent and permanent after eviction, backfill is
+missing, and `.load` is structurally outside the admission path. This is the
+central correctness trade-off of the recommendation.
 
 **Cost at scale.** Each physical row can be replaced at most once, so the
 position-delete rows that target one data file are bounded by that file's row
@@ -931,38 +1058,75 @@ costs a footer/manifest open plus decode. Without compaction or expiry that file
 count grows monotonically, even though the rows behind it do not. A seal that
 replaces many keys writes one delete file of up to the seal's row count; the path
 is dictionary-encoded and the position is 8 bytes before compression, so the cost
-is roughly tens of bytes per superseded row — far below rewriting the data file.
-For startup, rebuilding validity from delete files costs O(total delete rows plus
-delete-file footers). Today's PK rebuild reads every data row anyway, so a
-delete pass would be extra work; only if FLA-251 lets the PK map skip the full
-data scan does delete-based validity save the O(all rows) scan, and it still
-reads every delete file.
+is roughly tens of bytes per superseded row (the prototype's two-row file is
+1553 bytes on disk) — far below rewriting the data file. For startup,
+rebuilding validity from delete files costs O(total delete rows plus delete-file
+footers). Today's PK rebuild reads every data row anyway, so a delete pass would
+be extra work; only if FLA-251 lets the PK map skip the full data scan does
+delete-based validity save the O(all rows) scan, and it still reads every delete
+file. Reconciliation adds one more pass over the delete files at startup, but it
+is what makes the external projection complete.
 
 ### Recommended design and tickets
 
-1. **Fork/upstream: row delta commit.** Add the `RowDeltaAction` to the vendored
-   fork for the implementation ticket, or bump when upstream #2203 lands.
-   Prototype line count is above; recommend upstreaming rather than carrying it.
+1. **Fork/upstream: carried row-delta prototype.** Carry the prototype until
+   upstream #2203 (or its successor) lands or the implementation ticket replaces
+   it. It is 263 added / 23 removed lines (240 net; 165 in `row_delta.rs`), so the
+   fork's 381-line production patch becomes 644 added lines; quote 263 in both
+   PATCHES.md and this design. It refuses v3 tables and has no fork tests; the
+   prototype test is its evidence. Prefer upstreaming, or bump to upstream
+   `main` for the writer once the action is accepted.
 2. **Sink: position delete writer and gated row-delta seal commit.** A
    `commit_segment_row_delta` (or an added `positions` argument to the existing
    seal commit) under the maintenance and seal locks, writing one canonical
    position-delete Parquet file and committing data + deletes in one snapshot,
-   with the segment id/watermark properties. Bump to upstream `main` if the
-   position-delete writer can be taken without other churn.
+   with the segment id/watermark properties. Set `referenced_data_file` whenever
+   a delete file names one data file, and validate every referenced file against
+   the live set before commit (the prototype's `validate_delete_references`
+   does the single-file case). For multi-file delete files the writer must
+   validate all paths before commit, because the manifest carries only
+   `referenced_data_file`.
 3. **Ingestion: pending invalidation positions.** `Admission` records
    `(segment_id, doc_id)` for immutable prior rows in the shared
-   `PartitionUpsertManager`; `SealInput` carries and drains them; retries/replays
-   rely on the existing segment-id idempotency; a delete written for a segment
-   whose seal later fails must not be committed twice. FLA-253's
+   `PartitionUpsertManager`; the buffer follows the lifecycle rules in section 3
+   (publish only with the batch's invalidations, roll back on failure, drain only
+   after a seal commit outcome, key by replacing row's partition, discard with
+   the table generation, keep across seal retries). FLA-253's
    `common::seal_with` needs one helper-level wiring change to drain the manager
    into `SealInput` (its test body and expected rows are unchanged); the fallback
    if that must not change is a second row-delta committed from
    `SealedPublication`, with the crash-window caveat above.
-4. **Recovery: accept row-delta snapshots.** Relax `committed_ancestry` to accept
-   `Operation::Overwrite` snapshots that carry a segment id and watermark, and
-   cover restart with deletes; keep `rebuild_upsert`'s raw-`FileIO` read.
-5. **Verify the interop contract.** This spike already proves the commit shape
-   with PyIceberg on FLA-253's stack (below). Once 1-3 land, FLA-253's ignored
+4. **Recovery and idempotency for row-delta snapshots.** One ticket must update
+   every caller, not just one check:
+   - `committed_ancestry`: accept seal-shaped `Operation::Overwrite` snapshots and
+     decide the marker/rule for delete-only reconciliation snapshots.
+   - `live_data_files` and `live_data_files_in_manifest`: skip delete manifests
+     and delete entries; require segment identity for data entries; define what
+     an externally rewritten or foreign data manifest means instead of bailing.
+   - `files_added_by_snapshot`: filter `ManifestContentType::Data` so a reseal of
+     a data+delete snapshot still finds exactly one data file.
+   - Callers to cover: `capture_committed_snapshot`,
+     `committed_data_files_from`, startup recovery (including its startup index
+     rebuild), `SealedPublication::read_sealed_keys` (`publish.rs`), and
+     `file_load`'s post-seal capture (`file_load.rs`).
+   - Keep `rebuild_upsert`'s raw-`FileIO` read; add restart tests with deletes.
+5. **Divergence closure: reconciliation, backfill and `.load`.** Implement the
+   startup diff between rebuilt validity and committed deletes and commit the
+   missing positions (or fold them into the next seal with a named staleness
+   bound); add the one-time backfill for tables written before delete support;
+   and make `.load` write deletes for the older rows it replaces and for
+   duplicate keys inside its own file, either in the same snapshot (compute
+   winners before the seal) or immediately after read-back. The reconciliation
+   snapshot shape is part of open decision 8.
+6. **External maintenance compatibility (if adopted).** If another engine runs
+   `rewrite_data_files` / `rewrite_position_delete_files` / `expire_snapshots`,
+   recovery must accept rewritten/expired data files, the delete writer must
+   validate against the current live set at commit (the prototype's check), and
+   the ownership question (may an external writer create the segment identity
+   the owned reader needs?) must be answered. Otherwise keep maintenance inside
+   FlareDB or wait for Phase 5.
+7. **Verify the interop contract.** This spike already proves the commit shape
+   with PyIceberg on FLA-253's stack (below). Once 1-6 land, FLA-253's ignored
    `upsert_table_pyiceberg_sees_only_the_latest_version_per_key`
    (`tests/iceberg_interop_e2e.rs`) is the production-path acceptance and should
    turn green; the fork prototype test here can then be deleted or converted.
@@ -970,55 +1134,64 @@ reads every delete file.
 Open decision for Jason (also added as open decision 8): whether to schedule
 this now, and whether the accumulation of position delete files makes it
 necessary to revisit open decision 2 (no compaction) earlier than Phase 5. The
-recommendation is to schedule 1-3 after FLA-251 so the seal/validity change is
-made once, and to rely on an external engine's `rewrite_position_delete_files` /
-`expire_snapshots` (possible under principle 9) until FlareDB has its own
-recursive rewrite action.
+recommendation is to schedule 1-4 after FLA-251 so the seal/validity change is
+made once, and to treat 5 (reconciliation/backfill) as part of the same
+acceptance rather than an optional cleanup. External maintenance (6) is only a
+safe Phase-5 path after its recovery and race rules exist; until then the honest
+trade-off is FlareDB-owned compaction or accepting metadata/delete-file growth.
 
 ### Prototype output
 
-The ignored test seals two segments through the real `seal_segment` path, derives
-the replaced positions from the committed rows through `PartitionUpsertManager`,
-writes the delete file, and commits both shapes: a delete-only row delta after the
-two production seals, and a data-file-plus-delete row delta in one snapshot. It
-then reads with iceberg-rust's `TableScan` and FlareDB's `IcebergScanProvider`.
-A second ignored test repeats the two-seal scenario against FLA-253's
-REST+MinIO stack (`tests/common/iceberg_rest_stack.rs`) with the pinned
+The ignored test seals two segments through the real `seal_segment` path. It
+derives the replaced positions from the committed rows as the **complement of the
+rebuilt validity** (`CommittedSnapshot::rebuild_upsert`), not from hand-picked
+keys, writes the delete file, and commits both shapes: a delete-only row delta
+after the two production seals, and a data-file-plus-delete row delta in one
+snapshot. It reads with iceberg-rust's `TableScan`, FlareDB's
+`IcebergScanProvider`, the same provider with the worker decoded-column hooks, and
+the real owned-query path. A second ignored test repeats the two-seal scenario
+against FLA-253's REST+MinIO stack
+(`tests/common/iceberg_rest_stack.rs`) with the pinned
 `scripts/iceberg-interop` PyIceberg venv, so an independent engine reads the
 deleted table too. Quoted output (2026-12-13):
 
 ```text
-segment one accounts__p0__o10: 3 rows, replaced key positions [(2, 1), (3, 2)]
-segment two accounts__p0__o20: 3 rows, replaced key positions [(2, 0)]
+segment one accounts__p0__o10: 3 rows, replaced positions [1, 2]
 before any deletes, iceberg reader sees 6 versions: ["1,a1", "2,a2", "2,b2", "3,a3", "3,b3", "4,a4"]
 before any deletes, FlareDB with decoded-column hooks sees 6 versions
-position delete file: path=/var/folders/.../data/warehouse/flaredb/accounts/data/01a26da6-5c0a-7011-afa0-3e1ae546c08f-00000-deletes.parquet rows=2
-row delta snapshot 6151599022038913372: operation=Overwrite added-data-files=None added-delete-files=Some("1") added-position-deletes=Some("2") total-delete-files=Some("1")
-row delta snapshot 2522953448289371641: operation=Overwrite added-data-files=Some("1") added-delete-files=Some("1") added-position-deletes=Some("1") total-delete-files=Some("1")
+before any deletes, owned query path COUNT(*)=4
+row delta with a stale data-file reference refused: commit row delta: DataInvalid => Delete file references data file 's3://warehouse/missing.parquet', which is not live in the current snapshot
+position delete file: path=/var/folders/.../data/warehouse/flaredb/accounts/data/01a26dcb-186f-7312-89d2-e06eaad3ca83-00000-deletes.parquet rows=2 bytes=1553
+row delta snapshot 1687453573484402830: operation=Overwrite added-data-files=None added-delete-files=Some("1") added-position-deletes=Some("2") total-data-files=Some("2") total-records=Some("6") total-delete-files=Some("1") total-position-deletes=Some("2")
+same-commit position delete file: path=/var/folders/.../data/warehouse/flaredb/accounts/data/01a26dcb-189c-7ab2-8368-30ffb0025a29-00000-deletes.parquet rows=1 bytes=1544
+row delta snapshot 6344431703732216912: operation=Overwrite added-data-files=Some("1") added-delete-files=Some("1") added-position-deletes=Some("1") total-data-files=Some("3") total-records=Some("7") total-delete-files=Some("2") total-position-deletes=Some("3")
 after deletes, iceberg reader sees: ["1,a1", "2,c2", "3,b3", "4,a4"]
 after deletes, FlareDB IcebergScanProvider sees: ["1,a1", "2,c2", "3,b3", "4,a4"]
 after deletes, FlareDB with decoded-column hooks sees: ["1,a1", "2,c2", "3,b3", "4,a4"]
 star-tree build gate after deletes: merge_on_read=true data_files=3
-capture_committed_snapshot refused the row-delta history: capture for native validity: owned recovery requires append-only snapshot history
-after deletes, FlareDB native validity scan sees: ["1,a1", "2,b2", "3,b3", "4,a4"]
-delete-only snapshot 6151599022038913372 is in the current table's ancestry: true
+after deletes, owned query path error: execute owned query: External error: owned recovery requires append-only snapshot history: owned recovery requires append-only snapshot history
 ```
 
 The first reader result is the point: six physical versions before deletes, four
-logical rows after, including a same-commit data file and delete. The
-decoded-column-hook read saw six versions before the deletes and four after with
-the same cache instance, so the raw cache path is declined once a task carries
-deletes. The star-tree gate accepted the Parquet position deletes as an applied
-kind (`merge_on_read=true`), so a build would read post-delete rows. The
-`capture_committed_snapshot` refusal is the recovery blocker named in section 2,
-not a test failure. The native scan result is the pre-delete validity generation
-(the prototype's third data file is test-authored, not a sealed segment); it
-shows the all-local path continuing to return the winners without reading deletes.
+logical rows after, including a same-commit data file and delete. The row-delta
+summaries now carry correct running totals (the delete-only snapshot keeps
+`total-data-files=2` / `total-delete-files=1`; the data+delete snapshot reaches
+`total-data-files=3` / `total-records=7` / `total-delete-files=2` /
+`total-position-deletes=3`); the fix is the `is_truncate_full_table()` default in
+the carried action. A delete for a file that is not live is refused (the
+`validate_delete_references` check). The decoded-column-hook read saw six
+versions before the deletes and four after with the same cache instance, so the
+raw cache path is declined once a task carries deletes. The star-tree gate
+accepted the Parquet position deletes as an applied kind (`merge_on_read=true`),
+so a build would read post-delete rows. The owned-query error is the real planner
+path and the recovery gap named in section 2, not a test failure.
 
 The PyIceberg variant prints:
 
 ```text
-row delta snapshot 8942970308612496117: operation=Overwrite added-data-files=None added-delete-files=Some("1") added-position-deletes=Some("2") total-delete-files=Some("1")
+PyIceberg scenario segment one accounts__p0__o10: replaced positions [1, 2]
+PyIceberg scenario position delete file: path=s3://warehouse/wh/interop/accounts/data/01a26dcb-4a33-7d41-a39e-673447c3aa0e-00000-deletes.parquet rows=2 bytes=1496
+row delta snapshot 1405497384558904885: operation=Overwrite added-data-files=None added-delete-files=Some("1") added-position-deletes=Some("2") total-data-files=Some("2") total-records=Some("6") total-delete-files=Some("1") total-position-deletes=Some("2")
 PyIceberg rows after position deletes: [["int:1", "string:a1"], ["int:2", "string:b2"], ["int:3", "string:b3"], ["int:4", "string:a4"]]
 ```
 
@@ -1028,12 +1201,6 @@ That is the same contract as FLA-253's ignored
 `Admission -> seal_segment -> SealedPublication` path: the independent engine sees
 only the latest version per key. The spike authors the delete row delta itself, so
 the remaining work is the wiring tickets above, not a reader gap.
-
-Two smaller findings, not fixed here: the row-delta snapshot's `total-delete-files`
-counter resets to the added count because `update_snapshot_summaries` truncates
-totals for every `Overwrite` snapshot (manifests and readers are unaffected); and
-the stale `b4c73df` panic comment in `tests/iceberg_startree_e2e.rs` is superseded
-by this result.
 
 ## Open decisions
 
@@ -1135,17 +1302,27 @@ These are flagged, not resolved here.
    - `parquet_metadata_cache.rs` is deleted in Phase 4 in favour of DataFusion's cache,
      keeping the thin factory that requests page indexes for filtered scans (FLA-196 step
      2) and the Iceberg reader hook storing into the same cache (step 4).
-8. **When upsert deletes become production, and whether they force compaction sooner.
+8. **When upsert deletes become production, reconciliation, and maintenance.
    Open for Jason (spike result above).** FLA-254 proves the pinned iceberg-rust can
-   commit position deletes with a 188-net-line fork prototype, and recommends writing
-   them at each seal in the seal's own row-delta snapshot, keeping in-memory validity as
-   FlareDB's read-side truth. The decision needed is scheduling: (a) implement now,
-   before FLA-251, or after it (recommended: after, so the seal/validity change is made
-   once); and (b) whether accumulating position-delete files makes open decision 2's
-   "wait for upstream" unacceptable sooner than Phase 5. Recommendation: keep external
-   `rewrite_position_delete_files`/`expire_snapshots` as the maintenance path under
-   principle 9, and add FlareDB's own recursive rewrite only if delete-file growth
-   becomes a measured reader problem.
+   commit position deletes with a 263-added-line (240-net) carried fork prototype, and
+   recommends writing them at each seal in the seal's own row-delta snapshot, keeping
+   in-memory validity as FlareDB's read-side truth. Decisions needed:
+   (a) scheduling: implement now, before FLA-251, or after it (recommended: after, so
+   the seal/validity change is made once);
+   (b) whether to accept delete-only **reconciliation snapshots** (and a one-time
+   backfill for existing tables) to close the eviction, backfill and `.load`
+   divergences in section 4, or to accept a named staleness bound by folding them into
+   the next seal. Without one of these, FlareDB hides rows that other engines see
+   forever after eviction or a pre-existing table;
+   (c) external maintenance: the document elsewhere suggests another engine's
+   `rewrite_position_delete_files`/`expire_snapshots`/`rewrite_data_files` under
+   principle 9, but today's recovery rejects rewritten/expired/foreign snapshots
+   (`committed_ancestry`, `live_data_files_in_manifest`) and an external rewrite can
+   race a seal. The honest options are to make recovery accept external rewrites and
+   add the live-file commit check, to keep maintenance FlareDB-owned, or to accept
+   delete-file and manifest growth until Phase 5. Recommendation: implement 1-4,
+   decide (b) with the implementation ticket, and do not claim external maintenance is
+   a safe path until (c) is implemented and tested.
 
 ## Backlog disposition
 
