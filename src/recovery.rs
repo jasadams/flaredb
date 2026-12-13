@@ -543,6 +543,48 @@ fn resume_ingestion(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) static PROBE_OVERRIDE: std::sync::Mutex<Option<Result<Option<i32>>>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only: hand the next pipeline start a metadata answer without a broker.
+#[cfg(test)]
+pub(crate) fn override_next_probe(probe: Result<Option<i32>>) {
+    *PROBE_OVERRIDE.lock().expect("probe override lock") = Some(probe);
+}
+
+#[cfg(test)]
+fn take_probe_override() -> Option<Result<Option<i32>>> {
+    PROBE_OVERRIDE.lock().expect("probe override lock").take()
+}
+
+/// Probe/register/activate one started source. Test-only probe injection lets a
+/// test supply a multi-partition answer without a broker.
+fn probe_and_start(
+    source: &crate::table_source::LiveSource,
+    metadata: &rust_olap::ingestion::task::TopicMetadata,
+) -> Result<()> {
+    #[cfg(test)]
+    let overridden = take_probe_override();
+    #[cfg(not(test))]
+    let overridden = None;
+    overridden.map_or_else(
+        || source.refresh_now(metadata),
+        |probe| source.apply_probe(probe),
+    )
+}
+
+/// Stop a source whose start failed after activation and give back the
+/// partitions that never activated. Its reservation goes with the source.
+fn stop_unregistered_source(source: &crate::table_source::LiveSource) {
+    source.request_shutdown();
+    source.release_pending();
+    for task in source.tasks() {
+        task.request_shutdown();
+    }
+    source.release_memory();
+}
+
 /// Start the pipeline of one ingestion table: one mutable segment and task per
 /// source partition, resuming one past the offset each partition last committed
 /// to Iceberg.
@@ -605,14 +647,8 @@ pub fn start_ingestion_pipeline(
         },
         reservation,
     );
-    if let Err(error) = source.refresh_now(&metadata) {
-        // Nothing about this table may stay registered: stop what activation
-        // already started and give back the partitions that never started.
-        source.request_shutdown();
-        source.release_pending();
-        for task in source.tasks() {
-            task.request_shutdown();
-        }
+    if let Err(error) = probe_and_start(&source, &metadata) {
+        stop_unregistered_source(&source);
         return Err(error);
     }
 
@@ -653,12 +689,7 @@ pub fn start_ingestion_pipeline(
     if let Err(error) = registered {
         // Activation already started: stop it before returning, so no task or
         // reservation outlives the failed start.
-        source.request_shutdown();
-        source.release_pending();
-        for task in source.tasks() {
-            task.request_shutdown();
-        }
-        source.release_memory();
+        stop_unregistered_source(&source);
         return Err(error);
     }
 

@@ -3222,6 +3222,51 @@ async fn a_table_with_the_default_byte_limit_starts_and_reserves_the_default_fig
     startup.shutdown().await;
 }
 
+/// FLA-244 M2: a multi-partition table that does not fit is refused through the
+/// real start path: no partition registers or activates, and the table is not
+/// registered in the session or either registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_partition_table_that_does_not_fit_is_not_registered_by_start() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    // One partition is 2 x 4 MiB + 256 KiB; two need 17 MiB.
+    let pool = ingestion_pool_at(9 * 1024 * 1024);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
+    let config = table_ingestion_config(&startup, "events");
+    crate::recovery::override_next_probe(Ok(Some(2)));
+    let error = start_ingestion_pipeline(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+    )
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("2 partition(s)"), "{error}");
+    assert!(error.contains("pool limit 9437184 bytes"), "{error}");
+    assert!(!startup.state.active_ingestions.contains_key("events"));
+    assert!(!startup.context.table_exist("public.events").unwrap());
+    assert!(
+        !startup
+            .state
+            .table_provider_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert!(
+        !startup
+            .state
+            .mutable_segments_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert_eq!(pool.reserved(), 0);
+    startup.shutdown().await;
+}
+
 /// A multi-partition registration reserves the whole figure once, before any
 /// partition exists; when it does not fit, no partition registers or activates.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
