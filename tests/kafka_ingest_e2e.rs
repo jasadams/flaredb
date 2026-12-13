@@ -1544,3 +1544,283 @@ async fn a_seal_builds_the_range_index_the_table_configures() {
     source.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// DROP while a task is ingesting (the library half: `storage_drop::drop_table`)
+// ---------------------------------------------------------------------------
+
+fn drop_registries() -> (
+    rust_olap::bitmap_registry::BitmapRegistry,
+    rust_olap::upsert::PkIndexRegistry,
+    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::query_exec::MutableSegmentsRegistry,
+    HealthRegistry,
+) {
+    (
+        new_bitmap_registry(),
+        rust_olap::upsert::new_pk_index_registry(),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+    )
+}
+
+async fn drop_table(warehouse: &Warehouse, table: &str) -> anyhow::Result<Vec<String>> {
+    let (bitmaps, pk_index, table_providers, mutable_segments, health) = drop_registries();
+    rust_olap::storage_drop::drop_table(
+        Arc::clone(&warehouse.catalog),
+        warehouse.dir.clone(),
+        table.to_owned(),
+        Arc::clone(&warehouse.sink),
+        rust_olap::storage_drop::DropRegistries {
+            bitmaps: &bitmaps,
+            pk_index: &pk_index,
+            table_providers: &table_providers,
+            mutable_segments: &mutable_segments,
+            health: &health,
+        },
+    )
+    .await
+}
+
+/// A DROP closes the table's Iceberg generation: a seal the task still attempts
+/// after it can neither commit into the dropped table nor bring it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seal_after_a_drop_cannot_commit_into_the_dropped_table() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "drop-fence";
+    broker.create_topic(topic, 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "dropped",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..3).await;
+    wait_until("the records", || source.stats(0).rows_ingested() == 3).await;
+
+    drop_table(&warehouse, "dropped").await.unwrap();
+    assert!(
+        !warehouse
+            .sink
+            .list_owned_tables()
+            .await
+            .unwrap()
+            .contains(&"dropped".to_owned()),
+        "the table left Iceberg"
+    );
+
+    // The task still holds three buffered rows and tries to seal them.
+    assert!(
+        source.tasks[0].flush().await.is_err(),
+        "a seal of the dropped generation must fail"
+    );
+    assert!(
+        !warehouse
+            .sink
+            .list_owned_tables()
+            .await
+            .unwrap()
+            .contains(&"dropped".to_owned()),
+        "the seal did not bring the dropped table back"
+    );
+    assert_eq!(warehouse.committed("dropped", 0).await, None);
+    let _ = source.tasks[0].shutdown().await;
+    runtime.shutdown().await.unwrap();
+}
+
+/// Restores a directory's permissions when dropped, so a failed assertion does not
+/// leave a temp directory nobody can delete.
+struct Writable(std::path::PathBuf);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A DROP whose Iceberg drop is refused for real (the catalog's pointer directory
+/// is read-only) changes nothing: the table is still in Iceberg and in memory,
+/// its generation is open again, and the task keeps sealing past its last commit
+/// with no row lost or repeated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_drop_changes_nothing_and_ingestion_continues_exactly_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "refused-drop";
+    broker.create_topic(topic, 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "refused",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..3).await;
+    wait_until("the first records", || source.stats(0).rows_ingested() == 3).await;
+    source.tasks[0].flush().await.unwrap();
+    assert_eq!(warehouse.committed("refused", 0).await, Some(2));
+
+    let pointers = warehouse.dir.join("iceberg_catalog").join("tables");
+    let _restore = Writable(pointers.clone());
+    std::fs::set_permissions(&pointers, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let error = drop_table(&warehouse, "refused")
+        .await
+        .expect_err("the Iceberg drop is refused");
+    assert!(
+        error
+            .downcast_ref::<rust_olap::storage_drop::DropNotPublished>()
+            .is_some(),
+        "the refusal is reported as not published: {error:#}"
+    );
+    std::fs::set_permissions(&pointers, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        warehouse
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("refused")
+            .is_some(),
+        "the table is back in memory"
+    );
+    assert!(
+        warehouse
+            .sink
+            .list_owned_tables()
+            .await
+            .unwrap()
+            .contains(&"refused".to_owned()),
+        "the table is still in Iceberg"
+    );
+    // The generation is open again: the task seals the next records.
+    produce(&broker, topic, 0, 3..5).await;
+    wait_until("the next records", || source.stats(0).rows_ingested() == 5).await;
+    source.tasks[0].flush().await.unwrap();
+    assert_eq!(warehouse.committed("refused", 0).await, Some(4));
+    assert_eq!(source.count().await, 5, "every row once");
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+/// A DROP aborts the task: it does not drain its buffered rows (they belong to
+/// the table being dropped), it completes without a deadline, and nothing is
+/// committed on the way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_task_skips_its_final_drain_and_completes() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "abort";
+    broker.create_topic(topic, 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "aborted",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..3).await;
+    wait_until("the records", || source.stats(0).rows_ingested() == 3).await;
+
+    source.tasks[0].abort();
+    assert!(source.tasks[0].is_aborted());
+    tokio::time::timeout(Duration::from_secs(60), source.tasks[0].abort_and_wait())
+        .await
+        .expect("an aborted task completes");
+    assert!(source.tasks[0].is_completed());
+    assert_eq!(
+        warehouse.committed("aborted", 0).await,
+        None,
+        "an aborted task does not drain its buffer"
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+/// A DROP succeeds after a task failed to persist: the failure's unsaved input
+/// belongs to the table being dropped and must not block the drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_succeeds_after_a_task_failed_to_persist() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "failed-persist";
+    broker.create_topic(topic, 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "failing",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(&broker, topic, 0, 0..3).await;
+    wait_until("the records", || source.stats(0).rows_ingested() == 3).await;
+    // The seal fails for real: the table's generation is closed under the task.
+    let uuid = warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("failing")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+    warehouse
+        .sink
+        .fence_table_generation("failing", &uuid)
+        .unwrap();
+    assert!(source.tasks[0].flush().await.is_err());
+    assert!(source.stats(0).flush_failed());
+
+    drop_table(&warehouse, "failing")
+        .await
+        .expect("the drop is not blocked by the failed persist");
+    assert!(
+        !warehouse
+            .sink
+            .list_owned_tables()
+            .await
+            .unwrap()
+            .contains(&"failing".to_owned())
+    );
+    let _ = source.tasks[0].shutdown().await;
+    runtime.shutdown().await.unwrap();
+}

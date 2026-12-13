@@ -976,6 +976,17 @@ async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_win
         })
         .collect();
     assert!(validity.is_empty(), "validity stored on disk: {validity:?}");
+    // Nor does anything record an offset: Iceberg's commits are the only record.
+    let offsets: Vec<_> = found
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("offsets")
+        })
+        .collect();
+    assert!(offsets.is_empty(), "an offsets file is kept: {offsets:?}");
     let restarted = Rig::open(&dir, Kind::Upsert).await;
     assert_eq!(restarted.rows().await, live);
 }
