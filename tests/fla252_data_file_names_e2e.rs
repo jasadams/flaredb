@@ -127,7 +127,7 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
     // fixed name would share data with another run in the same test binary.
     let config = common::in_memory_s3_config(&format!("fla252-{}", ulid::Ulid::new()));
     let sink = common::s3_warehouse_sink(&data_dir, &config, "warehouse").await;
-    let catalog = common::new_harness_catalog(&data_dir, false);
+    let catalog = common::new_harness_catalog(&data_dir);
     let settings = TableSettings {
         // An indexed column exercises the optimizer's index path as well as the
         // native scan on the recreated table.
