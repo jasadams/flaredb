@@ -2,6 +2,9 @@
 //! seal APIs. Native compressed receive/decompression remains outside the ledger.
 use super::*;
 
+#[path = "task_polling_acceptance.rs"]
+mod polling;
+
 use crate::upsert::manager::SegmentRef;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -530,7 +533,7 @@ async fn permanent_oversize_preserves_offset_and_backing_then_smaller_record_sea
         false,
     );
     let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
-    contexts[0].config.max_segment_bytes = Some(512 * 1024);
+    contexts[0].config.max_segment_bytes = 512 * 1024;
     let ctx = &contexts[0];
     let large = format!(
         "{{\"city\":\"{}\",\"country\":\"US\",\"population\":1}}",
@@ -1992,7 +1995,7 @@ async fn continuous_ingest_stays_inside_its_reservation_and_queries_succeed() {
         false,
     );
     let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
-    contexts[0].config.max_segment_bytes = Some(max_segment_bytes);
+    contexts[0].config.max_segment_bytes = max_segment_bytes;
     let ctx = &contexts[0];
     let mut reservation = runtime.reserve_table(&ctx.config).unwrap();
     reservation.grow(1).unwrap();

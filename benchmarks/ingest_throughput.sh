@@ -82,7 +82,7 @@ cfg["ingestionConfig"]["maxRowsPerSegment"] = int(seg)
 json.dump(cfg, open(dst, "w"))
 PY
 
-"$BIN" --data-dir "$WORK/data" --http "127.0.0.1:$PORT_HTTP" --brokers "localhost:$PORT_KAFKA" \
+NO_COLOR=1 "$BIN" --data-dir "$WORK/data" --http "127.0.0.1:$PORT_HTTP" --brokers "localhost:$PORT_KAFKA" \
   --memory-envelope 4G --memory-ingestion 1G --memory-limit 3G --load-tables "$WORK/tables" \
   >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
@@ -125,4 +125,18 @@ rows, t0, t1, c0, c1 = map(float, sys.argv[1:])
 wall = t1 - t0
 print(f"rows={int(rows)} wall_s={wall:.1f} rows_per_min={rows / wall * 60:,.0f} "
       f"cpu_s={c1 - c0:.1f} cpu_pct_of_one_core={(c1 - c0) / wall * 100:.0f}")
+PY
+python3 - "$WORK/server.log" <<'PY'
+import re, sys
+seals = []
+for line in open(sys.argv[1], errors="replace"):
+    if "flushing segment" not in line:
+        continue
+    rows = re.search(r"rows=(\d+)", line)
+    mib = re.search(r"estimated_mb=(\d+)", line)
+    if rows and mib:
+        seals.append((int(rows.group(1)), int(mib.group(1))))
+print(f"segments={len(seals)} "
+      f"segment_rows={[rows for rows, _ in seals]} "
+      f"segment_mib={[mib for _, mib in seals]}")
 PY

@@ -95,7 +95,7 @@ impl Startup {
                 // table replay assignments in the production pool.
                 "recovery-same-group".to_owned(),
             );
-            ingestion.max_segment_bytes = Some(4 * 1024 * 1024);
+            ingestion.max_segment_bytes = 4 * 1024 * 1024;
             sink.create_table(
                 &catalog,
                 table,
@@ -692,7 +692,7 @@ async fn a_dropped_unavailable_table_can_be_created_again() {
         "events".to_owned(),
         "recreated".to_owned(),
     );
-    config.max_segment_bytes = Some(4 * 1024 * 1024);
+    config.max_segment_bytes = 4 * 1024 * 1024;
     // The brokers are unreachable, which the table's source reports and retries
     // on the metadata interval; the recreated table is not refused as
     // unavailable.
@@ -1038,7 +1038,7 @@ async fn a_drop_stops_active_ingestion_and_releases_its_registrations() {
         "events".to_owned(),
         "drop".to_owned(),
     );
-    config.max_segment_bytes = Some(4 * 1024 * 1024);
+    config.max_segment_bytes = 4 * 1024 * 1024;
     start_ingestion_pipeline(
         &startup.context,
         startup.data.path(),
@@ -1179,7 +1179,7 @@ async fn a_drop_stops_active_ingestion_and_fences_later_seals() {
         "events".to_owned(),
         "drop-race".to_owned(),
     );
-    config.max_segment_bytes = Some(4 * 1024 * 1024);
+    config.max_segment_bytes = 4 * 1024 * 1024;
     start_ingestion_pipeline(
         &startup.context,
         startup.data.path(),
@@ -3132,6 +3132,49 @@ async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_f
         )
     });
     assert!(source_status(&startup, "mirror").is_none());
+    startup.shutdown().await;
+}
+
+/// A table configured with the default byte limit starts and reserves exactly
+/// `partitions × (128 MiB + native queue)`: the default is a real figure, not
+/// an absent setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_with_the_default_byte_limit_starts_and_reserves_the_default_figure() {
+    let mut startup = Startup::new("127.0.0.1:1", &[]).await;
+    let table = "defaulted";
+    startup
+        .sink
+        .create_table(
+            &startup.catalog,
+            table,
+            &startup.schema,
+            rust_olap::table_settings::TableSettings {
+                ingestion: Some(IngestionConfig::new(
+                    "127.0.0.1:1".to_owned(),
+                    TOPIC.to_owned(),
+                    table.to_owned(),
+                    "defaulted".to_owned(),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let figure = usize::try_from(rust_olap::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES).unwrap()
+        + 256 * 1024;
+    let pool = ingestion_pool_at(figure);
+    startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
+    quiet_sources(&mut startup);
+    let source = start_source(&mut startup, table);
+    source.apply_probe(Ok(Some(1))).unwrap();
+    assert_eq!(source.partition_count(), 1);
+    assert_eq!(
+        pool.reserved(),
+        figure,
+        "the default byte limit drives the reservation"
+    );
+    stop_command(&mut startup, table).await;
+    assert_eq!(pool.reserved(), 0);
     startup.shutdown().await;
 }
 

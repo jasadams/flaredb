@@ -38,7 +38,7 @@ pub async fn handle_ingest(
         table_name.to_owned(),
         format!("rust-olap-{table_name}"),
     )
-    .with_table_overrides(None, None, None);
+    .with_table_overrides(None, None, None)?;
     config
         .validate()
         .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;

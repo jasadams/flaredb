@@ -1550,10 +1550,7 @@ impl IngestionTask {
                     .config
                     .max_segment_duration
                     .is_some_and(|d| segment.created_at().elapsed() >= d)
-                || ctx
-                    .config
-                    .max_segment_bytes
-                    .is_some_and(|max| segment.estimated_bytes() >= max)))
+                || segment.estimated_bytes() >= ctx.config.max_segment_bytes))
     }
 
     #[cfg(test)]
@@ -1588,16 +1585,14 @@ impl IngestionTask {
             .iter()
             .map(|column| column.get_array_memory_size() as u64)
             .sum();
-        if let Some(limit) = ctx.config.max_segment_bytes
-            && required > limit
-        {
+        if required > ctx.config.max_segment_bytes {
             return Err(RecordCannotFit {
                 table: ctx.config.table_name.clone(),
                 topic: ctx.config.topic.clone(),
                 partition: ctx.partition,
                 offset,
                 required,
-                limit,
+                limit: ctx.config.max_segment_bytes,
             }
             .into());
         }

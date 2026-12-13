@@ -1207,7 +1207,7 @@ fn metrics_ingestion(topic: &str, rows: usize) -> rust_olap::ingestion::config::
     );
     config.max_rows_per_segment = rows;
     config.max_segment_duration = Some(Duration::from_secs(90));
-    config.max_segment_bytes = Some(4 * 1024 * 1024);
+    config.max_segment_bytes = 4 * 1024 * 1024;
     config
 }
 

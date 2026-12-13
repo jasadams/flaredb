@@ -173,8 +173,10 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   memory per partition and serves query snapshots. Its buffers are the "managed" column
   storage (`managed_*.rs`) charged to the ingestion memory budget (section 10); a forward
   index supports upsert.
-- **Seal.** When a segment reaches `max_rows_per_segment` (default 500,000), a duration or a
-  byte limit, `seal_segment` (`src/ingestion/flush.rs`) seals it. It is the only seal:
+- **Seal.** When a segment reaches `max_rows_per_segment` (default 500,000), a duration or
+  `max_segment_bytes` (default 128 MiB, overridable per table and through
+  `FLAREDB_MAX_SEGMENT_BYTES`; an invalid environment value fails startup),
+  `seal_segment` (`src/ingestion/flush.rs`) seals it. It is the only seal:
   one Iceberg commit through the writer's sink (the file catalog by default, the REST
   catalog when `--iceberg-sink-uri` is set), after which `parquet_location` holds the
   Iceberg data-file URL, and the star-tree, inverted and range sidecars are built from the
@@ -334,10 +336,14 @@ primary-key columns, optional comparison column). It is merge-on-write:
 - **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of detected
   memory) creates one DataFusion memory pool shared by query operators and the column cache;
   a query reservation evicts idle cache entries before failing.
-- **Ingestion budget** (`src/memory_budget.rs`, `memory_config*`, `ingestion/memory_pressure.rs`):
-  a separate byte-credit ledger for mutable-segment buffers, with a pressure monitor. It
-  covers ingestion only and is not the DataFusion pool. Phase 3 replaces it with pool
-  reservations.
+- **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
+  `partitions × (max_segment_bytes + 256 KiB native receive queue)` from the shared pool once,
+  when it starts, and grows the reservation by one partition's share when the metadata watcher
+  adds a partition. A table that does not fit does not start; stopping or dropping it releases
+  the reservation. There is no per-batch accounting. The upsert primary-key index and validity
+  bitmaps are not part of this reservation (a later ticket moves the key map to a disk-backed
+  store with its own budget). The old `memory_budget.rs` / `memory_config*` ledger and the RSS
+  monitor remain for the query path until FLA-245 deletes them.
 
 ## 11. HTTP and Flight APIs
 
