@@ -1287,6 +1287,111 @@ These are flagged, not resolved here.
      checkpoint/restore support, a question for Koral's own backlog.
    - Tickets: FLA-250 (spike: per-row cost cached and spilled, rebuild time, disk per key,
      no `-sys` crates) and FLA-251 (the switch). Phase 3 is not done until FLA-251 lands.
+
+   **FLA-250 measurement (2026-12-13).** `tests/upsert_key_store_spike.rs` is an ignored,
+   release-only measurement, one process per arm. Machine: Apple M1 Max, 10 cores, 32 GiB,
+   macOS 27.2.1, rustc 1.100.0. fjall 3.1.13 / lsm-tree 3.1.10 with default features
+   (`lz4`); the write-ahead log is persisted to OS buffers and never fsynced; default
+   worker pool. fjall's dependency tree is pure Rust: no `-sys` crate in the `fjall`
+   subtree and no build script in fjall or lsm-tree. The key is the manager's xxh64 PK hash
+   (8 bytes). The value is the real `RecordLocation`: in memory a `SegmentRef::Immutable`
+   with an owned segment id (29-byte fixture ids; `size_of::<RecordLocation>()` = 32) plus
+   `doc_id`; in fjall a 40-byte encoding of the same fields, decoded and asserted equal
+   before measuring. Workloads are a lookup plus a write per row; medians are over
+   1M-row batches. The whole-map budget is 3× the measured whole-map memtable footprint
+   (70% memtable, 30% block cache); the spilled case is one tenth of that total at the same
+   split.
+
+   | keys | arm | budget (memtable + cache) | insert | update-uniform | update-recent |
+   |---|---|---|---|---|---|
+   | 1M | today's `HashMap` | — | 95 ns, 7.2M rows/s | 340 ns, 2.9M rows/s | 272 ns, 3.7M rows/s |
+   | 1M | fjall, whole map | 337 MB (236 + 101) | 3.39 us, 252k rows/s | 6.77 us, 146k rows/s | 7.10 us, 147k rows/s |
+   | 1M | fjall, 10% budget | 34.6 MB (17.8 + 16.8) | 3.80 us, 50k rows/s | 42.1 us, 18.5k rows/s | 26.4 us, 33.6k rows/s |
+   | 10M | today's `HashMap` | — | 136 ns, 6.2M rows/s | 459 ns, 2.15M rows/s | 434 ns, 2.25M rows/s |
+   | 10M | fjall, whole map | 3.36 GB (2.35 + 1.01) | 5.97 us, 168k rows/s | 6.82 us, 146k rows/s | 8.88 us, 99k rows/s |
+   | 10M | fjall, 10% budget | 337 MB (169 + 168) | 5.00 us, 195k rows/s | 9.07 us, 110k rows/s | 7.16 us, 123k rows/s |
+
+   **Ingest impact.** FLA-214's single-partition ingest path costs about 41–44 us of CPU
+   per row (1.44–1.50M rows/min at 100% of one core). The whole-map arm therefore adds
+   8–17% at 1M and 14–21% at 10M; the 10% arm adds 9–12% for inserts and 17–22% for its
+   steady-state updates at 10M. The 1M spilled-arm update numbers (26–42 us) are an
+   outlier from 16 flush/compaction rotations of a very small map; at 10M the same
+   configuration rotates 7 times and its updates cost 7–9 us. So the switch keeps ingestion
+   inside the same order of magnitude as today, at roughly 10–20% more cost per record.
+
+   **Rebuild from scratch.** One keyspace, fresh directory:
+
+   | keys | path | time | throughput | table disk |
+   |---|---|---|---|---|
+   | 1M | row-by-row `insert` | 3.16 s | 317k rows/s | 22.27 B/key |
+   | 1M | sorted `start_ingestion` | 0.146 s (+ 0.012 s key sort) | 6.84M rows/s | 15.48 B/key |
+   | 10M | row-by-row `insert` | 68.85 s | 145k rows/s | 25.33 B/key |
+   | 10M | sorted `start_ingestion` | 1.30 s (+ 0.142 s key sort) | 7.71M rows/s | 15.17 B/key |
+
+   Sorted bulk ingestion is ~21× faster than row by row. It needs the keys in ascending
+   order, so the rebuild pays one sort of the key set (it would need to produce keys in
+   order, or sort, before ingesting). Row-by-row rebuild was also the only workload that
+   ever rotated the whole-map memtable, so its time depends on the budget it is given.
+
+   **Disk.** After the memtable is rotated and `major_compact` settles, the keyspace tables
+   are 22.31 B/key at 1M and 25.48 B/key at 10M (bulk-ingested tables: 15.48 and
+   15.17 B/key). fjall preallocates 64 MiB per **journal file**, and a database has one
+   journal shared by all keyspaces (the journal sits on the database supervisor), so
+   FLA-251's one store per process pays it once, not per upsert table. A budget that never
+   flushes (the whole-map case) never rotates that journal, so the WAL itself grows with
+   the writes until the first flush; it is not bounded by `cache_size` or
+   `write_buffer_size`, and a 100M-key no-flush preload would write order 10 GB before the
+   first rotation. The rebuild is a bulk load and the disposable-cache design flushes as it
+   goes, so this is a startup-disk consideration, not a steady-state one.
+
+   **Memory: what `--upsert-key-memory` can and cannot bound.** Peak RSS is sampled from
+   the OS every 250 ms; fjall's own accounting is `write_buffer_size` (memtables) plus
+   `cache_size` (block cache), both readable from its API. The whole-map arm stayed inside
+   its budget: 299 MB at 1M and 2.92 GB at 10M against 337 MB and 3.36 GB. The spilled arm
+   did not: 99 MB against 34.6 MB at 1M (2.9×) and 1.01 GB against 337 MB at 10M (3.0×).
+   fjall's accounting after the update workloads explained 80% of the whole-map arm's
+   growth but only 21–27% of the spilled arm's, where the remaining 72–79% of RSS was
+   outside both numbers: flush/compaction workspace, L0/L1 index and filter blocks pinned
+   by the tables, and allocator retention. Those outside bytes were 0.16–0.17× the
+   whole-map budget but 2.0–2.4× the spilled budget, and the outside share **scales with
+   the map, not fixed**: it grew from 71 MB to 796 MB for 10× the keys. Per key, peak RSS
+   is stable: today's map 204→170 B/key, whole-map fjall 299→292 B/key, spilled fjall
+   99→101 B/key. So `--upsert-key-memory` bounds fjall's cache and memtable, but process
+   RSS for a spilled map is about **3× that budget**. That is still less than today's
+   map: the spilled store held 101 B/key at 10M where the in-memory map needs 170 B/key,
+   while the whole-map-in-RAM case is *more* expensive than today's map (292 B/key), so
+   the win is the bounded, spilled configuration — not keeping the map in memory. If the
+   default stays "10% of `--memory-limit`", a 3× multiplier must be reserved from the
+   shared pool, or the flag's clamp should be about 3% of the limit, for the container
+   limit to stay honest. The whole-map case needs no such multiplier.
+
+   **Memtable versus block-cache split.** At the spilled total (337 MB) the split sweep
+   measured insert/update-uniform medians of 4.52/11.1 us (25% memtable), 4.80/11.5 us
+   (50%) and 5.87/153 us (75%, a compaction-stall outlier) at 10M, and 31.2/76.5 us,
+   3.75/51.9 us and 6.4/65.4 us at 1M. Too small a memtable share causes repeated
+   flushes and write stalls; 50/50 is the consistent choice for a spilled budget, with
+   25/75 only for a read-heavy map. A budget that holds the whole map should give the
+   memtable 2× the map (as this spike's whole-map arm does), because the update workloads
+   write one version per row on top of the preload.
+
+   **100M keys.** The whole-map and in-memory arms were not run at 100M. Scaling the
+   measured per-key RSS from 1M and 10M puts them at about 29 GB and 17 GB on this shared
+   32 GiB machine, which would swap other teams' work out; those are estimates, not
+   measurements, and the spikes that need them need a larger machine. The spilled-budget
+   arm and the two rebuild arms at that budget are measured separately in a quiet window;
+   their numbers are appended here when they land.
+
+   **Recommendation: proceed with FLA-251 as written, with three changes.** (1) Reserve
+   the spilled case's 3× RSS multiplier (or default `--upsert-key-memory` to ~3% of
+   `--memory-limit`) so `--memory-limit` still bounds the container. (2) Build the store
+   with the sorted `start_ingestion` bulk path, not row-by-row inserts, and sort the key
+   set first; it is ~21× faster and the only reason rebuild time is a concern. (3) Split
+   the budget about 50/50 between memtable and block cache for the normal (spilled) case;
+   fjall's steady-state cost is then 5–9 us per row, 10–20% of FLA-214's current ingest
+   CPU per row, and its 25 B/key of tables plus one shared 64 MiB journal are cheap. None
+   of the numbers argue against fjall; the only design change the measurements support is
+   how much of the container the store may claim.
+
 5. **Server crate granularity. Decided 2026-12-12 (Jason): keep the crate count low until
    there is a reason.** Three crates as above: `flaredb-engine`, `flaredb-kafka` and one
    `flaredb-server` holding HTTP, Flight SQL and the REPL as modules, each behind a Cargo
