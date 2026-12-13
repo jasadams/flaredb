@@ -318,10 +318,8 @@ fn collect_country_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
 
 /// The running container environment + connection facts.
 struct IcebergTestEnv {
-    // Kept alive for the duration of the test.
-    _stack: IcebergRestStack,
-    rest_uri: String,
-    object_store_config: ObjectStorageConfig,
+    // Kept alive for the duration of the test; the connection facts come from it.
+    stack: IcebergRestStack,
 }
 
 impl IcebergTestEnv {
@@ -334,15 +332,11 @@ impl IcebergTestEnv {
         let stack = IcebergRestStack::start(&format!("startree-{token}"))
             .await
             .expect("start the REST catalog and MinIO stack");
-        Self {
-            rest_uri: stack.rest_uri.clone(),
-            object_store_config: stack.object_store.clone(),
-            _stack: stack,
-        }
+        Self { stack }
     }
 
     fn catalog_props(&self) -> HashMap<String, String> {
-        self._stack.catalog_props()
+        self.stack.catalog_props()
     }
 
     async fn seed_catalog(&self) -> impl Catalog {
@@ -480,7 +474,7 @@ impl Engine {
             tempfile::tempdir().expect("tmp").path(),
         ))));
         let registry = Arc::new(IcebergStarTreeRegistry::new());
-        let s3 = Arc::new(env.object_store_config.clone());
+        let s3 = Arc::new(env.stack.object_store.clone());
         // Index store = FlareDB's own bucket/prefix. For the test we reuse the
         // same `MinIO` bucket under a dedicated prefix (never co-located with the
         // table's data path).
@@ -519,21 +513,21 @@ impl Engine {
             query_planner,
             Arc::clone(&planner_sink),
         );
-        parts.object_store = Some(Arc::new(env.object_store_config.clone()));
+        parts.object_store = Some(Arc::new(env.stack.object_store.clone()));
         let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 
         Self {
             ctx,
             registry,
-            object_store_config: env.object_store_config.clone(),
+            object_store_config: env.stack.object_store.clone(),
         }
     }
 
     async fn attach(&self, env: &IcebergTestEnv) {
         let attach_sql = format!(
             "ATTACH ICEBERG CATALOG lake OPTIONS (uri='{}', warehouse='{}')",
-            env.rest_uri,
-            env._stack.warehouse()
+            env.stack.rest_uri,
+            env.stack.warehouse()
         );
         let request = parse_attach_iceberg_catalog(&attach_sql)
             .expect("attach parse")

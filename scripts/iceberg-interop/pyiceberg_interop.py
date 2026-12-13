@@ -4,12 +4,15 @@
 Test tooling only: FlareDB stays pure Rust; PyIceberg is an independent Iceberg
 implementation that reads FlareDB's tables and writes tables FlareDB reads.
 
-Two subcommands speak JSON on stdout:
+Three subcommands speak JSON on stdout:
 
-  read   load a table through its REST catalog and print its Iceberg schema plus
-         its rows in the canonical form tests/iceberg_interop_e2e.rs compares.
-  write  create the append-only interop table and append the dataset in two
-         snapshots, so the other engine writes a multi-snapshot table.
+  read              load a table through its REST catalog and print its Iceberg
+                    schema, its Arrow schema and its rows in the canonical form
+                    tests/iceberg_interop_e2e.rs compares.
+  write             create the append-only streaming-interop table and append its
+                    dataset in two snapshots.
+  write-nested      create the `.load`-types table (decimal, binary, time,
+                    struct, list<long>, fixed) and append its dataset.
 
 Canonical cell form (exact, so a mismatch cannot hide in formatting):
   null
@@ -19,15 +22,17 @@ Canonical cell form (exact, so a mismatch cannot hide in formatting):
   float64:<16 hex digits>           IEEE-754 bit pattern
   decimal:<scale>:<unscaled>        unscaled integer, exact
   string:<utf8>
-  list:[<cell>,...]                 list<string>; elements use this same form
+  binary:<hex>
+  fixed:<width>:<hex>
+  time:<unit>:<epoch value>
+  struct:[<cell>,...]               fields in schema order
+  list:[<cell>,...]                 elements use this same form
   date:<days since 1970-01-01>
   timestamp:<unit>:<epoch value>    no timezone
   timestamptz:<unit>:<epoch value>  UTC epoch value
 
-Only the Arrow types an Iceberg v2 table can hold for this schema are handled;
-anything else fails loudly instead of guessing.
-
-Rows are sorted on the (non-null) first column.
+Only the Arrow types the interop tables can hold are handled; anything else fails
+loudly instead of guessing. Rows are sorted on the (non-null) first column.
 """
 
 from __future__ import annotations
@@ -44,31 +49,35 @@ from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchTableError
 from pyiceberg.schema import Schema
 from pyiceberg.types import (
+    BinaryType,
     BooleanType,
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IntegerType,
     ListType,
     LongType,
     NestedField,
     StringType,
+    StructType,
+    TimeType,
     TimestampType,
     TimestamptzType,
 )
 
 EPOCH_DATE = datetime.date(1970, 1, 1)
 
-# The Iceberg schema both engines must agree on. It is the documented storage
-# mapping (src/iceberg_schema.rs) of FlareDB's declared types: Int8/Int16/UInt8/
-# UInt16 -> int, UInt32 -> long, UInt64 -> decimal(20, 0), Date64 -> date,
-# Utf8View -> string, List<Utf8> -> list<string>, and second/millisecond
-# timestamps -> timestamp (microseconds). "ts_us" is a declared Timestamp(us)
-# without a timezone, so it stays microseconds. Iceberg v2 has no timestamp_ns:
-# FlareDB creates v2 tables and rejects a declared nanosecond timestamp at table
-# creation ("timestamp_ns is not supported until v3"), so this schema cannot
-# contain one.
+# The Iceberg schema both engines must agree on for the streaming-ingest table.
+# It is the documented storage mapping (src/iceberg_schema.rs) of FlareDB's
+# declared types: Int8/Int16/UInt8/UInt16 -> int, UInt32 -> long, UInt64 ->
+# decimal(20, 0), Date64 -> date, Utf8View -> string, List<Utf8> ->
+# list<string>, and second/millisecond timestamps -> timestamp (microseconds).
+# "ts_us" is a declared Timestamp(us) without a timezone, so it stays
+# microseconds. Iceberg v2 has no timestamp_ns: FlareDB creates v2 tables and
+# rejects a declared nanosecond timestamp at table creation ("timestamp_ns is not
+# supported until v3"), so this schema cannot contain one.
 ICEBERG_SCHEMA = Schema(
     NestedField(1, "id", LongType(), required=False),
     NestedField(2, "i8", IntegerType(), required=False),
@@ -98,6 +107,33 @@ ICEBERG_SCHEMA = Schema(
     NestedField(22, "b", BooleanType(), required=False),
 )
 
+# The Iceberg schema for the table a FlareDB `.load` writes (types streaming
+# ingest rejects but `.load` accepts).
+ICEBERG_SCHEMA_NESTED = Schema(
+    NestedField(1, "id", LongType(), required=False),
+    NestedField(2, "dec", DecimalType(10, 2), required=False),
+    NestedField(3, "bin", BinaryType(), required=False),
+    NestedField(4, "tm", TimeType(), required=False),
+    NestedField(
+        5,
+        "st",
+        StructType(
+            fields=[
+                NestedField(8, "a", LongType(), required=False),
+                NestedField(9, "b", StringType(), required=False),
+            ]
+        ),
+        required=False,
+    ),
+    NestedField(
+        6,
+        "ints",
+        ListType(element_id=10, element=LongType(), element_required=False),
+        required=False,
+    ),
+    NestedField(7, "fixed", FixedType(2), required=False),
+)
+
 # f32::MAX and f64::MIN_POSITIVE, taken from their bit patterns so the values
 # are exactly the ones the Rust side expects.
 F32_MAX = struct.unpack(">f", bytes.fromhex("7f7fffff"))[0]
@@ -105,10 +141,7 @@ F64_MIN_POSITIVE = struct.unpack(">d", bytes.fromhex("0010000000000000"))[0]
 
 
 def dataset() -> pa.Table:
-    """The shared interop dataset, in the stored (Iceberg) types.
-
-    Row 3 is all NULL except the key; every other row stresses a boundary.
-    """
+    """The shared streaming-interop dataset, in the stored (Iceberg) types."""
     arrow_schema = pa.schema(
         [
             pa.field("id", pa.int64()),
@@ -124,10 +157,7 @@ def dataset() -> pa.Table:
             pa.field("f64", pa.float64()),
             pa.field("s", pa.string()),
             pa.field("s_view", pa.string()),
-            pa.field(
-                "tags",
-                pa.list_(pa.field("element", pa.string(), nullable=True)),
-            ),
+            pa.field("tags", pa.list_(pa.field("element", pa.string(), nullable=True))),
             pa.field("day", pa.date32()),
             pa.field("day64", pa.date32()),
             pa.field("ts", pa.timestamp("us")),
@@ -146,12 +176,7 @@ def dataset() -> pa.Table:
         "u8": [255, 0, None, 0],
         "u16": [65535, 0, None, 0],
         "u32": [4294967295, 0, None, 0],
-        "u64": [
-            Decimal(18446744073709551615),
-            Decimal(0),
-            None,
-            Decimal(0),
-        ],
+        "u64": [Decimal(18446744073709551615), Decimal(0), None, Decimal(0)],
         "f32": [-1.5, F32_MAX, None, -0.0],
         "f64": [0.1, F64_MIN_POSITIVE, None, -0.0],
         "s": ["alpha", "héllo → 世界", None, ""],
@@ -169,13 +194,48 @@ def dataset() -> pa.Table:
             None,
             datetime.date(2026, 12, 13),
         ],
-        # Declared millisecond 1, second 2 and the plain microsecond values all
-        # become these microseconds in the Iceberg copy (x1000 and x1000000).
         "ts": [1000, 0, None, 1765632000123000],
         "ts_s": [2000000, 0, None, -1000000],
         "ts_us": [7, 0, None, 1797163200123000],
         "tstz": [1797163200000000, 0, None, -1000000],
         "b": [True, False, None, True],
+    }
+    arrays = {
+        field.name: pa.array(columns[field.name], type=field.type)
+        for field in arrow_schema
+    }
+    return pa.table(arrays, schema=arrow_schema)
+
+
+def dataset_nested() -> pa.Table:
+    """The `.load`-types dataset, in the stored (Iceberg) types."""
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("dec", pa.decimal128(10, 2)),
+            pa.field("bin", pa.binary()),
+            pa.field("tm", pa.time64("us")),
+            pa.field(
+                "st",
+                pa.struct(
+                    [
+                        pa.field("a", pa.int64(), nullable=True),
+                        pa.field("b", pa.string(), nullable=True),
+                    ]
+                ),
+            ),
+            pa.field("ints", pa.list_(pa.field("element", pa.int64(), nullable=True))),
+            pa.field("fixed", pa.binary(2)),
+        ]
+    )
+    columns = {
+        "id": [1, 2, 3],
+        "dec": [Decimal("12.34"), Decimal("-0.01"), None],
+        "bin": [b"\x00\x01\xff", b"", None],
+        "tm": [1_000_000, 0, None],
+        "st": [{"a": 1, "b": "x"}, {"a": None, "b": "y"}, None],
+        "ints": [[1, 2], [], None],
+        "fixed": [b"ab", b"\x00\x01", None],
     }
     arrays = {
         field.name: pa.array(columns[field.name], type=field.type)
@@ -211,6 +271,12 @@ def schema_json(schema: Schema) -> list[dict[str, object]]:
     ]
 
 
+def arrow_schema_json(arrow_table: pa.Table) -> list[dict[str, str]]:
+    return [
+        {"name": field.name, "type": str(field.type)} for field in arrow_table.schema
+    ]
+
+
 def single_chunk(column):
     """One contiguous array: PyIceberg may hand back ChunkedArray or Array."""
     if isinstance(column, pa.ChunkedArray):
@@ -223,9 +289,28 @@ def filled(values, neutral):
     return [neutral if value is None else value for value in values]
 
 
-def list_cell(items) -> str:
-    cells = ["null" if item is None else "string:" + item for item in items]
+def scalar_cell(value, field_type) -> str:
+    """One nested element (list element or struct field) in canonical form."""
+    if value is None:
+        return "null"
+    if pa.types.is_int32(field_type) or pa.types.is_int64(field_type):
+        return f"int:{value}"
+    if pa.types.is_string(field_type):
+        return "string:" + value
+    raise SystemExit(f"interop helper: unsupported nested element type {field_type}")
+
+
+def list_cell(items, element_type) -> str:
+    cells = [scalar_cell(item, element_type) for item in items]
     return "list:[" + ",".join(cells) + "]"
+
+
+def struct_cell(item, field_type) -> str:
+    cells = [
+        scalar_cell(item[field_type.field(index).name], field_type.field(index).type)
+        for index in range(field_type.num_fields)
+    ]
+    return "struct:[" + ",".join(cells) + "]"
 
 
 def canonical_column(column) -> list[str]:
@@ -256,12 +341,34 @@ def canonical_column(column) -> list[str]:
         ]
     if pa.types.is_string(field_type):
         return ["string:" + value for value in filled(pylist, "")]
+    if pa.types.is_binary(field_type) or pa.types.is_large_binary(field_type):
+        return ["binary:" + value.hex() for value in filled(pylist, b"")]
+    if pa.types.is_fixed_size_binary(field_type):
+        width = field_type.byte_width
+        return [
+            f"fixed:{width}:" + value.hex() for value in filled(pylist, b"\x00" * width)
+        ]
+    if pa.types.is_time64(field_type):
+        unit = field_type.unit
+        epoch = values.cast(pa.int64()).to_pylist()
+        return [f"time:{unit}:{value}" for value in filled(epoch, 0)]
+    if pa.types.is_struct(field_type):
+        neutral = {
+            field_type.field(index).name: None
+            for index in range(field_type.num_fields)
+        }
+        return [struct_cell(item, field_type) for item in filled(pylist, neutral)]
     if pa.types.is_list(field_type):
-        if not pa.types.is_string(field_type.value_type):
+        element_type = field_type.value_type
+        if not (
+            pa.types.is_int32(element_type)
+            or pa.types.is_int64(element_type)
+            or pa.types.is_string(element_type)
+        ):
             raise SystemExit(
-                f"interop helper: only list<string> is ingestible, got {field_type}"
+                f"interop helper: unsupported list element type {element_type}"
             )
-        return [list_cell(items) for items in filled(pylist, [])]
+        return [list_cell(items, element_type) for items in filled(pylist, [])]
     if pa.types.is_date32(field_type):
         return [
             f"date:{(value - EPOCH_DATE).days}" for value in filled(pylist, EPOCH_DATE)
@@ -301,13 +408,14 @@ def cmd_read(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "schema": schema_json(table.schema()),
+                "arrow_schema": arrow_schema_json(arrow_table),
                 "rows": canonical_rows(arrow_table),
             }
         )
     )
 
 
-def cmd_write(args: argparse.Namespace) -> None:
+def write_table(args: argparse.Namespace, schema: Schema, data: pa.Table) -> None:
     cat = catalog(args)
     namespace, _ = args.table.rsplit(".", 1)
     try:
@@ -318,11 +426,18 @@ def cmd_write(args: argparse.Namespace) -> None:
         cat.drop_table(args.table)
     except NoSuchTableError:
         pass
-    table = cat.create_table(args.table, schema=ICEBERG_SCHEMA)
-    arrow_table = dataset()
-    table.append(arrow_table.slice(0, 2))
-    table.append(arrow_table.slice(2, 2))
+    table = cat.create_table(args.table, schema=schema)
+    table.append(data.slice(0, 2))
+    table.append(data.slice(2))
     print(json.dumps({"table": args.table}))
+
+
+def cmd_write(args: argparse.Namespace) -> None:
+    write_table(args, ICEBERG_SCHEMA, dataset())
+
+
+def cmd_write_nested(args: argparse.Namespace) -> None:
+    write_table(args, ICEBERG_SCHEMA_NESTED, dataset_nested())
 
 
 def add_common(parser: argparse.ArgumentParser) -> None:
@@ -340,11 +455,14 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
     add_common(subparsers.add_parser("read"))
     add_common(subparsers.add_parser("write"))
+    add_common(subparsers.add_parser("write-nested"))
     args = parser.parse_args()
     if args.command == "read":
         cmd_read(args)
-    else:
+    elif args.command == "write":
         cmd_write(args)
+    else:
+        cmd_write_nested(args)
 
 
 if __name__ == "__main__":

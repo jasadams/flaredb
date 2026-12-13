@@ -41,16 +41,23 @@ Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
   superseded rows. Its writes go through the production upsert ingest/seal path (`Admission`
   + `seal_segment` + `SealedPublication`), so FLA-254's delete commits turn it green without
   editing the test.
-- Types covered: every type FlareDB ingests for an Iceberg v2 table — Boolean, Int8/Int16/
-  Int32/Int64, UInt8/UInt16/UInt32/UInt64, Float32/Float64, Utf8, Utf8View, `List<Utf8>`,
-  Date32, Date64, Timestamp(second, millisecond, microsecond, and microsecond with UTC), and
-  NULLs (including a NULL list element).
+- Types covered, per FlareDB write path (a second case loads a Parquet file through the real
+  `.load` path, `file_load::load_file` -> `seal_segment`, exactly as the REPL runs it):
+  - streaming ingest: Boolean, Int8/Int16/Int32/Int64, UInt8/UInt16/UInt32/UInt64,
+    Float32/Float64, Utf8, Utf8View, `List<Utf8>`, Date32, Date64, Timestamp(second,
+    millisecond, microsecond, and microsecond with UTC), and NULLs (including a NULL list
+    element).
+  - `.load`: Decimal128(10, 2), BinaryView, Time64(microsecond), Struct, `List<Int64>`,
+    FixedSizeBinary(2), and NULLs. PyIceberg 0.12.0 can write all of these, so the reverse
+    direction covers them too.
 - Types not covered, and why: Timestamp(nanosecond) — Iceberg v2 has no nanosecond
   timestamp, and FlareDB creates v2 tables and rejects a declared `Timestamp(ns)` column at
   creation (`timestamp_ns is not supported until v3`), so that is an explicit error rather
-  than a lossy mapping; LargeUtf8 — JSON coercion accepts it but the mutable segment builder
-  does not, so it cannot be ingested; and types the ingestion layer rejects entirely
-  (Decimal, Time, Binary/Fixed, nested structs/maps).
+  than a lossy mapping; LargeUtf8 — the file read returns it as Utf8View, which the
+  streaming case covers.
+- Note: `.load` accepts column types streaming ingest does not (Decimal, Time, Binary,
+  Struct...). Whether that difference is intended is a product question; the tests cover
+  what FlareDB writes today on both paths.
 - Position deletes are not covered yet: PyIceberg 0.12.0 does not implement merge-on-read
   deletes (it warns and rewrites copy-on-write), so it cannot write position delete files.
 

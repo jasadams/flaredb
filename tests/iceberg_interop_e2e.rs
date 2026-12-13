@@ -50,15 +50,21 @@
 //!
 //! # Types
 //!
-//! Covered: every type `FlareDB` ingests for an Iceberg v2 table — Boolean,
-//! Int8/Int16/Int32/Int64, UInt8/UInt16/UInt32/UInt64, Float32/Float64, Utf8,
-//! Utf8View, `List<Utf8>`, Date32, Date64, Timestamp(second, millisecond,
-//! microsecond, and microsecond with UTC), plus NULLs. Not covered, with the
-//! reason in `docs/TESTING.md`: Timestamp(nanosecond) (Iceberg v2 has no
-//! nanosecond timestamp; FlareDB rejects it at table creation instead of mapping
-//! it lossily), LargeUtf8 (the mutable segment builder does not accept it), and
-//! types the ingestion layer rejects (Decimal, Time, Binary/Fixed, nested
-//! structs/maps).
+//! Both FlareDB write paths are covered.
+//!
+//! - Streaming ingest (the seal path the Kafka task runs): Boolean,
+//!   Int8/Int16/Int32/Int64, UInt8/UInt16/UInt32/UInt64, Float32/Float64, Utf8,
+//!   Utf8View, `List<Utf8>`, Date32, Date64, Timestamp(second, millisecond,
+//!   microsecond, and microsecond with UTC), plus NULLs.
+//! - `.load` (`file_load::load_file` -> `seal_segment`, exactly as the REPL runs
+//!   it): Decimal128(10, 2), BinaryView, Time64(microsecond), Struct,
+//!   `List<Int64>`, FixedSizeBinary(2), plus NULLs.
+//!
+//! Not covered, with the real reason: Timestamp(nanosecond) — Iceberg v2 has no
+//! nanosecond timestamp and FlareDB rejects a declared `Timestamp(ns)` column at
+//! table creation instead of mapping it lossily; LargeUtf8 — the file read
+//! returns it as Utf8View, which the streaming case covers. `docs/TESTING.md`
+//! records the same list for the suite.
 //!
 //! # Values
 //!
@@ -72,13 +78,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, ListBuilder,
-    RecordBatch, StringArray, StringBuilder, StringViewArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+    Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, Int64Builder, LargeBinaryArray, ListArray, ListBuilder, RecordBatch,
+    StringArray, StringBuilder, StringViewArray, StructArray, Time64MicrosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion::prelude::SessionContext;
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -88,6 +96,7 @@ use rust_olap::bitmap_registry::new_bitmap_registry;
 use rust_olap::committed_recovery::{
     RecoveryTargets, load_catalog_from_iceberg, recover_committed_tables,
 };
+use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 use rust_olap::iceberg_schema::{
     cast_batch_to_schema, normalize_arrow_schema_for_iceberg, normalize_scalar_types_for_iceberg,
@@ -121,9 +130,16 @@ const PYARROW_VERSION: &str = "26.0.1";
 /// A stalled catalog must fail the test, not hang CI.
 const PYICEBERG_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// FlareDB's own namespace: every owned table lives here, so Iceberg recovery
+/// (`list_owned_tables`) never sees a foreign one.
 const NAMESPACE: &str = "interop";
+/// The namespace PyIceberg writes its tables in, kept apart so FlareDB's owned
+/// catalog recovery never tries to load a foreign table.
+const PYICEBERG_NAMESPACE: &str = "pyiceberg";
 const FLAREDB_TABLE: &str = "flaredb_written";
+const LOAD_TABLE: &str = "loaded_written";
 const PYICEBERG_TABLE: &str = "pyiceberg_written";
+const PYICEBERG_NESTED_TABLE: &str = "pyiceberg_nested";
 const UPSERT_TABLE: &str = "upserts";
 
 // ---------------------------------------------------------------------------
@@ -204,7 +220,15 @@ async fn require_stack(test: &str) -> IcebergRestStack {
 #[derive(Debug, Deserialize)]
 struct PyIcebergRead {
     schema: Vec<PyIcebergField>,
+    arrow_schema: Vec<PyArrowField>,
     rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyArrowField {
+    name: String,
+    #[serde(rename = "type")]
+    field_type: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +300,20 @@ async fn pyiceberg_read(python: &Path, stack: &IcebergRestStack, table: &str) ->
     serde_json::from_value(value).expect("PyIceberg read JSON shape")
 }
 
+fn assert_pyiceberg_arrow_schema(read: &PyIcebergRead, expected: &[(&str, &str)]) {
+    let actual: Vec<(&str, &str)> = read
+        .arrow_schema
+        .iter()
+        .map(|field| (field.name.as_str(), field.field_type.as_str()))
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "PyIceberg's Arrow schema over the table must match the stored types"
+    );
+}
+
+/// `--` arguments for the PyIceberg helper; `table` is a full
+/// `namespace.table` identifier.
 fn pyiceberg_args(stack: &IcebergRestStack, table: &str) -> Vec<String> {
     vec![
         "--uri".to_owned(),
@@ -291,7 +329,7 @@ fn pyiceberg_args(stack: &IcebergRestStack, table: &str) -> Vec<String> {
         "--s3-region".to_owned(),
         stack.object_store.region.clone(),
         "--table".to_owned(),
-        format!("{NAMESPACE}.{table}"),
+        table.to_owned(),
     ]
 }
 
@@ -697,6 +735,150 @@ fn slice_batch(batch: &RecordBatch, offset: usize, length: usize) -> RecordBatch
 }
 
 // ---------------------------------------------------------------------------
+// The `.load`-types table
+// ---------------------------------------------------------------------------
+
+fn nested_list_type() -> DataType {
+    DataType::List(Arc::new(Field::new("element", DataType::Int64, true)))
+}
+
+fn nested_struct_type() -> DataType {
+    DataType::Struct(Fields::from(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Utf8, true),
+    ]))
+}
+
+/// The declared schema `.load` creates from the Parquet file: the types
+/// streaming ingest rejects but `.load` accepts.
+fn nested_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("dec", DataType::Decimal128(10, 2), true),
+        Field::new("bin", DataType::BinaryView, true),
+        Field::new("tm", DataType::Time64(TimeUnit::Microsecond), true),
+        Field::new("st", nested_struct_type(), true),
+        Field::new("ints", nested_list_type(), true),
+        Field::new("fixed", DataType::FixedSizeBinary(2), true),
+    ]))
+}
+
+/// The rows `.load` writes, with NULLs in every column.
+fn nested_batch() -> RecordBatch {
+    let schema = nested_schema();
+    let decimal = Decimal128Array::from(vec![Some(1234_i128), Some(-1), None])
+        .with_precision_and_scale(10, 2)
+        .expect("decimal10,2");
+    let binary = BinaryViewArray::from(vec![
+        Some(b"\x00\x01\xff".as_ref()),
+        Some(b"".as_ref()),
+        None,
+    ]);
+    let time = Time64MicrosecondArray::from(vec![Some(1_000_000), Some(0), None]);
+    let struct_a = Int64Array::from(vec![Some(1), None, None]);
+    let struct_b = StringArray::from(vec![Some("x"), Some("y"), None]);
+    let structure = StructArray::new(
+        Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]),
+        vec![
+            Arc::new(struct_a) as ArrayRef,
+            Arc::new(struct_b) as ArrayRef,
+        ],
+        Some(NullBuffer::from(vec![true, true, false])),
+    );
+    let mut ints = ListBuilder::new(Int64Builder::new()).with_field(Arc::new(Field::new(
+        "element",
+        DataType::Int64,
+        true,
+    )));
+    ints.values().append_value(1);
+    ints.values().append_value(2);
+    ints.append(true);
+    ints.append(true); // row 2: empty list
+    ints.append(false); // row 3: NULL list
+    let fixed = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        vec![Some(b"ab".as_ref()), Some(b"\x00\x01".as_ref()), None].into_iter(),
+        2,
+    )
+    .expect("fixed(2)");
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            Arc::new(decimal) as ArrayRef,
+            Arc::new(binary) as ArrayRef,
+            Arc::new(time) as ArrayRef,
+            Arc::new(structure) as ArrayRef,
+            Arc::new(ints.finish()) as ArrayRef,
+            Arc::new(fixed) as ArrayRef,
+        ],
+    )
+    .expect("nested interop batch")
+}
+
+/// Write a Parquet file the way a user's `.load` input is written. The Arrow
+/// writer embeds the Arrow schema, so the file read (and the table `.load`
+/// creates) keeps the view, struct and fixed types.
+fn write_parquet(path: &Path, batch: &RecordBatch) {
+    let file = std::fs::File::create(path).expect("create the load input");
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).expect("parquet writer");
+    writer.write(batch).expect("write the load input");
+    writer.close().expect("close the load input");
+}
+
+/// The expected stored rows for the `.load` table. These types map without a
+/// value change, so they are also the declared rows.
+fn expected_nested_rows() -> Vec<Vec<String>> {
+    fn row(cells: &[&str]) -> Vec<String> {
+        cells.iter().map(|cell| (*cell).to_owned()).collect()
+    }
+    vec![
+        row(&[
+            "int:1",
+            "decimal:2:1234",
+            "binary:0001ff",
+            "time:us:1000000",
+            "struct:[int:1,string:x]",
+            "list:[int:1,int:2]",
+            "fixed:2:6162",
+        ]),
+        row(&[
+            "int:2",
+            "decimal:2:-1",
+            "binary:",
+            "time:us:0",
+            "struct:[null,string:y]",
+            "list:[]",
+            "fixed:2:0001",
+        ]),
+        row(&["int:3", "null", "null", "null", "null", "null", "null"]),
+    ]
+}
+
+/// The Arrow schema PyIceberg reports for the `.load` table, given the Arrow
+/// type it sees for the binary column. Iceberg field ids differ per catalog, so
+/// the Arrow types are the stable comparison.
+///
+/// `binary` is not stable across writers: FlareDB stores it as Iceberg binary
+/// and its data file carries Arrow `large_binary`, so PyIceberg reports
+/// `large_binary` for FlareDB's file, while PyIceberg's own writer makes a
+/// `binary` column. The values (canonical hex) are identical either way.
+fn expected_nested_arrow_schema(binary: &'static str) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("id", "int64"),
+        ("dec", "decimal128(10, 2)"),
+        ("bin", binary),
+        ("tm", "time64[us]"),
+        ("st", "struct<a: int64, b: string>"),
+        ("ints", "list<element: int64>"),
+        ("fixed", "fixed_size_binary[2]"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
 // Canonical values, read from either engine or from FlareDB's declared types
 // ---------------------------------------------------------------------------
 
@@ -758,6 +940,35 @@ fn canonical_value(array: &ArrayRef, row: usize) -> String {
         }
         DataType::Utf8 => format!("string:{}", downcast!(StringArray).value(row)),
         DataType::Utf8View => format!("string:{}", downcast!(StringViewArray).value(row)),
+        DataType::Binary => format!("binary:{}", hex_bytes(downcast!(BinaryArray).value(row))),
+        DataType::BinaryView => {
+            format!(
+                "binary:{}",
+                hex_bytes(downcast!(BinaryViewArray).value(row))
+            )
+        }
+        DataType::LargeBinary => {
+            format!(
+                "binary:{}",
+                hex_bytes(downcast!(LargeBinaryArray).value(row))
+            )
+        }
+        DataType::FixedSizeBinary(width) => {
+            format!(
+                "fixed:{width}:{}",
+                hex_bytes(downcast!(FixedSizeBinaryArray).value(row))
+            )
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            format!("time:us:{}", downcast!(Time64MicrosecondArray).value(row))
+        }
+        DataType::Struct(_) => {
+            let fields = downcast!(StructArray);
+            let cells: Vec<String> = (0..fields.num_columns())
+                .map(|index| canonical_value(fields.column(index), row))
+                .collect();
+            format!("struct:[{}]", cells.join(","))
+        }
         DataType::List(_) => {
             let items = downcast!(ListArray).value(row);
             let cells: Vec<String> = (0..items.len())
@@ -790,6 +1001,16 @@ fn canonical_value(array: &ArrayRef, row: usize) -> String {
     }
 }
 
+/// Lowercase hex, the canonical form for binary and fixed cells.
+fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    text
+}
+
 fn unit_name(unit: &TimeUnit) -> &'static str {
     match unit {
         TimeUnit::Second => "s",
@@ -810,6 +1031,7 @@ async fn owned_read_batches(
     stack: &IcebergRestStack,
     sink: &Arc<IcebergSink>,
     data_dir: &Path,
+    table: &str,
 ) -> Vec<RecordBatch> {
     let catalog = common::new_harness_catalog(data_dir, true);
     let bitmaps = new_bitmap_registry();
@@ -863,7 +1085,7 @@ async fn owned_read_batches(
     let plan = query
         .plan(
             query
-                .sql(&format!("SELECT * FROM {FLAREDB_TABLE} ORDER BY id"))
+                .sql(&format!("SELECT * FROM {table} ORDER BY id"))
                 .await
                 .expect("the owned table plans"),
         )
@@ -875,7 +1097,8 @@ async fn owned_read_batches(
 }
 
 /// `SELECT *` through `ATTACH ICEBERG CATALOG`, i.e. how a FlareDB user reads a
-/// foreign Iceberg table (the stored Iceberg types).
+/// foreign Iceberg table (the stored Iceberg types). `table` is a full
+/// `namespace.table` identifier.
 async fn attached_rows(stack: &IcebergRestStack, table: &str) -> Vec<Vec<String>> {
     let ctx = SessionContext::new();
     let attach = format!(
@@ -890,9 +1113,7 @@ async fn attached_rows(stack: &IcebergRestStack, table: &str) -> Vec<Vec<String>
         .await
         .expect("FlareDB attaches the REST catalog");
     let batches = ctx
-        .sql(&format!(
-            "SELECT * FROM lake.{NAMESPACE}.{table} ORDER BY id"
-        ))
+        .sql(&format!("SELECT * FROM lake.{table} ORDER BY id"))
         .await
         .expect("the attached table plans")
         .collect()
@@ -931,20 +1152,28 @@ fn assert_pyiceberg_read(read: &PyIcebergRead) {
 /// One REST catalog and MinIO serve both directions, so a run pays for one
 /// container start and one image set.
 ///
-/// FlareDB's REST sink writes an append-only table over every type the engine
-/// ingests, in two sealed segments. Then:
-/// - FlareDB's owned read returns the declared rows, and mapping them through
-///   `src/iceberg_schema.rs` returns the stored rows;
-/// - PyIceberg and `ATTACH ICEBERG CATALOG` both return the stored rows.
-/// Then PyIceberg writes an append-only table with the same mapped column types,
-/// in two snapshots, and FlareDB attaches and reads it.
+/// 1. FlareDB's REST sink writes the streaming-ingest table. FlareDB's owned
+///    read returns the declared rows and mapping them through
+///    `src/iceberg_schema.rs` returns the stored rows; PyIceberg and
+///    `ATTACH ICEBERG CATALOG` return those stored rows.
+/// 2. PyIceberg writes the same mapped column types in two snapshots; FlareDB
+///    attaches and reads it.
+/// 3. FlareDB `.load`s the types streaming ingest rejects (decimal, binary,
+///    time, struct, `list<long>`, fixed) through the real file-load path; the
+///    owned read (declared types), ATTACH and PyIceberg must all equal the same
+///    expected rows.
+/// 4. PyIceberg writes those same stored types; FlareDB attaches and reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
     let python = require_pyiceberg();
     let stack = require_stack("interop").await;
     let data_dir = TempDir::new().expect("temp data dir");
+    let flaredb_ident = format!("{NAMESPACE}.{FLAREDB_TABLE}");
+    let load_ident = format!("{NAMESPACE}.{LOAD_TABLE}");
+    let pyiceberg_ident = format!("{PYICEBERG_NAMESPACE}.{PYICEBERG_TABLE}");
+    let pyiceberg_nested_ident = format!("{PYICEBERG_NAMESPACE}.{PYICEBERG_NESTED_TABLE}");
 
-    // ── FlareDB writes ──────────────────────────────────────────────────────
+    // ── 1. FlareDB's streaming ingest path ──────────────────────────────────
     let (schema, batches) = declared_batches();
     let sink = Arc::new(flaredb_sink(&stack).await);
     sink.create_iceberg_table(
@@ -971,8 +1200,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
         .expect("a fresh segment commits a snapshot");
     }
 
-    // ── FlareDB's owned read: declared rows, then the documented mapping ────
-    let owned = owned_read_batches(&stack, &sink, data_dir.path()).await;
+    let owned = owned_read_batches(&stack, &sink, data_dir.path(), FLAREDB_TABLE).await;
     assert_eq!(
         canonical_rows(&owned),
         expected_declared_rows(),
@@ -993,32 +1221,137 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
         expected_rows(),
         "the documented type mapping of the owned rows must give the stored rows"
     );
-
-    // ── The other engine and ATTACH read the same table ─────────────────────
-    let read = pyiceberg_read(&python, &stack, FLAREDB_TABLE).await;
+    let read = pyiceberg_read(&python, &stack, &flaredb_ident).await;
     assert_pyiceberg_read(&read);
     assert_eq!(
-        attached_rows(&stack, FLAREDB_TABLE).await,
+        attached_rows(&stack, &flaredb_ident).await,
         expected_rows(),
         "FlareDB's ATTACH SELECT * over the table it wrote must equal the expected rows"
     );
 
-    // ── The other engine writes; FlareDB must read it ───────────────────────
-    let written = run_pyiceberg(&python, "write", &pyiceberg_args(&stack, PYICEBERG_TABLE)).await;
+    // ── 2. The other engine writes the streaming schema ─────────────────────
+    let written = run_pyiceberg(&python, "write", &pyiceberg_args(&stack, &pyiceberg_ident)).await;
     assert_eq!(
         written
             .get("table")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
-        Some(format!("{NAMESPACE}.{PYICEBERG_TABLE}")),
+        Some(pyiceberg_ident.clone()),
         "PyIceberg must create the requested interop table"
     );
-    let read = pyiceberg_read(&python, &stack, PYICEBERG_TABLE).await;
+    let read = pyiceberg_read(&python, &stack, &pyiceberg_ident).await;
     assert_pyiceberg_read(&read);
     assert_eq!(
-        attached_rows(&stack, PYICEBERG_TABLE).await,
+        attached_rows(&stack, &pyiceberg_ident).await,
         expected_rows(),
         "FlareDB's ATTACH SELECT * over the table PyIceberg wrote must equal the expected rows"
+    );
+
+    // ── 3. FlareDB `.load`s the types streaming ingest rejects ──────────────
+    let nested = nested_batch();
+    let parquet = data_dir.path().join("nested.parquet");
+    write_parquet(&parquet, &nested);
+    let load_catalog = Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(
+        data_dir.path(),
+    )));
+    let loaded = load_file(
+        &load_catalog,
+        data_dir.path(),
+        &parquet,
+        LOAD_TABLE,
+        sink.as_ref(),
+        &LoadRegistries::default(),
+    )
+    .await
+    .expect("FlareDB .loads the nested table");
+    assert_eq!(loaded, nested.num_rows(), "the load writes every row");
+
+    let owned = owned_read_batches(&stack, &sink, data_dir.path(), LOAD_TABLE).await;
+    let owned_types: Vec<(String, DataType)> = owned
+        .first()
+        .expect("owned batches")
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), field.data_type().clone()))
+        .collect();
+    let declared_types: Vec<(String, DataType)> = nested_schema()
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), field.data_type().clone()))
+        .collect();
+    assert_eq!(
+        owned_types, declared_types,
+        "the owned read restores the `.load` table's declared types"
+    );
+    assert_eq!(
+        canonical_rows(&owned),
+        expected_nested_rows(),
+        "the owned read must return the declared `.load` rows"
+    );
+    let stored_table = sink
+        .load_owned_table(LOAD_TABLE)
+        .await
+        .expect("load the owned `.load` table");
+    let stored_nested_schema: SchemaRef = Arc::new(
+        stored_table
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .try_into()
+            .expect("Arrow schema of the stored `.load` table"),
+    );
+    let mapped: Vec<RecordBatch> = owned
+        .iter()
+        .map(|batch| {
+            cast_batch_to_schema(batch, &stored_nested_schema)
+                .expect("map the `.load` types to the stored schema")
+        })
+        .collect();
+    assert_eq!(
+        canonical_rows(&mapped),
+        expected_nested_rows(),
+        "the stored schema of the `.load` table must keep the same values"
+    );
+    let read = pyiceberg_read(&python, &stack, &load_ident).await;
+    assert_pyiceberg_arrow_schema(&read, &expected_nested_arrow_schema("large_binary"));
+    assert_eq!(
+        read.rows,
+        expected_nested_rows(),
+        "PyIceberg's rows over the `.load` table must equal the expected rows"
+    );
+    assert_eq!(
+        attached_rows(&stack, &load_ident).await,
+        expected_nested_rows(),
+        "FlareDB's ATTACH SELECT * over the `.load` table must equal the expected rows"
+    );
+
+    // ── 4. The other engine writes the `.load` types ────────────────────────
+    let written = run_pyiceberg(
+        &python,
+        "write-nested",
+        &pyiceberg_args(&stack, &pyiceberg_nested_ident),
+    )
+    .await;
+    assert_eq!(
+        written
+            .get("table")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        Some(pyiceberg_nested_ident.clone()),
+        "PyIceberg must create the requested nested table"
+    );
+    let read = pyiceberg_read(&python, &stack, &pyiceberg_nested_ident).await;
+    assert_pyiceberg_arrow_schema(&read, &expected_nested_arrow_schema("binary"));
+    assert_eq!(
+        read.rows,
+        expected_nested_rows(),
+        "PyIceberg's rows over the table it wrote must equal the expected rows"
+    );
+    assert_eq!(
+        attached_rows(&stack, &pyiceberg_nested_ident).await,
+        expected_nested_rows(),
+        "FlareDB's ATTACH SELECT * over the PyIceberg nested table must equal the expected rows"
     );
 }
 
@@ -1157,7 +1490,7 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
         *segment_slot.lock().expect("segment slot") = successor;
     }
 
-    let read = pyiceberg_read(&python, &stack, UPSERT_TABLE).await;
+    let read = pyiceberg_read(&python, &stack, &format!("{NAMESPACE}.{UPSERT_TABLE}")).await;
     let expected = vec![
         vec!["int:1".to_owned(), "string:one".to_owned()],
         vec!["int:2".to_owned(), "string:two-latest".to_owned()],

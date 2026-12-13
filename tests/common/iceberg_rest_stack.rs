@@ -8,7 +8,7 @@
 //! which must not pull `testcontainers` in.
 //!
 //! Every stack is private: its own network, container names and host ports, with
-//! a per-process unique suffix, so parallel tests and other agents on the same
+//! a time-based unique suffix, so parallel tests and other agents on the same
 //! machine never collide. Containers and the network are removed when the stack
 //! is dropped.
 //!
@@ -149,7 +149,10 @@ impl IcebergRestStack {
     ///
     /// Not every test that includes this module seeds through iceberg-rust, so a
     /// given crate may not use this; that is not dead code across the suite.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "not every test that includes this module seeds through iceberg-rust"
+    )]
     pub fn catalog_props(&self) -> HashMap<String, String> {
         HashMap::from([
             (REST_CATALOG_PROP_URI.to_owned(), self.rest_uri.clone()),
