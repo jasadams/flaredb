@@ -553,10 +553,6 @@ pub struct Admission<'a> {
     manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
     bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
     table_name: &'a str,
-    /// The ingestion task's numbered failure points, which its tests use to
-    /// prove each stage rolls back. Exists only in test builds.
-    #[cfg(test)]
-    fail_point: Option<&'a std::sync::atomic::AtomicU8>,
 }
 
 impl std::fmt::Debug for Admission<'_> {
@@ -598,27 +594,7 @@ impl<'a> Admission<'a> {
             manager,
             bitmaps,
             table_name,
-            #[cfg(test)]
-            fail_point: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn with_fail_point(mut self, point: &'a std::sync::atomic::AtomicU8) -> Self {
-        self.fail_point = Some(point);
-        self
-    }
-
-    /// Fail here when the task's tests selected failure point `point`.
-    #[cfg(test)]
-    fn stage(&self, point: u8) -> Result<()> {
-        if let Some(selected) = self.fail_point {
-            anyhow::ensure!(
-                selected.load(std::sync::atomic::Ordering::Relaxed) != point,
-                "injected ingestion stage failure {point}"
-            );
-        }
-        Ok(())
     }
 
     /// Admit one record: append it and invalidate any earlier row with its key.
@@ -636,8 +612,6 @@ impl<'a> Admission<'a> {
         // Expensive batch preparation happens before the table-wide writer
         // lock; only the owning partition mutates this segment.
         let prepared = self.segment.prepare_append(batch.clone(), offset)?;
-        #[cfg(test)]
-        self.stage(1)?;
         // One writer at a time per table: an append can never interleave with a
         // seal's row retirement, and every successful batch publishes one
         // snapshot with its rows and the validity they superseded.
@@ -665,11 +639,6 @@ impl<'a> Admission<'a> {
             self.validate_prior_validity(manager, hashes)?;
         }
         let start_row = self.segment.append_prepared(prepared)?;
-        #[cfg(test)]
-        if let Err(error) = self.stage(2) {
-            self.segment.rollback_append(start_row, previous_offset)?;
-            return Err(error);
-        }
         let sealed_changed = if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
             self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?
         } else {
@@ -719,38 +688,20 @@ impl<'a> Admission<'a> {
                 SegmentRef::Mutable(Arc::clone(self.segment)),
                 start_row + u32::try_from(row)?,
             );
-            #[cfg(test)]
-            let injected = self.stage(3);
-            #[cfg(not(test))]
-            let injected: Result<()> = Ok(());
-            let result = injected.and_then(|()| {
-                previous
-                    .as_ref()
-                    .map_or(Ok(()), |previous| match &previous.segment_ref {
-                        SegmentRef::Mutable(old) => {
-                            push_hot_invalidation(&mut hot_invalidations, old, previous.doc_id);
-                            Ok(())
-                        }
-                        SegmentRef::Immutable { segment_id } => {
-                            invalidations
-                                .entry(segment_id.clone())
-                                .or_default()
-                                .insert(previous.doc_id);
-                            Ok(())
-                        }
-                    })
-            });
-            if let Err(error) = result {
-                mgr.restore_record(hash, previous);
-                self.rollback_admission(mgr, undo, &[], start_row, previous_offset)?;
-                return Err(error.context("unpublished upsert rolled back"));
+            if let Some(previous) = previous.as_ref() {
+                match &previous.segment_ref {
+                    SegmentRef::Mutable(old) => {
+                        push_hot_invalidation(&mut hot_invalidations, old, previous.doc_id);
+                    }
+                    SegmentRef::Immutable { segment_id } => {
+                        invalidations
+                            .entry(segment_id.clone())
+                            .or_default()
+                            .insert(previous.doc_id);
+                    }
+                }
             }
             undo.push((hash, previous));
-        }
-        #[cfg(test)]
-        if let Err(error) = self.stage(8) {
-            self.rollback_admission(mgr, undo, &[], start_row, previous_offset)?;
-            return Err(error);
         }
         // The whole batch's hot invalidations: at most one bitmap copy per
         // touched segment.

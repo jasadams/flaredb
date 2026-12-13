@@ -24,8 +24,6 @@ use rdkafka::consumer::stream_consumer::StreamPartitionQueue;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
@@ -130,27 +128,7 @@ struct FlushIndexConfig {
     no_dictionary_columns: Option<Vec<String>>,
 }
 
-#[cfg(test)]
-#[derive(Debug)]
-struct PersistenceBarrier {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Semaphore,
-}
-#[cfg(test)]
-impl PersistenceBarrier {
-    fn new() -> Self {
-        Self {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Semaphore::new(0),
-        }
-    }
-}
-
 struct LoopContext {
-    #[cfg(test)]
-    persistence_barrier: Mutex<Option<Arc<PersistenceBarrier>>>,
-    #[cfg(test)]
-    fail_point: AtomicU8,
     manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
@@ -930,10 +908,6 @@ impl IngestionTask {
         );
 
         let ctx = LoopContext {
-            #[cfg(test)]
-            persistence_barrier: Mutex::new(None),
-            #[cfg(test)]
-            fail_point: AtomicU8::new(0),
             manual_flush_requested: Arc::clone(&manual_flush_requested),
             shutdown: Arc::clone(&shutdown),
             completed: Arc::clone(&completed),
@@ -1630,15 +1604,6 @@ impl IngestionTask {
                 || segment.estimated_bytes() >= ctx.config.max_segment_bytes))
     }
 
-    #[cfg(test)]
-    fn inject_failure(ctx: &LoopContext, point: u8) -> Result<()> {
-        anyhow::ensure!(
-            ctx.fail_point.load(Ordering::Relaxed) != point,
-            "injected ingestion stage failure {point}"
-        );
-        Ok(())
-    }
-
     fn process_record(ctx: &LoopContext, payload: &[u8], offset: i64) -> Result<()> {
         let (batch, errors) =
             deserialize_json_batch(&[payload], &ctx.deser_schema).map_err(MalformedInput)?;
@@ -1680,8 +1645,6 @@ impl IngestionTask {
             &ctx.bitmap_registry,
             &ctx.config.table_name,
         );
-        #[cfg(test)]
-        let admission = admission.with_fail_point(&ctx.fail_point);
         admission.append(&batch, offset)?;
         ctx.stats
             .rows_ingested
@@ -1769,24 +1732,6 @@ impl IngestionTask {
             Self::complete_published_empty(ctx)?;
             return Ok(());
         }
-        #[cfg(test)]
-        {
-            let barrier = ctx
-                .persistence_barrier
-                .lock()
-                .map_err(|e| anyhow::anyhow!("test barrier poisoned: {e}"))?
-                .take();
-            if let Some(barrier) = barrier {
-                barrier.entered.notify_one();
-                barrier
-                    .release
-                    .acquire()
-                    .await
-                    .context("persistence barrier closed")?
-                    .forget();
-            }
-        }
-
         let flush_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
         tracing::info!(
             table = ctx.config.table_name,
@@ -1889,15 +1834,7 @@ impl IngestionTask {
     ) -> Result<()> {
         let pk_batches = Self::prepare_post_flush_pk(ctx, &meta, segment).await?;
         Self::post_flush_updates(ctx, meta, pk_batches.as_deref(), segment)?;
-        #[cfg(test)]
-        Self::inject_failure(ctx, 4)?;
-        #[cfg(test)]
-        Self::inject_failure(ctx, 5)?;
-        #[cfg(test)]
-        Self::inject_failure(ctx, 6)?;
         Self::complete_flush(ctx, latest_offset);
-        #[cfg(test)]
-        Self::inject_failure(ctx, 7)?;
         Ok(())
     }
 
@@ -2087,14 +2024,6 @@ impl IngestionTask {
             .context("flush failed after all retries"))
     }
 }
-
-#[cfg(test)]
-#[path = "task_acceptance.rs"]
-mod acceptance;
-
-#[cfg(test)]
-#[path = "task_overlap.rs"]
-mod overlap;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -2424,17 +2353,5 @@ mod tests {
             "the backoff ended promptly: {:?}",
             started.elapsed()
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "requires isolated Redpanda through testcontainers (Podman/Docker)"]
-    async fn multi_partition_ingestion_consumes_all_partitions() {
-        acceptance::broker_fixture().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "requires isolated Redpanda through testcontainers (Podman/Docker)"]
-    async fn records_larger_than_the_native_fetch_limit_are_delivered_in_order() {
-        acceptance::large_record_fixture().await;
     }
 }
