@@ -187,16 +187,14 @@ impl<'a> SnapshotProducer<'a> {
         )
     }
 
-    pub(crate) async fn validate_duplicate_files(&self) -> Result<()> {
+    /// Every live data-file path in the current snapshot, read once through the
+    /// same concurrent manifest walk the duplicate check used. Delete manifests
+    /// and delete entries are skipped; only data files can be referenced by an
+    /// added data file or a delete file.
+    async fn live_data_file_paths(&self) -> Result<HashSet<String>> {
         let Some(current_snapshot) = self.table.metadata().current_snapshot() else {
-            return Ok(());
+            return Ok(HashSet::new());
         };
-
-        let new_files: HashSet<&str> = self
-            .added_data_files
-            .iter()
-            .map(|df| df.file_path.as_str())
-            .collect();
 
         let runtime = self.table.runtime();
         let manifest_list = self
@@ -205,38 +203,93 @@ impl<'a> SnapshotProducer<'a> {
             .load()
             .await?;
 
-        let new_files_ref = &new_files;
-        let referenced_files: Vec<String> = manifest_list
+        manifest_list
             .consume_entries()
             .into_iter()
+            .filter(|entry| entry.content == ManifestContentType::Data)
             .map(|entry| {
                 let reader = self.table.manifest_reader();
                 runtime.io().spawn(async move { reader.read(&entry).await })
             })
             .collect::<FuturesUnordered<_>>()
-            .try_fold(Vec::new(), |mut acc, manifest| async move {
+            .try_fold(HashSet::new(), |mut acc, manifest| async move {
                 acc.extend(
                     manifest?
                         .entries()
                         .iter()
-                        .filter(|e| new_files_ref.contains(e.file_path()) && e.is_alive())
-                        .map(|e| e.file_path().to_string()),
+                        .filter(|entry| {
+                            entry.is_alive()
+                                && entry.data_file().content_type()
+                                    == crate::spec::DataContentType::Data
+                        })
+                        .map(|entry| entry.file_path().to_owned()),
                 );
                 Ok(acc)
             })
-            .await?;
+            .await
+    }
 
-        if !referenced_files.is_empty() {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!(
-                    "Cannot add files that are already referenced by table, files: {}",
-                    referenced_files.join(", ")
-                ),
-            ));
+    /// Reject added data files already referenced by the table.
+    fn validate_new_data_files_not_live(&self, live: &HashSet<String>) -> Result<()> {
+        let referenced_files: Vec<&str> = self
+            .added_data_files
+            .iter()
+            .map(|file| file.file_path.as_str())
+            .filter(|path| live.contains(*path))
+            .collect();
+        if referenced_files.is_empty() {
+            return Ok(());
         }
+        Err(Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "Cannot add files that are already referenced by table, files: {}",
+                referenced_files.join(", ")
+            ),
+        ))
+    }
 
+    /// Reject delete files whose declared `referenced_data_file` is no longer
+    /// live. Runs inside every commit attempt (including a retry after a
+    /// conflict), so a concurrent rewrite cannot leave a delete pointed at a
+    /// dead file. A delete file without `referenced_data_file` is rejected:
+    /// write one position delete file per data file so the reference is always
+    /// checkable (and the reader prunes by it).
+    fn validate_delete_references(&self, live: &HashSet<String>) -> Result<()> {
+        for delete_file in &self.added_delete_files {
+            let Some(path) = delete_file.referenced_data_file() else {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Delete file '{}' does not set referenced_data_file; write one position delete file per data file so the reference can be checked at commit",
+                        delete_file.file_path(),
+                    ),
+                ));
+            };
+            if !live.contains(&path) {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Delete file references data file '{path}', which is not live in the current snapshot"
+                    ),
+                ));
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) async fn validate_duplicate_files(&self) -> Result<()> {
+        let live = self.live_data_file_paths().await?;
+        self.validate_new_data_files_not_live(&live)
+    }
+
+    /// Validate a row delta's added data files and delete references from one
+    /// live-data-file walk, so a retried commit re-checks both against the
+    /// snapshot it is about to replace.
+    pub(crate) async fn validate_row_delta_files(&self) -> Result<()> {
+        let live = self.live_data_file_paths().await?;
+        self.validate_new_data_files_not_live(&live)?;
+        self.validate_delete_references(&live)
     }
 
     fn generate_unique_snapshot_id(table: &Table) -> i64 {

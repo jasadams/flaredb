@@ -28,6 +28,15 @@
 //! Iceberg v2 only: v3 replaces position deletes with deletion vectors, whose
 //! Puffin writer is not implemented here, so a v3 table is refused rather than
 //! committing a file other engines will not apply.
+//!
+//! A position delete file should name exactly one data file and set
+//! `referenced_data_file`. The action then re-checks that file is live inside
+//! every commit attempt (including retries after a conflict), so a concurrent
+//! `rewrite_data_files` cannot leave a delete pointed at a dead file. A
+//! multi-file position delete carries no manifest-level reference and cannot be
+//! checked this way; the writer must emit one delete file per referenced data
+//! file (also better for reader pruning and matching a v3 file's one DV per
+//! data file).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,7 +45,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::spec::{DataFile, FormatVersion, ManifestContentType, Operation};
+use crate::spec::{DataFile, FormatVersion, Operation};
 use crate::table::Table;
 use crate::transaction::append::FastAppendOperation;
 use crate::transaction::snapshot::{DefaultManifestProcess, SnapshotProducer};
@@ -98,10 +107,7 @@ impl TransactionAction for RowDeltaAction {
             self.added_delete_files.clone(),
         );
         snapshot_producer.validate_added_data_files()?;
-        if !self.added_data_files.is_empty() {
-            snapshot_producer.validate_duplicate_files().await?;
-        }
-        self.validate_delete_references(table).await?;
+        snapshot_producer.validate_row_delta_files().await?;
 
         snapshot_producer
             .commit(
@@ -109,57 +115,5 @@ impl TransactionAction for RowDeltaAction {
                 DefaultManifestProcess,
             )
             .await
-    }
-}
-
-impl RowDeltaAction {
-    /// Check that every delete file which names a `referenced_data_file` still
-    /// points at a live data file. Iceberg-java's row delta does this; without it
-    /// a retried delta could delete rows of a file that an external rewrite or
-    /// expiry already removed, silently resurrecting old rows for other engines.
-    ///
-    /// A position delete file that names several data files sets no
-    /// `referenced_data_file`; its paths must be validated by the writer before
-    /// commit (the follow-up ticket's job), because the manifest does not carry
-    /// them.
-    async fn validate_delete_references(&self, table: &Table) -> Result<()> {
-        let referenced: std::collections::HashSet<String> = self
-            .added_delete_files
-            .iter()
-            .filter_map(|file| file.referenced_data_file())
-            .collect();
-        if referenced.is_empty() {
-            return Ok(());
-        }
-        let Some(snapshot) = table.metadata().current_snapshot() else {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                "Cannot add a delete file that references a data file to an empty table",
-            ));
-        };
-        let manifest_list = table.manifest_list_reader(snapshot).load().await?;
-        let mut live = std::collections::HashSet::new();
-        for manifest_file in manifest_list.entries() {
-            if manifest_file.content != ManifestContentType::Data {
-                continue;
-            }
-            let manifest = table.manifest_reader().read(manifest_file).await?;
-            for entry in manifest.entries() {
-                if entry.is_alive() {
-                    live.insert(entry.file_path().to_owned());
-                }
-            }
-        }
-        for path in &referenced {
-            if !live.contains(path) {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "Delete file references data file '{path}', which is not live in the current snapshot"
-                    ),
-                ));
-            }
-        }
-        Ok(())
     }
 }

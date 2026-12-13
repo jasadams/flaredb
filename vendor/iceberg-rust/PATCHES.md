@@ -110,24 +110,27 @@ files in one snapshot. `SnapshotProducer` now carries added delete files, writes
 a separate `deletes` manifest for them, and shares the append-like snapshot
 operation between `fast_append` and the row delta. Snapshot summaries stay
 non-truncating for additive operations (`is_truncate_full_table()` defaults to
-false), so running totals do not reset. The action refuses v3 tables and validates
-a delete file's single `referenced_data_file` against the live data files;
-multi-file position delete files must be validated by their writer before commit. Position delete Parquet files
-themselves need no fork support: the generic `ParquetWriter` writes the canonical
-`file_path`/`pos` schema, and the pinned rev already reads position deletes.
+false), so running totals do not reset. The action refuses v3 tables and, on
+every commit attempt (including a retry after a conflict), re-checks a delete
+file's `referenced_data_file` against every live data file, read once through the
+same concurrent manifest walk the duplicate check uses. A position delete file
+should therefore name one data file and set `referenced_data_file`; a multi-file
+delete has no manifest-level reference and cannot be race-checked. Position
+delete Parquet files themselves need no fork support: the generic
+`ParquetWriter` writes the canonical `file_path`/`pos` schema, and the pinned rev
+already reads position deletes.
 Upstream `main` gained a dedicated position-delete writer in #2986 (2026-09-14)
 but still has no delete-commit action (#1104, PR #2203/#2678/#2785 unmerged), so
 this action has no upstream equivalent yet.
 
 Measured the same way as the patch above (added lines outside the first upstream
-`#[cfg(test)] mod tests`), the prototype adds **263 lines** and removes 23 across
-`transaction/{append,mod,row_delta,snapshot}.rs` (240 net; 165 of the added lines
+`#[cfg(test)] mod tests`), the prototype adds **292 lines** and removes 45 across
+`transaction/{append,mod,row_delta,snapshot}.rs` (247 net; 119 of the added lines
 are the new action). The production patch above is 381 added lines, so the carried
-fork is 644 added lines. It is kept on its own commit, to be carried until
+fork is 673 added lines. It is kept on its own commit, to be carried until
 upstream #2203 (or its successor) lands or the implementation ticket replaces it;
-prefer upstreaming it over carrying it long-term. It has no fork tests, validates
-only the single-file `referenced_data_file` case, and refuses v3 tables.
-
+prefer upstreaming it over carrying it long-term. It has no fork tests, requires
+one data file per delete file, and refuses v3 tables.
 
 Strict upstream Clippy on Rust 1.98 fails the unchanged
 `spec/values/literal.rs:806` `chunks_exact_to_as_chunks` lint. The same failure was
