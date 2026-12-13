@@ -22,10 +22,10 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::spec::{DataFile, ManifestEntry, ManifestFile, Operation};
+use crate::spec::{DataFile, Operation};
 use crate::table::Table;
 use crate::transaction::snapshot::{
-    DefaultManifestProcess, SnapshotProduceOperation, SnapshotProducer,
+    AppendSnapshotOperation, DefaultManifestProcess, SnapshotProducer,
 };
 use crate::transaction::{ActionCommit, TransactionAction};
 
@@ -93,6 +93,7 @@ impl TransactionAction for FastAppendAction {
             self.commit_uuid.unwrap_or_else(Uuid::now_v7),
             self.snapshot_properties.clone(),
             self.dedupe_added_files(),
+            vec![],
         );
 
         // validate added files
@@ -104,50 +105,11 @@ impl TransactionAction for FastAppendAction {
         }
 
         snapshot_producer
-            .commit(FastAppendOperation, DefaultManifestProcess)
+            .commit(
+                AppendSnapshotOperation::new(Operation::Append),
+                DefaultManifestProcess,
+            )
             .await
-    }
-}
-
-struct FastAppendOperation;
-
-impl SnapshotProduceOperation for FastAppendOperation {
-    fn operation(&self) -> Operation {
-        Operation::Append
-    }
-
-    async fn delete_entries(
-        &self,
-        _snapshot_produce: &SnapshotProducer<'_>,
-    ) -> Result<Vec<ManifestEntry>> {
-        Ok(vec![])
-    }
-
-    async fn existing_manifest(
-        &self,
-        snapshot_produce: &SnapshotProducer<'_>,
-    ) -> Result<Vec<ManifestFile>> {
-        let Some(snapshot) = snapshot_produce.table.metadata().current_snapshot() else {
-            return Ok(vec![]);
-        };
-
-        let manifest_list = snapshot_produce
-            .table
-            .manifest_list_reader(snapshot)
-            .load()
-            .await?;
-
-        Ok(manifest_list
-            .entries()
-            .iter()
-            .filter(|entry| {
-                // Keep delete-only manifests too: they record which files were removed and
-                // must persist across snapshots until `expire_snapshots` cleans them up.
-                // Dropping them lets the removed files reappear as live data (see #2148).
-                entry.has_added_files() || entry.has_existing_files() || entry.has_deleted_files()
-            })
-            .cloned()
-            .collect())
     }
 }
 
@@ -201,12 +163,15 @@ mod tests {
         ))
         .unwrap();
         // The template has two snapshots; point the current one at our manifest list.
-        let metadata_json = render_template(&template, context! {
-            table_location => &table_location,
-            manifest_list_1_location => &manifest_list_location,
-            manifest_list_2_location => &manifest_list_location,
-            table_metadata_1_location => &table_metadata_location,
-        });
+        let metadata_json = render_template(
+            &template,
+            context! {
+                table_location => &table_location,
+                manifest_list_1_location => &manifest_list_location,
+                manifest_list_2_location => &manifest_list_location,
+                table_metadata_1_location => &table_metadata_location,
+            },
+        );
         let table_metadata = serde_json::from_str::<TableMetadata>(&metadata_json).unwrap();
 
         let table = Table::builder()
