@@ -5,45 +5,23 @@
 
 //! Hermetic integration test for `ATTACH ICEBERG CATALOG` (Phase 0, Task 5).
 //!
-//! Brings up **`MinIO`** + an **Apache iceberg-rest-fixture** via testcontainers,
-//! seeds an *unpartitioned* table through iceberg-rust's own writer stack (pure
-//! Rust — no pyiceberg/Spark), then proves `FlareDB` can `ATTACH ICEBERG CATALOG`
+//! Brings up a private MinIO + `apache/iceberg-rest-fixture` stack
+//! (`tests/common/iceberg_rest_stack.rs`), seeds an *unpartitioned* table through
+//! iceberg-rust's own writer, then proves `FlareDB` can `ATTACH ICEBERG CATALOG`
 //! and `SELECT` the seeded rows back through the live `DataFusion`
 //! `SessionContext`, alongside a native in-memory table (coexistence).
 //!
 //! ## Why `#[ignore]`
 //!
 //! The thing under test is attaching a **foreign** Iceberg REST catalog, so it needs a
-//! real one: a container runtime and two pulled images (`MinIO` + iceberg-rest). Run it
-//! explicitly:
+//! real one: a container runtime and the pinned images. Run it explicitly:
 //!
 //! ```sh
-//! # This project uses podman, not docker. Point testcontainers at the podman
-//! # socket (rootless example):
-//! systemctl --user start podman.socket
-//! export DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/podman/podman.sock"
-//! # testcontainers' Ryuk reaper expects a privileged-ish runtime; podman
-//! # rootless can't run it — disable it:
-//! export TESTCONTAINERS_RYUK_DISABLED=true
-//!
 //! cargo test --test iceberg_attach_e2e -- --ignored --nocapture
 //! ```
 //!
-//! ## Networking model (the fiddly part)
-//!
-//! The REST catalog stamps a fixed S3 endpoint into every table's metadata
-//! (`CATALOG_S3_ENDPOINT`). Both the REST container *and* our host test process
-//! must resolve that same endpoint to the same `MinIO`. We solve this by:
-//!   1. Putting `MinIO` and the REST fixture on a shared testcontainers network.
-//!   2. Pointing the REST fixture's `CATALOG_S3_ENDPOINT` at `MinIO`'s in-network
-//!      alias (`http://minio:9000`).
-//!   3. Mapping `MinIO`'s port 9000 to a fixed host port and configuring an
-//!      `/etc/hosts`-style alias so the host can reach `minio:9000` too — done
-//!      here by reusing the in-network alias hostname on the host via the
-//!      container's mapped port. Our `FlareDB` `FileIO` is pointed at the
-//!      host-mapped `MinIO` endpoint; the data-file *paths* (bucket/key) are
-//!      endpoint-relative, so a host-side endpoint with the same bucket resolves
-//!      the same objects.
+//! This project uses **podman**, not docker; the socket/Ryuk setup and the pinned
+//! images are documented in `docs/ICEBERG.md`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,127 +39,44 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
-use iceberg_catalog_rest::{
-    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
-};
+use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::file::properties::WriterProperties;
-use testcontainers::core::{ContainerPort, WaitFor};
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{GenericImage, ImageExt};
 
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
-use rust_olap::object_storage::ObjectStorageConfig;
 
-/// MinIO 2025.5.24 from Bitnami's frozen legacy namespace: Docker Hub no longer
-/// serves the `minio/minio` repository, and this is the same MinIO release the
-/// old `RELEASE.2025-05-24T17-08-30Z` tag carried.
-const MINIO_IMAGE: &str = "bitnamilegacy/minio";
-const MINIO_TAG: &str = "2025.5.24";
-const REST_IMAGE: &str = "apache/iceberg-rest-fixture";
-const REST_TAG: &str = "1.10.1";
+#[path = "common/iceberg_rest_stack.rs"]
+mod iceberg_rest_stack;
 
-const ACCESS_KEY: &str = "admin";
-const SECRET_KEY: &str = "password";
-const REGION: &str = "us-east-1";
-const BUCKET: &str = "warehouse";
-
-/// `MinIO` alias used both inside the container network and (via mapped port) from
-/// the host. Keeping a single hostname makes the catalog-stamped S3 endpoint
-/// resolvable from both sides.
-const MINIO_ALIAS: &str = "minio";
+use iceberg_rest_stack::IcebergRestStack;
 
 /// Full hermetic round-trip: seed via iceberg-rust, read via `FlareDB` ATTACH.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
             See module docs for DOCKER_HOST/Ryuk setup. Run with --ignored."]
 async fn attach_iceberg_catalog_reads_seeded_unpartitioned_table() {
-    // ── 1. Bring up MinIO ────────────────────────────────────────────────────
-    let minio = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
-        .with_exposed_port(ContainerPort::Tcp(9000))
-        .with_wait_for(WaitFor::message_on_stderr("API:"))
-        .with_env_var("MINIO_ROOT_USER", ACCESS_KEY)
-        .with_env_var("MINIO_ROOT_PASSWORD", SECRET_KEY)
-        // Bitnami's entrypoint creates this bucket before starting the server,
-        // so no separate `mc` container is needed (`minio/mc` is also gone from
-        // Docker Hub).
-        .with_env_var("MINIO_DEFAULT_BUCKETS", BUCKET)
-        .with_env_var("MINIO_DOMAIN", MINIO_ALIAS)
-        .with_network("flaredb_iceberg_test")
-        .with_container_name("minio")
-        .start()
+    // ── 1-2. Bring up the pinned REST catalog and MinIO stack ────────────────
+    let stack = IcebergRestStack::start("attach")
         .await
-        .expect("MinIO container should start (is DOCKER_HOST pointed at podman?)");
-
-    let minio_host_port = minio
-        .get_host_port_ipv4(9000)
-        .await
-        .expect("MinIO host port");
-    let minio_host = minio.get_host().await.expect("MinIO host");
-    let minio_host_endpoint = format!("http://{minio_host}:{minio_host_port}");
-
-    // The warehouse bucket already exists: MINIO_DEFAULT_BUCKETS created it
-    // before the server started, and we waited for its "API:" line above.
-    // object_store has no create-bucket API, and MinIO does not create a bucket
-    // on object PUT (it returns NoSuchBucket), so this ordering matters.
-
-    // ── 2. Bring up the REST catalog fixture, pointed at MinIO in-network ─────
-    let rest = GenericImage::new(REST_IMAGE, REST_TAG)
-        .with_exposed_port(ContainerPort::Tcp(8181))
-        // The fixture's JVM/logback writes to STDERR, and the HTTP port is only
-        // bound once Jetty logs "Started ServerConnector" — wait on that exact
-        // marker (waiting on the first generic "INFO" races ahead of the listener).
-        .with_wait_for(WaitFor::message_on_stderr("Started ServerConnector"))
-        .with_env_var("AWS_ACCESS_KEY_ID", ACCESS_KEY)
-        .with_env_var("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
-        .with_env_var("AWS_REGION", REGION)
-        .with_env_var(
-            "CATALOG_CATALOG__IMPL",
-            "org.apache.iceberg.jdbc.JdbcCatalog",
-        )
-        .with_env_var(
-            "CATALOG_URI",
-            "jdbc:sqlite:file:/tmp/iceberg_rest_mode=memory",
-        )
-        .with_env_var("CATALOG_WAREHOUSE", format!("s3://{BUCKET}/wh"))
-        .with_env_var("CATALOG_IO__IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
-        .with_env_var("CATALOG_S3_ENDPOINT", format!("http://{MINIO_ALIAS}:9000"))
-        .with_env_var("CATALOG_S3_PATH__STYLE__ACCESS", "true")
-        .with_network("flaredb_iceberg_test")
-        .start()
-        .await
-        .expect("iceberg-rest fixture should start");
-
-    let rest_host_port = rest.get_host_port_ipv4(8181).await.expect("REST host port");
-    let rest_host = rest.get_host().await.expect("REST host");
-    let rest_uri = format!("http://{rest_host}:{rest_host_port}");
+        .expect("start the REST catalog and MinIO stack");
 
     // ── 3. Seed an unpartitioned table via iceberg-rust's own writer ─────────
-    // The catalog (both for seeding and for FlareDB) must use the *host-mapped*
-    // MinIO endpoint so the writer's data-file PUTs and FlareDB's GETs both land.
-    let seed_props = catalog_props(&rest_uri, &minio_host_endpoint);
-    let expected = seed_unpartitioned_table(&seed_props).await;
+    // The catalog (both for seeding and for FlareDB) uses the host-mapped MinIO
+    // endpoint so the writer's data-file PUTs and FlareDB's GETs both land.
+    let expected = seed_unpartitioned_table(&stack.catalog_props()).await;
 
     // ── 4. ATTACH the catalog into a FlareDB SessionContext + a native table ──
     let ctx = SessionContext::new();
     register_native_table(&ctx);
-
-    let object_store_config = ObjectStorageConfig {
-        endpoint: minio_host_endpoint.clone(),
-        bucket: BUCKET.to_owned(),
-        access_key_id: ACCESS_KEY.to_owned(),
-        secret_access_key: SECRET_KEY.to_owned(),
-        region: REGION.to_owned(),
-        allow_http: true,
-    };
-
     let attach_sql = format!(
-        "ATTACH ICEBERG CATALOG lake OPTIONS (uri='{rest_uri}', warehouse='s3://{BUCKET}/wh')"
+        "ATTACH ICEBERG CATALOG lake OPTIONS (uri='{}', warehouse='{}')",
+        stack.rest_uri,
+        stack.warehouse()
     );
     let request = parse_attach_iceberg_catalog(&attach_sql)
         .expect("attach parse should succeed")
         .expect("should be an attach statement");
-    attach_iceberg_catalog(&ctx, &request, Some(&object_store_config))
+    attach_iceberg_catalog(&ctx, &request, Some(&stack.object_store))
         .await
         .expect("attach should connect to the REST catalog and register it");
 
@@ -246,25 +141,6 @@ async fn assert_attached_catalog_queries(ctx: &SessionContext, expected_rows: us
         vec!["beta".to_owned()],
         "filtered projection must return the row with id=2"
     );
-}
-
-/// Build the catalog property map: REST uri + warehouse + S3 `FileIO` props.
-fn catalog_props(rest_uri: &str, minio_endpoint: &str) -> HashMap<String, String> {
-    use iceberg::io::{
-        S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
-    };
-    HashMap::from([
-        (REST_CATALOG_PROP_URI.to_owned(), rest_uri.to_owned()),
-        (
-            REST_CATALOG_PROP_WAREHOUSE.to_owned(),
-            format!("s3://{BUCKET}/wh"),
-        ),
-        (S3_ENDPOINT.to_owned(), minio_endpoint.to_owned()),
-        (S3_ACCESS_KEY_ID.to_owned(), ACCESS_KEY.to_owned()),
-        (S3_SECRET_ACCESS_KEY.to_owned(), SECRET_KEY.to_owned()),
-        (S3_REGION.to_owned(), REGION.to_owned()),
-        (S3_PATH_STYLE_ACCESS.to_owned(), "true".to_owned()),
-    ])
 }
 
 /// Seed a 3-row unpartitioned `demo.events(id int, name string)` table and
