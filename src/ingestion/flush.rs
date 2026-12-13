@@ -126,33 +126,32 @@ pub async fn seal_segment(
         return Ok(None);
     }
 
-    // Convert dictionary-encoded capture batches to the table schema one at a
-    // time; each original is dropped as its converted copy is built, so the two
-    // representations never coexist whole.
-    let mut converted = Vec::with_capacity(batches.len());
-    for batch in batches {
-        converted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
-            &batch, &schema,
-        )?);
-    }
-    // Sorted so Parquet row-group statistics enable pruning. Ingestion already
-    // arrives in offset order in the common case; an ordered column skips the
-    // extra full copy.
-    match write_config.sorted_column {
-        Some(column) if !batches_are_sorted(&converted, column)? => {
-            let merged = concat_batches(&schema, &converted)
-                .context("failed to concatenate record batches for seal")?;
-            drop(converted);
-            converted = vec![sort_batch_by_column(&merged, column)?];
+    // The Iceberg writer casts each dictionary-encoded batch to the table schema
+    // as it writes it, one batch at a time. An unordered sort column needs the
+    // full converted copy before the commit; an already-ordered one streams.
+    let needs_sort = match write_config.sorted_column {
+        Some(column) if !batches_are_sorted(&batches, column)? => Some(column),
+        Some(_) | None => None,
+    };
+    let prepared = if let Some(column) = needs_sort {
+        let mut converted = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            converted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
+                batch, &schema,
+            )?);
         }
-        Some(_) | None => {}
-    }
-    let merged = converted.as_slice();
+        let merged = concat_batches(&schema, &converted)
+            .context("failed to concatenate record batches for seal")?;
+        drop(converted);
+        Some(vec![sort_batch_by_column(&merged, column)?])
+    } else {
+        None
+    };
 
     let commit = SegmentCommit {
         table: table_name,
         arrow_schema: schema.as_ref(),
-        batches: merged,
+        batches: prepared.as_deref().unwrap_or(&batches),
         segment_id: &segment_id,
         watermark,
         schema_id: 0,
@@ -170,6 +169,21 @@ pub async fn seal_segment(
         table = table_name,
         "seal memory after the Iceberg commit"
     );
+    // Convert for the sidecars after the commit, dropping each dictionary batch
+    // as its table-schema copy is built. An already-ordered sort column kept the
+    // dictionary batches for the streaming commit, so convert here; an unordered
+    // one prepared its sorted copy above.
+    let converted = if let Some(prepared) = prepared {
+        prepared
+    } else {
+        let mut converted = Vec::with_capacity(batches.len());
+        for batch in batches {
+            converted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
+                &batch, &schema,
+            )?);
+        }
+        converted
+    };
     let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
     std::fs::create_dir_all(&segment_dir).with_context(|| {
         format!(
