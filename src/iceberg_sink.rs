@@ -1131,22 +1131,12 @@ impl IcebergSink {
             return Ok(Vec::new());
         }
         let mut files = Vec::new();
-        for file in live_data_files(tbl).await? {
-            let Some(segment_id) = file.segment_id else {
-                // A file some other writer committed into an owned table has no
-                // segment identity. Skipping it is the safe choice: registering
-                // it under an invented segment would double-count with the local
-                // tail.
-                tracing::warn!(
-                    table = %table,
-                    file = %file.url,
-                    "committed data file was added by a snapshot without a sealed segment id; \
-                     skipping (native-scan would risk double-count)",
-                );
-                continue;
-            };
+        for file in live_data_files(tbl)
+            .await
+            .with_context(|| format!("read the committed data files of '{table}'"))?
+        {
             files.push(CommittedDataFile {
-                segment_id,
+                segment_id: file.segment_id,
                 url: file.url,
                 record_count: file.record_count,
                 size_bytes: file.size_bytes,
@@ -1254,9 +1244,8 @@ fn merge_ancestry_watermark(
 /// One live data file of a table's current snapshot, tagged with the commit that
 /// added it.
 struct LiveDataFile {
-    /// `flaredb.segment_id` of the snapshot whose manifest added the file, if
-    /// that snapshot carries one.
-    segment_id: Option<String>,
+    /// `flaredb.segment_id` of the snapshot whose manifest added the file.
+    segment_id: String,
     url: String,
     record_count: u64,
     size_bytes: u64,
@@ -1269,21 +1258,42 @@ struct LiveDataFile {
 /// after its segment — so the name carries no identity to parse. The identity is
 /// catalog metadata: each manifest entry inherits the id of the snapshot that
 /// added the file, and that snapshot's summary holds `flaredb.segment_id`.
+///
+/// The mapping rests on this sink's write model: **one seal = one commit, and a
+/// commit adds only that seal's data files** (`fast_append`). So a live file's
+/// adding snapshot is exactly its seal. Both halves are asserted here rather
+/// than assumed: a snapshot that adds a file without `flaredb.segment_id`, and a
+/// segment id claimed by two snapshots, are metadata violations reported as
+/// errors.
+///
+/// Cost: one manifest-list read plus one manifest read per commit. With one
+/// manifest per seal commit (this sink never compacts), that is one manifest
+/// read per committed segment — the same manifest I/O `plan_files` does — not a
+/// manifest read per data file.
 async fn live_data_files(table: &Table) -> Result<Vec<LiveDataFile>> {
     let Some(snapshot) = table.metadata().current_snapshot() else {
         return Ok(Vec::new());
     };
-    let segment_ids: HashMap<i64, String> = table
-        .metadata()
-        .snapshots()
-        .filter_map(|snapshot| {
-            let segment_id = snapshot
-                .summary()
-                .additional_properties
-                .get(PROP_SEGMENT_ID)?;
-            Some((snapshot.snapshot_id(), segment_id.clone()))
-        })
-        .collect();
+    // Every commit's segment id, plus the one-commit-per-segment check.
+    let mut segment_of_snapshot: HashMap<i64, &str> = HashMap::new();
+    let mut snapshot_of_segment: HashMap<&str, i64> = HashMap::new();
+    for snapshot in table.metadata().snapshots() {
+        let Some(segment_id) = snapshot
+            .summary()
+            .additional_properties
+            .get(PROP_SEGMENT_ID)
+        else {
+            continue;
+        };
+        if let Some(previous) = snapshot_of_segment.insert(segment_id, snapshot.snapshot_id()) {
+            anyhow::bail!(
+                "segment id '{segment_id}' is claimed by two commits (snapshots {previous} and {}); \
+                 one seal must be exactly one commit",
+                snapshot.snapshot_id(),
+            );
+        }
+        segment_of_snapshot.insert(snapshot.snapshot_id(), segment_id);
+    }
     let manifests = table
         .manifest_list_reader(snapshot)
         .load()
@@ -1301,7 +1311,7 @@ async fn live_data_files(table: &Table) -> Result<Vec<LiveDataFile>> {
     let manifest_files: Vec<iceberg::spec::ManifestFile> = manifests.entries().to_vec();
     let files = futures::stream::iter(manifest_files)
         .map(|manifest_file| {
-            live_data_files_in_manifest(table.clone(), manifest_file, segment_ids.clone())
+            live_data_files_in_manifest(table.clone(), manifest_file, segment_of_snapshot.clone())
         })
         .buffered(crate::query_exec::max_concurrent_segment_scans())
         .collect::<Vec<_>>()
@@ -1317,7 +1327,7 @@ async fn live_data_files(table: &Table) -> Result<Vec<LiveDataFile>> {
 async fn live_data_files_in_manifest(
     table: Table,
     manifest_file: iceberg::spec::ManifestFile,
-    segment_ids: HashMap<i64, String>,
+    segment_of_snapshot: HashMap<i64, &str>,
 ) -> Result<Vec<LiveDataFile>> {
     let manifest = table
         .manifest_reader()
@@ -1332,8 +1342,16 @@ async fn live_data_files_in_manifest(
         let snapshot_id = entry
             .snapshot_id()
             .context("a live data file manifest entry has no adding snapshot id")?;
+        let segment_id = segment_of_snapshot.get(&snapshot_id).with_context(|| {
+            format!(
+                "data file '{}' was added by snapshot {snapshot_id}, which is absent from the table \
+                 metadata or carries no {PROP_SEGMENT_ID}; owned tables add data files only \
+                 through a seal commit",
+                entry.file_path(),
+            )
+        })?;
         files.push(LiveDataFile {
-            segment_id: segment_ids.get(&snapshot_id).cloned(),
+            segment_id: (*segment_id).to_owned(),
             url: entry.file_path().to_owned(),
             record_count: entry.record_count(),
             size_bytes: entry.file_size_in_bytes(),
@@ -1353,18 +1371,15 @@ async fn committed_files_in_table(
         .collect();
     let mut files = vec![None; segment_ids.len()];
     for file in live_data_files(table).await? {
-        let segment_id = file
-            .segment_id
-            .context("owned data file was added by a snapshot without a segment identity")?;
         let position = *positions
-            .get(segment_id.as_str())
+            .get(file.segment_id.as_str())
             .context("owned data file is outside the captured append ancestry")?;
         anyhow::ensure!(
             files[position].is_none(),
             "owned segment must have exactly one physical data file"
         );
         files[position] = Some(CommittedDataFile {
-            segment_id,
+            segment_id: file.segment_id,
             url: file.url,
             record_count: file.record_count,
             size_bytes: file.size_bytes,
@@ -1758,6 +1773,108 @@ mod tests {
             .expect("create the events table");
     }
 
+    fn file_name(url: &str) -> String {
+        std::path::Path::new(url)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("data file has a name")
+            .to_owned()
+    }
+
+    /// Append one Iceberg snapshot from a raw `fast_append`, so a test can stamp
+    /// whatever summary properties it wants. The seal always stamps
+    /// `flaredb.segment_id`; this stands in for metadata the sink must refuse.
+    async fn append_raw_snapshot(
+        sink: &IcebergSink,
+        schema: &SchemaRef,
+        properties: std::collections::HashMap<String, String>,
+    ) {
+        use datafusion::arrow::array::Int64Array;
+
+        let table = sink.load_owned_table("events").await.expect("load events");
+        let batch = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("raw batch");
+        let props = build_segment_writer_properties(schema.as_ref(), SegmentWriteConfig::default());
+        let files = write_batches_as_data_files(&table, &[batch], props, SEGMENT_FILE_TARGET_SIZE)
+            .await
+            .expect("write a raw data file");
+        let tx = Transaction::new(&table);
+        let applied = tx
+            .fast_append()
+            .add_data_files(files)
+            .set_snapshot_properties(properties)
+            .apply(tx.clone())
+            .expect("build the raw fast-append action");
+        applied
+            .commit(sink.catalog.as_ref())
+            .await
+            .expect("commit the raw snapshot");
+    }
+
+    /// `live_data_files` refuses the metadata violations it cannot resolve: a
+    /// commit that adds a data file without `flaredb.segment_id`, and one
+    /// segment id claimed by two commits. Both would otherwise attach a file to
+    /// an invented or duplicated segment.
+    #[tokio::test]
+    async fn a_data_file_must_come_from_one_commit_with_one_segment_identity() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (_directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        create_events_table(&sink, &schema).await;
+        // A commit that adds a file but stamps no segment identity.
+        append_raw_snapshot(
+            &sink,
+            &schema,
+            std::collections::HashMap::from([(
+                PROP_KAFKA_OFFSETS.to_owned(),
+                OffsetWatermark::new("events", vec![(0, 1)]).encode(),
+            )]),
+        )
+        .await;
+        let error = sink
+            .committed_data_files("events")
+            .await
+            .expect_err("a file from a commit without a segment id must be refused");
+        assert!(
+            format!("{error:#}").contains(&format!("carries no {PROP_SEGMENT_ID}")),
+            "the error names the missing summary property: {error:#}"
+        );
+
+        // The same segment id stamped into two commits.
+        let (_directory, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
+        create_events_table(&sink, &schema).await;
+        for offset in [1, 2] {
+            append_raw_snapshot(
+                &sink,
+                &schema,
+                std::collections::HashMap::from([
+                    (
+                        PROP_KAFKA_OFFSETS.to_owned(),
+                        OffsetWatermark::new("events", vec![(0, offset)]).encode(),
+                    ),
+                    (PROP_SEGMENT_ID.to_owned(), "events__p0__o1".to_owned()),
+                ]),
+            )
+            .await;
+        }
+        let error = sink
+            .committed_data_files("events")
+            .await
+            .expect_err("two commits claiming one segment id must be refused");
+        assert!(
+            format!("{error:#}").contains("claimed by two commits"),
+            "the error names both commits: {error:#}"
+        );
+    }
+
     /// FLA-252: dropping a table, recreating it under the same name and sealing
     /// the same source offsets must write a NEW data file. Before this ticket the
     /// segment id (`events__p0__o10`) was the file-name prefix, so the second
@@ -1821,13 +1938,6 @@ mod tests {
             second.parquet_location, first.parquet_location,
             "a later write must not reuse a data-file path"
         );
-        let file_name = |url: &str| {
-            std::path::Path::new(url)
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .expect("data file has a name")
-                .to_owned()
-        };
         assert!(
             !file_name(&first.parquet_location).contains(&first.id),
             "the data file is named by Iceberg's write id, not by its segment id: {}",

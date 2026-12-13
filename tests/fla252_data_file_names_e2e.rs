@@ -241,8 +241,11 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
     );
 
     // Same session, same process, same caches: only the recreated table's rows
-    // are served. The footer cache held the first file; serving it here would
-    // prune every `JP`/`FR` row away (their statistics did not exist).
+    // are served. Today's footer and decoded-column caches key on the live
+    // object identity and would notice a same-path rewrite; Phase 4's
+    // manifest-sourced file identity cannot (decision 7: manifest size + a fixed
+    // modified time), so the path uniqueness asserted above is what stops a
+    // running server from serving the dropped table's footer for the new one.
     assert_eq!(
         ids(&ctx, "SELECT id FROM events WHERE country = 'JP'").await,
         vec![1],

@@ -70,15 +70,14 @@ use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 // Plan rendering, normalisation, and snapshots (FLA-194, FLA-201)
 // ---------------------------------------------------------------------------
 
-/// The only run-specific text a rendered plan can contain: an Iceberg data file
-/// under a table's warehouse (`{tmp}/data/warehouse/{catalog}/{table}/data/{write-id}-{count}.parquet`
-/// locally, or `{warehouse}/{catalog}/{table}/data/{write-id}-{count}.parquet` in
-/// S3). Iceberg's writers name each data file after its write, so both the temp
-/// directory and the write id change on every run and machine; the whole token
-/// becomes a placeholder. A segment's native path
+/// The only run-specific text a rendered plan can contain: a local Iceberg
+/// data file under the test warehouse
+/// (`{tmp}/data/warehouse/{catalog}/{table}/data/{write-id}-{count}.parquet`).
+/// The temp directory and the write id change on every run and machine, so the
+/// whole token becomes a placeholder. The S3-backed segment path
 /// (`tables/{table}/{segment_id}/data.parquet`) is deterministic and passes
-/// through untouched, so a pruning change that scans the wrong segment shows up
-/// in the diff.
+/// through untouched, so a pruning change that scans the wrong segment shows
+/// up in the diff.
 const LOCAL_SCAN_PATH_FILTER: &str = r"[^\s\[\],]*/data/[^\s\[\],]*\.parquet";
 const SCAN_FILE_PLACEHOLDER: &str = "<SCAN_FILE>";
 
