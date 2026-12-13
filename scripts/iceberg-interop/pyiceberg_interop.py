@@ -14,16 +14,18 @@ Two subcommands speak JSON on stdout:
 Canonical cell form (exact, so a mismatch cannot hide in formatting):
   null
   bool:true|bool:false
-  int:<decimal>                     signed integer stored as int/long
-  uint:<decimal>                    unsigned integer kept unsigned
+  int:<decimal>                     an Iceberg int or long
   float32:<8 hex digits>            IEEE-754 bit pattern
   float64:<16 hex digits>           IEEE-754 bit pattern
   decimal:<scale>:<unscaled>        unscaled integer, exact
   string:<utf8>
+  list:[<cell>,...]                 list<string>; elements use this same form
   date:<days since 1970-01-01>
   timestamp:<unit>:<epoch value>    no timezone
   timestamptz:<unit>:<epoch value>  UTC epoch value
-  binary:<lowercase hex>
+
+Only the Arrow types an Iceberg v2 table can hold for this schema are handled;
+anything else fails loudly instead of guessing.
 
 Rows are sorted on the (non-null) first column.
 """
@@ -48,6 +50,7 @@ from pyiceberg.types import (
     DoubleType,
     FloatType,
     IntegerType,
+    ListType,
     LongType,
     NestedField,
     StringType,
@@ -60,12 +63,12 @@ EPOCH_DATE = datetime.date(1970, 1, 1)
 # The Iceberg schema both engines must agree on. It is the documented storage
 # mapping (src/iceberg_schema.rs) of FlareDB's declared types: Int8/Int16/UInt8/
 # UInt16 -> int, UInt32 -> long, UInt64 -> decimal(20, 0), Date64 -> date,
-# millisecond timestamps -> timestamp (microseconds). "ts_us" is a declared
-# Timestamp(us) without a timezone; "ts" is a declared Timestamp(ms) widened to
-# microseconds, so both are timestamp here. Iceberg v2 has no timestamp_ns:
+# Utf8View -> string, List<Utf8> -> list<string>, and second/millisecond
+# timestamps -> timestamp (microseconds). "ts_us" is a declared Timestamp(us)
+# without a timezone, so it stays microseconds. Iceberg v2 has no timestamp_ns:
 # FlareDB creates v2 tables and rejects a declared nanosecond timestamp at table
-# creation instead ("timestamp_ns is not supported until v3"), so this schema
-# cannot contain one.
+# creation ("timestamp_ns is not supported until v3"), so this schema cannot
+# contain one.
 ICEBERG_SCHEMA = Schema(
     NestedField(1, "id", LongType(), required=False),
     NestedField(2, "i8", IntegerType(), required=False),
@@ -79,12 +82,20 @@ ICEBERG_SCHEMA = Schema(
     NestedField(10, "f32", FloatType(), required=False),
     NestedField(11, "f64", DoubleType(), required=False),
     NestedField(12, "s", StringType(), required=False),
-    NestedField(13, "day", DateType(), required=False),
-    NestedField(14, "day64", DateType(), required=False),
-    NestedField(15, "ts", TimestampType(), required=False),
-    NestedField(16, "ts_us", TimestampType(), required=False),
-    NestedField(17, "tstz", TimestamptzType(), required=False),
-    NestedField(18, "b", BooleanType(), required=False),
+    NestedField(13, "s_view", StringType(), required=False),
+    NestedField(
+        14,
+        "tags",
+        ListType(element_id=15, element=StringType(), element_required=False),
+        required=False,
+    ),
+    NestedField(16, "day", DateType(), required=False),
+    NestedField(17, "day64", DateType(), required=False),
+    NestedField(18, "ts", TimestampType(), required=False),
+    NestedField(19, "ts_s", TimestampType(), required=False),
+    NestedField(20, "ts_us", TimestampType(), required=False),
+    NestedField(21, "tstz", TimestamptzType(), required=False),
+    NestedField(22, "b", BooleanType(), required=False),
 )
 
 # f32::MAX and f64::MIN_POSITIVE, taken from their bit patterns so the values
@@ -112,9 +123,15 @@ def dataset() -> pa.Table:
             pa.field("f32", pa.float32()),
             pa.field("f64", pa.float64()),
             pa.field("s", pa.string()),
+            pa.field("s_view", pa.string()),
+            pa.field(
+                "tags",
+                pa.list_(pa.field("element", pa.string(), nullable=True)),
+            ),
             pa.field("day", pa.date32()),
             pa.field("day64", pa.date32()),
             pa.field("ts", pa.timestamp("us")),
+            pa.field("ts_s", pa.timestamp("us")),
             pa.field("ts_us", pa.timestamp("us")),
             pa.field("tstz", pa.timestamp("us", tz="UTC")),
             pa.field("b", pa.bool_()),
@@ -138,6 +155,8 @@ def dataset() -> pa.Table:
         "f32": [-1.5, F32_MAX, None, -0.0],
         "f64": [0.1, F64_MIN_POSITIVE, None, -0.0],
         "s": ["alpha", "héllo → 世界", None, ""],
+        "s_view": ["viewα", "viewβ", None, ""],
+        "tags": [["red", "blue"], [], None, [None, "z"]],
         "day": [
             datetime.date(1970, 1, 2),
             datetime.date(1970, 1, 1),
@@ -150,9 +169,10 @@ def dataset() -> pa.Table:
             None,
             datetime.date(2026, 12, 13),
         ],
-        # Declared millisecond values 1 and 1_765_632_000_123 become these
-        # microseconds in the Iceberg copy (milliseconds x 1000).
+        # Declared millisecond 1, second 2 and the plain microsecond values all
+        # become these microseconds in the Iceberg copy (x1000 and x1000000).
         "ts": [1000, 0, None, 1765632000123000],
+        "ts_s": [2000000, 0, None, -1000000],
         "ts_us": [7, 0, None, 1797163200123000],
         "tstz": [1797163200000000, 0, None, -1000000],
         "b": [True, False, None, True],
@@ -203,6 +223,11 @@ def filled(values, neutral):
     return [neutral if value is None else value for value in values]
 
 
+def list_cell(items) -> str:
+    cells = ["null" if item is None else "string:" + item for item in items]
+    return "list:[" + ",".join(cells) + "]"
+
+
 def canonical_column(column) -> list[str]:
     field_type = column.type
     values = single_chunk(column)
@@ -211,20 +236,8 @@ def canonical_column(column) -> list[str]:
         return [
             "bool:" + ("true" if value else "false") for value in filled(pylist, False)
         ]
-    if (
-        pa.types.is_int8(field_type)
-        or pa.types.is_int16(field_type)
-        or pa.types.is_int32(field_type)
-        or pa.types.is_int64(field_type)
-    ):
+    if pa.types.is_int32(field_type) or pa.types.is_int64(field_type):
         return [f"int:{value}" for value in filled(pylist, 0)]
-    if (
-        pa.types.is_uint8(field_type)
-        or pa.types.is_uint16(field_type)
-        or pa.types.is_uint32(field_type)
-        or pa.types.is_uint64(field_type)
-    ):
-        return [f"uint:{value}" for value in filled(pylist, 0)]
     if pa.types.is_float32(field_type):
         return [
             "float32:" + struct.pack(">f", value).hex()
@@ -241,12 +254,14 @@ def canonical_column(column) -> list[str]:
             f"decimal:{scale}:{int(value.scaleb(scale))}"
             for value in filled(pylist, Decimal(0))
         ]
-    if (
-        pa.types.is_string(field_type)
-        or pa.types.is_large_string(field_type)
-        or pa.types.is_string_view(field_type)
-    ):
+    if pa.types.is_string(field_type):
         return ["string:" + value for value in filled(pylist, "")]
+    if pa.types.is_list(field_type):
+        if not pa.types.is_string(field_type.value_type):
+            raise SystemExit(
+                f"interop helper: only list<string> is ingestible, got {field_type}"
+            )
+        return [list_cell(items) for items in filled(pylist, [])]
     if pa.types.is_date32(field_type):
         return [
             f"date:{(value - EPOCH_DATE).days}" for value in filled(pylist, EPOCH_DATE)
@@ -255,15 +270,7 @@ def canonical_column(column) -> list[str]:
         kind = "timestamptz" if field_type.tz is not None else "timestamp"
         unit = field_type.unit
         epoch = values.cast(pa.int64()).to_pylist()
-        return [
-            f"{kind}:{unit}:{value}" for value in filled(epoch, 0)
-        ]
-    if (
-        pa.types.is_binary(field_type)
-        or pa.types.is_large_binary(field_type)
-        or pa.types.is_binary_view(field_type)
-    ):
-        return ["binary:" + value.hex() for value in filled(pylist, b"")]
+        return [f"{kind}:{unit}:{value}" for value in filled(epoch, 0)]
     raise SystemExit(f"interop helper: unsupported Arrow type {field_type}")
 
 

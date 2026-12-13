@@ -30,7 +30,8 @@ fi
 "$venv/bin/python" -m pip install \
     --disable-pip-version-check \
     --quiet \
-    --requirement "$here/requirements.txt"
+    --requirement "$here/requirements.txt" \
+    --constraint "$here/constraints.txt"
 
 "$venv/bin/python" -c 'import pyiceberg, pyarrow; print("pyiceberg", pyiceberg.__version__, "pyarrow", pyarrow.__version__)'
 echo "Iceberg interoperability venv ready at $venv"

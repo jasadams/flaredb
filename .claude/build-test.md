@@ -80,8 +80,9 @@ in-memory `s3://` warehouse) run in the regular suite with no container runtime.
 The Iceberg interoperability tests (`tests/iceberg_interop_e2e.rs`) also run in
 the regular suite, but they start their own REST catalog and MinIO containers and
 need the pinned PyIceberg venv (`scripts/iceberg-interop/setup-venv.sh`); CI
-installs it, and a missing interpreter or container runtime fails the test
-(never skips), so a local full-suite run and a review see the same gate.
+installs it, and a missing interpreter, a wrong PyIceberg/pyarrow version or a
+missing container runtime fails the test (never skips), so a local full-suite run
+and a review see the same gate.
 The regular suite leaves `#[ignore]` cases unexecuted: the ones that need a real
 external service (a foreign REST catalog with MinIO, real MinIO, a Kafka broker)
 and one blocked upstream. Each carries a one-line reason and, in its module docs,
