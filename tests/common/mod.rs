@@ -78,16 +78,25 @@ use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 /// (`tables/{table}/{segment_id}/data.parquet`) is deterministic and passes
 /// through untouched, so a pruning change that scans the wrong segment shows
 /// up in the diff.
-const LOCAL_SCAN_PATH_FILTER: &str = r"[^\s\[\],]*/data/[^\s\[\],]*\.parquet";
+const LOCAL_SCAN_PATH_FILTER: &str = r"[^\s\[\],]*/warehouse/[^\s\[\],]*\.parquet";
 const SCAN_FILE_PLACEHOLDER: &str = "<SCAN_FILE>";
 
-/// The insta settings every plan snapshot runs under — the single local-data
-/// path filter. Both the harness recorder and `tests/plan_baseline.rs`'s named
-/// snapshots use this one builder, so a filter change cannot make one of them
-/// normalise differently.
+/// The write id in an Iceberg data file name
+/// (`…/{warehouse}/{catalog}/{table}/data/{write-id}-{count}.parquet`), which
+/// every write makes fresh. Outside a local test path (already replaced above)
+/// only that id and the writer's counter become a placeholder, so the table
+/// directory a plan scans stays visible in the snapshot.
+const DATA_FILE_NAME_FILTER: &str = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}-[0-9]{5,}\.parquet";
+const DATA_FILE_PLACEHOLDER: &str = "<DATA_FILE>.parquet";
+
+/// The insta settings every plan snapshot runs under — the local warehouse path
+/// and data-file write-id filters. Both the harness recorder and
+/// `tests/plan_baseline.rs`'s named snapshots use this one builder, so a filter
+/// change cannot make one of them normalise differently.
 pub fn plan_snapshot_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(LOCAL_SCAN_PATH_FILTER, SCAN_FILE_PLACEHOLDER);
+    settings.add_filter(DATA_FILE_NAME_FILTER, DATA_FILE_PLACEHOLDER);
     settings
 }
 
