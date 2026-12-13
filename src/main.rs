@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::Catalog;
@@ -24,10 +25,7 @@ use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
-use cli::{
-    Cli, parse_memory_size, resolve_column_cache_size, resolve_ingestion_memory,
-    resolve_memory_limit,
-};
+use cli::{Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit};
 use recovery::{recover_indexes, recover_ingestions};
 use repl::{ReplState, repl_loop, spawn_task_monitor};
 
@@ -44,8 +42,6 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let ingestion_profile = resolve_ingestion_memory(&cli)?;
-    let memory_budgets = rust_olap::memory_budget::MemoryBudgets::new(&ingestion_profile);
     let start_time = Instant::now();
 
     let metrics_handle = {
@@ -192,7 +188,10 @@ async fn main() -> Result<()> {
     repl_state.source_refresh_interval =
         std::time::Duration::from_secs(cli.ingestion_metadata_refresh_secs);
 
-    repl_state.ingestion_budget = memory_budgets.budget(rust_olap::memory_config::Group::Ingestion);
+    repl_state.ingestion_memory_pool = Some(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>);
+    tracing::info!(
+        "Ingestion memory is reserved per table from the shared pool (partitions x (max_segment_bytes + native queue)); the upsert primary-key index and validity bitmaps are unaccounted"
+    );
 
     if column_cache_bytes > 0 {
         repl_state.set_decoded_column_cache(Arc::clone(&column_cache));
@@ -301,7 +300,7 @@ async fn main() -> Result<()> {
             memory_limit_mb = memory_limit_bytes / (1024 * 1024),
             "Shared query and decoded-column memory pool configured"
         );
-        runtime_builder.with_memory_pool(memory_pool)
+        runtime_builder.with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
     } else {
         runtime_builder
     };
@@ -336,18 +335,6 @@ async fn main() -> Result<()> {
     repl_state.indexer.start();
     if let Some(h) = repl_state.indexer.take_handle() {
         spawn_task_monitor("indexer", h, &task_health);
-    }
-
-    {
-        let mut monitor = rust_olap::ingestion::memory_pressure::MemoryPressureMonitor::new(
-            ingestion_profile.envelope(),
-        );
-        repl_state.memory_pressure_flag = monitor.pressure_level();
-        monitor.start();
-        if let Some(h) = monitor.take_handle() {
-            spawn_task_monitor("memory_pressure", h, &task_health);
-        }
-        repl_state.memory_pressure_monitor = Some(monitor);
     }
 
     // NOTE (FLA-121): recovery used to run synchronously HERE, before the HTTP
@@ -819,9 +806,6 @@ async fn shutdown_repl_state(repl_state: &mut ReplState) {
     }
 
     repl_state.indexer.shutdown().await;
-    if let Some(ref monitor) = repl_state.memory_pressure_monitor {
-        monitor.shutdown();
-    }
 }
 
 #[cfg(test)]

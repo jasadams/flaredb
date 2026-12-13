@@ -166,6 +166,10 @@ pub struct Cli {
 }
 
 /// Resolve startup sources explicitly so CLI/environment provenance is retained.
+#[expect(
+    dead_code,
+    reason = "FLA-245 deletes the ingestion memory flags and this resolver"
+)]
 pub fn resolve_ingestion_memory(cli: &Cli) -> Result<rust_olap::memory_config::ResolvedProfile> {
     use rust_olap::memory_config::{
         NodeEnvelope, RuntimeRole, ValueSources, resolve_ingestion_profile,

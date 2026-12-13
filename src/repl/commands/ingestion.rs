@@ -270,10 +270,7 @@ pub async fn handle_flush(
 
 pub fn handle_status(repl_state: &ReplState) {
     if let Some(runtime) = repl_state.ingestion_runtime.as_ref() {
-        match runtime.diagnostics() {
-            Ok(diagnostics) => println!("  {diagnostics}"),
-            Err(error) => eprintln!("Ingestion ledger temporarily unavailable: {error}"),
-        }
+        println!("  {}", runtime.diagnostics());
     }
 
     if repl_state.active_ingestions.is_empty() {
@@ -331,10 +328,9 @@ pub fn handle_status(repl_state: &ReplState) {
         println!("    mutable segments: {seg_rows} rows ({seg_age_secs:.1}s old)");
         for task in &tasks {
             println!(
-                "    source offset: {}  durable offset: {}  capacity pauses: {}",
+                "    source offset: {}  durable offset: {}",
                 task.stats().source_offset(),
-                task.stats().durable_offset(),
-                task.stats().capacity_pauses()
+                task.stats().durable_offset()
             );
         }
     }

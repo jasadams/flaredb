@@ -107,13 +107,11 @@ async fn immutable_winner_survives_each_unpublished_upsert_fault_and_old_reader(
         IngestionTask::flush_segment(ctx).await.unwrap();
         assert_eq!(values(&session).await, [2]);
         assert_eq!(ctx.stats.durable_offset(), 1);
-        let budget = runtime.budget.clone();
         drop(old);
         drop(session);
         drop(contexts);
         drop(source);
         drop(runtime);
-        assert_eq!(budget.try_snapshot().unwrap().used, 0);
     }
 }
 

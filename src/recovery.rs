@@ -569,11 +569,6 @@ pub fn start_ingestion_pipeline(
         transforms: transform_configs,
         upsert: upsert_config,
     } = table_pipeline_inputs(catalog, table_name)?;
-    // A schema the managed buffers cannot hold never ingests: refuse it here
-    // rather than report it as a retried source state.
-    MutableSegment::managed_baseline_bytes(&schema)
-        .and_then(|_| MutableSegment::minimum_managed_input_capture(&schema))
-        .with_context(|| format!("table '{table_name}' has a schema ingestion cannot hold"))?;
     let runtime = ensure_runtime(repl_state)?;
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(Vec::new()));
     let mutable_provider =
@@ -581,6 +576,42 @@ pub fn start_ingestion_pipeline(
 
     let shared_upsert_manager =
         shared_upsert_manager(repl_state, table_name, upsert_config.as_ref())?;
+
+    // The table reserves its worst case and probes its topic before it becomes
+    // query-visible: a table that does not fit the shared pool does not start.
+    let metadata = Arc::new(rust_olap::ingestion::task::TopicMetadata::new(
+        config,
+        repl_state.source_metadata_timeout,
+    )?);
+    let reservation = runtime.reserve_table(config)?;
+    let source = crate::table_source::LiveSource::new(
+        crate::table_source::TableSource {
+            config: config.clone(),
+            schema,
+            upsert: upsert_config.is_some(),
+            transforms: transform_configs,
+            catalog: Arc::clone(catalog),
+            data_dir: data_dir.to_path_buf(),
+            provider: Arc::clone(&mutable_provider),
+            upsert_manager: shared_upsert_manager,
+            health_registry: Arc::clone(&repl_state.health_registry),
+            bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
+            iceberg_sink: Arc::clone(&repl_state.iceberg_sink),
+            runtime,
+            watermark,
+        },
+        reservation,
+    );
+    if let Err(error) = source.refresh_now(&metadata) {
+        // Nothing about this table may stay registered: stop what activation
+        // already started and give back the partitions that never started.
+        source.request_shutdown();
+        source.release_pending();
+        for task in source.tasks() {
+            task.request_shutdown();
+        }
+        return Err(error);
+    }
 
     // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
     // its immutable snapshot has been refreshed in `live_provider`. The HTTP
@@ -614,29 +645,6 @@ pub fn start_ingestion_pipeline(
         .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?
         .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
 
-    // The table exists and is queryable now. Its partitions join as the topic
-    // is found: at once if it exists, otherwise when it appears.
-    let source = crate::table_source::LiveSource::new(crate::table_source::TableSource {
-        config: config.clone(),
-        schema,
-        upsert: upsert_config.is_some(),
-        transforms: transform_configs,
-        catalog: Arc::clone(catalog),
-        data_dir: data_dir.to_path_buf(),
-        provider: mutable_provider,
-        upsert_manager: shared_upsert_manager,
-        health_registry: Arc::clone(&repl_state.health_registry),
-        memory_pressure: Arc::clone(&repl_state.memory_pressure_flag),
-        bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
-        iceberg_sink: Arc::clone(&repl_state.iceberg_sink),
-        runtime,
-        watermark,
-    });
-    let metadata = Arc::new(rust_olap::ingestion::task::TopicMetadata::new(
-        config,
-        repl_state.source_metadata_timeout,
-    )?);
-    source.refresh_now(&metadata);
     let watcher =
         tokio::spawn(Arc::clone(&source).watch(metadata, repl_state.source_refresh_interval));
     repl_state.active_ingestions.insert(
@@ -722,13 +730,13 @@ fn ensure_runtime(
     repl_state: &mut ReplState,
 ) -> Result<Arc<rust_olap::ingestion::task::IngestionRuntime>> {
     if repl_state.ingestion_runtime.is_none() {
-        let budget = repl_state
-            .ingestion_budget
+        let memory_pool = repl_state
+            .ingestion_memory_pool
             .as_ref()
-            .context("writer ingestion budget missing")?
+            .context("writer ingestion memory pool missing")?
             .clone();
         repl_state.ingestion_runtime = Some(Arc::new(
-            rust_olap::ingestion::task::IngestionRuntime::new(budget)?,
+            rust_olap::ingestion::task::IngestionRuntime::new(memory_pool),
         ));
     }
     repl_state

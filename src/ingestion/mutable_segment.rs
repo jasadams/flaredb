@@ -11,7 +11,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -19,52 +18,26 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
     Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float32Array, Float64Array, Int32Array,
-    Int64Array, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder, StringViewArray,
-    UInt64Array,
+    Int64Array, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder, UInt64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use roaring::RoaringBitmap;
 
-use super::managed_backing::{Directory, array_tag_count, copy_array_tagged, copy_batch_tagged};
-use super::managed_dictionary::PreparedDictionary;
-use super::managed_list::ListSize;
-use super::managed_primitive::{
-    CHUNK_ROWS, PreparedPrimitive, Primitive, PrimitiveTags, is_scalar_column_type,
-    scalar_value_bytes,
-};
 use crate::ingestion::forward_index::DictColumn;
-use crate::memory_budget::{
-    AllocationClass, AllocationTag, Budget, OwnedBytes, OwnedMutableBytes, Reservation,
-};
 
-/// Source and expanded-capture capacity prepared before the append is applied.
+/// A schema-validated input batch and the offset it was admitted at.
 #[derive(Debug)]
 pub(crate) struct PreparedAppend {
     batch: RecordBatch,
     offset: i64,
-    managed: Option<PreparedManagedAppend>,
 }
+
+/// A frozen non-string chunk: the builders' Arrow arrays at the flush threshold.
 #[derive(Debug)]
 struct PrimitiveBatch {
     batch: RecordBatch,
-    source_tags: Vec<PrimitiveTags>,
-    _column_credit: Option<Reservation>,
-}
-impl Drop for PrimitiveBatch {
-    fn drop(&mut self) {
-        for tags in &self.source_tags {
-            for tag in tags.iter() {
-                tag.retire();
-            }
-        }
-    }
-}
-fn primitive_column_directory_bytes(columns: usize) -> Result<usize> {
-    columns
-        .checked_mul(std::mem::size_of::<ArrayRef>() + std::mem::size_of::<PrimitiveTags>())
-        .context("source column directory overflow")
 }
 impl std::ops::Deref for PrimitiveBatch {
     type Target = RecordBatch;
@@ -72,25 +45,13 @@ impl std::ops::Deref for PrimitiveBatch {
         &self.batch
     }
 }
-/// Frozen persistence input with retained backing credit.
-///
-/// The original batch and column directories retain their preallocation credit
-/// until their last owner drops. Arrow leaf buffers separately retain credit
-/// through child and sliced views.
+
+/// Frozen persistence input: the batches a seal writes, cheap to clone.
 #[derive(Clone, Debug)]
 pub struct CapturedInput(Arc<CapturedBacking>);
 #[derive(Debug)]
 struct CapturedBacking {
     batches: Vec<RecordBatch>,
-    tags: Vec<AllocationTag>,
-    _directory: Option<Reservation>,
-}
-impl Drop for CapturedBacking {
-    fn drop(&mut self) {
-        for tag in &self.tags {
-            tag.retire();
-        }
-    }
 }
 impl std::ops::Deref for CapturedInput {
     type Target = [RecordBatch];
@@ -110,175 +71,19 @@ impl<'a> IntoIterator for &'a CapturedInput {
         self.iter()
     }
 }
-#[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CaptureFailure {
-    Allocate,
-    Build,
-}
-#[cfg(test)]
-thread_local! {
-    static CAPTURE_FAILURE: std::cell::Cell<Option<(CaptureFailure, usize)>> = const { std::cell::Cell::new(None) };
-}
-#[cfg(test)]
-fn capture_test_failure(kind: CaptureFailure) -> Result<()> {
-    CAPTURE_FAILURE.with(|failure| {
-        if let Some((target, remaining)) = failure.get() {
-            if target == kind {
-                if remaining == 0 {
-                    failure.set(None);
-                    bail!("injected capture failure");
-                }
-                failure.set(Some((target, remaining - 1)));
-            }
-        }
-        Ok(())
-    })
-}
 
-#[derive(Debug, Default)]
-struct CaptureColumn {
-    values: Option<OwnedMutableBytes>,
-    nulls: Option<OwnedMutableBytes>,
-    offsets: Option<OwnedMutableBytes>,
-    frozen_values: Option<OwnedBytes>,
-    frozen_nulls: Option<OwnedBytes>,
-    frozen_offsets: Option<OwnedBytes>,
-    child: Option<Box<Self>>,
-    child_len: usize,
-}
-impl CaptureColumn {
-    fn build(&mut self, datatype: DataType, rows: usize) -> Result<ArrayRef> {
-        use datafusion::arrow::array::{ArrayData, make_array};
-        if let Some(values) = self.values.as_mut() {
-            values.set_class(AllocationClass::FrozenInput);
-        }
-        if let Some(nulls) = self.nulls.as_mut() {
-            nulls.set_class(AllocationClass::FrozenInput);
-        }
-        if let Some(offsets) = self.offsets.as_mut() {
-            offsets.set_class(AllocationClass::FrozenInput);
-        }
-        if let Some(values) = self.values.take() {
-            self.frozen_values = Some(values.freeze());
-        }
-        if let Some(nulls) = self.nulls.take() {
-            self.frozen_nulls = Some(nulls.freeze());
-        }
-        if let Some(offsets) = self.offsets.take() {
-            self.frozen_offsets = Some(offsets.freeze());
-        }
-        let list_field = if let DataType::List(field) = &datatype {
-            Some(field.clone())
-        } else {
-            None
-        };
-        let mut builder = ArrayData::builder(datatype).len(rows).null_bit_buffer(Some(
-            self.frozen_nulls
-                .as_ref()
-                .context("capture null backing missing")?
-                .arrow_view(),
-        ));
-        if let Some(offsets) = &self.frozen_offsets {
-            builder = builder.add_buffer(offsets.arrow_view());
-        }
-        if let Some(field) = list_field {
-            let child = self
-                .child
-                .as_mut()
-                .context("capture List child missing")?
-                .build(field.data_type().clone(), self.child_len)?;
-            return Ok(make_array(builder.add_child_data(child.to_data()).build()?));
-        }
-        Ok(make_array(
-            builder
-                .add_buffer(
-                    self.frozen_values
-                        .as_ref()
-                        .context("capture value backing missing")?
-                        .arrow_view(),
-                )
-                .build()?,
-        ))
-    }
-    fn collect_tags(&self, tags: &mut Vec<AllocationTag>) {
-        for owner in [
-            &self.frozen_values,
-            &self.frozen_nulls,
-            &self.frozen_offsets,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            tags.push(owner.allocation_tag());
-        }
-        if let Some(child) = &self.child {
-            child.collect_tags(tags);
-        }
-    }
-    fn recover(self, credit: &mut Reservation) -> Result<()> {
-        if let Some(child) = self.child {
-            child.recover(credit)?;
-        }
-        for backing in [self.values, self.nulls, self.offsets]
-            .into_iter()
-            .flatten()
-        {
-            credit.merge(&mut backing.into_reservation())?;
-        }
-        Ok(())
-    }
-}
-#[derive(Debug)]
-struct PendingCapture {
-    columns: Vec<CaptureColumn>,
-    tags: Vec<AllocationTag>,
-    arrays: Vec<ArrayRef>,
-    batches: Vec<RecordBatch>,
-    directory: Reservation,
-    remainder: Reservation,
-    live_rows: usize,
-}
-struct CapturePlan<'a> {
-    rows: usize,
-    live_rows: usize,
-    bitmap: Option<&'a RoaringBitmap>,
-}
-
-#[derive(Debug)]
-struct PreparedPrimitiveBatch {
-    columns: Vec<ArrayRef>,
-    source_tags: Vec<PrimitiveTags>,
-    credit: Reservation,
-}
-#[derive(Debug)]
-struct PreparedManagedAppend {
-    primitives: Vec<PreparedPrimitive>,
-    dictionaries: Vec<PreparedDictionary>,
-    primitive_directory: Option<Directory<PrimitiveBatch>>,
-    primitive_batches: Directory<PreparedPrimitiveBatch>,
-    row_directory: Option<Directory<usize>>,
-    capture: Reservation,
-    expanded_strings: Vec<usize>,
-    expanded_lists: Vec<ListSize>,
-}
-
-enum PrimitiveBuilder {
-    Arrow(Box<dyn ArrayBuilder>),
-    Managed(Primitive),
+struct PrimitiveBuilder {
+    builder: Box<dyn ArrayBuilder>,
 }
 impl PrimitiveBuilder {
-    fn snapshot(&self) -> Result<ArrayRef> {
-        match self {
-            Self::Arrow(builder) => Ok(builder.finish_cloned()),
-            Self::Managed(builder) => builder.snapshot(),
-        }
+    const fn new(builder: Box<dyn ArrayBuilder>) -> Self {
+        Self { builder }
     }
-    fn freeze(&mut self) -> Result<ArrayRef> {
-        match self {
-            Self::Arrow(builder) => Ok(builder.finish()),
-            Self::Managed(builder) => builder.freeze(),
-        }
+    fn snapshot(&self) -> ArrayRef {
+        self.builder.finish_cloned()
+    }
+    fn freeze(&mut self) -> ArrayRef {
+        self.builder.finish()
     }
 }
 
@@ -339,11 +144,27 @@ fn normalize_string_views(batch: RecordBatch) -> Result<RecordBatch> {
 }
 
 /// Total bytes of the present values of a string column.
-fn expanded_string_bytes<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Result<usize> {
-    values.flatten().try_fold(0_usize, |sum, value| {
-        sum.checked_add(value.len())
-            .context("expanded bytes overflow")
-    })
+/// Whether `data_type` is a fixed-width scalar the mutable segment stores:
+/// Boolean, the signed and unsigned integers, Float32/64, Date32/64 and
+/// Timestamp.
+const fn is_scalar_column_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+    )
 }
 
 fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
@@ -605,69 +426,21 @@ fn array_min_max(array: &dyn Array) -> Option<(ColumnStatValue, ColumnStatValue)
     }
 }
 
-type StatsEntry = (Arc<Field>, Option<ColumnStats>);
-enum MutableStats {
-    Unmanaged(HashMap<String, ColumnStats>),
-    Managed(Directory<StatsEntry>),
-}
+#[derive(Default)]
+struct MutableStats(HashMap<String, ColumnStats>);
 impl MutableStats {
-    fn managed(schema: &SchemaRef, budget: &Budget) -> Result<Self> {
-        let mut directory = Directory::default();
-        let growth = directory.prepare_growth(budget, schema.fields().len())?;
-        directory.install_growth(growth);
-        for field in schema.fields() {
-            directory.push((Arc::clone(field), None));
-        }
-        directory
-            .as_mut_slice()
-            .sort_by(|left, right| left.0.name().cmp(right.0.name()));
-        Ok(Self::Managed(directory))
-    }
     fn get_mut(&mut self, column: &str) -> Option<&mut ColumnStats> {
-        match self {
-            Self::Unmanaged(stats) => stats.get_mut(column),
-            Self::Managed(stats) => {
-                let index = stats
-                    .binary_search_by(|entry| entry.0.name().as_str().cmp(column))
-                    .ok()?;
-                stats.as_mut_slice()[index].1.as_mut()
-            }
-        }
+        self.0.get_mut(column)
     }
     fn get(&self, column: &str) -> Option<&ColumnStats> {
-        match self {
-            Self::Unmanaged(stats) => stats.get(column),
-            Self::Managed(stats) => {
-                let index = stats
-                    .binary_search_by(|entry| entry.0.name().as_str().cmp(column))
-                    .ok()?;
-                stats[index].1.as_ref()
-            }
-        }
+        self.0.get(column)
     }
     fn insert(&mut self, column: &str, value: ColumnStats) {
-        match self {
-            Self::Unmanaged(stats) => {
-                stats.insert(column.to_owned(), value);
-            }
-            Self::Managed(stats) => {
-                let index = stats
-                    .binary_search_by(|entry| entry.0.name().as_str().cmp(column))
-                    .expect("schema stat entry");
-                stats.as_mut_slice()[index].1 = Some(value);
-            }
-        }
+        self.0.insert(column.to_owned(), value);
     }
     #[cfg(test)]
     fn clear(&mut self) {
-        match self {
-            Self::Unmanaged(stats) => stats.clear(),
-            Self::Managed(stats) => {
-                for entry in stats.as_mut_slice() {
-                    entry.1 = None;
-                }
-            }
-        }
+        self.0.clear();
     }
     fn proves_no_match(&self, request: &AggregationRequest) -> bool {
         crate::segment_indexes::stats_prove_no_match_with(request, |column| self.get(column))
@@ -759,9 +532,9 @@ struct SegmentBuffer {
     /// Active (in-flight) non-string column builders.
     ns_builders: Vec<PrimitiveBuilder>,
     /// Frozen non-string sub-batches (parallel to `frozen_lens`).
-    ns_frozen: Directory<PrimitiveBatch>,
+    ns_frozen: Vec<PrimitiveBatch>,
     /// Row count of each frozen chunk (authoritative even for all-string tables).
-    frozen_lens: Directory<usize>,
+    frozen_lens: Vec<usize>,
     /// Segment-level string columns; hold ALL rows, never reset mid-segment.
     dicts: Vec<DictColumn>,
     /// Rows already frozen (doc-id offset of the active tail).
@@ -777,13 +550,6 @@ struct SegmentBuffer {
     /// [`MutableSegment::build_filter`] for stats pruning — the in-memory
     /// equivalent of Parquet footer statistics. Cleared on [`Self::reset`].
     stats: MutableStats,
-    budget: Option<Budget>,
-    capture_credit: Option<Reservation>,
-    expanded_strings: Vec<usize>,
-    expanded_lists: Vec<ListSize>,
-    captured: Option<CapturedInput>,
-    _descriptor_credit: Option<Reservation>,
-    pending_capture: Option<PendingCapture>,
 }
 
 const BUILDER_FLUSH_THRESHOLD: usize = 10_000;
@@ -857,7 +623,7 @@ impl SegmentBuffer {
                 dict_count += 1;
             } else {
                 let ns_idx = ns_builders.len();
-                ns_builders.push(PrimitiveBuilder::Arrow(make_builder(field.data_type())?));
+                ns_builders.push(PrimitiveBuilder::new(make_builder(field.data_type())?));
                 ns_fields.push(field.as_ref().clone());
                 output_fields.push(field.as_ref().clone());
                 sources.push(ColSource::Primitive(ns_idx));
@@ -866,767 +632,20 @@ impl SegmentBuffer {
 
         let dicts = (0..dict_count).map(|_| DictColumn::default()).collect();
 
-        let primitive_count = ns_builders.len();
         Ok(Self {
             output_schema: Arc::new(Schema::new(output_fields)),
             ns_schema: Arc::new(Schema::new(ns_fields)),
             sources,
             ns_builders,
-            ns_frozen: Directory::unmanaged(16),
-            frozen_lens: Directory::unmanaged(16),
+            ns_frozen: Vec::with_capacity(16),
+            frozen_lens: Vec::with_capacity(16),
             dicts,
             frozen_rows: 0,
             active_rows: 0,
             #[cfg(test)]
             snapshot_live_rows: AtomicUsize::new(0),
-            stats: MutableStats::Unmanaged(HashMap::new()),
-            budget: None,
-            capture_credit: None,
-            expanded_strings: vec![0; dict_count],
-            expanded_lists: vec![ListSize::default(); primitive_count],
-            captured: None,
-            _descriptor_credit: None,
-            pending_capture: None,
+            stats: MutableStats::default(),
         })
-    }
-
-    fn new_managed(table_schema: &SchemaRef, budget: Budget) -> Result<Self> {
-        let budget = budget.with_class(AllocationClass::MutableInput);
-        let strings = table_schema
-            .fields()
-            .iter()
-            .filter(|field| is_string_type(field.data_type()))
-            .count();
-        let primitives = table_schema.fields().len() - strings;
-        let descriptor_credit = budget.try_reserve(Self::descriptor_bytes(table_schema)?)?;
-        let mut buffer = Self::new(table_schema)?;
-        let mut builders = Vec::new();
-        builders.try_reserve_exact(primitives)?;
-        for field in buffer.ns_schema.fields() {
-            builders.push(PrimitiveBuilder::Managed(Primitive::new(
-                field.data_type().clone(),
-                budget.clone(),
-            )?));
-        }
-        buffer.ns_builders = builders;
-        let mut dicts = Vec::new();
-        dicts.try_reserve_exact(strings)?;
-        for _ in 0..strings {
-            dicts.push(DictColumn::managed(budget.clone()));
-        }
-        buffer.dicts = dicts;
-        buffer.ns_frozen = Directory::default();
-        buffer.frozen_lens = Directory::default();
-        buffer.stats = MutableStats::managed(table_schema, &budget)?;
-        buffer.budget = Some(budget);
-        Ok(Self {
-            _descriptor_credit: Some(descriptor_credit),
-            ..buffer
-        })
-    }
-
-    fn descriptor_bytes(schema: &SchemaRef) -> Result<usize> {
-        let strings = schema
-            .fields()
-            .iter()
-            .filter(|field| is_string_type(field.data_type()))
-            .count();
-        let primitives = schema.fields().len() - strings;
-        let lists = schema
-            .fields()
-            .iter()
-            .filter(|field| matches!(field.data_type(), DataType::List(_)))
-            .count();
-        schema
-            .fields()
-            .len()
-            .checked_mul(std::mem::size_of::<ColSource>())
-            .and_then(|bytes| {
-                bytes.checked_add(primitives.checked_mul(
-                    std::mem::size_of::<PrimitiveBuilder>() + std::mem::size_of::<ListSize>(),
-                )?)
-            })
-            .and_then(|bytes| {
-                bytes.checked_add(strings.checked_mul(
-                    std::mem::size_of::<DictColumn>() + std::mem::size_of::<usize>(),
-                )?)
-            })
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    lists.checked_mul(std::mem::size_of::<super::managed_list::ManagedList>())?,
-                )
-            })
-            .context("source descriptor size overflow")
-    }
-
-    fn capture_tag_count(&self) -> usize {
-        self.sources
-            .iter()
-            .map(|source| match source {
-                ColSource::Dict(_) => 3,
-                ColSource::Primitive(index)
-                    if matches!(self.ns_schema.field(*index).data_type(), DataType::List(_)) =>
-                {
-                    5
-                }
-                ColSource::Primitive(_) => 2,
-            })
-            .sum()
-    }
-
-    fn expanded_capture_bytes(
-        &self,
-        rows: usize,
-        strings: &[usize],
-        lists: &[ListSize],
-    ) -> Result<usize> {
-        use crate::memory_budget::mutable_backing_capacity;
-        let rounded = |bytes| mutable_backing_capacity(bytes).context("capture capacity overflow");
-        let mut bytes = 0_usize;
-        for source in &self.sources {
-            if let ColSource::Primitive(index) = *source
-                && matches!(self.ns_schema.field(index).data_type(), DataType::List(_))
-            {
-                for size in [
-                    (rows + 1)
-                        .checked_mul(4)
-                        .context("List capture offsets overflow")?,
-                    rows.div_ceil(8),
-                    (lists[index].children + 1)
-                        .checked_mul(4)
-                        .context("List capture offsets overflow")?,
-                    lists[index].children.div_ceil(8),
-                    lists[index].bytes,
-                ] {
-                    bytes = bytes
-                        .checked_add(rounded(size)?)
-                        .context("List capture overflow")?;
-                }
-                bytes = bytes
-                    .checked_add(std::mem::size_of::<CaptureColumn>())
-                    .context("List capture descriptor overflow")?;
-                continue;
-            }
-            let values = match *source {
-                ColSource::Primitive(index) => {
-                    scalar_value_bytes(self.ns_schema.field(index).data_type(), rows)?
-                }
-                ColSource::Dict(index) => strings[index],
-            };
-            bytes = bytes
-                .checked_add(rounded(values)?)
-                .context("capture byte count overflow")?;
-            bytes = bytes
-                .checked_add(rounded(rows.div_ceil(8))?)
-                .context("capture null count overflow")?;
-            if matches!(source, ColSource::Dict(_)) {
-                bytes = bytes
-                    .checked_add(rounded(
-                        rows.checked_add(1)
-                            .and_then(|rows| rows.checked_mul(4))
-                            .context("capture offsets overflow")?,
-                    )?)
-                    .context("capture byte count overflow")?;
-            }
-        }
-        // One finite capture batch, its column directory, and the exact
-        // preparation descriptor backing coexist until construction succeeds.
-        // Unused capacity remains reserved.
-        bytes
-            .checked_add(std::mem::size_of::<RecordBatch>())
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    self.sources.len()
-                        * (std::mem::size_of::<ArrayRef>() + std::mem::size_of::<CaptureColumn>()),
-                )
-            })
-            .and_then(|bytes| {
-                bytes.checked_add(self.capture_tag_count() * std::mem::size_of::<AllocationTag>())
-            })
-            .context("capture directory overflow")
-    }
-
-    fn prepare_managed_append(&self, batch: &RecordBatch) -> Result<PreparedManagedAppend> {
-        let budget = self.budget.as_ref().context("managed budget required")?;
-        let rows = self
-            .total_rows()
-            .checked_add(batch.num_rows())
-            .context("row count overflow")?;
-        u32::try_from(rows).context("row count exceeds u32")?;
-        let mut expanded_strings = self.expanded_strings.clone();
-        let mut expanded_lists = self.expanded_lists.clone();
-        let mut primitives = Vec::with_capacity(self.ns_builders.len());
-        let mut dictionaries = Vec::with_capacity(self.dicts.len());
-        for (index, source) in self.sources.iter().enumerate() {
-            let array = batch.column(index);
-            match *source {
-                ColSource::Primitive(index) => {
-                    let PrimitiveBuilder::Managed(builder) = &self.ns_builders[index] else {
-                        bail!("mixed mutable ownership")
-                    };
-                    if matches!(array.data_type(), DataType::List(_)) {
-                        expanded_lists[index] =
-                            expanded_lists[index].add(ListSize::input(array.as_ref())?)?;
-                        i32::try_from(expanded_lists[index].children)
-                            .context("capture List offsets exceed i32")?;
-                        i32::try_from(expanded_lists[index].bytes)
-                            .context("capture child offsets exceed i32")?;
-                    }
-                    primitives.push(builder.prepare(array.as_ref())?);
-                }
-                ColSource::Dict(index) => {
-                    let array = array
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .context("expected Utf8 managed input")?;
-                    for value in array.iter().flatten() {
-                        expanded_strings[index] = expanded_strings[index]
-                            .checked_add(value.len())
-                            .context("expanded string bytes overflow")?;
-                    }
-                    dictionaries.push(self.dicts[index].prepare_managed(array)?);
-                }
-            }
-        }
-        for &size in &expanded_strings {
-            i32::try_from(size).context("expanded capture Utf8 offsets exceed i32")?;
-        }
-        let completed = (self.active_rows + batch.num_rows()) / CHUNK_ROWS;
-        let primitive_directory = if self.ns_builders.is_empty() {
-            None
-        } else {
-            self.ns_frozen.prepare_growth(budget, completed)?
-        };
-        let row_directory = self.frozen_lens.prepare_growth(budget, completed)?;
-        let mut primitive_batches = Directory::default();
-        if !self.ns_builders.is_empty() {
-            let growth = primitive_batches.prepare_growth(budget, completed)?;
-            primitive_batches.install_growth(growth);
-            for _ in 0..completed {
-                let credit = budget
-                    .try_reserve(primitive_column_directory_bytes(self.ns_builders.len())?)?;
-                let mut columns = Vec::new();
-                columns.try_reserve_exact(self.ns_builders.len())?;
-                let mut source_tags = Vec::new();
-                source_tags.try_reserve_exact(self.ns_builders.len())?;
-                primitive_batches.push(PreparedPrimitiveBatch {
-                    columns,
-                    source_tags,
-                    credit,
-                });
-            }
-        }
-        let required = self.expanded_capture_bytes(rows, &expanded_strings, &expanded_lists)?;
-        let previous = self.capture_credit.as_ref().map_or(0, Reservation::bytes);
-        let capture = budget.try_reserve_class(
-            required.saturating_sub(previous),
-            AllocationClass::CaptureReservation,
-        )?;
-        Ok(PreparedManagedAppend {
-            primitives,
-            dictionaries,
-            primitive_directory,
-            primitive_batches,
-            row_directory,
-            capture,
-            expanded_strings,
-            expanded_lists,
-        })
-    }
-
-    fn append_managed(
-        &mut self,
-        batch: &RecordBatch,
-        mut prepared: PreparedManagedAppend,
-    ) -> Result<()> {
-        if let Some(credit) = self.capture_credit.as_mut() {
-            credit.merge(&mut prepared.capture)?;
-        } else {
-            self.capture_credit = Some(prepared.capture);
-        }
-        self.expanded_strings
-            .copy_from_slice(&prepared.expanded_strings);
-        self.expanded_lists
-            .copy_from_slice(&prepared.expanded_lists);
-        self.ns_frozen.install_growth(prepared.primitive_directory);
-        self.frozen_lens.install_growth(prepared.row_directory);
-        for (index, dictionary) in self.dicts.iter_mut().enumerate() {
-            dictionary.commit_managed_values(&mut prepared.dictionaries[index]);
-        }
-        let mut start = 0;
-        while start < batch.num_rows() {
-            let len = (CHUNK_ROWS - self.active_rows).min(batch.num_rows() - start);
-            for (column, source) in self.sources.iter().enumerate() {
-                match *source {
-                    ColSource::Primitive(index) => {
-                        let PrimitiveBuilder::Managed(builder) = &mut self.ns_builders[index]
-                        else {
-                            bail!("mixed mutable ownership")
-                        };
-                        builder.append_window(
-                            batch.column(column).as_ref(),
-                            start,
-                            len,
-                            &mut prepared.primitives[index],
-                        );
-                    }
-                    ColSource::Dict(index) => self.dicts[index].append_managed_window(
-                        batch
-                            .column(column)
-                            .as_any()
-                            .downcast_ref::<StringArray>()
-                            .context("expected Utf8")?,
-                        start,
-                        len,
-                        &mut prepared.dictionaries[index],
-                    ),
-                }
-            }
-            self.active_rows += len;
-            start += len;
-            if self.active_rows == CHUNK_ROWS {
-                if !self.ns_builders.is_empty() {
-                    let mut batch = prepared.primitive_batches.pop_last();
-                    for builder in &mut self.ns_builders {
-                        let PrimitiveBuilder::Managed(builder) = builder else {
-                            bail!("mixed mutable ownership");
-                        };
-                        let (array, tags) = builder.freeze_owned()?;
-                        batch.columns.push(array);
-                        batch.source_tags.push(tags);
-                    }
-                    self.ns_frozen.push(PrimitiveBatch {
-                        batch: RecordBatch::try_new(Arc::clone(&self.ns_schema), batch.columns)?,
-                        source_tags: batch.source_tags,
-                        _column_credit: Some(batch.credit),
-                    });
-                }
-                for dictionary in &mut self.dicts {
-                    dictionary.freeze_managed()?;
-                }
-                self.frozen_lens.push(self.active_rows);
-                self.frozen_rows += self.active_rows;
-                self.active_rows = 0;
-            }
-        }
-        for (column, array) in batch.columns().iter().enumerate() {
-            let bounds = if let ColSource::Dict(index) = self.sources[column] {
-                let strings = array
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .context("managed string stats type")?;
-                datafusion::arrow::compute::min_string(strings)
-                    .zip(datafusion::arrow::compute::max_string(strings))
-                    .map(|(min, max)| {
-                        (
-                            ColumnStatValue::SharedBytes(self.dicts[index].managed_value_view(min)),
-                            ColumnStatValue::SharedBytes(self.dicts[index].managed_value_view(max)),
-                        )
-                    })
-            } else {
-                array_min_max(array.as_ref())
-            };
-            if let Some((min, max)) = bounds {
-                merge_column_stats(
-                    &mut self.stats,
-                    self.output_schema.field(column).name(),
-                    min,
-                    max,
-                );
-            }
-        }
-        self.captured = None;
-        self.pending_capture = None;
-        Ok(())
-    }
-
-    fn managed_capture(
-        &mut self,
-        schema: &SchemaRef,
-        bitmap: Option<&RoaringBitmap>,
-    ) -> Result<CapturedInput> {
-        if let Some(captured) = &self.captured {
-            return Ok(captured.clone());
-        }
-        let rows = self.total_rows();
-        let live_rows = bitmap.map_or(rows, |bitmap| {
-            usize::try_from(bitmap.len()).expect("bitmap rows fit usize")
-        });
-        if live_rows == 0 {
-            let captured = CapturedInput(Arc::new(CapturedBacking {
-                batches: Vec::new(),
-                tags: Vec::new(),
-                _directory: None,
-            }));
-            self.captured = Some(captured.clone());
-            return Ok(captured);
-        }
-        if self.pending_capture.is_none() {
-            self.prepare_capture(
-                schema,
-                &CapturePlan {
-                    rows,
-                    live_rows,
-                    bitmap,
-                },
-            )?;
-        }
-        let pending = self
-            .pending_capture
-            .as_mut()
-            .context("prepared capture missing")?;
-        pending.directory.set_class(AllocationClass::FrozenInput);
-        while pending.arrays.len() < pending.columns.len() {
-            let index = pending.arrays.len();
-            #[cfg(test)]
-            capture_test_failure(CaptureFailure::Build)?;
-            // Keep each frozen owner in the admitted preparation directory until
-            // all fallible Arrow/batch construction succeeds. A failed build is
-            // retried from the same owners without another admission.
-            let array = pending.columns[index]
-                .build(schema.field(index).data_type().clone(), pending.live_rows)?;
-            pending.arrays.push(array);
-        }
-        if pending.tags.is_empty() {
-            for column in &pending.columns {
-                column.collect_tags(&mut pending.tags);
-            }
-        }
-
-        // Clone column Arcs into the preallocated final directory only after
-        // validation. The temporary validation batch owns query/flush metadata.
-        let options =
-            datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(live_rows));
-        RecordBatch::try_new_with_options(Arc::clone(schema), pending.arrays.clone(), &options)?;
-        let pending = self
-            .pending_capture
-            .take()
-            .context("prepared capture missing")?;
-        let PendingCapture {
-            columns,
-            tags,
-            arrays,
-            mut batches,
-            mut directory,
-            remainder,
-            ..
-        } = pending;
-        let batch = RecordBatch::try_new_with_options(Arc::clone(schema), arrays, &options)
-            .expect("identical capture arrays and schema validated");
-        batches.push(batch);
-        let preparation_bytes = (columns.capacity()
-            + columns.iter().filter(|c| c.child.is_some()).count())
-            * std::mem::size_of::<CaptureColumn>();
-        drop(columns);
-        drop(directory.split(preparation_bytes)?);
-        let captured = CapturedInput(Arc::new(CapturedBacking {
-            batches,
-            tags,
-            _directory: Some(directory),
-        }));
-        self.capture_credit = Some(remainder);
-        self.captured = Some(captured.clone());
-        Ok(captured)
-    }
-
-    fn prepare_capture(&mut self, schema: &SchemaRef, plan: &CapturePlan<'_>) -> Result<()> {
-        // Allocate bounded metadata before taking credit: allocator failure here
-        // leaves the entire progress reservation in the source.
-        let mut columns = Vec::new();
-        columns.try_reserve_exact(self.sources.len())?;
-        let mut arrays = Vec::new();
-        arrays.try_reserve_exact(self.sources.len())?;
-        let mut tags = Vec::new();
-        tags.try_reserve_exact(self.capture_tag_count())?;
-        let mut batches = Vec::new();
-        batches.try_reserve_exact(1)?;
-        let mut credit = self
-            .capture_credit
-            .take()
-            .context("capture credit missing")?;
-        let list_count = schema
-            .fields()
-            .iter()
-            .filter(|field| matches!(field.data_type(), DataType::List(_)))
-            .count();
-        let directory_bytes = list_count * std::mem::size_of::<CaptureColumn>()
-            + std::mem::size_of::<RecordBatch>()
-            + self.sources.len()
-                * (std::mem::size_of::<ArrayRef>() + std::mem::size_of::<CaptureColumn>())
-            + self.capture_tag_count() * std::mem::size_of::<AllocationTag>();
-        let mut directory = match credit.split(directory_bytes) {
-            Ok(directory) => directory,
-            Err(error) => {
-                self.capture_credit = Some(credit);
-                return Err(error.into());
-            }
-        };
-        let prepared = (|| -> Result<()> {
-            for (index, source) in self.sources.iter().enumerate() {
-                columns.push(CaptureColumn::default());
-                let column = columns.last_mut().expect("capture descriptor prepared");
-                let datatype = schema.field(index).data_type();
-                if let DataType::List(_) = datatype {
-                    let ColSource::Primitive(list_index) = *source else {
-                        bail!("List source is not native")
-                    };
-                    let size = self.expanded_lists[list_index];
-                    column.nulls =
-                        Some(Self::allocate_capture(&mut credit, plan.rows.div_ceil(8))?);
-                    column.offsets =
-                        Some(Self::allocate_capture(&mut credit, (plan.rows + 1) * 4)?);
-                    column.child = Some(Box::default());
-                    let child = column
-                        .child
-                        .as_mut()
-                        .context("List child descriptor missing")?;
-                    child.values = Some(Self::allocate_capture(&mut credit, size.bytes)?);
-                    child.nulls = Some(Self::allocate_capture(
-                        &mut credit,
-                        size.children.div_ceil(8),
-                    )?);
-                    child.offsets = Some(Self::allocate_capture(
-                        &mut credit,
-                        (size.children + 1) * 4,
-                    )?);
-                    self.fill_capture_list(list_index, plan, column)?;
-                    continue;
-                }
-                let value_bytes = match *source {
-                    ColSource::Dict(index) => self.expanded_strings[index],
-                    ColSource::Primitive(_) => scalar_value_bytes(datatype, plan.rows)?,
-                };
-                column.values = Some(Self::allocate_capture(&mut credit, value_bytes)?);
-                column.nulls = Some(Self::allocate_capture(&mut credit, plan.rows.div_ceil(8))?);
-                if matches!(source, ColSource::Dict(_)) {
-                    column.offsets =
-                        Some(Self::allocate_capture(&mut credit, (plan.rows + 1) * 4)?);
-                }
-                self.fill_capture_column(index, source, datatype, plan, column)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = prepared {
-            for column in columns {
-                column.recover(&mut credit)?;
-            }
-            credit.merge(&mut directory)?;
-            self.capture_credit = Some(credit);
-            return Err(error);
-        }
-        self.pending_capture = Some(PendingCapture {
-            columns,
-            tags,
-            arrays,
-            batches,
-            directory,
-            remainder: credit,
-            live_rows: plan.live_rows,
-        });
-        Ok(())
-    }
-
-    fn allocate_capture(credit: &mut Reservation, bytes: usize) -> Result<OwnedMutableBytes> {
-        let capacity = crate::memory_budget::mutable_backing_capacity(bytes)
-            .context("capture backing overflow")?;
-        #[cfg(test)]
-        capture_test_failure(CaptureFailure::Allocate)?;
-        match credit.split(capacity)?.try_into_mutable_backing() {
-            Ok(backing) => Ok(backing),
-            Err((mut reservation, error)) => {
-                credit.merge(&mut reservation)?;
-                Err(error.into())
-            }
-        }
-    }
-
-    fn fill_capture_list(
-        &self,
-        index: usize,
-        plan: &CapturePlan<'_>,
-        column: &mut CaptureColumn,
-    ) -> Result<()> {
-        use super::managed_backing::bitmap_set;
-        let child = column
-            .child
-            .as_mut()
-            .context("List capture child missing")?;
-        let mut target = 0;
-        let mut children = 0;
-        let mut bytes = 0;
-        let mut chunk = 0;
-        let mut base = 0;
-        for row in 0..plan.rows {
-            if plan.bitmap.is_some_and(|bitmap| {
-                !bitmap.contains(u32::try_from(row).expect("row count validated"))
-            }) {
-                continue;
-            }
-            while chunk < self.frozen_lens.len() && row >= base + self.frozen_lens[chunk] {
-                base += self.frozen_lens[chunk];
-                chunk += 1;
-            }
-            let mut visit = |value: Option<&str>| -> Result<()> {
-                bitmap_set(
-                    child.nulls.as_mut().context("child null backing missing")?,
-                    children,
-                    value.is_some(),
-                );
-                if let Some(value) = value {
-                    let end = bytes + value.len();
-                    child
-                        .values
-                        .as_mut()
-                        .context("child values missing")?
-                        .as_mut_slice()[bytes..end]
-                        .copy_from_slice(value.as_bytes());
-                    bytes = end;
-                }
-                children += 1;
-                child
-                    .offsets
-                    .as_mut()
-                    .context("child offsets missing")?
-                    .as_mut_slice()[children * 4..(children + 1) * 4]
-                    .copy_from_slice(&i32::try_from(bytes)?.to_ne_bytes());
-                Ok(())
-            };
-            let valid = if chunk < self.frozen_lens.len() {
-                let array = self.ns_frozen[chunk]
-                    .column(index)
-                    .as_any()
-                    .downcast_ref::<datafusion::arrow::array::ListArray>()
-                    .context("expected frozen List")?;
-                let local = row - base;
-                if array.is_valid(local) {
-                    let strings = array
-                        .values()
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .context("expected Utf8 child")?;
-                    for c in usize::try_from(array.value_offsets()[local])?
-                        ..usize::try_from(array.value_offsets()[local + 1])?
-                    {
-                        visit(strings.is_valid(c).then(|| strings.value(c)))?;
-                    }
-                }
-                array.is_valid(local)
-            } else {
-                let PrimitiveBuilder::Managed(builder) = &self.ns_builders[index] else {
-                    bail!("expected managed List")
-                };
-                builder.visit_list_row(row - self.frozen_rows, &mut visit)?
-            };
-            bitmap_set(
-                column.nulls.as_mut().context("List null backing missing")?,
-                target,
-                valid,
-            );
-            target += 1;
-            column
-                .offsets
-                .as_mut()
-                .context("List offsets missing")?
-                .as_mut_slice()[target * 4..(target + 1) * 4]
-                .copy_from_slice(&i32::try_from(children)?.to_ne_bytes());
-        }
-        column.child_len = children;
-        Ok(())
-    }
-
-    fn fill_capture_column(
-        &self,
-        _column: usize,
-        source: &ColSource,
-        datatype: &DataType,
-        plan: &CapturePlan<'_>,
-        column: &mut CaptureColumn,
-    ) -> Result<()> {
-        use super::managed_backing::bitmap_set;
-        let values = column.values.as_mut().context("capture values missing")?;
-        let nulls = column.nulls.as_mut().context("capture nulls missing")?;
-        let mut target = 0;
-        let mut string_offset = 0;
-        let mut cursor = (0, 0);
-        for row in 0..plan.rows {
-            if plan.bitmap.is_some_and(|bitmap| {
-                !bitmap.contains(u32::try_from(row).expect("row count validated"))
-            }) {
-                continue;
-            }
-            match *source {
-                ColSource::Dict(index) => {
-                    let value = self.dicts[index].managed_value_at(row);
-                    bitmap_set(nulls, target, value.is_some());
-                    if let Some(value) = value {
-                        let end = string_offset + value.len();
-                        values.as_mut_slice()[string_offset..end].copy_from_slice(value.as_bytes());
-                        string_offset = end;
-                    }
-                    column
-                        .offsets
-                        .as_mut()
-                        .context("capture offsets missing")?
-                        .as_mut_slice()[(target + 1) * 4..(target + 2) * 4]
-                        .copy_from_slice(
-                            &i32::try_from(string_offset)
-                                .context("capture Utf8 offset overflow")?
-                                .to_ne_bytes(),
-                        );
-                }
-                ColSource::Primitive(index) => self.write_capture_primitive(
-                    index,
-                    (row, target),
-                    datatype,
-                    values,
-                    nulls,
-                    &mut cursor,
-                ),
-            }
-            target += 1;
-        }
-        Ok(())
-    }
-
-    fn write_capture_primitive(
-        &self,
-        index: usize,
-        position: (usize, usize),
-        datatype: &DataType,
-        values: &mut crate::memory_budget::OwnedMutableBytes,
-        nulls: &mut crate::memory_budget::OwnedMutableBytes,
-        cursor: &mut (usize, usize),
-    ) {
-        use super::managed_backing::bitmap_set;
-        let (row, target) = position;
-        let (chunk, offset) = cursor;
-        while *chunk < self.frozen_lens.len() && row >= *offset + self.frozen_lens[*chunk] {
-            *offset += self.frozen_lens[*chunk];
-            *chunk += 1;
-        }
-        if *chunk < self.frozen_lens.len() {
-            let array = self.ns_frozen[*chunk].column(index);
-            let local = row - *offset;
-            let valid = array.is_valid(local);
-            bitmap_set(nulls, target, valid);
-            let data = array.to_data();
-            if let Some(width) = datatype.primitive_width() {
-                if valid {
-                    let local = data.offset() + local;
-                    values.as_mut_slice()[target * width..(target + 1) * width].copy_from_slice(
-                        &data.buffers()[0].as_slice()[local * width..(local + 1) * width],
-                    );
-                }
-            } else {
-                let value = data.buffers()[0].as_slice()[local / 8] & (1 << (local % 8)) != 0;
-                bitmap_set(values, target, valid && value);
-            }
-            return;
-        }
-        let PrimitiveBuilder::Managed(builder) = &self.ns_builders[index] else {
-            unreachable!("managed source builder")
-        };
-        builder.write_value(row - self.frozen_rows, target, values, nulls);
     }
 
     const fn total_rows(&self) -> usize {
@@ -1643,10 +662,7 @@ impl SegmentBuffer {
             let array = batch.column(col_idx).as_ref();
             match *source {
                 ColSource::Primitive(ns_idx) => {
-                    let PrimitiveBuilder::Arrow(builder) = &mut self.ns_builders[ns_idx] else {
-                        bail!("managed append requires preparation")
-                    };
-                    append_array_to_builder(builder.as_mut(), array)?;
+                    append_array_to_builder(self.ns_builders[ns_idx].builder.as_mut(), array)?;
                 }
                 ColSource::Dict(d) => {
                     let strings = array
@@ -1674,9 +690,6 @@ impl SegmentBuffer {
     /// dict columns freeze their `active_keys` into `Arc<Int32Array>` chunks so
     /// subsequent reads are zero-copy `Arc::clone`s.
     fn maybe_freeze_active(&mut self) -> Result<()> {
-        if self.budget.is_some() {
-            return Ok(());
-        }
         if self.active_rows < BUILDER_FLUSH_THRESHOLD {
             return Ok(());
         }
@@ -1685,14 +698,10 @@ impl SegmentBuffer {
                 .ns_builders
                 .iter_mut()
                 .map(PrimitiveBuilder::freeze)
-                .collect::<Result<Vec<_>>>()?;
+                .collect();
             let batch = RecordBatch::try_new(Arc::clone(&self.ns_schema), arrays)
                 .context("failed to freeze non-string columns")?;
-            self.ns_frozen.push(PrimitiveBatch {
-                batch,
-                source_tags: Vec::new(),
-                _column_credit: None,
-            });
+            self.ns_frozen.push(PrimitiveBatch { batch });
         }
         for d in &mut self.dicts {
             d.freeze_active();
@@ -1743,8 +752,8 @@ impl SegmentBuffer {
         let dict_values: Vec<ArrayRef> = self
             .dicts
             .iter()
-            .map(DictColumn::try_values_array)
-            .collect::<Result<Vec<_>>>()?;
+            .map(DictColumn::values_array_ref)
+            .collect::<Vec<_>>();
 
         let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
         let mut offset = 0usize;
@@ -1763,7 +772,7 @@ impl SegmentBuffer {
                 .ns_builders
                 .iter()
                 .map(PrimitiveBuilder::snapshot)
-                .collect::<Result<Vec<_>>>()?;
+                .collect();
             out.push(self.assemble(&ns_cols, offset, self.active_rows, &dict_values)?);
         }
         Ok(out)
@@ -1779,8 +788,8 @@ impl SegmentBuffer {
         let dict_values: Vec<ArrayRef> = self
             .dicts
             .iter()
-            .map(DictColumn::try_values_array)
-            .collect::<Result<Vec<_>>>()?;
+            .map(DictColumn::values_array_ref)
+            .collect::<Vec<_>>();
         let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
         let mut offset = 0usize;
         for (index, &len) in self.frozen_lens.iter().enumerate() {
@@ -1808,7 +817,7 @@ impl SegmentBuffer {
                     .ns_builders
                     .iter()
                     .map(PrimitiveBuilder::snapshot)
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect();
                 if let Some(batch) = self.assemble_live_window(
                     &ns_cols,
                     offset,
@@ -1886,13 +895,13 @@ impl SegmentBuffer {
                 AggColEmit::DictAsUtf8(d) | AggColEmit::DictEncodedUtf8(d) => {
                     utf8_values
                         .entry(d)
-                        .or_insert(self.dicts[d].try_values_array()?);
+                        .or_insert_with(|| self.dicts[d].values_array_ref());
                 }
                 AggColEmit::DictAsInt32(d) => {
                     let col_name = out_schema.field(col_pos).name().clone();
                     values_map
                         .entry(col_name)
-                        .or_insert(self.dicts[d].try_values_array()?);
+                        .or_insert_with(|| self.dicts[d].values_array_ref());
                 }
                 AggColEmit::Primitive(_) => {}
             }
@@ -1906,7 +915,7 @@ impl SegmentBuffer {
             self.ns_builders
                 .iter()
                 .map(PrimitiveBuilder::snapshot)
-                .collect::<Result<Vec<_>>>()?
+                .collect()
         } else {
             Vec::new()
         };
@@ -1966,7 +975,7 @@ impl SegmentBuffer {
                     cols.push(Arc::clone(&ns_cols[ns_idx]));
                 }
                 AggColEmit::DictAsInt32(d) => {
-                    cols.push(self.dicts[d].try_keys_slice(start, len)?);
+                    cols.push(self.dicts[d].keys_slice_result(start, len));
                 }
                 AggColEmit::DictAsUtf8(d) => {
                     let values = utf8_values
@@ -2010,8 +1019,8 @@ impl SegmentBuffer {
         let dict_values: Vec<ArrayRef> = self
             .dicts
             .iter()
-            .map(DictColumn::try_values_array)
-            .collect::<Result<Vec<_>>>()?;
+            .map(DictColumn::values_array_ref)
+            .collect::<Vec<_>>();
         let mut offset = 0usize;
         for (i, &len) in self.frozen_lens.iter().enumerate() {
             if doc_id < offset + len {
@@ -2034,8 +1043,8 @@ impl SegmentBuffer {
         let ns_cols: Vec<ArrayRef> = self
             .ns_builders
             .iter()
-            .map(|b| b.snapshot().map(|array| array.slice(local, 1)))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|b| b.snapshot().slice(local, 1))
+            .collect();
         self.assemble(&ns_cols, doc_id, 1, &dict_values).map(Some)
     }
 
@@ -2050,24 +1059,11 @@ impl SegmentBuffer {
         for d in &mut self.dicts {
             d.clear();
         }
-        self.capture_credit = None;
-        self.captured = None;
-        self.pending_capture = None;
-        self.expanded_strings.fill(0);
-        self.expanded_lists.fill(ListSize::default());
-        if self.budget.is_some() {
-            for builder in &mut self.ns_builders {
-                if let PrimitiveBuilder::Managed(builder) = builder {
-                    builder.reset();
-                }
-            }
-            return Ok(());
-        }
         self.ns_builders = self
             .ns_schema
             .fields()
             .iter()
-            .map(|f| make_builder(f.data_type()).map(PrimitiveBuilder::Arrow))
+            .map(|f| make_builder(f.data_type()).map(PrimitiveBuilder::new))
             .collect::<Result<Vec<_>>>()?;
         Ok(())
     }
@@ -2083,12 +1079,7 @@ impl SegmentBuffer {
         let active: u64 = self
             .ns_builders
             .iter()
-            .map(|b| match b {
-                PrimitiveBuilder::Arrow(builder) => {
-                    builder.finish_cloned().get_array_memory_size() as u64
-                }
-                PrimitiveBuilder::Managed(builder) => builder.memory_bytes() as u64,
-            })
+            .map(|b| b.builder.finish_cloned().get_array_memory_size() as u64)
             .sum();
         let dicts: u64 = self.dicts.iter().map(|d| d.memory_bytes() as u64).sum();
         frozen + active + dicts
@@ -2109,15 +1100,7 @@ const MAX_AGG_SNAPSHOT_SHAPES: usize = 8;
 /// emit-plan shape, plus the dict-values map for Int32-emitted columns.
 struct AggSnapshot {
     batches: CapturedInput,
-    values_map: Directory<(String, ArrayRef)>,
-    value_tags: Directory<AllocationTag>,
-}
-impl Drop for AggSnapshot {
-    fn drop(&mut self) {
-        for tag in &self.value_tags {
-            tag.retire();
-        }
-    }
+    values_map: Vec<(String, ArrayRef)>,
 }
 
 /// Cached snapshots tied to a specific segment generation.
@@ -2138,72 +1121,33 @@ struct SnapshotCache {
     full: Option<CapturedInput>,
     /// Insertion-ordered shape → snapshot pairs; linear scan is faster than
     /// hashing at this size (≤ `MAX_AGG_SNAPSHOT_SHAPES` entries).
-    agg: Directory<(Directory<AggColEmit>, Arc<AggSnapshot>)>,
-    budget: Option<Budget>,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Refuse the next snapshot-cache baseline reservation once.
-    static REFUSE_SNAPSHOT_CACHE_RESERVATION: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// Refuse the next snapshot-cache baseline reservation (test-only).
-#[cfg(test)]
-fn refuse_next_snapshot_cache_reservation() {
-    REFUSE_SNAPSHOT_CACHE_RESERVATION.with(|refuse| refuse.set(true));
+    agg: Vec<(Vec<AggColEmit>, Arc<AggSnapshot>)>,
 }
 
 impl SnapshotCache {
-    fn new(generation: u64) -> Self {
+    const fn new(generation: u64) -> Self {
         Self {
             generation,
             full: None,
-            agg: Directory::unmanaged(0),
-            budget: None,
+            agg: Vec::new(),
         }
-    }
-
-    fn new_managed(generation: u64, budget: Budget) -> Result<Self> {
-        #[cfg(test)]
-        if REFUSE_SNAPSHOT_CACHE_RESERVATION.with(|refuse| refuse.replace(false)) {
-            anyhow::bail!("injected snapshot cache reservation refusal");
-        }
-        let budget = budget.with_class(AllocationClass::SnapshotCache);
-        let mut cache = Self::new(generation);
-        cache
-            .agg
-            .install_growth(cache.agg.prepare_growth(&budget, MAX_AGG_SNAPSHOT_SHAPES)?);
-        cache.budget = Some(budget);
-        Ok(cache)
     }
 
     /// Insert (or replace) the snapshot for one emit-plan shape, evicting the
     /// oldest-inserted shape when at capacity.
-    fn insert_agg(&mut self, key: Vec<AggColEmit>, snapshot: Arc<AggSnapshot>) -> Result<()> {
+    fn insert_agg(&mut self, key: Vec<AggColEmit>, snapshot: Arc<AggSnapshot>) {
         if let Some(slot) = self
             .agg
-            .as_mut_slice()
             .iter_mut()
             .find(|(k, _)| k.as_slice() == key.as_slice())
         {
             slot.1 = snapshot;
-            return Ok(());
+            return;
         }
         if self.agg.len() >= MAX_AGG_SNAPSHOT_SHAPES {
             self.agg.remove(0);
         }
-        let mut retained_key =
-            Directory::unmanaged(if self.budget.is_none() { key.len() } else { 0 });
-        if let Some(budget) = &self.budget {
-            retained_key.install_growth(retained_key.prepare_growth(budget, key.len())?);
-        }
-        for emit in key {
-            retained_key.push(emit);
-        }
-        self.agg.push((retained_key, snapshot));
-        Ok(())
+        self.agg.push((key, snapshot));
     }
 
     /// Look up the cached snapshot for one emit-plan shape.
@@ -2238,11 +1182,6 @@ pub struct MutableSegment {
     query_ctx: std::sync::OnceLock<SessionContext>,
     snapshot_generation: AtomicU64,
     snapshot_cache: RwLock<Option<SnapshotCache>>,
-    /// Budget for a successor created by a seal. Its managed baseline
-    /// (descriptor, stats and snapshot cache) is charged on its first append
-    /// through the ordinary append reservation, so a seal never reserves
-    /// memory while the sealed segment still holds its data.
-    deferred_budget: Mutex<Option<Budget>>,
     /// Counts from-scratch builds of aggregation-shaped snapshots (fan-out
     /// query path). Always compiled: it is one relaxed atomic increment per
     /// segment query, and integration tests use it to assert the cache path.
@@ -2265,308 +1204,46 @@ impl std::fmt::Debug for MutableSegment {
 }
 
 impl MutableSegment {
-    pub fn new_managed(
-        schema: SchemaRef,
-        partition: i32,
-        start_offset: i64,
-        budget: Budget,
-        upsert: bool,
-    ) -> Result<Self> {
-        let cache = SnapshotCache::new_managed(0, budget.clone())?;
-        let buffer = SegmentBuffer::new_managed(&schema, budget)?;
-        let mut segment = Self::new(schema, partition, start_offset);
-        segment.buffer = RwLock::new(buffer);
-        segment.snapshot_cache = RwLock::new(Some(cache));
-        if upsert {
-            segment.valid_doc_ids = Some(RwLock::new(Arc::new(RoaringBitmap::new())));
-        }
-        Ok(segment)
-    }
-    pub(crate) fn required_append_peak(&self, batch: &RecordBatch) -> Result<usize> {
-        let buffer = self
-            .buffer
-            .read()
-            .map_err(|e| anyhow::anyhow!("sizing buffer poisoned: {e}"))?;
-        let mut bytes = 0_usize;
-        let mut expanded = vec![0; buffer.dicts.len()];
-        let mut lists = vec![ListSize::default(); buffer.ns_builders.len()];
-        for (column, source) in buffer.sources.iter().enumerate() {
-            let required = match *source {
-                ColSource::Primitive(index) => {
-                    let array = batch.column(column);
-                    if matches!(array.data_type(), DataType::List(_)) {
-                        lists[index] = ListSize::input(array.as_ref())?;
-                        super::managed_list::ManagedList::empty_required(array.as_ref())?
-                    } else {
-                        Primitive::empty_required(array.data_type(), batch.num_rows())?
-                    }
-                }
-                ColSource::Dict(index) => {
-                    // Sized from the input as it arrives; `Utf8View` is read
-                    // in place, never cast just to be measured.
-                    let (expanded_bytes, required) = if batch.column(column).data_type()
-                        == &DataType::Utf8View
-                    {
-                        let array = batch
-                            .column(column)
-                            .as_any()
-                            .downcast_ref::<StringViewArray>()
-                            .context("expected Utf8View input")?;
-                        (
-                            expanded_string_bytes(array.iter())?,
-                            super::managed_dictionary::ManagedDictionary::empty_required(&array)?,
-                        )
-                    } else {
-                        let array = batch
-                            .column(column)
-                            .as_any()
-                            .downcast_ref::<StringArray>()
-                            .context("expected Utf8 input")?;
-                        (
-                            expanded_string_bytes(array.iter())?,
-                            super::managed_dictionary::ManagedDictionary::empty_required(&array)?,
-                        )
-                    };
-                    expanded[index] = expanded_bytes;
-                    required
-                }
-            };
-            bytes = bytes
-                .checked_add(required)
-                .context("append peak overflow")?;
-        }
-        let completed = batch.num_rows() / CHUNK_ROWS;
-        if completed > 0 {
-            let count = completed
-                .checked_next_power_of_two()
-                .context("source directory overflow")?;
-            let directory = std::mem::size_of::<usize>()
-                + if buffer.ns_builders.is_empty() {
-                    0
-                } else {
-                    std::mem::size_of::<PrimitiveBatch>()
-                };
-            bytes = bytes
-                .checked_add(
-                    count
-                        .checked_mul(directory)
-                        .context("source directory overflow")?,
-                )
-                .context("append peak overflow")?;
-            if !buffer.ns_builders.is_empty() {
-                bytes = bytes
-                    .checked_add(
-                        completed
-                            .checked_mul(buffer.ns_builders.len())
-                            .and_then(|count| primitive_column_directory_bytes(count).ok())
-                            .context("source column directory overflow")?,
-                    )
-                    .and_then(|bytes| {
-                        bytes.checked_add(
-                            count.checked_mul(std::mem::size_of::<PreparedPrimitiveBatch>())?,
-                        )
-                    })
-                    .context("append peak overflow")?;
-            }
-        }
-        bytes
-            .checked_add(buffer.expanded_capture_bytes(batch.num_rows(), &expanded, &lists)?)
-            .context("append capture peak overflow")
-    }
-    pub fn managed_baseline_bytes(schema: &SchemaRef) -> Result<usize> {
-        let fields = schema.fields().len();
-        let stats = if fields == 0 {
-            0
-        } else {
-            fields
-                .checked_next_power_of_two()
-                .and_then(|count| count.checked_mul(std::mem::size_of::<StatsEntry>()))
-                .context("managed stats directory overflow")?
-        };
-        SegmentBuffer::descriptor_bytes(schema)?
-            .checked_add(stats)
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    MAX_AGG_SNAPSHOT_SHAPES
-                        * std::mem::size_of::<(Directory<AggColEmit>, Arc<AggSnapshot>)>(),
-                )
-            })
-            .context("managed baseline directory overflow")
+    fn retain_snapshot_batches(batches: Vec<RecordBatch>) -> CapturedInput {
+        CapturedInput(Arc::new(CapturedBacking { batches }))
     }
 
-    pub fn minimum_managed_input_capture(schema: &SchemaRef) -> Result<usize> {
-        let columns = schema
-            .fields()
-            .iter()
-            .map(|field| match field.data_type() {
-                DataType::Utf8 => Ok(Arc::new(StringArray::from(vec![Some("")])) as ArrayRef),
-                DataType::Utf8View => Ok(Arc::new(datafusion::arrow::array::StringViewArray::from(
-                    vec![Some("")],
-                )) as ArrayRef),
-                // A zero of the column's own type (Boolean: false).
-                scalar if is_scalar_column_type(scalar) => {
-                    datafusion::arrow::compute::cast(&Int64Array::from(vec![Some(0)]), scalar)
-                        .map_err(Into::into)
-                }
-                DataType::List(field) if field.data_type() == &DataType::Utf8 => {
-                    let child = Arc::new(StringArray::from(Vec::<Option<&str>>::new())) as ArrayRef;
-                    let array = datafusion::arrow::array::ListArray::try_new(
-                        field.clone(),
-                        datafusion::arrow::buffer::OffsetBuffer::new(vec![0_i32, 0].into()),
-                        child,
-                        None,
-                    )?;
-                    Ok(Arc::new(array) as ArrayRef)
-                }
-                other => bail!("unsupported managed input type {other}"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let batch = RecordBatch::try_new(Arc::clone(schema), columns)?;
-        let segment = Self::new(Arc::clone(schema), 0, 0);
-        segment.required_append_peak(&batch)
-    }
-    pub(crate) fn ingestion_budget(&self) -> Result<Option<Budget>> {
-        self.managed_budget()
-    }
-    fn retain_snapshot_batches(&self, batches: Vec<RecordBatch>) -> Result<CapturedInput> {
-        let Some(budget) = self.managed_budget()? else {
-            return Ok(CapturedInput(Arc::new(CapturedBacking {
-                batches,
-                tags: Vec::new(),
-                _directory: None,
-            })));
-        };
-        let budget = budget.with_class(AllocationClass::SnapshotCache);
-        let directory_bytes = batches.iter().try_fold(
-            batches
-                .len()
-                .checked_mul(std::mem::size_of::<RecordBatch>())
-                .context("snapshot directory overflow")?,
-            |bytes, batch| {
-                bytes
-                    .checked_add(
-                        batch
-                            .num_columns()
-                            .checked_mul(std::mem::size_of::<ArrayRef>())
-                            .context("snapshot column directory overflow")?,
-                    )
-                    .context("snapshot directory overflow")
-            },
-        )?;
-        let tag_count = batches.iter().try_fold(0_usize, |count, batch| {
-            batch.columns().iter().try_fold(count, |count, array| {
-                count
-                    .checked_add(array_tag_count(array.as_ref())?)
-                    .context("snapshot owner directory overflow")
-            })
-        })?;
-        let directory_bytes = directory_bytes
-            .checked_add(
-                tag_count
-                    .checked_mul(std::mem::size_of::<AllocationTag>())
-                    .context("snapshot owner directory overflow")?,
-            )
-            .context("snapshot directory overflow")?;
-        let directory = budget.try_reserve(directory_bytes)?;
-        let mut tags = Vec::new();
-        tags.try_reserve_exact(tag_count)?;
-        let mut copied = Vec::new();
-        copied.try_reserve_exact(batches.len())?;
-        for batch in batches {
-            copied.push(copy_batch_tagged(&budget, &batch, &mut |tag| {
-                tags.push(tag);
-            })?);
-        }
-        Ok(CapturedInput(Arc::new(CapturedBacking {
-            batches: copied,
-            tags,
-            _directory: Some(directory),
-        })))
-    }
-    fn managed_budget(&self) -> Result<Option<Budget>> {
-        // Hold the deferred slot across the buffer read: a concurrent first
-        // append either materializes fully before this read (the buffer is
-        // managed) or waits until after it (the slot still holds the budget).
-        let deferred = self
-            .deferred_budget
-            .lock()
-            .map_err(|error| anyhow::anyhow!("deferred budget lock poisoned: {error}"))?;
-        let buffer_budget = self
-            .buffer
-            .read()
-            .map_err(|e| anyhow::anyhow!("mutable buffer poisoned: {e}"))?
-            .budget
-            .clone();
-        Ok(buffer_budget.or_else(|| deferred.clone()))
-    }
+    /// Undo the tail of an unpublished append.
+    ///
+    /// An Arrow builder cannot drop its tail in place, so the buffer is
+    /// rebuilt from the rows before `start`. This runs only on an admission
+    /// failure (a lock poison or an injected test failure), never on the
+    /// success path.
     pub(crate) fn rollback_append(&self, start: u32, previous_offset: i64) -> Result<()> {
         let rows = usize::try_from(start)?;
-        let mut buffer = self
+        let retained = {
+            let guard = self
+                .buffer
+                .read()
+                .map_err(|e| anyhow::anyhow!("rollback buffer poisoned: {e}"))?;
+            anyhow::ensure!(rows <= guard.total_rows(), "rollback row beyond source");
+            Self::truncate_batches(guard.raw_batches()?, rows)
+        };
+        let mut buffer = SegmentBuffer::new(&self.schema)?;
+        let mut retained_bytes = 0_u64;
+        for batch in &retained {
+            retained_bytes = retained_bytes
+                .checked_add(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| column.get_array_memory_size() as u64)
+                        .sum(),
+                )
+                .context("rollback byte count overflow")?;
+            let batch = cast_to_table_schema(batch, &self.schema)?;
+            buffer.append_batch(&batch)?;
+        }
+        buffer.maybe_freeze_active()?;
+        *self
             .buffer
             .write()
-            .map_err(|e| anyhow::anyhow!("rollback buffer poisoned: {e}"))?;
-        anyhow::ensure!(rows <= buffer.total_rows(), "rollback row beyond source");
-        if buffer.budget.is_none() {
-            if let Some(bitmap) = self.valid_doc_ids.as_ref() {
-                Arc::make_mut(
-                    &mut *bitmap
-                        .write()
-                        .map_err(|e| anyhow::anyhow!("rollback bitmap poisoned: {e}"))?,
-                )
-                .remove_range(start..);
-            } else {
-                bail!("append-only rollback requires managed source");
-            }
-        } else {
-            let mut kept = 0;
-            let mut chunks = 0;
-            for &len in &buffer.frozen_lens {
-                if kept + len > rows {
-                    break;
-                }
-                kept += len;
-                chunks += 1;
-            }
-            if kept < rows && chunks < buffer.frozen_lens.len() {
-                let remaining = rows - kept;
-                buffer.frozen_lens.truncate(chunks + 1);
-                *buffer
-                    .frozen_lens
-                    .last_mut()
-                    .context("rollback chunk missing")? = remaining;
-                if !buffer.ns_builders.is_empty() {
-                    buffer.ns_frozen.truncate(chunks + 1);
-                    let batch = buffer
-                        .ns_frozen
-                        .last_mut()
-                        .context("rollback primitive chunk missing")?;
-                    batch.batch = batch.slice(0, remaining);
-                }
-                buffer.frozen_rows = rows;
-                buffer.active_rows = 0;
-                for builder in &mut buffer.ns_builders {
-                    if let PrimitiveBuilder::Managed(builder) = builder {
-                        builder.reset();
-                    }
-                }
-            } else {
-                buffer.frozen_lens.truncate(chunks);
-                buffer.ns_frozen.truncate(chunks);
-                buffer.frozen_rows = kept;
-                buffer.active_rows = rows - kept;
-                for builder in &mut buffer.ns_builders {
-                    if let PrimitiveBuilder::Managed(builder) = builder {
-                        builder.truncate(rows - kept);
-                    }
-                }
-            }
-            for dictionary in &mut buffer.dicts {
-                dictionary.truncate_managed(rows);
-            }
-            buffer.captured = None;
-            buffer.pending_capture = None;
-        }
-        drop(buffer);
+            .map_err(|e| anyhow::anyhow!("rollback buffer poisoned: {e}"))? = buffer;
         if let Some(bitmap) = self.valid_doc_ids.as_ref() {
             Arc::make_mut(
                 &mut *bitmap
@@ -2576,6 +1253,8 @@ impl MutableSegment {
             .remove_range(start..);
         }
         self.num_rows.store(rows, Ordering::Relaxed);
+        self.estimated_bytes
+            .store(retained_bytes, Ordering::Relaxed);
         self.latest_offset.store(previous_offset, Ordering::Relaxed);
         self.snapshot_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -2624,7 +1303,6 @@ impl MutableSegment {
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
-            deferred_budget: Mutex::new(None),
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
@@ -2649,7 +1327,6 @@ impl MutableSegment {
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
-            deferred_budget: Mutex::new(None),
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
@@ -2667,97 +1344,22 @@ impl MutableSegment {
     ///
     /// A seal switches the live partition source to this segment and publishes a
     /// snapshot without the old one; readers holding an older snapshot keep the
-    /// old segment's `Arc` (and its rows) alive until they drop it. Managed
-    /// segments share their budget class with the successor.
+    /// old segment's `Arc` (and its rows) alive until they drop it.
     pub(crate) fn next_empty_successor(&self) -> Result<Arc<Self>> {
-        self.empty_successor(
+        Ok(self.empty_successor(
             self.latest_offset()
                 .checked_add(1)
                 .context("segment start offset overflow")?,
-        )
+        ))
     }
 
     /// A fresh, empty segment for the same partition at `start_offset`.
-    ///
-    /// A managed successor is created with its deferred budget: its baseline is
-    /// charged on the first append, not here, so a seal at a full budget still
-    /// retires the sealed rows.
-    ///
-    /// # Errors
-    /// A segment lock is poisoned.
-    pub(crate) fn empty_successor(&self, start_offset: i64) -> Result<Arc<Self>> {
-        let successor = match self.managed_budget()? {
-            Some(budget) => Self::new_deferred_managed(
-                Arc::clone(&self.schema),
-                self.partition,
-                start_offset,
-                budget,
-                self.is_upsert(),
-            )?,
-            None if self.is_upsert() => {
-                Self::new_with_upsert(Arc::clone(&self.schema), self.partition, start_offset)
-            }
-            None => Self::new(Arc::clone(&self.schema), self.partition, start_offset),
-        };
-        Ok(Arc::new(successor))
-    }
-
-    fn new_deferred_managed(
-        schema: SchemaRef,
-        partition: i32,
-        start_offset: i64,
-        budget: Budget,
-        upsert: bool,
-    ) -> Result<Self> {
-        let mut segment = if upsert {
-            Self::new_with_upsert(schema, partition, start_offset)
+    pub(crate) fn empty_successor(&self, start_offset: i64) -> Arc<Self> {
+        Arc::new(if self.is_upsert() {
+            Self::new_with_upsert(Arc::clone(&self.schema), self.partition, start_offset)
         } else {
-            Self::new(schema, partition, start_offset)
-        };
-        *segment
-            .deferred_budget
-            .get_mut()
-            .map_err(|error| anyhow::anyhow!("deferred budget lock poisoned: {error}"))? =
-            Some(budget);
-        Ok(segment)
-    }
-
-    /// Charge a seal successor's managed baseline on its first append.
-    ///
-    /// The reservation is the normal append reservation. A refusal is ordinary
-    /// append backpressure: the prepared append is dropped unchanged and the
-    /// budget stays with the successor for the retry. The deferred-budget lock
-    /// serializes concurrent preparations, which run before the table writer
-    /// lock.
-    fn materialize_deferred_managed(&self) -> Result<()> {
-        let mut deferred = self
-            .deferred_budget
-            .lock()
-            .map_err(|error| anyhow::anyhow!("deferred budget lock poisoned: {error}"))?;
-        let Some(budget) = deferred.as_ref() else {
-            return Ok(());
-        };
-        anyhow::ensure!(
-            self.num_rows.load(Ordering::Relaxed) == 0,
-            "deferred managed successor received rows before its baseline"
-        );
-        // Reserve both parts into locals before installing either: if the
-        // cache reservation is refused, dropping the local buffer returns its
-        // reservation and the retry starts from the same one-baseline state.
-        let buffer = SegmentBuffer::new_managed(&self.schema, budget.clone())?;
-        let cache = SnapshotCache::new_managed(0, budget.clone())?;
-        *self
-            .buffer
-            .write()
-            .map_err(|error| anyhow::anyhow!("mutable buffer lock poisoned: {error}"))? = buffer;
-        *self
-            .snapshot_cache
-            .write()
-            .map_err(|error| anyhow::anyhow!("snapshot cache lock poisoned: {error}"))? =
-            Some(cache);
-        *deferred = None;
-        drop(deferred);
-        Ok(())
+            Self::new(Arc::clone(&self.schema), self.partition, start_offset)
+        })
     }
 
     /// The current validity bitmap, shared rather than copied.
@@ -2791,34 +1393,15 @@ impl MutableSegment {
         self.append_prepared(prepared)
     }
     pub(crate) fn prepare_append(&self, batch: RecordBatch, offset: i64) -> Result<PreparedAppend> {
-        self.materialize_deferred_managed()?;
         anyhow::ensure!(
             batch.schema().fields() == self.schema.fields(),
             "append schema mismatch"
         );
         let batch = normalize_string_views(batch)?;
-        let buffer = self
-            .buffer
-            .read()
-            .map_err(|e| anyhow::anyhow!("prepare lock poisoned: {e}"))?;
-        let managed = buffer
-            .budget
-            .as_ref()
-            .map(|_| buffer.prepare_managed_append(&batch))
-            .transpose()?;
-        drop(buffer);
-        Ok(PreparedAppend {
-            batch,
-            offset,
-            managed,
-        })
+        Ok(PreparedAppend { batch, offset })
     }
     pub(crate) fn append_prepared(&self, prepared: PreparedAppend) -> Result<u32> {
-        let PreparedAppend {
-            batch,
-            offset,
-            managed,
-        } = prepared;
+        let PreparedAppend { batch, offset } = prepared;
         let row_count = batch.num_rows();
 
         // Estimate byte size of the batch from Arrow column memory sizes.
@@ -2837,11 +1420,7 @@ impl MutableSegment {
             let start = u32::try_from(self.num_rows.load(Ordering::Relaxed))
                 .context("row index overflow")?;
 
-            if let Some(prepared) = managed {
-                guard.append_managed(&batch, prepared)?;
-            } else {
-                guard.append_batch(&batch)?;
-            }
+            guard.append_batch(&batch)?;
             self.num_rows.fetch_add(row_count, Ordering::Relaxed);
             self.estimated_bytes
                 .fetch_add(batch_bytes, Ordering::Relaxed);
@@ -3047,7 +1626,7 @@ impl MutableSegment {
         let full_batches = self.cast_full_schema(filtered_batches)?;
 
         if at_live_edge {
-            let arc_batches = self.retain_snapshot_batches(full_batches)?;
+            let arc_batches = Self::retain_snapshot_batches(full_batches);
             // Store with the generation read BEFORE the build — a concurrent
             // mutation during build makes this entry immediately stale, and the
             // next caller will correctly miss and rebuild.
@@ -3194,29 +1773,6 @@ impl MutableSegment {
     /// Lock ordering: buffer before `valid_doc_ids`.
     #[allow(clippy::significant_drop_tightening)]
     pub fn freeze_capture(&self) -> Result<(CapturedInput, i64)> {
-        {
-            let mut buffer = self
-                .buffer
-                .write()
-                .map_err(|e| anyhow::anyhow!("capture lock poisoned: {e}"))?;
-            if buffer.budget.is_some() {
-                let bitmap = self
-                    .valid_doc_ids
-                    .as_ref()
-                    .map(|bitmap| {
-                        bitmap
-                            .read()
-                            .map_err(|e| anyhow::anyhow!("capture bitmap poisoned: {e}"))
-                    })
-                    .transpose()?;
-                let offset = self.latest_offset.load(Ordering::Relaxed);
-                let captured =
-                    buffer.managed_capture(&self.schema, bitmap.as_ref().map(|guard| &***guard))?;
-                drop(bitmap);
-                drop(buffer);
-                return Ok((captured, offset));
-            }
-        }
         let (frozen, offset, bitmap_snapshot) = {
             let guard = self
                 .buffer
@@ -3261,8 +1817,6 @@ impl MutableSegment {
         Ok((
             CapturedInput(Arc::new(CapturedBacking {
                 batches: cast_batches,
-                tags: Vec::new(),
-                _directory: None,
             })),
             offset,
         ))
@@ -3900,41 +2454,17 @@ impl MutableSegment {
             return Ok((filtered, values_map));
         }
 
-        let batches = self.retain_snapshot_batches(filtered)?;
-        let mut retained_values = Directory::unmanaged(values_map.len());
-        let mut value_tags = Directory::default();
-        if let Some(budget) = self.managed_budget()? {
-            let budget = budget.with_class(AllocationClass::SnapshotCache);
-            retained_values = Directory::default();
-            let growth = retained_values.prepare_growth(&budget, values_map.len())?;
-            retained_values.install_growth(growth);
-            let count = values_map.values().try_fold(0_usize, |count, array| {
-                count
-                    .checked_add(array_tag_count(array.as_ref())?)
-                    .context("aggregation owner directory overflow")
-            })?;
-            value_tags.install_growth(value_tags.prepare_growth(&budget, count)?);
-            for (name, array) in values_map {
-                retained_values.push((
-                    name,
-                    copy_array_tagged(&budget, array.as_ref(), &mut |tag| value_tags.push(tag))?,
-                ));
-            }
-        } else {
-            for value in values_map {
-                retained_values.push(value);
-            }
-        }
+        let batches = Self::retain_snapshot_batches(filtered);
         let snapshot = Arc::new(AggSnapshot {
             batches,
-            values_map: retained_values,
-            value_tags,
+            values_map: values_map.into_iter().collect(),
         });
 
         // Store under gen_before — a concurrent mutation during the build
         // makes this entry immediately stale (see `with_cache_entry`).
         self.with_cache_entry(gen_before, |entry| {
-            entry.insert_agg(emit_plan, Arc::clone(&snapshot))
+            entry.insert_agg(emit_plan, Arc::clone(&snapshot));
+            Ok(())
         })?;
 
         Ok((
@@ -6709,17 +5239,12 @@ mod tests {
             Arc::new(AggSnapshot {
                 batches: CapturedInput(Arc::new(CapturedBacking {
                     batches: Vec::new(),
-                    tags: Vec::new(),
-                    _directory: None,
                 })),
-                values_map: Directory::default(),
-                value_tags: Directory::default(),
+                values_map: Vec::new(),
             })
         };
         for i in 0..=MAX_AGG_SNAPSHOT_SHAPES {
-            cache
-                .insert_agg(vec![AggColEmit::Primitive(i)], empty_snapshot())
-                .unwrap();
+            cache.insert_agg(vec![AggColEmit::Primitive(i)], empty_snapshot());
         }
         assert_eq!(
             cache.agg.len(),
@@ -6828,926 +5353,13 @@ impl Segment for PublishedMutableSnapshot {
 }
 
 #[cfg(test)]
-mod managed_tests {
-    use super::*;
-    use crate::memory_budget::{Group, MemoryBudgets};
-    use crate::memory_config::{
-        DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
-        ValueSources, resolve_profile,
-    };
-
-    fn list_schema() -> SchemaRef {
-        Arc::new(Schema::new(vec![Field::new(
-            "items",
-            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
-            true,
-        )]))
-    }
-    fn list_batch(schema: &SchemaRef, rows: &[Option<Vec<Option<&str>>>]) -> RecordBatch {
-        let mut builder = datafusion::arrow::array::ListBuilder::new(StringBuilder::new());
-        for row in rows {
-            if let Some(items) = row {
-                for item in items {
-                    builder.values().append_option(*item);
-                }
-            }
-            builder.append(row.is_some());
-        }
-        RecordBatch::try_new(schema.clone(), vec![Arc::new(builder.finish())]).unwrap()
-    }
-    fn list_values(batches: &[RecordBatch]) -> Vec<Option<Vec<Option<String>>>> {
-        let mut rows = Vec::new();
-        for batch in batches {
-            let array = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::ListArray>()
-                .unwrap();
-            for index in 0..array.len() {
-                rows.push(if array.is_null(index) {
-                    None
-                } else {
-                    Some(
-                        array
-                            .value(index)
-                            .as_any()
-                            .downcast_ref::<StringArray>()
-                            .unwrap()
-                            .iter()
-                            .map(|value| value.map(str::to_owned))
-                            .collect(),
-                    )
-                });
-            }
-        }
-        rows
-    }
-    #[test]
-    fn managed_native_list_capture_slice_nulls_and_child_owner_lifetime() {
-        let budgets = budgets(4 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = list_schema();
-        let rows = vec![
-            Some(vec![Some("ignored")]),
-            Some(vec![]),
-            None,
-            Some(vec![
-                None,
-                Some(""),
-                Some("a,b"),
-                Some("quote\""),
-                Some("slash\\"),
-                Some("☃"),
-            ]),
-        ];
-        let batch = list_batch(&schema, &rows).slice(1, 3);
-        let expected = list_values(std::slice::from_ref(&batch));
-        let segment = MutableSegment::new_managed(schema, 0, 0, budget.clone(), true).unwrap();
-        segment.append(batch, 17).unwrap();
-        assert_eq!(segment.latest_offset(), 17);
-        assert_eq!(list_values(&segment.snapshot().unwrap()), expected);
-        let (capture, offset) = segment.freeze_capture().unwrap();
-        assert_eq!(offset, 17);
-        assert_eq!(list_values(&capture), expected);
-        let list = capture[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::ListArray>()
-            .unwrap();
-        let child = list.values().to_data().buffers()[1].clone();
-        let pinned = child.len();
-        assert!(pinned > 0);
-        drop(capture);
-        segment.drop_flushed().unwrap();
-        drop(segment);
-        assert!(
-            used(&budget) >= pinned,
-            "child alone retains its actual parent backing charge"
-        );
-        drop(child);
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_native_list_growth_refusal_retry_rollback_and_frozen_chunks() {
-        let budgets = budgets(8 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = list_schema();
-        let segment =
-            MutableSegment::new_managed(schema.clone(), 0, 0, budget.clone(), true).unwrap();
-        segment
-            .append(list_batch(&schema, &[Some(vec![Some("first")])]), 3)
-            .unwrap();
-        let before = used(&budget);
-        let available = budget.try_snapshot().unwrap().limit - before;
-        let pressure = budget.try_reserve(available).unwrap();
-        let long = "x".repeat(8192);
-        assert!(
-            segment
-                .append(list_batch(&schema, &[Some(vec![Some(&long), None])]), 4)
-                .is_err()
-        );
-        assert_eq!(segment.latest_offset(), 3);
-        assert_eq!(segment.num_rows(), 1);
-        drop(pressure);
-        assert_eq!(used(&budget), before);
-        segment
-            .append(list_batch(&schema, &[Some(vec![Some(&long), None])]), 4)
-            .unwrap();
-        segment.rollback_append(1, 3).unwrap();
-        assert_eq!(segment.latest_offset(), 3);
-        segment
-            .append(list_batch(&schema, &[Some(vec![Some("short")])]), 5)
-            .unwrap();
-        let rows = vec![Some(vec![]); CHUNK_ROWS];
-        segment.append(list_batch(&schema, &rows), 6).unwrap();
-        let expected = list_values(&segment.snapshot().unwrap());
-        assert_eq!(expected[0], Some(vec![Some("first".into())]));
-        assert_eq!(expected[1], Some(vec![Some("short".into())]));
-        assert_eq!(expected.len(), CHUNK_ROWS + 2);
-        segment.invalidate_row(0).unwrap();
-        let capture = segment.freeze_capture().unwrap().0;
-        assert_eq!(list_values(&capture), expected[1..]);
-        drop(capture);
-        segment.drop_flushed().unwrap();
-        drop(segment);
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_native_list_capture_allocation_failure_keeps_credit_and_values() {
-        for failure in [CaptureFailure::Allocate, CaptureFailure::Build] {
-            let budgets = budgets(2 * 1024 * 1024);
-            let budget = budgets.budget(Group::Ingestion).unwrap();
-            let schema = list_schema();
-            let segment =
-                MutableSegment::new_managed(schema.clone(), 0, 0, budget.clone(), false).unwrap();
-            segment
-                .append(
-                    list_batch(
-                        &schema,
-                        &[Some(vec![Some("value"), None]), None, Some(vec![])],
-                    ),
-                    9,
-                )
-                .unwrap();
-            CAPTURE_FAILURE.with(|slot| {
-                slot.set(Some((
-                    failure,
-                    if failure == CaptureFailure::Build {
-                        0
-                    } else {
-                        2
-                    },
-                )))
-            });
-            let failed = segment.freeze_capture();
-            assert!(failed.is_err());
-            CAPTURE_FAILURE.with(|slot| slot.set(None));
-            let capture = segment.freeze_capture().unwrap().0;
-            assert_eq!(
-                list_values(&capture),
-                vec![Some(vec![Some("value".into()), None]), None, Some(vec![])]
-            );
-            drop(capture);
-            segment.drop_flushed().unwrap();
-            drop(segment);
-            assert_eq!(used(&budget), 0);
-        }
-    }
-    #[tokio::test]
-    async fn managed_native_list_flush_and_reload_preserves_native_arrays() {
-        let budgets = budgets(4 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = list_schema();
-        let segment =
-            MutableSegment::new_managed(schema.clone(), 0, 0, budget.clone(), false).unwrap();
-        let batch = list_batch(
-            &schema,
-            &[Some(vec![Some("a,b"), None, Some("☃")]), None, Some(vec![])],
-        );
-        let expected = list_values(std::slice::from_ref(&batch));
-        segment.append(batch, 2).unwrap();
-        let capture = segment.freeze_capture().unwrap().0;
-        let temp = tempfile::tempdir().unwrap();
-        let (_catalog, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
-        let metadata = crate::test_utils::seal_plain(
-            &sink,
-            temp.path(),
-            "native_lists",
-            schema,
-            capture.iter().cloned().collect(),
-            0,
-            0,
-        )
-        .await;
-        let location = metadata.parquet_location;
-        let file = std::fs::File::open(location).unwrap();
-        let batches =
-            datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                file,
-            )
-            .unwrap()
-            .build()
-            .unwrap()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(list_values(&batches), expected);
-        drop(capture);
-        segment.drop_flushed().unwrap();
-        drop(segment);
-        assert_eq!(used(&budget), 0);
-    }
-
-    fn budgets(limit: usize) -> MemoryBudgets {
-        let profile = resolve_profile(&ResolveInput {
-            envelope: NodeEnvelope {
-                explicit: ValueSources::fixed(limit * 6),
-                ..NodeEnvelope::default()
-            },
-            headroom: ValueSources::fixed(0),
-            role: RuntimeRole::Writer,
-            registrations: std::array::from_fn(|index| {
-                Some(Registration {
-                    group: Group::ALL[index],
-                    state: RegistrationState::Managed {
-                        default: Some(DefaultCap::Fixed(limit)),
-                        minimum: 1,
-                    },
-                })
-            }),
-            overrides: std::array::from_fn(|_| ValueSources::default()),
-        })
-        .unwrap();
-        MemoryBudgets::new(&profile)
-    }
-    fn used(budget: &Budget) -> usize {
-        budget.try_snapshot().unwrap().used
-    }
-    fn components(budget: &Budget) -> [usize; 8] {
-        let snapshot = budget.try_component_snapshot().unwrap();
-        let components = snapshot.components.map(|component| component.used);
-        assert_eq!(components.iter().sum::<usize>(), snapshot.group.used);
-        assert_eq!(snapshot.group.used, used(budget));
-        components
-    }
-
-    fn schema() -> SchemaRef {
-        Arc::new(Schema::new(vec![
-            Field::new("city", DataType::Utf8, true),
-            Field::new("n", DataType::Int64, true),
-        ]))
-    }
-    fn batch(
-        schema: &SchemaRef,
-        strings: Vec<Option<&str>>,
-        values: Vec<Option<i64>>,
-    ) -> RecordBatch {
-        RecordBatch::try_new(
-            Arc::clone(schema),
-            vec![
-                Arc::new(StringArray::from(strings)),
-                Arc::new(Int64Array::from(values)),
-            ],
-        )
-        .unwrap()
-    }
-    fn count_by_city() -> AggregationRequest {
-        AggregationRequest {
-            group_by: vec!["city".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "*".to_owned(),
-                function: AggFunction::Count,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        }
-    }
-    #[test]
-    fn managed_repeated_and_unique_strings_keep_integer_ids() {
-        let budgets = budgets(2 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(
-                batch(
-                    &schema,
-                    vec![Some("a"), None, Some("b")],
-                    vec![Some(1), None, Some(2)],
-                ),
-                1,
-            )
-            .unwrap();
-        segment
-            .append(
-                batch(
-                    &schema,
-                    vec![Some("b"), Some("c"), Some("a")],
-                    vec![Some(3), Some(4), Some(5)],
-                ),
-                2,
-            )
-            .unwrap();
-        let (batches, values) = segment.aggregation_snapshot(&count_by_city()).unwrap();
-        let keys = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert_eq!(keys.values(), &[0, -1, 1, 1, 2, 0]);
-        assert!(keys.is_null(1));
-        assert_eq!(
-            values["city"]
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(2),
-            "c"
-        );
-        assert!(used(&budget) <= budget.limit());
-        drop((batches, values));
-        drop(segment);
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_string_stats_preserve_range_pruning_and_owner_pins() {
-        let budgets = budgets(2 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(
-                batch(
-                    &schema,
-                    vec![Some("bbb"), Some("yyy")],
-                    vec![Some(1), Some(2)],
-                ),
-                1,
-            )
-            .unwrap();
-        let stats = segment.buffer.read().unwrap().stats["city"].clone();
-        assert_eq!(stats.min, ColumnStatValue::Bytes(b"bbb".to_vec()));
-        assert_eq!(stats.max, ColumnStatValue::Bytes(b"yyy".to_vec()));
-        let mut request = count_by_city();
-        request
-            .range_predicates
-            .push(crate::segment_query::RangePredicate {
-                column: "city".to_owned(),
-                lower: Some("zzz".to_owned()),
-                upper: None,
-                lower_inclusive: true,
-                upper_inclusive: false,
-            });
-        assert!(segment.can_prune(&request));
-        segment.drop_flushed().unwrap();
-        drop(segment);
-        assert_eq!(
-            used(&budget),
-            16,
-            "stats aliases retain both padded dictionary values"
-        );
-        drop(stats);
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_failed_preparation_releases_every_destination_before_drain() {
-        let budgets = budgets(2 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(batch(&schema, vec![Some("a")], vec![Some(1)]), 1)
-            .unwrap();
-        let ballast = budget.try_reserve(budget.limit() - used(&budget)).unwrap();
-        let before = used(&budget);
-        assert!(
-            segment
-                .prepare_append(batch(&schema, vec![Some("new")], vec![Some(2)]), 2)
-                .is_err()
-        );
-        assert_eq!(used(&budget), before);
-        assert_eq!(segment.num_rows(), 1);
-        drop(ballast);
-        let (captured, offset) = segment.freeze_capture().unwrap();
-        assert_eq!(captured[0].num_rows(), 1);
-        assert_eq!(offset, 1);
-        segment.drop_flushed().unwrap();
-        assert!(
-            used(&budget) > 0,
-            "capture backing remains charged after mutable removal"
-        );
-        drop(captured);
-        drop(segment);
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_source_children_and_dictionary_aliases_move_to_retired_once() {
-        let budgets = budgets(4 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        let initial = components(&budget);
-        assert!(initial[AllocationClass::MutableInput as usize] > 0);
-        assert!(initial[AllocationClass::SnapshotCache as usize] > 0);
-        assert_eq!(initial[AllocationClass::Unclassified as usize], 0);
-        segment
-            .append(
-                batch(
-                    &schema,
-                    vec![Some("same"); CHUNK_ROWS],
-                    vec![Some(7); CHUNK_ROWS],
-                ),
-                1,
-            )
-            .unwrap();
-        let (primitive, keys, stats) = {
-            let source = segment.buffer.read().unwrap();
-            let primitive = source.ns_frozen[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values()
-                .clone();
-            let keys = source.dicts[0]
-                .try_keys_slice(0, CHUNK_ROWS)
-                .unwrap()
-                .values()
-                .clone();
-            (primitive, keys, source.stats["city"].clone())
-        };
-        let appended = components(&budget);
-        assert!(
-            appended[AllocationClass::MutableInput as usize]
-                > initial[AllocationClass::MutableInput as usize]
-        );
-        assert!(appended[AllocationClass::CaptureReservation as usize] > 0);
-        assert_eq!(appended[AllocationClass::RetiredInput as usize], 0);
-        segment.drop_flushed().unwrap();
-        drop(segment);
-        let retired = components(&budget);
-        assert_eq!(
-            retired[AllocationClass::RetiredInput as usize],
-            CHUNK_ROWS * 12 + 8,
-            "primitive/key children and both stats aliases retain whole backing once"
-        );
-        assert_eq!(retired.iter().sum::<usize>(), CHUNK_ROWS * 12 + 8);
-        drop(primitive);
-        assert_eq!(
-            components(&budget)[AllocationClass::RetiredInput as usize],
-            CHUNK_ROWS * 4 + 8
-        );
-        drop(keys);
-        assert_eq!(
-            components(&budget)[AllocationClass::RetiredInput as usize],
-            8
-        );
-        drop(stats);
-        assert_eq!(components(&budget), [0; 8]);
-    }
-
-    #[test]
-    fn managed_capture_credit_becomes_frozen_then_child_pin_becomes_retired() {
-        let budgets = budgets(2 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(
-                batch(&schema, vec![Some("first"), None], vec![Some(1), None]),
-                1,
-            )
-            .unwrap();
-        let admitted = components(&budget);
-        assert!(admitted[AllocationClass::CaptureReservation as usize] > 0);
-        assert_eq!(admitted[AllocationClass::FrozenInput as usize], 0);
-        let capture = segment.freeze_capture().unwrap().0;
-        let frozen = components(&budget);
-        assert_eq!(frozen[AllocationClass::CaptureReservation as usize], 0);
-        assert!(frozen[AllocationClass::FrozenInput as usize] > 0);
-        let child = capture[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .values()
-            .clone();
-        segment.drop_flushed().unwrap();
-        drop(segment);
-        assert!(
-            components(&budget)[AllocationClass::FrozenInput as usize] > 0,
-            "persistence still owns the frozen batch and its directories"
-        );
-        drop(capture);
-        let retired = components(&budget);
-        assert_eq!(retired[AllocationClass::FrozenInput as usize], 0);
-        assert_eq!(retired[AllocationClass::RetiredInput as usize], 16);
-        assert_eq!(retired.iter().sum::<usize>(), 16);
-        drop(child);
-        assert_eq!(components(&budget), [0; 8]);
-    }
-
-    #[test]
-    fn managed_dictionary_old_and_new_preparation_and_cache_value_pins_reconcile() {
-        let budgets = budgets(4 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(
-                batch(
-                    &schema,
-                    vec![
-                        Some("a"),
-                        Some("b"),
-                        Some("c"),
-                        Some("d"),
-                        Some("e"),
-                        Some("f"),
-                        Some("g"),
-                        Some("h"),
-                    ],
-                    vec![Some(1); 8],
-                ),
-                8,
-            )
-            .unwrap();
-        let before = components(&budget);
-        let prepared = segment
-            .prepare_append(batch(&schema, vec![Some("i")], vec![Some(9)]), 9)
-            .unwrap();
-        let coexist = components(&budget);
-        assert!(
-            coexist[AllocationClass::MutableInput as usize]
-                > before[AllocationClass::MutableInput as usize]
-        );
-        assert!(
-            coexist[AllocationClass::CaptureReservation as usize]
-                > before[AllocationClass::CaptureReservation as usize]
-        );
-        assert_eq!(coexist[AllocationClass::Unclassified as usize], 0);
-        drop(prepared);
-        assert_eq!(
-            components(&budget),
-            before,
-            "unpublished replacement returns every component"
-        );
-        let (batches, values) = segment.aggregation_snapshot(&count_by_city()).unwrap();
-        let cached = components(&budget);
-        assert!(
-            cached[AllocationClass::SnapshotCache as usize]
-                > before[AllocationClass::SnapshotCache as usize]
-        );
-        let value_child = values["city"].to_data().buffers()[1].clone();
-        drop((batches, values));
-        segment.drop_flushed().unwrap();
-        drop(segment);
-        let retired = components(&budget);
-        assert_eq!(retired[AllocationClass::SnapshotCache as usize], 0);
-        assert_eq!(retired[AllocationClass::RetiredInput as usize], 8);
-        assert_eq!(retired.iter().sum::<usize>(), 8);
-        drop(value_child);
-        assert_eq!(components(&budget), [0; 8]);
-    }
-
-    #[test]
-    fn managed_empty_source_charges_fixed_descriptor_and_cache_directories() {
-        let budgets = budgets(2 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let baseline = MutableSegment::managed_baseline_bytes(&schema).unwrap();
-        let segment = MutableSegment::new_managed(schema, 0, 0, budget.clone(), false).unwrap();
-        assert_eq!(used(&budget), baseline);
-        segment.drop_flushed().unwrap();
-        assert_eq!(
-            used(&budget),
-            baseline,
-            "reusable fixed directories retain their original credit"
-        );
-        drop(segment);
-        assert_eq!(used(&budget), 0);
-    }
-
-    #[test]
-    fn refused_snapshot_cache_reservation_does_not_charge_the_successor_twice() {
-        let budgets = budgets(4 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let baseline = MutableSegment::managed_baseline_bytes(&schema).unwrap();
-        let source =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        assert_eq!(used(&budget), baseline);
-        let successor = source.empty_successor(1).unwrap();
-        assert_eq!(used(&budget), baseline, "a seal successor reserves nothing");
-
-        refuse_next_snapshot_cache_reservation();
-        let error = successor
-            .materialize_deferred_managed()
-            .expect_err("the injected cache refusal must fail the first materialization");
-        assert!(error.to_string().contains("injected"), "{error:#}");
-        assert_eq!(
-            used(&budget),
-            baseline,
-            "a refused materialization must return the buffer reservation"
-        );
-
-        successor
-            .materialize_deferred_managed()
-            .expect("the retry reserves the baseline once");
-        assert_eq!(
-            used(&budget),
-            2 * baseline,
-            "the retry must hold exactly one additional baseline"
-        );
-        successor
-            .append(batch(&schema, vec![], vec![]), 1)
-            .expect("the materialized successor accepts appends");
-    }
-
-    #[test]
-    fn managed_capture_retry_preserves_credit_after_partial_allocation_and_build_failure() {
-        for kind in [CaptureFailure::Allocate, CaptureFailure::Build] {
-            let budgets = budgets(2 * 1024 * 1024);
-            let budget = budgets.budget(Group::Ingestion).unwrap();
-            let schema = schema();
-            let segment =
-                MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false)
-                    .unwrap();
-            segment
-                .append(
-                    batch(&schema, vec![Some("a"), Some("bb")], vec![Some(1), None]),
-                    2,
-                )
-                .unwrap();
-            let ballast = budget.try_reserve(budget.limit() - used(&budget)).unwrap();
-            let before = used(&budget);
-            CAPTURE_FAILURE.with(|failure| {
-                failure.set(Some((
-                    kind,
-                    if kind == CaptureFailure::Allocate {
-                        3
-                    } else {
-                        1
-                    },
-                )))
-            });
-            assert!(segment.freeze_capture().is_err());
-            assert_eq!(
-                used(&budget),
-                before,
-                "failure must retain all reserved progress credit"
-            );
-            assert_eq!(segment.num_rows(), 2);
-            let (captured, offset) = segment.freeze_capture().unwrap();
-            assert_eq!(offset, 2);
-            assert_eq!(captured[0].num_rows(), 2);
-            assert!(captured[0].column(1).is_null(1));
-            assert!(used(&budget) <= before);
-            segment.drop_flushed().unwrap();
-            drop((captured, ballast, segment));
-            assert_eq!(used(&budget), 0);
-        }
-    }
-
-    #[test]
-    fn managed_dictionary_replacement_failure_drops_old_plus_new_preparation() {
-        let budgets = budgets(2 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(
-                batch(
-                    &schema,
-                    vec![
-                        Some("a"),
-                        Some("b"),
-                        Some("c"),
-                        Some("d"),
-                        Some("e"),
-                        Some("f"),
-                        Some("g"),
-                        Some("h"),
-                    ],
-                    vec![Some(1); 8],
-                ),
-                8,
-            )
-            .unwrap();
-        let ballast = budget
-            .try_reserve(budget.limit() - used(&budget) - 900)
-            .unwrap();
-        let before = used(&budget);
-        assert!(
-            segment
-                .prepare_append(batch(&schema, vec![Some("i")], vec![Some(9)]), 9)
-                .is_err()
-        );
-        assert_eq!(
-            used(&budget),
-            before,
-            "unpublished directory/value replacements refund together"
-        );
-        assert_eq!(segment.num_rows(), 8);
-        assert!(budget.try_snapshot().unwrap().peak <= budget.limit());
-        drop(ballast);
-        segment
-            .append(batch(&schema, vec![Some("i")], vec![Some(9)]), 9)
-            .unwrap();
-        let (batches, values) = segment.aggregation_snapshot(&count_by_city()).unwrap();
-        assert_eq!(
-            batches[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .value(8),
-            8
-        );
-        assert_eq!(
-            values["city"]
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(8),
-            "i"
-        );
-        drop((batches, values, segment));
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_expanded_capture_drains_at_exact_cap_with_invalid_rows() {
-        let budgets = budgets(2 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), true).unwrap();
-        let value = "x".repeat(4096);
-        segment
-            .append(
-                batch(&schema, vec![Some(value.as_str()); 100], vec![Some(7); 100]),
-                4,
-            )
-            .unwrap();
-        segment.invalidate_row(50).unwrap();
-        let ballast = budget.try_reserve(budget.limit() - used(&budget)).unwrap();
-        let before = used(&budget);
-        let (capture, offset) = segment.freeze_capture().unwrap();
-        assert!(
-            used(&budget) <= before,
-            "capture consumes existing credit without admission"
-        );
-        assert_eq!(capture[0].num_rows(), 99);
-        assert_eq!(offset, 4);
-        let strings = capture[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert_eq!(strings.value(98), value);
-        let retry = segment.freeze_capture().unwrap().0;
-        assert!(Arc::ptr_eq(capture[0].column(0), retry[0].column(0)));
-        drop(retry);
-        segment.drop_flushed().unwrap();
-        drop(ballast);
-        assert!(
-            used(&budget) >= 100 * value.len(),
-            "retained expanded capture pins its full capacity"
-        );
-        drop(capture);
-        drop(segment);
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_snapshot_children_and_nulls_pin_after_drop() {
-        let budgets = budgets(4 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(
-                batch(&schema, vec![Some("first"), None], vec![Some(1), None]),
-                1,
-            )
-            .unwrap();
-        let full = segment.snapshot().unwrap();
-        assert!(components(&budget)[AllocationClass::SnapshotCache as usize] > 0);
-        let primitive_data = full[0].column(1).to_data();
-        let child_values = primitive_data.buffers()[0].slice_with_length(0, 8);
-        let child_nulls = primitive_data.nulls().unwrap().buffer().clone();
-        let (agg, values) = segment.aggregation_snapshot(&count_by_city()).unwrap();
-        let dictionary_values = values["city"].to_data().buffers()[1].clone();
-        segment
-            .append(batch(&schema, vec![Some("second")], vec![Some(2)]), 2)
-            .unwrap();
-        let next = segment.snapshot().unwrap();
-        assert_eq!(full[0].num_rows(), 2);
-        assert_eq!(next[0].num_rows(), 3);
-        segment.drop_flushed().unwrap();
-        drop((full, next, primitive_data, agg, values, segment));
-        assert_eq!(
-            used(&budget),
-            32,
-            "child views retain complete copied backing capacities"
-        );
-        drop(child_values);
-        assert_eq!(used(&budget), 16);
-        drop(child_nulls);
-        assert_eq!(
-            used(&budget),
-            8,
-            "dictionary child pins padded value capacity"
-        );
-        drop(dictionary_values);
-        assert_eq!(used(&budget), 0);
-    }
-    #[test]
-    fn managed_rollback_crossing_chunk_boundary_hides_failed_rows_and_offset() {
-        let budgets = budgets(4 * 1024 * 1024);
-        let budget = budgets.budget(Group::Ingestion).unwrap();
-        let schema = schema();
-        let segment =
-            MutableSegment::new_managed(Arc::clone(&schema), 0, 0, budget.clone(), false).unwrap();
-        segment
-            .append(
-                batch(
-                    &schema,
-                    vec![Some("failed"); CHUNK_ROWS + 1],
-                    vec![Some(1); CHUNK_ROWS + 1],
-                ),
-                9,
-            )
-            .unwrap();
-        segment.rollback_append(2, 0).unwrap();
-        assert_eq!(segment.num_rows(), 2);
-        assert_eq!(segment.latest_offset(), 0);
-        segment
-            .append(batch(&schema, vec![Some("replay")], vec![Some(2)]), 9)
-            .unwrap();
-        let snapshot = segment.snapshot().unwrap();
-        assert_eq!(snapshot.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
-        assert_eq!(
-            snapshot
-                .last()
-                .unwrap()
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            "replay"
-        );
-        drop((snapshot, segment));
-        assert_eq!(used(&budget), 0);
-    }
-}
-
-#[cfg(test)]
 mod scalar_type_tests {
     //! FLA-221: every integer, unsigned, float and date type is buffered with
-    //! its declared Arrow type, including type extremes and NULLs, on both the
-    //! unmanaged and the memory-managed storage paths.
+    //! its declared Arrow type, including type extremes and NULLs.
     use super::*;
-    use crate::memory_budget::{Group, MemoryBudgets};
-    use crate::memory_config::{
-        DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
-        ValueSources, resolve_profile,
-    };
     use datafusion::arrow::array::{
         Date32Array, Date64Array, Int8Array, Int16Array, UInt8Array, UInt16Array, UInt32Array,
     };
-
-    fn budgets(limit: usize) -> MemoryBudgets {
-        let profile = resolve_profile(&ResolveInput {
-            envelope: NodeEnvelope {
-                explicit: ValueSources::fixed(limit * 6),
-                ..NodeEnvelope::default()
-            },
-            headroom: ValueSources::fixed(0),
-            role: RuntimeRole::Writer,
-            registrations: std::array::from_fn(|index| {
-                Some(Registration {
-                    group: Group::ALL[index],
-                    state: RegistrationState::Managed {
-                        default: Some(DefaultCap::Fixed(limit)),
-                        minimum: 1,
-                    },
-                })
-            }),
-            overrides: std::array::from_fn(|_| ValueSources::default()),
-        })
-        .unwrap();
-        MemoryBudgets::new(&profile)
-    }
 
     /// One column of `rows` rows cycling through `[low, high, NULL, other]`.
     fn cycle<A: From<Vec<Option<N>>>, N: Copy>(pattern: [Option<N>; 4], rows: usize) -> ArrayRef
@@ -7848,97 +5460,78 @@ mod scalar_type_tests {
         ]
     }
 
-    /// A segment on the managed or unmanaged path; the returned budgets must
-    /// outlive it.
-    fn segment(schema: &SchemaRef, managed: bool) -> (MutableSegment, Option<MemoryBudgets>) {
-        if managed {
-            let budgets = budgets(8 * 1024 * 1024);
-            let budget = budgets.budget(Group::Ingestion).unwrap();
-            let segment =
-                MutableSegment::new_managed(Arc::clone(schema), 0, 0, budget, false).unwrap();
-            (segment, Some(budgets))
-        } else {
-            (MutableSegment::new(Arc::clone(schema), 0, 0), None)
-        }
-    }
-
     #[test]
     fn every_scalar_type_round_trips_with_its_declared_type() {
-        // CHUNK_ROWS + 5 crosses a managed chunk boundary.
-        let rows = CHUNK_ROWS + 5;
-        for managed in [false, true] {
-            let columns = columns(rows);
-            let schema = Arc::new(Schema::new(
-                columns
-                    .iter()
-                    .map(|(name, array, _)| Field::new(*name, array.data_type().clone(), true))
-                    .collect::<Vec<_>>(),
-            ));
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                columns
-                    .iter()
-                    .map(|(_, array, _)| Arc::clone(array))
-                    .collect(),
-            )
-            .unwrap();
-            let (segment, _budgets) = segment(&schema, managed);
-            segment.append(batch.clone(), 0).unwrap();
-            assert_eq!(segment.num_rows(), rows);
+        let rows = 25;
+        let columns = columns(rows);
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|(name, array, _)| Field::new(*name, array.data_type().clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            columns
+                .iter()
+                .map(|(_, array, _)| Arc::clone(array))
+                .collect(),
+        )
+        .unwrap();
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        segment.append(batch.clone(), 0).unwrap();
+        assert_eq!(segment.num_rows(), rows);
 
-            let snapshot = segment.snapshot().unwrap();
-            let out = datafusion::arrow::compute::concat_batches(&snapshot[0].schema(), &snapshot)
-                .unwrap();
-            for (index, (name, array, _)) in columns.iter().enumerate() {
-                assert_eq!(
-                    out.column(index).data_type(),
-                    array.data_type(),
-                    "{name} (managed={managed}) keeps its declared Arrow type"
-                );
-                assert_eq!(
-                    out.column(index).as_ref(),
-                    array.as_ref(),
-                    "{name} (managed={managed}) values and NULLs round-trip"
-                );
-            }
+        let snapshot = segment.snapshot().unwrap();
+        let out =
+            datafusion::arrow::compute::concat_batches(&snapshot[0].schema(), &snapshot).unwrap();
+        for (index, (name, array, _)) in columns.iter().enumerate() {
+            assert_eq!(
+                out.column(index).data_type(),
+                array.data_type(),
+                "{name} keeps its declared Arrow type"
+            );
+            assert_eq!(
+                out.column(index).as_ref(),
+                array.as_ref(),
+                "{name} values and NULLs round-trip"
+            );
         }
     }
 
     #[test]
     fn every_scalar_type_records_min_max_stats() {
-        for managed in [false, true] {
-            let columns = columns(8);
-            let schema = Arc::new(Schema::new(
-                columns
-                    .iter()
-                    .map(|(name, array, _)| Field::new(*name, array.data_type().clone(), true))
-                    .collect::<Vec<_>>(),
-            ));
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                columns
-                    .iter()
-                    .map(|(_, array, _)| Arc::clone(array))
-                    .collect(),
-            )
-            .unwrap();
-            let (segment, _budgets) = segment(&schema, managed);
-            segment.append(batch, 0).unwrap();
-            let buffer = segment.buffer.read().unwrap();
-            for (name, _, expected) in &columns {
-                let stats = &buffer.stats[name];
-                match expected {
-                    Some((min, max)) => {
-                        assert_eq!(&stats.min, min, "{name} min (managed={managed})");
-                        assert_eq!(&stats.max, max, "{name} max (managed={managed})");
-                    }
-                    None => {
-                        // Float32: the range covers the data and is widened by
-                        // one f32 step so a predicate bound parsed as f64 can
-                        // never be pruned wrongly.
-                        assert!(stats.min <= ColumnStatValue::Double(f64::from(f32::MIN)));
-                        assert!(stats.max >= ColumnStatValue::Double(f64::from(f32::MAX)));
-                    }
+        let columns = columns(8);
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|(name, array, _)| Field::new(*name, array.data_type().clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            columns
+                .iter()
+                .map(|(_, array, _)| Arc::clone(array))
+                .collect(),
+        )
+        .unwrap();
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        segment.append(batch, 0).unwrap();
+        let buffer = segment.buffer.read().unwrap();
+        for (name, _, expected) in &columns {
+            let stats = &buffer.stats[name];
+            match expected {
+                Some((min, max)) => {
+                    assert_eq!(&stats.min, min, "{name} min");
+                    assert_eq!(&stats.max, max, "{name} max");
+                }
+                None => {
+                    // Float32: the range covers the data and is widened by
+                    // one f32 step so a predicate bound parsed as f64 can
+                    // never be pruned wrongly.
+                    assert!(stats.min <= ColumnStatValue::Double(f64::from(f32::MIN)));
+                    assert!(stats.max >= ColumnStatValue::Double(f64::from(f32::MAX)));
                 }
             }
         }
@@ -7946,86 +5539,53 @@ mod scalar_type_tests {
 
     #[test]
     fn all_null_columns_have_no_stats_and_keep_their_type() {
-        for managed in [false, true] {
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("i16", DataType::Int16, true),
-                Field::new("d32", DataType::Date32, true),
-            ]));
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int16Array::from(vec![None, None])),
-                    Arc::new(Date32Array::from(vec![None, None])),
-                ],
-            )
-            .unwrap();
-            let (segment, _budgets) = segment(&schema, managed);
-            segment.append(batch.clone(), 0).unwrap();
-            let snapshot = segment.snapshot().unwrap();
-            assert_eq!(snapshot[0].columns()[0].as_ref(), batch.column(0).as_ref());
-            assert_eq!(snapshot[0].columns()[1].as_ref(), batch.column(1).as_ref());
-            assert!(segment.buffer.read().unwrap().stats.get("i16").is_none());
-        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i16", DataType::Int16, true),
+            Field::new("d32", DataType::Date32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int16Array::from(vec![None, None])),
+                Arc::new(Date32Array::from(vec![None, None])),
+            ],
+        )
+        .unwrap();
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        segment.append(batch.clone(), 0).unwrap();
+        let snapshot = segment.snapshot().unwrap();
+        assert_eq!(snapshot[0].columns()[0].as_ref(), batch.column(0).as_ref());
+        assert_eq!(snapshot[0].columns()[1].as_ref(), batch.column(1).as_ref());
+        assert!(segment.buffer.read().unwrap().stats.get("i16").is_none());
     }
 
     #[test]
     fn utf8_view_columns_are_stored_like_utf8_and_keep_their_type() {
         use datafusion::arrow::array::StringViewArray;
-        for managed in [false, true] {
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("s", DataType::Utf8View, true),
-                Field::new("n", DataType::Int16, true),
-            ]));
-            let strings = StringViewArray::from(vec![
-                Some("a"),
-                None,
-                Some("a longer string than twelve bytes"),
-                Some("a"),
-            ]);
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(strings),
-                    Arc::new(Int16Array::from(vec![1, 2, 3, 4])),
-                ],
-            )
-            .unwrap();
-            let (segment, _budgets) = segment(&schema, managed);
-            segment.append(batch.clone(), 0).unwrap();
-            let snapshot = segment.snapshot().unwrap();
-            assert_eq!(snapshot[0].schema().fields(), schema.fields());
-            assert_eq!(snapshot[0].column(0).as_ref(), batch.column(0).as_ref());
-            assert_eq!(snapshot[0].column(1).as_ref(), batch.column(1).as_ref());
-        }
-    }
-
-    #[test]
-    fn append_peak_of_a_utf8_view_batch_equals_that_of_the_same_utf8_batch() {
-        use datafusion::arrow::array::StringViewArray;
-        let values = vec![
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, true),
+            Field::new("n", DataType::Int16, true),
+        ]));
+        let strings = StringViewArray::from(vec![
             Some("a"),
             None,
             Some("a longer string than twelve bytes"),
             Some("a"),
-        ];
-        let view_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
-        let utf8_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
-        let view = RecordBatch::try_new(
-            Arc::clone(&view_schema),
-            vec![Arc::new(StringViewArray::from(values.clone()))],
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(strings),
+                Arc::new(Int16Array::from(vec![1, 2, 3, 4])),
+            ],
         )
         .unwrap();
-        let utf8 = RecordBatch::try_new(
-            Arc::clone(&utf8_schema),
-            vec![Arc::new(StringArray::from(values))],
-        )
-        .unwrap();
-        let (view_segment, _view_budgets) = segment(&view_schema, true);
-        let (utf8_segment, _utf8_budgets) = segment(&utf8_schema, true);
-        assert_eq!(
-            view_segment.required_append_peak(&view).unwrap(),
-            utf8_segment.required_append_peak(&utf8).unwrap()
-        );
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        segment.append(batch.clone(), 0).unwrap();
+        let snapshot = segment.snapshot().unwrap();
+        assert_eq!(snapshot[0].schema().fields(), schema.fields());
+        assert_eq!(snapshot[0].column(0).as_ref(), batch.column(0).as_ref());
+        assert_eq!(snapshot[0].column(1).as_ref(), batch.column(1).as_ref());
     }
 
     #[test]
