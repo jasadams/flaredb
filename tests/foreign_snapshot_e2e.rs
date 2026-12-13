@@ -606,6 +606,26 @@ fn star_tree_config() -> StarTreeConfig {
     }
 }
 
+async fn upload_foreign_artifact(
+    s3: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    key: &str,
+    config: &StarTreeConfig,
+    batches: &[RecordBatch],
+) -> Arc<str> {
+    let index = StarTreeBuilder::build(batches, config).expect("build artifact index");
+    let tmp = tempfile::Builder::new()
+        .prefix("foreign-ready-")
+        .suffix(".idx")
+        .tempfile()
+        .expect("temp artifact");
+    index.write_to(tmp.path()).expect("serialize artifact");
+    let bytes = std::fs::read(tmp.path()).expect("read artifact");
+    rust_olap::object_storage::put_object_bytes(s3, key, bytes)
+        .await
+        .expect("upload artifact");
+    Arc::from(format!("s3://{}/{}", s3.bucket, key).as_str())
+}
+
 async fn publish_ready_foreign_artifact(
     registry: &Arc<IcebergStarTreeRegistry>,
     s3: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
@@ -616,25 +636,11 @@ async fn publish_ready_foreign_artifact(
     config: &StarTreeConfig,
     batches: &[RecordBatch],
 ) {
-    let index = StarTreeBuilder::build(batches, config).expect("build artifact index");
-    let tmp = tempfile::Builder::new()
-        .prefix("foreign-ready-")
-        .suffix(".idx")
-        .tempfile()
-        .expect("temp artifact");
-    index.write_to(tmp.path()).expect("serialize artifact");
-    let bytes = std::fs::read(tmp.path()).expect("read artifact");
     let key = artifact_key("index-store", catalog, &namespace, table, snapshot);
-    rust_olap::object_storage::put_object_bytes(s3, &key, bytes)
-        .await
-        .expect("upload artifact");
+    let url = upload_foreign_artifact(s3, &key, config, batches).await;
     let qualified = format!("{catalog}.{namespace}.{table}");
     registry.register_config(&qualified, config.clone(), snapshot);
-    registry.mark_ready(
-        &qualified,
-        snapshot,
-        Arc::from(format!("s3://{}/{}", s3.bucket, key).as_str()),
-    );
+    registry.mark_ready(&qualified, snapshot, url);
 }
 
 fn collect_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
@@ -686,4 +692,192 @@ fn collect_country_total_counts(batches: &[RecordBatch]) -> Vec<(String, i64, i6
     }
     rows.sort();
     rows
+}
+
+/// The rewrite's chosen artifact is the one planned: changing the registered
+/// config/artifact between `ctx.sql` and `create_physical_plan` must not change
+/// the index a started statement reads (and must never mix configs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_artifact_chosen_by_the_rewrite_is_the_one_planned() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = common::new_harness_catalog(&data_dir);
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let events = events_schema();
+    sink.create_table(
+        &catalog,
+        "events",
+        &events,
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create table");
+    let initial = events_batch(&[("US", 10)]);
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![initial.clone()],
+        0,
+        0,
+    )
+    .await;
+    let snapshot = sink.current_snapshot_id("events").await.expect("snapshot");
+    let s3 = common::in_memory_s3_config("foreign-index");
+    let registry = Arc::new(IcebergStarTreeRegistry::new());
+    registry
+        .register_catalog("lake", sink.catalog(), Some(Arc::clone(&s3)))
+        .expect("register catalog");
+    registry
+        .set_index_store(Arc::clone(&s3), "index-store")
+        .expect("index store");
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        snapshot,
+        &star_tree_config(),
+        &[initial],
+    )
+    .await;
+
+    let ctx = star_tree_session(
+        &catalog,
+        &data_dir,
+        Arc::clone(&sink),
+        new_bitmap_registry(),
+        Arc::clone(&registry),
+    );
+    attach_iceberg_catalog_from_handle(&ctx, "lake", sink.catalog())
+        .await
+        .expect("attach");
+
+    let sql = "SELECT country, SUM(duration_ms) FROM lake.flaredb.events GROUP BY country";
+    let dataframe = ctx.sql(sql).await.expect("logical plan");
+    // `DataFrame::create_physical_plan` runs the optimizer itself, so optimize
+    // first to make the rewrite (and its chosen artifact) concrete.
+    let state = ctx.state();
+    let optimized = state
+        .optimize(dataframe.logical_plan())
+        .expect("optimize logical plan");
+
+    // Re-register a different config with a different artifact for the SAME
+    // snapshot after the rewrite and before physical planning. The started
+    // statement must keep the artifact its rewrite chose (US 10), not this
+    // one (US 999).
+    let mut changed = star_tree_config();
+    changed.metric_aggregations[0]
+        .functions
+        .push(AggregationFunction::Count);
+    // Upload the replacement under a DIFFERENT key so the statement's captured
+    // URL still points at the original bytes.
+    let alt_key = format!(
+        "{}.replaced",
+        artifact_key(
+            "index-store",
+            "lake",
+            &sink.namespace().to_url_string(),
+            "events",
+            snapshot,
+        )
+    );
+    let alt_url =
+        upload_foreign_artifact(&s3, &alt_key, &changed, &[events_batch(&[("US", 999)])]).await;
+    let qualified = format!("lake.{}.events", sink.namespace().to_url_string());
+    registry.register_config(&qualified, changed, snapshot);
+    registry.mark_ready(&qualified, snapshot, alt_url);
+
+    let plan = state
+        .create_physical_plan(&optimized)
+        .await
+        .expect("physical plan");
+    let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+    assert_eq!(
+        collect_sums(&batches),
+        vec![("US".to_owned(), 10)],
+        "the started statement keeps the artifact/config its rewrite chose"
+    );
+}
+
+/// A Ready artifact is not enough when its catalog was never registered with
+/// the registry: the node cannot be routed, so it must scan rather than fail
+/// in physical planning with a misrouted capture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_artifact_for_an_unregistered_catalog_does_not_rewrite() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = common::new_harness_catalog(&data_dir);
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let events = events_schema();
+    sink.create_table(
+        &catalog,
+        "events",
+        &events,
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create table");
+    let initial = events_batch(&[("US", 10), ("DE", 20)]);
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![initial.clone()],
+        0,
+        0,
+    )
+    .await;
+    let snapshot = sink.current_snapshot_id("events").await.expect("snapshot");
+    let s3 = common::in_memory_s3_config("foreign-index");
+    let registry = Arc::new(IcebergStarTreeRegistry::new());
+    // Deliberately NOT registered: registry.has_catalog("lake") stays false.
+    registry
+        .set_index_store(Arc::clone(&s3), "index-store")
+        .expect("index store");
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        snapshot,
+        &star_tree_config(),
+        &[initial],
+    )
+    .await;
+
+    let ctx = star_tree_session(
+        &catalog,
+        &data_dir,
+        Arc::clone(&sink),
+        new_bitmap_registry(),
+        Arc::clone(&registry),
+    );
+    attach_iceberg_catalog_from_handle(&ctx, "lake", sink.catalog())
+        .await
+        .expect("attach");
+
+    let sql = "SELECT country, SUM(duration_ms) FROM lake.flaredb.events GROUP BY country";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("the unregistered catalog must scan, not fail planning");
+    assert_eq!(
+        extract_query_path(&plan).path,
+        QueryPath::DataFusionScan,
+        "an unregistered catalog cannot route a foreign capture"
+    );
+    let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+    assert_eq!(
+        collect_sums(&batches),
+        vec![("DE".to_owned(), 20), ("US".to_owned(), 10)],
+        "the plain scan returns the correct result"
+    );
 }
