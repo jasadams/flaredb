@@ -1145,3 +1145,104 @@ async fn adding_a_partition_to_a_running_table_grows_its_reservation() {
     wait_for_keys(&server, "events", &["1", "2", "3"]).await;
     server.stop();
 }
+
+// ---------------------------------------------------------------------------
+// Index recovery at startup
+// ---------------------------------------------------------------------------
+
+fn range_files(segment_dir: &Path) -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(segment_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("range_"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
+/// A segment whose range index is missing (never built, or its file lost) gets it
+/// back at startup, like the other indexes; one that still carries the configured
+/// index and its file is left as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_rebuilds_a_missing_range_index_and_leaves_a_current_one_alone() {
+    let warehouse = Warehouse::new().await;
+    let columns = vec!["id".to_owned()];
+    warehouse
+        .sink
+        .create_table(
+            &warehouse.catalog,
+            "events",
+            &schema(),
+            rust_olap::table_settings::TableSettings {
+                range_columns: Some(columns.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let with_range = rust_olap::ingestion::flush::SealIndexConfig {
+        range_index_columns: Some(&columns),
+        ..Default::default()
+    };
+    // Offset 1: sealed without the index the table now configures.
+    let cleared = seal_with(
+        &warehouse.sink,
+        SealSpec::new(&warehouse.dir, "events", schema(), vec![batch(&[1])], 0, 1),
+    )
+    .await;
+    // Offset 2: sealed with it, file present.
+    let current = seal_with(
+        &warehouse.sink,
+        SealSpec::new(&warehouse.dir, "events", schema(), vec![batch(&[2])], 0, 2)
+            .indexes(with_range.clone()),
+    )
+    .await;
+    // Offset 3: sealed with it, then its file is lost.
+    let lost = seal_with(
+        &warehouse.sink,
+        SealSpec::new(&warehouse.dir, "events", schema(), vec![batch(&[3])], 0, 3)
+            .indexes(with_range),
+    )
+    .await;
+    let segment_dir = |segment: &rust_olap::catalog::SegmentMetadata| {
+        tables(&warehouse.dir).join("events").join(&segment.id)
+    };
+    assert!(range_files(&segment_dir(&cleared)).is_empty());
+    let current_before = range_files(&segment_dir(&current));
+    assert_eq!(current_before.len(), 1);
+    for file in range_files(&segment_dir(&lost)) {
+        std::fs::remove_file(segment_dir(&lost).join(file)).unwrap();
+    }
+    assert!(range_files(&segment_dir(&lost)).is_empty());
+    let (cleared_dir, current_dir, lost_dir) = (
+        segment_dir(&cleared),
+        segment_dir(&current),
+        segment_dir(&lost),
+    );
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &[]).await;
+    server.recovered().await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while range_files(&cleared_dir).is_empty() || range_files(&lost_dir).is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the missing range indexes were not rebuilt:\n{}",
+            server.log_text()
+        )
+    });
+    assert_eq!(
+        range_files(&current_dir),
+        current_before,
+        "a segment with its configured index is not rebuilt"
+    );
+    server.stop();
+}
