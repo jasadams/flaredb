@@ -329,8 +329,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
 - **Footer cache** (`src/parquet_metadata_cache.rs`): Parquet metadata, with object identity
   checks for S3 (a custom cache; the design replaces it with DataFusion's).
 - **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of detected
-  memory) creates one DataFusion memory pool shared by query operators and the column cache;
-  a query reservation evicts idle cache entries before failing.
+  memory on Linux; elsewhere there is no limit unless `--memory-limit` is set) creates one
+  DataFusion memory pool shared by query operators, the column cache and ingestion
+  reservations; a query reservation evicts idle cache entries before failing.
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes + 256 KiB native receive queue)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata
@@ -345,8 +346,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
   The upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots
   after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar
   builders' own working memory and the plain-text copy built for them are not part of this
-  reservation (a later ticket moves the key map to a disk-backed store with its own budget). `memory_budget.rs`, `memory_config*` and the RSS monitor are
-  no longer called by ingestion or by the query path; they remain on disk only until FLA-245 deletes them.
+  reservation (a later ticket moves the key map to a disk-backed store with its own budget).
 
 ## 11. HTTP and Flight APIs
 

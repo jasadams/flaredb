@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use std::fmt;
 use std::path::PathBuf;
 
 /// How often an ingestion source asks the brokers about its topic.
@@ -45,29 +46,11 @@ pub struct Cli {
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     pub query_timeout_secs: u64,
 
-    /// Shared memory limit for queries and decoded columns (e.g. 3G, 512M).
-    /// Defaults to 75% of available system memory.
+    /// Shared memory limit for queries, decoded columns and ingestion
+    /// reservations (e.g. 3G, 512M). Defaults to 75% of available system memory
+    /// on Linux; elsewhere there is no limit unless this is set.
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
-
-    /// No longer affects ingestion (each table now reserves its worst case from
-    /// `--memory-limit`). Kept only until FLA-245 removes it.
-    /// Environment: `FLAREDB_MEMORY_ENVELOPE`.
-    #[arg(long)]
-    pub memory_envelope: Option<String>,
-
-    /// No longer affects ingestion (each table now reserves its worst case from
-    /// `--memory-limit`). Kept only until FLA-245 removes it.
-    /// Environment: `FLAREDB_MEMORY_HEADROOM`.
-    #[arg(long)]
-    pub memory_headroom: Option<String>,
-
-    /// No longer affects ingestion: each table reserves
-    /// `partitions × (2 × max_segment_bytes + 256 KiB native queue)` from
-    /// `--memory-limit` instead. Kept only until FLA-245 removes it.
-    /// Environment: `FLAREDB_MEMORY_INGESTION`.
-    #[arg(long)]
-    pub memory_ingestion: Option<String>,
 
     /// Maximum memory for the star-tree index LRU cache (e.g. 512M, 1G).
     /// Default: 256M. Indexes are loaded lazily on first query and evicted
@@ -165,61 +148,84 @@ pub struct Cli {
     pub iceberg_sink_namespace: String,
 }
 
-/// Resolve startup sources explicitly so CLI/environment provenance is retained.
-#[expect(
-    dead_code,
-    reason = "FLA-245 deletes the ingestion memory flags and this resolver"
-)]
-pub fn resolve_ingestion_memory(cli: &Cli) -> Result<rust_olap::memory_config::ResolvedProfile> {
-    use rust_olap::memory_config::{
-        NodeEnvelope, RuntimeRole, ValueSources, resolve_ingestion_profile,
-    };
-    let detected = rust_olap::memory_config::detector::detect_system()?;
-    tracing::info!(observations = ?detected.observations, "Node memory discovery (shared ceilings, hidden ancestors may be unknown)");
-    let sources = |cli: &Option<String>, variable: &str| -> Result<ValueSources> {
-        if cli.is_some() {
-            return Ok(ValueSources {
-                cli: cli.clone(),
-                environment: None,
-                default: None,
-            });
-        }
-        let environment = match std::env::var(variable) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(error) => return Err(error).with_context(|| format!("invalid {variable}")),
-        };
-        Ok(ValueSources {
-            cli: cli.clone(),
-            environment,
-            default: None,
+/// A rejected memory-size value, such as an invalid `--memory-limit` or
+/// `--*-cache-size` flag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SizeError {
+    Empty,
+    InvalidNumber,
+    UnknownSuffix,
+    Overflow,
+}
+impl fmt::Display for SizeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "empty memory size string",
+            Self::InvalidNumber => "invalid memory size number",
+            Self::UnknownSuffix => "unknown memory size suffix: expected K, M, G, or T",
+            Self::Overflow => "memory size arithmetic overflow or value too large",
         })
+    }
+}
+impl std::error::Error for SizeError {}
+
+/// Parse binary K/M/G/T sizes. Decimal fractions require a suffix and truncate
+/// to whole bytes. The numeric component is bounded to 39 characters; all arithmetic is checked.
+pub fn parse_memory_size(input: &str) -> Result<usize, SizeError> {
+    let input = input.trim();
+    let last = *input.as_bytes().last().ok_or(SizeError::Empty)?;
+    let (number, multiplier, has_suffix) = if last.is_ascii_digit() {
+        (input, 1_u128, false)
+    } else {
+        let multiplier = match last.to_ascii_uppercase() {
+            b'K' => 1_u128 << 10,
+            b'M' => 1_u128 << 20,
+            b'G' => 1_u128 << 30,
+            b'T' => 1_u128 << 40,
+            _ => return Err(SizeError::UnknownSuffix),
+        };
+        (&input[..input.len() - 1], multiplier, true)
     };
-    let profile = resolve_ingestion_profile(
-        NodeEnvelope {
-            host_bytes: detected.host_bytes,
-            cgroup_bytes: detected.cgroup_bytes,
-            explicit: sources(&cli.memory_envelope, "FLAREDB_MEMORY_ENVELOPE")?,
-        },
-        sources(&cli.memory_headroom, "FLAREDB_MEMORY_HEADROOM")?,
-        RuntimeRole::Writer,
-        sources(&cli.memory_ingestion, "FLAREDB_MEMORY_INGESTION")?,
-    )?;
-    tracing::info!(envelope = profile.envelope(), terms = ?profile.terms(), groups = ?profile.groups(), "Retained ingestion memory profile");
-    tracing::info!(
-        "Unmanaged memory: Kafka native fetch/receive/decompression and metadata; decoder/transform transient workspace; authoritative PK maps and validity bitmaps; query computation; caches; sealing/index/upload workspace; background tasks. Retained backing credit is not an RSS ceiling."
-    );
-    Ok(profile)
+    if number.len() > 39 {
+        return Err(SizeError::Overflow);
+    }
+    let bytes = if let Some((whole, fraction)) = number.split_once('.') {
+        if !has_suffix || fraction.is_empty() {
+            return Err(SizeError::InvalidNumber);
+        }
+        let whole = if whole.is_empty() { 0 } else { decimal(whole)? };
+        let fraction_value = decimal(fraction)?;
+        let digits = u32::try_from(fraction.len()).map_err(|_| SizeError::Overflow)?;
+        let divisor = 10_u128.checked_pow(digits).ok_or(SizeError::Overflow)?;
+        whole
+            .checked_mul(multiplier)
+            .and_then(|n| {
+                fraction_value
+                    .checked_mul(multiplier)
+                    .and_then(|v| n.checked_add(v / divisor))
+            })
+            .ok_or(SizeError::Overflow)?
+    } else {
+        decimal(number)?
+            .checked_mul(multiplier)
+            .ok_or(SizeError::Overflow)?
+    };
+    usize::try_from(bytes).map_err(|_| SizeError::Overflow)
 }
 
-/// Parse a human-readable memory size string into bytes.
-///
-/// Supports bare numbers (interpreted as bytes) and suffixes K/M/G/T
-/// (case-insensitive, powers of 1024). Decimal values are supported
-/// (e.g. "1.5G"). All arithmetic uses integer math (u128) to avoid
-/// floating-point precision loss.
-pub fn parse_memory_size(s: &str) -> Result<usize> {
-    rust_olap::memory_config::parse_memory_size(s).map_err(anyhow::Error::from)
+fn decimal(input: &str) -> Result<u128, SizeError> {
+    if input.is_empty() {
+        return Err(SizeError::InvalidNumber);
+    }
+    input.bytes().try_fold(0_u128, |value, digit| {
+        if !digit.is_ascii_digit() {
+            return Err(SizeError::InvalidNumber);
+        }
+        value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u128::from(digit - b'0')))
+            .ok_or(SizeError::Overflow)
+    })
 }
 
 /// The cgroup v1 sentinel value for "no limit" (`LONG_MAX` page-aligned down to 4096 bytes).
@@ -295,7 +301,7 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<usize> {
         tracing::info!(
             detected_mb = total / (1024 * 1024),
             limit_mb = limit / (1024 * 1024),
-            "Auto-detected system memory, using 75% for queries and decoded columns"
+            "Auto-detected system memory, using 75% for queries, decoded columns and ingestion reservations"
         );
         return Ok(limit);
     }
@@ -390,6 +396,39 @@ mod tests {
             bytes,
             1024 * 1024 * 1024 * 1024,
             "1T should be 1024^4 bytes"
+        );
+    }
+
+    /// Carried over from the deleted startup-profile grammar test: the parser still
+    /// sizes every cache flag, so its accepted and rejected grammar stays covered.
+    #[test]
+    fn parse_memory_size_checked_grammar() {
+        for (text, bytes) in [
+            ("512M", 512 << 20),
+            ("1.5G", 3 << 29),
+            (" .5g ", 1 << 29),
+            ("0", 0),
+            ("1.1K", 1126),
+        ] {
+            assert_eq!(parse_memory_size(text), Ok(bytes));
+        }
+        for text in [
+            "",
+            "+1",
+            "-1K",
+            "1e3",
+            "1..2G",
+            "1.G",
+            ".5",
+            "1.5",
+            "9999999999999999999999999999999999999999999T",
+            "340282366920938463463374607431768211455T",
+        ] {
+            assert!(parse_memory_size(text).is_err(), "{text}");
+        }
+        assert_eq!(
+            parse_memory_size(&format!("{}0", usize::MAX)),
+            Err(SizeError::Overflow)
         );
     }
 

@@ -4784,7 +4784,6 @@ dependencies = [
  "arrow-flight",
  "async-trait",
  "axum",
- "bytemuck",
  "bytes",
  "chrono",
  "clap",

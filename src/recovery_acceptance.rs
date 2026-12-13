@@ -2168,7 +2168,7 @@ fn startup_index_recovery_queues_range_index_rebuilds() {
 
 /// Exercise the command, not only its preflight helper. Each refusal compares
 /// persisted and in-memory catalog state, provider identity, runtime identity,
-/// native queue counts, registries and retained admission credit.
+/// native queue counts and registries.
 async fn refusal_provider(
     startup: &Startup,
     table: &str,

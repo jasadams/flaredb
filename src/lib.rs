@@ -78,6 +78,3 @@ pub fn register_s3_object_store(
 
 #[cfg(test)]
 pub mod test_utils;
-
-pub mod memory_budget;
-pub mod memory_config;

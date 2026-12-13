@@ -129,7 +129,7 @@ fn shared_cache(limit: usize) -> (Arc<DecodedColumnCache>, Arc<SharedCacheMemory
 }
 
 #[tokio::test]
-async fn query_memory_pressure_reclaims_idle_sql_cache_and_allows_refill() {
+async fn query_pool_pressure_reclaims_idle_sql_cache_and_allows_refill() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
     let (cache, pool) = shared_cache(64 * 1024);
