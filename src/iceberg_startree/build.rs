@@ -436,7 +436,6 @@ impl IcebergStarTreeBuildJob {
         // 5. Register the binding so SEAM 1/2 serve it.
         let url = artifact_url(&store, &key);
         registry.mark_ready(&qualified, snapshot.snapshot_id, Arc::from(url.as_str()));
-        registry.observe_current_snapshot(&qualified, snapshot.snapshot_id);
 
         Ok(snapshot.snapshot_id)
     }

@@ -356,7 +356,6 @@ pub async fn execute_startree_ddl(
 
             // Register Pending for the current snapshot, then spawn the build.
             registry.register_config(&qualified, config.clone(), snapshot.snapshot_id);
-            registry.observe_current_snapshot(&qualified, snapshot.snapshot_id);
 
             let job = IcebergStarTreeBuildJob {
                 catalog_name: catalog.clone(),

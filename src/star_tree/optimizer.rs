@@ -1017,12 +1017,20 @@ impl StarTreeOptimizer {
             let Some(snapshot_id) = iceberg.snapshot_id() else {
                 return Ok(None); // an empty pinned table has no artifact.
             };
+            // Physical planning routes a foreign node through the segment
+            // source, which requires this catalog to be registered. Refuse the
+            // rewrite here rather than fail later with a misrouted capture.
+            let Some(registry) = self.iceberg_registry.as_ref() else {
+                return Ok(None);
+            };
+            let Some(catalog_name) = table_scan.table_name.catalog() else {
+                return Ok(None);
+            };
+            if !registry.has_catalog(catalog_name) {
+                return Ok(None);
+            }
             let qualified = table_scan.table_name.to_string();
-            let Some(ready) = self
-                .iceberg_registry
-                .as_ref()
-                .and_then(|registry| registry.ready_artifact(&qualified, snapshot_id.0))
-            else {
+            let Some(ready) = registry.ready_artifact(&qualified, snapshot_id.0) else {
                 tracing::debug!(
                     table = %qualified,
                     snapshot = snapshot_id.0,
@@ -1033,6 +1041,7 @@ impl StarTreeOptimizer {
             let pinned = Arc::new(crate::query_exec::ForeignPinnedTable {
                 table: Arc::clone(iceberg.table()),
                 snapshot_id: snapshot_id.0,
+                artifact: ready.clone(),
             });
             return Ok(Some(ResolvedRewrite::StarTree {
                 config: ready.config,
@@ -3466,7 +3475,6 @@ mod tests {
             .register_catalog("lake", lake_catalog().await, None)
             .expect("register catalog");
         registry.register_config("lake.demo.events", foreign_events_config(), 100);
-        registry.observe_current_snapshot("lake.demo.events", 100);
         registry.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
 
         let optimizer = StarTreeOptimizer::new(empty_owned_catalog())

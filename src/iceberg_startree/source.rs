@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use iceberg::{Catalog, NamespaceIdent, TableIdent};
+use iceberg::Catalog;
 
 use crate::iceberg_startree::registry::IcebergStarTreeRegistry;
 use crate::iceberg_startree::segment::IcebergStarTreeSegment;
@@ -102,72 +102,48 @@ impl IcebergSegmentSource {
         self.registry.has_catalog(catalog_name)
     }
 
-    /// Resolve the servable star-tree segments for `table`.
-    ///
-    /// Returns `Ok(vec![])` (scan fallback) when no `Ready` artifact is bound to
-    /// the table's current snapshot. Never reads the Iceberg Parquet.
-    ///
-    /// # Errors
-    /// Catalog load, artifact download, or index deserialization failures.
-    pub async fn segments_for(&self, table: &IcebergTableRef) -> Result<Vec<Arc<dyn Segment>>> {
-        let Some((catalog, _object_store)) = self.registry.catalog(&table.catalog)? else {
-            // Not an attached Iceberg catalog → not ours; scan fallback.
-            return Ok(vec![]);
-        };
-        let ident = TableIdent::new(
-            NamespaceIdent::new(table.namespace.clone()),
-            table.table.clone(),
-        );
-        let loaded = catalog
-            .load_table(&ident)
-            .await
-            .with_context(|| format!("failed to load Iceberg table '{}'", table.qualified()))?;
-        let Some(snapshot_id) = loaded.metadata().current_snapshot_id() else {
-            return Ok(vec![]); // empty table → scan fallback.
-        };
-        self.registry
-            .observe_current_snapshot(&table.qualified(), snapshot_id);
-        self.segments_for_bounded_snapshot(table, snapshot_id, Some(Arc::new(loaded)))
-            .await
-    }
-
-    /// Resolve segments for one known snapshot.
+    /// Resolve the servable segment for one known snapshot.
     ///
     /// `loaded` pins the raw-scan fallback to the same table generation as the
-    /// caller's capture; pass it whenever the snapshot did not come from a
-    /// second catalog load.
+    /// caller's capture. Returns `Ok(vec![])` when no `Ready` artifact is bound
+    /// to this snapshot.
     pub async fn segments_for_snapshot(
         &self,
         table: &IcebergTableRef,
         snapshot_id: i64,
         loaded: Option<Arc<iceberg::table::Table>>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        self.segments_for_bounded_snapshot(table, snapshot_id, loaded)
+        let qualified = table.qualified();
+        let Some(artifact) = self.registry.ready_artifact(&qualified, snapshot_id) else {
+            return Ok(vec![]);
+        };
+        self.segments_for_artifact(table, snapshot_id, &artifact, loaded)
             .await
     }
 
-    pub(crate) async fn segments_for_bounded_snapshot(
+    /// Build the segment for exactly `artifact`, the one the statement's
+    /// optimizer chose. No registry lookup happens here.
+    pub(crate) async fn segments_for_artifact(
         &self,
         table: &IcebergTableRef,
         snapshot_id: i64,
+        artifact: &crate::iceberg_startree::registry::ReadyArtifact,
         loaded: Option<Arc<iceberg::table::Table>>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
         let qualified = table.qualified();
-        // Only a Ready artifact bound to THIS snapshot is servable. Anything else
-        // (unbuilt, advanced, `MoR` snapshot) → scan fallback.
-        let Some(ready) = self.registry.ready_artifact(&qualified, snapshot_id) else {
-            return Ok(vec![]);
-        };
-
         let index = self
-            .load_index(&table.catalog, &ready.artifact_url, snapshot_id, &qualified)
+            .load_index(
+                &table.catalog,
+                &artifact.artifact_url,
+                snapshot_id,
+                &qualified,
+            )
             .await?;
-
         let mut segment = IcebergStarTreeSegment::new(
             Arc::from(qualified.as_str()),
             SnapshotId(snapshot_id),
             index,
-            ready.config,
+            artifact.config.clone(),
         );
         if let Some(loaded) = loaded {
             segment =
