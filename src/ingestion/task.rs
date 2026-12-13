@@ -1591,27 +1591,6 @@ impl IngestionTask {
         Ok(())
     }
 
-    /// Process RSS in KiB for seal diagnostics.
-    fn process_rss_kib() -> Option<u64> {
-        #[cfg(target_os = "linux")]
-        {
-            let status = std::fs::read_to_string("/proc/self/status").ok()?;
-            return status.lines().find_map(|line| {
-                line.strip_prefix("VmRSS:")
-                    .and_then(|rest| rest.trim().split_whitespace().next())
-                    .and_then(|kib| kib.parse().ok())
-            });
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let output = std::process::Command::new("ps")
-                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-                .output()
-                .ok()?;
-            String::from_utf8(output.stdout).ok()?.trim().parse().ok()
-        }
-    }
-
     fn pause(ctx: &LoopContext, consumer: &StreamConsumer, paused: bool) {
         let mut partitions = TopicPartitionList::new();
         partitions.add_partition(&ctx.config.topic, ctx.partition);
@@ -1802,7 +1781,6 @@ impl IngestionTask {
             }
         }
 
-        let rss_after_capture = Self::process_rss_kib();
         let flush_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
         tracing::info!(
             table = ctx.config.table_name,
@@ -1810,12 +1788,6 @@ impl IngestionTask {
             estimated_bytes,
             estimated_mb = estimated_bytes / (1024 * 1024),
             "flushing segment",
-        );
-        tracing::info!(
-            table = ctx.config.table_name,
-            rss_after_capture_kib = rss_after_capture,
-            rows = flush_rows,
-            "seal memory before writing"
         );
 
         // Look up the table's index/write config from the catalog so we can build
@@ -1854,17 +1826,10 @@ impl IngestionTask {
         )
         .await;
         let flush_elapsed = flush_start.elapsed().as_secs_f64();
-        let rss_after_seal = Self::process_rss_kib();
 
         metrics::histogram!("flaredb_flush_duration_seconds", "table" => ctx.config.table_name.clone())
             .record(flush_elapsed);
 
-        tracing::info!(
-            table = ctx.config.table_name,
-            rss_after_seal_kib = rss_after_seal,
-            flush_elapsed,
-            "seal memory after writing"
-        );
         let segment_meta = Self::record_flush_outcome(ctx, segment_meta)?;
 
         if let Some(meta) = segment_meta {

@@ -216,14 +216,15 @@ candidate run (FLA-244+, after step 6) applies a byte limit, and with headroom
 above the row target so rows still govern:
 
 ```bash
-# Candidate only: events are ~259 B/row, so 1,425,000 rows is ~369 MB. 600 MB
-# gives 1.6x headroom, keeping the row limit in charge while bounding a segment.
-jq '.ingestionConfig.maxSegmentBytes=600000000' $WORK/tables/events.json > $WORK/t && mv $WORK/t $WORK/tables/events.json
+# Candidate only: the real segment measure is ~512 B/row, so 1,425,000 rows is
+# ~730 MB. 1.1 GB gives 1.5x headroom, keeping the row limit in charge while
+# bounding a segment.
+jq '.ingestionConfig.maxSegmentBytes=1100000000' $WORK/tables/events.json > $WORK/t && mv $WORK/t $WORK/tables/events.json
 ```
 
 Each topic has one partition. The candidate's fixed reservation is then
-`events` 2 x 600 MB = 1.2 GB, `profiles` and `sessions` 2 x 128 MiB each
-(0.5 GB) and three 256 KiB queues: about 1.7 GB of the recipe's
+`events` 2 x 1.1 GB = 2.2 GB, `profiles` and `sessions` 2 x 128 MiB each
+(0.5 GB) and three 256 KiB queues: about 2.7 GB of the recipe's
 `--memory-limit 18G`, leaving query and cache headroom.
 
 **6. Build FlareDB at the baseline commit and start it once.** Do not stop it between ingest and

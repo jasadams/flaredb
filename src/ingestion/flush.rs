@@ -27,27 +27,6 @@ use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 
-/// Process RSS in KiB for seal diagnostics.
-fn process_rss_kib() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        return status.lines().find_map(|line| {
-            line.strip_prefix("VmRSS:")
-                .and_then(|rest| rest.trim().split_whitespace().next())
-                .and_then(|kib| kib.parse().ok())
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let output = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()?;
-        String::from_utf8(output.stdout).ok()?.trim().parse().ok()
-    }
-}
-
 /// The sidecar indexes a seal builds from the in-memory batch.
 ///
 /// Bloom filters, the sort column and no-dictionary columns are Parquet write
@@ -127,26 +106,25 @@ pub async fn seal_segment(
     }
 
     // The Iceberg writer casts each dictionary-encoded batch to the table schema
-    // as it writes it, one batch at a time. An unordered sort column needs the
-    // full converted copy before the commit; an already-ordered one streams.
-    let needs_sort = match write_config.sorted_column {
-        Some(column) if !batches_are_sorted(&batches, column)? => Some(column),
-        Some(_) | None => None,
-    };
-    let prepared = if let Some(column) = needs_sort {
-        let mut converted = Vec::with_capacity(batches.len());
-        for batch in &batches {
-            converted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
-                batch, &schema,
-            )?);
-        }
-        let merged = concat_batches(&schema, &converted)
-            .context("failed to concatenate record batches for seal")?;
-        drop(converted);
-        Some(vec![sort_batch_by_column(&merged, column)?])
-    } else {
-        None
-    };
+    // as it writes it, one batch at a time.
+    let has_sidecars = indexes.star_tree.is_some()
+        || indexes
+            .inverted_index_columns
+            .is_some_and(|columns| !columns.is_empty())
+        || indexes
+            .range_index_columns
+            .is_some_and(|columns| !columns.is_empty());
+    // An unordered sort column needs a sorted copy. Sort the dictionary-encoded
+    // data and take/convert one output chunk at a time; the merged dictionary
+    // and converted chunks never triple with an extra merged/sorted copy.
+    let mut prepared = None;
+    let mut batches = batches;
+    if let Some(column) = write_config.sorted_column
+        && !batches_are_sorted(&batches, column)?
+    {
+        prepared = Some(sorted_table_batches(&schema, &batches, column)?);
+        drop(std::mem::take(&mut batches));
+    }
 
     let commit = SegmentCommit {
         table: table_name,
@@ -164,16 +142,12 @@ pub async fn seal_segment(
         .await
         .with_context(|| format!("Iceberg commit failed for segment '{segment_id}'"))?;
 
-    tracing::info!(
-        rss_after_commit_kib = process_rss_kib(),
-        table = table_name,
-        "seal memory after the Iceberg commit"
-    );
-    // Convert for the sidecars after the commit, dropping each dictionary batch
-    // as its table-schema copy is built. An already-ordered sort column kept the
-    // dictionary batches for the streaming commit, so convert here; an unordered
-    // one prepared its sorted copy above.
-    let converted = if let Some(prepared) = prepared {
+    // Only a table with sidecar indexes needs the table-schema copy. Convert an
+    // ordered capture here, one batch at a time; an unordered one already has
+    // its sorted table-schema chunks.
+    let converted = if !has_sidecars {
+        Vec::new()
+    } else if let Some(prepared) = prepared {
         prepared
     } else {
         let mut converted = Vec::with_capacity(batches.len());
@@ -191,12 +165,11 @@ pub async fn seal_segment(
             segment_dir.display()
         )
     })?;
-    let built = build_sidecars(converted, indexes, segment_dir.clone()).await?;
-    tracing::info!(
-        rss_after_sidecars_kib = process_rss_kib(),
-        table = table_name,
-        "seal memory after the sidecars"
-    );
+    let built = if has_sidecars {
+        build_sidecars(converted, indexes, segment_dir.clone()).await?
+    } else {
+        SegmentIndexes::default()
+    };
     // The record names the committed file the indexes were built over, so a
     // restart can tell they still describe it. A segment with no index has
     // nothing to record.
@@ -318,24 +291,79 @@ async fn build_sidecars(
     .context("sidecar index build task panicked")?
 }
 
-/// Whether the column is non-decreasing across and within these batches.
+/// Sort dictionary-encoded batches by `column` and return table-schema chunks.
+///
+/// Only the sort key is merged, the dictionary rows are taken one output chunk
+/// at a time, and each chunk is converted to plain strings as it is produced, so
+/// merged/sorted/converted full copies never coexist.
+fn sorted_table_batches(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    column: &str,
+) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::array::UInt32Array;
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dict_schema = batches[0].schema();
+    let merged = concat_batches(&dict_schema, batches)
+        .context("failed to concatenate dictionary batches for sorting")?;
+    let index = merged
+        .schema()
+        .index_of(column)
+        .with_context(|| format!("sorted column '{column}' not found"))?;
+    let indices = datafusion::arrow::compute::sort_to_indices(merged.column(index), None, None)
+        .context("failed to compute sort indices")?;
+    const CHUNK_ROWS: usize = 10_000;
+    let mut sorted = Vec::with_capacity(indices.len().div_ceil(CHUNK_ROWS));
+    let mut start = 0;
+    while start < indices.len() {
+        let len = CHUNK_ROWS.min(indices.len() - start);
+        let chunk = UInt32Array::from(indices.values().slice(start, len).to_vec());
+        let columns = merged
+            .columns()
+            .iter()
+            .map(|column_array| {
+                datafusion::arrow::compute::take(column_array.as_ref(), &chunk, None)
+                    .context("failed to sort a dictionary batch")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let sorted_dict =
+            RecordBatch::try_new(Arc::clone(&dict_schema), columns).context("sorted batch")?;
+        sorted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
+            &sorted_dict,
+            schema,
+        )?);
+        start += len;
+    }
+    Ok(sorted)
+}
+
+/// Whether the column is non-decreasing across and within these batches, with
+/// nulls ordered first (the same order the Parquet sorting metadata describes).
 fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool> {
+    let mut previous: Option<datafusion::common::ScalarValue> = None;
     for batch in batches {
         let index = batch
             .schema()
             .index_of(column_name)
             .with_context(|| format!("sorted column '{column_name}' not found"))?;
-        let indices = datafusion::arrow::compute::sort_to_indices(batch.column(index), None, None)
-            .context("failed to inspect sorted column")?;
-        let sequential = indices
-            .values()
-            .iter()
-            .enumerate()
-            .all(|(position, index)| {
-                u32::try_from(position).is_ok_and(|position| position == *index)
-            });
-        if !sequential {
-            return Ok(false);
+        let column = batch.column(index);
+        for row in 0..column.len() {
+            let value = datafusion::common::ScalarValue::try_from_array(column, row)
+                .with_context(|| format!("read sorted column '{column_name}' row {row}"))?;
+            if let Some(previous) = &previous {
+                let ordered = match (previous.is_null(), value.is_null()) {
+                    (true, _) => true,
+                    (false, true) => false,
+                    (false, false) => previous <= &value,
+                    (true, true) => true,
+                };
+                if !ordered {
+                    return Ok(false);
+                }
+            }
+            previous = Some(value);
         }
     }
     Ok(true)
@@ -594,6 +622,33 @@ mod tests {
         )
         .await;
         assert_eq!(read_ids(meta.parquet_location.as_str()), [1, 3, 5]);
+    }
+
+    #[tokio::test]
+    async fn seal_sorts_across_a_chunk_boundary_that_is_out_of_order() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        // Each batch is sorted on its own, but 3 > 2 across the boundary.
+        let meta = seal_with(
+            &sink,
+            SealSpec::new(
+                data.path(),
+                "events",
+                test_schema(),
+                vec![
+                    make_batch(&[1, 3], &["a", "b"], &[1.0, 2.0]),
+                    make_batch(&[2, 4], &["c", "d"], &[3.0, 4.0]),
+                ],
+                0,
+                10,
+            )
+            .write_config(SegmentWriteConfig {
+                sorted_column: Some("id"),
+                ..SegmentWriteConfig::default()
+            }),
+        )
+        .await;
+        assert_eq!(read_ids(meta.parquet_location.as_str()), [1, 2, 3, 4]);
     }
 
     #[tokio::test]

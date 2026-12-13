@@ -77,25 +77,14 @@ pub fn validate_environment() -> Result<()> {
 /// Pure form of [`validate_environment`], so tests need not mutate the
 /// process-global environment.
 fn validate_environment_values(rows: Option<String>, bytes: Option<String>) -> Result<()> {
-    if let Some(val) = rows {
-        let rows = val.parse::<usize>().with_context(|| {
-            format!("FLAREDB_MAX_ROWS_PER_SEGMENT={val:?} is not a valid row count")
-        })?;
-        anyhow::ensure!(
-            (1_000..=10_000_000).contains(&rows),
-            "FLAREDB_MAX_ROWS_PER_SEGMENT={rows} is outside 1,000..10,000,000"
-        );
-    }
-    if let Some(val) = bytes {
-        let bytes = val.parse::<u64>().with_context(|| {
-            format!("FLAREDB_MAX_SEGMENT_BYTES={val:?} is not a valid byte count")
-        })?;
-        anyhow::ensure!(
-            bytes >= 1_024 * 1_024,
-            "FLAREDB_MAX_SEGMENT_BYTES={bytes} is below 1,048,576 (1 MB)"
-        );
-    }
-    Ok(())
+    let config = IngestionConfig::new(
+        "localhost:9092".to_owned(),
+        "validation".to_owned(),
+        "validation".to_owned(),
+        "validation".to_owned(),
+    )
+    .apply_overrides(None, None, None, rows, bytes)?;
+    config.validate()
 }
 
 impl IngestionConfig {

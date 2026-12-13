@@ -2,7 +2,7 @@
 //!
 //! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`],
 //! and each partition also holds its fixed native receive queue. During a seal
-//! during a seal the segment and its table-schema capture coexist (the capture
+//! the segment and its table-schema capture coexist (the capture
 //! is built from the dictionary-encoded segment one batch at a time), so one
 //! partition can hold **two** full segments at once. That bounds a table's
 //! ingestion memory at `partitions × (2 × max_segment_bytes + queue)`, and the

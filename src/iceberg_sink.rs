@@ -980,15 +980,10 @@ impl IcebergSink {
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
-        let data_files = write_batches_as_data_files(
-            &tbl,
-            batches,
-            arrow_schema,
-            props,
-            SEGMENT_FILE_TARGET_SIZE,
-        )
-        .await
-        .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
+        let data_files =
+            write_batches_as_data_files(&tbl, batches, props, SEGMENT_FILE_TARGET_SIZE)
+                .await
+                .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
         // Capture each data file's URL/size/rows BEFORE `add_data_files` consumes
         // the `Vec<DataFile>` — single-copy step 4 stores the URL as the segment's
@@ -1627,7 +1622,6 @@ fn build_segment_writer_properties(
 async fn write_batches_as_data_files(
     table: &Table,
     batches: &[RecordBatch],
-    arrow_schema: &ArrowSchema,
     props: WriterProperties,
     target_file_size: usize,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
@@ -1665,18 +1659,10 @@ async fn write_batches_as_data_files(
             .try_into()
             .context("derive arrow schema from table")?,
     );
-    let expected = Arc::new(arrow_schema.clone());
     for batch in batches {
-        // A streaming capture stays dictionary-encoded; convert one batch here
-        // as it is written so its dictionary and plain copies never coexist
-        // whole.
-        let batch = if batch.schema().fields() == expected.fields() {
-            batch.clone()
-        } else {
-            crate::ingestion::mutable_segment::cast_to_table_schema(batch, &expected)
-                .context("convert dictionary-encoded batch for the writer")?
-        };
-        let aligned = crate::iceberg_schema::cast_batch_to_schema(&batch, &table_arrow)
+        // One cast handles both the dictionary-encoded capture columns and the
+        // Iceberg timestamp/narrowing bridge.
+        let aligned = crate::iceberg_schema::cast_batch_to_schema(batch, &table_arrow)
             .context("align batch to table schema")?;
         writer.write(aligned).await.context("write batch")?;
     }
@@ -1857,15 +1843,9 @@ mod tests {
         )
         .expect("raw batch");
         let props = build_segment_writer_properties(schema.as_ref(), SegmentWriteConfig::default());
-        let files = write_batches_as_data_files(
-            &table,
-            &[batch],
-            schema.as_ref(),
-            props,
-            SEGMENT_FILE_TARGET_SIZE,
-        )
-        .await
-        .expect("write a raw data file");
+        let files = write_batches_as_data_files(&table, &[batch], props, SEGMENT_FILE_TARGET_SIZE)
+            .await
+            .expect("write a raw data file");
         let tx = Transaction::new(&table);
         let applied = tx
             .fast_append()
@@ -3090,7 +3070,7 @@ mod tests {
         let props = || build_segment_writer_properties(&schema, SegmentWriteConfig::default());
 
         // A tiny target does roll: the premise of the test.
-        let rolled = write_batches_as_data_files(&table, &batches, schema.as_ref(), props(), 1)
+        let rolled = write_batches_as_data_files(&table, &batches, props(), 1)
             .await
             .unwrap();
         assert!(
@@ -3099,15 +3079,10 @@ mod tests {
         );
 
         // The target a seal uses never does, so the segment stays one file.
-        let sealed = write_batches_as_data_files(
-            &table,
-            &batches,
-            schema.as_ref(),
-            props(),
-            SEGMENT_FILE_TARGET_SIZE,
-        )
-        .await
-        .unwrap();
+        let sealed =
+            write_batches_as_data_files(&table, &batches, props(), SEGMENT_FILE_TARGET_SIZE)
+                .await
+                .unwrap();
         assert_eq!(sealed.len(), 1);
         assert_eq!(sealed[0].record_count(), 200_000);
     }

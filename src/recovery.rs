@@ -586,7 +586,9 @@ fn stop_unregistered_source(source: &crate::table_source::LiveSource) {
     for task in source.tasks() {
         task.request_shutdown();
     }
-    source.release_memory();
+    // The caller drops the source on return, which returns its reservation; its
+    // tasks were told to stop and are retired by the dispatcher. Unactivated
+    // partitions hold no rows.
 }
 
 /// Start the pipeline of one ingestion table: one mutable segment and task per
@@ -720,8 +722,12 @@ fn start_ingestion_pipeline_with(
             .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
         Ok(())
     })();
-    // Nothing activated yet: dropping the source returns its reservation.
-    registered?;
+    if let Err(error) = registered {
+        // A partial registration (session table done, provider registry or
+        // mutable registry failed) must be undone before returning.
+        unregister_started_table(ctx, repl_state, table_name);
+        return Err(error);
+    }
     // Register before activating: on a registration failure nothing was
     // started, and on an activation failure the registrations are undone.
     if let Err(error) = probe_and_start(&source, &metadata, probe) {

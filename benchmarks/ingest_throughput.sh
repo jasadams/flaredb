@@ -7,7 +7,7 @@
 # reports rows/min and CPU from first record to the last offset.
 #
 #   benchmarks/ingest_throughput.sh [--rows N] [--bin PATH] [--segment-rows N]
-#                                   [--copy-from NETWORK:BROKERS]
+#                                   [--copy-from NETWORK:BROKERS] [--no-indexes] [--reverse]
 #
 # --copy-from reads the first N records of topic `unified-events` from another
 # Redpanda (read-only, no consumer group, through a throwaway container on that
@@ -23,6 +23,8 @@ ROWS=300000
 BIN=
 SEGMENT_ROWS=100000
 COPY_FROM=
+NO_INDEXES=0
+REVERSE=0
 RT=${CONTAINER_RT:-docker}
 PORT_KAFKA=29192
 PORT_HTTP=28214
@@ -33,6 +35,8 @@ while [ $# -gt 0 ]; do
     --bin) BIN=$2; shift 2 ;;
     --segment-rows) SEGMENT_ROWS=$2; shift 2 ;;
     --copy-from) COPY_FROM=$2; shift 2 ;;
+    --no-indexes) NO_INDEXES=1; shift ;;
+    --reverse) REVERSE=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -67,18 +71,28 @@ if [ -n "$COPY_FROM" ]; then
     -X "brokers=$SRC_BROKERS" topic consume unified-events -o start -n "$ROWS" -f '%v\n' \
     | $RT exec -i "$NAME" rpk topic produce unified-events >/dev/null
 else
-  python3 "$HERE/gen_events.py" "$ROWS" | $RT exec -i "$NAME" rpk topic produce unified-events >/dev/null
+  if [ "$REVERSE" = 1 ]; then
+    if command -v tac >/dev/null 2>&1; then
+      python3 "$HERE/gen_events.py" "$ROWS" | tac
+    else
+      python3 "$HERE/gen_events.py" "$ROWS" | tail -r
+    fi | $RT exec -i "$NAME" rpk topic produce unified-events >/dev/null
+  else
+    python3 "$HERE/gen_events.py" "$ROWS" | $RT exec -i "$NAME" rpk topic produce unified-events >/dev/null
+  fi
 fi
 END=$($RT exec "$NAME" rpk topic describe unified-events -p | awk 'NR>1 {print $6}')
 [ "$END" = "$ROWS" ] || { echo "topic holds $END records, expected $ROWS" >&2; exit 1; }
 
 mkdir -p "$WORK/tables" "$WORK/data"
-python3 - "$ROOT/deploy/config/events.json" "$WORK/tables/events.json" "$PORT_KAFKA" "$SEGMENT_ROWS" <<'PY'
+python3 - "$ROOT/deploy/config/events.json" "$WORK/tables/events.json" "$PORT_KAFKA" "$SEGMENT_ROWS" "$NO_INDEXES" <<'PY'
 import json, sys
-src, dst, port, seg = sys.argv[1:]
+src, dst, port, seg, no_indexes = sys.argv[1:6]
 cfg = json.load(open(src))
 cfg["ingestionConfig"]["brokers"] = f"localhost:{port}"
 cfg["ingestionConfig"]["maxRowsPerSegment"] = int(seg)
+if no_indexes == "1":
+    cfg.pop("indexConfig", None)
 json.dump(cfg, open(dst, "w"))
 PY
 
@@ -137,37 +151,14 @@ PY
 python3 - "$WORK/server.log" <<'PY'
 import re, sys
 seals = []
-capture = []
-after = []
-commit = []
-sidecars = []
+
 for line in open(sys.argv[1], errors="replace"):
     if "flushing segment" in line:
         rows = re.search(r"rows=(\d+)", line)
         mib = re.search(r"estimated_mb=(\d+)", line)
         if rows and mib:
             seals.append((int(rows.group(1)), int(mib.group(1))))
-    if "seal memory before writing" in line:
-        value = re.search(r"rss_after_capture_kib=(\d+)", line)
-        if value:
-            capture.append(int(value.group(1)))
-    if "seal memory after writing" in line:
-        value = re.search(r"rss_after_seal_kib=(\d+)", line)
-        if value:
-            after.append(int(value.group(1)))
-    if "seal memory after the Iceberg commit" in line:
-        value = re.search(r"rss_after_commit_kib=(\d+)", line)
-        if value:
-            commit.append(int(value.group(1)))
-    if "seal memory after the sidecars" in line:
-        value = re.search(r"rss_after_sidecars_kib=(\d+)", line)
-        if value:
-            sidecars.append(int(value.group(1)))
 print(f"segments={len(seals)} "
       f"segment_rows={[rows for rows, _ in seals]} "
       f"segment_mib={[mib for _, mib in seals]}")
-print(f"seal_rss_after_capture_mib={[kib // 1024 for kib in capture]} "
-      f"seal_rss_after_commit_mib={[kib // 1024 for kib in commit]} "
-      f"seal_rss_after_sidecars_mib={[kib // 1024 for kib in sidecars]} "
-      f"seal_rss_after_write_mib={[kib // 1024 for kib in after]}")
 PY
