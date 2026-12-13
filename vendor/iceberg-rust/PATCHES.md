@@ -124,10 +124,10 @@ but still has no delete-commit action (#1104, PR #2203/#2678/#2785 unmerged), so
 this action has no upstream equivalent yet.
 
 Measured the same way as the patch above (added lines outside the first upstream
-`#[cfg(test)] mod tests`), the prototype adds **292 lines** and removes 45 across
-`transaction/{append,mod,row_delta,snapshot}.rs` (247 net; 119 of the added lines
+`#[cfg(test)] mod tests`), the prototype adds **313 lines** and removes 23 across
+`transaction/{append,mod,row_delta,snapshot}.rs` (290 net; 119 of the added lines
 are the new action). The production patch above is 381 added lines, so the carried
-fork is 673 added lines. It is kept on its own commit, to be carried until
+fork is 694 added lines. It is kept on its own commit, to be carried until
 upstream #2203 (or its successor) lands or the implementation ticket replaces it;
 prefer upstreaming it over carrying it long-term. It has no fork tests, requires
 one data file per delete file, and refuses v3 tables.
