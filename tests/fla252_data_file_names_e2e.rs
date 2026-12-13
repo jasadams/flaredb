@@ -29,15 +29,10 @@ use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
 use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::column_cache::DecodedColumnCache;
 use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
-use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
-use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
-use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::storage_drop::{DropRegistries, drop_table};
 use rust_olap::table_settings::TableSettings;
 use tempfile::TempDir;
@@ -123,58 +118,6 @@ async fn ids(ctx: &SessionContext, sql: &str) -> Vec<i64> {
         .collect()
 }
 
-/// The production session wiring (what `common::create_test_session_with_bitmaps`
-/// mirrors) with a footer cache that actually retains entries: that helper builds
-/// `ParquetMetadataCache::new(0)`, a disabled cache, so "warm" would be false.
-fn build_session(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    bitmaps: &rust_olap::bitmap_registry::BitmapRegistry,
-    config: &Arc<ObjectStorageConfig>,
-    sink: &Arc<IcebergSink>,
-    metadata_cache: Arc<ParquetMetadataCache>,
-) -> SessionContext {
-    let inverted_cache = Arc::new(InvertedIndexCache::new(64 * 1024 * 1024));
-    let bloom_cache = Arc::new(BloomFilterCache::new(32 * 1024 * 1024));
-    let column_cache = Arc::new(DecodedColumnCache::new(64 * 1024 * 1024));
-    let olap_schema = OlapSchema::new(
-        Arc::clone(catalog),
-        Arc::clone(&inverted_cache),
-        Arc::clone(&bloom_cache),
-        None,
-        Arc::clone(&metadata_cache),
-    )
-    .with_bitmap_registry(Arc::clone(bitmaps))
-    .with_object_store_config(Some(Arc::clone(config)));
-    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
-    let index_cache = Arc::new(StarTreeIndexCache::new(64 * 1024 * 1024));
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        index_cache,
-        Some(inverted_cache),
-        Some(bloom_cache),
-        None,
-        Arc::clone(sink),
-    )
-    .with_column_cache(column_cache)
-    .with_metadata_cache(Arc::clone(&metadata_cache))
-    .with_bitmap_registry(Arc::clone(bitmaps))
-    .with_object_store_config(Arc::clone(config));
-    let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(planner)],
-    };
-    let mut parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(sink));
-    parts.object_store = Some(Arc::clone(config));
-    let ctx = rust_olap::session::build_session(parts).expect("build the FlareDB session");
-    ctx.catalog("datafusion")
-        .expect("default catalog")
-        .register_schema("public", Arc::new(olap_schema))
-        .expect("register schema");
-    ctx
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
     let tmp = TempDir::new().expect("temp dir");
@@ -214,15 +157,18 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
         .expect("publish the first segment");
 
     let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
-    // The shared session builder disables the footer cache (`new(0)`), so build
-    // the production wiring here with a cache that actually retains entries.
+    // A footer cache that retains entries; the shared builder's default
+    // `new(0)` disables storage, so "warm" would be false.
     let metadata_cache = Arc::new(ParquetMetadataCache::new(64));
-    let ctx = build_session(
+    let (ctx, _inverted, _providers) = common::create_test_session_with_metadata_cache(
         &catalog,
         &data_dir,
-        &bitmaps,
-        &config,
-        &sink,
+        None,
+        None,
+        Some(Arc::clone(&config)),
+        Arc::clone(&sink),
+        Arc::clone(&bitmaps),
+        None,
         Arc::clone(&metadata_cache),
     );
 

@@ -1011,25 +1011,29 @@ impl IcebergSink {
             .apply(tx.clone())
             .context("failed to build fast-append action")?;
         if let Err(error) = applied.commit(self.catalog.as_ref()).await {
-            // The file this attempt wrote is unreferenced only when the catalog
-            // certainly refused the commit. Every `ErrorKind` except
-            // `Unexpected` is such a refusal: `CatalogCommitConflicts` (OCC
-            // requirements), `PreconditionFailed` (requirements),
-            // `DataInvalid`, `TableNotFound`/`NamespaceNotFound`,
-            // `*AlreadyExists` and `FeatureUnsupported` are all produced before
-            // a metadata pointer can move. `Unexpected` is iceberg-rust's
-            // catch-all for an internal-service or transport failure, which can
-            // surface after the swap, so an uncertain outcome keeps the file:
-            // a retry's idempotency check may find it committed, and deleting a
-            // committed data file would corrupt the table.
-            if error.kind() != iceberg::ErrorKind::Unexpected {
+            // Delete this attempt's data file(s) only when the catalog certainly
+            // applied nothing: `CatalogCommitConflicts` (the REST catalog's 409,
+            // a FileCatalog requirement conflict) and `TableNotFound` (the REST
+            // 404, a missing FileCatalog pointer). Every other kind may arrive
+            // AFTER the pointer swap — a REST `update_table` that already
+            // returned 200 can still fail while building the returned `Table`
+            // (`PreconditionFailed` from encryption metadata, `DataInvalid` from
+            // table properties) — so deleting then would remove a committed
+            // file. `ErrorKind` is non-exhaustive, so anything not named here
+            // keeps the file. The delete itself is best effort: a failure is
+            // logged and the commit error is still returned.
+            let certainly_not_committed = matches!(
+                error.kind(),
+                iceberg::ErrorKind::CatalogCommitConflicts | iceberg::ErrorKind::TableNotFound
+            );
+            if certainly_not_committed {
                 for file in &committed_files {
                     if let Err(delete) = tbl.file_io().delete(&file.url).await {
                         tracing::warn!(
                             table = %table,
                             file = %file.url,
                             error = %delete,
-                            "failed to delete the data file of a certainly-failed commit",
+                            "failed to delete the data file of a refused commit",
                         );
                     }
                 }
@@ -2070,16 +2074,39 @@ mod tests {
         );
     }
 
-    /// A seal writes its data file before it commits. When the catalog certainly
-    /// refused the commit (here an OCC-style `CatalogCommitConflicts`), that file
-    /// is unreferenced and must be deleted.
+    /// A seal writes its data file before it commits. When the catalog refuses
+    /// with `CatalogCommitConflicts` (REST 409, nothing applied), that file is
+    /// unreferenced and must be deleted.
     #[tokio::test]
-    async fn a_certain_commit_failure_leaves_no_data_file_behind() {
+    async fn a_catalog_commit_conflict_leaves_no_data_file_behind() {
         let (_directory, files) =
             commit_with_fault(iceberg::ErrorKind::CatalogCommitConflicts).await;
         assert_eq!(
             files, 0,
-            "a certainly-failed commit must not leave the attempt's data file in the warehouse"
+            "a refused commit must not leave the attempt's data file in the warehouse"
+        );
+    }
+
+    /// `TableNotFound` (REST 404) is the other allow-listed definite refusal:
+    /// nothing applied, so the file is deleted.
+    #[tokio::test]
+    async fn a_missing_table_commit_failure_leaves_no_data_file_behind() {
+        let (_directory, files) = commit_with_fault(iceberg::ErrorKind::TableNotFound).await;
+        assert_eq!(
+            files, 0,
+            "a missing table must not leave the attempt's data file in the warehouse"
+        );
+    }
+
+    /// A kind outside the allow-list can arrive after the REST server already
+    /// swapped the pointer (it is raised building the returned `Table`), so the
+    /// file must stay: it may be committed.
+    #[tokio::test]
+    async fn a_non_allow_listed_commit_failure_keeps_the_data_file() {
+        let (_directory, files) = commit_with_fault(iceberg::ErrorKind::PreconditionFailed).await;
+        assert_eq!(
+            files, 1,
+            "a kind that may follow a durable commit must keep the attempt's data file"
         );
     }
 
