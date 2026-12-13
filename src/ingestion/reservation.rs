@@ -7,6 +7,12 @@
 //! chunks taken from that capture when the sort column is unordered). One
 //! partition can therefore hold **two** full segments at once, which bounds a
 //! table's ingestion memory at `partitions × (2 × max_segment_bytes + queue)`.
+//! An out-of-order sort column adds its sort key and sort scratch on top of the
+//! figure during the seal: the merged key, `sort_to_indices`' temporary
+//! (value, index) array, and the 4 B/row sorted indices. That matters for a
+//! narrow table whose sort key is most of each row; FLA-200-shaped rows stay
+//! inside the figure (measured 225 MiB growth for a 128 MiB segment against the
+//! 256 MiB figure).
 //! The table reserves that figure once, up front, against the same `DataFusion`
 //! memory pool that queries and the decoded-column cache use. Every partition
 //! context shares the reservation slot, so dropping the source returns it only
@@ -48,6 +54,13 @@ pub const fn native_queue_bytes() -> usize {
 /// That is `2 × max_segment_bytes` (the segment and its dictionary-encoded
 /// capture a seal builds from it, plus the sorted chunks of an unordered sort
 /// column) plus its native receive queue.
+///
+/// It does not include the sort key and sort scratch an out-of-order sort column
+/// holds during the seal: the merged key, `sort_to_indices`' temporary
+/// (value, index) array, and the 4 B/row sorted indices. Those come on top and
+/// matter for a narrow table whose sort key is most of each row; FLA-200-shaped
+/// rows stay inside the figure (measured 225 MiB growth for a 128 MiB segment
+/// against 256 MiB).
 ///
 /// A segment can exceed `max_segment_bytes` by at most the batch that crossed
 /// the threshold, because the check runs after every append; that overshoot is

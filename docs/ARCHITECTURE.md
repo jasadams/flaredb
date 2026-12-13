@@ -336,7 +336,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
   once, when it starts, and grows the reservation by one partition's share when the metadata
   watcher adds a partition. The dispatcher seals inline, so no successor fills during a seal;
   the `2 ×` covers the segment being sealed and its dictionary-encoded capture (plus the sorted
-  chunks taken from it when the sort column is unordered). A table that does not fit does not
+  chunks taken from it when the sort column is unordered). An out-of-order sort column adds its
+  sort key and sort scratch during the seal (the merged key, `sort_to_indices`' temporary
+  (value, index) array and the 4 B/row sorted indices) on top of the figure; that matters for a
+  narrow table whose sort key is most of each row, while FLA-200-shaped rows stay inside it
+  (measured 225 MiB growth for a 128 MiB segment against 256 MiB). A table that does not fit does not
   start; stopping or dropping it releases the reservation. There is no per-batch accounting.
   The upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots
   after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar
