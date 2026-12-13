@@ -28,7 +28,8 @@ use crate::io::object_cache::ObjectCache;
 use crate::runtime::Runtime;
 use crate::scan::TableScanBuilder;
 use crate::spec::{
-    ManifestListReader, ManifestReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef,
+    Manifest, ManifestFile, ManifestList, ManifestListReader, ManifestReader, SchemaRef,
+    SnapshotRef, TableMetadata, TableMetadataRef,
 };
 use crate::{Error, ErrorKind, Result, TableIdent};
 
@@ -316,6 +317,34 @@ impl Table {
     /// Creates a [`ManifestReader`] for loading manifests referenced by this table.
     pub fn manifest_reader(&self) -> ManifestReader {
         ManifestReader::new(self.file_io.clone())
+    }
+
+    /// Load `snapshot`'s manifest list through this table's object cache.
+    ///
+    /// Additive upstream surface: identical parse to
+    /// [`Self::manifest_list_reader`], but the parsed immutable list is shared
+    /// through [`ObjectCache`], so a caller that resolves data files from the
+    /// manifests can then plan the same snapshot through [`Self::scan`] without
+    /// reading the metadata twice.
+    pub async fn load_manifest_list_cached(
+        &self,
+        snapshot: &SnapshotRef,
+    ) -> Result<Arc<ManifestList>> {
+        self.object_cache
+            .get_manifest_list(snapshot, &self.metadata_ref())
+            .await
+    }
+
+    /// Load one `manifest_file` through this table's object cache.
+    ///
+    /// Additive upstream surface mirroring [`Self::load_manifest_list_cached`]:
+    /// the same parsed manifest a [`TableScan`](crate::scan::TableScan) planning
+    /// this table would reuse, not a separate [`FileIO`] read.
+    pub async fn load_manifest_cached(
+        &self,
+        manifest_file: &ManifestFile,
+    ) -> Result<Arc<Manifest>> {
+        self.object_cache.get_manifest(manifest_file).await
     }
 
     /// Create a reader for the table.
