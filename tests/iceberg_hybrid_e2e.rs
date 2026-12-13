@@ -46,12 +46,14 @@ use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::iceberg_sink::{
     IcebergSink, OWNED_CATALOG_NAME, OffsetWatermark, SegmentWriteConfig,
 };
+use rust_olap::iceberg_startree::build::IcebergStarTreeBuildJob;
 use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
 use rust_olap::object_storage::ObjectStorageConfig;
+use rust_olap::object_storage::list_object_keys;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
@@ -629,4 +631,56 @@ impl TestEnv {
             object_store_config: common::in_memory_s3_config(&format!("iceberg-hybrid-{token}")),
         }
     }
+}
+
+/// A build that loses the registry's compare-and-set is discarded: its object
+/// is deleted and `run` reports success (a superseded build is not a failure).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_superseded_build_is_discarded_without_an_object_or_error() {
+    let env = TestEnv::new("discard");
+    let sink = open_owned_sink(&env).await;
+    let _meta = seal_committed_segment_to_iceberg(&sink).await;
+    let snapshot = sink.current_snapshot_id("events").await.expect("snapshot");
+    let namespace = sink.namespace().to_url_string();
+    let qualified = format!("{OWNED_CATALOG_NAME}.{namespace}.events");
+    let s3 = Arc::clone(&env.object_store_config);
+    let registry = Arc::new(IcebergStarTreeRegistry::new());
+    registry
+        .register_catalog(OWNED_CATALOG_NAME, sink.catalog(), Some(Arc::clone(&s3)))
+        .expect("register catalog");
+    registry
+        .set_index_store(Arc::clone(&s3), "flaredb-index")
+        .expect("index store");
+
+    // The registered config is C2; the build we run started under C1.
+    let c1 = star_tree_config();
+    let mut c2 = c1.clone();
+    c2.metric_aggregations[0]
+        .functions
+        .push(AggregationFunction::Count);
+    registry.register_config(&qualified, c2, snapshot);
+    let prefix =
+        format!("flaredb-index/iceberg/{OWNED_CATALOG_NAME}/{namespace}/events/{snapshot}/");
+    let before = list_object_keys(&s3, &prefix).await.expect("list before");
+
+    let job = IcebergStarTreeBuildJob {
+        catalog_name: OWNED_CATALOG_NAME.to_owned(),
+        namespace,
+        table: "events".to_owned(),
+        config: c1,
+    };
+    job.run(&registry)
+        .await
+        .expect("a superseded build is discarded, not a failure");
+
+    let after = list_object_keys(&s3, &prefix).await.expect("list after");
+    assert_eq!(
+        before, after,
+        "the discarded build's unique object must be deleted"
+    );
+    assert_eq!(
+        registry.status(&qualified, snapshot),
+        Some(rust_olap::iceberg_startree::registry::IcebergStarTreeStatus::Pending),
+        "a stale build must not become Ready"
+    );
 }
