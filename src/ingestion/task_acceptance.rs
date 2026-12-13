@@ -2252,11 +2252,13 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
             countries[usize::try_from(offset).unwrap() % countries.len()],
             countries[usize::try_from(offset / 2).unwrap() % countries.len()]
         );
+        let previous = ctx.mutable_segment().unwrap().estimated_bytes();
         IngestionTask::process_record(ctx, payload.as_bytes(), offset).unwrap();
         let stored = ctx.mutable_segment().unwrap().estimated_bytes();
+        let added = stored.saturating_sub(previous);
         assert!(
-            stored <= 2 * max_segment_bytes,
-            "the segment must stay inside its share after every append: {stored}"
+            stored <= max_segment_bytes + added,
+            "a segment may exceed max_segment_bytes by at most the appending record: {stored} > {max_segment_bytes} + {added}"
         );
         assert!(pool.reserved() <= limit);
         if offset % 10_000 == 0 {
@@ -2318,7 +2320,130 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
         .value(0);
     assert_eq!(count, total, "every ingested row is queryable");
     assert!(pool.reserved() <= limit);
+    assert!(
+        pool.peak_reserved_bytes() > figure,
+        "the queries must actually reserve from the same pool: peak {} vs ingest figure {figure}",
+        pool.peak_reserved_bytes()
+    );
     drop(reservation);
     assert_eq!(pool.reserved(), 0, "stopping releases the reservation");
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 major 2: a main-queue record already taken from the consumer is
+/// ingested for a held partition, at most one over the limit, and the hold
+/// stays while the seal lock is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_queue_record_taken_for_a_held_partition_is_ingested_once() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-main",
+        "held-main",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_bytes = 512 * 1024;
+    contexts[0].seal_hold.store(true, Ordering::Release);
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "held-main")
+        .create()
+        .unwrap();
+    let mut stopped = vec![false];
+    let payload = format!(
+        r#"{{"city":"{}","country":"US","population":1}}"#,
+        "M".repeat(8 * 1024)
+    );
+    // One taken record is delivered to the held partition.
+    super::IngestionTask::process_main_record(
+        &contexts,
+        0,
+        &consumer,
+        &mut stopped,
+        payload.as_bytes(),
+        0,
+    )
+    .await;
+    assert_eq!(
+        contexts[0].mutable_segment().unwrap().num_rows(),
+        1,
+        "the taken main-queue record is ingested exactly once"
+    );
+    assert_eq!(contexts[0].stats.rows_ingested(), 1);
+    assert!(
+        contexts[0].seal_hold.load(Ordering::Acquire),
+        "a busy seal lock keeps the partition held after the one record"
+    );
+    drop(source);
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 major 3: a held partition whose seal fails stops the table like the
+/// unheld path, instead of retrying every sweep on the shared dispatcher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_partition_whose_seal_fails_stops_the_table() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-fail",
+        "held-fail",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    contexts[0].config.max_segment_bytes = 512 * 1024;
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "held-fail")
+        .create()
+        .unwrap();
+    let seal = contexts[0].table_provider.seal_lock().lock_owned().await;
+    let mut stopped = vec![false];
+    let mut offset = 0_i64;
+    while !contexts[0].seal_hold.load(Ordering::Acquire) {
+        let payload = format!(
+            r#"{{"city":"{}","country":"US","population":1}}"#,
+            "F".repeat(8 * 1024)
+        );
+        super::IngestionTask::process_record(&contexts[0], payload.as_bytes(), offset).unwrap();
+        offset += 1;
+        if super::IngestionTask::flush_due(&contexts[0]).unwrap() {
+            assert!(
+                !super::IngestionTask::service_partition(&contexts, 0, &consumer, &mut stopped)
+                    .await
+            );
+        }
+        assert!(offset < 100_000);
+    }
+    drop(seal);
+    contexts[0].fail_point.store(4, Ordering::Release);
+    assert!(!super::IngestionTask::service_partition(&contexts, 0, &consumer, &mut stopped).await);
+    assert!(
+        contexts[0].stats.flush_failed(),
+        "a failed held seal stops the table"
+    );
+    assert!(stopped[0]);
+    contexts[0].fail_point.store(0, Ordering::Release);
+    drop(source);
     runtime.shutdown().await.unwrap();
 }

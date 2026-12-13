@@ -339,8 +339,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   the reservation. There is no per-batch accounting. The upsert primary-key index and validity
   bitmaps, segments kept alive by readers' snapshots after a seal, and the aggregation
   snapshot caches are not part of this reservation (a later ticket moves the key map to a
-  disk-backed store with its own budget). The old `memory_budget.rs` / `memory_config*` ledger and the RSS
-  monitor remain for the query path until FLA-245 deletes them.
+  disk-backed store with its own budget). `memory_budget.rs`, `memory_config*` and the RSS monitor are
+  no longer called by ingestion or by the query path; they remain on disk only until FLA-245 deletes them.
 
 ## 11. HTTP and Flight APIs
 

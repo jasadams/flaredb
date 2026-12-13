@@ -105,24 +105,33 @@ pub async fn seal_segment(
         return Ok(None);
     }
 
-    let merged = concat_batches(&schema, &batches)
-        .context("failed to concatenate record batches for seal")?;
-    drop(batches);
-    // Sorted so Parquet row-group statistics enable pruning.
-    let merged = match write_config.sorted_column {
-        Some(column) => {
-            let sorted = sort_batch_by_column(&merged, column)?;
-            // The unsorted copy is not needed past the sort: keep one in memory.
-            drop(merged);
-            sorted
+    // Convert dictionary-encoded capture batches to the table schema one at a
+    // time; each original is dropped as its converted copy is built, so the two
+    // representations never coexist whole.
+    let mut converted = Vec::with_capacity(batches.len());
+    for batch in batches {
+        converted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
+            &batch, &schema,
+        )?);
+    }
+    // Sorted so Parquet row-group statistics enable pruning. Ingestion already
+    // arrives in offset order in the common case; an ordered column skips the
+    // extra full copy.
+    match write_config.sorted_column {
+        Some(column) if !batches_are_sorted(&converted, column)? => {
+            let merged = concat_batches(&schema, &converted)
+                .context("failed to concatenate record batches for seal")?;
+            drop(converted);
+            converted = vec![sort_batch_by_column(&merged, column)?];
         }
-        None => merged,
-    };
+        Some(_) | None => {}
+    }
+    let merged = converted.as_slice();
 
     let commit = SegmentCommit {
         table: table_name,
         arrow_schema: schema.as_ref(),
-        batches: std::slice::from_ref(&merged),
+        batches: merged,
         segment_id: &segment_id,
         watermark,
         schema_id: 0,
@@ -142,7 +151,7 @@ pub async fn seal_segment(
             segment_dir.display()
         )
     })?;
-    let built = build_sidecars(merged, indexes, segment_dir.clone()).await?;
+    let built = build_sidecars(converted, indexes, segment_dir.clone()).await?;
     // The record names the committed file the indexes were built over, so a
     // restart can tell they still describe it. A segment with no index has
     // nothing to record.
@@ -169,7 +178,7 @@ pub async fn seal_segment(
 /// Build the star-tree, inverted and range sidecars from the in-memory batch on
 /// a blocking thread (they are CPU-bound and must not starve the runtime).
 async fn build_sidecars(
-    merged: RecordBatch,
+    merged: Vec<RecordBatch>,
     indexes: SealIndexConfig<'_>,
     segment_dir: PathBuf,
 ) -> Result<SegmentIndexes> {
@@ -188,7 +197,7 @@ async fn build_sidecars(
         const GENERATION: u64 = 1;
         let star_tree = match &star_tree {
             Some(config) => {
-                let index = StarTreeBuilder::build(std::slice::from_ref(&merged), config)
+                let index = StarTreeBuilder::build(&merged, config)
                     .context("failed to build star-tree index during seal")?;
                 let filename =
                     crate::index_state::SidecarKind::StarTree.file_name(None, GENERATION);
@@ -228,13 +237,8 @@ async fn build_sidecars(
             Some(columns) => {
                 let filename =
                     crate::index_state::SidecarKind::Inverted.file_name(None, GENERATION);
-                inverted_index::build_and_write(
-                    &segment_dir,
-                    std::slice::from_ref(&merged),
-                    columns,
-                    &filename,
-                )
-                .context("inverted index build failed during seal")?;
+                inverted_index::build_and_write(&segment_dir, &merged, columns, &filename)
+                    .context("inverted index build failed during seal")?;
                 Some(IndexState::built_now(
                     crate::catalog::compute_inverted_index_hash(columns),
                     None,
@@ -246,13 +250,8 @@ async fn build_sidecars(
         };
         let range_state = match &range {
             Some(columns) => {
-                build_range_indexes_from_batches(
-                    std::slice::from_ref(&merged),
-                    &segment_dir,
-                    columns,
-                    GENERATION,
-                )
-                .context("range index build failed during seal")?;
+                build_range_indexes_from_batches(&merged, &segment_dir, columns, GENERATION)
+                    .context("range index build failed during seal")?;
                 Some(IndexState::built_now(
                     crate::catalog::compute_range_index_hash(columns),
                     None,
@@ -272,6 +271,29 @@ async fn build_sidecars(
     })
     .await
     .context("sidecar index build task panicked")?
+}
+
+/// Whether the column is non-decreasing across and within these batches.
+fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool> {
+    for batch in batches {
+        let index = batch
+            .schema()
+            .index_of(column_name)
+            .with_context(|| format!("sorted column '{column_name}' not found"))?;
+        let indices = datafusion::arrow::compute::sort_to_indices(batch.column(index), None, None)
+            .context("failed to inspect sorted column")?;
+        let sequential = indices
+            .values()
+            .iter()
+            .enumerate()
+            .all(|(position, index)| {
+                u32::try_from(position).is_ok_and(|position| position == *index)
+            });
+        if !sequential {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn sort_batch_by_column(batch: &RecordBatch, column_name: &str) -> Result<RecordBatch> {

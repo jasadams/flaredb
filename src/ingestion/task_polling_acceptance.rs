@@ -906,8 +906,8 @@ async fn polling_native_main_before_split() -> Result<()> {
 
 /// Real shared-consumer partitions, no DATA-dependent timer progress, and one
 /// independent empty source that must remain serviceable after the shared source
-/// shuts down. Existing FL168 broker acceptance separately covers hot/cold load,
-/// independent replay checkpoints, actual capacity pauses and reader pins.
+/// shuts down. Existing FL168 broker acceptance separately covers hot/cold load
+/// and independent replay checkpoints.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires external owned Kafka broker; idle/manual/time flush and shared-source shutdown"]
 async fn polling_idle_flush_and_shared_shutdown() -> Result<()> {

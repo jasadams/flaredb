@@ -209,13 +209,19 @@ pub async fn handle_stop(
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
 
-    if let Err(error) = active.stop().await {
-        // Unsaved rows stay in the provider: keep the source (and its
-        // reservation) registered so the memory is still accounted.
-        repl_state
-            .active_ingestions
-            .insert(table_name.to_owned(), active);
-        return Err(error);
+    if let Err(stop_error) = active.stop().await {
+        // A failed stop still finishes the stop: the rows past the committed
+        // offset are discarded (Kafka replays them), the provider's mutable
+        // rows are cleared, and only then is the reservation released. The
+        // table can be ingested again.
+        let cleared = clear_stopped_table(table_name, repl_state);
+        active.source.release_memory();
+        return Err(match cleared {
+            Ok(()) => stop_error,
+            Err(error) => anyhow::anyhow!(
+                "stopping '{table_name}' failed ({stop_error:#}) and clearing its rows failed ({error:#})"
+            ),
+        });
     }
 
     {
@@ -256,6 +262,25 @@ pub async fn handle_stop(
     println!("Ingestion stopped for '{table_name}'");
 
     Ok(())
+}
+
+/// Finish a stop whose tasks failed to persist: release the table's mutable
+/// segment registration and rows. The caller releases the reservation after this
+/// succeeds, so unsealed memory is accounted until it is actually gone.
+fn clear_stopped_table(table_name: &str, repl_state: &ReplState) -> Result<()> {
+    {
+        let mut registry = repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?;
+        registry.remove(table_name);
+    }
+    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+    )
+    .context("published ingestion provider missing while finishing a failed stop")?;
+    provider.clear_mutable(table_name)
 }
 
 pub async fn handle_flush(

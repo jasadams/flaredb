@@ -2,8 +2,9 @@
 //!
 //! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`],
 //! and each partition also holds its fixed native receive queue. During a seal
-//! the frozen segment being written and its successor still filling coexist, so
-//! one partition can hold **two** full segments at once. That bounds a table's
+//! during a seal the segment and its table-schema capture coexist (the capture
+//! is built from the dictionary-encoded segment one batch at a time), so one
+//! partition can hold **two** full segments at once. That bounds a table's
 //! ingestion memory at `partitions × (2 × max_segment_bytes + queue)`, and the
 //! table reserves that figure once, up front, against the same `DataFusion`
 //! memory pool that queries and the decoded-column cache use. There is no
@@ -39,8 +40,8 @@ pub const fn native_queue_bytes() -> usize {
 }
 
 /// Worst-case bytes one partition of this table holds:
-/// `2 × max_segment_bytes` (the frozen segment being written and its successor
-/// filling) plus its native receive queue.
+/// `2 × max_segment_bytes` (the segment and the table-schema capture a seal
+/// builds from it) plus its native receive queue.
 ///
 /// A segment can exceed `max_segment_bytes` by at most the batch that crossed
 /// the threshold, because the check runs after every append; that overshoot is
@@ -114,7 +115,7 @@ impl IngestMemoryReservation {
         self.reservation.try_grow(added).map_err(|error| {
             IngestReservationError {
                 message: format!(
-                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (2 x max_segment_bytes + {} byte native queue for the frozen segment and its successor): pool limit {} with {} already reserved: {error}",
+                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (2 x max_segment_bytes + {} byte native queue for the segment and its table-schema capture during a seal): pool limit {} with {} already reserved: {error}",
                     self.table,
                     needed,
                     partitions,

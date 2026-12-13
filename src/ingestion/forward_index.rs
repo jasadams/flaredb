@@ -31,6 +31,13 @@ use datafusion::arrow::datatypes::Int32Type;
 /// Sentinel dict ID marking a null row in the forward index.
 const NULL_ID: i32 = -1;
 
+/// Allocator bytes for one shared string value: the `Arc` header, the bytes and
+/// terminator, rounded up to the allocator's 16-byte granularity.
+const fn string_allocation_bytes(len: usize) -> usize {
+    let raw = std::mem::size_of::<usize>() * 2 + len + 1;
+    raw.div_ceil(16) * 16
+}
+
 /// Monotonic value→id interner for a single string column. IDs are assigned in
 /// first-seen order and never change for the life of the segment (mirrors
 /// Pinot's `BaseOnHeapMutableDictionary`).
@@ -38,9 +45,13 @@ const NULL_ID: i32 = -1;
 pub(crate) struct MutableDictionary {
     value_to_id: HashMap<Arc<str>, i32>,
     id_to_value: Vec<Arc<str>>,
-    /// Heap bytes of the values plus their map/vec bookkeeping, maintained on
-    /// each new distinct value so reporting them is O(1).
-    bytes: usize,
+    /// Rounded allocator bytes of the distinct string allocations.
+    value_bytes: usize,
+    /// The hash map's bucket array at its current capacity, including the
+    /// control byte per slot.
+    map_bytes: usize,
+    /// The value vector's slots at its current capacity.
+    vec_bytes: usize,
 }
 
 impl MutableDictionary {
@@ -53,10 +64,12 @@ impl MutableDictionary {
         let id = i32::try_from(self.id_to_value.len())
             .context("string column cardinality exceeds i32::MAX")?;
         let shared: Arc<str> = Arc::from(value);
+        self.value_bytes += string_allocation_bytes(value.len());
         self.id_to_value.push(Arc::clone(&shared));
+        self.vec_bytes = self.id_to_value.capacity() * std::mem::size_of::<Arc<str>>();
         self.value_to_id.insert(shared, id);
-        // The value once plus its pointer/hash bookkeeping in both owners.
-        self.bytes += value.len() + 24;
+        // `HashMap::capacity` is slots, and every slot carries one control byte.
+        self.map_bytes = self.value_to_id.capacity() * (std::mem::size_of::<(Arc<str>, i32)>() + 1);
         Ok(id)
     }
 
@@ -66,9 +79,10 @@ impl MutableDictionary {
         StringArray::from_iter_values(self.id_to_value.iter().map(|s| &**s))
     }
 
-    /// Approximate heap size, maintained on each new distinct value.
+    /// Real heap size of the values, map buckets and vector slots, maintained
+    /// on each new distinct value so reporting it is O(1).
     const fn memory_bytes(&self) -> usize {
-        self.bytes
+        self.value_bytes + self.map_bytes + self.vec_bytes
     }
 }
 
@@ -87,9 +101,6 @@ pub(crate) struct DictColumn {
     frozen_row_count: usize,
     /// Mutable keys for the current (un-frozen) batch.
     active_keys: Vec<i32>,
-    /// Stored key bytes (one i32 plus a packed null bit per row), maintained on
-    /// append and freeze so reporting them is O(1).
-    keys_bytes: usize,
 }
 
 impl DictColumn {
@@ -101,7 +112,6 @@ impl DictColumn {
     /// values into the segment dictionary.
     pub(crate) fn append_string_array(&mut self, arr: &StringArray) -> Result<()> {
         self.active_keys.reserve(arr.len());
-        self.keys_bytes += arr.len() * std::mem::size_of::<i32>() + arr.len().div_ceil(8);
         for i in 0..arr.len() {
             if arr.is_null(i) {
                 self.active_keys.push(NULL_ID);
@@ -120,7 +130,6 @@ impl DictColumn {
         self.frozen_keys.clear();
         self.frozen_row_count = 0;
         self.active_keys.clear();
-        self.keys_bytes = 0;
     }
 
     /// Freeze the current `active_keys` into an immutable `Arc<Int32Array>`
@@ -255,9 +264,14 @@ impl DictColumn {
         bitmap
     }
 
-    /// In-memory size: stored keys plus the dictionary, maintained per append.
+    /// In-memory size: frozen key chunks, the active key vector at its current
+    /// capacity, and the dictionary.
     pub(crate) const fn memory_bytes(&self) -> usize {
-        self.keys_bytes + self.dict.memory_bytes()
+        let frozen =
+            self.frozen_row_count * std::mem::size_of::<i32>() + self.frozen_row_count.div_ceil(8);
+        let active = self.active_keys.capacity() * std::mem::size_of::<i32>()
+            + self.active_keys.len().div_ceil(8);
+        frozen + active + self.dict.memory_bytes()
     }
 
     /// Arrow `StringArray` of the full dictionary values, ordered by ID.
@@ -308,6 +322,25 @@ mod tests {
         (0..arr.len())
             .map(|i| (!arr.is_null(i)).then(|| arr.value(i).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn dictionary_memory_is_its_real_allocations_and_capacities() {
+        let mut dict = MutableDictionary::default();
+        for index in 0..1_000 {
+            dict.intern(&format!("value-{index:06}")).unwrap();
+        }
+        let strings: usize = (0..1_000)
+            .map(|index| super::string_allocation_bytes(format!("value-{index:06}").len()))
+            .sum();
+        let map = dict.value_to_id.capacity() * (std::mem::size_of::<(Arc<str>, i32)>() + 1);
+        let vec = dict.id_to_value.capacity() * std::mem::size_of::<Arc<str>>();
+        assert_eq!(dict.memory_bytes(), strings + map + vec);
+        assert!(
+            dict.memory_bytes() / 1_000 >= 64,
+            "a distinct value must carry its string, map slot and vector slot: {} B",
+            dict.memory_bytes() / 1_000
+        );
     }
 
     #[test]

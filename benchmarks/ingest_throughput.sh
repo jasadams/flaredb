@@ -110,33 +110,52 @@ def walk(x):
 walk(h); print(best)'
 }
 
+rss_kib() { ps -o rss= -p "$SERVER_PID" 2>/dev/null | awk '{print $1 + 0}'; }
 T0=""
 until [ "$(rows_now)" -ge 0 ] 2>/dev/null; do sleep 0.2; kill -0 "$SERVER_PID" || { cat "$WORK/server.log"; exit 1; }; done
-T0=$(python3 -c 'import time;print(time.time())'); C0=$(cpu_seconds)
+T0=$(python3 -c 'import time;print(time.time())'); C0=$(cpu_seconds); R0=$(rss_kib)
+RSS_PEAK=${R0:-0}
 DEADLINE=$(( $(date +%s) + 1800 ))
 while [ "$(rows_now)" -lt $((ROWS - 1)) ]; do
   [ "$(date +%s)" -lt "$DEADLINE" ] || { echo "timed out" >&2; exit 1; }
+  R=$(rss_kib)
+  if [ -n "$R" ] && [ "$R" -gt "$RSS_PEAK" ]; then RSS_PEAK=$R; fi
   sleep 0.05
 done
 T1=$(python3 -c 'import time;print(time.time())'); C1=$(cpu_seconds)
-python3 - "$ROWS" "$T0" "$T1" "$C0" "$C1" <<'PY'
+python3 - "$ROWS" "$T0" "$T1" "$C0" "$C1" "${R0:-0}" "$RSS_PEAK" <<'PY'
 import sys
-rows, t0, t1, c0, c1 = map(float, sys.argv[1:])
+rows, t0, t1, c0, c1 = map(float, sys.argv[1:6])
 wall = t1 - t0
+base_rss = int(sys.argv[6])
+peak_rss = int(sys.argv[7])
 print(f"rows={int(rows)} wall_s={wall:.1f} rows_per_min={rows / wall * 60:,.0f} "
-      f"cpu_s={c1 - c0:.1f} cpu_pct_of_one_core={(c1 - c0) / wall * 100:.0f}")
+      f"cpu_s={c1 - c0:.1f} cpu_pct_of_one_core={(c1 - c0) / wall * 100:.0f} "
+      f"rss_base_mib={base_rss / 1024:.0f} rss_peak_mib={peak_rss / 1024:.0f} "
+      f"rss_growth_mib={(peak_rss - base_rss) / 1024:.0f}")
 PY
 python3 - "$WORK/server.log" <<'PY'
 import re, sys
 seals = []
+capture = []
+after = []
 for line in open(sys.argv[1], errors="replace"):
-    if "flushing segment" not in line:
-        continue
-    rows = re.search(r"rows=(\d+)", line)
-    mib = re.search(r"estimated_mb=(\d+)", line)
-    if rows and mib:
-        seals.append((int(rows.group(1)), int(mib.group(1))))
+    if "flushing segment" in line:
+        rows = re.search(r"rows=(\d+)", line)
+        mib = re.search(r"estimated_mb=(\d+)", line)
+        if rows and mib:
+            seals.append((int(rows.group(1)), int(mib.group(1))))
+    if "seal memory before writing" in line:
+        value = re.search(r"rss_after_capture_kib=(\d+)", line)
+        if value:
+            capture.append(int(value.group(1)))
+    if "seal memory after writing" in line:
+        value = re.search(r"rss_after_seal_kib=(\d+)", line)
+        if value:
+            after.append(int(value.group(1)))
 print(f"segments={len(seals)} "
       f"segment_rows={[rows for rows, _ in seals]} "
       f"segment_mib={[mib for _, mib in seals]}")
+print(f"seal_rss_after_capture_mib={[kib // 1024 for kib in capture]} "
+      f"seal_rss_after_write_mib={[kib // 1024 for kib in after]}")
 PY

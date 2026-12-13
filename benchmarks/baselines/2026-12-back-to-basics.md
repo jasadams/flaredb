@@ -207,17 +207,24 @@ cp -R $ARC/deploy/config/flaredb-tables-m3 $WORK/tables
 jq '.ingestionConfig.maxRowsPerSegment=1425000' $WORK/tables/events.json   > $WORK/t && mv $WORK/t $WORK/tables/events.json
 jq '.ingestionConfig.maxRowsPerSegment=126900'  $WORK/tables/profiles.json > $WORK/t && mv $WORK/t $WORK/tables/profiles.json
 jq '.ingestionConfig.maxRowsPerSegment=31600'   $WORK/tables/sessions.json > $WORK/t && mv $WORK/t $WORK/tables/sessions.json
-# FLA-244: events are ~259 B per row in the segment, so the 1,425,000-row target
-# is ~369 MB and the 128 MiB default byte limit would seal at ~518k rows. Set
-# maxSegmentBytes to the target segment instead, so the row limit governs again.
-jq '.ingestionConfig.maxSegmentBytes=369075000' $WORK/tables/events.json > $WORK/t && mv $WORK/t $WORK/tables/events.json
 ```
 
-Each topic has one partition, so the fixed reservation is three tables x
-(2 x segment bytes + 256 KiB queue) = about 1.5 GB for `events` (2 x 369 MB) plus
-well under 0.5 GB for `profiles`/`sessions` (their target segments are far below
-128 MiB at the sampled shapes, so their row limits still govern). It fits the
-recipe's `--memory-limit 18G` with query and cache headroom.
+These row settings are shared by the baseline and the candidate. The baseline
+binary (`088a46e`) still measures segments by the old inflated input-batch sum,
+so do **not** give it a `maxSegmentBytes` – it would seal at ~42k rows. Only the
+candidate run (FLA-244+, after step 6) applies a byte limit, and with headroom
+above the row target so rows still govern:
+
+```bash
+# Candidate only: events are ~259 B/row, so 1,425,000 rows is ~369 MB. 600 MB
+# gives 1.6x headroom, keeping the row limit in charge while bounding a segment.
+jq '.ingestionConfig.maxSegmentBytes=600000000' $WORK/tables/events.json > $WORK/t && mv $WORK/t $WORK/tables/events.json
+```
+
+Each topic has one partition. The candidate's fixed reservation is then
+`events` 2 x 600 MB = 1.2 GB, `profiles` and `sessions` 2 x 128 MiB each
+(0.5 GB) and three 256 KiB queues: about 1.7 GB of the recipe's
+`--memory-limit 18G`, leaving query and cache headroom.
 
 **6. Build FlareDB at the baseline commit and start it once.** Do not stop it between ingest and
 the two timing runs: stopping flushes the tail segments into extra sealed segments.

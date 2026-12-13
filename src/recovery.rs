@@ -574,6 +574,28 @@ fn probe_and_start(
     )
 }
 
+/// Undo the session/provider/mutable registrations of a table whose activation
+/// failed. Every step is attempted; the error is only for a poisoned registry.
+fn unregister_started_table(ctx: &SessionContext, repl_state: &ReplState, table_name: &str) {
+    if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
+        tracing::warn!(table = %table_name, "failed to deregister table after failed start: {error:#}");
+    }
+    if let Err(error) = rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+    ) {
+        tracing::warn!(table = %table_name, "provider registry after failed start: {error:#}");
+    }
+    match repl_state.mutable_segments_registry.write() {
+        Ok(mut registry) => {
+            registry.remove(table_name);
+        }
+        Err(error) => {
+            tracing::warn!(table = %table_name, "mutable segments registry after failed start: {error}");
+        }
+    }
+}
+
 /// Stop a source whose start failed after activation and give back the
 /// partitions that never activated. Its reservation goes with the source.
 fn stop_unregistered_source(source: &crate::table_source::LiveSource) {
@@ -647,11 +669,6 @@ pub fn start_ingestion_pipeline(
         },
         reservation,
     );
-    if let Err(error) = probe_and_start(&source, &metadata) {
-        stop_unregistered_source(&source);
-        return Err(error);
-    }
-
     // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
     // its immutable snapshot has been refreshed in `live_provider`. The HTTP
     // server serves during background recovery, and `seed_recovery_registry`
@@ -686,10 +703,13 @@ pub fn start_ingestion_pipeline(
             .insert(table_name.to_owned(), Arc::clone(&mutable_segments));
         Ok(())
     })();
-    if let Err(error) = registered {
-        // Activation already started: stop it before returning, so no task or
-        // reservation outlives the failed start.
+    // Nothing activated yet: dropping the source returns its reservation.
+    registered?;
+    // Register before activating: on a registration failure nothing was
+    // started, and on an activation failure the registrations are undone.
+    if let Err(error) = probe_and_start(&source, &metadata) {
         stop_unregistered_source(&source);
+        unregister_started_table(ctx, repl_state, table_name);
         return Err(error);
     }
 

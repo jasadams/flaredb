@@ -1352,31 +1352,16 @@ impl IngestionTask {
                     .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
         });
         if let Some(index) = index {
-            if !stopped[index] && !contexts[index].seal_hold.load(Ordering::Acquire) {
-                let ctx = &contexts[index];
-                let offset = record.offset();
-                ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-                Self::update_health(ctx, |health| health.latest_offset = Some(offset));
-                Self::process_delivered_record(
+            if !stopped[index] {
+                Self::process_main_record(
                     contexts,
                     index,
+                    consumer,
                     stopped,
                     record.payload().unwrap_or_default(),
-                    offset,
-                );
-                match Self::flush_due(ctx) {
-                    Ok(true) => {
-                        if let Err(error) = Self::try_flush_segment(ctx).await {
-                            Self::fail(ctx, "persistence_failed", &error);
-                            stop_table(contexts, stopped, &ctx.config.table_name);
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        Self::fail(ctx, "internal", &error);
-                        stop_table(contexts, stopped, &ctx.config.table_name);
-                    }
-                }
+                    record.offset(),
+                )
+                .await;
             }
         } else {
             for (index, queue) in queues.iter().enumerate() {
@@ -1396,6 +1381,41 @@ impl IngestionTask {
         Probe::Ready(())
     }
 
+    /// Ingest one record already taken from a consumer's main queue. A held
+    /// partition still ingests it (at most one over the limit) and then holds
+    /// again if its seal lock is busy.
+    async fn process_main_record(
+        contexts: &[LoopContext],
+        index: usize,
+        consumer: &StreamConsumer,
+        stopped: &mut [bool],
+        payload: &[u8],
+        offset: i64,
+    ) {
+        let ctx = &contexts[index];
+        ctx.stats.source_offset.store(offset, Ordering::Relaxed);
+        Self::update_health(ctx, |health| health.latest_offset = Some(offset));
+        Self::process_delivered_record(contexts, index, stopped, payload, offset);
+        match Self::flush_due(ctx) {
+            Ok(true) => match Self::try_flush_segment(ctx).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    ctx.seal_hold.store(true, Ordering::Release);
+                    Self::pause(ctx, consumer, true);
+                }
+                Err(error) => {
+                    Self::fail(ctx, "persistence_failed", &error);
+                    stop_table(contexts, stopped, &ctx.config.table_name);
+                }
+            },
+            Ok(false) => {}
+            Err(error) => {
+                Self::fail(ctx, "internal", &error);
+                stop_table(contexts, stopped, &ctx.config.table_name);
+            }
+        }
+    }
+
     async fn service_partition(
         contexts: &[LoopContext],
         index: usize,
@@ -1408,7 +1428,7 @@ impl IngestionTask {
             && !ctx.shutdown.load(Ordering::Acquire)
             && !ctx.abort.load(Ordering::Acquire)
         {
-            return Self::service_held(ctx, consumer).await;
+            return Self::service_held(contexts, index, consumer, stopped).await;
         }
         if ctx.shutdown.load(Ordering::Acquire) {
             if !ctx.abort.load(Ordering::Acquire)
@@ -1460,7 +1480,13 @@ impl IngestionTask {
     /// A partition waiting for a busy seal lock. It stays paused while the seal
     /// is still due, and resumes as soon as the lock frees and its rows are
     /// sealed (or no longer due).
-    async fn service_held(ctx: &LoopContext, consumer: &StreamConsumer) -> bool {
+    async fn service_held(
+        contexts: &[LoopContext],
+        index: usize,
+        consumer: &StreamConsumer,
+        stopped: &mut [bool],
+    ) -> bool {
+        let ctx = &contexts[index];
         match Self::flush_due(ctx) {
             Ok(true) => match Self::try_flush_segment(ctx).await {
                 Ok(true) => {
@@ -1471,6 +1497,7 @@ impl IngestionTask {
                 Ok(false) => false,
                 Err(error) => {
                     Self::fail(ctx, "persistence_failed", &error);
+                    stop_table(contexts, stopped, &ctx.config.table_name);
                     false
                 }
             },
@@ -1481,6 +1508,7 @@ impl IngestionTask {
             }
             Err(error) => {
                 Self::fail(ctx, "internal", &error);
+                stop_table(contexts, stopped, &ctx.config.table_name);
                 false
             }
         }
@@ -1561,6 +1589,27 @@ impl IngestionTask {
             }
         }
         Ok(())
+    }
+
+    /// Process RSS in KiB for seal diagnostics.
+    fn process_rss_kib() -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            return status.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")
+                    .and_then(|rest| rest.trim().split_whitespace().next())
+                    .and_then(|kib| kib.parse().ok())
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let output = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .ok()?;
+            String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+        }
     }
 
     fn pause(ctx: &LoopContext, consumer: &StreamConsumer, paused: bool) {
@@ -1724,7 +1773,7 @@ impl IngestionTask {
         // successor and the captured segment stays queryable for older
         // snapshots. On a flush failure the same rows remain live for the retry.
         let (frozen, latest_offset) = segment
-            .freeze_capture()
+            .freeze_capture_encoded()
             .context("failed to capture mutable segment for flush")?;
 
         if frozen.is_empty() {
@@ -1753,6 +1802,7 @@ impl IngestionTask {
             }
         }
 
+        let rss_after_capture = Self::process_rss_kib();
         let flush_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
         tracing::info!(
             table = ctx.config.table_name,
@@ -1760,6 +1810,12 @@ impl IngestionTask {
             estimated_bytes,
             estimated_mb = estimated_bytes / (1024 * 1024),
             "flushing segment",
+        );
+        tracing::info!(
+            table = ctx.config.table_name,
+            rss_after_capture_kib = rss_after_capture,
+            rows = flush_rows,
+            "seal memory before writing"
         );
 
         // Look up the table's index/write config from the catalog so we can build
@@ -1798,10 +1854,17 @@ impl IngestionTask {
         )
         .await;
         let flush_elapsed = flush_start.elapsed().as_secs_f64();
+        let rss_after_seal = Self::process_rss_kib();
 
         metrics::histogram!("flaredb_flush_duration_seconds", "table" => ctx.config.table_name.clone())
             .record(flush_elapsed);
 
+        tracing::info!(
+            table = ctx.config.table_name,
+            rss_after_seal_kib = rss_after_seal,
+            flush_elapsed,
+            "seal memory after writing"
+        );
         let segment_meta = Self::record_flush_outcome(ctx, segment_meta)?;
 
         if let Some(meta) = segment_meta {

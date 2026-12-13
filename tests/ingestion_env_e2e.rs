@@ -30,6 +30,15 @@ fn invalid_max_segment_bytes_fails_startup() {
 }
 
 #[test]
+fn below_minimum_max_segment_bytes_fails_startup() {
+    let output = run_with(&[("FLAREDB_MAX_SEGMENT_BYTES", "100")]);
+    assert!(!output.status.success(), "server started with 100 bytes");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("FLAREDB_MAX_SEGMENT_BYTES"), "{stderr}");
+    assert!(stderr.contains("1,048,576"), "{stderr}");
+}
+
+#[test]
 fn invalid_max_rows_per_segment_fails_startup() {
     let output = run_with(&[("FLAREDB_MAX_ROWS_PER_SEGMENT", "not-a-count")]);
     assert!(!output.status.success(), "server started with a bad value");
