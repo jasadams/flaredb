@@ -772,9 +772,25 @@ impl OwnedBytes {
     }
 }
 
+/// Preserve a typed capacity refusal as a `DataFusionError` in tests.
+#[cfg(test)]
+pub(crate) fn capture_test_admission_error(
+    error: anyhow::Error,
+) -> datafusion::common::DataFusionError {
+    if let Some(capacity) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CapacityError>())
+    {
+        return datafusion::common::DataFusionError::External(Box::new(*capacity));
+    }
+    datafusion::common::DataFusionError::External(error.into_boxed_dyn_error())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::capture_test_admission_error as capture_admission_error;
     use crate::memory_config::{
         DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
         ValueSources, resolve_profile,
@@ -889,7 +905,7 @@ mod tests {
             let collision = (attempts.get() == 1).then(|| budgets.ledger.gate.try_lock().unwrap());
             let result = budget
                 .try_reserve(16)
-                .map_err(|error| crate::query_exec::capture_admission_error(error.into()));
+                .map_err(|error| capture_admission_error(error.into()));
             drop(collision);
             drop(partial);
             std::future::ready(result)
@@ -971,16 +987,8 @@ mod tests {
             release_rx.recv().unwrap();
         });
         held_rx.recv().unwrap();
-        let token =
-            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(5)).unwrap();
-        let query_token = Arc::clone(&token);
-        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
-        let sink = Arc::new(sink);
-        let mut capture = tokio::spawn(async move {
-            native
-                .admit_native("items", token, std::time::Duration::from_secs(5), sink)
-                .await
-        });
+        let native = Arc::clone(&native);
+        let mut capture = tokio::spawn(async move { native.table("items").await });
         let observed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while budgets.ledger.observed_contention.load(Ordering::Acquire) == 0 {
                 tokio::task::yield_now().await;
@@ -1000,10 +1008,8 @@ mod tests {
             "transient capture contention became a terminal query failure"
         );
         let admitted = capture.await.unwrap().unwrap().unwrap();
-        let ctx = SessionContext::new_with_config(
-            datafusion::prelude::SessionConfig::new().with_extension(query_token),
-        );
-        ctx.register_table("items", admitted.provider).unwrap();
+        let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new());
+        ctx.register_table("items", admitted).unwrap();
         let rows = ctx
             .sql("SELECT id FROM items ORDER BY id")
             .await
@@ -1041,7 +1047,7 @@ mod tests {
                 let collision = budgets.ledger.gate.try_lock().unwrap();
                 let result = budget
                     .try_reserve(16)
-                    .map_err(|error| crate::query_exec::capture_admission_error(error.into()));
+                    .map_err(|error| capture_admission_error(error.into()));
                 drop(collision);
                 drop(partial);
                 std::future::ready(result)

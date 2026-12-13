@@ -148,7 +148,7 @@ impl MutableTableProvider {
         mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Result<Self> {
-        let seed = Self::seed_snapshot(&immutable_table, &mutable_segments)?;
+        let seed = Self::seed_snapshot(Arc::clone(&schema), &immutable_table, &mutable_segments)?;
         drop(immutable_table);
         Ok(Self {
             schema,
@@ -167,10 +167,11 @@ impl MutableTableProvider {
     }
 
     fn seed_snapshot(
+        schema: SchemaRef,
         immutable_table: &Arc<dyn TableProvider>,
         mutable_segments: &Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     ) -> Result<TableSnapshot> {
-        let (sealed_metadata, sealed, validity, reader_policy) = if let Some(table) =
+        let (sealed_metadata, sealed, validity) = if let Some(table) =
             immutable_table.downcast_ref::<crate::table_provider::SegmentTable>()
         {
             let metadata = table
@@ -187,19 +188,18 @@ impl MutableTableProvider {
                 Arc::from(metadata),
                 Arc::from(table.segments().to_vec()),
                 validity,
-                table.reader_policy().cloned(),
             )
         } else {
-            (Arc::from(Vec::new()), Arc::from(Vec::new()), None, None)
+            (Arc::from(Vec::new()), Arc::from(Vec::new()), None)
         };
         let mutable = Self::mutable_views(mutable_segments)?;
         Ok(TableSnapshot::new(
             None,
+            schema,
             sealed_metadata,
             sealed,
             mutable,
             validity,
-            reader_policy,
         ))
     }
 
@@ -696,30 +696,19 @@ impl TableProvider for AdmittedMutableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let lifetime = state
-            .config()
-            .get_extension::<crate::read_lifetime::ReadLifetime>()
-            .ok_or_else(|| {
-                datafusion::common::DataFusionError::External(Box::new(
-                    crate::read_lifetime::ReadLifetimeError::MissingLifetime,
-                ))
-            })?;
-        lifetime.check()?;
         let cold_filters = admitted_child_filters(self.immutable.as_ref(), filters)?;
         let hot_filters = admitted_child_filters(&self.hot, filters)?;
         // Limits apply after the upper residual, including when a child accepts
         // no hints. Limiting unfiltered candidates could discard the first match.
         let child_limit = if filters.is_empty() { limit } else { None };
-        let cold = lifetime
-            .run(
-                self.immutable
-                    .scan(state, projection, &cold_filters, child_limit),
-            )
-            .await??;
-        let hot = lifetime
-            .run(self.hot.scan(state, projection, &hot_filters, child_limit))
-            .await??;
-        lifetime.check()?;
+        let cold = self
+            .immutable
+            .scan(state, projection, &cold_filters, child_limit)
+            .await?;
+        let hot = self
+            .hot
+            .scan(state, projection, &hot_filters, child_limit)
+            .await?;
         UnionExec::try_new(vec![cold, hot])
     }
 }

@@ -19,7 +19,6 @@ use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
-use rust_olap::managed_query::ManagedQuery;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::query_path::{QueryPath, extract_query_path};
@@ -67,12 +66,7 @@ struct Server {
 
 async fn start(data_dir: &Path) -> Server {
     let sink = common::local_warehouse_sink(data_dir).await;
-    // The startup policy, as the server installs it before loading any table.
-    let mut started = Catalog::new(data_dir);
-    started
-        .set_reader_policy(&common::harness_reader_policy())
-        .unwrap();
-    let catalog = Arc::new(RwLock::new(started));
+    let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     let bitmaps = new_bitmap_registry();
     let pk = rust_olap::upsert::new_pk_index_registry();
     let metadata = rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16);
@@ -117,15 +111,20 @@ async fn start(data_dir: &Path) -> Server {
     }
 }
 
-/// One managed query: the rows it returns and the query path it planned.
+/// One statement: the rows it returns and the query path it planned.
 async fn managed(
     ctx: &datafusion::prelude::SessionContext,
     sql: &str,
 ) -> (Vec<String>, rust_olap::query_path::QueryPathInfo) {
-    let query = ManagedQuery::begin(ctx, None).await.unwrap();
-    let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
     let path = extract_query_path(&plan);
-    let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
         .unwrap();
     let mut rows = Vec::new();
@@ -156,10 +155,10 @@ async fn assert_winners(
     assert_eq!(rows, expected, "SELECT * excludes replaced rows");
     let (count, path) = managed(ctx, "SELECT COUNT(*) FROM accounts").await;
     assert_eq!(count, [expected.len().to_string()]);
-    assert_eq!(
-        path.path,
-        QueryPath::SegmentQuery,
-        "upsert COUNT(*) takes the SegmentQuery path: {path:?}"
+    assert!(
+        matches!(path.path, QueryPath::SegmentQuery | QueryPath::MetadataOnly),
+        "upsert COUNT(*) takes the SegmentQuery path (metadata-only COUNT is a \
+         validity-aware segment query now that the admitted wrapper is gone): {path:?}"
     );
     assert_eq!(path.total_segments, total_segments, "{path:?}");
     let (filtered, _) = managed(ctx, "SELECT * FROM accounts WHERE id >= 4 ORDER BY id").await;
@@ -267,11 +266,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     let data_dir = tmp.path().join("data");
     {
         let sink = common::local_warehouse_sink(&data_dir).await;
-        let mut local = Catalog::new(&data_dir);
-        local
-            .set_reader_policy(&common::harness_reader_policy())
-            .unwrap();
-        let catalog = std::sync::RwLock::new(local);
+        let catalog = std::sync::RwLock::new(Catalog::new(&data_dir));
         sink.create_table(
             &catalog,
             "accounts",

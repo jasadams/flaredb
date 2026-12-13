@@ -60,7 +60,6 @@ struct PreparedColumnCounts {
 #[derive(Clone)]
 pub struct ParquetSegment {
     segment_dir: PathBuf,
-    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     index_generation: Option<String>,
     /// Retain the directory inode so replacement sidecars cannot reuse its identity.
     index_directory_handle: Option<Arc<std::fs::File>>,
@@ -242,7 +241,6 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
-            lifetime: None,
             index_generation,
             index_directory_handle,
             schema,
@@ -330,7 +328,6 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
-            lifetime: None,
             index_generation,
             index_directory_handle,
             schema,
@@ -380,10 +377,7 @@ impl ParquetSegment {
     ///
     /// The caller supplies the store it already resolved from the session's
     /// `RuntimeEnv`, which is the same store the execution scan reads through.
-    /// Storage access still owns every read; this only selects the handle. The
-    /// per-read deadline wrapping is unchanged: callers of this builder keep
-    /// applying the same [`crate::deadline_storage::DeadlineObjectStore`] they
-    /// applied before, so deadline semantics are identical.
+    /// Storage access still owns every read; this only selects the handle.
     #[must_use]
     pub fn with_scan_store(mut self, store: Arc<dyn object_store::ObjectStore>) -> Self {
         self.scan_store = Some(store);
@@ -529,7 +523,6 @@ impl ParquetSegment {
         if !request.has_column_count() {
             return Ok(());
         }
-        self.check_lifetime()?;
         let (index, star_generation) = if !self.has_star_tree_file
             || !self.index_generation_matches()
             || self.has_invalidated_rows()
@@ -631,7 +624,6 @@ impl ParquetSegment {
     /// first access. Delegates to [`SegmentIndexes::star_tree`] which
     /// handles the file-existence check and cache lookup.
     fn get_star_tree_index(&self) -> Result<Arc<StarTreeIndex>> {
-        self.check_lifetime()?;
         self.indexes
             .star_tree()?
             .ok_or_else(|| crate::segment_query::IndexSnapshotUnavailable.into())
@@ -742,7 +734,6 @@ impl ParquetSegment {
         &self,
         s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
     ) -> Result<Arc<ParquetMetaData>> {
-        self.check_lifetime()?;
         if let Some(metadata) = self.parquet_metadata.get() {
             return Ok(Arc::clone(metadata));
         }
@@ -751,16 +742,6 @@ impl ParquetSegment {
                 Arc::clone(store)
             } else {
                 crate::object_storage::build_object_store(config)?
-            };
-            // Deadline wrapping stays exactly as before: applied once, here, to
-            // whichever store this segment reads through.
-            let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &self.lifetime {
-                Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
-                    store,
-                    Arc::clone(token),
-                ))
-            } else {
-                store
             };
             let authority = crate::table_provider::object_store_url_for_url(url)?;
             let key = crate::table_provider::object_path_for_url(url);
@@ -771,19 +752,10 @@ impl ParquetSegment {
             let path = PathBuf::from(&self.parquet_location);
             let store: Arc<dyn object_store::ObjectStore> =
                 Arc::new(object_store::local::LocalFileSystem::new());
-            let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &self.lifetime {
-                Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
-                    store,
-                    Arc::clone(token),
-                ))
-            } else {
-                store
-            };
             self.metadata_cache.get_or_load(&store, &path).await?
         };
         // Race-tolerant: an immutable segment yields identical metadata, so if
         // a concurrent query set it first we just use ours and drop the set.
-        self.check_lifetime()?;
         let _ = self.parquet_metadata.set(Arc::clone(&metadata));
         Ok(metadata)
     }
@@ -836,19 +808,6 @@ impl ParquetSegment {
         ))
     }
 
-    pub(crate) fn with_lifetime(
-        mut self,
-        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-    ) -> Self {
-        self.lifetime = lifetime;
-        self
-    }
-    pub(crate) fn check_lifetime(&self) -> Result<()> {
-        if let Some(token) = &self.lifetime {
-            token.check()?;
-        }
-        Ok(())
-    }
     /// Sidecars belong to the directory generation captured with this segment.
     /// A remote object remains readable after its local sidecars are replaced;
     /// its scan then uses predicates on raw rows instead of foreign row IDs.
@@ -973,8 +932,7 @@ impl Segment for ParquetSegment {
     ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
         let request = request.clone();
         tokio::task::spawn_blocking(move || {
-            self.check_lifetime()?;
-            self.prepare_column_counts(&request)?;
+                self.prepare_column_counts(&request)?;
             Ok(self.parquet_path().map(|_| {
                 Arc::new(
                     crate::table_provider::SegmentTable::new(
@@ -991,13 +949,10 @@ impl Segment for ParquetSegment {
     }
 
     fn query_prepared_index(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        self.check_lifetime()?;
-        let result = self.star_tree_request(request).map_or_else(
+        self.star_tree_request(request).map_or_else(
             || Err(crate::segment_query::IndexSnapshotUnavailable.into()),
             |request| self.query_star_tree(&request),
-        );
-        self.check_lifetime()?;
-        result
+        )
     }
 
     fn count_column_proofs(&self, _request: &AggregationRequest) -> HashSet<String> {
@@ -1041,7 +996,6 @@ impl Segment for ParquetSegment {
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        self.check_lifetime()?;
         self.prepare_column_counts(request)?;
         let seg_name = self
             .segment_dir
@@ -1129,12 +1083,11 @@ impl ParquetSegment {
 
     /// Capture visibility once for a provider plan. Predicate indexes operate
     /// independently of validity, then intersect this authoritative snapshot.
-    pub(crate) fn scan_visibility_snapshot(&self) -> Result<(Self, Option<Arc<RoaringBitmap>>)> {
-        self.check_lifetime()?;
+    pub(crate) fn scan_visibility_snapshot(&self) -> (Self, Option<Arc<RoaringBitmap>>) {
         let validity = self.valid_doc_ids.as_ref().map(Arc::clone);
         let mut indexes = self.clone();
         indexes.valid_doc_ids = None;
-        Ok((indexes, validity))
+        (indexes, validity)
     }
 
     /// The PHYSICAL row count of the segment's Parquet (the catalog count),
@@ -1186,7 +1139,6 @@ impl ParquetSegment {
     /// The extraction result (including a legitimate `None`) is stored so the
     /// work runs at most once.
     pub(crate) async fn ensure_column_stats(&self) -> Result<()> {
-        self.check_lifetime()?;
         if self.indexes.column_stats().is_some() || self.lazy_column_stats.get().is_some() {
             return Ok(());
         }
@@ -1209,7 +1161,6 @@ impl ParquetSegment {
         );
         // Race-tolerant: an immutable segment yields identical stats, so if a
         // concurrent pre-pass set it first we keep theirs and drop ours.
-        self.check_lifetime()?;
         let _ = self.lazy_column_stats.set(stats);
         Ok(())
     }
@@ -1221,7 +1172,6 @@ impl ParquetSegment {
         &self,
         predicates: &[crate::segment_query::EqualityPredicate],
     ) -> Result<()> {
-        self.check_lifetime()?;
         let (url, Some(cfg)) = (
             self.parquet_location.as_str(),
             self.object_store_config.as_deref(),
@@ -1257,10 +1207,8 @@ impl ParquetSegment {
                         url,
                         Arc::clone(&metadata),
                         &[column],
-                        self.lifetime.clone(),
                     )
                     .await?;
-                self.check_lifetime()?;
                 Ok::<_, anyhow::Error>(Arc::new(bloom))
             })
             .await?;

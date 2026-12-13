@@ -138,7 +138,8 @@ fn build_session(
         None,
         Arc::clone(&pq_cache),
     )
-    .with_object_store_config(Some(Arc::clone(config)));
+    .with_object_store_config(Some(Arc::clone(config)))
+    .with_bitmap_registry(Arc::clone(bitmaps));
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -463,21 +464,24 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
         Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .unwrap();
-    let query = rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
+    let sql = "SELECT country,COUNT(*) FROM events GROUP BY country ORDER BY country";
+    // Planning captures the published snapshot before the later append.
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
         .await
         .unwrap();
-    let sql = "SELECT country,COUNT(*) FROM events GROUP BY country ORDER BY country";
-    let df = query.sql(sql).await.unwrap();
     source.append(s3_events_batch(12, 4), 15).unwrap();
     provider.publish_current("events").unwrap();
-    let plan = query.plan(df).await.unwrap();
     let path = extract_query_path(&plan);
     assert_eq!(path.path, QueryPath::SegmentQuery);
     assert_eq!(
         path.indexed_segments, 1,
         "remote sealed contribution must use its local star-tree index: {path:?}"
     );
-    let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
         .unwrap();
     let rows: Vec<(String, i64)> = batches
@@ -509,10 +513,10 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
         "captured hot contributes one row per country and later append is invisible"
     );
     assert_eq!(
-        rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
+        ctx.sql("SELECT COUNT(*) FROM events")
             .await
             .unwrap()
-            .collect("SELECT COUNT(*) FROM events")
+            .collect()
             .await
             .unwrap()[0]
             .column(0)
@@ -630,14 +634,17 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
         );
         provider.refresh_from_catalog(&catalog, "events").unwrap();
         ctx.register_table("public.events", provider).unwrap();
-        let query = rust_olap::managed_query::ManagedQuery::begin(&ctx, None)
-            .await
-            .unwrap();
         let sql =
             "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM events WHERE country = 'US'";
-        let df = query.sql(sql).await.unwrap();
+        // Planning captures the published snapshot before the later append.
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         source.append(batch.slice(0, 1), 4).unwrap();
-        let plan = query.plan(df).await.unwrap();
         let path = extract_query_path(&plan);
         assert_eq!(path.path, QueryPath::SegmentQuery);
         assert_eq!(
@@ -645,7 +652,7 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
             usize::from(!legacy),
             "legacy nullable COUNT must use shared S3 fallback and rebuilt COUNT must really use its index: legacy={legacy}, {path:?}"
         );
-        let results = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+        let results = datafusion::physical_plan::collect(plan, ctx.task_ctx())
             .await
             .unwrap();
         assert_eq!(results.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);

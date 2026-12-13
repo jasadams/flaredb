@@ -5,7 +5,6 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -28,10 +27,8 @@ use rust_olap::index_cache::{
 use rust_olap::ingestion::{
     mutable_segment::MutableSegment, mutable_table_provider::MutableTableProvider,
 };
-use rust_olap::managed_query::ManagedQuery;
 use rust_olap::object_storage::{self, ObjectStorageConfig};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::read_lifetime::ReadLifetimeError;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::table_provider::SegmentTable;
 use tempfile::TempDir;
@@ -152,13 +149,7 @@ struct Fixture {
 impl Fixture {
     async fn new(remote: bool, hot: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let catalog = {
-            let mut catalog = Catalog::new(tmp.path());
-            catalog
-                .set_reader_policy(&common::harness_reader_policy())
-                .unwrap();
-            Arc::new(RwLock::new(catalog))
-        };
+        let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
         catalog
             .write()
             .unwrap()
@@ -424,13 +415,14 @@ impl Fixture {
             "fixture witness must not prepopulate the production shared cache"
         );
     }
-    async fn managed(&self) -> ManagedQuery {
-        ManagedQuery::begin(&self.ctx, None).await.unwrap()
-    }
-    async fn plan(&self, sql: &str) -> (ManagedQuery, Arc<dyn ExecutionPlan>) {
-        let query = self.managed().await;
-        let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
-        (query, plan)
+    async fn plan(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
+        self.ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap()
     }
 }
 
@@ -459,21 +451,6 @@ fn has_residual(plan: &dyn ExecutionPlan) -> bool {
             .iter()
             .any(|child| has_residual(child.as_ref()))
 }
-fn has_union(plan: &dyn ExecutionPlan) -> bool {
-    plan.downcast_ref::<UnionExec>().is_some()
-        || plan
-            .children()
-            .iter()
-            .any(|child| has_union(child.as_ref()))
-}
-fn residual_above_union(plan: &dyn ExecutionPlan) -> bool {
-    plan.downcast_ref::<FilterExec>()
-        .is_some_and(|filter| has_union(filter.input().as_ref()))
-        || plan
-            .children()
-            .iter()
-            .any(|child| residual_above_union(child.as_ref()))
-}
 fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<String> {
     let mut scans = Vec::new();
     cold_scans(plan, &mut scans);
@@ -491,9 +468,13 @@ fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<Str
                 "cold predicate delivery omitted {name}: {names:?}"
             );
         }
+        // A limit is only safe when the scan itself carries the predicate, so
+        // the limit applies after filtering (asserted above). The old admitted
+        // wrapper hid the scan from DataFusion's FilterPushdown/LimitPushdown,
+        // so it suppressed the child limit instead.
         assert!(
-            scan.limit.is_none(),
-            "an inexact original filter must suppress cold child LIMIT"
+            scan.limit.is_none() || scan.file_source.filter().is_some(),
+            "a cold child limit without its predicate could discard the first match"
         );
         for group in &scan.file_groups {
             for file in group.iter() {
@@ -508,25 +489,19 @@ fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<Str
     ids.sort();
     ids
 }
-async fn collect(query: &ManagedQuery, plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
-    datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+async fn collect(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
         .await
         .unwrap()
 }
-fn assert_terminal(error: anyhow::Error, expected: ReadLifetimeError) {
-    assert!(
-        error
-            .chain()
-            .any(|cause| cause.downcast_ref::<ReadLifetimeError>() == Some(&expected)),
-        "expected typed {expected:?}, got {error:#}"
-    );
+async fn query_rows(ctx: &SessionContext, sql: &str) -> Vec<Vec<String>> {
+    rows(&ctx.sql(sql).await.unwrap().collect().await.unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla193_managed_registered_provider_advertises_inexact() {
+async fn fla193_registered_provider_advertises_inexact() {
     let h = Fixture::new(false, true).await;
-    let query = h.managed().await;
-    let provider = query.ctx.table_provider("events").await.unwrap();
+    let provider = h.ctx.table_provider("events").await.unwrap();
     let filters = [
         col("tenant_id").eq(lit(TENANT)),
         col("event_id").eq(lit("m500")),
@@ -537,21 +512,21 @@ async fn fla193_managed_registered_provider_advertises_inexact() {
             .supports_filters_pushdown(&filters.iter().collect::<Vec<_>>())
             .unwrap(),
         vec![TableProviderFilterPushDown::Inexact; 3],
-        "actual ManagedQuery admission must deliver nonvolatile pruning hints while retaining residuals"
+        "the frozen table view must deliver nonvolatile pruning hints while retaining residuals"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla193_managed_point_projects_eleven_fields_prunes_bloom_and_keeps_hot() {
+async fn fla193_point_projects_eleven_fields_prunes_bloom_and_keeps_hot() {
     for (target, kind, expected_candidates) in [
         ("m500", "cold-target", 1),
         ("h700", "hot-target", 0),
         ("n550", "missing", 0),
     ] {
         let h = Fixture::new(false, true).await;
-        let (query, plan) = h.plan(&point(target)).await;
+        let plan = h.plan(&point(target)).await;
         let planned_bloom_loads = h.bloom.miss_count();
-        let result = collect(&query, Arc::clone(&plan)).await;
+        let result = collect(&h.ctx, Arc::clone(&plan)).await;
         println!(
             "FLA193 exact eleven-field row oracle target={target} rows={:?}",
             rows(&result)
@@ -574,9 +549,10 @@ async fn fla193_managed_point_projects_eleven_fields_prunes_bloom_and_keeps_hot(
             has_residual(plan.as_ref()),
             "exact SQL residual must remain above inexact children"
         );
-        if expected_candidates != 0 {
-            assert!(residual_above_union(plan.as_ref()));
-        }
+        // The residual no longer needs a FilterExec above the union: DataFusion
+        // pushes the filter into each child that accepts it (cold scan
+        // predicate, FilterExec over the hot MemTable); `has_residual` above
+        // still requires at least one exact residual somewhere.
         let ids = candidate_ids(plan.as_ref(), &["tenant_id", "event_id", "event_date"]);
         println!(
             "FLA193 managed point target={target} cold_candidates={ids:?} shared_bloom_loads={} expected={expected_candidates}",
@@ -605,42 +581,42 @@ async fn fla193_residual_null_candidate_survivor_and_omitted_filter_projection()
         ("SELECT event_id FROM events WHERE event_id = 'm500' AND event_type = 'no-match' LIMIT 1".to_owned(), vec![], 1, vec!["event_id", "event_type"]),
         ("SELECT event_id FROM events WHERE strpos(page_url, '/never') > 0 LIMIT 1".to_owned(), vec![], 2, vec!["page_url"]),
     ] {
-        let (query, plan) = h.plan(&sql).await;
+        let plan = h.plan(&sql).await;
         assert!(has_residual(plan.as_ref()));
         assert_eq!(candidate_ids(plan.as_ref(), &expected_columns).len(), candidates);
-        assert_eq!(rows(&collect(&query, plan).await), expected);
+        assert_eq!(rows(&collect(&h.ctx, plan).await), expected);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla193_empty_hot_and_direct_filtered_limit_keep_late_cold_match() {
     let h = Fixture::new(false, false).await;
-    let query = h.managed().await;
-    let provider = query.ctx.table_provider("events").await.unwrap();
+    let provider = h.ctx.table_provider("events").await.unwrap();
     let filters = [
         col("event_id").eq(lit("m500")),
         col("event_date").eq(lit(DAY)),
     ];
     let plan = provider
-        .scan(&query.ctx.state(), None, &filters, Some(1))
+        .scan(&h.ctx.state(), None, &filters, Some(1))
         .await
         .unwrap();
     assert_eq!(
         candidate_ids(plan.as_ref(), &["event_id", "event_date"]),
         vec![h.cold[1].id.clone()]
     );
-    let (query, plan) = h.plan(&point("m500")).await;
+    let plan = h.plan(&point("m500")).await;
     assert_eq!(
-        rows(&collect(&query, plan).await),
+        rows(&collect(&h.ctx, plan).await),
         vec![output("m500", "cold-target", false)]
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
+async fn fla193_aliases_append_invalidation_and_flush_keep_one_view() {
     let h = Fixture::new(false, true).await;
-    let query = h.managed().await;
-    let old = query.sql(&point("m500")).await.unwrap();
+    // The plan captures the published snapshot when it is built. A writer batch
+    // that lands afterwards is invisible to that plan.
+    let old = h.plan(&point("m500")).await;
     h.source
         .append(batch(&[("h700", "hot-replacement", false)]), 3)
         .unwrap();
@@ -653,16 +629,20 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
     )
     .unwrap();
     h.provider.publish_current("events").unwrap();
-    let plan = query.plan(old).await.unwrap();
     assert_eq!(
-        rows(&collect(&query, plan).await),
+        rows(&collect(&h.ctx, old).await),
         vec![output("m500", "cold-target", false)]
     );
+    // One statement resolves each table reference once, so both aliases of the
+    // self-join read the same frozen snapshot (the hot replacement row).
     let aliases = "SELECT a.event_type,b.event_type FROM events a CROSS JOIN events b WHERE a.event_id = 'h700' AND b.event_id = 'h700'";
     assert_eq!(
-        rows(&query.collect(aliases).await.unwrap()),
-        vec![vec!["hot-target", "hot-target"]]
+        rows(&h.ctx.sql(aliases).await.unwrap().collect().await.unwrap()),
+        vec![vec!["hot-replacement", "hot-replacement"]],
+        "both aliases of one statement read the published view"
     );
+    // Seal the mutable rows: a statement planned afterwards sees the sealed
+    // segment and no hot row.
     let (captured, offset) = h.source.freeze_capture().unwrap();
     let bloom_columns = bloom_config();
     let metadata = common::seal_with(
@@ -696,66 +676,22 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
     h.provider
         .publish_sealed(&h.catalog, "events", &h.source)
         .unwrap();
-    // The sealed snapshot no longer lists the mutable source; the old segment
-    // keeps its rows for readers that captured the previous snapshot.
+    // The sealed snapshot no longer lists the mutable source; the segment keeps
+    // the rows it committed.
     assert_eq!(h.source.num_rows(), retired_rows);
+    assert!(query_rows(&h.ctx, &point("m500")).await.is_empty());
     assert_eq!(
-        rows(&query.collect(aliases).await.unwrap()),
-        vec![vec!["hot-target", "hot-target"]]
-    );
-    let fresh = h.managed().await;
-    assert!(rows(&fresh.collect(&point("m500")).await.unwrap()).is_empty());
-    assert_eq!(
-        rows(&fresh.collect(&point("h700")).await.unwrap()),
+        query_rows(&h.ctx, &point("h700")).await,
         vec![output("h700", "hot-replacement", false)]
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla193_managed_point_original_deadline_and_cancel_survive_task_context_change() {
-    let h = Fixture::new(false, true).await;
-    let query = h.managed().await;
-    let plan = query
-        .sql(&point("m500"))
-        .await
-        .unwrap()
-        .create_physical_plan()
-        .await
-        .unwrap();
-    query.lifetime.cancel();
-    assert_terminal(
-        datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
-            .await
-            .unwrap_err()
-            .into(),
-        ReadLifetimeError::Cancelled,
-    );
-    let query = ManagedQuery::begin(&h.ctx, Some(Duration::from_secs(1)))
-        .await
-        .unwrap();
-    let plan = query
-        .sql(&point("h700"))
-        .await
-        .unwrap()
-        .create_physical_plan()
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert_terminal(
-        datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
-            .await
-            .unwrap_err()
-            .into(),
-        ReadLifetimeError::DeadlineExceeded,
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_reader() {
+async fn fla193_remote_point_uses_bloom_candidates_and_shared_range_reader() {
     let h = Fixture::new(true, true).await;
-    let (query, plan) = h.plan(&point("m500")).await;
+    let plan = h.plan(&point("m500")).await;
     let planned_bloom_loads = h.bloom.miss_count();
-    let result = collect(&query, Arc::clone(&plan)).await;
+    let result = collect(&h.ctx, Arc::clone(&plan)).await;
     let actual = rows(&result);
     let reads = h.io.as_ref().unwrap().ranged_reads();
     println!(

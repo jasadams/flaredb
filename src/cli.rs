@@ -41,18 +41,9 @@ pub struct Cli {
     )]
     pub ingestion_metadata_refresh_secs: u64,
 
-    /// Query timeout in seconds for every managed execution (default: 30)
+    /// Query timeout in seconds for every query (default: 30)
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     pub query_timeout_secs: u64,
-
-    /// Writer-owned maximum bounded reader lifetime.
-    #[arg(long, default_value = "30", env = "FLARE_READER_LIFETIME_MAX_SECS")]
-    pub reader_lifetime_max_secs: u64,
-
-    /// Assert bounded/drained readers, consistent catalog, and exclusive ownership
-    /// of ALL metadata/ref/schema/property/manual-maintenance mutations.
-    #[arg(long, env = "FLARE_READER_SAFE_GC")]
-    pub reader_safe_gc: bool,
 
     /// Shared memory limit for queries and decoded columns (e.g. 3G, 512M).
     /// Defaults to 75% of available system memory.

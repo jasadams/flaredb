@@ -290,11 +290,14 @@ File lifetime for readers is now Iceberg's own immutability: a committed data fi
 rewritten or deleted, and an index rebuild writes a new generation under a new name recorded
 in the segment's `indexes.json` instead of replacing a file a running query may have
 resolved. The superseded index files are removed at startup, when no query can be running.
-Read deadlines still come from `src/read_lifetime.rs` and `src/managed_query.rs`;
-[Phase 3](plans/2026-12-05-back-to-basics-design.md#phase-3-replace-the-october-machinery)
-replaces them with DataFusion cancellation and Iceberg snapshot pinning (FLA-243). Nothing in
-production expires an Iceberg snapshot or deletes a committed
-data file: snapshot expiry and physical cleanup on Iceberg's model are Phase 5.
+A query has one timeout at each entry point (section 11): `tokio::time::timeout` over the
+one session's planning and execution, or over the whole Flight stream; dropping the future
+or stream cancels DataFusion's work. A native table is captured once per SQL statement
+(`CapturedProvider`, `OlapSchema::table`), and the same `TableSnapshot` feeds the
+`DataFusionScan` provider and the extension planner; a foreign Iceberg table is pinned to its
+snapshot when the statement resolves it (`IcebergStaticTableProvider`). Nothing in production
+expires an Iceberg snapshot or deletes a committed data file: snapshot expiry and physical
+cleanup on Iceberg's model are Phase 5.
 
 ## 9. Upsert validity
 
@@ -340,9 +343,16 @@ primary-key columns, optional comparison column). It is merge-on-write:
 
 - HTTP (`src/http_api.rs`, `--http host:port`, axum): `POST /query/sql` (JSON result;
   `X-Include-Stats` adds query path and segment counts), `GET /health` (task and recovery
-  state), `GET /metrics` (Prometheus). Queries run under `--query-timeout-secs`.
+  state), `GET /metrics` (Prometheus). A query runs in its own task under one
+  `--query-timeout-secs` budget; on expiry or a disconnected client the task is aborted and
+  the DataFusion stream dropped, and the client gets HTTP 408
+  `query timed out after {n}s`.
 - Flight SQL (`src/flight_sql.rs`, `--flight host:port`): the same `SessionContext` over
   Arrow Flight SQL for JDBC, ADBC and Python clients; optional bearer token (`--flight-token`).
+  The same budget covers planning and the whole `DoGet` batch stream (forwarded from a
+  producer task that is aborted on expiry or client disconnect); expiry is gRPC
+  `DEADLINE_EXCEEDED` with `reader lifetime: deadline exceeded`. The REPL applies the same
+  budget around one statement and prints `query timed out after {n}s`.
 - Both run SQL only. Table creation, load, index and ingestion control are REPL commands or
   the `--load-tables` directory, not API calls.
 

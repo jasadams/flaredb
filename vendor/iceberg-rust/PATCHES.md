@@ -90,9 +90,11 @@ outside the first top-level `#[cfg(test)] mod tests` block (the whole new
 `hooks.rs` counts), the production patch is now 356 added lines (222 in the
 changed files plus the 134-line `hooks.rs`), down 148 from 504 before FLA-242.
 
-`admit_current_table` (`datafusion/src/table/mod.rs`) stays: FLA-243 re-homes
-its one caller so a query sees one snapshot of a foreign table. It is not part
-of the lease machinery.
+FLA-243 re-homed query-scoped snapshot pinning out of the fork: `admit_current_table`
+(`datafusion/src/table/mod.rs`) was deleted because FlareDB now pins the loaded
+table itself when it resolves a foreign table for a statement (`IcebergStaticTableProvider`
+at its current snapshot), so the five added lines are gone. The production patch
+is now 351 added lines (217 in the changed files plus the 134-line `hooks.rs`).
 
 Strict upstream Clippy on Rust 1.98 fails the unchanged
 `spec/values/literal.rs:806` `chunks_exact_to_as_chunks` lint. The same failure was

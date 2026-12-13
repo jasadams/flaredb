@@ -90,13 +90,13 @@ impl std::fmt::Debug for MutableSegmentView {
 #[derive(Clone)]
 pub struct TableSnapshot {
     table_uuid: Option<String>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
     sealed_metadata: Arc<[SegmentMetadata]>,
     /// Sealed segments without a bound validity generation; readers bind
     /// [`Self::validity`] when they build a scan.
     sealed: Arc<[Arc<ParquetSegment>]>,
     mutable: Arc<[MutableSegmentView]>,
     validity: Option<Arc<TableValidity>>,
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
 }
 
 impl std::fmt::Debug for TableSnapshot {
@@ -114,20 +114,25 @@ impl TableSnapshot {
     #[must_use]
     pub(crate) const fn new(
         table_uuid: Option<String>,
+        schema: datafusion::arrow::datatypes::SchemaRef,
         sealed_metadata: Arc<[SegmentMetadata]>,
         sealed: Arc<[Arc<ParquetSegment>]>,
         mutable: Arc<[MutableSegmentView]>,
         validity: Option<Arc<TableValidity>>,
-        reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     ) -> Self {
         Self {
             table_uuid,
+            schema,
             sealed_metadata,
             sealed,
             mutable,
             validity,
-            reader_policy,
         }
+    }
+
+    #[must_use]
+    pub const fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+        &self.schema
     }
 
     #[must_use]
@@ -177,12 +182,7 @@ impl TableSnapshot {
                 Arc::new(bound)
             })
             .collect();
-        let table = crate::table_provider::SegmentTable::new(schema, segments, cache);
-        if let Some(policy) = &self.reader_policy {
-            table.with_reader_policy(policy.clone())
-        } else {
-            table
-        }
+        crate::table_provider::SegmentTable::new(schema, segments, cache)
     }
 
     /// Every mutable view's rows in the table schema, projected.
@@ -222,6 +222,30 @@ impl std::fmt::Debug for SnapshotCatalog<'_> {
     }
 }
 
+/// Refuse a query-side capture of a committed upsert generation whose segments
+/// have no validity bitmap: without it every superseded row would read as live.
+///
+/// This is a query gate, not a publication gate. Writers may legitimately pass
+/// through states this refuses; only serving them is unsafe.
+pub(crate) fn ensure_upsert_validity(
+    upsert: bool,
+    sealed: &[crate::catalog::SegmentMetadata],
+    validity: Option<&crate::bitmap_registry::TableValidity>,
+) -> anyhow::Result<()> {
+    if !upsert || sealed.is_empty() {
+        return Ok(());
+    }
+    let generation = validity.context("committed upsert table has no validity generation")?;
+    for segment in sealed {
+        anyhow::ensure!(
+            generation.segment(&segment.id).is_some(),
+            "committed native segment '{}' has missing validity",
+            segment.id
+        );
+    }
+    Ok(())
+}
+
 /// A cheap reader-side capture of one table's sealed membership.
 ///
 /// Everything here is a clone of catalog state (metadata, schema, reader
@@ -232,6 +256,8 @@ impl std::fmt::Debug for SnapshotCatalog<'_> {
 pub struct CatalogCapture {
     table_name: String,
     table_uuid: Option<String>,
+    /// Whether the table's settings make it an upsert table.
+    upsert: bool,
     schema: datafusion::arrow::datatypes::SchemaRef,
     sealed_metadata: Vec<SegmentMetadata>,
     data_dir: std::path::PathBuf,
@@ -239,7 +265,6 @@ pub struct CatalogCapture {
     bloom_columns: Arc<[String]>,
     index_catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
     validity: Option<Arc<TableValidity>>,
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     star_tree_cache: Arc<crate::index_cache::StarTreeIndexCache>,
     inverted_cache: Option<Arc<crate::index_cache::InvertedIndexCache>>,
     bloom_cache: Option<Arc<crate::index_cache::BloomFilterCache>>,
@@ -259,6 +284,12 @@ impl std::fmt::Debug for CatalogCapture {
 }
 
 impl CatalogCapture {
+    /// The FLA-239 query gate, run on the same catalog guard that captured the
+    /// sealed membership and validity, before any `ParquetSegment` is built.
+    pub(crate) fn ensure_upsert_validity(&self) -> anyhow::Result<()> {
+        ensure_upsert_validity(self.upsert, &self.sealed_metadata, self.validity.as_deref())
+    }
+
     /// A snapshot for a reader that only needs membership and validity.
     ///
     /// Its sealed segment list is empty; it must not be used to scan sealed
@@ -268,11 +299,11 @@ impl CatalogCapture {
     pub fn into_metadata_snapshot(self) -> TableSnapshot {
         TableSnapshot::new(
             self.table_uuid,
+            self.schema,
             Arc::from(self.sealed_metadata),
             Arc::from(Vec::new()),
             Arc::from(Vec::new()),
             self.validity,
-            self.reader_policy,
         )
     }
 
@@ -329,11 +360,11 @@ impl CatalogCapture {
             .collect();
         TableSnapshot::new(
             self.table_uuid,
+            self.schema,
             Arc::from(self.sealed_metadata),
             Arc::from(sealed),
             Arc::from(Vec::new()),
             self.validity,
-            self.reader_policy,
         )
     }
 }
@@ -355,11 +386,17 @@ impl TableSnapshot {
         let table = catalog
             .get_table(input.table_name)
             .with_context(|| format!("table '{}' not found in catalog", input.table_name))?;
+        let validity =
+            crate::bitmap_registry::current_table_validity(input.bitmaps, input.table_name)
+                .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
+                .map(Arc::new);
+        let sealed_metadata = table.segments().to_vec();
         let capture = CatalogCapture {
             table_name: input.table_name.to_owned(),
             table_uuid: Some(table.table_uuid().to_owned()),
+            upsert: table.upsert_config().is_some(),
             schema: Arc::clone(table.schema()),
-            sealed_metadata: table.segments().to_vec(),
+            sealed_metadata,
             data_dir: catalog.data_dir().to_path_buf(),
             inverted_columns: table.inverted_index_columns().map(Arc::<[String]>::from),
             bloom_columns: Arc::from(table.bloom_filter_column_names()),
@@ -367,13 +404,7 @@ impl TableSnapshot {
                 input.table_name,
                 table,
             )),
-            validity: crate::bitmap_registry::current_table_validity(
-                input.bitmaps,
-                input.table_name,
-            )
-            .map_err(|error| anyhow::anyhow!("validity registry unavailable: {error}"))?
-            .map(Arc::new),
-            reader_policy: table.reader_policy().cloned(),
+            validity,
             star_tree_cache: Arc::clone(input.star_tree_cache),
             inverted_cache: input.inverted_cache.map(Arc::clone),
             bloom_cache: input.bloom_cache.map(Arc::clone),
@@ -404,11 +435,11 @@ pub(crate) fn next_mutable_snapshot(
 ) -> TableSnapshot {
     TableSnapshot::new(
         current.table_uuid.clone(),
+        Arc::clone(&current.schema),
         Arc::clone(&current.sealed_metadata),
         Arc::clone(&current.sealed),
         mutable,
         validity,
-        current.reader_policy.clone(),
     )
 }
 
@@ -434,10 +465,10 @@ mod tests {
         let view = MutableSegmentView::new(Arc::clone(&segment), 2, validity);
         let snapshot = TableSnapshot::new(
             Some("uuid".to_owned()),
+            schema(),
             Arc::from(Vec::new()),
             Arc::from(Vec::new()),
             Arc::from(vec![view]),
-            None,
             None,
         );
 

@@ -3,9 +3,6 @@ source: tests/common/mod.rs
 description: "SELECT SUM(duration_ms),MIN(duration_ms),MAX(duration_ms),COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'"
 expression: text
 ---
-LifetimeExec
-  LifetimeExec
-    ProjectionExec: expr=[sum(events.duration_ms)@0 as sum(events.duration_ms), min(events.duration_ms)@1 as min(events.duration_ms), max(events.duration_ms)@2 as max(events.duration_ms), count(Int64(1))@3 as count(*)]
-      LifetimeExec
-        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-          SegmentQueryExec: segments=3, group_by=[], aggregates=4
+ProjectionExec: expr=[sum(events.duration_ms)@0 as sum(events.duration_ms), min(events.duration_ms)@1 as min(events.duration_ms), max(events.duration_ms)@2 as max(events.duration_ms), count(Int64(1))@3 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=3, group_by=[], aggregates=4

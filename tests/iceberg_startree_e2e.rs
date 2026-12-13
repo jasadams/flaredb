@@ -145,10 +145,12 @@ async fn startree_serves_foreign_iceberg_aggregation() {
              DIMENSIONS (country, device) METRICS (SUM(duration_ms), COUNT(*))",
         )
         .await;
-    engine.await_ready("lake.bench.events", BUILD_TIMEOUT).await;
+    let sql = "SELECT country, SUM(duration_ms) FROM lake.bench.events GROUP BY country";
+    engine
+        .await_ready("lake.bench.events", sql, BUILD_TIMEOUT)
+        .await;
 
     // ── Plan-time assertion: the star-tree REPLACED the Iceberg scan. ─────────
-    let sql = "SELECT country, SUM(duration_ms) FROM lake.bench.events GROUP BY country";
     let info = engine.query_path(sql).await;
     assert_eq!(
         info.path,
@@ -287,7 +289,9 @@ async fn startree_not_yet_built_falls_back() {
     );
 
     // After the build completes, the star-tree serves it.
-    engine.await_ready("lake.bench.events", BUILD_TIMEOUT).await;
+    engine
+        .await_ready("lake.bench.events", sql, BUILD_TIMEOUT)
+        .await;
     let after = engine.query_path(sql).await;
     assert_eq!(
         after.path,
@@ -663,11 +667,12 @@ impl Engine {
             .expect("create startree");
     }
 
-    /// Poll until the table's current snapshot has a `Ready` artifact.
-    async fn await_ready(&self, qualified: &str, timeout: Duration) {
+    /// Poll until the aggregation over `qualified` plans through its star-tree,
+    /// i.e. the pinned snapshot has a `Ready` artifact.
+    async fn await_ready(&self, qualified: &str, sql: &str, timeout: Duration) {
         let start = Instant::now();
         loop {
-            if self.registry.should_rewrite(qualified) {
+            if self.query_path(sql).await.path == QueryPath::SegmentQuery {
                 return;
             }
             assert!(

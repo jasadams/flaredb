@@ -310,7 +310,6 @@ async fn serve(
     );
     OptimizationTestHarness {
         ctx,
-        managed: false,
         catalog: Arc::clone(&restarted.catalog),
         mutable_provider: None,
         mutable_segment: None,
@@ -669,7 +668,6 @@ async fn a_loaded_table_that_was_then_streamed_into_recovers_with_commit_order_w
     );
     let harness = OptimizationTestHarness {
         ctx,
-        managed: false,
         catalog: Arc::clone(&restarted.catalog),
         mutable_provider: None,
         mutable_segment: None,
@@ -795,46 +793,16 @@ async fn a_tables_id_is_its_iceberg_uuid_and_survives_restarts() {
     assert_eq!(ids(&second), before);
 }
 
-/// A table's reader policy lives in its Iceberg properties. A server started with
-/// another policy does not load the table: the policy cannot be hot edited.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_startup_policy_that_differs_from_a_tables_properties_refuses_the_table() {
-    let sealed = seal().await;
-    let data_dir = sealed.data_dir();
-    let other = rust_olap::read_lifetime::ReaderPolicy::new("another".into(), 4000).unwrap();
-    let sink = Arc::new(
-        IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
-            .await
-            .unwrap()
-            .with_reader_policy(other)
-            .unwrap(),
-    );
-    let catalog = RwLock::new(Catalog::new(&data_dir));
-    let failures = load_catalog_from_iceberg(&catalog, &sink)
-        .await
-        .unwrap()
-        .failures;
-    assert_eq!(failures.len(), 2, "{failures:?}");
-    assert!(
-        failures
-            .iter()
-            .all(|failure| failure.error.to_string().contains("hot edited")),
-        "{failures:?}"
-    );
-    assert!(catalog.read().unwrap().list_tables().is_empty());
-}
-
-/// FLA-241 removed the retirement hold from the reader-policy identity. Tables
-/// written by an older server advertise `reader-v1-<max>-<hold>`; the hold means
-/// nothing now, so the table still loads and serves after the upgrade.
+/// FLA-243 removed reader policies and lifetimes entirely. Tables written by an
+/// older server still carry `flaredb.reader-lifetime.*` Iceberg properties; they
+/// are inert now, so the table still loads and serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_with_the_legacy_reader_policy_identity_still_loads_and_serves() {
     let sealed = seal().await;
     let data_dir = sealed.data_dir();
 
-    // Rewrite both owned tables' identity exactly as the pre-FLA-241 server
-    // wrote it: the policy id carries the retirement hold, and the property that
-    // held it is still present.
+    // Rewrite both owned tables exactly as an older server wrote them: the
+    // policy id and the retirement hold are still in the table properties.
     let file_io =
         iceberg::io::FileIOBuilder::new(Arc::new(iceberg::io::LocalFsStorageFactory)).build();
     let catalog = rust_olap::iceberg_file_catalog::FileCatalog::open(
@@ -1462,7 +1430,6 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
     );
     let harness = OptimizationTestHarness {
         ctx,
-        managed: false,
         catalog: Arc::clone(&restarted.catalog),
         mutable_provider: None,
         mutable_segment: None,

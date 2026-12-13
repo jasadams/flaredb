@@ -3,30 +3,24 @@ source: tests/common/mod.rs
 description: "SELECT (SELECT COUNT(*) FROM events a WHERE a.event_hour >= '2026-10-29 13') AS a,(SELECT COUNT(*) FROM events b WHERE b.event_hour >= '2026-10-29 13') AS b"
 expression: text
 ---
-LifetimeExec
-  LifetimeExec
-    ScalarSubqueryExec: subqueries=2
-      ProjectionExec: expr=[scalar_subquery(<pending>) as a, scalar_subquery(<pending>) as b]
-        PlaceholderRowExec
-      ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-        AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
-          CoalescePartitionsExec
-            AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+ScalarSubqueryExec: subqueries=2
+  ProjectionExec: expr=[scalar_subquery(<pending>) as a, scalar_subquery(<pending>) as b]
+    PlaceholderRowExec
+  ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+    AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+            UnionExec
+              DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13 AND event_hour@0 >= 2026-10-29 13, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13 AND event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
               FilterExec: event_hour@0 >= 2026-10-29 13, projection=[]
-                LifetimeExec
-                  UnionExec
-                    LifetimeExec
-                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
-                        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[event_hour], file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
-                    DataSourceExec: partitions=1, partition_sizes=[1]
-      ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-        AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
-          CoalescePartitionsExec
-            AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+  ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+    AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+            UnionExec
+              DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13 AND event_hour@0 >= 2026-10-29 13, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13 AND event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
               FilterExec: event_hour@0 >= 2026-10-29 13, projection=[]
-                LifetimeExec
-                  UnionExec
-                    LifetimeExec
-                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
-                        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[event_hour], file_type=parquet, predicate=event_hour@0 >= 2026-10-29 13, pruning_predicate=event_hour_null_count@1 != row_count@2 AND event_hour_max@0 >= 2026-10-29 13, required_guarantees=[]
-                    DataSourceExec: partitions=1, partition_sizes=[1]
+                DataSourceExec: partitions=1, partition_sizes=[1]

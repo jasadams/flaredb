@@ -274,13 +274,21 @@ pub async fn object_exists(config: &ObjectStorageConfig, key: &str) -> Result<bo
     }
 }
 
-/// Delete an object from storage at the given key. Used to clean up segments
-/// (e.g. by tests tearing down fixtures).
-pub fn delete_object(config: &ObjectStorageConfig, key: &str) -> std::future::Ready<Result<()>> {
-    let _ = (config, key);
-    std::future::ready(Err(anyhow::anyhow!(
-        "owned object deletion requires the reader retirement collector"
-    )))
+/// Delete one object from storage at the given key.
+///
+/// Uses the same shared store as [`put_object_bytes`]/[`get_object_bytes`].
+/// A missing object is success: deleting an already-removed artifact is
+/// idempotent. Any other store error propagates.
+pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()> {
+    let store = build_object_store(config)?;
+    let obj_path = ObjPath::from(key);
+    match store.delete(&obj_path).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(error) => {
+            Err(anyhow::Error::new(error)
+                .context(format!("failed to delete object at key '{key}'")))
+        }
+    }
 }
 
 /// Explicit cleanup of isolated standalone test fixtures outside managed storage.
@@ -491,6 +499,27 @@ mod tests {
             bucket_from_s3_url("s3://my-bucket/some/path"),
             Some("my-bucket")
         );
+    }
+
+    #[tokio::test]
+    async fn delete_object_removes_bytes_and_is_idempotent() {
+        let config = ObjectStorageConfig {
+            endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+            bucket: "flaredb-delete-test".to_owned(),
+            access_key_id: "key".to_owned(),
+            secret_access_key: "secret".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        };
+        let key = "fixtures/delete-object/one.bin";
+        put_object_bytes(&config, key, vec![1, 2, 3])
+            .await
+            .expect("upload");
+        assert!(object_exists(&config, key).await.expect("exists"));
+        delete_object(&config, key).await.expect("delete");
+        assert!(!object_exists(&config, key).await.expect("exists after"));
+        // Deleting a missing object is success (idempotent cleanup).
+        delete_object(&config, key).await.expect("second delete");
     }
 
     #[test]

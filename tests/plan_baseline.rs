@@ -32,12 +32,9 @@
 //!
 //! # Scope
 //!
-//! Unmanaged cases plan through the plain `SessionContext`. Production's
-//! HTTP, Flight SQL, and REPL entry points plan through `ManagedQuery::begin`
-//! instead, and `src/query_exec.rs` takes a different planning branch there
-//! (admitted catalog/bitmaps/segment cache; native views clear
-//! `mutable_segments`/`table_providers` and inject `admitted_hot_batches`),
-//! so the managed path needs its own cases. They run on Linux and macOS: the
+//! Every case plans through the plain `SessionContext`, exactly the session
+//! production's HTTP, Flight SQL, and REPL entry points plan and execute on.
+//! They run on Linux and macOS: the
 //! reader clock works on both, and the partitions are pinned, so the snapshots
 //! are the same on both.
 
@@ -188,7 +185,7 @@ async fn fla106_count_bound_after_all_maxima_still_pruned_plan() {
 
 #[tokio::test]
 async fn fla189_count_order_limit_plans() {
-    let h = fla189_harness(FLA189_HOT, false, false).await;
+    let h = fla189_harness(FLA189_HOT, false).await;
     // The grouped-publication plan and the subquery-alias plan are admitted
     // by bespoke `query_path_e2e.rs` tests (guarded there under those test
     // names); these are the unmanaged plans of the same statements.
@@ -229,7 +226,7 @@ async fn fla189_count_order_limit_plans() {
 async fn fla189_mixed_index_aggregates_and_hll_plans() {
     // Unmanaged variant of fla189_managed_mixed_index_aggregates_and_hll:
     // same fixture (partial index on the second segment), same SQL.
-    let h = fla189_harness(FLA189_HOT, false, true).await;
+    let h = fla189_harness(FLA189_HOT, true).await;
     snap(
         &h,
         "fla189_mixed_index_aggregates",
@@ -250,7 +247,7 @@ async fn fla189_mixed_index_aggregates_and_hll_plans() {
 /// unmanaged plans of these statements have no counterpart there.
 #[tokio::test]
 async fn fla189_derived_hour_plans() {
-    let h = build_fla93_mutable_harness(false).await;
+    let h = build_fla93_mutable_harness().await;
     snap(
         &h,
         "fla189_derived_hour_index_and_hot_full_schema",
@@ -272,7 +269,7 @@ async fn fla189_derived_hour_plans() {
 /// `page_url IN ('/a','/b')` statement it also executes.
 #[tokio::test]
 async fn upsert_nullable_count_plan() {
-    let h = build_upsert_nullable_harness(false).await;
+    let h = build_upsert_nullable_harness().await;
     snap(
         &h,
         "fla189_nullable_count_and_mutable_invalidation",
@@ -404,27 +401,20 @@ async fn s3_filtered_scans() {
 }
 
 // ---------------------------------------------------------------------------
-// Managed-path corpus — the plan production's HTTP, Flight SQL, and REPL
-// entry points produce through `ManagedQuery::begin` (FLA-194 finding 2).
-//
-// The managed planning branch differs from the unmanaged one (`src/query_exec.rs`
-// takes an admitted-catalog/bitmaps/segment-cache path; native views clear
-// `mutable_segments`/`table_providers` and inject `admitted_hot_batches`), so
-// the unmanaged snapshots above do NOT cover it.
+// Extra corpus — a case with no `query_path_e2e.rs` counterpart.
 // ---------------------------------------------------------------------------
 
-mod managed_path_plans {
+mod extra_plans {
     use super::*;
 
-    /// The only managed case with no `query_path_e2e.rs` counterpart: an
-    /// admitted `COUNT(*)` whose lower bound excludes the last hot hour, so
-    /// the admission carries all three segments but the query prunes the
-    /// hot tier's row set. Every other managed statement qpe plans is
+    /// The only case with no `query_path_e2e.rs` counterpart: a `COUNT(*)`
+    /// whose lower bound excludes the last hot hour, so the table view carries
+    /// all three segments but the query prunes the hot tier's row set. Every other managed statement qpe plans is
     /// already guarded there by a harness or `record_plan` snapshot of the
     /// same admission (see the FLA-201 mapping in the PR).
     #[tokio::test]
     async fn managed_count_star_range_next_hour_plan() {
-        let h = fla189_harness(FLA189_HOT, true, false).await;
+        let h = fla189_harness(FLA189_HOT, false).await;
         snap(
             &h,
             "managed_count_star_range_next_hour",

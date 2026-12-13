@@ -6,61 +6,37 @@
 //! [`IcebergStarTreeRegistry`] — the cross-cutting state for star-trees defined
 //! on foreign Iceberg tables.
 //!
-//! It answers three questions, for three callers:
-//! - **SEAM 1 (optimizer, sync, hot path):** "does table `T` have a star-tree
-//!   config AND a `Ready` artifact bound to its *current* snapshot?" — answered
-//!   from cached metadata only, never loading index bytes or doing I/O.
-//! - **SEAM 2 (segment source, async):** the artifact URL + config for `(T,
-//!   snapshot)`, plus the attached Iceberg [`Catalog`] handle to resolve the
-//!   table.
-//! - **DDL / build job:** register a config (`Pending`), then flip a snapshot to
-//!   `Ready` with its artifact URL once the build completes.
+//! It answers two questions:
+//! - **SEAM 1 (optimizer, sync):** does `(T, pinned_snapshot)` have a `Ready`
+//!   artifact, and what config was it built with? Answered from metadata only,
+//!   never loading index bytes or doing I/O.
+//! - **SEAM 2 (segment source, async):** the artifact URL + config for
+//!   `(T, pinned_snapshot)`, plus the attached Iceberg [`Catalog`] handle to
+//!   read it.
+//!
+//! The DDL / build job registers a config (`Pending`) and later flips that
+//! snapshot to `Ready` with its artifact URL.
 //!
 //! ## Snapshot binding is the correctness backbone
 //!
-//! An artifact is ALWAYS keyed by `(qualified_table, snapshot_id)`. The
-//! registry NEVER returns an artifact for a snapshot it was not built against.
-//! When a foreign table advances (a new append snapshot, or — the `MoR` hazard —
-//! a snapshot that adds delete files), the new snapshot id has no `Ready`
-//! artifact, so SEAM 1 declines to rewrite and the query scans (correct, just
-//! unaccelerated). This is why a star-tree can never serve stale or
-//! delete-bearing data.
+//! An artifact is ALWAYS keyed by `(qualified_table, snapshot_id)`. A foreign
+//! table's scan provider pins its snapshot at statement resolution, and the
+//! optimizer asks this registry for exactly that snapshot. The registry NEVER
+//! returns an artifact for another snapshot, so an advanced table (or a `MoR`
+//! snapshot with delete files) simply scans until a new artifact is built.
 //!
-//! ## The TTL'd current-snapshot cache (Decision 3)
-//!
-//! Reading a table's current snapshot id is an async catalog-metadata call, but
-//! the optimizer's gate is synchronous and on the planning hot path. We cache
-//! the resolved current-snapshot id per table with a short TTL. The async
-//! [`crate::iceberg_startree::source::IcebergSegmentSource`] refreshes the cache
-//! on each query (it already loads the table); the optimizer reads it
-//! synchronously. Correctness over freshness: a freshly-advanced snapshot whose
-//! cache entry is stale simply means we keep scanning a touch longer — we never
-//! serve an artifact not bound to the resolved snapshot.
+//! A config change invalidates existing `Ready` artifacts: the artifact bytes
+//! encode the config they were built under, so reusing old bytes with a new
+//! config would mix schemas.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use iceberg::Catalog;
 
 use crate::object_storage::ObjectStorageConfig;
 use crate::star_tree::config::StarTreeConfig;
-
-/// Default TTL for the cached current-snapshot id (Decision 3). Bounds how long
-/// a freshly-advanced foreign table may keep routing to scan after the source
-/// last observed its snapshot. Tunable via `FLAREDB_ICEBERG_SNAPSHOT_TTL_MS`.
-const DEFAULT_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
-
-fn snapshot_ttl() -> Duration {
-    static TTL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *TTL.get_or_init(|| {
-        std::env::var("FLAREDB_ICEBERG_SNAPSHOT_TTL_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(DEFAULT_SNAPSHOT_TTL, Duration::from_millis)
-    })
-}
 
 /// Build/validity status of a star-tree for one `(table, snapshot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +77,7 @@ struct TableEntry {
 
 /// What SEAM 2 needs to build an [`crate::iceberg_startree::segment::IcebergStarTreeSegment`]
 /// for a resolved snapshot: the config and the artifact URL.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReadyArtifact {
     pub(crate) config: StarTreeConfig,
     pub(crate) artifact_url: Arc<str>,
@@ -117,8 +93,6 @@ pub(crate) type CatalogHandle = (Arc<dyn Catalog>, Option<Arc<ObjectStorageConfi
 pub struct IcebergStarTreeRegistry {
     catalogs: RwLock<HashMap<String, AttachedCatalog>>,
     tables: RwLock<HashMap<String, TableEntry>>,
-    /// TTL'd current-snapshot id per qualified table (Decision 3).
-    snapshot_cache: RwLock<HashMap<String, (i64, Instant)>>,
     /// Where built artifacts are written. `None` until configured — without it,
     /// no foreign star-tree can be built (DDL fails loudly rather than writing
     /// into the user's data bucket).
@@ -233,8 +207,12 @@ impl IcebergStarTreeRegistry {
     }
 
     /// Register a star-tree config for a qualified foreign table with the given
-    /// current snapshot marked `Pending`. Idempotent on re-register (replaces
-    /// the config, preserves existing snapshot build state for other snapshots).
+    /// snapshot marked `Pending`.
+    ///
+    /// Re-registering the same config is idempotent and keeps existing snapshot
+    /// build state. A changed config invalidates every artifact built under the
+    /// old one: the bytes encode the config, so they cannot be served with the
+    /// new schema. The new snapshot starts `Pending`.
     pub fn register_config(&self, qualified: &str, config: StarTreeConfig, snapshot_id: i64) {
         let Ok(mut tables) = self.tables.write() else {
             return;
@@ -245,7 +223,10 @@ impl IcebergStarTreeRegistry {
                 config: config.clone(),
                 snapshots: HashMap::new(),
             });
-        entry.config = config;
+        if entry.config != config {
+            entry.config = config;
+            entry.snapshots.clear();
+        }
         entry.snapshots.entry(snapshot_id).or_insert(SnapshotEntry {
             status: IcebergStarTreeStatus::Pending,
             artifact_url: None,
@@ -257,35 +238,38 @@ impl IcebergStarTreeRegistry {
         if let Ok(mut tables) = self.tables.write() {
             tables.remove(qualified);
         }
-        if let Ok(mut cache) = self.snapshot_cache.write() {
-            cache.remove(qualified);
-        }
     }
 
-    /// The config for a qualified foreign table, if registered.
-    #[must_use]
-    pub fn config_for(&self, qualified: &str) -> Option<StarTreeConfig> {
-        self.tables
-            .read()
-            .ok()?
-            .get(qualified)
-            .map(|e| e.config.clone())
-    }
-
-    /// Mark `(qualified, snapshot_id)` as `Ready` with its artifact URL. Called
-    /// by the build job after a successful write to the index store.
-    pub fn mark_ready(&self, qualified: &str, snapshot_id: i64, artifact_url: Arc<str>) {
-        if let Ok(mut tables) = self.tables.write()
-            && let Some(entry) = tables.get_mut(qualified)
-        {
-            entry.snapshots.insert(
-                snapshot_id,
-                SnapshotEntry {
-                    status: IcebergStarTreeStatus::Ready,
-                    artifact_url: Some(artifact_url),
-                },
-            );
+    /// Publish `(qualified, snapshot_id)` as `Ready`, compare-and-set on the
+    /// config the build started under.
+    ///
+    /// Returns `false` without changing anything when `config_hash` no longer
+    /// matches the registered config: a CREATE/changed config while this build
+    /// was running discards the build. The caller deletes its unique object.
+    pub fn mark_ready(
+        &self,
+        qualified: &str,
+        snapshot_id: i64,
+        config_hash: &str,
+        artifact_url: Arc<str>,
+    ) -> bool {
+        let Ok(mut tables) = self.tables.write() else {
+            return false;
+        };
+        let Some(entry) = tables.get_mut(qualified) else {
+            return false;
+        };
+        if entry.config.config_hash() != config_hash {
+            return false;
         }
+        entry.snapshots.insert(
+            snapshot_id,
+            SnapshotEntry {
+                status: IcebergStarTreeStatus::Ready,
+                artifact_url: Some(artifact_url),
+            },
+        );
+        true
     }
 
     /// The build status for `(qualified, snapshot_id)`, if tracked.
@@ -322,43 +306,6 @@ impl IcebergStarTreeRegistry {
         drop(tables);
         ready
     }
-
-    /// SEAM 1's synchronous gate: should the optimizer rewrite an aggregation
-    /// over `qualified` to the star-tree?
-    ///
-    /// `true` only when a config is registered AND a `Ready` artifact is bound
-    /// to the table's *cached current* snapshot (Decision 3). When the
-    /// current-snapshot cache is empty or stale-expired, returns `false`
-    /// (scan fallback) — the async source refreshes the cache on the next query.
-    /// Never loads index bytes or does I/O.
-    #[must_use]
-    pub fn should_rewrite(&self, qualified: &str) -> bool {
-        let Some(snapshot_id) = self.cached_current_snapshot(qualified) else {
-            return false;
-        };
-        self.ready_artifact(qualified, snapshot_id).is_some()
-    }
-
-    /// The cached current-snapshot id for `qualified`, if present and not
-    /// past its TTL.
-    #[must_use]
-    pub fn cached_current_snapshot(&self, qualified: &str) -> Option<i64> {
-        let cache = self.snapshot_cache.read().ok()?;
-        let fresh = cache
-            .get(qualified)
-            .filter(|(_, observed)| observed.elapsed() <= snapshot_ttl())
-            .map(|(id, _)| *id);
-        drop(cache);
-        fresh
-    }
-
-    /// Record `qualified`'s observed current-snapshot id, resetting its TTL.
-    /// Called by the async source after it loads the table.
-    pub fn observe_current_snapshot(&self, qualified: &str, snapshot_id: i64) {
-        if let Ok(mut cache) = self.snapshot_cache.write() {
-            cache.insert(qualified.to_owned(), (snapshot_id, Instant::now()));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -378,71 +325,119 @@ mod tests {
     }
 
     #[test]
-    fn unregistered_table_never_rewrites() {
+    fn unregistered_table_has_no_ready_artifact() {
         let reg = IcebergStarTreeRegistry::new();
-        assert!(!reg.should_rewrite("lake.demo.events"));
-        assert!(reg.config_for("lake.demo.events").is_none());
+        assert!(reg.ready_artifact("lake.demo.events", 100).is_none());
+        assert!(!reg.has_catalog("lake"));
     }
 
     #[test]
-    fn pending_config_does_not_rewrite() {
+    fn pending_config_has_no_ready_artifact() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        reg.observe_current_snapshot("lake.demo.events", 100);
-        // Config exists + snapshot known, but artifact is Pending → no rewrite.
         assert_eq!(
             reg.status("lake.demo.events", 100),
             Some(IcebergStarTreeStatus::Pending)
         );
-        assert!(!reg.should_rewrite("lake.demo.events"));
+        assert!(reg.ready_artifact("lake.demo.events", 100).is_none());
     }
 
+    /// The `MoR` / staleness backbone: an artifact for snapshot 100 must NEVER
+    /// serve snapshot 200, even though the table is registered + Ready.
     #[test]
-    fn ready_artifact_for_current_snapshot_rewrites() {
+    fn ready_artifact_is_bound_to_its_snapshot() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        reg.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
-        reg.observe_current_snapshot("lake.demo.events", 100);
-        assert!(reg.should_rewrite("lake.demo.events"));
-        assert!(reg.ready_artifact("lake.demo.events", 100).is_some());
-    }
-
-    #[test]
-    fn ready_artifact_bound_to_old_snapshot_does_not_serve_new() {
-        // The `MoR` / staleness backbone: an artifact for snapshot 100 must NEVER
-        // serve snapshot 200, even though the table is registered + Ready.
-        let reg = IcebergStarTreeRegistry::new();
-        reg.register_config("lake.demo.events", cfg(), 100);
-        reg.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
-        // Table advanced to snapshot 200 (e.g. an append, or a delete added).
-        reg.observe_current_snapshot("lake.demo.events", 200);
-        assert!(
-            !reg.should_rewrite("lake.demo.events"),
-            "artifact bound to snapshot 100 must not serve snapshot 200"
-        );
+        assert!(reg.mark_ready(
+            "lake.demo.events",
+            100,
+            &cfg().config_hash(),
+            Arc::from("s3://idx/a.idx")
+        ));
         assert!(reg.ready_artifact("lake.demo.events", 200).is_none());
-        // The old snapshot's artifact is still resolvable for its own snapshot.
         assert!(reg.ready_artifact("lake.demo.events", 100).is_some());
     }
 
     #[test]
-    fn no_cached_snapshot_means_no_rewrite() {
+    fn identical_config_reregistration_keeps_ready_artifacts() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        reg.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
-        // Never observed the current snapshot → optimizer can't confirm binding.
-        assert!(!reg.should_rewrite("lake.demo.events"));
+        assert!(reg.mark_ready(
+            "lake.demo.events",
+            100,
+            &cfg().config_hash(),
+            Arc::from("s3://idx/a.idx")
+        ));
+        reg.register_config("lake.demo.events", cfg(), 100);
+        assert!(reg.ready_artifact("lake.demo.events", 100).is_some());
+    }
+
+    #[test]
+    fn changed_config_invalidates_ready_artifacts() {
+        let reg = IcebergStarTreeRegistry::new();
+        reg.register_config("lake.demo.events", cfg(), 100);
+        assert!(reg.mark_ready(
+            "lake.demo.events",
+            100,
+            &cfg().config_hash(),
+            Arc::from("s3://idx/a.idx")
+        ));
+        let mut changed = cfg();
+        changed.metric_aggregations[0]
+            .functions
+            .push(AggregationFunction::Count);
+        reg.register_config("lake.demo.events", changed.clone(), 100);
+        assert!(
+            reg.ready_artifact("lake.demo.events", 100).is_none(),
+            "an artifact built under the old config must not serve the new one"
+        );
+        assert_eq!(
+            reg.status("lake.demo.events", 100),
+            Some(IcebergStarTreeStatus::Pending)
+        );
+        // A build started under C1 cannot publish after C2 replaced it.
+        assert!(
+            !reg.mark_ready(
+                "lake.demo.events",
+                100,
+                &cfg().config_hash(),
+                Arc::from("s3://idx/old.idx"),
+            ),
+            "a stale build must not become Ready"
+        );
+        assert!(reg.ready_artifact("lake.demo.events", 100).is_none());
+        // The C2 build can publish.
+        assert!(reg.mark_ready(
+            "lake.demo.events",
+            100,
+            &changed.config_hash(),
+            Arc::from("s3://idx/new.idx"),
+        ));
+        assert_eq!(
+            reg.ready_artifact("lake.demo.events", 100)
+                .expect("C2 artifact")
+                .artifact_url
+                .as_ref(),
+            "s3://idx/new.idx"
+        );
+        // Registering the original config again cannot revive the old artifact.
+        reg.register_config("lake.demo.events", cfg(), 100);
+        assert!(reg.ready_artifact("lake.demo.events", 100).is_none());
     }
 
     #[test]
     fn drop_config_removes_table() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        reg.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
-        reg.observe_current_snapshot("lake.demo.events", 100);
-        assert!(reg.should_rewrite("lake.demo.events"));
+        assert!(reg.mark_ready(
+            "lake.demo.events",
+            100,
+            &cfg().config_hash(),
+            Arc::from("s3://idx/a.idx")
+        ));
+        assert!(reg.ready_artifact("lake.demo.events", 100).is_some());
         reg.drop_config("lake.demo.events");
-        assert!(!reg.should_rewrite("lake.demo.events"));
-        assert!(reg.config_for("lake.demo.events").is_none());
+        assert!(reg.ready_artifact("lake.demo.events", 100).is_none());
+        assert!(reg.status("lake.demo.events", 100).is_none());
     }
 }

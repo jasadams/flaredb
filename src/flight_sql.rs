@@ -11,6 +11,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -24,6 +25,7 @@ use arrow_flight::{FlightData, FlightEndpoint, FlightInfo, Ticket};
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
+use futures::FutureExt;
 use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use subtle::ConstantTimeEq;
@@ -44,6 +46,8 @@ use tonic::{Request, Response, Status, Streaming};
 pub struct FlareFlightSqlService {
     ctx: SessionContext,
     auth_token: Option<String>,
+    /// `--query-timeout-secs`: one budget for planning and the whole result stream.
+    query_timeout: Duration,
 }
 
 impl std::fmt::Debug for FlareFlightSqlService {
@@ -54,6 +58,7 @@ impl std::fmt::Debug for FlareFlightSqlService {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("query_timeout", &self.query_timeout)
             .finish()
     }
 }
@@ -90,8 +95,16 @@ fn table_types_schema() -> Schema {
 }
 
 impl FlareFlightSqlService {
-    pub const fn new(ctx: SessionContext, auth_token: Option<String>) -> Self {
-        Self { ctx, auth_token }
+    pub const fn new(
+        ctx: SessionContext,
+        auth_token: Option<String>,
+        query_timeout: Duration,
+    ) -> Self {
+        Self {
+            ctx,
+            auth_token,
+            query_timeout,
+        }
     }
 
     /// Build a `FlightInfo` response for a metadata query (catalogs, schemas,
@@ -222,16 +235,18 @@ impl FlightSqlService for FlareFlightSqlService {
         self.validate_auth(request.metadata())?;
         let sql = &query.query;
 
-        // Schema discovery is a bounded execution independent of DoGet.
-        let execution = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
-            .await
-            .map_err(|error| query_status(&error))?;
-        let df = execution
-            .sql(sql)
-            .await
-            .map_err(|error| query_status(&error))?;
-        let schema = df.schema().inner().clone();
-        execution.lifetime.check().map_err(lifetime_status)?;
+        // Schema discovery is planned on the one session under the same budget.
+        let entry = tokio::time::timeout(
+            self.query_timeout,
+            rust_olap::bounded_query::plan_entry_query(&self.ctx, sql),
+        )
+        .await
+        .map_err(|_| deadline_status())?
+        .map_err(|error| query_status(&anyhow::Error::new(error)))?;
+        let schema = match entry {
+            rust_olap::bounded_query::EntryQuery::NoopStatement => Arc::new(Schema::empty()),
+            rust_olap::bounded_query::EntryQuery::Query(df) => df.schema().inner().clone(),
+        };
 
         // Encode the SQL directly into the ticket so do_get_statement can
         // decode and execute it (stateless — no server-side handle map).
@@ -263,41 +278,85 @@ impl FlightSqlService for FlareFlightSqlService {
         let sql = String::from_utf8(ticket.statement_handle.to_vec())
             .map_err(|e| Status::invalid_argument(format!("invalid UTF-8 in ticket: {e}")))?;
 
-        let execution = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
-            .await
-            .map_err(|error| query_status(&error))?;
-        let df = execution
-            .sql(&sql)
-            .await
-            .map_err(|error| query_status(&error))?;
+        // One deadline for planning and the whole FlightData stream. The
+        // DataFusion stream runs in its own task (a CPU-bound operator can poll
+        // for a long time without an await point), and this stream forwards its
+        // batches. On expiry or when the client drops the stream, the task is
+        // aborted and the DataFusion stream is dropped, cancelling the work.
+        let deadline = tokio::time::Instant::now() + self.query_timeout;
+        let entry = tokio::time::timeout_at(
+            deadline,
+            rust_olap::bounded_query::plan_entry_query(&self.ctx, &sql),
+        )
+        .await
+        .map_err(|_| deadline_status())?
+        .map_err(|error| query_status(&anyhow::Error::new(error)))?;
+        let df = match entry {
+            rust_olap::bounded_query::EntryQuery::NoopStatement => {
+                return Ok(Self::batches_to_flight_stream(
+                    Arc::new(Schema::empty()),
+                    Vec::new(),
+                ));
+            }
+            rust_olap::bounded_query::EntryQuery::Query(df) => df,
+        };
         let schema = df.schema().inner().clone();
-        let plan = execution
-            .plan(df)
+        let plan = tokio::time::timeout_at(deadline, df.create_physical_plan())
             .await
-            .map_err(|error| query_status(&error))?;
-        let batch_stream =
-            datafusion::physical_plan::execute_stream(plan, execution.ctx.task_ctx())
-                .map_err(|error| query_status(&error.into()))?;
-        let lifetime = Arc::clone(&execution.lifetime);
-
+            .map_err(|_| deadline_status())?
+            .map_err(|error| query_status(&anyhow::Error::new(error)))?;
+        let batch_stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx())
+            .map_err(|error| query_status(&anyhow::Error::new(error)))?;
+        let (sender, receiver) = tokio::sync::mpsc::channel::<RecordBatch>(2);
+        let producer = rust_olap::bounded_query::QueryTask::new(tokio::spawn(run_flight_producer(
+            batch_stream,
+            sender,
+            deadline,
+        )));
+        let batches = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
         let flight_data_stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
-            .build(
-                batch_stream
-                    .map_err(|e| arrow_flight::error::FlightError::ExternalError(Box::new(e))),
-            )
-            .map_err(|error| Status::internal(format!("flight encoding error: {error}")));
-        let flight_data_stream = futures::stream::try_unfold(
-            (Box::pin(flight_data_stream), lifetime),
-            |(mut stream, lifetime)| async move {
-                let next = lifetime.run(stream.next()).await.map_err(lifetime_status)?;
-                match next {
-                    Some(item) => Ok(Some((item?, (stream, lifetime)))),
-                    None => Ok(None),
+            .build(batches)
+            .map_err(|error| flight_error_status(&error));
+        let flight_data_stream = futures::stream::unfold(
+            (Box::pin(flight_data_stream), deadline, producer, false),
+            |(mut stream, deadline, mut producer, finished)| async move {
+                if finished {
+                    return None;
+                }
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(Ok(item))) => Some((Ok(item), (stream, deadline, producer, false))),
+                    Ok(Some(Err(status))) => {
+                        producer.abort();
+                        Some((Err(status), (stream, deadline, producer, true)))
+                    }
+                    Ok(None) => {
+                        // The producer decides the outcome when its channel
+                        // closes. A slow reader that drained buffered batches
+                        // past the budget must still see the deadline, not a
+                        // truncated success.
+                        let status = match producer.handle_mut().await {
+                            Ok(ProducerOutcome::Completed | ProducerOutcome::Disconnected) => None,
+                            Ok(ProducerOutcome::TimedOut) => Some(deadline_status()),
+                            Ok(ProducerOutcome::Failed(error)) => {
+                                Some(producer_failure_status(error))
+                            }
+                            Ok(ProducerOutcome::Panicked) => {
+                                Some(Status::internal("query task panicked"))
+                            }
+                            Err(error) => {
+                                Some(Status::internal(format!("query task failed: {error}")))
+                            }
+                        };
+                        status.map(|status| (Err(status), (stream, deadline, producer, true)))
+                    }
+                    Err(_) => {
+                        producer.abort();
+                        Some((Err(deadline_status()), (stream, deadline, producer, true)))
+                    }
                 }
             },
         );
-
         Ok(Response::new(Box::pin(flight_data_stream)))
     }
 
@@ -450,6 +509,7 @@ pub async fn start_flight_sql_server(
     addr: SocketAddr,
     ctx: SessionContext,
     auth_token: Option<String>,
+    query_timeout: Duration,
 ) -> Result<()> {
     if let Some(ref token) = auth_token
         && token.is_empty()
@@ -458,7 +518,7 @@ pub async fn start_flight_sql_server(
     }
 
     let auth_enabled = auth_token.is_some();
-    let service = FlareFlightSqlService::new(ctx, auth_token);
+    let service = FlareFlightSqlService::new(ctx, auth_token, query_timeout);
     let svc = FlightServiceServer::new(service);
     if auth_enabled {
         println!("Flight SQL server listening on {addr} (authentication enabled)");
@@ -488,7 +548,7 @@ mod tests {
             .expect("bind to random port");
         let addr = listener.local_addr().expect("local addr");
 
-        let service = FlareFlightSqlService::new(ctx, auth_token);
+        let service = FlareFlightSqlService::new(ctx, auth_token, Duration::from_secs(30));
         let svc = FlightServiceServer::new(service);
 
         tokio::spawn(async move {
@@ -528,7 +588,7 @@ mod tests {
     #[test]
     fn service_creation() {
         let ctx = SessionContext::new();
-        let service = FlareFlightSqlService::new(ctx, None);
+        let service = FlareFlightSqlService::new(ctx, None, Duration::from_secs(30));
         // Verify the service is Debug-printable (required by clippy).
         let debug_str = format!("{service:?}");
         assert!(
@@ -540,7 +600,8 @@ mod tests {
     #[test]
     fn service_creation_with_token() {
         let ctx = SessionContext::new();
-        let service = FlareFlightSqlService::new(ctx, Some("secret".to_owned()));
+        let service =
+            FlareFlightSqlService::new(ctx, Some("secret".to_owned()), Duration::from_secs(30));
         let debug_str = format!("{service:?}");
         assert!(
             debug_str.contains("<redacted>"),
@@ -1004,46 +1065,95 @@ mod tests {
     }
 
     #[test]
-    fn only_deadline_expiry_is_deadline_exceeded() {
-        use rust_olap::read_lifetime::ReadLifetimeError as E;
-        for (error, code) in [
-            (E::DeadlineExceeded, tonic::Code::DeadlineExceeded),
-            (E::Cancelled, tonic::Code::Cancelled),
-            (E::UnsupportedClock, tonic::Code::Internal),
-            (E::ClockInvalid, tonic::Code::Internal),
-            (E::MissingLifetime, tonic::Code::Internal),
-            (E::InvalidTimeout, tonic::Code::Internal),
-        ] {
-            let status = query_status(&anyhow::Error::new(error));
-            assert_eq!(status.code(), code, "{error:?}");
-            assert!(status.message().contains(&error.to_string()), "{error:?}");
-        }
+    fn a_planning_error_is_invalid_argument_and_the_budget_is_deadline_exceeded() {
         let other = query_status(&anyhow::anyhow!("bad sql"));
         assert_eq!(other.code(), tonic::Code::InvalidArgument);
+        let timeout = deadline_status();
+        assert_eq!(timeout.code(), tonic::Code::DeadlineExceeded);
+        assert!(timeout.message().contains("deadline exceeded"));
     }
 }
 
-/// Only a real deadline expiry is `DEADLINE_EXCEEDED`; a cancelled lifetime is
-/// `CANCELLED`; anything else (an unusable clock, a missing lifetime) is a server
-/// fault and keeps its own message.
-fn lifetime_status(error: rust_olap::read_lifetime::ReadLifetimeError) -> Status {
-    use rust_olap::read_lifetime::ReadLifetimeError;
-    match error {
-        ReadLifetimeError::DeadlineExceeded => Status::deadline_exceeded(error.to_string()),
-        ReadLifetimeError::Cancelled => Status::cancelled(error.to_string()),
-        ReadLifetimeError::ClockInvalid
-        | ReadLifetimeError::UnsupportedClock
-        | ReadLifetimeError::MissingLifetime
-        | ReadLifetimeError::InvalidTimeout => Status::internal(error.to_string()),
-    }
+/// Stream batches into the consumer channel until completion, client
+/// disconnect, or the deadline. `catch_unwind` turns a panicking operator into
+/// a typed outcome instead of a silently truncated success.
+async fn run_flight_producer(
+    mut batch_stream: datafusion::physical_plan::SendableRecordBatchStream,
+    sender: tokio::sync::mpsc::Sender<RecordBatch>,
+    deadline: tokio::time::Instant,
+) -> ProducerOutcome {
+    let outcome = std::panic::AssertUnwindSafe(async {
+        loop {
+            match tokio::time::timeout_at(deadline, batch_stream.next()).await {
+                Ok(Some(Ok(batch))) => {
+                    match tokio::time::timeout_at(deadline, sender.send(batch)).await {
+                        Ok(Ok(())) => {}
+                        // The client disconnected.
+                        Ok(Err(_)) => {
+                            drop(batch_stream);
+                            return ProducerOutcome::Disconnected;
+                        }
+                        // The client did not read for the whole budget. Drop
+                        // the DataFusion stream before returning so its memory
+                        // is released before the consumer is told about the
+                        // timeout.
+                        Err(_) => {
+                            drop(batch_stream);
+                            return ProducerOutcome::TimedOut;
+                        }
+                    }
+                }
+                Ok(Some(Err(error))) => {
+                    drop(batch_stream);
+                    return ProducerOutcome::Failed(error);
+                }
+                Ok(None) => {
+                    drop(batch_stream);
+                    return ProducerOutcome::Completed;
+                }
+                Err(_) => {
+                    drop(batch_stream);
+                    return ProducerOutcome::TimedOut;
+                }
+            }
+        }
+    })
+    .catch_unwind()
+    .await;
+    outcome.unwrap_or(ProducerOutcome::Panicked)
+}
+
+/// How the producer task ended, decided once and reported when the channel
+/// closes. The consumer never infers the outcome from a message's text.
+#[derive(Debug)]
+enum ProducerOutcome {
+    Completed,
+    Disconnected,
+    TimedOut,
+    Failed(datafusion::common::DataFusionError),
+    Panicked,
+}
+
+/// One mapping for every Flight error an `Arrow`/`DataFusion` execution path
+/// produces: both the encoder error path and a producer `Failed` outcome use
+/// the message base clients already saw (`flight encoding error: ...`).
+fn flight_error_status(error: &arrow_flight::error::FlightError) -> Status {
+    Status::internal(format!("flight encoding error: {error}"))
+}
+
+/// A producer failure keeps the status and message the Flight encoder path
+/// produces for the same execution error.
+fn producer_failure_status(error: datafusion::common::DataFusionError) -> Status {
+    let error = arrow_flight::error::FlightError::ExternalError(Box::new(error));
+    flight_error_status(&error)
+}
+
+/// The gRPC deadline mapping production clients already see for a query that
+/// ran past `--query-timeout-secs`.
+fn deadline_status() -> Status {
+    Status::deadline_exceeded("reader lifetime: deadline exceeded")
 }
 
 fn query_status(error: &anyhow::Error) -> Status {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<rust_olap::read_lifetime::ReadLifetimeError>())
-        .map_or_else(
-            || Status::invalid_argument(error.to_string()),
-            |lifetime| lifetime_status(*lifetime),
-        )
+    Status::invalid_argument(error.to_string())
 }

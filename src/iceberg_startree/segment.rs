@@ -46,18 +46,9 @@ pub struct IcebergStarTreeSegment {
     /// The config this star-tree was built with — the serviceability oracle.
     config: StarTreeConfig,
     fallback: Option<Arc<super::scan_segment::IcebergScanProvider>>,
-    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
 impl IcebergStarTreeSegment {
-    #[must_use]
-    pub fn with_lifetime(
-        mut self,
-        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-    ) -> Self {
-        self.lifetime = lifetime;
-        self
-    }
     #[must_use]
     pub fn with_fallback(
         mut self,
@@ -80,7 +71,6 @@ impl IcebergStarTreeSegment {
             star_tree,
             config,
             fallback: None,
-            lifetime: None,
         }
     }
 }
@@ -128,9 +118,6 @@ impl Segment for IcebergStarTreeSegment {
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        if let Some(token) = &self.lifetime {
-            token.check()?;
-        }
         if !self.can_use_index(request) {
             // The optimizer marked this servable but the request doesn't match
             // the config — fail loudly rather than scan (we have no Parquet
@@ -142,7 +129,7 @@ impl Segment for IcebergStarTreeSegment {
                 self.snapshot.0,
             ));
         }
-        let result = crate::star_tree::serve::query_star_tree_index_with_count_proofs(
+        crate::star_tree::serve::query_star_tree_index_with_count_proofs(
             &self.star_tree,
             request,
             &self.count_column_proofs(request),
@@ -152,11 +139,7 @@ impl Segment for IcebergStarTreeSegment {
                 "iceberg star-tree query failed for '{}' (snapshot {})",
                 self.table, self.snapshot.0
             )
-        });
-        if let Some(token) = &self.lifetime {
-            token.check()?;
-        }
-        result
+        })
     }
 
     // parquet_path()/parquet_size_bytes()/row_count() default to None: this

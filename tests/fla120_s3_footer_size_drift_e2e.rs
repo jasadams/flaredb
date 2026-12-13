@@ -289,7 +289,8 @@ fn build_session(
         None,
         Arc::clone(&pq_cache),
     )
-    .with_object_store_config(Some(Arc::clone(config)));
+    .with_object_store_config(Some(Arc::clone(config)))
+    .with_bitmap_registry(Arc::clone(bitmaps));
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -400,17 +401,8 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
     let catalog_size = catalog_size_bytes(&catalog, "profiles", &segment_id).expect("size");
     assert_eq!(head_size(&store, key).await, catalog_size);
 
-    // Model a legacy backend metadata update BEFORE any reader is admitted.
-    // No modern managed policy, content hash, or frozen view is bypassed.
-    assert!(
-        catalog
-            .read()
-            .expect("catalog")
-            .get_table("profiles")
-            .expect("table")
-            .reader_policy()
-            .is_none()
-    );
+    // Model a legacy backend metadata update BEFORE any reader resolves the
+    // table. No content hash or frozen view is bypassed.
     let before = store
         .get(&ObjPath::from(key))
         .await

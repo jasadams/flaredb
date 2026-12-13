@@ -27,7 +27,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use iceberg::{Catalog, NamespaceIdent, TableIdent};
+use iceberg::Catalog;
+use sha2::{Digest, Sha256};
 
 use crate::iceberg_startree::registry::IcebergStarTreeRegistry;
 use crate::iceberg_startree::segment::IcebergStarTreeSegment;
@@ -102,129 +103,50 @@ impl IcebergSegmentSource {
         self.registry.has_catalog(catalog_name)
     }
 
-    /// Resolve the table's current snapshot id from the attached catalog and
-    /// refresh the registry's TTL cache. Returns `None` for an empty table.
-    async fn current_snapshot(
-        &self,
-        catalog: &Arc<dyn Catalog>,
-        table: &IcebergTableRef,
-    ) -> Result<Option<i64>> {
-        let ident = TableIdent::new(
-            NamespaceIdent::new(table.namespace.clone()),
-            table.table.clone(),
-        );
-        let loaded = catalog
-            .load_table(&ident)
-            .await
-            .with_context(|| format!("failed to load Iceberg table '{}'", table.qualified()))?;
-        let snapshot_id = loaded.metadata().current_snapshot_id();
-        if let Some(id) = snapshot_id {
-            self.registry
-                .observe_current_snapshot(&table.qualified(), id);
-        }
-        Ok(snapshot_id)
-    }
-
-    /// Resolve the servable star-tree segments for `table`.
+    /// Resolve the servable segment for one known snapshot.
     ///
-    /// Returns `Ok(vec![])` (scan fallback) when no `Ready` artifact is bound to
-    /// the table's current snapshot. Never reads the Iceberg Parquet.
-    ///
-    /// # Errors
-    /// Catalog load, artifact download, or index deserialization failures.
-    pub async fn segments_for(&self, table: &IcebergTableRef) -> Result<Vec<Arc<dyn Segment>>> {
-        let Some((catalog, _object_store)) = self.registry.catalog(&table.catalog)? else {
-            // Not an attached Iceberg catalog → not ours; scan fallback.
-            return Ok(vec![]);
-        };
-
-        let Some(snapshot_id) = self.current_snapshot(&catalog, table).await? else {
-            return Ok(vec![]); // empty table → scan fallback.
-        };
-
-        self.segments_for_snapshot(table, snapshot_id).await
-    }
-
+    /// `loaded` pins the raw-scan fallback to the same table generation as the
+    /// caller's capture. Returns `Ok(vec![])` when no `Ready` artifact is bound
+    /// to this snapshot.
     pub async fn segments_for_snapshot(
         &self,
         table: &IcebergTableRef,
         snapshot_id: i64,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        self.segments_for_admitted_snapshot(table, snapshot_id, None)
-            .await
-    }
-
-    pub async fn segments_for_admitted_snapshot(
-        &self,
-        table: &IcebergTableRef,
-        snapshot_id: i64,
         loaded: Option<Arc<iceberg::table::Table>>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        let selected = if let Some(loaded) = loaded {
-            Some(loaded)
-        } else if let Some((catalog, _)) = self.registry.catalog(&table.catalog)? {
-            let ident = iceberg::TableIdent::new(
-                iceberg::NamespaceIdent::new(table.namespace.clone()),
-                table.table.clone(),
-            );
-            Some(Arc::new(catalog.load_table(&ident).await?))
-        } else {
-            None
-        };
-        if selected.as_ref().is_some_and(|loaded| {
-            loaded
-                .metadata()
-                .properties()
-                .contains_key("flaredb.reader-lifetime.version")
-        }) {
-            return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-        }
-        self.segments_for_bounded_snapshot(table, snapshot_id, selected, None)
-            .await
-    }
-
-    pub(crate) async fn segments_for_bounded_snapshot(
-        &self,
-        table: &IcebergTableRef,
-        snapshot_id: i64,
-        loaded: Option<Arc<iceberg::table::Table>>,
-        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        if let Some(token) = &lifetime {
-            token.check()?;
-        }
         let qualified = table.qualified();
-        // Only a Ready artifact bound to THIS snapshot is servable. Anything else
-        // (unbuilt, advanced, `MoR` snapshot) → scan fallback.
-        let Some(ready) = self.registry.ready_artifact(&qualified, snapshot_id) else {
+        let Some(artifact) = self.registry.ready_artifact(&qualified, snapshot_id) else {
             return Ok(vec![]);
         };
+        self.segments_for_artifact(table, snapshot_id, &artifact, loaded)
+            .await
+    }
 
+    /// Build the segment for exactly `artifact`, the one the statement's
+    /// optimizer chose. No registry lookup happens here.
+    pub(crate) async fn segments_for_artifact(
+        &self,
+        table: &IcebergTableRef,
+        snapshot_id: i64,
+        artifact: &crate::iceberg_startree::registry::ReadyArtifact,
+        loaded: Option<Arc<iceberg::table::Table>>,
+    ) -> Result<Vec<Arc<dyn Segment>>> {
+        let qualified = table.qualified();
         let index = self
-            .load_index(
-                &table.catalog,
-                &ready.artifact_url,
-                snapshot_id,
-                &qualified,
-                lifetime.as_ref(),
-            )
+            .load_index(&table.catalog, &artifact.artifact_url, &qualified)
             .await?;
-
         let mut segment = IcebergStarTreeSegment::new(
             Arc::from(qualified.as_str()),
             SnapshotId(snapshot_id),
             index,
-            ready.config,
-        )
-        .with_lifetime(lifetime.clone());
+            artifact.config.clone(),
+        );
         if let Some(loaded) = loaded {
-            segment = segment.with_fallback(Arc::new(
-                super::scan_segment::IcebergScanProvider::new(
+            segment =
+                segment.with_fallback(Arc::new(super::scan_segment::IcebergScanProvider::new(
                     loaded.as_ref().clone(),
                     SnapshotId(snapshot_id),
-                )?
-                .with_lifetime(lifetime),
-            ));
+                )?));
         }
         Ok(vec![Arc::new(segment) as Arc<dyn Segment>])
     }
@@ -235,16 +157,14 @@ impl IcebergSegmentSource {
         &self,
         catalog_name: &str,
         artifact_url: &str,
-        snapshot_id: i64,
         qualified: &str,
-        lifetime: Option<&Arc<crate::read_lifetime::ReadLifetime>>,
     ) -> Result<Arc<crate::star_tree::builder::StarTreeIndex>> {
-        if let Some(token) = lifetime {
-            token.check()?;
-        }
+        // Cache by artifact identity (config hash + unique build id in the URL),
+        // never by (table, snapshot): a rebuilt artifact is a different object.
+        let digest = Sha256::digest(artifact_url.as_bytes());
         let local_path = self
             .artifact_cache_dir
-            .join(format!("{qualified}.{snapshot_id}.startree-v1.idx"));
+            .join(format!("startree-{digest:x}.idx"));
 
         if !local_path.exists() {
             let (_, object_store) = self
@@ -257,18 +177,8 @@ impl IcebergSegmentSource {
             let cfg = read_config_for_artifact(&object_store, artifact_url)?;
             let key = key_from_s3_url(artifact_url, &cfg.bucket)
                 .with_context(|| format!("malformed artifact URL: {artifact_url}"))?;
-            if let Some(token) = lifetime {
-                token.check()?;
-            }
             let read = crate::object_storage::get_object_bytes(&cfg, key);
-            let bytes = if let Some(token) = lifetime {
-                token.run(read).await??
-            } else {
-                read.await?
-            };
-            if let Some(token) = lifetime {
-                token.check()?;
-            }
+            let bytes = read.await?;
             std::fs::create_dir_all(&self.artifact_cache_dir).with_context(|| {
                 format!(
                     "failed to create artifact cache dir {}",
@@ -281,9 +191,6 @@ impl IcebergSegmentSource {
             std::fs::write(&tmp, &bytes).with_context(|| {
                 format!("failed to write artifact cache file {}", tmp.display())
             })?;
-            if let Some(token) = lifetime {
-                token.check()?;
-            }
             std::fs::rename(&tmp, &local_path).with_context(|| {
                 format!(
                     "failed to publish artifact cache file {}",
@@ -292,16 +199,10 @@ impl IcebergSegmentSource {
             })?;
         }
 
-        if let Some(token) = lifetime {
-            token.check()?;
-        }
         let index = self
             .index_cache
             .get_or_load(&local_path)
             .map_err(|e| anyhow!("failed to load star-tree index for '{qualified}': {e:#}"))?;
-        if let Some(token) = lifetime {
-            token.check()?;
-        }
         Ok(index)
     }
 }

@@ -169,7 +169,6 @@ impl SegmentMetadata {
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
     table_uuid: String,
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
     settings: TableSettings,
@@ -178,9 +177,6 @@ pub struct TableMetadata {
 impl TableMetadata {
     pub fn table_uuid(&self) -> &str {
         &self.table_uuid
-    }
-    pub const fn reader_policy(&self) -> Option<&crate::read_lifetime::ReaderPolicy> {
-        self.reader_policy.as_ref()
     }
     /// The full runtime schema for this table, including any derived columns
     /// from transform configs.
@@ -382,7 +378,6 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
 /// and by the seal.
 #[derive(Debug)]
 pub struct Catalog {
-    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     tables: HashMap<String, TableMetadata>,
     data_dir: PathBuf,
 }
@@ -394,7 +389,6 @@ pub(crate) fn new_table_uuid() -> String {
 impl Catalog {
     pub fn new(data_dir: &Path) -> Self {
         Self {
-            reader_policy: None,
             tables: HashMap::new(),
             data_dir: data_dir.to_path_buf(),
         }
@@ -406,18 +400,6 @@ impl Catalog {
     }
     pub fn insert_table_snapshot(&mut self, name: String, table: TableMetadata) -> Result<()> {
         self.tables.insert(name, table);
-        Ok(())
-    }
-    /// Install the reader policy the server started with, and stamp it on every
-    /// table. Startup does this before any table is loaded; each table's own policy
-    /// is checked against its Iceberg properties when it loads
-    /// ([`crate::iceberg_sink::IcebergSink::table_definition`]).
-    pub fn set_reader_policy(&mut self, policy: &crate::read_lifetime::ReaderPolicy) -> Result<()> {
-        policy.validate()?;
-        for table in self.tables.values_mut() {
-            table.reader_policy = Some(policy.clone());
-        }
-        self.reader_policy = Some(policy.clone());
         Ok(())
     }
     /// Create a new table with the given name and schema.
@@ -468,7 +450,6 @@ impl Catalog {
         }
         let table = TableMetadata {
             table_uuid: table_uuid.to_owned(),
-            reader_policy: self.reader_policy.clone(),
             schema,
             segments: Vec::new(),
             settings,
