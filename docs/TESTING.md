@@ -87,7 +87,7 @@ rows per minute and CPU for one single-partition topic. Its method and committed
 in `benchmarks/baselines/2026-12-ingest-throughput.md`; re-run it after any change to the
 ingestion loop, the consumer settings or the mutable segment.
 
-### Ignored tests (need an external service)
+### Ignored tests (need an external service or a blocked prototype)
 
 These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service exists.
 
@@ -96,6 +96,8 @@ These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service e
 | `tests/iceberg_attach_e2e.rs` | Container runtime: MinIO + a foreign Iceberg REST catalog |
 | `tests/iceberg_startree_e2e.rs` (`startree_serves_foreign_iceberg_aggregation`, `startree_not_yet_built_falls_back`) | Container runtime: MinIO + a foreign Iceberg REST catalog |
 | `tests/iceberg_startree_e2e.rs` (`startree_refuses_deletion_vector_table`) | Blocked upstream: iceberg-rust cannot commit a deletion vector |
+| `tests/iceberg_position_delete_spike.rs` (`upsert_seals_publish_position_deletes_for_replaced_rows`) | FLA-254 spike: needs the prototype `RowDeltaAction` in the vendored fork; run with `--ignored --nocapture` to see its output |
+| `tests/iceberg_position_delete_spike.rs` (`pyiceberg_sees_only_latest_after_position_deletes`) | FLA-254 spike: container runtime (REST+MinIO) and the pinned PyIceberg venv |
 | `tests/s3_upsert_concurrent_e2e.rs` (`real_minio_streaming_overlaps_latency_and_is_correct`) | A real MinIO endpoint and credentials |
 | `src/recovery_acceptance.rs`, `src/ingestion/task.rs` (including `records_larger_than_the_native_fetch_limit_are_delivered_in_order`) | Container runtime: isolated Redpanda |
 | `src/ingestion/task_polling_acceptance.rs` | An external, owned Kafka broker |
