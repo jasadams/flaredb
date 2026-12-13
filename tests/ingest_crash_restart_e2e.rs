@@ -866,3 +866,116 @@ async fn a_streamed_row_sealed_after_a_load_wins_live_and_after_a_restart() {
     let restarted = Rig::open(&dir, Kind::Upsert).await;
     assert_eq!(restarted.rows().await, expected(&[(1, 3)]));
 }
+
+// ---------------------------------------------------------------------------
+// A refused record while a reader holds the sealed winner
+// ---------------------------------------------------------------------------
+
+/// The sealed winner of a key survives a refused overwrite and a reader that
+/// planned before it: the refused record changes no answer, the next valid
+/// record replaces the winner for new queries only, and the old plan still reads
+/// the winner it was planned against.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sealed_winner_survives_a_refused_overwrite_and_an_old_plan_reads_it_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create(&dir, Kind::Upsert).await;
+    rig.append(&[1], &[1], 0);
+    rig.seal().await;
+    let old_plan = rig
+        .ctx
+        .sql("SELECT v FROM events")
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+
+    let wrong_columns = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("other", DataType::Int64, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![2])),
+        ],
+    )
+    .unwrap();
+    rig.try_append_batch(&wrong_columns, 1)
+        .expect_err("the batch is refused");
+    assert_eq!(rig.rows().await, expected(&[(1, 1)]));
+    assert_eq!(rig.segment().num_rows(), 0, "nothing was buffered");
+    assert_eq!(rig.resume_offset().await, 1);
+
+    rig.append(&[1], &[2], 1);
+    assert_eq!(rig.rows().await, expected(&[(1, 2)]));
+    let old = datafusion::physical_plan::collect(old_plan, rig.ctx.task_ctx())
+        .await
+        .expect("the old plan runs");
+    let old_values: Vec<i64> = old
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(
+        old_values,
+        [1],
+        "the old plan keeps the winner it planned against"
+    );
+    rig.seal().await;
+    assert_eq!(rig.rows().await, expected(&[(1, 2)]));
+    assert_eq!(rig.resume_offset().await, 2);
+}
+
+/// The one validity store is the in-memory registry: nothing validity-related is
+/// ever written next to the data, however many seals overwrite keys, and a
+/// restart rebuilds the same winners from Iceberg alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_winners() {
+    fn files(root: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create(&dir, Kind::Upsert).await;
+    rig.append(&[1], &[1], 0);
+    rig.append(&[2], &[1], 1);
+    rig.seal().await;
+    rig.append(&[1], &[2], 2);
+    rig.append(&[3], &[1], 3);
+    rig.seal().await;
+    rig.append(&[2], &[2], 4);
+    let live = expected(&[(1, 2), (2, 2), (3, 1)]);
+    assert_eq!(rig.rows().await, live);
+    rig.seal().await;
+    assert_eq!(rig.rows().await, live);
+    drop(rig);
+
+    let mut found = Vec::new();
+    files(&dir, &mut found);
+    let validity: Vec<_> = found
+        .iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+            name.contains("valid") || name.contains("bitmap")
+        })
+        .collect();
+    assert!(validity.is_empty(), "validity stored on disk: {validity:?}");
+    let restarted = Rig::open(&dir, Kind::Upsert).await;
+    assert_eq!(restarted.rows().await, live);
+}
