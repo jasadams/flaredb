@@ -9,6 +9,8 @@
 //! A restart is a second process on the same data directory.
 
 mod common;
+#[path = "common/redpanda.rs"]
+mod redpanda;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -50,6 +52,36 @@ impl Warehouse {
             sink,
             catalog,
         }
+    }
+
+    /// A table that ingests `topic` from `brokers`, upserting on `id`, as the
+    /// configuration an earlier start stored in its Iceberg properties.
+    async fn create_ingesting_table(&self, table: &str, brokers: &str, topic: &str) {
+        let mut ingestion = rust_olap::ingestion::config::IngestionConfig::new(
+            brokers.to_owned(),
+            topic.to_owned(),
+            table.to_owned(),
+            format!("e2e-{table}"),
+        );
+        ingestion.max_segment_bytes = 4 * 1024 * 1024;
+        self.sink
+            .create_table(
+                &self.catalog,
+                table,
+                &schema(),
+                rust_olap::table_settings::TableSettings {
+                    upsert: Some(rust_olap::upsert::UpsertConfig {
+                        mode: rust_olap::upsert::UpsertMode::Full,
+                        primary_key_columns: vec!["id".to_owned()],
+                        comparison_column: None,
+                        max_entries: None,
+                    }),
+                    ingestion: Some(ingestion),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
     }
 
     async fn create_table(&self, table: &str) {
@@ -100,6 +132,33 @@ impl Warehouse {
             ),
         )
         .await;
+    }
+
+    /// Commit one segment of `keys` whose offsets belong to `topic`, as ingestion
+    /// from that topic records them.
+    async fn commit_from_topic(
+        &self,
+        table: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        keys: &[i64],
+    ) {
+        self.sink
+            .commit_segment(rust_olap::iceberg_sink::SegmentCommit {
+                table,
+                arrow_schema: &schema(),
+                batches: &[batch(keys)],
+                segment_id: &format!("{table}__p{partition}__o{offset}"),
+                watermark: &rust_olap::iceberg_sink::OffsetWatermark::new(
+                    topic,
+                    vec![(partition, offset)],
+                ),
+                schema_id: 0,
+                write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            })
+            .await
+            .unwrap();
     }
 
     /// Delete the data file of `table`'s first commit, so its committed state can
@@ -602,6 +661,195 @@ async fn startup_keeps_local_state_of_a_table_whose_definition_fails() {
     assert!(
         table_dir.join("keep.txt").exists(),
         "a table Iceberg lists keeps its local state even when its definition fails"
+    );
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Ingestion at startup, against a real broker
+// ---------------------------------------------------------------------------
+
+async fn produce_ids(broker: &redpanda::Broker, topic: &str, partition: i32, ids: &[i64]) {
+    let producer = broker.producer();
+    for id in ids {
+        redpanda::send(&producer, topic, partition, &format!("{{\"id\":{id}}}")).await;
+    }
+}
+
+async fn wait_for_keys(server: &Server, table: &str, expected: &[&str]) {
+    let sql = format!("SELECT id FROM {table} ORDER BY id");
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let (status, body) = server.sql(&sql).await;
+            if status == 200 {
+                let keys: Vec<String> = body["result_table"]["rows"]
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|row| {
+                                row.as_array()
+                                    .map_or_else(|| row.to_string(), |c| c[0].to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if keys == expected {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "'{table}' never showed keys {expected:?}\n{}",
+            server.log_text()
+        )
+    });
+}
+
+/// A table whose topic does not exist at start-up is created, reports that it
+/// waits, and starts ingesting when the topic appears; partitions added later
+/// join without a restart; another table whose topic exists is not held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("present", 1).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "late-topic")
+        .await;
+    warehouse
+        .create_ingesting_table("mirror", broker.brokers(), "present")
+        .await;
+    produce_ids(&broker, "present", 0, &[7]).await;
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &["--ingestion-metadata-refresh-secs", "1"]).await;
+    // The table exists and answers while it waits; the other table is not held back.
+    wait_for_keys(&server, "events", &[]).await;
+    wait_for_keys(&server, "mirror", &["7"]).await;
+    let health = server.health().await;
+    let waiting = &health["ingestion"]["events"];
+    assert_eq!(waiting["status"], "waiting_for_topic", "{health}");
+    assert!(
+        waiting["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("late-topic")),
+        "{health}"
+    );
+
+    // The topic appears: the table ingests without a restart. FlareDB never created it.
+    broker.create_topic("late-topic", 1).await;
+    produce_ids(&broker, "late-topic", 0, &[1]).await;
+    wait_for_keys(&server, "events", &["1"]).await;
+    let health = server.health().await;
+    assert!(
+        health["ingestion"]["events"].is_null(),
+        "the waiting status is cleared once the table has partitions: {health}"
+    );
+
+    // Partitions added to the topic later join; a new partition starts at the
+    // configured start offset because Iceberg holds nothing for it.
+    let admin: rdkafka::admin::AdminClient<rdkafka::client::DefaultClientContext> =
+        rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", broker.brokers())
+            .create()
+            .unwrap();
+    admin
+        .create_partitions(
+            &[rdkafka::admin::NewPartitions::new("late-topic", 3)],
+            &rdkafka::admin::AdminOptions::new(),
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    produce_ids(&broker, "late-topic", 2, &[2]).await;
+    wait_for_keys(&server, "events", &["1", "2"]).await;
+    server.stop();
+}
+
+/// A table registered by `--load-tables` on an earlier start, whose commits
+/// Iceberg holds (the in-memory catalog never heard of it), is rebuilt from
+/// Iceberg before anything is served, and its ingestion resumes one past the
+/// committed offset: no record is ingested twice and none is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_registered_by_the_config_files_is_rebuilt_and_resumes_after_its_commit() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("resume", 1).await;
+    // Offsets 0 and 1 were ingested and committed before the restart; offset 2 was not.
+    produce_ids(&broker, "resume", 0, &[10, 11, 12]).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "resume")
+        .await;
+    warehouse
+        .commit_from_topic("events", "resume", 0, 1, &[10, 11])
+        .await;
+    let configs = warehouse.dir.parent().unwrap().join("configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    std::fs::write(
+        configs.join("events.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "tableName": "events",
+            "schema": [{"name": "id", "type": "Int64", "nullable": true}],
+            "ingestionConfig": {
+                "topic": "resume",
+                "brokers": broker.brokers(),
+                "groupId": "e2e-events"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &["--load-tables", configs.to_str().unwrap()]).await;
+    wait_for_keys(&server, "events", &["10", "11", "12"]).await;
+    // Give a wrong resume point time to show itself as duplicates.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    wait_for_keys(&server, "events", &["10", "11", "12"]).await;
+    server.stop();
+}
+
+/// A watermark committed from another topic cannot set the resume point of a
+/// table configured for a different source: that table's ingestion is refused
+/// with the cause named, and nothing is consumed from the wrong position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_watermark_of_another_topic_cannot_set_the_resume_point() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("configured", 1).await;
+    produce_ids(&broker, "configured", 0, &[1, 2, 3]).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "configured")
+        .await;
+    warehouse
+        .commit_from_topic("events", "another-topic", 0, 1, &[100, 101])
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &[]).await;
+    server.recovered().await;
+    let started = tokio::time::Instant::now();
+    while !server
+        .log_text()
+        .contains("committed watermark topic differs from configured replay source")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the refusal was never reported:\n{}",
+            server.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        ["100", "101"],
+        "nothing was consumed from the configured topic"
     );
     server.stop();
 }
