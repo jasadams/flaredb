@@ -1,0 +1,869 @@
+//! FLA-246: the Kafka ingestion task, driven through its public entry points
+//! against a real Redpanda broker.
+//!
+//! These tests started life inside `src/ingestion/task.rs`, calling the private
+//! per-record and per-seal steps. They now produce real records and observe what
+//! a user can: the rows a query returns, the offsets Iceberg has committed, the
+//! health the table reports, and the counters the task exposes.
+//!
+//! A single broker is started for the whole test binary (`common/redpanda.rs`);
+//! each test uses topics and a data directory of its own.
+
+mod common;
+#[path = "common/redpanda.rs"]
+mod redpanda;
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use datafusion::arrow::array::{Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::prelude::SessionContext;
+use rust_olap::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
+use rust_olap::catalog::Catalog;
+use rust_olap::health::HealthRegistry;
+use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+use rust_olap::ingestion::task::{IngestionRuntime, IngestionTask};
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_settings::TableSettings;
+use rust_olap::upsert::manager::PartitionUpsertManager;
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use tempfile::TempDir;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("city", DataType::Utf8, true),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("population", DataType::Int64, true),
+    ]))
+}
+
+fn record(city: &str, population: i64) -> String {
+    format!(r#"{{"city":"{city}","country":"US","population":{population}}}"#)
+}
+
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn runtime(cap: usize) -> Arc<IngestionRuntime> {
+    Arc::new(IngestionRuntime::new(
+        Arc::new(GreedyMemoryPool::new(cap)) as Arc<dyn MemoryPool>
+    ))
+}
+
+/// A data directory with its Iceberg warehouse and catalog.
+struct Warehouse {
+    _tmp: TempDir,
+    dir: std::path::PathBuf,
+    sink: Arc<IcebergSink>,
+    catalog: Arc<RwLock<Catalog>>,
+}
+
+impl Warehouse {
+    async fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let sink = common::local_warehouse_sink(&dir).await;
+        let catalog = common::new_harness_catalog(&dir);
+        Self {
+            _tmp: tmp,
+            dir,
+            sink,
+            catalog,
+        }
+    }
+
+    /// The offset `partition` of `table` last committed to Iceberg.
+    async fn committed(&self, table: &str, partition: i32) -> Option<i64> {
+        self.sink
+            .committed_watermark(table)
+            .await
+            .unwrap()
+            .and_then(|watermark| watermark.offset(partition))
+    }
+}
+
+/// One table's ingestion: its sealed and mutable data behind one provider, and a
+/// task per partition.
+struct Source {
+    provider: Arc<MutableTableProvider>,
+    segments: Vec<Arc<MutableSegment>>,
+    tasks: Vec<IngestionTask>,
+    health: HealthRegistry,
+    config: IngestionConfig,
+}
+
+impl Source {
+    fn stats(&self, partition: usize) -> &rust_olap::ingestion::task::IngestionStats {
+        self.tasks[partition].stats()
+    }
+
+    async fn count(&self) -> i64 {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::clone(&self.provider) as _)
+            .unwrap();
+        let batches = ctx
+            .sql("SELECT COUNT(*) FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    /// The health the table reports for `partition`: status and error.
+    fn health(&self, table: &str, partition: i32) -> Option<(String, Option<String>)> {
+        self.health
+            .read()
+            .unwrap()
+            .get(&format!("{table}:p{partition}"))
+            .map(|health| (health.status.clone(), health.error.clone()))
+    }
+}
+
+struct Spec<'a> {
+    table: &'a str,
+    topic: &'a str,
+    partitions: &'a [i32],
+    upsert: bool,
+    resume: Option<i64>,
+}
+
+/// Create `spec.table` if the warehouse does not hold it, and register one task
+/// per partition with `runtime`. The tasks are inactive until
+/// `IngestionRuntime::start_source`.
+async fn register(
+    runtime: &Arc<IngestionRuntime>,
+    warehouse: &Warehouse,
+    brokers: &str,
+    spec: &Spec<'_>,
+    tune: impl Fn(&mut IngestionConfig),
+) -> Source {
+    let schema = schema();
+    let upsert_config = spec.upsert.then(|| UpsertConfig {
+        mode: UpsertMode::Full,
+        primary_key_columns: vec!["city".to_owned()],
+        comparison_column: None,
+        max_entries: None,
+    });
+    if warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table(spec.table)
+        .is_none()
+    {
+        warehouse
+            .sink
+            .create_table(
+                &warehouse.catalog,
+                spec.table,
+                &schema,
+                TableSettings {
+                    upsert: upsert_config.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let manager = spec.upsert.then(|| {
+        Arc::new(Mutex::new(PartitionUpsertManager::new(vec![
+            "city".to_owned(),
+        ])))
+    });
+    let segments: Vec<Arc<MutableSegment>> = spec
+        .partitions
+        .iter()
+        .map(|partition| {
+            let start = spec.resume.map_or(0, |offset| offset + 1);
+            Arc::new(if spec.upsert {
+                MutableSegment::new_with_upsert(Arc::clone(&schema), *partition, start)
+            } else {
+                MutableSegment::new(Arc::clone(&schema), *partition, start)
+            })
+        })
+        .collect();
+    let cache = Arc::new(ParquetMetadataCache::new(16));
+    let bitmaps: BitmapRegistry = new_bitmap_registry();
+    let provider = Arc::new(
+        MutableTableProvider::new(
+            Arc::clone(&schema),
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                Vec::new(),
+                Arc::clone(&cache),
+            )),
+            Arc::new(RwLock::new(segments.clone())),
+            cache,
+        )
+        .unwrap()
+        .with_bitmap_registry(Arc::clone(&bitmaps)),
+    );
+    provider
+        .refresh_from_catalog(&warehouse.catalog, spec.table)
+        .unwrap();
+    let health: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reservation = Arc::new(Mutex::new(None));
+    let mut config = IngestionConfig::new(
+        brokers.to_owned(),
+        spec.topic.to_owned(),
+        spec.table.to_owned(),
+        format!("e2e-{}", spec.table),
+    );
+    tune(&mut config);
+    let tasks = spec
+        .partitions
+        .iter()
+        .zip(&segments)
+        .map(|(partition, segment)| {
+            IngestionTask::start(
+                config.clone(),
+                Arc::clone(&schema),
+                Arc::clone(segment),
+                Arc::clone(&warehouse.catalog),
+                warehouse.dir.clone(),
+                spec.resume,
+                *partition,
+                Arc::clone(&provider),
+                None,
+                manager.as_ref().map(Arc::clone),
+                Arc::clone(&health),
+                Arc::clone(&bitmaps),
+                Arc::clone(&warehouse.sink),
+                &shutdown,
+                runtime,
+                Arc::clone(&reservation),
+            )
+            .unwrap()
+        })
+        .collect();
+    Source {
+        provider,
+        segments,
+        tasks,
+        health,
+        config,
+    }
+}
+
+/// Produce `rows` small records to `partition` of `topic`; returns the last offset.
+async fn produce(topic: &str, partition: i32, rows: std::ops::Range<i64>) -> i64 {
+    let producer = redpanda::producer();
+    let mut last = -1;
+    for row in rows {
+        last = redpanda::send(
+            &producer,
+            topic,
+            partition,
+            &record(&format!("c{row}"), row),
+        )
+        .await;
+    }
+    last
+}
+
+fn unused_brokers() -> &'static str {
+    "127.0.0.1:1"
+}
+
+/// Rows of the table as `city` sorted, read through a plain session.
+async fn cities(source: &Source) -> Vec<String> {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&source.provider) as _)
+        .unwrap();
+    let batches: Vec<RecordBatch> = ctx
+        .sql("SELECT city FROM t ORDER BY city")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let column = datafusion::arrow::compute::cast(batch.column(0), &DataType::Utf8).unwrap();
+        let column = column
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .unwrap();
+        rows.extend(column.iter().map(|value| value.unwrap().to_owned()));
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// The pool: sources join a running pool and give their admission back
+// ---------------------------------------------------------------------------
+
+/// FLA-236: the pool is not finalized at start-up. A source registered after the
+/// dispatcher is running is served from the next sweep, and a stopped source
+/// gives its admission back. No broker is needed: a consumer connects lazily.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sources_join_a_running_pool_and_release_their_admission() {
+    let runtime = runtime(8 * 1024 * 1024);
+    let first_warehouse = Warehouse::new().await;
+    let first = register(
+        &runtime,
+        &first_warehouse,
+        unused_brokers(),
+        &Spec {
+            table: "late",
+            topic: "late-topic",
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&first.config).unwrap();
+    wait_until("the first source's consumer", || {
+        runtime.native_queue_counts() == (1, 1)
+    })
+    .await;
+
+    // A source joining later gets its own consumer; the first is undisturbed.
+    let second_warehouse = Warehouse::new().await;
+    let second = register(
+        &runtime,
+        &second_warehouse,
+        unused_brokers(),
+        &Spec {
+            table: "late2",
+            topic: "late-topic",
+            partitions: &[1],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&second.config).unwrap();
+    wait_until("the second source's consumer", || {
+        runtime.native_queue_counts() == (2, 2)
+    })
+    .await;
+
+    // Stopping one source releases its consumer and slot.
+    first.tasks[0].shutdown().await.unwrap();
+    wait_until("the first source's consumer to go", || {
+        runtime.native_queue_counts() == (1, 1)
+    })
+    .await;
+
+    second.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert_eq!(runtime.native_queue_counts(), (0, 0));
+    assert!(
+        runtime.start_source(&second.config).is_err(),
+        "a shut-down pool takes no further source"
+    );
+}
+
+/// A partition has at most one source: registering an active partition again is
+/// refused, not served by a second consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_active_partition_cannot_be_registered_again() {
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let spec = Spec {
+        table: "dup",
+        topic: "dup-topic",
+        partitions: &[0],
+        upsert: false,
+        resume: None,
+    };
+    let first = register(&runtime, &warehouse, unused_brokers(), &spec, |_| {}).await;
+    runtime.start_source(&first.config).unwrap();
+    wait_until("the source's consumer", || {
+        runtime.native_queue_counts() == (1, 1)
+    })
+    .await;
+
+    // The same partition again, from another warehouse: refused by the runtime.
+    let other = Warehouse::new().await;
+    let schema = schema();
+    other
+        .sink
+        .create_table(&other.catalog, "dup", &schema, TableSettings::default())
+        .await
+        .unwrap();
+    let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+    let cache = Arc::new(ParquetMetadataCache::new(16));
+    let provider = Arc::new(
+        MutableTableProvider::new(
+            Arc::clone(&schema),
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                Vec::new(),
+                Arc::clone(&cache),
+            )),
+            Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
+            cache,
+        )
+        .unwrap(),
+    );
+    provider
+        .refresh_from_catalog(&other.catalog, "dup")
+        .unwrap();
+    let refused = IngestionTask::start(
+        first.config.clone(),
+        schema,
+        segment,
+        Arc::clone(&other.catalog),
+        other.dir.clone(),
+        None,
+        0,
+        provider,
+        None,
+        None,
+        Arc::new(RwLock::new(HashMap::new())),
+        new_bitmap_registry(),
+        Arc::clone(&other.sink),
+        &Arc::new(AtomicBool::new(false)),
+        &runtime,
+        Arc::new(Mutex::new(None)),
+    );
+    let error = refused.expect_err("an active partition cannot be registered again");
+    assert!(
+        format!("{error:#}").contains("duplicate source partition assignment"),
+        "{error:#}"
+    );
+    first.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+/// A table's own sources are activated and given back on their own: another
+/// table's sources that never activated neither delay it nor keep it from
+/// stopping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_activates_and_stops_without_another_tables_pending_sources() {
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let live = register(
+        &runtime,
+        &warehouse,
+        unused_brokers(),
+        &Spec {
+            table: "live",
+            topic: "live-topic",
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    let stuck = register(
+        &runtime,
+        &warehouse,
+        unused_brokers(),
+        &Spec {
+            table: "stuck",
+            topic: "stuck-topic",
+            partitions: &[0, 1],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    assert!(runtime.diagnostics().contains("partition_slots=3"));
+
+    // Only the live table activates; the other stays registered.
+    runtime.start_source(&live.config).unwrap();
+    wait_until("the live table's consumer", || {
+        runtime.native_queue_counts() == (1, 1)
+    })
+    .await;
+    assert!(runtime.diagnostics().contains("partition_slots=3"));
+
+    // Stopping the table that never activated returns its admission and does
+    // not wait for a dispatcher that never saw it.
+    runtime.unregister_pending_source(&stuck.config);
+    for task in &stuck.tasks {
+        tokio::time::timeout(Duration::from_secs(5), task.shutdown())
+            .await
+            .expect("a never-activated source completes when given back")
+            .unwrap();
+    }
+    assert!(runtime.diagnostics().contains("partition_slots=1"));
+
+    // The partition can be registered again: its assignment was released.
+    let again = register(
+        &runtime,
+        &warehouse,
+        unused_brokers(),
+        &Spec {
+            table: "stuck",
+            topic: "stuck-topic",
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    assert!(runtime.diagnostics().contains("partition_slots=2"));
+    runtime.unregister_pending_source(&again.config);
+    live.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Stop and flush are scoped to one table
+// ---------------------------------------------------------------------------
+
+/// FLA-244: stopping one table on the shared dispatcher seals only that table's
+/// partitions; another table's mutable segment is untouched, and a manual flush
+/// of that other table is just as narrow. Also: a shutdown with buffered rows
+/// commits them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_of_one_table_commits_its_buffered_rows_and_leaves_the_other_tables_alone() {
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (first_topic, second_topic) = ("stop-first", "stop-second");
+    redpanda::create_topic(first_topic, 1).await;
+    redpanda::create_topic(second_topic, 1).await;
+    produce(first_topic, 0, 0..1).await;
+    produce(second_topic, 0, 0..1).await;
+    let brokers = redpanda::brokers();
+    let first = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "first_table",
+            topic: first_topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    let second = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "second_table",
+            topic: second_topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&first.config).unwrap();
+    runtime.start_source(&second.config).unwrap();
+    wait_until("both tables to buffer their record", || {
+        first.stats(0).rows_ingested() == 1 && second.stats(0).rows_ingested() == 1
+    })
+    .await;
+    assert_eq!(warehouse.committed("first_table", 0).await, None);
+
+    first.tasks[0].shutdown().await.unwrap();
+    assert_eq!(
+        warehouse.committed("first_table", 0).await,
+        Some(0),
+        "the stopping table's buffered row is committed"
+    );
+    assert_eq!(
+        first.count().await,
+        1,
+        "its row is served from the sealed segment"
+    );
+    assert_eq!(
+        second.segments[0].num_rows(),
+        1,
+        "the other table's rows stay"
+    );
+    assert_eq!(warehouse.committed("second_table", 0).await, None);
+    assert_eq!(second.count().await, 1);
+
+    second.tasks[0].flush().await.unwrap();
+    assert_eq!(warehouse.committed("second_table", 0).await, Some(0));
+    assert_eq!(second.count().await, 1);
+    second.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// The seal lock: a `.load` or a sibling partition's seal holds it
+// ---------------------------------------------------------------------------
+
+const LIMIT: u64 = 512 * 1024;
+const RECORD_FILL: usize = 8 * 1024;
+
+fn big_record(city: &str) -> String {
+    record(&format!("{city}-{}", "H".repeat(RECORD_FILL)), 1)
+}
+
+/// Produce `rows` distinct 8 KiB records to partition 0 of `topic`.
+async fn produce_big(topic: &str, rows: std::ops::Range<i64>) -> i64 {
+    let producer = redpanda::producer();
+    let mut last = -1;
+    for row in rows {
+        last = redpanda::send(&producer, topic, 0, &big_record(&format!("r{row:05}"))).await;
+    }
+    last
+}
+
+/// Wait until `source`'s ingested row count has not moved for `quiet`.
+async fn wait_for_rows_to_settle(source: &Source, quiet: Duration) -> u64 {
+    let mut last = source.stats(0).rows_ingested();
+    let mut since = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = source.stats(0).rows_ingested();
+        if now != last {
+            last = now;
+            since = tokio::time::Instant::now();
+        } else if since.elapsed() >= quiet {
+            return now;
+        }
+    }
+}
+
+/// FLA-244 D3: when the table's seal lock is held (a `.load`, or another
+/// partition sealing), a due partition pauses instead of growing past
+/// `max_segment_bytes`; other tables keep flowing; it resumes and seals as soon
+/// as the lock frees. Every record sits in the topic before the table starts, so
+/// the first ones reach the task through the consumer's main queue ahead of the
+/// partition split: none of them is lost or ingested twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_partition_holds_while_the_seal_lock_is_busy_and_resumes_exactly_once() {
+    const ROWS: i64 = 100;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (held_topic, flowing_topic) = ("hold-held", "hold-flowing");
+    redpanda::create_topic(held_topic, 1).await;
+    redpanda::create_topic(flowing_topic, 1).await;
+    let last = produce_big(held_topic, 0..ROWS).await;
+    let brokers = redpanda::brokers();
+    let held = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "held",
+            topic: held_topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |config| config.max_segment_bytes = LIMIT,
+    )
+    .await;
+    let flowing = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "flowing",
+            topic: flowing_topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+
+    // The seal lock stands for a `.load` or a sibling partition's seal.
+    let seal = held.provider.seal_lock().lock_owned().await;
+    runtime.start_source(&held.config).unwrap();
+    runtime.start_source(&flowing.config).unwrap();
+    let settled = wait_for_rows_to_settle(&held, Duration::from_secs(2)).await;
+    assert!(
+        settled < u64::try_from(ROWS).unwrap(),
+        "the due partition must stop ingesting while the seal lock is busy: {settled} rows"
+    );
+    assert!(
+        held.segments[0].estimated_bytes() <= LIMIT + 16 * 1024,
+        "a held segment stays within its limit plus one record: {}",
+        held.segments[0].estimated_bytes()
+    );
+    assert_eq!(warehouse.committed("held", 0).await, None);
+
+    // Another table keeps ingesting while the first is held.
+    let flowing_last = produce(flowing_topic, 0, 0..1).await;
+    wait_until("the other table to ingest", || {
+        flowing.stats(0).rows_ingested() == 1
+    })
+    .await;
+    assert_eq!(flowing.stats(0).source_offset(), flowing_last);
+
+    // The lock frees: the partition seals and resumes, and every record ends up
+    // in the table once.
+    drop(seal);
+    wait_until("every record to be ingested", || {
+        held.stats(0).rows_ingested() == u64::try_from(ROWS).unwrap()
+    })
+    .await;
+    held.tasks[0].shutdown().await.unwrap();
+    assert_eq!(warehouse.committed("held", 0).await, Some(last));
+    let rows = cities(&held).await;
+    assert_eq!(rows.len(), usize::try_from(ROWS).unwrap());
+    let distinct: std::collections::BTreeSet<_> = rows.iter().collect();
+    assert_eq!(distinct.len(), rows.len(), "no record was ingested twice");
+    flowing.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+/// A time-due flush never waits for the table's seal lock: the processing lane
+/// serves every table of the node, so a `.load` holding the lock must not stop
+/// another table's admission. The due partition seals once the lock is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_time_due_flush_does_not_wait_for_a_load_holding_the_seal_lock() {
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let (due_topic, flowing_topic) = ("due-held", "due-flowing");
+    redpanda::create_topic(due_topic, 1).await;
+    redpanda::create_topic(flowing_topic, 1).await;
+    let brokers = redpanda::brokers();
+    let due = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "due",
+            topic: due_topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |config| config.max_segment_duration = Some(Duration::from_millis(300)),
+    )
+    .await;
+    let flowing = register(
+        &runtime,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "flowing",
+            topic: flowing_topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |_| {},
+    )
+    .await;
+    runtime.start_source(&due.config).unwrap();
+    runtime.start_source(&flowing.config).unwrap();
+    produce(due_topic, 0, 0..1).await;
+    wait_until("the due table to buffer a record", || {
+        due.stats(0).rows_ingested() == 1
+    })
+    .await;
+
+    let seal = due.provider.seal_lock().lock_owned().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let flowing_last = produce(flowing_topic, 0, 0..3).await;
+    wait_until("the other table to keep ingesting", || {
+        flowing.stats(0).rows_ingested() == 3
+    })
+    .await;
+    assert_eq!(flowing.stats(0).source_offset(), flowing_last);
+    assert_eq!(
+        warehouse.committed("due", 0).await,
+        None,
+        "the lock is busy"
+    );
+
+    drop(seal);
+    wait_until("the due partition to seal", || {
+        due.stats(0).durable_offset() == 0
+    })
+    .await;
+    assert_eq!(warehouse.committed("due", 0).await, Some(0));
+    due.tasks[0].shutdown().await.unwrap();
+    flowing.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+/// FLA-244 major 3: a held partition whose seal fails stops the table like the
+/// unheld path, instead of retrying on every sweep of the shared dispatcher. The
+/// seal fails for real: the table's Iceberg generation is closed while the
+/// partition waits for the lock, as a DROP closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_partition_whose_seal_fails_stops_the_table() {
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "held-fail";
+    redpanda::create_topic(topic, 1).await;
+    produce_big(topic, 0..100).await;
+    let held = register(
+        &runtime,
+        &warehouse,
+        redpanda::brokers(),
+        &Spec {
+            table: "held_fail",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |config| config.max_segment_bytes = LIMIT,
+    )
+    .await;
+    let seal = held.provider.seal_lock().lock_owned().await;
+    runtime.start_source(&held.config).unwrap();
+    wait_for_rows_to_settle(&held, Duration::from_secs(2)).await;
+    let uuid = warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("held_fail")
+        .unwrap()
+        .table_uuid()
+        .to_owned();
+    warehouse
+        .sink
+        .fence_table_generation("held_fail", &uuid)
+        .unwrap();
+
+    drop(seal);
+    wait_until("the failed seal to stop the table", || {
+        held.stats(0).flush_failed()
+    })
+    .await;
+    let (status, error) = held
+        .health("held_fail", 0)
+        .expect("the table reports health");
+    assert_eq!(status, "persistence_failed");
+    assert!(error.is_some_and(|error| !error.is_empty()));
+    assert_eq!(warehouse.committed("held_fail", 0).await, None);
+    let before = held.stats(0).rows_ingested();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        held.stats(0).rows_ingested(),
+        before,
+        "the table stays stopped"
+    );
+    runtime.shutdown().await.unwrap();
+}

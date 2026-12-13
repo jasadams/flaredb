@@ -103,7 +103,7 @@ pub fn producer() -> FutureProducer {
 
 /// Send one record and return its offset.
 pub async fn send(producer: &FutureProducer, topic: &str, partition: i32, payload: &str) -> i64 {
-    let (_partition, offset) = producer
+    let delivery = producer
         .send(
             FutureRecord::to(topic)
                 .partition(partition)
@@ -114,5 +114,5 @@ pub async fn send(producer: &FutureProducer, topic: &str, partition: i32, payloa
         .await
         .map_err(|(error, _)| error)
         .expect("produce a record");
-    offset
+    delivery.offset
 }
