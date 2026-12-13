@@ -9,7 +9,7 @@ next `sql> ` prompt, and logs the time and the process RSS after each command.
 Usage:
   clickbench_load.py --binary BIN --data-dir DIR --parquet-dir DIR --table-config FILE \
       [--index-file FILE] [--files 100] \
-      [-- extra flaredb flags, e.g. --memory-envelope 24G ...]
+      [-- extra flaredb flags, e.g. --memory-limit 18G ...]
 
   --table-config a FlareDB table config (schema plus bloom and inverted columns), created with
                  `.table FILE` before the loads, so every segment gets those indexes.

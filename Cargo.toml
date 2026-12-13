@@ -58,7 +58,6 @@ uuid = { version = "1", features = ["v4", "v7"] }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 lz4_flex = "0.13"
 bytes = "1"
-bytemuck = "1"
 object_store = { version = "0.13", features = ["aws"] }
 url = "2"
 tempfile = "3"

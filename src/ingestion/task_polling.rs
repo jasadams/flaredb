@@ -1,5 +1,5 @@
-//! Bounded receive probes. This fixed runtime control metadata is unmanaged
-//! headroom, not retained input backing. No allocation occurs per probe/record.
+//! Bounded receive probes. This fixed runtime control metadata is not charged to
+//! the memory pool. No allocation occurs per probe/record.
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

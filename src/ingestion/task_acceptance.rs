@@ -447,9 +447,9 @@ pub(super) async fn broker_fixture() {
             .value(0),
         2003
     );
-    // Keep a child view across several cap-driven drains. Each payload is below
-    // its empty-source feasibility bound; cumulative retained backing forces
-    // pause, drain, retry and resume rather than an arbitrary message ceiling.
+    // Keep a child view across four large records. Each is below the segment
+    // byte limit, so it appends as one row rather than failing the task as an
+    // oversized record.
     for index in 0..4 {
         let payload = format!(
             "{{\"city\":\"{index}{}\",\"country\":\"US\",\"population\":9000}}",

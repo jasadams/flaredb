@@ -4,7 +4,6 @@ pub mod config;
 pub mod deserialize;
 pub mod flush;
 pub mod forward_index;
-pub mod memory_pressure;
 pub mod mutable_segment;
 pub mod mutable_table_provider;
 pub mod publish;
