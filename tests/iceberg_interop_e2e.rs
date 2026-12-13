@@ -75,9 +75,8 @@
 //! dates and timestamps as epoch counts in their type's unit, strings as UTF-8.
 //! Rows are sorted on the `id` key.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -90,9 +89,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion::prelude::SessionContext;
-use serde::Deserialize;
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt as _;
 
 use rust_olap::bitmap_registry::new_bitmap_registry;
 use rust_olap::file_load::{LoadRegistries, load_file};
@@ -115,17 +112,15 @@ use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry, shared_
 #[path = "common/iceberg_rest_stack.rs"]
 mod iceberg_rest_stack;
 
+#[path = "common/pyiceberg_interop.rs"]
+mod pyiceberg_interop;
+
 mod common;
 
 use iceberg_rest_stack::IcebergRestStack;
-
-/// The exact interpreter versions the tests require; keep in step with
-/// `scripts/iceberg-interop/{requirements,constraints}.txt` and the version gate
-/// in [`require_pyiceberg`].
-const PYICEBERG_VERSION: &str = "0.12.0";
-const PYARROW_VERSION: &str = "26.0.1";
-/// A stalled catalog must fail the test, not hang CI.
-const PYICEBERG_TIMEOUT: Duration = Duration::from_secs(120);
+use pyiceberg_interop::{
+    PyIcebergRead, pyiceberg_args, pyiceberg_read, require_pyiceberg, require_stack, run_pyiceberg,
+};
 
 /// FlareDB's own namespace: every owned table lives here, so Iceberg recovery
 /// (`list_owned_tables`) never sees a foreign one.
@@ -140,162 +135,8 @@ const PYICEBERG_NESTED_TABLE: &str = "pyiceberg_nested";
 const UPSERT_TABLE: &str = "upserts";
 
 // ---------------------------------------------------------------------------
-// Tooling gates
-// ---------------------------------------------------------------------------
-
-/// The pinned PyIceberg interpreter, from `FLAREDB_ICEBERG_INTEROP_PYTHON`, the
-/// venv named by `FLAREDB_ICEBERG_INTEROP_VENV`, or the venv
-/// `scripts/iceberg-interop/setup-venv.sh` creates.
-fn interop_python() -> PathBuf {
-    if let Some(python) = std::env::var_os("FLAREDB_ICEBERG_INTEROP_PYTHON") {
-        return PathBuf::from(python);
-    }
-    if let Some(venv) = std::env::var_os("FLAREDB_ICEBERG_INTEROP_VENV") {
-        return PathBuf::from(venv).join("bin/python");
-    }
-    let cache = std::env::var_os("XDG_CACHE_HOME").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(".cache"),
-        PathBuf::from,
-    );
-    cache.join("flaredb/iceberg-interop-venv/bin/python")
-}
-
-/// Fail the test, never skip: a missing test tool must not hide the interop
-/// check from a local full-suite run or a review.
-fn fail_missing_tool(message: &str) -> ! {
-    panic!("FLA-253 interop test cannot run: {message}");
-}
-
-/// The setup command every tooling failure names.
-const SETUP_COMMAND: &str = "run scripts/iceberg-interop/setup-venv.sh";
-
-/// The pinned PyIceberg interpreter with the exact pinned versions; fails the
-/// test otherwise.
-fn require_pyiceberg() -> PathBuf {
-    let python = interop_python();
-    let output = std::process::Command::new(&python)
-        .args([
-            "-c",
-            "import pyiceberg, pyarrow; \
-             print(pyiceberg.__version__); print(pyarrow.__version__)",
-        ])
-        .output();
-    let Ok(output) = output else {
-        fail_missing_tool(&format!(
-            "PyIceberg is not installed for `{}`; {SETUP_COMMAND} (or set \
-             FLAREDB_ICEBERG_INTEROP_PYTHON)",
-            python.display()
-        ));
-    };
-    let versions = String::from_utf8_lossy(&output.stdout);
-    let mut lines = versions.lines();
-    let pyiceberg = lines.next().unwrap_or("<missing>").trim();
-    let pyarrow = lines.next().unwrap_or("<missing>").trim();
-    if !output.status.success() || pyiceberg != PYICEBERG_VERSION || pyarrow != PYARROW_VERSION {
-        fail_missing_tool(&format!(
-            "`{}` has PyIceberg {pyiceberg} / pyarrow {pyarrow}, but the tests require \
-             PyIceberg {PYICEBERG_VERSION} / pyarrow {PYARROW_VERSION}; {SETUP_COMMAND}",
-            python.display()
-        ));
-    }
-    python
-}
-
-async fn require_stack(test: &str) -> IcebergRestStack {
-    IcebergRestStack::start(test).await.unwrap_or_else(|error| {
-        fail_missing_tool(&format!(
-            "could not start the REST catalog and MinIO (container runtime or image pull \
-             failure): {error:#}. Start Docker or podman; docs/ICEBERG.md has the podman settings"
-        ))
-    })
-}
-
-// ---------------------------------------------------------------------------
 // PyIceberg helper
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct PyIcebergRead {
-    schema: Vec<PyIcebergField>,
-    arrow_schema: Vec<PyArrowField>,
-    rows: Vec<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PyArrowField {
-    name: String,
-    #[serde(rename = "type")]
-    field_type: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct PyIcebergField {
-    name: String,
-    #[serde(rename = "type")]
-    field_type: String,
-    required: bool,
-}
-
-/// `scripts/iceberg-interop/pyiceberg_interop.py <subcommand> ...` through the
-/// pinned interpreter, parsed as JSON. The child is killed after
-/// [`PYICEBERG_TIMEOUT`]; a failure or timeout names the subcommand.
-async fn run_pyiceberg(python: &Path, subcommand: &str, args: &[String]) -> serde_json::Value {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/iceberg-interop/pyiceberg_interop.py");
-    let mut child = tokio::process::Command::new(python)
-        .arg(&script)
-        .arg(subcommand)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap_or_else(|error| panic!("spawn {} {subcommand}: {error}", script.display()));
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdout_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer).await;
-        buffer
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        let _ = stderr.read_to_end(&mut buffer).await;
-        buffer
-    });
-    let status = match tokio::time::timeout(PYICEBERG_TIMEOUT, child.wait()).await {
-        Ok(status) => status.expect("wait for the PyIceberg child"),
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            let stderr = stderr_task.await.expect("stderr reader");
-            panic!(
-                "PyIceberg {subcommand} did not finish within {}s (child killed); stderr:\n{}",
-                PYICEBERG_TIMEOUT.as_secs(),
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-    };
-    let stdout = stdout_task.await.expect("stdout reader");
-    let stderr = stderr_task.await.expect("stderr reader");
-    assert!(
-        status.success(),
-        "PyIceberg {subcommand} failed with {status}\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr),
-    );
-    serde_json::from_slice(&stdout).unwrap_or_else(|error| {
-        panic!(
-            "PyIceberg {subcommand} did not print JSON: {error}\nstdout:\n{}",
-            String::from_utf8_lossy(&stdout)
-        )
-    })
-}
-
-async fn pyiceberg_read(python: &Path, stack: &IcebergRestStack, table: &str) -> PyIcebergRead {
-    let value = run_pyiceberg(python, "read", &pyiceberg_args(stack, table)).await;
-    serde_json::from_value(value).expect("PyIceberg read JSON shape")
-}
 
 fn assert_pyiceberg_arrow_schema(read: &PyIcebergRead, expected: &[(&str, &str)]) {
     let actual: Vec<(&str, &str)> = read
@@ -307,27 +148,6 @@ fn assert_pyiceberg_arrow_schema(read: &PyIcebergRead, expected: &[(&str, &str)]
         actual, expected,
         "PyIceberg's Arrow schema over the table must match the stored types"
     );
-}
-
-/// `--` arguments for the PyIceberg helper; `table` is a full
-/// `namespace.table` identifier.
-fn pyiceberg_args(stack: &IcebergRestStack, table: &str) -> Vec<String> {
-    vec![
-        "--uri".to_owned(),
-        stack.rest_uri.clone(),
-        "--warehouse".to_owned(),
-        stack.warehouse(),
-        "--s3-endpoint".to_owned(),
-        stack.object_store.endpoint.clone(),
-        "--s3-access-key".to_owned(),
-        stack.object_store.access_key_id.clone(),
-        "--s3-secret-key".to_owned(),
-        stack.object_store.secret_access_key.clone(),
-        "--s3-region".to_owned(),
-        stack.object_store.region.clone(),
-        "--table".to_owned(),
-        table.to_owned(),
-    ]
 }
 
 /// The writer's REST sink — the same `IcebergSink::connect` the server's

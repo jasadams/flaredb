@@ -87,7 +87,7 @@ rows per minute and CPU for one single-partition topic. Its method and committed
 in `benchmarks/baselines/2026-12-ingest-throughput.md`; re-run it after any change to the
 ingestion loop, the consumer settings or the mutable segment.
 
-### Ignored tests (need an external service or a blocked prototype)
+### Ignored tests (need an external service, or spike evidence)
 
 These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service exists.
 

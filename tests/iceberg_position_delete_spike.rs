@@ -38,12 +38,14 @@
 #[path = "common/iceberg_rest_stack.rs"]
 mod iceberg_rest_stack;
 
+#[path = "common/pyiceberg_interop.rs"]
+mod pyiceberg_interop;
+
 mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
@@ -79,12 +81,11 @@ use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::{PartitionUpsertManager, SegmentRef};
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
-use serde::Deserialize;
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt as _;
 
 use common::{SealSpec, seal_with};
 use iceberg_rest_stack::IcebergRestStack;
+use pyiceberg_interop::{pyiceberg_read, require_pyiceberg, require_stack};
 
 const TABLE: &str = "accounts";
 
@@ -359,14 +360,16 @@ async fn write_position_delete_file(table: &Table, entries: &[(String, i64)]) ->
         builder.key_metadata(Some(key_metadata.to_vec()));
     }
     let unique_paths: HashSet<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();
-    if unique_paths.len() == 1 {
-        let path = unique_paths
-            .into_iter()
-            .next()
-            .expect("one unique path")
-            .to_owned();
-        builder.referenced_data_file(Some(path));
-    }
+    anyhow::ensure!(
+        unique_paths.len() == 1,
+        "a prototype position delete file must reference one data file"
+    );
+    let path = unique_paths
+        .into_iter()
+        .next()
+        .expect("one unique path")
+        .to_owned();
+    builder.referenced_data_file(Some(path));
     builder.build().context("build position delete descriptor")
 }
 
@@ -739,143 +742,6 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// PyIceberg interop variant (container-backed, ignored)
-// ---------------------------------------------------------------------------
-
-/// The pinned PyIceberg/pyarrow versions from FLA-253.
-const PYICEBERG_VERSION: &str = "0.12.0";
-const PYARROW_VERSION: &str = "26.0.1";
-/// A stalled catalog must fail the test, not hang it.
-const PYICEBERG_TIMEOUT: Duration = Duration::from_secs(120);
-const SETUP_COMMAND: &str = "run scripts/iceberg-interop/setup-venv.sh";
-
-fn interop_python() -> PathBuf {
-    if let Some(python) = std::env::var_os("FLAREDB_ICEBERG_INTEROP_PYTHON") {
-        return PathBuf::from(python);
-    }
-    if let Some(venv) = std::env::var_os("FLAREDB_ICEBERG_INTEROP_VENV") {
-        return PathBuf::from(venv).join("bin/python");
-    }
-    let cache = std::env::var_os("XDG_CACHE_HOME").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(".cache"),
-        PathBuf::from,
-    );
-    cache.join("flaredb/iceberg-interop-venv/bin/python")
-}
-
-fn require_pyiceberg() -> PathBuf {
-    let python = interop_python();
-    let output = std::process::Command::new(&python)
-        .args([
-            "-c",
-            "import pyiceberg, pyarrow; \
-             print(pyiceberg.__version__); print(pyarrow.__version__)",
-        ])
-        .output();
-    let Ok(output) = output else {
-        panic!(
-            "PyIceberg is not installed for `{}`; {SETUP_COMMAND} (or set \
-             FLAREDB_ICEBERG_INTEROP_PYTHON)",
-            python.display()
-        );
-    };
-    let versions = String::from_utf8_lossy(&output.stdout);
-    let mut lines = versions.lines();
-    let pyiceberg = lines.next().unwrap_or("<missing>").trim();
-    let pyarrow = lines.next().unwrap_or("<missing>").trim();
-    assert!(
-        output.status.success() && pyiceberg == PYICEBERG_VERSION && pyarrow == PYARROW_VERSION,
-        "`{}` has PyIceberg {pyiceberg} / pyarrow {pyarrow}, but the test requires \
-         PyIceberg {PYICEBERG_VERSION} / pyarrow {PYARROW_VERSION}; {SETUP_COMMAND}",
-        python.display()
-    );
-    python
-}
-
-async fn require_stack(test: &str) -> IcebergRestStack {
-    IcebergRestStack::start(test).await.unwrap_or_else(|error| {
-        panic!(
-            "cannot start the REST catalog and MinIO (container runtime or image pull \
-             failure): {error:#}. Start Docker or podman; docs/ICEBERG.md has the podman settings"
-        )
-    })
-}
-
-fn pyiceberg_args(stack: &IcebergRestStack, table: &str) -> Vec<String> {
-    vec![
-        "--uri".to_owned(),
-        stack.rest_uri.clone(),
-        "--warehouse".to_owned(),
-        stack.warehouse(),
-        "--s3-endpoint".to_owned(),
-        stack.object_store.endpoint.clone(),
-        "--s3-access-key".to_owned(),
-        stack.object_store.access_key_id.clone(),
-        "--s3-secret-key".to_owned(),
-        stack.object_store.secret_access_key.clone(),
-        "--s3-region".to_owned(),
-        stack.object_store.region.clone(),
-        "--table".to_owned(),
-        table.to_owned(),
-    ]
-}
-
-/// Run `scripts/iceberg-interop/pyiceberg_interop.py read` through the pinned
-/// interpreter.
-async fn pyiceberg_read(python: &Path, stack: &IcebergRestStack, table: &str) -> serde_json::Value {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/iceberg-interop/pyiceberg_interop.py");
-    let mut child = tokio::process::Command::new(python)
-        .arg(&script)
-        .arg("read")
-        .args(pyiceberg_args(stack, table))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap_or_else(|error| panic!("spawn {} read: {error}", script.display()));
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdout_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer).await;
-        buffer
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        let _ = stderr.read_to_end(&mut buffer).await;
-        buffer
-    });
-    let status = match tokio::time::timeout(PYICEBERG_TIMEOUT, child.wait()).await {
-        Ok(status) => status.expect("wait for the PyIceberg child"),
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            let stderr = stderr_task.await.expect("stderr reader");
-            panic!(
-                "PyIceberg read did not finish within {}s (child killed); stderr:\n{}",
-                PYICEBERG_TIMEOUT.as_secs(),
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-    };
-    let stdout = stdout_task.await.expect("stdout reader");
-    let stderr = stderr_task.await.expect("stderr reader");
-    assert!(
-        status.success(),
-        "PyIceberg read failed with {status}\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr),
-    );
-    serde_json::from_slice(&stdout).unwrap_or_else(|error| {
-        panic!(
-            "PyIceberg read did not print JSON: {error}\nstdout:\n{}",
-            String::from_utf8_lossy(&stdout)
-        )
-    })
-}
-
 /// A raw REST catalog handle and a writer sink over it, so the prototype row
 /// delta can commit through the same catalog PyIceberg reads. The production sink
 /// exposes only its read-only catalog facade.
@@ -891,11 +757,6 @@ async fn rest_warehouse(stack: &IcebergRestStack) -> Result<(Arc<dyn Catalog>, A
     );
     let sink = Arc::new(IcebergSink::with_catalog(Arc::clone(&catalog), "interop"));
     Ok((catalog, sink))
-}
-
-#[derive(Debug, Deserialize)]
-struct PyIcebergRead {
-    rows: Vec<Vec<String>>,
 }
 
 /// The same two-production-seal scenario as the local prototype, read by
@@ -985,9 +846,7 @@ async fn pyiceberg_sees_only_latest_after_position_deletes() -> Result<()> {
     );
     commit_row_delta(raw_catalog.as_ref(), &table, Vec::new(), vec![delete_file]).await?;
 
-    let read: PyIcebergRead =
-        serde_json::from_value(pyiceberg_read(&python, &stack, &format!("interop.{TABLE}")).await)
-            .context("PyIceberg read JSON shape")?;
+    let read = pyiceberg_read(&python, &stack, &format!("interop.{TABLE}")).await;
     println!("PyIceberg rows after position deletes: {:?}", read.rows);
     assert_eq!(
         read.rows,
