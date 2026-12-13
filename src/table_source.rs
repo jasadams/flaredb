@@ -247,74 +247,103 @@ impl LiveSource {
         if count <= have {
             return Ok(());
         }
-        let added = usize::try_from(count - have).context("partition count")?;
-        {
-            let mut slot = self
-                .reservation
-                .lock()
-                .map_err(|e| anyhow::anyhow!("ingestion reservation poisoned: {e}"))?;
-            slot.as_mut()
-                .context("ingestion reservation already released")?
-                .grow(added)?;
-        }
         for partition in have..count {
-            let committed = spec
-                .watermark
-                .as_ref()
-                .and_then(|mark| mark.offset(partition));
-            let segment = Arc::new(if spec.upsert {
-                MutableSegment::new_with_upsert(
-                    Arc::clone(&spec.schema),
-                    partition,
-                    committed.map_or(0, |offset| offset + 1),
-                )
-            } else {
-                MutableSegment::new(
-                    Arc::clone(&spec.schema),
-                    partition,
-                    committed.map_or(0, |offset| offset + 1),
-                )
-            });
-            let task = IngestionTask::start(
-                spec.config.clone(),
-                Arc::clone(&spec.schema),
-                Arc::clone(&segment),
-                Arc::clone(&spec.catalog),
-                spec.data_dir.clone(),
-                committed,
-                partition,
-                Arc::clone(&spec.provider),
-                spec.transforms.clone(),
-                spec.upsert_manager.as_ref().map(Arc::clone),
-                Arc::clone(&spec.health_registry),
-                Arc::clone(&spec.bitmap_registry),
-                Arc::clone(&spec.iceberg_sink),
-                &self.shutdown,
-                &spec.runtime,
-            )
-            .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
-            if let Err(error) = spec
-                .provider
-                .add_partition(&spec.config.table_name, &segment)
-            {
-                // The partition is registered but readers cannot see it: take
-                // it back so a retry builds it afresh.
-                spec.runtime
-                    .unregister_pending_partition(&spec.config, partition);
+            // Reserve this partition's share before its task exists, and give
+            // exactly that share back if it does not register.
+            self.grow_reservation(1)?;
+            let registered = self.register_partition(spec, partition);
+            if let Err(error) = registered {
+                self.shrink_reservation(1);
                 return Err(error);
             }
-            println!(
-                "  Ingesting '{}' from {} partition {partition} offset {}",
-                spec.config.table_name,
-                spec.config.topic,
-                segment.start_offset()
-            );
-            self.tasks
-                .lock()
-                .map_err(|e| anyhow::anyhow!("ingestion tasks lock poisoned: {e}"))?
-                .push(Arc::new(task));
-            self.partitions.store(partition + 1, Ordering::Release);
         }
+        Ok(())
+    }
+
+    fn grow_reservation(&self, partitions: usize) -> Result<()> {
+        self.reservation
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion reservation poisoned: {e}"))?
+            .as_mut()
+            .context("ingestion reservation already released")?
+            .grow(partitions)
+    }
+
+    fn shrink_reservation(&self, partitions: usize) {
+        let result = self
+            .reservation
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion reservation poisoned: {e}"))
+            .and_then(|mut slot| {
+                slot.as_mut()
+                    .context("ingestion reservation already released")?
+                    .shrink(partitions)
+            });
+        if let Err(error) = result {
+            tracing::warn!(
+                table = %self.spec.config.table_name,
+                "ingestion reservation accounting out of step: {error:#}"
+            );
+        }
+    }
+
+    fn register_partition(&self, spec: &TableSource, partition: i32) -> Result<()> {
+        let committed = spec
+            .watermark
+            .as_ref()
+            .and_then(|mark| mark.offset(partition));
+        let segment = Arc::new(if spec.upsert {
+            MutableSegment::new_with_upsert(
+                Arc::clone(&spec.schema),
+                partition,
+                committed.map_or(0, |offset| offset + 1),
+            )
+        } else {
+            MutableSegment::new(
+                Arc::clone(&spec.schema),
+                partition,
+                committed.map_or(0, |offset| offset + 1),
+            )
+        });
+        let task = IngestionTask::start(
+            spec.config.clone(),
+            Arc::clone(&spec.schema),
+            Arc::clone(&segment),
+            Arc::clone(&spec.catalog),
+            spec.data_dir.clone(),
+            committed,
+            partition,
+            Arc::clone(&spec.provider),
+            spec.transforms.clone(),
+            spec.upsert_manager.as_ref().map(Arc::clone),
+            Arc::clone(&spec.health_registry),
+            Arc::clone(&spec.bitmap_registry),
+            Arc::clone(&spec.iceberg_sink),
+            &self.shutdown,
+            &spec.runtime,
+        )
+        .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
+        if let Err(error) = spec
+            .provider
+            .add_partition(&spec.config.table_name, &segment)
+        {
+            // The partition is registered but readers cannot see it: take it
+            // back so a retry builds it afresh.
+            spec.runtime
+                .unregister_pending_partition(&spec.config, partition);
+            return Err(error);
+        }
+        println!(
+            "  Ingesting '{}' from {} partition {partition} offset {}",
+            spec.config.table_name,
+            spec.config.topic,
+            segment.start_offset()
+        );
+        self.tasks
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ingestion tasks lock poisoned: {e}"))?
+            .push(Arc::new(task));
+        self.partitions.store(partition + 1, Ordering::Release);
         Ok(())
     }
 

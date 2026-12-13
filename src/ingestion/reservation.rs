@@ -122,6 +122,25 @@ impl IngestMemoryReservation {
         Ok(())
     }
 
+    /// Give back `removed` partitions' shares after a partition failed to
+    /// register. The figure returns to exactly the partitions that started.
+    pub fn shrink(&mut self, removed: usize) -> Result<()> {
+        if removed == 0 {
+            return Ok(());
+        }
+        let bytes = removed
+            .checked_mul(self.per_partition_bytes)
+            .context("ingestion reservation shrink overflow")?;
+        self.reservation
+            .try_shrink(bytes)
+            .context("ingestion reservation shrink")?;
+        self.partitions = self
+            .partitions
+            .checked_sub(removed)
+            .context("ingestion reservation partition underflow")?;
+        Ok(())
+    }
+
     /// Bytes this table holds in the pool.
     pub fn bytes(&self) -> usize {
         self.reservation.size()
@@ -249,6 +268,18 @@ mod tests {
             1,
             "a refused growth reserves nothing"
         );
+    }
+
+    #[test]
+    fn a_failed_partition_registration_gives_exactly_its_share_back() {
+        let pool = pool(4 * 1024 * 1024);
+        let mut reservation =
+            IngestMemoryReservation::register(&pool, &config("events", Some(1_048_576))).unwrap();
+        reservation.grow(2).unwrap();
+        reservation.shrink(1).unwrap();
+        assert_eq!(reservation.partitions(), 1);
+        assert_eq!(reservation.bytes(), 1_048_576 + native_queue_bytes());
+        assert_eq!(pool.reserved(), reservation.bytes());
     }
 
     #[test]
