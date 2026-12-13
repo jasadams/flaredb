@@ -1246,3 +1246,175 @@ async fn startup_rebuilds_a_missing_range_index_and_leaves_a_current_one_alone()
     );
     server.stop();
 }
+
+// ---------------------------------------------------------------------------
+// Restart with committed history against a real broker
+// ---------------------------------------------------------------------------
+
+/// The topic the history tests replay: partition 0 holds 26 records (ids by the
+/// pattern below), partition 1 holds 8 records of id 200.
+async fn seed_history(broker: &redpanda::Broker, topic: &str) {
+    broker.create_topic(topic, 2).await;
+    let p0: Vec<i64> = (0..26)
+        .map(|offset: i64| match offset {
+            0..=5 => {
+                if offset % 2 == 0 {
+                    30
+                } else {
+                    20
+                }
+            }
+            6..=10 => {
+                if offset % 2 == 0 {
+                    10
+                } else {
+                    20
+                }
+            }
+            11..=20 => 20,
+            _ => {
+                if offset % 2 == 0 {
+                    40
+                } else {
+                    10
+                }
+            }
+        })
+        .collect();
+    produce_ids(broker, topic, 0, &p0).await;
+    produce_ids(broker, topic, 1, &[200; 8]).await;
+}
+
+/// A restart rebuilds each table from Iceberg before it serves: later commits
+/// supersede earlier ones for a key, and each table resumes at its own committed
+/// offsets, so one table replays offsets 4..25 while the other, committed up to
+/// 25, replays nothing and never shows a key it does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_serves_commit_order_winners_and_each_table_replays_from_its_own_offsets() {
+    let broker = redpanda::Broker::start().await;
+    seed_history(&broker, "history").await;
+    let warehouse = Warehouse::new().await;
+    for table in ["events", "mirror"] {
+        warehouse
+            .create_ingesting_table(table, broker.brokers(), "history", Some(SEGMENT_LIMIT / 4))
+            .await;
+    }
+    warehouse
+        .commit_from_topic("events", "history", 0, 10, &[20, 10])
+        .await;
+    warehouse
+        .commit_from_topic("events", "history", 1, 7, &[200])
+        .await;
+    // A later commit supersedes committed key 10.
+    warehouse
+        .commit_from_topic("events", "history", 0, 25, &[40, 10])
+        .await;
+    warehouse
+        .commit_from_topic("mirror", "history", 0, 3, &[30, 20])
+        .await;
+    warehouse
+        .commit_from_topic("mirror", "history", 1, 7, &[200])
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &[]).await;
+    let health = server.recovered().await;
+    for table in ["events", "mirror"] {
+        assert_eq!(health["recovery"][table], "ready", "{health}");
+    }
+    // `events` serves one winner per key before anything replays.
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        ["10", "20", "40", "200"]
+    );
+    // `mirror` replays its own offsets 4..25 and ends with every key once.
+    wait_for_keys(&server, "mirror", &["10", "20", "30", "40", "200"]).await;
+    // `events` resumed at 26 and 8: the replay never reached it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        ["10", "20", "40", "200"],
+        "a table resumes at its own committed offsets"
+    );
+    // New records after the restart are ingested into the right table positions.
+    produce_ids(&broker, "history", 0, &[50]).await;
+    wait_for_keys(&server, "events", &["10", "20", "40", "50", "200"]).await;
+    server.stop();
+}
+
+/// Offsets of different partitions are incomparable: a key committed on two
+/// partitions has one winner, the later commit, and each partition resumes after
+/// its own commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_committed_on_two_partitions_has_one_winner_in_commit_order() {
+    let broker = redpanda::Broker::start().await;
+    seed_history(&broker, "history").await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table(
+            "events",
+            broker.brokers(),
+            "history",
+            Some(SEGMENT_LIMIT / 4),
+        )
+        .await;
+    warehouse
+        .commit_from_topic("events", "history", 0, 26, &[20])
+        .await;
+    warehouse
+        .commit_from_topic("events", "history", 1, 7, &[20])
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &[]).await;
+    server.recovered().await;
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        ["20"],
+        "the provider exposes exactly one physical winner per key"
+    );
+    // Resume points are 27 and 8: a record produced now is the next one read.
+    produce_ids(&broker, "history", 1, &[300]).await;
+    wait_for_keys(&server, "events", &["20", "300"]).await;
+    server.stop();
+}
+
+/// Tables registered by config files, none of them staged before startup, all
+/// start together on one shared pool: every table ingests its topic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tables_registered_by_config_files_start_together_and_ingest() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("fresh", 2).await;
+    let warehouse = Warehouse::new().await;
+    let configs = warehouse.dir.parent().unwrap().join("configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    for name in ["events", "profiles", "sessions"] {
+        std::fs::write(
+            configs.join(format!("{name}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "tableName": name,
+                "schema": [{"name": "id", "type": "Int64", "nullable": false}],
+                "ingestionConfig": {
+                    "topic": "fresh",
+                    "brokers": broker.brokers(),
+                    "groupId": format!("fresh-{name}")
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &["--load-tables", configs.to_str().unwrap()]).await;
+    let health = server.recovered().await;
+    for name in ["events", "profiles", "sessions"] {
+        assert_eq!(health["recovery"][name], "ready", "{health}");
+    }
+    produce_ids(&broker, "fresh", 0, &[1]).await;
+    produce_ids(&broker, "fresh", 1, &[2]).await;
+    for name in ["events", "profiles", "sessions"] {
+        wait_for_keys(&server, name, &["1", "2"]).await;
+    }
+    server.stop();
+}
