@@ -578,19 +578,23 @@ fn unregister_started_table(ctx: &SessionContext, repl_state: &ReplState, table_
     }
 }
 
-/// Stop a source whose start failed after activation and give back the
-/// partitions that never activated. Its reservation goes with the source.
+/// Stop a source whose start failed after registration and give back the
+/// partitions that never activated.
+///
+/// Registration succeeded before this runs. The only failure after activation
+/// is the table's health report (a poisoned health registry lock); a
+/// reservation refusal happens before any partition registers, and an
+/// activation failure leaves its contexts pending. Every partition context
+/// shares the source's reservation slot, so dropping the source on return
+/// releases the reservation only after the last context drops: a running task
+/// keeps it alive until the dispatcher retires it, and pending contexts release
+/// it immediately.
 fn stop_unregistered_source(source: &crate::table_source::LiveSource) {
     source.request_shutdown();
     source.release_pending();
     for task in source.tasks() {
         task.request_shutdown();
     }
-    // The caller drops the source on return, which returns its reservation; its
-    // tasks were told to stop and are retired by the dispatcher. This path is
-    // reachable only right after registration fails while the health registry
-    // lock is held, so no rows or queries can reach these unactivated
-    // partitions.
 }
 
 /// Start the pipeline of one ingestion table: one mutable segment and task per

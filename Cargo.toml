@@ -21,8 +21,6 @@ strip = true
 [dependencies]
 anyhow = "1"
 arrow-flight = { version = "59.2", features = ["flight-sql-experimental"] }
-# Neighbour comparison for the seal sortedness check (already in the Arrow stack).
-arrow-ord = "59.3.0"
 async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

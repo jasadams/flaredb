@@ -169,6 +169,7 @@ pub(super) fn pipeline(
     provider.refresh_from_catalog(catalog, table).unwrap();
     let health = Arc::new(RwLock::new(HashMap::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let reservation = Arc::new(std::sync::Mutex::new(None));
     let tasks = partitions
         .iter()
         .zip(&segments)
@@ -194,6 +195,7 @@ pub(super) fn pipeline(
                 Arc::clone(&sink),
                 &shutdown,
                 runtime,
+                Arc::clone(&reservation),
             )
             .unwrap()
         })

@@ -191,6 +191,10 @@ struct LoopContext {
     /// The Iceberg sink every seal commits through: the one durable copy of a
     /// sealed segment.
     iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
+    /// The table's reservation slot, shared with every partition context. It
+    /// keeps the reservation alive until the last running context drops, so a
+    /// failed start cannot release memory while its tasks still run.
+    _reservation: Arc<std::sync::Mutex<Option<IngestMemoryReservation>>>,
 }
 
 impl LoopContext {
@@ -889,6 +893,7 @@ impl IngestionTask {
         iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
         shutdown: &Arc<AtomicBool>,
         runtime: &Arc<IngestionRuntime>,
+        reservation: Arc<std::sync::Mutex<Option<IngestMemoryReservation>>>,
     ) -> Result<Self> {
         // Retain the generation selected when this task was created. A queued
         // seal cannot adopt a later DROP/recreate generation at publication.
@@ -950,6 +955,7 @@ impl IngestionTask {
             health_registry,
             bitmap_registry,
             iceberg_sink,
+            _reservation: reservation,
         };
 
         runtime.register(ctx)?;

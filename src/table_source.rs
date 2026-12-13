@@ -53,9 +53,10 @@ pub struct TableSource {
 /// A running table source: its partition tasks and its metadata watcher.
 pub struct LiveSource {
     spec: TableSource,
-    /// The table's worst-case memory, reserved once on the shared pool. Dropping
-    /// it (or [`Self::release_memory`]) returns the reservation.
-    reservation: Mutex<Option<IngestMemoryReservation>>,
+    /// The table's worst-case memory, reserved once on the shared pool. Every
+    /// partition context shares this slot, so dropping the source releases the
+    /// reservation only after the last running task drops its context.
+    reservation: Arc<Mutex<Option<IngestMemoryReservation>>>,
     shutdown: Arc<AtomicBool>,
     stop_signal: Notify,
     tasks: Mutex<Vec<Arc<IngestionTask>>>,
@@ -71,7 +72,7 @@ impl LiveSource {
     pub fn new(spec: TableSource, reservation: IngestMemoryReservation) -> Arc<Self> {
         Arc::new(Self {
             spec,
-            reservation: Mutex::new(Some(reservation)),
+            reservation: Arc::new(Mutex::new(Some(reservation))),
             shutdown: Arc::new(AtomicBool::new(false)),
             stop_signal: Notify::new(),
             tasks: Mutex::new(Vec::new()),
@@ -327,6 +328,7 @@ impl LiveSource {
             Arc::clone(&spec.iceberg_sink),
             &self.shutdown,
             &spec.runtime,
+            Arc::clone(&self.reservation),
         )
         .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
         if let Err(error) = spec

@@ -15,9 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Int32Type, SchemaRef};
 
 use crate::catalog::SegmentMetadata;
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
@@ -125,7 +124,9 @@ pub async fn seal_segment(
     if let Some(column) = write_config.sorted_column
         && !batches_are_sorted(&batches, column)?
     {
-        prepared = Some(sorted_table_batches(std::mem::take(&mut batches), column)?);
+        prepared = Some(sorted_table_batches(&batches, column)?);
+        // The sorted chunks replace the capture for the commit; release it.
+        batches.clear();
     }
 
     let commit = SegmentCommit {
@@ -294,99 +295,186 @@ async fn build_sidecars(
     .context("sidecar index build task panicked")?
 }
 
-/// Sort dictionary-encoded batches by `column` and return sorted dictionary
-/// chunks. The writer casts each chunk as it writes it; only sidecars need a
-/// plain-text copy, which the caller builds one chunk at a time.
-fn sorted_table_batches(batches: Vec<RecordBatch>, column: &str) -> Result<Vec<RecordBatch>> {
+/// Merge one column across the batches.
+///
+/// Only the sort key is ever merged whole: a dictionary column merges its i32
+/// keys and reuses the shared dictionary values, so a seal never holds a full
+/// merged copy of the segment's other columns.
+fn merged_sort_key(batches: &[RecordBatch], column_index: usize) -> Result<ArrayRef> {
+    let arrays: Vec<&dyn Array> = batches
+        .iter()
+        .map(|batch| batch.column(column_index).as_ref())
+        .collect();
+    if let Some(values) = shared_dictionary_values(&arrays) {
+        let keys: Vec<&dyn Array> = arrays
+            .iter()
+            .map(|array| {
+                array
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<Int32Type>>()
+                    .expect("shared_dictionary_values checked the type")
+                    .keys() as &dyn Array
+            })
+            .collect();
+        let keys = datafusion::arrow::compute::concat(&keys)
+            .context("failed to merge the dictionary sort keys")?;
+        let keys = keys
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .context("dictionary sort keys are not Int32")?
+            .clone();
+        return Ok(Arc::new(DictionaryArray::<Int32Type>::try_new(
+            keys, values,
+        )?));
+    }
+    datafusion::arrow::compute::concat(&arrays).context("failed to merge the sort key")
+}
+
+/// The shared dictionary values of `arrays`, or `None` when the arrays are not
+/// Int32-keyed dictionaries that all reference the same values.
+fn shared_dictionary_values(arrays: &[&dyn Array]) -> Option<ArrayRef> {
+    let first = arrays.first()?;
+    let DataType::Dictionary(key_type, _) = first.data_type() else {
+        return None;
+    };
+    if key_type.as_ref() != &DataType::Int32 {
+        return None;
+    }
+    let first = first
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int32Type>>()?;
+    let values = first.values();
+    let shared = arrays.iter().all(|array| {
+        array
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .is_some_and(|dictionary| Arc::ptr_eq(dictionary.values(), values))
+    });
+    shared.then(|| Arc::clone(values))
+}
+
+/// Take one sorted output chunk from the original batches.
+///
+/// Dictionary columns interleave their keys only and keep the shared values
+/// array, so the chunks stay dictionary-encoded and never copy the dictionary
+/// per chunk. Every other column interleaves its rows directly.
+fn sorted_chunk(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    pairs: &[(usize, usize)],
+) -> Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            let arrays: Vec<&dyn Array> = batches
+                .iter()
+                .map(|batch| batch.column(index).as_ref())
+                .collect();
+            if let Some(values) = shared_dictionary_values(&arrays) {
+                let keys: Vec<&dyn Array> = arrays
+                    .iter()
+                    .map(|array| {
+                        array
+                            .as_any()
+                            .downcast_ref::<DictionaryArray<Int32Type>>()
+                            .expect("shared_dictionary_values checked the type")
+                            .keys() as &dyn Array
+                    })
+                    .collect();
+                let keys = datafusion::arrow::compute::interleave(&keys, pairs)
+                    .context("failed to interleave the dictionary sort keys")?;
+                let keys = keys
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .context("interleaved dictionary keys are not Int32")?
+                    .clone();
+                return Ok(
+                    Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values)?) as ArrayRef,
+                );
+            }
+            datafusion::arrow::compute::interleave(&arrays, pairs)
+                .context("failed to interleave a sorted seal column")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(Arc::clone(schema), columns).context("sorted seal chunk")
+}
+
+/// Sort dictionary-encoded batches by `column` and return sorted chunks that
+/// stay dictionary-encoded. The writer casts each chunk as it writes it; only
+/// sidecars need a plain-text copy, which the caller builds one chunk at a
+/// time. Only the sort key is merged; the segment's other columns are taken
+/// row by row from their original batches.
+fn sorted_table_batches(batches: &[RecordBatch], column: &str) -> Result<Vec<RecordBatch>> {
     if batches.is_empty() {
         return Ok(Vec::new());
     }
-    let dict_schema = batches[0].schema();
-    let merged = concat_batches(&dict_schema, &batches)
-        .context("failed to concatenate dictionary batches for sorting")?;
-    drop(batches);
-    let index = merged
-        .schema()
+    let schema = batches[0].schema();
+    let column_index = schema
         .index_of(column)
         .with_context(|| format!("sorted column '{column}' not found"))?;
-    let indices = datafusion::arrow::compute::sort_to_indices(merged.column(index), None, None)
+    let key = merged_sort_key(batches, column_index)?;
+    let indices = datafusion::arrow::compute::sort_to_indices(&key, None, None)
         .context("failed to compute sort indices")?;
-    let mut sorted = Vec::with_capacity(indices.len().div_ceil(SORT_CHUNK_ROWS));
-    let mut start = 0;
-    while start < indices.len() {
-        let len = SORT_CHUNK_ROWS.min(indices.len() - start);
-        let chunk = indices.slice(start, len);
-        let columns = merged
-            .columns()
-            .iter()
-            .map(|column_array| {
-                datafusion::arrow::compute::take(column_array.as_ref(), &chunk, None)
-                    .context("failed to sort a dictionary batch")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        sorted.push(
-            RecordBatch::try_new(Arc::clone(&dict_schema), columns)
-                .context("sorted dictionary batch")?,
-        );
-        start += len;
+    drop(key);
+    // Sorted global row -> (batch, row) in the original batches.
+    let mut locations = Vec::with_capacity(indices.len());
+    for (batch_index, batch) in batches.iter().enumerate() {
+        for row in 0..batch.num_rows() {
+            locations.push((batch_index, row));
+        }
     }
-    drop(merged);
+    let mut sorted = Vec::with_capacity(indices.len().div_ceil(SORT_CHUNK_ROWS));
+    for start in (0..indices.len()).step_by(SORT_CHUNK_ROWS) {
+        let len = SORT_CHUNK_ROWS.min(indices.len() - start);
+        let pairs: Vec<(usize, usize)> = indices.values()[start..start + len]
+            .iter()
+            .map(|global| locations[*global as usize])
+            .collect();
+        sorted.push(sorted_chunk(&schema, batches, &pairs)?);
+    }
     Ok(sorted)
 }
 
 /// Whether the column is non-decreasing across and within these batches, with
 /// nulls ordered first (the same order the Parquet sorting metadata describes).
 fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool> {
+    use datafusion::arrow::array::make_comparator;
     use datafusion::arrow::compute::SortOptions;
-    let mut previous_last = None;
+    let options = SortOptions {
+        descending: false,
+        nulls_first: true,
+    };
+    let mut previous: Option<ArrayRef> = None;
     for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
         let index = batch
             .schema()
             .index_of(column_name)
             .with_context(|| format!("sorted column '{column_name}' not found"))?;
         let column = batch.column(index);
-        if let Some(last) = previous_last.as_ref() {
-            let first = datafusion::common::ScalarValue::try_from_array(column, 0)?;
-            if !scalar_le(last, &first) {
+        if let Some(previous) = previous.as_ref() {
+            let compare = make_comparator(previous.as_ref(), column.as_ref(), options)
+                .context("compare the sorted column across batches")?;
+            if compare(previous.len() - 1, 0) == std::cmp::Ordering::Greater {
                 return Ok(false);
             }
         }
-        if column.len() > 1 {
-            let comparator = arrow_ord::ord::make_comparator(
-                column.as_ref(),
-                column.as_ref(),
-                SortOptions::default(),
-            )
+        let compare = make_comparator(column.as_ref(), column.as_ref(), options)
             .context("compare sorted column neighbours")?;
-            for row in 1..column.len() {
-                if comparator(row - 1, row) == std::cmp::Ordering::Greater {
-                    return Ok(false);
-                }
+        for row in 1..column.len() {
+            if compare(row - 1, row) == std::cmp::Ordering::Greater {
+                return Ok(false);
             }
         }
-        if !column.is_empty() {
-            previous_last = Some(datafusion::common::ScalarValue::try_from_array(
-                column,
-                column.len() - 1,
-            )?);
-        }
+        previous = Some(Arc::clone(column));
     }
     Ok(true)
 }
 
-/// Nulls sort first: a null never follows a value, and two nulls are ordered.
-fn scalar_le(
-    left: &datafusion::common::ScalarValue,
-    right: &datafusion::common::ScalarValue,
-) -> bool {
-    match (left.is_null(), right.is_null()) {
-        (true, _) => true,
-        (false, true) => false,
-        (false, false) => left <= right,
-    }
-}
-
-/// Build range indexes from in-memory record batches (no file read).
 pub fn build_range_indexes_from_batches(
     all_batches: &[RecordBatch],
     segment_dir: &std::path::Path,
@@ -634,6 +722,138 @@ mod tests {
                 vec![
                     make_batch(&[1, 3], &["a", "b"], &[1.0, 2.0]),
                     make_batch(&[2, 4], &["c", "d"], &[3.0, 4.0]),
+                ],
+                0,
+                10,
+            )
+            .write_config(SegmentWriteConfig {
+                sorted_column: Some("id"),
+                ..SegmentWriteConfig::default()
+            }),
+        )
+        .await;
+        assert_eq!(read_ids(meta.parquet_location.as_str()), [1, 2, 3, 4]);
+    }
+
+    /// (id: Int64, payload: Int64), no dictionary columns.
+    fn primitive_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Int64, false),
+        ]))
+    }
+
+    fn primitive_batch(ids: &[i64], payload: &[i64]) -> RecordBatch {
+        RecordBatch::try_new(
+            primitive_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(payload.to_vec())),
+            ],
+        )
+        .expect("test batch")
+    }
+
+    #[test]
+    fn merging_the_sort_key_does_not_hold_the_other_columns() {
+        let batches = vec![
+            primitive_batch(&[1, 3, 5], &[10, 30, 50]),
+            primitive_batch(&[2, 4], &[20, 40]),
+        ];
+        let key = merged_sort_key(&batches, 0).unwrap();
+        assert_eq!(key.len(), 5);
+        assert_eq!(key.data_type(), &DataType::Int64);
+        let key_bytes: usize = batches
+            .iter()
+            .map(|batch| batch.column(0).get_array_memory_size())
+            .sum();
+        let payload_bytes: usize = batches
+            .iter()
+            .map(|batch| batch.column(1).get_array_memory_size())
+            .sum();
+        assert!(
+            key.get_array_memory_size() <= key_bytes + 1024,
+            "the merged key must hold the key column only: {} > {key_bytes}",
+            key.get_array_memory_size()
+        );
+        assert!(
+            key.get_array_memory_size() < key_bytes + payload_bytes,
+            "a merged batch that also held the payload would be larger"
+        );
+    }
+
+    #[test]
+    fn sorted_chunks_stay_dictionary_encoded_and_share_their_values() {
+        use datafusion::arrow::array::StringArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "name",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ]));
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c", "d"]));
+        let batch = |ids: &[i64], keys: &[i32]| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.to_vec())),
+                    Arc::new(
+                        DictionaryArray::<Int32Type>::try_new(
+                            Int32Array::from(keys.to_vec()),
+                            Arc::clone(&values),
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            )
+            .unwrap()
+        };
+        // Each batch is sorted on its own, but 3 > 2 across the boundary.
+        let chunks =
+            sorted_table_batches(&[batch(&[3, 1], &[2, 0]), batch(&[4, 2], &[3, 1])], "id")
+                .unwrap();
+        let ids: Vec<i64> = chunks
+            .iter()
+            .flat_map(|chunk| {
+                chunk
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 4]);
+        for chunk in &chunks {
+            let dictionary = chunk
+                .column(1)
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int32Type>>()
+                .expect("sorted chunks stay dictionary-encoded");
+            assert!(
+                Arc::ptr_eq(dictionary.values(), &values),
+                "a chunk must share the capture's dictionary values"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn seal_sorts_a_primitive_column_across_batches() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let meta = seal_with(
+            &sink,
+            SealSpec::new(
+                data.path(),
+                "events",
+                primitive_schema(),
+                vec![
+                    primitive_batch(&[1, 3], &[10, 30]),
+                    primitive_batch(&[2, 4], &[20, 40]),
                 ],
                 0,
                 10,
