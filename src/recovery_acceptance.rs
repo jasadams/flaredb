@@ -3232,14 +3232,14 @@ async fn a_multi_partition_table_that_does_not_fit_is_not_registered_by_start() 
     let pool = ingestion_pool_at(9 * 1024 * 1024);
     startup.state.ingestion_memory_pool = Some(Arc::clone(&pool));
     let config = table_ingestion_config(&startup, "events");
-    crate::recovery::override_next_probe(Ok(Some(2)));
-    let error = start_ingestion_pipeline(
+    let error = crate::recovery::start_ingestion_pipeline_with_probe(
         &startup.context,
         startup.data.path(),
         &startup.catalog,
         &mut startup.state,
         "events",
         &config,
+        Ok(Some(2)),
     )
     .unwrap_err();
     let error = format!("{error:#}");

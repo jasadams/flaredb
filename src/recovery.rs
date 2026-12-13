@@ -543,32 +543,14 @@ fn resume_ingestion(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) static PROBE_OVERRIDE: std::sync::Mutex<Option<Result<Option<i32>>>> =
-    std::sync::Mutex::new(None);
-
-/// Test-only: hand the next pipeline start a metadata answer without a broker.
-#[cfg(test)]
-pub(crate) fn override_next_probe(probe: Result<Option<i32>>) {
-    *PROBE_OVERRIDE.lock().expect("probe override lock") = Some(probe);
-}
-
-#[cfg(test)]
-fn take_probe_override() -> Option<Result<Option<i32>>> {
-    PROBE_OVERRIDE.lock().expect("probe override lock").take()
-}
-
 /// Probe/register/activate one started source. Test-only probe injection lets a
 /// test supply a multi-partition answer without a broker.
 fn probe_and_start(
     source: &crate::table_source::LiveSource,
     metadata: &rust_olap::ingestion::task::TopicMetadata,
+    probe: Option<Result<Option<i32>>>,
 ) -> Result<()> {
-    #[cfg(test)]
-    let overridden = take_probe_override();
-    #[cfg(not(test))]
-    let overridden = None;
-    overridden.map_or_else(
+    probe.map_or_else(
         || source.refresh_now(metadata),
         |probe| source.apply_probe(probe),
     )
@@ -621,6 +603,41 @@ pub fn start_ingestion_pipeline(
     repl_state: &mut ReplState,
     table_name: &str,
     config: &IngestionConfig,
+) -> Result<()> {
+    start_ingestion_pipeline_with(ctx, data_dir, catalog, repl_state, table_name, config, None)
+}
+
+/// Test-only entry point that supplies the topic metadata answer, so a
+/// multi-partition refusal is exercised through the real start path.
+#[cfg(test)]
+pub(crate) fn start_ingestion_pipeline_with_probe(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: &IngestionConfig,
+    probe: Result<Option<i32>>,
+) -> Result<()> {
+    start_ingestion_pipeline_with(
+        ctx,
+        data_dir,
+        catalog,
+        repl_state,
+        table_name,
+        config,
+        Some(probe),
+    )
+}
+
+fn start_ingestion_pipeline_with(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: &IngestionConfig,
+    probe: Option<Result<Option<i32>>>,
 ) -> Result<()> {
     anyhow::ensure!(
         rust_olap::health::status_nonblocking(&repl_state.recovery, table_name)
@@ -707,7 +724,7 @@ pub fn start_ingestion_pipeline(
     registered?;
     // Register before activating: on a registration failure nothing was
     // started, and on an activation failure the registrations are undone.
-    if let Err(error) = probe_and_start(&source, &metadata) {
+    if let Err(error) = probe_and_start(&source, &metadata, probe) {
         stop_unregistered_source(&source);
         unregister_started_table(ctx, repl_state, table_name);
         return Err(error);
