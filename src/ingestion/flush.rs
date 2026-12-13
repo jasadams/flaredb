@@ -306,28 +306,35 @@ fn merged_sort_key(batches: &[RecordBatch], column_index: usize) -> Result<Array
         .map(|batch| batch.column(column_index).as_ref())
         .collect();
     if let Some(values) = shared_dictionary_values(&arrays) {
-        let keys: Vec<&dyn Array> = arrays
-            .iter()
-            .map(|array| {
-                array
-                    .as_any()
-                    .downcast_ref::<DictionaryArray<Int32Type>>()
-                    .expect("shared_dictionary_values checked the type")
-                    .keys() as &dyn Array
-            })
-            .collect();
-        let keys = datafusion::arrow::compute::concat(&keys)
+        let keys = datafusion::arrow::compute::concat(&dictionary_key_arrays(&arrays))
             .context("failed to merge the dictionary sort keys")?;
-        let keys = keys
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .context("dictionary sort keys are not Int32")?
-            .clone();
-        return Ok(Arc::new(DictionaryArray::<Int32Type>::try_new(
-            keys, values,
-        )?));
+        return dictionary_from_keys(&keys, values);
     }
     datafusion::arrow::compute::concat(&arrays).context("failed to merge the sort key")
+}
+
+/// The i32 key arrays of Int32-keyed dictionary columns that share their values.
+fn dictionary_key_arrays<'a>(arrays: &[&'a dyn Array]) -> Vec<&'a dyn Array> {
+    arrays
+        .iter()
+        .map(|array| {
+            array
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int32Type>>()
+                .expect("shared_dictionary_values checked the type")
+                .keys() as &dyn Array
+        })
+        .collect()
+}
+
+/// Rebuild a dictionary array from interleaved/merged keys and its values.
+fn dictionary_from_keys(keys: &ArrayRef, values: ArrayRef) -> Result<ArrayRef> {
+    let keys = keys
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .context("dictionary keys are not Int32")?
+        .clone();
+    Ok(Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values)?) as ArrayRef)
 }
 
 /// The shared dictionary values of `arrays`, or `None` when the arrays are not
@@ -373,26 +380,10 @@ fn sorted_chunk(
                 .map(|batch| batch.column(index).as_ref())
                 .collect();
             if let Some(values) = shared_dictionary_values(&arrays) {
-                let keys: Vec<&dyn Array> = arrays
-                    .iter()
-                    .map(|array| {
-                        array
-                            .as_any()
-                            .downcast_ref::<DictionaryArray<Int32Type>>()
-                            .expect("shared_dictionary_values checked the type")
-                            .keys() as &dyn Array
-                    })
-                    .collect();
-                let keys = datafusion::arrow::compute::interleave(&keys, pairs)
-                    .context("failed to interleave the dictionary sort keys")?;
-                let keys = keys
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .context("interleaved dictionary keys are not Int32")?
-                    .clone();
-                return Ok(
-                    Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values)?) as ArrayRef,
-                );
+                let keys =
+                    datafusion::arrow::compute::interleave(&dictionary_key_arrays(&arrays), pairs)
+                        .context("failed to interleave the dictionary sort keys")?;
+                return dictionary_from_keys(&keys, values);
             }
             datafusion::arrow::compute::interleave(&arrays, pairs)
                 .context("failed to interleave a sorted seal column")
@@ -418,23 +409,41 @@ fn sorted_table_batches(batches: &[RecordBatch], column: &str) -> Result<Vec<Rec
     let indices = datafusion::arrow::compute::sort_to_indices(&key, None, None)
         .context("failed to compute sort indices")?;
     drop(key);
-    // Sorted global row -> (batch, row) in the original batches.
-    let mut locations = Vec::with_capacity(indices.len());
-    for (batch_index, batch) in batches.iter().enumerate() {
-        for row in 0..batch.num_rows() {
-            locations.push((batch_index, row));
-        }
+    // One prefix offset per batch, not one location per row: each chunk maps
+    // its own sorted global indices to (batch, row) as it is built.
+    let mut offsets = Vec::with_capacity(batches.len() + 1);
+    offsets.push(0);
+    for batch in batches {
+        let end = offsets
+            .last()
+            .copied()
+            .context("batch prefix offsets are empty")?
+            + batch.num_rows();
+        offsets.push(end);
     }
     let mut sorted = Vec::with_capacity(indices.len().div_ceil(SORT_CHUNK_ROWS));
     for start in (0..indices.len()).step_by(SORT_CHUNK_ROWS) {
-        let len = SORT_CHUNK_ROWS.min(indices.len() - start);
-        let pairs: Vec<(usize, usize)> = indices.values()[start..start + len]
-            .iter()
-            .map(|global| locations[*global as usize])
-            .collect();
+        let end = (start + SORT_CHUNK_ROWS).min(indices.len());
+        let pairs = chunk_pairs(&offsets, &indices.values()[start..end]);
         sorted.push(sorted_chunk(&schema, batches, &pairs)?);
     }
     Ok(sorted)
+}
+
+/// Map one chunk's sorted global row indices to (batch, row) using the batch
+/// prefix offsets, so the mapping is bounded by the chunk, not the segment.
+fn chunk_pairs(offsets: &[usize], indices: &[u32]) -> Vec<(usize, usize)> {
+    indices
+        .iter()
+        .map(|global| {
+            let global = *global as usize;
+            let batch = offsets
+                .partition_point(|end| *end <= global)
+                .checked_sub(1)
+                .expect("offsets start at zero");
+            (batch, global - offsets[batch])
+        })
+        .collect()
 }
 
 /// Whether the column is non-decreasing across and within these batches, with
@@ -475,6 +484,10 @@ fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool
     Ok(true)
 }
 
+/// Build range indexes from in-memory record batches (no file read).
+///
+/// Used by the seal and by the background indexer, whose Parquet is streamed
+/// from object storage into memory rather than copied to local disk.
 pub fn build_range_indexes_from_batches(
     all_batches: &[RecordBatch],
     segment_dir: &std::path::Path,
@@ -752,6 +765,17 @@ mod tests {
             ],
         )
         .expect("test batch")
+    }
+
+    #[test]
+    fn a_chunk_maps_global_rows_with_one_prefix_offset_per_batch() {
+        // Three batches of 2, 3 and 1 rows: offsets are O(batches), not O(rows).
+        let offsets = [0, 2, 5, 6];
+        assert_eq!(
+            chunk_pairs(&offsets, &[0, 1, 2, 3, 4, 5]),
+            vec![(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (2, 0)]
+        );
+        assert_eq!(offsets.len(), 4);
     }
 
     #[test]

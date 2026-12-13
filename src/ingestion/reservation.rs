@@ -11,10 +11,10 @@
 //! memory pool that queries and the decoded-column cache use. Every partition
 //! context shares the reservation slot, so dropping the source returns it only
 //! after the last running task context drops. There is no per-batch accounting:
-//! a table either fits and runs inside its reservation or does not start. Segments kept alive by readers' snapshots after a seal, the
-//! aggregation snapshot caches, and the star-tree/inverted/range sidecar
-//! builders' working memory and the plain-text copy built for them are not part
-//! of the figure.
+//! a table either fits and runs inside its reservation or does not start.
+//! Segments kept alive by readers' snapshots after a seal, the aggregation
+//! snapshot caches, and the star-tree/inverted/range sidecar builders' working
+//! memory and the plain-text copy built for them are not part of the figure.
 
 use std::fmt;
 use std::sync::Arc;
