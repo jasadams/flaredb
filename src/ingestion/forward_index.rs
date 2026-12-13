@@ -34,7 +34,8 @@ const NULL_ID: i32 = -1;
 /// Allocator bytes for one shared string value: the `Arc` header, the bytes and
 /// terminator, rounded up to the allocator's 16-byte granularity.
 const fn string_allocation_bytes(len: usize) -> usize {
-    let raw = std::mem::size_of::<usize>() * 2 + len + 1;
+    // Arc header, bytes and terminator, allocator metadata, rounded to 16 B.
+    let raw = std::mem::size_of::<usize>() * 2 + len + 1 + 16;
     raw.div_ceil(16) * 16
 }
 

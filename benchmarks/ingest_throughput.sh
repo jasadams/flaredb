@@ -139,6 +139,8 @@ import re, sys
 seals = []
 capture = []
 after = []
+commit = []
+sidecars = []
 for line in open(sys.argv[1], errors="replace"):
     if "flushing segment" in line:
         rows = re.search(r"rows=(\d+)", line)
@@ -153,9 +155,19 @@ for line in open(sys.argv[1], errors="replace"):
         value = re.search(r"rss_after_seal_kib=(\d+)", line)
         if value:
             after.append(int(value.group(1)))
+    if "seal memory after the Iceberg commit" in line:
+        value = re.search(r"rss_after_commit_kib=(\d+)", line)
+        if value:
+            commit.append(int(value.group(1)))
+    if "seal memory after the sidecars" in line:
+        value = re.search(r"rss_after_sidecars_kib=(\d+)", line)
+        if value:
+            sidecars.append(int(value.group(1)))
 print(f"segments={len(seals)} "
       f"segment_rows={[rows for rows, _ in seals]} "
       f"segment_mib={[mib for _, mib in seals]}")
 print(f"seal_rss_after_capture_mib={[kib // 1024 for kib in capture]} "
+      f"seal_rss_after_commit_mib={[kib // 1024 for kib in commit]} "
+      f"seal_rss_after_sidecars_mib={[kib // 1024 for kib in sidecars]} "
       f"seal_rss_after_write_mib={[kib // 1024 for kib in after]}")
 PY

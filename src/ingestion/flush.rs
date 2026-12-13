@@ -27,6 +27,27 @@ use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 
+/// Process RSS in KiB for seal diagnostics.
+fn process_rss_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        return status.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")
+                .and_then(|rest| rest.trim().split_whitespace().next())
+                .and_then(|kib| kib.parse().ok())
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+    }
+}
+
 /// The sidecar indexes a seal builds from the in-memory batch.
 ///
 /// Bloom filters, the sort column and no-dictionary columns are Parquet write
@@ -144,6 +165,11 @@ pub async fn seal_segment(
         .await
         .with_context(|| format!("Iceberg commit failed for segment '{segment_id}'"))?;
 
+    tracing::info!(
+        rss_after_commit_kib = process_rss_kib(),
+        table = table_name,
+        "seal memory after the Iceberg commit"
+    );
     let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
     std::fs::create_dir_all(&segment_dir).with_context(|| {
         format!(
@@ -152,6 +178,11 @@ pub async fn seal_segment(
         )
     })?;
     let built = build_sidecars(converted, indexes, segment_dir.clone()).await?;
+    tracing::info!(
+        rss_after_sidecars_kib = process_rss_kib(),
+        table = table_name,
+        "seal memory after the sidecars"
+    );
     // The record names the committed file the indexes were built over, so a
     // restart can tell they still describe it. A segment with no index has
     // nothing to record.
