@@ -93,6 +93,7 @@ impl TransactionAction for FastAppendAction {
             self.commit_uuid.unwrap_or_else(Uuid::now_v7),
             self.snapshot_properties.clone(),
             self.dedupe_added_files(),
+            vec![],
         );
 
         // validate added files
@@ -104,16 +105,30 @@ impl TransactionAction for FastAppendAction {
         }
 
         snapshot_producer
-            .commit(FastAppendOperation, DefaultManifestProcess)
+            .commit(
+                FastAppendOperation::new(Operation::Append),
+                DefaultManifestProcess,
+            )
             .await
     }
 }
 
-struct FastAppendOperation;
+/// The append-like snapshot operation shared by fast append and row delta: both
+/// carry every live manifest of the parent snapshot forward, and both record the
+/// operation the action names (append or overwrite).
+pub(crate) struct FastAppendOperation {
+    operation: Operation,
+}
+
+impl FastAppendOperation {
+    pub(crate) const fn new(operation: Operation) -> Self {
+        Self { operation }
+    }
+}
 
 impl SnapshotProduceOperation for FastAppendOperation {
     fn operation(&self) -> Operation {
-        Operation::Append
+        self.operation.clone()
     }
 
     async fn delete_entries(

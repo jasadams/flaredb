@@ -73,6 +73,13 @@ pub(crate) trait SnapshotProduceOperation: Send + Sync {
         snapshot_produce: &SnapshotProducer,
     ) -> impl Future<Output = Result<Vec<ManifestEntry>>> + Send;
 
+    /// Whether this operation replaces the whole table and should reset the
+    /// running totals in the snapshot summary. Additive operations (fast append
+    /// and row delta) keep the previous totals.
+    fn is_truncate_full_table(&self) -> bool {
+        false
+    }
+
     /// Returns existing manifest files that should be included in the new snapshot.
     ///
     /// This method determines which manifest files from the current snapshot should be
@@ -113,6 +120,7 @@ pub(crate) struct SnapshotProducer<'a> {
     commit_uuid: Uuid,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
+    added_delete_files: Vec<DataFile>,
     // A counter used to generate unique manifest file names.
     // It starts from 0 and increments for each new manifest file.
     // Note: This counter is limited to the range of (0..u64::MAX).
@@ -125,6 +133,7 @@ impl<'a> SnapshotProducer<'a> {
         commit_uuid: Uuid,
         snapshot_properties: HashMap<String, String>,
         added_data_files: Vec<DataFile>,
+        added_delete_files: Vec<DataFile>,
     ) -> Self {
         Self {
             table,
@@ -132,6 +141,7 @@ impl<'a> SnapshotProducer<'a> {
             commit_uuid,
             snapshot_properties,
             added_data_files,
+            added_delete_files,
             manifest_counter: (0..),
         }
     }
@@ -141,23 +151,40 @@ impl<'a> SnapshotProducer<'a> {
             if data_file.content_type() != crate::spec::DataContentType::Data {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
-                    "Only data content type is allowed for fast append",
+                    "Only data content type is allowed for a data file",
                 ));
             }
-            // Check if the data file partition spec id matches the table default partition spec id.
-            if self.table.metadata().default_partition_spec_id() != data_file.partition_spec_id {
+            self.validate_partition(data_file)?;
+        }
+        for delete_file in &self.added_delete_files {
+            if !matches!(
+                delete_file.content_type(),
+                crate::spec::DataContentType::PositionDeletes
+                    | crate::spec::DataContentType::EqualityDeletes
+            ) {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
-                    "Data file partition spec id does not match table default partition spec id",
+                    "Only position or equality delete content is allowed for a delete file",
                 ));
             }
-            Self::validate_partition_value(
-                data_file.partition(),
-                self.table.metadata().default_partition_type(),
-            )?;
+            self.validate_partition(delete_file)?;
         }
 
         Ok(())
+    }
+
+    /// Check the file's partition spec id and value against the table default.
+    fn validate_partition(&self, file: &DataFile) -> Result<()> {
+        if self.table.metadata().default_partition_spec_id() != file.partition_spec_id {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "File partition spec id does not match table default partition spec id",
+            ));
+        }
+        Self::validate_partition_value(
+            file.partition(),
+            self.table.metadata().default_partition_type(),
+        )
     }
 
     pub(crate) async fn validate_duplicate_files(&self) -> Result<()> {
@@ -209,6 +236,104 @@ impl<'a> SnapshotProducer<'a> {
             ));
         }
 
+        Ok(())
+    }
+
+    /// Validate a row delta's added data files and delete references in one
+    /// concurrent manifest walk. Only paths in `wanted` (the new data files and
+    /// the delete files' referenced data files) are collected, so memory is
+    /// bounded by the wanted set. The prototype still reads every data manifest
+    /// per commit attempt; ticket 2 requires incremental validation from the base
+    /// snapshot (O(changes), not O(every seal so far)). A delete may reference a
+    /// data file added in the same row delta; that path is treated as live.
+    ///
+    /// Runs inside every commit attempt (including a retry after a conflict), so
+    /// a concurrent rewrite cannot leave a delete pointed at a dead file.
+    pub(crate) async fn validate_row_delta_files(&self) -> Result<()> {
+        let mut referenced = Vec::with_capacity(self.added_delete_files.len());
+        for delete_file in &self.added_delete_files {
+            let Some(path) = delete_file.referenced_data_file() else {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Delete file '{}' does not set referenced_data_file; write one position delete file per data file so the reference can be checked at commit",
+                        delete_file.file_path(),
+                    ),
+                ));
+            };
+            referenced.push(path);
+        }
+        let added: HashSet<&str> = self
+            .added_data_files
+            .iter()
+            .map(|file| file.file_path.as_str())
+            .collect();
+        let wanted: HashSet<&str> = added
+            .iter()
+            .copied()
+            .chain(referenced.iter().map(String::as_str))
+            .collect();
+
+        let mut live = HashSet::new();
+        if let Some(current_snapshot) = self.table.metadata().current_snapshot() {
+            let runtime = self.table.runtime();
+            let manifest_list = self
+                .table
+                .manifest_list_reader(current_snapshot)
+                .load()
+                .await?;
+            let wanted_ref = &wanted;
+            live = manifest_list
+                .consume_entries()
+                .into_iter()
+                .filter(|entry| entry.content == ManifestContentType::Data)
+                .map(|entry| {
+                    let reader = self.table.manifest_reader();
+                    runtime.io().spawn(async move { reader.read(&entry).await })
+                })
+                .collect::<FuturesUnordered<_>>()
+                .try_fold(HashSet::new(), |mut acc, manifest| async move {
+                    acc.extend(
+                        manifest?
+                            .entries()
+                            .iter()
+                            .filter(|entry| {
+                                wanted_ref.contains(entry.file_path())
+                                    && entry.is_alive()
+                                    && entry.data_file().content_type()
+                                        == crate::spec::DataContentType::Data
+                            })
+                            .map(|entry| entry.file_path().to_owned()),
+                    );
+                    Ok(acc)
+                })
+                .await?;
+        }
+
+        let duplicated: Vec<&str> = added
+            .iter()
+            .copied()
+            .filter(|path| live.contains(*path))
+            .collect();
+        if !duplicated.is_empty() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Cannot add files that are already referenced by table, files: {}",
+                    duplicated.join(", ")
+                ),
+            ));
+        }
+        for path in &referenced {
+            if !live.contains(path) && !added.contains(path.as_str()) {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Delete file references data file '{path}', which is not live in the current snapshot"
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -306,19 +431,23 @@ impl<'a> SnapshotProducer<'a> {
         Ok(())
     }
 
-    // Write manifest file for added data files and return the ManifestFile for ManifestList.
-    async fn write_added_manifest(&mut self) -> Result<ManifestFile> {
-        let added_data_files = std::mem::take(&mut self.added_data_files);
-        if added_data_files.is_empty() {
+    // Write manifest file for added files of one content type and return the
+    // ManifestFile for the manifest list.
+    async fn write_added_manifest(
+        &mut self,
+        content: ManifestContentType,
+        added_files: Vec<DataFile>,
+    ) -> Result<ManifestFile> {
+        if added_files.is_empty() {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
-                "No added data files found when write an added manifest file",
+                "No added files found when write an added manifest file",
             ));
         }
 
         let snapshot_id = self.snapshot_id;
         let format_version = self.table.metadata().format_version();
-        let manifest_entries = added_data_files.into_iter().map(|data_file| {
+        let manifest_entries = added_files.into_iter().map(|data_file| {
             let builder = ManifestEntry::builder()
                 .status(crate::spec::ManifestStatus::Added)
                 .data_file(data_file);
@@ -330,7 +459,7 @@ impl<'a> SnapshotProducer<'a> {
                 builder.build()
             }
         });
-        let mut writer = self.new_manifest_writer(ManifestContentType::Data)?;
+        let mut writer = self.new_manifest_writer(content)?;
         for entry in manifest_entries {
             writer.add_entry(entry)?;
         }
@@ -349,7 +478,10 @@ impl<'a> SnapshotProducer<'a> {
         // TODO: Allowing snapshot property setup with no added data files is a workaround.
         // We should clean it up after all necessary actions are supported.
         // For details, please refer to https://github.com/apache/iceberg-rust/issues/1548
-        if self.added_data_files.is_empty() && self.snapshot_properties.is_empty() {
+        if self.added_data_files.is_empty()
+            && self.added_delete_files.is_empty()
+            && self.snapshot_properties.is_empty()
+        {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
                 "No added data files or added snapshot properties found when write a manifest file",
@@ -359,9 +491,21 @@ impl<'a> SnapshotProducer<'a> {
         let existing_manifests = snapshot_produce_operation.existing_manifest(self).await?;
         let mut manifest_files = existing_manifests;
 
-        // Process added entries.
-        if !self.added_data_files.is_empty() {
-            let added_manifest = self.write_added_manifest().await?;
+        // Process added entries. Data and delete files go in separate manifests:
+        // Iceberg requires every manifest to hold a single content type, and its
+        // manifest list reader uses the manifest content to plan delete files.
+        let added_data_files = std::mem::take(&mut self.added_data_files);
+        if !added_data_files.is_empty() {
+            let added_manifest = self
+                .write_added_manifest(ManifestContentType::Data, added_data_files)
+                .await?;
+            manifest_files.push(added_manifest);
+        }
+        let added_delete_files = std::mem::take(&mut self.added_delete_files);
+        if !added_delete_files.is_empty() {
+            let added_manifest = self
+                .write_added_manifest(ManifestContentType::Deletes, added_delete_files)
+                .await?;
             manifest_files.push(added_manifest);
         }
 
@@ -402,6 +546,13 @@ impl<'a> SnapshotProducer<'a> {
                 table_metadata.default_partition_spec().clone(),
             );
         }
+        for delete_file in &self.added_delete_files {
+            summary_collector.add_file(
+                delete_file,
+                table_metadata.current_schema().clone(),
+                table_metadata.default_partition_spec().clone(),
+            );
+        }
 
         let previous_snapshot = table_metadata.current_snapshot();
 
@@ -421,7 +572,7 @@ impl<'a> SnapshotProducer<'a> {
         update_snapshot_summaries(
             summary,
             previous_snapshot.map(|s| s.summary()),
-            snapshot_produce_operation.operation() == Operation::Overwrite,
+            snapshot_produce_operation.is_truncate_full_table(),
         )
     }
 
