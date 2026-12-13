@@ -192,7 +192,7 @@ async fn main() -> Result<()> {
 
     repl_state.ingestion_memory_pool = Some(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>);
     tracing::info!(
-        "Ingestion memory is reserved per table from the shared pool (partitions x (2 x max_segment_bytes + native queue) for the segment and its table-schema capture during a seal); the upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar builders' working memory are unaccounted"
+        "Ingestion memory is reserved per table from the shared pool (partitions x (2 x max_segment_bytes + native queue) for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); the upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar builders' working memory and the plain-text copy built for them are unaccounted"
     );
 
     if column_cache_bytes > 0 {

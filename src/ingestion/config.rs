@@ -69,34 +69,36 @@ pub struct IngestionConfig {
 /// not a number.
 pub fn validate_environment() -> Result<()> {
     validate_environment_values(
-        std::env::var("FLAREDB_MAX_ROWS_PER_SEGMENT").ok(),
-        std::env::var("FLAREDB_MAX_SEGMENT_BYTES").ok(),
+        std::env::var("FLAREDB_MAX_ROWS_PER_SEGMENT")
+            .ok()
+            .as_deref(),
+        std::env::var("FLAREDB_MAX_SEGMENT_BYTES").ok().as_deref(),
     )
 }
 
 /// Pure form of [`validate_environment`], so tests need not mutate the
 /// process-global environment.
-fn validate_environment_values(rows: Option<String>, bytes: Option<String>) -> Result<()> {
+fn validate_environment_values(rows: Option<&str>, bytes: Option<&str>) -> Result<()> {
     let config = IngestionConfig::new(
         "localhost:9092".to_owned(),
         "validation".to_owned(),
         "validation".to_owned(),
         "validation".to_owned(),
     )
-    .apply_overrides(None, None, None, rows.clone(), bytes.clone())?;
-    if config.validate().is_err() {
-        if let Some(value) = bytes {
-            anyhow::bail!(
-                "FLAREDB_MAX_SEGMENT_BYTES={value} is outside the allowed bounds (at least 1,048,576 bytes)"
-            );
-        }
-        if let Some(value) = rows {
-            anyhow::bail!(
-                "FLAREDB_MAX_ROWS_PER_SEGMENT={value} is outside the allowed bounds (1,000..10,000,000)"
-            );
-        }
-    }
-    Ok(())
+    .apply_overrides(
+        None,
+        None,
+        None,
+        rows.map(str::to_owned),
+        bytes.map(str::to_owned),
+    )?;
+    config.validate().with_context(|| {
+        format!(
+            "invalid ingestion environment overrides (FLAREDB_MAX_ROWS_PER_SEGMENT={}, FLAREDB_MAX_SEGMENT_BYTES={})",
+            rows.unwrap_or("unset"),
+            bytes.unwrap_or("unset"),
+        )
+    })
 }
 
 impl IngestionConfig {
@@ -666,16 +668,24 @@ mod tests {
     #[test]
     fn invalid_ingestion_environment_values_fail_validation() {
         assert!(validate_environment_values(None, None).is_ok());
-        assert!(validate_environment_values(Some("500000".to_owned()), None).is_ok());
-        assert!(validate_environment_values(None, Some("134217728".to_owned())).is_ok());
-        let rows = validate_environment_values(Some("bad".to_owned()), None)
+        assert!(validate_environment_values(Some("500000"), None).is_ok());
+        assert!(validate_environment_values(None, Some("134217728")).is_ok());
+        let rows = validate_environment_values(Some("bad"), None)
             .unwrap_err()
             .to_string();
         assert!(rows.contains("FLAREDB_MAX_ROWS_PER_SEGMENT"), "{rows}");
-        let bytes = validate_environment_values(None, Some("bad".to_owned()))
+        let bytes = validate_environment_values(None, Some("bad"))
             .unwrap_err()
             .to_string();
         assert!(bytes.contains("FLAREDB_MAX_SEGMENT_BYTES"), "{bytes}");
+        // Both are set and valid, but rows is below its minimum: the error must
+        // name both variables and the actual failing bound.
+        let rows = validate_environment_values(Some("999"), Some("1048576"))
+            .map_err(|error| format!("{error:#}"))
+            .unwrap_err();
+        assert!(rows.contains("FLAREDB_MAX_ROWS_PER_SEGMENT=999"), "{rows}");
+        assert!(rows.contains("FLAREDB_MAX_SEGMENT_BYTES=1048576"), "{rows}");
+        assert!(rows.contains("below minimum (1,000)"), "{rows}");
     }
 
     #[test]

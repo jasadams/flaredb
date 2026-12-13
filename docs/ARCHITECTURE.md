@@ -334,13 +334,14 @@ primary-key columns, optional comparison column). It is merge-on-write:
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes + 256 KiB native receive queue)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata
-  watcher adds a partition. The `2 ×` covers the frozen segment being written and its
-  successor filling at the same time during a seal. A table that does not fit does not start; stopping or dropping it releases
-  the reservation. There is no per-batch accounting. The upsert primary-key index and validity
-  bitmaps, segments kept alive by readers' snapshots after a seal, the aggregation snapshot
-  caches, and the star-tree/inverted/range sidecar builders' own working memory are not part of
-  this reservation (a later ticket moves the key map to a disk-backed store with its own
-  budget; sidecar accounting is being raised separately). `memory_budget.rs`, `memory_config*` and the RSS monitor are
+  watcher adds a partition. The dispatcher seals inline, so no successor fills during a seal;
+  the `2 ×` covers the segment being sealed and its dictionary-encoded capture (plus the sorted
+  chunks taken from it when the sort column is unordered). A table that does not fit does not
+  start; stopping or dropping it releases the reservation. There is no per-batch accounting.
+  The upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots
+  after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar
+  builders' own working memory and the plain-text copy built for them are not part of this
+  reservation (a later ticket moves the key map to a disk-backed store with its own budget). `memory_budget.rs`, `memory_config*` and the RSS monitor are
   no longer called by ingestion or by the query path; they remain on disk only until FLA-245 deletes them.
 
 ## 11. HTTP and Flight APIs

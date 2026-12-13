@@ -587,8 +587,10 @@ fn stop_unregistered_source(source: &crate::table_source::LiveSource) {
         task.request_shutdown();
     }
     // The caller drops the source on return, which returns its reservation; its
-    // tasks were told to stop and are retired by the dispatcher. Unactivated
-    // partitions hold no rows.
+    // tasks were told to stop and are retired by the dispatcher. This path is
+    // reachable only right after registration fails while the health registry
+    // lock is held, so no rows or queries can reach these unactivated
+    // partitions.
 }
 
 /// Start the pipeline of one ingestion table: one mutable segment and task per

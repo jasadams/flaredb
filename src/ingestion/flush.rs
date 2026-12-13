@@ -125,8 +125,7 @@ pub async fn seal_segment(
     if let Some(column) = write_config.sorted_column
         && !batches_are_sorted(&batches, column)?
     {
-        prepared = Some(sorted_table_batches(&schema, &batches, column)?);
-        drop(std::mem::take(&mut batches));
+        prepared = Some(sorted_table_batches(std::mem::take(&mut batches), column)?);
     }
 
     let commit = SegmentCommit {
@@ -148,18 +147,19 @@ pub async fn seal_segment(
     // Only a table with sidecar indexes needs the table-schema copy. Convert an
     // ordered capture here, one batch at a time; an unordered one already has
     // its sorted table-schema chunks.
-    let converted = if !has_sidecars {
-        Vec::new()
-    } else if let Some(prepared) = prepared {
-        prepared
-    } else {
-        let mut converted = Vec::with_capacity(batches.len());
-        for batch in batches {
+    let converted = if has_sidecars {
+        // Only sidecars need plain strings. Convert one batch at a time and drop
+        // each dictionary batch as its copy is built.
+        let source = prepared.unwrap_or(batches);
+        let mut converted = Vec::with_capacity(source.len());
+        for batch in source {
             converted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
                 &batch, &schema,
             )?);
         }
         converted
+    } else {
+        Vec::new()
     };
     let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
     std::fs::create_dir_all(&segment_dir).with_context(|| {
@@ -294,23 +294,17 @@ async fn build_sidecars(
     .context("sidecar index build task panicked")?
 }
 
-/// Sort dictionary-encoded batches by `column` and return table-schema chunks.
-///
-/// Only the sort key is merged, the dictionary rows are taken one output chunk
-/// at a time, and each chunk is converted to plain strings as it is produced, so
-/// merged/sorted/converted full copies never coexist.
-fn sorted_table_batches(
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-    column: &str,
-) -> Result<Vec<RecordBatch>> {
-    use datafusion::arrow::array::UInt32Array;
+/// Sort dictionary-encoded batches by `column` and return sorted dictionary
+/// chunks. The writer casts each chunk as it writes it; only sidecars need a
+/// plain-text copy, which the caller builds one chunk at a time.
+fn sorted_table_batches(batches: Vec<RecordBatch>, column: &str) -> Result<Vec<RecordBatch>> {
     if batches.is_empty() {
         return Ok(Vec::new());
     }
     let dict_schema = batches[0].schema();
-    let merged = concat_batches(&dict_schema, batches)
+    let merged = concat_batches(&dict_schema, &batches)
         .context("failed to concatenate dictionary batches for sorting")?;
+    drop(batches);
     let index = merged
         .schema()
         .index_of(column)
@@ -321,7 +315,7 @@ fn sorted_table_batches(
     let mut start = 0;
     while start < indices.len() {
         let len = SORT_CHUNK_ROWS.min(indices.len() - start);
-        let chunk = UInt32Array::from(indices.values().slice(start, len).to_vec());
+        let chunk = indices.slice(start, len);
         let columns = merged
             .columns()
             .iter()
@@ -330,46 +324,69 @@ fn sorted_table_batches(
                     .context("failed to sort a dictionary batch")
             })
             .collect::<Result<Vec<_>>>()?;
-        let sorted_dict =
-            RecordBatch::try_new(Arc::clone(&dict_schema), columns).context("sorted batch")?;
-        sorted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
-            &sorted_dict,
-            schema,
-        )?);
+        sorted.push(
+            RecordBatch::try_new(Arc::clone(&dict_schema), columns)
+                .context("sorted dictionary batch")?,
+        );
         start += len;
     }
+    drop(merged);
     Ok(sorted)
 }
 
 /// Whether the column is non-decreasing across and within these batches, with
 /// nulls ordered first (the same order the Parquet sorting metadata describes).
 fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool> {
-    let mut previous: Option<datafusion::common::ScalarValue> = None;
+    use datafusion::arrow::compute::SortOptions;
+    let mut previous_last = None;
     for batch in batches {
         let index = batch
             .schema()
             .index_of(column_name)
             .with_context(|| format!("sorted column '{column_name}' not found"))?;
         let column = batch.column(index);
-        for row in 0..column.len() {
-            let value = datafusion::common::ScalarValue::try_from_array(column, row)
-                .with_context(|| format!("read sorted column '{column_name}' row {row}"))?;
-            if let Some(previous) = &previous {
-                let ordered = match (previous.is_null(), value.is_null()) {
-                    (true, _) => true,
-                    (false, true) => false,
-                    (false, false) => previous <= &value,
-                };
-                if !ordered {
+        if let Some(last) = previous_last.as_ref() {
+            let first = datafusion::common::ScalarValue::try_from_array(column, 0)?;
+            if !scalar_le(last, &first) {
+                return Ok(false);
+            }
+        }
+        if column.len() > 1 {
+            let comparator = arrow_ord::ord::make_comparator(
+                column.as_ref(),
+                column.as_ref(),
+                SortOptions::default(),
+            )
+            .context("compare sorted column neighbours")?;
+            for row in 1..column.len() {
+                if comparator(row - 1, row) == std::cmp::Ordering::Greater {
                     return Ok(false);
                 }
             }
-            previous = Some(value);
+        }
+        if !column.is_empty() {
+            previous_last = Some(datafusion::common::ScalarValue::try_from_array(
+                column,
+                column.len() - 1,
+            )?);
         }
     }
     Ok(true)
 }
 
+/// Nulls sort first: a null never follows a value, and two nulls are ordered.
+fn scalar_le(
+    left: &datafusion::common::ScalarValue,
+    right: &datafusion::common::ScalarValue,
+) -> bool {
+    match (left.is_null(), right.is_null()) {
+        (true, _) => true,
+        (false, true) => false,
+        (false, false) => left <= right,
+    }
+}
+
+/// Build range indexes from in-memory record batches (no file read).
 pub fn build_range_indexes_from_batches(
     all_batches: &[RecordBatch],
     segment_dir: &std::path::Path,

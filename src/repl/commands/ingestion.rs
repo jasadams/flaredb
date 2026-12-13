@@ -213,7 +213,10 @@ pub async fn handle_stop(
         // A failed stop still finishes the stop: the rows past the committed
         // offset are discarded (Kafka replays them), the provider's mutable
         // rows are cleared, and only then is the reservation released. The
-        // table can be ingested again.
+        // exception is a poisoned registry lock or a missing provider, where
+        // clearing fails; the release still runs because the dropped source
+        // would release anyway, and the error names both failures. The table
+        // can be ingested again.
         let cleared = clear_stopped_table(table_name, repl_state);
         active.source.release_memory();
         return Err(match cleared {

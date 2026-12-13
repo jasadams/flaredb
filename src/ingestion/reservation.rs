@@ -1,16 +1,19 @@
 //! One table's worst-case ingestion memory, reserved from the shared pool.
 //!
 //! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`],
-//! and each partition also holds its fixed native receive queue. During a seal
-//! the segment and its table-schema capture coexist (the capture
-//! is built from the dictionary-encoded segment one batch at a time), so one
-//! partition can hold **two** full segments at once. That bounds a table's
-//! ingestion memory at `partitions × (2 × max_segment_bytes + queue)`, and the
-//! table reserves that figure once, up front, against the same `DataFusion`
+//! and each partition also holds its fixed native receive queue. The dispatcher
+//! seals inline, so no successor fills during a seal: what coexists is the
+//! segment being sealed and its dictionary-encoded capture (plus the sorted
+//! chunks taken from that capture when the sort column is unordered). One
+//! partition can therefore hold **two** full segments at once, which bounds a
+//! table's ingestion memory at `partitions × (2 × max_segment_bytes + queue)`.
+//! The table reserves that figure once, up front, against the same `DataFusion`
 //! memory pool that queries and the decoded-column cache use. There is no
 //! per-batch accounting: a table either fits and runs inside its reservation or
-//! does not start. Segments kept alive by readers' snapshots after a seal, and
-//! the aggregation snapshot caches, are not part of the figure.
+//! does not start. Segments kept alive by readers' snapshots after a seal, the
+//! aggregation snapshot caches, and the star-tree/inverted/range sidecar
+//! builders' working memory and the plain-text copy built for them are not part
+//! of the figure.
 
 use std::fmt;
 use std::sync::Arc;
@@ -39,9 +42,11 @@ pub const fn native_queue_bytes() -> usize {
     NATIVE_QUEUE_KIB * 1024
 }
 
-/// Worst-case bytes one partition of this table holds:
-/// `2 × max_segment_bytes` (the segment and the table-schema capture a seal
-/// builds from it) plus its native receive queue.
+/// Worst-case bytes one partition of this table holds.
+///
+/// That is `2 × max_segment_bytes` (the segment and its dictionary-encoded
+/// capture a seal builds from it, plus the sorted chunks of an unordered sort
+/// column) plus its native receive queue.
 ///
 /// A segment can exceed `max_segment_bytes` by at most the batch that crossed
 /// the threshold, because the check runs after every append; that overshoot is
@@ -115,7 +120,7 @@ impl IngestMemoryReservation {
         self.reservation.try_grow(added).map_err(|error| {
             IngestReservationError {
                 message: format!(
-                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (2 x max_segment_bytes + {} byte native queue for the segment and its table-schema capture during a seal): pool limit {} with {} already reserved: {error}",
+                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (2 x max_segment_bytes + {} byte native queue for the segment and its dictionary capture during a seal): pool limit {} with {} already reserved: {error}",
                     self.table,
                     needed,
                     partitions,

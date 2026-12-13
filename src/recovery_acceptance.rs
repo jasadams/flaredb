@@ -3135,6 +3135,108 @@ async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_f
     startup.shutdown().await;
 }
 
+/// A failed stop still finishes the stop: the watcher panic is returned, the
+/// table's rows/registration are cleared, the reservation is released, and the
+/// table can be ingested again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_stop_clears_the_table_and_releases_its_reservation() {
+    let mut startup = Startup::new("127.0.0.1:1", &["events"]).await;
+    let pool = startup
+        .state
+        .ingestion_memory_pool
+        .as_ref()
+        .unwrap()
+        .clone();
+    let config = table_ingestion_config(&startup, "events");
+    crate::recovery::start_ingestion_pipeline_with_probe(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+        Ok(Some(1)),
+    )
+    .unwrap();
+    let figure = pool.reserved();
+    assert!(figure > 0);
+    // One unsealed row: the failed stop must clear it, not leave it active.
+    {
+        let registry = startup.state.mutable_segments_registry.read().unwrap();
+        let segments = registry.get("events").unwrap().read().unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&startup.schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        segments[0].append(batch, 0).unwrap();
+        assert_eq!(segments[0].num_rows(), 1);
+    }
+    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+        &startup.state.table_provider_registry,
+        "events",
+    )
+    .unwrap();
+    provider.publish_current("events").unwrap();
+    assert_eq!(event_count(&startup.context).await, 1);
+    // The partition is aborted, so stop does not drain the row; a panicked
+    // watcher makes `stop` return an error after the source stopped.
+    let source = Arc::clone(&startup.state.active_ingestions["events"].source);
+    for task in source.tasks() {
+        task.abort();
+    }
+    startup
+        .state
+        .active_ingestions
+        .get_mut("events")
+        .unwrap()
+        .watcher = Some(tokio::spawn(async { panic!("forced watcher failure") }));
+    let error = crate::repl::commands::ingestion::handle_stop(
+        &startup.context,
+        "events",
+        &startup.catalog,
+        &mut startup.state,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("watcher"), "{error}");
+    assert!(!startup.state.active_ingestions.contains_key("events"));
+    assert!(
+        !startup
+            .state
+            .mutable_segments_registry
+            .read()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "the failed stop releases the reservation"
+    );
+    assert_eq!(
+        event_count(&startup.context).await,
+        0,
+        "the failed stop clears the provider's mutable rows"
+    );
+
+    // The table can start again, with a fresh reservation.
+    crate::recovery::start_ingestion_pipeline_with_probe(
+        &startup.context,
+        startup.data.path(),
+        &startup.catalog,
+        &mut startup.state,
+        "events",
+        &config,
+        Ok(Some(1)),
+    )
+    .unwrap();
+    assert!(startup.state.active_ingestions.contains_key("events"));
+    assert_eq!(pool.reserved(), figure);
+    startup.shutdown().await;
+}
+
 /// A schema ingestion cannot buffer is refused before the table reserves
 /// memory or probes its topic; it does not panic the start path or the watcher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

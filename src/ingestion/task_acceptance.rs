@@ -2389,6 +2389,93 @@ async fn a_main_queue_record_taken_for_a_held_partition_is_ingested_once() {
     runtime.shutdown().await.unwrap();
 }
 
+/// FLA-244 round-4 minor 3: a main-queue record that makes the segment due while
+/// the seal lock is busy takes the `Ok(false)` branch and sets the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_queue_record_that_makes_the_segment_due_while_held_sets_the_hold() {
+    use rdkafka::consumer::StreamConsumer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(dir.path())));
+    let runtime = local_runtime(8 * 1024 * 1024);
+    let source = pipeline(
+        &runtime,
+        &catalog,
+        dir.path(),
+        "unused:9092",
+        "held-due",
+        "held-due",
+        &[0],
+        None,
+        false,
+        false,
+    );
+    let mut contexts = std::mem::take(&mut *runtime.pending.lock().unwrap());
+    let max_segment_bytes = 512 * 1024_u64;
+    contexts[0].config.max_segment_bytes = max_segment_bytes;
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", "unused:9092")
+        .set("group.id", "held-due")
+        .create()
+        .unwrap();
+    // A distinct city per row grows the dictionary, so the measure tracks rows.
+    let payload = |offset: i64| {
+        format!(
+            r#"{{"city":"{}-{offset}","country":"US","population":1}}"#,
+            "D".repeat(8 * 1024)
+        )
+    };
+
+    // Fill to just under the limit, then stop before this segment is due.
+    let mut offset = 0_i64;
+    while contexts[0].mutable_segment().unwrap().estimated_bytes() < max_segment_bytes - 8 * 1024 {
+        IngestionTask::process_record(&contexts[0], payload(offset).as_bytes(), offset).unwrap();
+        offset += 1;
+    }
+    assert!(!IngestionTask::flush_due(&contexts[0]).unwrap());
+    let before = contexts[0].mutable_segment().unwrap().estimated_bytes();
+
+    // The seal lock is busy (a `.load` or a sibling partition's seal) and the
+    // partition is not held yet. One taken main-queue record makes it due.
+    let seal = contexts[0].table_provider.seal_lock().lock_owned().await;
+    let mut stopped = vec![false];
+    let delivered = payload(offset);
+    super::IngestionTask::process_main_record(
+        &contexts,
+        0,
+        &consumer,
+        &mut stopped,
+        delivered.as_bytes(),
+        offset,
+    )
+    .await;
+    offset += 1;
+
+    assert!(
+        contexts[0].seal_hold.load(Ordering::Acquire),
+        "a busy seal lock sets the hold when the taken record makes the segment due"
+    );
+    assert_eq!(
+        contexts[0].stats.rows_ingested(),
+        u64::try_from(offset).unwrap(),
+        "the taken record is ingested exactly once"
+    );
+    assert_eq!(
+        contexts[0].mutable_segment().unwrap().num_rows(),
+        usize::try_from(offset).unwrap()
+    );
+    let after = contexts[0].mutable_segment().unwrap().estimated_bytes();
+    assert!(after > before, "the taken record was appended");
+    assert!(
+        after <= max_segment_bytes + 16 * 1024,
+        "the held segment stays within its limit plus one record: {after} > {max_segment_bytes}"
+    );
+    assert!(!stopped[0], "the hold is not a stop");
+    drop(seal);
+    drop(source);
+    runtime.shutdown().await.unwrap();
+}
+
 /// FLA-244 major 3: a held partition whose seal fails stops the table like the
 /// unheld path, instead of retrying every sweep on the shared dispatcher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
