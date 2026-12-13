@@ -16,11 +16,12 @@
 //! `displayable(plan).indent(true)` ([`common::render_plan`]).
 //!
 //! Run-specific text is normalised with the same insta filters the harness
-//! recorder uses ([`common::plan_snapshot_settings`]): a local Parquet data
+//! recorder uses ([`common::plan_snapshot_settings`]): a local Iceberg data
 //! file under the test warehouse
 //! (`{tmp}/data/warehouse/{catalog}/{table}/data/{write-id}-{count}.parquet`)
-//! becomes `<SCAN_FILE>`, because the temp directory and the Iceberg write id
-//! change on every run and machine. Stable text
+//! becomes `<SCAN_FILE>` because the temp directory and write id change on
+//! every run and machine, and an S3/object-store data file keeps its directory
+//! but normalises the fresh write id to `<DATA_FILE>`. Stable text
 //! stays visible: the S3-backed segment path
 //! (`tables/{table}/{segment_id}/data.parquet`) is deterministic and
 //! snapshots verbatim, so a pruning change that scans the wrong segment
@@ -70,7 +71,8 @@ fn snapshot_plan(name: &str, text: &str) {
 }
 
 /// Guard for the baseline's core contract: the snapshot filters must erase
-/// ONLY the run-specific local warehouse path, never an operator name, ordering, or
+/// ONLY the run-specific write id in a data file name, never an operator name,
+/// ordering, or
 /// fetch/segment/aggregate count — a snapshot that lost one of those could
 /// not prove a plan change (FLA-194 done-when: "the snapshots must include
 /// the star-tree / `SegmentQuery` / `TopK` operators by name"). Stable paths
@@ -83,7 +85,8 @@ fn snapshot_plan(name: &str, text: &str) {
 /// around an inline snapshot (FLA-194 round-2 finding 5: no direct
 /// `regex` dev-dependency; round-3 finding 4: the guard cannot drift from
 /// `snap`) — so the inline value IS the filtered plan: the local warehouse
-/// path must be gone, every operator, ordering, and count must survive
+/// path must be gone, an object-store file's write id must be gone while its
+/// table directory stays, every operator, ordering, and count must survive
 /// verbatim, and the stable S3-backed path must keep its segment identity.
 #[test]
 fn snapshot_filters_preserve_operators_and_fetch_values() {
@@ -91,7 +94,7 @@ fn snapshot_filters_preserve_operators_and_fetch_values() {
   SegmentQueryExec: segments=2, group_by=[country], aggregates=1\n\
     SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3\n\
       SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]\n\
-        DataSourceExec: file_groups={2 groups: [[var/folders/tmp/data/warehouse/flaredb/events/data/01M9N5965RPBF2ZM11145EAB4P-00000.parquet], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, \
+        DataSourceExec: file_groups={2 groups: [[var/folders/tmp/data/warehouse/flaredb/events/data/0194e2c8-ff11-4b2d-b60c-098d6fb39aca-00000.parquet], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, \
 projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], \
 sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096";
 

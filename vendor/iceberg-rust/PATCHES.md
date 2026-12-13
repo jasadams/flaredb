@@ -32,6 +32,13 @@ FFI, catalog implementations or distributed execution runtime are introduced.
 - `scan/mod.rs`: additive `to_arrow_with_hooks`. Iceberg owns file planning,
   projection, delete evaluation and schema evolution; the hook only supplies
   cache seams while the stream is read.
+- `table.rs`: additive public `load_manifest_list_cached` and
+  `load_manifest_cached`, which read the same manifests through the table's
+  `ObjectCache` (the cache type stays private). FLA-252 resolves each data
+  file's adding commit from the manifest entry before the scan planner runs;
+  these let that resolution and the subsequent `TableScan` share one manifest
+  read instead of each reading every manifest from `FileIO`. No cache policy,
+  key or parse changes.
 - DataFusion `physical_plan/scan.rs`, `mod.rs`, `lib.rs`: typed
   `IcebergParquetReadHooks` and `IcebergParquetReadHooksFactory` SessionConfig
   extensions route foreign row SQL through the same hooks. The factory uses the
@@ -87,14 +94,13 @@ DataFusion prepared-admission half; `TableScan::read_tasks` and the DataFusion
 `build_table_scan` helper return to their upstream shape. Measured against the
 same upstream commit by diffing each changed file and counting added lines
 outside the first top-level `#[cfg(test)] mod tests` block (the whole new
-`hooks.rs` counts), the production patch is now 356 added lines (222 in the
-changed files plus the 134-line `hooks.rs`), down 148 from 504 before FLA-242.
+`hooks.rs` counts), the production patch is now 381 added lines (247 in the
+changed files plus the 134-line `hooks.rs`), down 123 from 504 before FLA-242.
 
 FLA-243 re-homed query-scoped snapshot pinning out of the fork: `admit_current_table`
 (`datafusion/src/table/mod.rs`) was deleted because FlareDB now pins the loaded
 table itself when it resolves a foreign table for a statement (`IcebergStaticTableProvider`
-at its current snapshot), so the five added lines are gone. The production patch
-is now 351 added lines (217 in the changed files plus the 134-line `hooks.rs`).
+at its current snapshot), so the five added lines are gone.
 
 Strict upstream Clippy on Rust 1.98 fails the unchanged
 `spec/values/literal.rs:806` `chunks_exact_to_as_chunks` lint. The same failure was

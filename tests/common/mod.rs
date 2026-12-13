@@ -81,13 +81,22 @@ use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 const LOCAL_SCAN_PATH_FILTER: &str = r"[^\s\[\],]*/warehouse/[^\s\[\],]*\.parquet";
 const SCAN_FILE_PLACEHOLDER: &str = "<SCAN_FILE>";
 
-/// The insta settings every plan snapshot runs under — the single local-data
-/// path filter. Both the harness recorder and `tests/plan_baseline.rs`'s named
-/// snapshots use this one builder, so a filter change cannot make one of them
-/// normalise differently.
+/// The write id in an Iceberg data file name
+/// (`…/{warehouse}/{catalog}/{table}/data/{write-id}-{count}.parquet`), which
+/// every write makes fresh. Outside a local test path (already replaced above)
+/// only that id and the writer's counter become a placeholder, so the table
+/// directory a plan scans stays visible in the snapshot.
+const DATA_FILE_NAME_FILTER: &str = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}-[0-9]{5,}\.parquet";
+const DATA_FILE_PLACEHOLDER: &str = "<DATA_FILE>.parquet";
+
+/// The insta settings every plan snapshot runs under — the local warehouse path
+/// and data-file write-id filters. Both the harness recorder and
+/// `tests/plan_baseline.rs`'s named snapshots use this one builder, so a filter
+/// change cannot make one of them normalise differently.
 pub fn plan_snapshot_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(LOCAL_SCAN_PATH_FILTER, SCAN_FILE_PLACEHOLDER);
+    settings.add_filter(DATA_FILE_NAME_FILTER, DATA_FILE_PLACEHOLDER);
     settings
 }
 
@@ -1112,6 +1121,37 @@ pub fn create_test_session_with_bitmaps_and_runtime(
     Arc<rust_olap::index_cache::InvertedIndexCache>,
     rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
 ) {
+    create_test_session_with_metadata_cache(
+        catalog,
+        data_dir,
+        range_cache,
+        mutable_registry,
+        s3_config,
+        sink,
+        bitmap_registry,
+        runtime_env,
+        // `0` disables storage; callers that need a warm footer cache use this
+        // variant directly.
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    )
+}
+
+/// [`create_test_session_with_bitmaps`] over a caller-supplied footer cache.
+pub fn create_test_session_with_metadata_cache(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    mutable_registry: Option<MutableSegmentsRegistry>,
+    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+    runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
+    metadata_cache: Arc<rust_olap::parquet_metadata_cache::ParquetMetadataCache>,
+) -> (
+    SessionContext,
+    Arc<rust_olap::index_cache::InvertedIndexCache>,
+    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+) {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
@@ -1125,7 +1165,6 @@ pub fn create_test_session_with_bitmaps_and_runtime(
             256 * 1024 * 1024,
         ))
     });
-    let metadata_cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
     let column_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
         256 * 1024 * 1024,
     ));
