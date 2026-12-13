@@ -867,3 +867,290 @@ async fn a_held_partition_whose_seal_fails_stops_the_table() {
     );
     runtime.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// One record larger than the segment limit
+// ---------------------------------------------------------------------------
+
+/// A record bigger than `max_segment_bytes` can never be buffered. The table
+/// stops with the cause named, nothing of that record is stored, and the offset
+/// stays where it was; a restart with a larger limit replays from the committed
+/// offset and ingests every record once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversize_record_stops_the_table_with_the_cause_and_replays_at_a_larger_limit() {
+    let warehouse = Warehouse::new().await;
+    let topic = "oversize";
+    redpanda::create_topic(topic, 1).await;
+    let producer = redpanda::producer();
+    redpanda::send(&producer, topic, 0, &record("before", 1)).await;
+    let large = record(&"L".repeat(1024 * 1024), 2);
+    redpanda::send(&producer, topic, 0, &large).await;
+    let last = redpanda::send(&producer, topic, 0, &record("after", 3)).await;
+    let brokers = redpanda::brokers();
+
+    let runtime_small = runtime(8 * 1024 * 1024);
+    let small = register(
+        &runtime_small,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "oversize",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |config| config.max_segment_bytes = LIMIT,
+    )
+    .await;
+    runtime_small.start_source(&small.config).unwrap();
+    wait_until("the oversize record to stop the table", || {
+        small.stats(0).flush_failed()
+    })
+    .await;
+    let (status, error) = small.health("oversize", 0).expect("health");
+    assert_eq!(status, "record_cannot_fit");
+    let error = error.expect("the cause is reported");
+    assert!(error.contains("record cannot fit"), "{error}");
+    assert!(error.contains("table=oversize"), "{error}");
+    assert!(
+        cities(&small).await.iter().all(|city| city.len() < 100),
+        "nothing of the oversize record is stored"
+    );
+    assert_eq!(
+        small.stats(0).rows_ingested(),
+        1,
+        "only the record before it"
+    );
+    let _ = small.tasks[0].shutdown().await;
+    runtime_small.shutdown().await.unwrap();
+    let committed = warehouse.committed("oversize", 0).await;
+    assert!(
+        committed.is_none_or(|offset| offset == 0),
+        "the oversize record's offset is never committed: {committed:?}"
+    );
+    drop(small);
+
+    // A restart with a larger limit: the table's state is rebuilt from Iceberg,
+    // ingestion resumes one past the commit and takes every record once.
+    let runtime_large = runtime(16 * 1024 * 1024);
+    let resumed = register(
+        &runtime_large,
+        &warehouse,
+        brokers,
+        &Spec {
+            table: "oversize",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: committed,
+        },
+        |config| config.max_segment_bytes = 8 * LIMIT,
+    )
+    .await;
+    runtime_large.start_source(&resumed.config).unwrap();
+    wait_until("the replay to reach the last record", || {
+        resumed.stats(0).source_offset() == last
+    })
+    .await;
+    resumed.tasks[0].shutdown().await.unwrap();
+    runtime_large.shutdown().await.unwrap();
+    assert_eq!(warehouse.committed("oversize", 0).await, Some(last));
+    assert_eq!(resumed.count().await, 3);
+}
+
+/// A seal's successor takes its age at the seal: a record appended right after a
+/// time-due seal does not make the new segment immediately due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_segments_successor_is_not_immediately_due() {
+    let runtime = runtime(8 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let topic = "successor-age";
+    redpanda::create_topic(topic, 1).await;
+    let age = Duration::from_millis(1500);
+    let source = register(
+        &runtime,
+        &warehouse,
+        redpanda::brokers(),
+        &Spec {
+            table: "aged",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |config| config.max_segment_duration = Some(age),
+    )
+    .await;
+    runtime.start_source(&source.config).unwrap();
+    produce(topic, 0, 0..1).await;
+    wait_until("the first segment to seal on age", || {
+        source.stats(0).durable_offset() == 0
+    })
+    .await;
+    let sealed_at = tokio::time::Instant::now();
+
+    // A record arrives right after the seal.
+    produce(topic, 0, 1..2).await;
+    wait_until("the second record", || source.stats(0).rows_ingested() == 2).await;
+    // Well inside the new segment's own age: it is not sealed yet.
+    assert!(
+        sealed_at.elapsed() < age / 2,
+        "the machine was too slow for the check"
+    );
+    assert_eq!(
+        warehouse.committed("aged", 0).await,
+        Some(0),
+        "a fresh successor must not inherit the sealed segment's age"
+    );
+    // It does seal once its own age passes.
+    wait_until("the successor to seal on its own age", || {
+        source.stats(0).durable_offset() == 1
+    })
+    .await;
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Continuous ingest inside the pool, while queries reserve from it
+// ---------------------------------------------------------------------------
+
+/// FLA-244: continuous ingest from one size-exact shared pool while reserving
+/// queries run. The segment stays inside its share, seals on `max_segment_bytes`,
+/// and the reader never fails or goes backwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionConfig;
+
+    const TOTAL: i64 = 200_000;
+    let max_segment_bytes = 1024 * 1024_u64;
+    let warehouse = Warehouse::new().await;
+    let topic = "continuous";
+    redpanda::create_topic(topic, 1).await;
+    let countries = ["US", "GB", "DE", "FR", "IN", "BR", "JP", "CA"];
+    let payloads: Vec<String> = (0..TOTAL)
+        .map(|offset| {
+            format!(
+                r#"{{"city":"{}","country":"{}","population":{offset}}}"#,
+                countries[usize::try_from(offset).unwrap() % countries.len()],
+                countries[usize::try_from(offset / 2).unwrap() % countries.len()]
+            )
+        })
+        .collect();
+    redpanda::send_all(&redpanda::producer(), topic, 0, &payloads).await;
+
+    // The pool is the ingest figure plus 32 MiB for queries.
+    let probe = IngestionConfig::new(
+        redpanda::brokers().to_owned(),
+        topic.to_owned(),
+        "continuous".to_owned(),
+        "probe".to_owned(),
+    );
+    let mut sized = probe.clone();
+    sized.max_segment_bytes = max_segment_bytes;
+    let measure = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
+        usize::MAX / 2,
+    ));
+    let measure_runtime = Arc::new(IngestionRuntime::new(
+        Arc::clone(&measure) as Arc<dyn MemoryPool>
+    ));
+    let mut figure_reservation = measure_runtime.reserve_table(&sized).unwrap();
+    figure_reservation.grow(1).unwrap();
+    let figure = measure.reserved();
+    drop(figure_reservation);
+    let limit = figure + 32 * 1024 * 1024;
+    let pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
+        limit,
+    ));
+    let runtime = Arc::new(IngestionRuntime::new(
+        Arc::clone(&pool) as Arc<dyn MemoryPool>
+    ));
+    let source = register(
+        &runtime,
+        &warehouse,
+        redpanda::brokers(),
+        &Spec {
+            table: "continuous",
+            topic,
+            partitions: &[0],
+            upsert: false,
+            resume: None,
+        },
+        |config| config.max_segment_bytes = max_segment_bytes,
+    )
+    .await;
+    let mut reservation = runtime.reserve_table(&source.config).unwrap();
+    reservation.grow(1).unwrap();
+    assert_eq!(pool.reserved(), figure);
+
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()
+        .unwrap();
+    let query = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
+    query
+        .register_table("continuous", Arc::clone(&source.provider) as _)
+        .unwrap();
+    runtime.start_source(&source.config).unwrap();
+
+    let mut last_count = 0_i64;
+    while source.stats(0).rows_ingested() < u64::try_from(TOTAL).unwrap() {
+        let stored: u64 = source
+            .provider
+            .snapshot()
+            .unwrap()
+            .mutable()
+            .iter()
+            .map(|view| view.segment().estimated_bytes())
+            .sum();
+        assert!(
+            stored <= 2 * max_segment_bytes,
+            "a segment stays inside the share the table reserved (twice max_segment_bytes): {stored}"
+        );
+        assert!(pool.reserved() <= limit);
+        let batches = query
+            .sql("SELECT country, COUNT(*) FROM continuous GROUP BY country ORDER BY COUNT(*) DESC")
+            .await
+            .expect("the reader plans")
+            .collect()
+            .await
+            .expect("the reader never fails");
+        let count: i64 = batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .sum::<i64>()
+            })
+            .sum();
+        assert!(count >= last_count, "a reader must never go backwards");
+        last_count = count;
+    }
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert!(
+        source.stats(0).flushes() >= 2,
+        "the run must seal more than once"
+    );
+    assert_eq!(
+        source.count().await,
+        TOTAL,
+        "every ingested row is queryable"
+    );
+    assert_eq!(warehouse.committed("continuous", 0).await, Some(TOTAL - 1));
+    assert!(pool.reserved() <= limit);
+    assert!(
+        pool.peak_reserved_bytes() > figure,
+        "the queries must actually reserve from the same pool: peak {} vs ingest figure {figure}",
+        pool.peak_reserved_bytes()
+    );
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0, "stopping releases the reservation");
+}

@@ -97,6 +97,7 @@ pub fn producer() -> FutureProducer {
     ClientConfig::new()
         .set("bootstrap.servers", brokers())
         .set("message.max.bytes", "134217728")
+        .set("queue.buffering.max.messages", "1000000")
         .create()
         .expect("producer")
 }
@@ -115,4 +116,32 @@ pub async fn send(producer: &FutureProducer, topic: &str, partition: i32, payloa
         .map_err(|(error, _)| error)
         .expect("produce a record");
     delivery.offset
+}
+
+/// Send `payloads` to `partition` of `topic` without waiting for each delivery
+/// in turn: the records are queued in chunks and every delivery is awaited.
+pub async fn send_all(producer: &FutureProducer, topic: &str, partition: i32, payloads: &[String]) {
+    for chunk in payloads.chunks(10_000) {
+        let deliveries: Vec<_> = chunk
+            .iter()
+            .map(|payload| {
+                producer
+                    .send_result(
+                        FutureRecord::to(topic)
+                            .partition(partition)
+                            .key("k")
+                            .payload(payload),
+                    )
+                    .map_err(|(error, _)| error)
+                    .expect("queue a record")
+            })
+            .collect();
+        for delivery in deliveries {
+            delivery
+                .await
+                .expect("delivery channel")
+                .map_err(|(error, _)| error)
+                .expect("deliver a record");
+        }
+    }
 }
