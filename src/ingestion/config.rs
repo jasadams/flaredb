@@ -83,8 +83,20 @@ fn validate_environment_values(rows: Option<String>, bytes: Option<String>) -> R
         "validation".to_owned(),
         "validation".to_owned(),
     )
-    .apply_overrides(None, None, None, rows, bytes)?;
-    config.validate()
+    .apply_overrides(None, None, None, rows.clone(), bytes.clone())?;
+    if config.validate().is_err() {
+        if let Some(value) = bytes {
+            anyhow::bail!(
+                "FLAREDB_MAX_SEGMENT_BYTES={value} is outside the allowed bounds (at least 1,048,576 bytes)"
+            );
+        }
+        if let Some(value) = rows {
+            anyhow::bail!(
+                "FLAREDB_MAX_ROWS_PER_SEGMENT={value} is outside the allowed bounds (1,000..10,000,000)"
+            );
+        }
+    }
+    Ok(())
 }
 
 impl IngestionConfig {
