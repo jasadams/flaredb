@@ -27,6 +27,9 @@ use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 
+/// Rows gathered and converted per output chunk while sorting a seal.
+const SORT_CHUNK_ROWS: usize = 10_000;
+
 /// The sidecar indexes a seal builds from the in-memory batch.
 ///
 /// Bloom filters, the sort column and no-dictionary columns are Parquet write
@@ -314,11 +317,10 @@ fn sorted_table_batches(
         .with_context(|| format!("sorted column '{column}' not found"))?;
     let indices = datafusion::arrow::compute::sort_to_indices(merged.column(index), None, None)
         .context("failed to compute sort indices")?;
-    const CHUNK_ROWS: usize = 10_000;
-    let mut sorted = Vec::with_capacity(indices.len().div_ceil(CHUNK_ROWS));
+    let mut sorted = Vec::with_capacity(indices.len().div_ceil(SORT_CHUNK_ROWS));
     let mut start = 0;
     while start < indices.len() {
-        let len = CHUNK_ROWS.min(indices.len() - start);
+        let len = SORT_CHUNK_ROWS.min(indices.len() - start);
         let chunk = UInt32Array::from(indices.values().slice(start, len).to_vec());
         let columns = merged
             .columns()
@@ -357,7 +359,6 @@ fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool
                     (true, _) => true,
                     (false, true) => false,
                     (false, false) => previous <= &value,
-                    (true, true) => true,
                 };
                 if !ordered {
                     return Ok(false);
@@ -369,28 +370,6 @@ fn batches_are_sorted(batches: &[RecordBatch], column_name: &str) -> Result<bool
     Ok(true)
 }
 
-fn sort_batch_by_column(batch: &RecordBatch, column_name: &str) -> Result<RecordBatch> {
-    let col_idx = batch
-        .schema()
-        .index_of(column_name)
-        .with_context(|| format!("sorted column '{column_name}' not found in batch schema"))?;
-    let sort_col = batch.column(col_idx);
-    let indices = datafusion::arrow::compute::sort_to_indices(sort_col, None, None)
-        .context("failed to compute sort indices")?;
-    let sorted_columns: Vec<Arc<dyn datafusion::arrow::array::Array>> = batch
-        .columns()
-        .iter()
-        .map(|col| datafusion::arrow::compute::take(col.as_ref(), &indices, None))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("failed to reorder columns by sort indices")?;
-    RecordBatch::try_new(batch.schema(), sorted_columns)
-        .context("failed to construct sorted RecordBatch")
-}
-
-/// Build range indexes from in-memory record batches (no file read).
-///
-/// Used by the seal and by the background indexer, whose Parquet is streamed
-/// from object storage into memory rather than copied to local disk.
 pub fn build_range_indexes_from_batches(
     all_batches: &[RecordBatch],
     segment_dir: &std::path::Path,
