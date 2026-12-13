@@ -37,6 +37,12 @@ Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
 - The upsert case is `#[ignore]`d with the reason `FLA-254`: upsert validity lives in
   FlareDB's memory and no Iceberg delete files are written, so another engine still sees
   superseded rows. Remove the ignore when FLA-254 lands.
+- Types: every scalar type FlareDB ingests for an Iceberg v2 table — signed and unsigned
+  integers, floats, strings, dates, booleans, NULLs, millisecond timestamps widened to
+  microseconds, and microsecond timestamps with and without a timezone. Nanosecond
+  timestamps are not covered: FlareDB creates v2 tables and rejects a declared
+  `Timestamp(ns)` column at creation (`timestamp_ns is not supported until v3`), so that
+  is an explicit error, not a lossy mapping.
 - Position deletes are not covered yet: PyIceberg 0.12.0 does not implement merge-on-read
   deletes (it warns and rewrites copy-on-write), so it cannot write position delete files.
 

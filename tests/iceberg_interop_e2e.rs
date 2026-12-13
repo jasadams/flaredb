@@ -38,6 +38,15 @@
 //! locally and in CI: nothing is skipped, so a local full-suite run and a review
 //! see the same gate.
 //!
+//! # Types
+//!
+//! The append-only case covers every type FlareDB ingests for an Iceberg v2
+//! table: signed and unsigned integers, floats, strings, dates, booleans, NULLs,
+//! and millisecond and microsecond timestamps with and without a timezone.
+//! Iceberg v2 has no nanosecond timestamp; FlareDB creates v2 tables and rejects
+//! a declared `Timestamp(ns)` column at table creation, so that is an explicit
+//! error, not a lossy mapping.
+//!
 //! # Values
 //!
 //! Cells are compared exactly, including NULLs: integers as decimal text,
@@ -353,6 +362,7 @@ fn expected_schema() -> Vec<(&'static str, &'static str)> {
         ("day", "date"),
         ("day64", "date"),
         ("ts", "timestamp"),
+        ("ts_us", "timestamp"),
         ("tstz", "timestamptz"),
         ("b", "boolean"),
     ]
@@ -384,6 +394,7 @@ fn expected_rows() -> Vec<Vec<String>> {
             "date:1",
             "date:2",
             "timestamp:us:1000",
+            "timestamp:us:7",
             "timestamptz:us:1797163200000000",
             "bool:true",
         ]),
@@ -403,12 +414,13 @@ fn expected_rows() -> Vec<Vec<String>> {
             "date:0",
             "date:0",
             "timestamp:us:0",
+            "timestamp:us:0",
             "timestamptz:us:0",
             "bool:false",
         ]),
         row(&[
             "int:3", "null", "null", "null", "null", "null", "null", "null", "null", "null",
-            "null", "null", "null", "null", "null", "null", "null",
+            "null", "null", "null", "null", "null", "null", "null", "null",
         ]),
         row(&[
             "int:4",
@@ -426,6 +438,7 @@ fn expected_rows() -> Vec<Vec<String>> {
             "date:20800",
             "date:20800",
             "timestamp:us:1765632000123000",
+            "timestamp:us:1797163200123000",
             "timestamptz:us:-1000000",
             "bool:true",
         ]),
@@ -454,6 +467,7 @@ fn declared_schema() -> SchemaRef {
         field("day", DataType::Date32),
         field("day64", DataType::Date64),
         field("ts", DataType::Timestamp(TimeUnit::Millisecond, None)),
+        field("ts_us", DataType::Timestamp(TimeUnit::Microsecond, None)),
         field(
             "tstz",
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
@@ -544,6 +558,12 @@ fn declared_batches() -> (SchemaRef, Vec<RecordBatch>) {
             Some(0),
             None,
             Some(1_765_632_000_123),
+        ])),
+        std::sync::Arc::new(TimestampMicrosecondArray::from(vec![
+            Some(7),
+            Some(0),
+            None,
+            Some(1_797_163_200_123_000),
         ])),
         std::sync::Arc::new(
             TimestampMicrosecondArray::from(vec![

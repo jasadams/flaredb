@@ -60,7 +60,12 @@ EPOCH_DATE = datetime.date(1970, 1, 1)
 # The Iceberg schema both engines must agree on. It is the documented storage
 # mapping (src/iceberg_schema.rs) of FlareDB's declared types: Int8/Int16/UInt8/
 # UInt16 -> int, UInt32 -> long, UInt64 -> decimal(20, 0), Date64 -> date,
-# millisecond timestamps -> timestamp (microseconds).
+# millisecond timestamps -> timestamp (microseconds). "ts_us" is a declared
+# Timestamp(us) without a timezone; "ts" is a declared Timestamp(ms) widened to
+# microseconds, so both are timestamp here. Iceberg v2 has no timestamp_ns:
+# FlareDB creates v2 tables and rejects a declared nanosecond timestamp at table
+# creation instead ("timestamp_ns is not supported until v3"), so this schema
+# cannot contain one.
 ICEBERG_SCHEMA = Schema(
     NestedField(1, "id", LongType(), required=False),
     NestedField(2, "i8", IntegerType(), required=False),
@@ -77,8 +82,9 @@ ICEBERG_SCHEMA = Schema(
     NestedField(13, "day", DateType(), required=False),
     NestedField(14, "day64", DateType(), required=False),
     NestedField(15, "ts", TimestampType(), required=False),
-    NestedField(16, "tstz", TimestamptzType(), required=False),
-    NestedField(17, "b", BooleanType(), required=False),
+    NestedField(16, "ts_us", TimestampType(), required=False),
+    NestedField(17, "tstz", TimestamptzType(), required=False),
+    NestedField(18, "b", BooleanType(), required=False),
 )
 
 # f32::MAX and f64::MIN_POSITIVE, taken from their bit patterns so the values
@@ -109,6 +115,7 @@ def dataset() -> pa.Table:
             pa.field("day", pa.date32()),
             pa.field("day64", pa.date32()),
             pa.field("ts", pa.timestamp("us")),
+            pa.field("ts_us", pa.timestamp("us")),
             pa.field("tstz", pa.timestamp("us", tz="UTC")),
             pa.field("b", pa.bool_()),
         ]
@@ -146,6 +153,7 @@ def dataset() -> pa.Table:
         # Declared millisecond values 1 and 1_765_632_000_123 become these
         # microseconds in the Iceberg copy (milliseconds x 1000).
         "ts": [1000, 0, None, 1765632000123000],
+        "ts_us": [7, 0, None, 1797163200123000],
         "tstz": [1797163200000000, 0, None, -1000000],
         "b": [True, False, None, True],
     }
