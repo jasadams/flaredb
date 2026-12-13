@@ -56,14 +56,22 @@ impl Warehouse {
 
     /// A table that ingests `topic` from `brokers`, upserting on `id`, as the
     /// configuration an earlier start stored in its Iceberg properties.
-    async fn create_ingesting_table(&self, table: &str, brokers: &str, topic: &str) {
+    async fn create_ingesting_table(
+        &self,
+        table: &str,
+        brokers: &str,
+        topic: &str,
+        max_segment_bytes: Option<u64>,
+    ) {
         let mut ingestion = rust_olap::ingestion::config::IngestionConfig::new(
             brokers.to_owned(),
             topic.to_owned(),
             table.to_owned(),
             format!("e2e-{table}"),
         );
-        ingestion.max_segment_bytes = 4 * 1024 * 1024;
+        if let Some(bytes) = max_segment_bytes {
+            ingestion.max_segment_bytes = bytes;
+        }
         self.sink
             .create_table(
                 &self.catalog,
@@ -213,7 +221,11 @@ impl Server {
             .arg(format!("127.0.0.1:{port}"))
             // Without a detectable system memory the server needs a limit to size
             // its caches; every start uses one so the tests run the same anywhere.
-            .args(["--memory-limit", "2G"])
+            .args(if extra.contains(&"--memory-limit") {
+                [].as_slice()
+            } else {
+                ["--memory-limit", "2G"].as_slice()
+            })
             .args(extra)
             .env_remove("FLAREDB_MAX_SEGMENT_BYTES")
             .env_remove("FLAREDB_MAX_ROWS_PER_SEGMENT")
@@ -364,6 +376,8 @@ impl Drop for Server {
         let _ = self.child.wait();
     }
 }
+
+const SEGMENT_LIMIT: u64 = 16 * 1024 * 1024;
 
 fn tables(data_dir: &Path) -> PathBuf {
     data_dir.join("tables")
@@ -718,10 +732,15 @@ async fn tables_start_before_their_topics_and_ingest_when_topics_appear() {
     broker.create_topic("present", 1).await;
     let warehouse = Warehouse::new().await;
     warehouse
-        .create_ingesting_table("events", broker.brokers(), "late-topic")
+        .create_ingesting_table(
+            "events",
+            broker.brokers(),
+            "late-topic",
+            Some(SEGMENT_LIMIT),
+        )
         .await;
     warehouse
-        .create_ingesting_table("mirror", broker.brokers(), "present")
+        .create_ingesting_table("mirror", broker.brokers(), "present", Some(SEGMENT_LIMIT))
         .await;
     produce_ids(&broker, "present", 0, &[7]).await;
     let (_tmp, dir) = warehouse.close();
@@ -783,7 +802,7 @@ async fn a_table_registered_by_the_config_files_is_rebuilt_and_resumes_after_its
     produce_ids(&broker, "resume", 0, &[10, 11, 12]).await;
     let warehouse = Warehouse::new().await;
     warehouse
-        .create_ingesting_table("events", broker.brokers(), "resume")
+        .create_ingesting_table("events", broker.brokers(), "resume", Some(SEGMENT_LIMIT))
         .await;
     warehouse
         .commit_from_topic("events", "resume", 0, 1, &[10, 11])
@@ -824,7 +843,12 @@ async fn a_committed_watermark_of_another_topic_cannot_set_the_resume_point() {
     produce_ids(&broker, "configured", 0, &[1, 2, 3]).await;
     let warehouse = Warehouse::new().await;
     warehouse
-        .create_ingesting_table("events", broker.brokers(), "configured")
+        .create_ingesting_table(
+            "events",
+            broker.brokers(),
+            "configured",
+            Some(SEGMENT_LIMIT),
+        )
         .await;
     warehouse
         .commit_from_topic("events", "another-topic", 0, 1, &[100, 101])
@@ -851,5 +875,273 @@ async fn a_committed_watermark_of_another_topic_cannot_set_the_resume_point() {
         ["100", "101"],
         "nothing was consumed from the configured topic"
     );
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Admission to the shared memory pool at start
+// ---------------------------------------------------------------------------
+
+// One partition of a table with a 16 MiB segment limit reserves 2 x 16 MiB plus a
+// 256 KiB queue (32.25 MiB) from the pool the server's `--memory-limit` sizes.
+// The limits below leave the queries 15 MiB of that pool.
+
+async fn health_error(server: &Server, table: &str) -> Option<String> {
+    let health = server.health().await;
+    health["ingestion"][table]["error"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+async fn wait_for_health_error(server: &Server, table: &str) -> String {
+    let started = tokio::time::Instant::now();
+    loop {
+        if let Some(error) = health_error(server, table).await {
+            return error;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "'{table}' never reported an error: {}\n{}",
+            server.health().await,
+            server.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Two tables on one pool: the first reserves its partition's worst case and
+/// keeps ingesting, the second is refused with the table, the figure and the pool
+/// named, and the first is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_that_does_not_fit_the_pool_is_refused_and_does_not_affect_the_first() {
+    let broker = redpanda::Broker::start().await;
+    for topic in ["first-topic", "second-topic"] {
+        broker.create_topic(topic, 1).await;
+    }
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table(
+            "events",
+            broker.brokers(),
+            "first-topic",
+            Some(SEGMENT_LIMIT),
+        )
+        .await;
+    warehouse
+        .create_ingesting_table(
+            "mirror",
+            broker.brokers(),
+            "second-topic",
+            Some(SEGMENT_LIMIT),
+        )
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    // Room for one partition (32.25 MiB), not two (64.5 MiB).
+    let server = Server::start(&dir, &["--memory-limit", "48M"]).await;
+    let refused_table = {
+        let started = tokio::time::Instant::now();
+        loop {
+            let health = server.health().await;
+            let errors: Vec<_> = ["events", "mirror"]
+                .into_iter()
+                .filter(|table| health["ingestion"][table]["error"].is_string())
+                .collect();
+            if let Some(table) = errors.first() {
+                break (*table).to_owned();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "neither table was refused: {health}\n{}",
+                server.log_text()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (kept_table, kept_topic) = if refused_table == "events" {
+        ("mirror", "second-topic")
+    } else {
+        ("events", "first-topic")
+    };
+    let error = health_error(&server, &refused_table).await.unwrap();
+    assert!(
+        error.contains(&format!("table '{refused_table}'")),
+        "{error}"
+    );
+    assert!(error.contains("cannot reserve"), "{error}");
+    assert!(error.contains("pool limit 50331648 bytes"), "{error}");
+
+    // The table that fit is unaffected: it ingests.
+    produce_ids(&broker, kept_topic, 0, &[5]).await;
+    wait_for_keys(&server, kept_table, &["5"]).await;
+    assert!(
+        health_error(&server, kept_table).await.is_none(),
+        "the first table reports no error"
+    );
+    server.stop();
+}
+
+/// A schema ingestion cannot buffer is refused before the table reserves memory
+/// or probes its topic; it does not panic the start path or the watcher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schema_ingestion_cannot_buffer_is_refused_cleanly() {
+    let warehouse = Warehouse::new().await;
+    let mut ingestion = rust_olap::ingestion::config::IngestionConfig::new(
+        "127.0.0.1:1".to_owned(),
+        "topic".to_owned(),
+        "unsupported".to_owned(),
+        "unsupported".to_owned(),
+    );
+    ingestion.max_segment_bytes = SEGMENT_LIMIT;
+    warehouse
+        .sink
+        .create_table(
+            &warehouse.catalog,
+            "unsupported",
+            &Schema::new(vec![Field::new("payload", DataType::Binary, true)]),
+            rust_olap::table_settings::TableSettings {
+                ingestion: Some(ingestion),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (_tmp, dir) = warehouse.close();
+
+    let server = Server::start(&dir, &[]).await;
+    server.recovered().await;
+    let started = tokio::time::Instant::now();
+    while !server.log_text().contains("cannot be ingested") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the refusal was never reported:\n{}",
+            server.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let log = server.log_text();
+    assert!(log.contains("table 'unsupported'"), "{log}");
+    assert!(log.contains("Binary"), "{log}");
+    assert!(
+        !log.contains("panicked"),
+        "the refusal must not panic the start path:\n{log}"
+    );
+    server.stop();
+}
+
+/// A table with the default byte limit reserves a real figure: 2 x 128 MiB plus
+/// the queue per partition. The server starts it when the pool holds that, and
+/// refuses it, naming the figure, when the pool is smaller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_with_the_default_byte_limit_reserves_the_default_figure() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("defaulted", 1).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("defaulted", broker.brokers(), "defaulted", None)
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    // 2 x 128 MiB + 256 KiB fits in 300M, not in 200M.
+    let fits = Server::start(&dir, &["--memory-limit", "300M"]).await;
+    produce_ids(&broker, "defaulted", 0, &[1]).await;
+    wait_for_keys(&fits, "defaulted", &["1"]).await;
+    assert!(health_error(&fits, "defaulted").await.is_none());
+    fits.stop();
+
+    let refused = Server::start(&dir, &["--memory-limit", "200M"]).await;
+    let error = wait_for_health_error(&refused, "defaulted").await;
+    assert!(error.contains("cannot reserve"), "{error}");
+    assert!(error.contains("pool limit 209715200 bytes"), "{error}");
+    refused.stop();
+}
+
+/// A table whose topic has two partitions needs both partitions' figure at once;
+/// when the pool cannot hold it the table is refused with the partition count and
+/// the pool named, and no partition ingests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_partition_table_that_does_not_fit_registers_no_partition() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("wide", 2).await;
+    produce_ids(&broker, "wide", 0, &[1]).await;
+    produce_ids(&broker, "wide", 1, &[2]).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "wide", Some(SEGMENT_LIMIT))
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    // One partition is 32.25 MiB; two need 64.5 MiB.
+    let server = Server::start(&dir, &["--memory-limit", "48M"]).await;
+    let error = wait_for_health_error(&server, "events").await;
+    assert!(error.contains("2 partition(s)"), "{error}");
+    assert!(error.contains("pool limit 50331648 bytes"), "{error}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        Vec::<String>::new(),
+        "no partition ingests when the table does not fit"
+    );
+    server.stop();
+}
+
+/// A partition added to a running table grows its reservation by one partition's
+/// share; a further partition that does not fit is refused with the count and
+/// the pool named, and the table keeps the partitions it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_a_partition_to_a_running_table_grows_its_reservation() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("grow", 1).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "grow", Some(SEGMENT_LIMIT))
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    // Two partitions fit (64.5 MiB), three do not (96.75 MiB).
+    let server = Server::start(
+        &dir,
+        &[
+            "--memory-limit",
+            "80M",
+            "--ingestion-metadata-refresh-secs",
+            "1",
+        ],
+    )
+    .await;
+    produce_ids(&broker, "grow", 0, &[1]).await;
+    wait_for_keys(&server, "events", &["1"]).await;
+
+    let admin: rdkafka::admin::AdminClient<rdkafka::client::DefaultClientContext> =
+        rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", broker.brokers())
+            .create()
+            .unwrap();
+    let grow_to = |partitions| {
+        let admin = &admin;
+        async move {
+            admin
+                .create_partitions(
+                    &[rdkafka::admin::NewPartitions::new("grow", partitions)],
+                    &rdkafka::admin::AdminOptions::new(),
+                )
+                .await
+                .unwrap()[0]
+                .as_ref()
+                .unwrap();
+        }
+    };
+    grow_to(2).await;
+    produce_ids(&broker, "grow", 1, &[2]).await;
+    wait_for_keys(&server, "events", &["1", "2"]).await;
+    assert!(health_error(&server, "events").await.is_none());
+
+    grow_to(3).await;
+    let error = wait_for_health_error(&server, "events").await;
+    assert!(error.contains("3 partition(s)"), "{error}");
+    assert!(error.contains("pool limit 83886080 bytes"), "{error}");
+    // The partitions it had are kept.
+    produce_ids(&broker, "grow", 0, &[3]).await;
+    wait_for_keys(&server, "events", &["1", "2", "3"]).await;
     server.stop();
 }
