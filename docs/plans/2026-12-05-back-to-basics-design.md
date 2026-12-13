@@ -735,9 +735,9 @@ The prototype adds `Transaction::row_delta()` and `RowDeltaAction`; it generaliz
 `SnapshotProducer` to carry `added_delete_files`, writes the delete files as one
 `deletes` manifest, and shares the append-like snapshot operation between
 `fast_append` and the row delta. Measured with PATCHES.md's method (added lines
-outside the first top-level `#[cfg(test)] mod tests`): **292 added lines, 45
-removed (247 net)**, of which 119 are the new `row_delta.rs`; PATCHES.md's
-production patch is 381 added lines, so the carried fork is 673. No new
+outside the first top-level `#[cfg(test)] mod tests`): **313 added lines, 23
+removed (290 net)**, of which 119 are the new `row_delta.rs`; PATCHES.md's
+production patch is 381 added lines, so the carried fork is 694. No new
 dependency and no change to the reader.
 
 Upstream status on 2026-12-13 (`main` head `07e77ea`):
@@ -889,8 +889,8 @@ worse for the reasons below.
 - **Where in the production path.** `Admission` (storage/validity) records the
   pending positions in the shared `PartitionUpsertManager`; `SealInput`/`seal_segment`
   (the one seal) carry them to a new gated `IcebergSink` commit method that writes
-  one position delete file and commits it with the segment's data file in one row
-  delta; `SealedPublication` then publishes the result. **The existing segment-id
+  one position delete file per referenced data file and commits them with the
+  segment's data file in one row delta; `SealedPublication` then publishes the result. **The existing segment-id
   idempotency is not unchanged**: `snapshot_id_for_segment` still finds the
   snapshot by `flaredb.segment_id`, but `files_added_by_snapshot` must filter
   `ManifestContentType::Data` before the "exactly one data file" check, or a
@@ -943,8 +943,11 @@ worse for the reasons below.
   other engines see exactly the rows FlareDB's validity considered live at that
   seal.
 - **Commit size, file count and reader cost.** One extra data-free manifest, one
-  small Parquet delete file and one extra manifest list entry per seal that replaces rows.
-  A position delete row is a data-file path plus an 8-byte position; the path is
+  small Parquet delete file per referenced data file, and one extra manifest list
+  entry per seal that replaces rows. A seal replacing rows in K older data files
+  writes K delete files in that one delete manifest; each is small, and a reader
+  of a given data file still opens only the delete files that name it. A position
+  delete row is a data-file path plus an 8-byte position; the path is
   repeated per row in the file but dictionary/compression keeps it small (the
   prototype's two-row file is 1553 bytes on disk; the PyIceberg variant's is
   1496), so the cost is far below an equality delete (which needs the key columns
@@ -1066,10 +1069,11 @@ central correctness trade-off of the recommendation.
 position-delete rows that target one data file are bounded by that file's row
 count; the decoded delete payload per read is therefore bounded, not growing with
 the table. The number of delete *files* that overlap the file still grows with
-every seal that replaced one of its rows (one delete file per seal), and each one
-costs a footer/manifest open plus decode. Without compaction or expiry that file
-count grows monotonically, even though the rows behind it do not. A seal that
-replaces many keys writes one delete file of up to the seal's row count; the path
+every seal that replaced one of its rows (one delete file per seal *and* data
+file), and each one costs a footer/manifest open plus decode. Without compaction
+or expiry that file count grows monotonically, even though the rows behind it do
+not. A seal that replaces many keys across K files writes K delete files whose
+combined rows are bounded by the seal's row count; the path
 is dictionary-encoded and the position is 8 bytes before compression, so the cost
 is roughly tens of bytes per superseded row (the prototype's two-row file is
 1553 bytes on disk) — far below rewriting the data file. For startup,
@@ -1084,11 +1088,11 @@ is what makes the external projection complete.
 
 1. **Fork/upstream: carried row-delta prototype.** Carry the prototype until
    upstream #2203 (or its successor) lands or the implementation ticket replaces
-   it. It is 292 added / 45 removed lines (247 net; 119 in `row_delta.rs`), so the
-   fork's 381-line production patch becomes 644 added lines; quote 263 in both
-   PATCHES.md and this design. It refuses v3 tables and has no fork tests; the
-   prototype test is its evidence. Prefer upstreaming, or bump to upstream
-   `main` for the writer once the action is accepted.
+   it. It is 313 added / 23 removed lines (290 net; 119 in `row_delta.rs`), so the
+   fork's 381-line production patch becomes 694 added lines. It refuses v3
+   tables and has no fork tests; the prototype test is its evidence. Prefer
+   upstreaming, or bump to upstream `main` for the writer once the action is
+   accepted.
 2. **Sink: position delete writer and gated row-delta seal commit.** A
    `commit_segment_row_delta` (or an added `positions` argument to the existing
    seal commit) under the maintenance and seal locks, writing canonical
@@ -1179,31 +1183,35 @@ before any deletes, iceberg reader sees 6 versions: ["1,a1", "2,a2", "2,b2", "3,
 before any deletes, FlareDB with decoded-column hooks sees 6 versions
 before any deletes, owned query path COUNT(*)=4
 row delta with a stale data-file reference refused: commit row delta: DataInvalid => Delete file references data file 's3://warehouse/missing.parquet', which is not live in the current snapshot
-position delete file: path=/var/folders/.../data/warehouse/flaredb/accounts/data/01a26dcb-186f-7312-89d2-e06eaad3ca83-00000-deletes.parquet rows=2 bytes=1553
-row delta snapshot 1687453573484402830: operation=Overwrite added-data-files=None added-delete-files=Some("1") added-position-deletes=Some("2") total-data-files=Some("2") total-records=Some("6") total-delete-files=Some("1") total-position-deletes=Some("2")
-same-commit position delete file: path=/var/folders/.../data/warehouse/flaredb/accounts/data/01a26dcb-189c-7ab2-8368-30ffb0025a29-00000-deletes.parquet rows=1 bytes=1544
-row delta snapshot 6344431703732216912: operation=Overwrite added-data-files=Some("1") added-delete-files=Some("1") added-position-deletes=Some("1") total-data-files=Some("3") total-records=Some("7") total-delete-files=Some("2") total-position-deletes=Some("3")
-after deletes, iceberg reader sees: ["1,a1", "2,c2", "3,b3", "4,a4"]
-after deletes, FlareDB IcebergScanProvider sees: ["1,a1", "2,c2", "3,b3", "4,a4"]
-after deletes, FlareDB with decoded-column hooks sees: ["1,a1", "2,c2", "3,b3", "4,a4"]
-star-tree build gate after deletes: merge_on_read=true data_files=3
+row delta without a referenced data file refused: commit row delta: DataInvalid => Delete file 's3://warehouse/no-reference-deletes.parquet' does not set referenced_data_file; write one position delete file per data file so the reference can be checked at commit
+position delete file: path=/var/folders/.../data/warehouse/flaredb/accounts/data/01a26df9-bb06-71f3-a490-7f8762290451-00000-deletes.parquet rows=2 bytes=1553
+row delta snapshot 9163920084435563445: operation=Overwrite added-data-files=None added-delete-files=Some("1") added-position-deletes=Some("2") total-data-files=Some("2") total-records=Some("6") total-delete-files=Some("1") total-position-deletes=Some("2")
+same-commit position delete file: path=/var/folders/.../data/warehouse/flaredb/accounts/data/01a26df9-bc1d-7bf0-b2c0-1590e045bf1e-00000-deletes.parquet rows=1 bytes=1544
+row delta snapshot 8823642376549377418: operation=Overwrite added-data-files=Some("1") added-delete-files=Some("1") added-position-deletes=Some("1") total-data-files=Some("3") total-records=Some("7") total-delete-files=Some("2") total-position-deletes=Some("3")
+row delta snapshot 2479114441315566438: operation=Overwrite added-data-files=Some("1") added-delete-files=Some("1") added-position-deletes=Some("1") total-data-files=Some("4") total-records=Some("9") total-delete-files=Some("3") total-position-deletes=Some("4")
+after deletes, iceberg reader sees: ["1,a1", "2,c2", "3,b3", "4,a4", "6,f6"]
+after deletes, FlareDB IcebergScanProvider sees: ["1,a1", "2,c2", "3,b3", "4,a4", "6,f6"]
+after deletes, FlareDB with decoded-column hooks sees: ["1,a1", "2,c2", "3,b3", "4,a4", "6,f6"]
+star-tree build gate after deletes: merge_on_read=true data_files=4
 after deletes, owned query path error: execute owned query: External error: owned recovery requires append-only snapshot history: owned recovery requires append-only snapshot history
 ```
 
 The first reader result is the point: six physical versions before deletes, four
-logical rows after, including a same-commit data file and delete. The row-delta
-summaries now carry correct running totals (the delete-only snapshot keeps
-`total-data-files=2` / `total-delete-files=1`; the data+delete snapshot reaches
-`total-data-files=3` / `total-records=7` / `total-delete-files=2` /
-`total-position-deletes=3`); the fix is the `is_truncate_full_table()` default in
-the carried action. A delete for a file that is not live is refused (the
-`validate_delete_references` check). The decoded-column-hook read saw six
-versions before the deletes and four after with the same cache instance; the
-safety condition is the pipeline's `cache_eligible` gate, not an assertion in this
-test that the cache was hit. The star-tree gate
-accepted the Parquet position deletes as an applied kind (`merge_on_read=true`),
-so a build would read post-delete rows. The owned-query error is the real planner
-path and the recovery gap named in section 2, not a test failure.
+logical rows after the first two commits, then five after a data file and a delete
+against that same new file commit together (the row at position 0 is removed). The
+row-delta summaries now carry correct running totals (the delete-only snapshot
+keeps `total-data-files=2` / `total-delete-files=1`; the data+delete snapshots
+reach `total-data-files=3` / `total-records=7` and then `4` / `9`, with
+`total-delete-files=2` / `3` and `total-position-deletes=3` / `4`); the fix is the
+`is_truncate_full_table()` default in the carried action. A delete for a file that
+is not live and a delete without `referenced_data_file` are both refused. The
+decoded-column-hook read saw six versions before the deletes and the same latest
+rows after with the same cache instance; safety is the pipeline's
+`cache_eligible` gate, not an assertion in this test that the cache was hit. The
+star-tree gate accepted the Parquet position deletes as an applied kind
+(`merge_on_read=true`), so a build would read post-delete rows. The owned-query
+error is the real planner path and the recovery gap named in section 2, not a
+test failure.
 
 The PyIceberg variant prints:
 
@@ -1323,7 +1331,7 @@ These are flagged, not resolved here.
      2) and the Iceberg reader hook storing into the same cache (step 4).
 8. **When upsert deletes become production, reconciliation, and maintenance.
    Open for Jason (spike result above).** FLA-254 proves the pinned iceberg-rust can
-   commit position deletes with a 292-added-line (247-net) carried fork prototype, and
+   commit position deletes with a 313-added-line (290-net) carried fork prototype, and
    recommends writing them at each seal in the seal's own row-delta snapshot, keeping
    in-memory validity as FlareDB's read-side truth. Decisions needed:
    (a) scheduling: implement now, before FLA-251, or after it (recommended: after, so

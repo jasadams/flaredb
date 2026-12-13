@@ -594,6 +594,21 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
     println!("row delta with a stale data-file reference refused: {rendered}");
     assert!(rendered.contains("not live"));
 
+    let no_reference = DataFileBuilder::default()
+        .content(DataContentType::PositionDeletes)
+        .file_path("s3://warehouse/no-reference-deletes.parquet".to_owned())
+        .file_format(DataFileFormat::Parquet)
+        .record_count(0)
+        .file_size_in_bytes(0)
+        .build()
+        .context("build no-reference delete descriptor")?;
+    let error = commit_row_delta(raw_catalog.as_ref(), &table, Vec::new(), vec![no_reference])
+        .await
+        .expect_err("a delete file without a referenced data file must be refused");
+    let rendered = format!("{error:#}");
+    println!("row delta without a referenced data file refused: {rendered}");
+    assert!(rendered.contains("does not set referenced_data_file"));
+
     // Shape one: a delete-only row-delta snapshot. Every delete names the exact
     // data file and physical row position of the version it replaces.
     let delete_one = write_position_delete_file(
@@ -684,10 +699,24 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
         Some("3")
     );
 
+    // A data file and a delete against that same new file commit together: the
+    // row delta treats its own added data files as live for the reference check.
+    let own_data = write_data_file(&table, batch(&[(5, "e5"), (6, "f6")])).await?;
+    let own_path = own_data.file_path().to_owned();
+    let own_delete = write_position_delete_file(&table, &[(own_path, 0)]).await?;
+    commit_row_delta(
+        raw_catalog.as_ref(),
+        &table,
+        vec![own_data],
+        vec![own_delete],
+    )
+    .await?;
+    let table = load_table(&sink).await?;
+
     // Reader one: iceberg-rust's own TableScan, which applies the deletes.
     let latest = read_with_iceberg(&table).await?;
     println!("after deletes, iceberg reader sees: {latest:?}");
-    assert_eq!(latest, ["1,a1", "2,c2", "3,b3", "4,a4"]);
+    assert_eq!(latest, ["1,a1", "2,c2", "3,b3", "4,a4", "6,f6"]);
 
     // Reader two: FlareDB's IcebergScanProvider, the TableScan path used for
     // foreign Iceberg tables and the owned cold-scan fallback.

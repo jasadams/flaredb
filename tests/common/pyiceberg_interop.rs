@@ -48,7 +48,7 @@ pub fn interop_python() -> PathBuf {
 /// Fail the test, never skip: a missing test tool must not hide the interop
 /// check from a local full-suite run or a review.
 fn fail_missing_tool(message: &str) -> ! {
-    panic!("FLA-253 interop test cannot run: {message}");
+    panic!("Iceberg interop test cannot run: {message}");
 }
 
 /// The pinned PyIceberg interpreter with the exact pinned versions; fails the
