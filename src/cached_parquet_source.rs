@@ -1635,8 +1635,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_scan_reserves_one_fetch_at_a_time_and_releases_it() {
-        use datafusion::physical_plan::ExecutionPlan;
-
         let fixture = decode_fixture(4, 2000);
         let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(
             64 << 20,
@@ -1726,7 +1724,6 @@ mod tests {
     #[tokio::test]
     async fn a_busy_pool_fails_the_scan_with_resources_exhausted_at_the_root() {
         use datafusion::execution::memory_pool::MemoryConsumer;
-        use datafusion::physical_plan::ExecutionPlan;
 
         let fixture = decode_fixture(1, 4000);
         let limit = fixture.largest_row_group + 8 * 1024;
@@ -1769,8 +1766,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_row_group_larger_than_the_pool_is_refused_at_the_root() {
-        use datafusion::physical_plan::ExecutionPlan;
-
         let fixture = decode_fixture(1, 4000);
         let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(1024));
         let (scan, context) = pooled_scan(&fixture, &pool, DataType::Utf8);
