@@ -359,8 +359,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   Kafka client buffers are outside this pool (see the read-ahead bullet in section 7). The
   Parquet decoder's buffered fetches are reserved from the same pool on every Parquet scan path
   (native segments, filtered scans, cache fills, sort pushdown and foreign Iceberg scans):
-  each scan stream (partition) has one reservation, resized as its decoder moves between
-  row groups and kept across its files until the stream ends, not tied to downstream view
+  each scan stream (partition) has one reservation that only grows, to the most the stream has
+  held at once, shared by its readers across files and released once when the stream ends, not tied to downstream view
   buffers. A fetch larger
   than the pool is refused without evicting any cache entry; one that does not fit after
   reclaiming idle cache fails the query with the root resources-exhausted error naming the

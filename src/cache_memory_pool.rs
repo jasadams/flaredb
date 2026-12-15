@@ -102,14 +102,14 @@ impl DecodeReservation {
     }
 }
 
-/// The message of a [`DecoderRefusal`], or of a resources-exhausted error that
-/// already carries one, found anywhere in an error's source chain, so a scan
-/// can surface it as a root resources-exhausted error.
 /// A decoder refusal as a root resources-exhausted error; any other error as is.
 pub(crate) fn surface_decoder_refusal(error: DataFusionError) -> DataFusionError {
     decoder_refusal_message(&error).map_or(error, DataFusionError::ResourcesExhausted)
 }
 
+/// The message of a [`DecoderRefusal`], or of a resources-exhausted error that
+/// already carries one, found anywhere in an error's source chain, so a scan
+/// can surface it as a root resources-exhausted error.
 pub(crate) fn decoder_refusal_message(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {

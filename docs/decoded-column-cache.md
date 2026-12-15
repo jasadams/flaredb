@@ -69,10 +69,13 @@ Every Parquet scan path reserves what its decoder holds from storage from the
 query runtime's pool, whether or not anything is cached (so also with
 `--column-cache-size 0`): native segments, filtered scans, cache fills, sort
 pushdown and foreign Iceberg scans. Each scan stream (partition) has one
-reservation, resized between fetches and kept across the boundary between its
-files, so another consumer, such as a spilling sort, cannot take the room a
-running scan still needs. What a reader holds is the row group it is working on:
-a filtered scan fetches the predicate columns of a row group first and the rest
+reservation. It only grows, to the most the stream has held at once, and is
+released once when the stream ends, as a sort keeps its merge reservation: a scan
+that gave room back between row groups would hand it to a spilling operator in
+another partition and could not get it back. Every reader of the stream shares it
+(consecutive files; for an Iceberg scan the data file, its delete files and the
+raw cached read). What a reader holds is the row group it is working on: a
+filtered scan fetches the predicate columns of a row group first and the rest
 later and keeps both, so a fetch for the same row group adds to it and a fetch
 for another row group replaces it. The size is reserved before the bytes are
 read, so a partial read never holds memory. The reservation does not follow the
