@@ -1363,6 +1363,9 @@ async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_
 const FLA202_ROWS: usize = 4 * 8192;
 /// Fits three files plus the deepest fill's decoder read-ahead, not four.
 const FLA202_LIMIT: usize = 2100 * 1024;
+/// Fits two files and a decoder fetch, and clearly not a third, so the subset
+/// does not depend on how busy the decoders are when a fill is admitted.
+const FLA202_SMALL_LIMIT: usize = 1800 * 1024;
 const FLA202_SUM: &str = "SELECT SUM(id), SUM(value) FROM events";
 
 fn fla202_segments(root: &Path, files: usize) -> Vec<Arc<ParquetSegment>> {
@@ -1477,13 +1480,13 @@ async fn scan_larger_than_cache_keeps_a_stable_subset(budget: usize, pool_limit:
 
 #[tokio::test]
 async fn scan_larger_than_cache_retains_a_stable_subset_instead_of_churning() {
-    scan_larger_than_cache_keeps_a_stable_subset(FLA202_LIMIT, FLA202_LIMIT).await;
+    scan_larger_than_cache_keeps_a_stable_subset(FLA202_SMALL_LIMIT, FLA202_SMALL_LIMIT).await;
 }
 
 #[tokio::test]
 async fn scan_larger_than_a_cache_budget_below_the_pool_limit_never_decodes_then_drops() {
     // The retention budget is the binding limit; the pool has plenty of room.
-    scan_larger_than_cache_keeps_a_stable_subset(FLA202_LIMIT, FLA202_LIMIT * 4).await;
+    scan_larger_than_cache_keeps_a_stable_subset(FLA202_SMALL_LIMIT, FLA202_SMALL_LIMIT * 4).await;
 }
 
 /// FLA-202: the stable subset must not freeze the cache. When the working set

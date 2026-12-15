@@ -68,9 +68,11 @@ pub struct Cli {
     #[arg(long, default_value = "256M", env = "FLAREDB_INDEX_CACHE_SIZE")]
     pub index_cache_size: String,
 
-    /// Decoded column retention ceiling within the shared memory limit.
-    /// Default: auto (borrow unused shared memory). Queries reclaim idle entries.
-    /// Set 0 to disable retention, or specify a ceiling such as 512M or 2G.
+    /// Decoded column cache size within the shared memory limit.
+    /// Default: auto, which is 20% of `--memory-limit` (as `StarRocks` sizes its
+    /// data cache): a fixed room that query and decode memory cannot take
+    /// and that is not borrowed from them. Queries still reclaim idle entries.
+    /// Set 0 to disable retention, or specify a size such as 512M or 2G.
     #[arg(long, default_value = "auto", env = "FLAREDB_COLUMN_CACHE_SIZE")]
     pub column_cache_size: String,
 
@@ -333,7 +335,8 @@ pub fn resolve_kafka_read_ahead(
         .with_context(|| format!("invalid --kafka-read-ahead value: '{value}'"))
 }
 
-/// Resolve the retention ceiling; cached columns share the query memory budget.
+/// Resolve the cache size: `auto` is 20% of the shared memory limit; an explicit
+/// size may not exceed the limit.
 pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usize> {
     if value.eq_ignore_ascii_case("auto") {
         if memory_limit == 0 {
@@ -341,7 +344,7 @@ pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usi
                 "cannot size the decoded column cache without a memory limit; specify --memory-limit"
             );
         }
-        return Ok(memory_limit);
+        return Ok(memory_limit / 5);
     }
     let bytes = parse_memory_size(value)
         .with_context(|| format!("invalid --column-cache-size value: '{value}'"))?;
@@ -377,11 +380,11 @@ mod tests {
     }
 
     #[test]
-    fn automatic_column_cache_uses_shared_budget() {
-        assert_eq!(resolve_column_cache_size("auto", 1 << 30).unwrap(), 1 << 30);
+    fn automatic_column_cache_is_a_fifth_of_the_shared_budget() {
+        assert_eq!(resolve_column_cache_size("auto", 5 << 30).unwrap(), 1 << 30);
         assert_eq!(
-            resolve_column_cache_size("auto", 16 << 30).unwrap(),
-            16 << 30
+            resolve_column_cache_size("auto", 20 << 30).unwrap(),
+            4 << 30
         );
         assert_eq!(resolve_column_cache_size("0", 0).unwrap(), 0);
         assert!(resolve_column_cache_size("auto", 0).is_err());

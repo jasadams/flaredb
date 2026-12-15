@@ -349,7 +349,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
   `--bloom-filter-cache-size`).
 - **Decoded column cache** (`src/column_cache.rs`, `docs/decoded-column-cache.md`): whole
   decoded Parquet columns, keyed by immutable file identity; filters and validity apply after.
-  `--column-cache-size` (default `auto`).
+  `--column-cache-size` (default `auto`, 20% of `--memory-limit`, as StarRocks sizes its data cache).
 - **Footer cache** (`src/parquet_metadata_cache.rs`): Parquet metadata, with object identity
   checks for S3 (a custom cache; the design replaces it with DataFusion's).
 - **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of detected

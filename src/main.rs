@@ -136,7 +136,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         column_cache_bytes,
         memory_limit_bytes,
-        "Decoded columns share query memory"
+        "Decoded column cache sized within the shared memory limit (auto is 20% of it)"
     );
 
     let parquet_metadata_cache =

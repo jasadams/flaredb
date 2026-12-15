@@ -134,9 +134,6 @@ pub struct SharedCacheMemoryPool {
     inner: TrackConsumersPool<FairSpillPool>,
     total: Mutex<usize>,
     peak: AtomicUsize,
-    /// Bytes the Parquet decoders hold now, and the most they have held at once.
-    decode_reserved: AtomicUsize,
-    decode_peak: AtomicUsize,
     cache: Mutex<Weak<DecodedColumnCache>>,
     buffers: Mutex<HashMap<usize, Weak<BufferLease>>>,
 }
@@ -149,8 +146,6 @@ impl SharedCacheMemoryPool {
             inner: TrackConsumersPool::new(FairSpillPool::new(limit), NonZeroUsize::MIN),
             total: Mutex::new(0),
             peak: AtomicUsize::new(0),
-            decode_reserved: AtomicUsize::new(0),
-            decode_peak: AtomicUsize::new(0),
             cache: Mutex::new(Weak::new()),
             buffers: Mutex::new(HashMap::new()),
         }
@@ -165,30 +160,6 @@ impl SharedCacheMemoryPool {
     #[cfg(test)]
     pub(crate) fn consumers_report(&self) -> String {
         self.inner.report_top(32)
-    }
-
-    /// The most the Parquet decoders have held at once. Cache admission keeps
-    /// this much of the pool out of retention, so a scan's next fetch never has
-    /// to evict what the cache holds.
-    #[must_use]
-    pub fn decode_peak_bytes(&self) -> usize {
-        self.decode_peak.load(Ordering::Relaxed)
-    }
-
-    /// What the Parquet decoders hold right now.
-    #[must_use]
-    pub fn decode_reserved_bytes(&self) -> usize {
-        self.decode_reserved.load(Ordering::Relaxed)
-    }
-
-    fn note_decode_growth(&self, reservation: &MemoryReservation, additional: usize) {
-        if reservation.consumer().name() == PARQUET_DECODE_CONSUMER {
-            let now = self
-                .decode_reserved
-                .fetch_add(additional, Ordering::Relaxed)
-                + additional;
-            self.decode_peak.fetch_max(now, Ordering::Relaxed);
-        }
     }
 
     /// Memory the pool can still grant without reclaiming anything.
@@ -399,7 +370,6 @@ impl MemoryPool for SharedCacheMemoryPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.inner.grow(reservation, additional);
-        self.note_decode_growth(reservation, additional);
         *total += additional;
         self.peak.fetch_max(*total, Ordering::Relaxed);
     }
@@ -409,9 +379,6 @@ impl MemoryPool for SharedCacheMemoryPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.inner.shrink(reservation, shrink);
-        if reservation.consumer().name() == PARQUET_DECODE_CONSUMER {
-            self.decode_reserved.fetch_sub(shrink, Ordering::Relaxed);
-        }
         *total -= shrink;
     }
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
@@ -430,7 +397,6 @@ impl MemoryPool for SharedCacheMemoryPool {
                     )))
                 } else {
                     let result = self.inner.try_grow(reservation, additional).map(|()| {
-                        self.note_decode_growth(reservation, additional);
                         *total += additional;
                         self.peak.fetch_max(*total, Ordering::Relaxed);
                     });

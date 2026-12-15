@@ -831,28 +831,16 @@ impl DecodedColumnCache {
         // memory: the rest of a grant is already out of that figure.
         let owed = inner.pool_owed();
         let budget_free = self.budget.saturating_sub(inner.stats.bytes + pending);
-        // Retention needs the decoded columns only. The pool must also hold
-        // what scans decode at once: the largest fetch this fill needs, or more
-        // once scans have shown more. That room is measured against the pool
-        // without what decoders hold at this instant, so the decision does not
-        // depend on how busy they are. A cache that fills the pool makes every
-        // later fetch evict what the cache holds, and the columns it evicts are
-        // decoded again by the next scan.
-        let pool_free_of_decoders = self.memory_pool.as_ref().map_or(usize::MAX, |pool| {
-            pool.free_bytes()
-                .saturating_add(pool.decode_reserved_bytes())
-                .saturating_sub(owed)
-        });
-        let decode_room = self
+        // Retention needs the decoded columns only; the pool must also hold the
+        // decoder's fetch for the columns this fill loads while it decodes them.
+        let pool_free = self
             .memory_pool
             .as_ref()
-            .map_or(0, |pool| pool.decode_peak_bytes())
-            .max(read_ahead_bytes);
-        let shortfall = decoded.saturating_sub(budget_free).max(
-            decoded
-                .saturating_add(decode_room)
-                .saturating_sub(pool_free_of_decoders),
-        );
+            .map_or(usize::MAX, |pool| pool.free_bytes().saturating_sub(owed));
+        let pool_needed = decoded.saturating_add(read_ahead_bytes);
+        let shortfall = decoded
+            .saturating_sub(budget_free)
+            .max(pool_needed.saturating_sub(pool_free));
         if shortfall > 0 {
             // The access that led here is already counted; the candidate
             // competes on its earlier accesses, so equal popularity never
@@ -1496,43 +1484,6 @@ mod tests {
         assert_eq!(pending(&cache), 800, "the fetch is not part of the grant");
         drop(admitted);
         assert_eq!(pending(&cache), 0);
-    }
-
-    #[test]
-    fn admission_leaves_the_room_scans_have_shown_they_decode_in() {
-        let pool = Arc::new(SharedCacheMemoryPool::new(1000));
-        let cache =
-            DecodedColumnCache::with_memory_pool(10_000, Arc::clone(&pool), NonZeroUsize::MIN);
-        let pool_trait: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            Arc::clone(&pool) as _;
-        // Scans held 400 bytes at once, then finished.
-        let decode = crate::cache_memory_pool::DecodeReservation::new(&pool_trait);
-        decode.try_resize(400).unwrap();
-        decode.try_resize(0).unwrap();
-        assert_eq!(pool.decode_peak_bytes(), 400);
-
-        // 700 would leave less than the 400 scans have needed at once.
-        assert!(
-            cache
-                .admit("too-big", &[0], &HashMap::from([(0, 700)]), 0)
-                .is_err()
-        );
-        // Concurrent fills are admitted only while the observed room remains:
-        // two of 300 fit beside 400 of headroom, a third does not.
-        let first = cache
-            .admit("first", &[0], &HashMap::from([(0, 300)]), 0)
-            .unwrap();
-        let second = cache
-            .admit("second", &[0], &HashMap::from([(0, 300)]), 0)
-            .unwrap();
-        assert!(
-            cache
-                .admit("third", &[0], &HashMap::from([(0, 300)]), 0)
-                .is_err(),
-            "N fills admitted before any decoder reserves cannot all take the decode room"
-        );
-        assert_eq!(cache.stats().evictions, 0);
-        drop((first, second));
     }
 
     #[test]

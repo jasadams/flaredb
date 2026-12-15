@@ -35,9 +35,10 @@ a stable subset instead of decoding and discarding the whole table on every run,
 newly hot table displaces entries nobody reads any more.
 
 Caching is enabled by default. `--column-cache-size auto` (also
-`FLAREDB_COLUMN_CACHE_SIZE=auto`) sets the retention ceiling to the shared
-memory limit. Cached data borrows otherwise unused managed memory; query
-reservations can reclaim it. `--column-cache-size 0` disables retention. An
+`FLAREDB_COLUMN_CACHE_SIZE=auto`) sizes the cache at 20% of the shared memory
+limit, a fixed room separate from query and decode memory (the same default as
+StarRocks' data cache). Query reservations can still reclaim idle entries.
+`--column-cache-size 0` disables retention. An
 explicit ceiling such as `2G` must fit within `--memory-limit`. The existing
 memory limit defaults to 75% of detected system/container memory. If detection
 is unavailable, specify the memory limit explicitly to use caching.
@@ -53,12 +54,9 @@ checking file identity before continuation.
 
 Cold fills reserve memory incrementally before retaining each decoded batch.
 Fill concurrency is bounded. Admission checks that the decoded columns fit the
-retention budget and that, beside them, the pool keeps what the Parquet decoders
-need: the largest row group the fill reads, or, once scans have run, the most
-the decoders have held at once, measured without what they hold at this instant
-so the decision does not depend on how busy they are. Without that room a full
-cache makes every later fetch evict the columns it holds, and the next scan
-decodes them again. That room is not part of the grant and is never retained. If
+cache's own budget and that, beside them, the pool has room for the Parquet
+decoder's fetch of the largest row group of the columns the fill loads. That
+fetch is not part of the grant and is never retained. If
 complete-file caching cannot be admitted, the native scan uses its streaming
 reader without retaining the partial fill. Actual storage or decoding errors
 remain errors. Cancellation and failed fills release their reservations.
