@@ -1398,7 +1398,7 @@ These are flagged, not resolved here.
      (`lsm-tree/src/config/mod.rs:263-264`; read in `table/mod.rs:506-545`, sizes at
      `table/mod.rs:169-184`). Filters are bloom at 10 bits per key
      (`config/mod.rs:288`) = 1.25 B/key; index entries are one per 4 KiB data block
-     (`config/mod.rs:259`, data blocks compress to ~25 B/key of disk), well under 1 B/key. So
+     (`config/mod.rs:261`, data blocks compress to ~25 B/key of disk), well under 1 B/key. So
      pinned structures are ~1.5 B/key **only for L0 and L1**: L0 holds up to 4 tables and L1's
      target is 4 × 64 MiB = 256 MiB (`compaction/leveled/mod.rs:138-139,184`), so they are
      bounded at roughly 256 MiB ÷ 25 B/key × 1.5 B ≈ 15–30 MB regardless of total key count.
