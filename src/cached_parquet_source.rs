@@ -697,6 +697,9 @@ impl FileSource for CachedParquetSource {
     fn table_schema(&self) -> &TableSchema {
         self.inner.table_schema()
     }
+    fn reorder_files(&self, files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+        self.inner.reorder_files(files)
+    }
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource> {
         self.wrap(self.inner.with_batch_size(batch_size))
     }
