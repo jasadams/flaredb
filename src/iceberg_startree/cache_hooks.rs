@@ -122,12 +122,14 @@ impl WorkerIcebergReadHooks {
                     .unwrap_or_else(|| self.execution.config.batch_size()),
             );
         let source: Arc<dyn FileSource> = source;
-        let source: Arc<dyn FileSource> =
-            Arc::new(crate::cached_parquet_source::CachedParquetSource::new(
+        let source: Arc<dyn FileSource> = Arc::new(
+            crate::cached_parquet_source::CachedParquetSource::new(
                 source,
                 Arc::clone(&self.decoded),
                 url.as_str().to_owned(),
-            ));
+            )
+            .with_memory_pool(Arc::clone(&self.execution.runtime.memory_pool)),
+        );
         let projection = (0..scan.resolved_schema.fields().len())
             .filter(|index| scan.projection.leaf_included(*index))
             .collect();
@@ -158,7 +160,14 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
         context: ParquetReadContext,
         reader: Box<dyn AsyncFileReader>,
     ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
-        super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)
+        // Metadata caching sits inside; the decoder's fetches are reserved from
+        // the query runtime's pool outside it.
+        let reader =
+            super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)?;
+        Ok(crate::cached_parquet_source::pooled_reader(
+            reader,
+            Arc::clone(&self.execution.runtime.memory_pool),
+        ))
     }
 
     fn read_raw(

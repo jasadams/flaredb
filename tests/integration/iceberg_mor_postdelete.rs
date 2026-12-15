@@ -1111,6 +1111,64 @@ async fn worker_footer_cache_preserves_both_delete_kinds_and_decoded_bypass() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_bearing_iceberg_scan_reserves_its_decoder_fetches_from_the_query_pool() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::execution::memory_pool::MemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionContext;
+    use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
+    use rust_olap::column_cache::DecodedColumnCache;
+    use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
+    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
+    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+
+    let tmp = tempfile::tempdir().expect("fixture");
+    let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
+    let metadata = Arc::new(ParquetMetadataCache::new(64));
+    let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
+    let pool = Arc::new(SharedCacheMemoryPool::new(64 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as _)
+        .build_arc()
+        .expect("runtime with the shared pool");
+    let config = rust_olap::default_session_config()
+        .with_batch_size(2)
+        .with_extension(WorkerIcebergReadHooks::extension(
+            Arc::clone(&metadata),
+            Arc::clone(&decoded),
+        ));
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let provider = IcebergScanProvider::new(table, SnapshotId(1)).expect("owned provider");
+
+    assert_eq!(pool.peak_reserved_bytes(), 0);
+    let plan = provider
+        .scan(&ctx.state(), Some(&vec![2]), &[], None)
+        .await
+        .expect("delete-bound scan");
+    let batches: Vec<RecordBatch> = plan
+        .execute(0, ctx.task_ctx())
+        .expect("stream")
+        .try_collect()
+        .await
+        .expect("post-delete rows");
+    assert_eq!(duration_values(&batches, 0), vec![20, 30, 40, 50]);
+    assert_eq!(
+        decoded.stats().entries,
+        0,
+        "a delete-bearing read is not cached"
+    );
+    assert!(
+        pool.peak_reserved_bytes() > 0,
+        "a read that bypasses the decoded cache still reserves its decoder fetches"
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "every reservation is released with the scan"
+    );
+}
+
 async fn decoded_two_file_budget(
     table: &iceberg::table::Table,
     metadata: &Arc<rust_olap::parquet_metadata_cache::ParquetMetadataCache>,

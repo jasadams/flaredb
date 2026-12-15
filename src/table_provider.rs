@@ -673,6 +673,9 @@ impl SegmentTable {
                 store_url.as_str().to_owned(),
             )
             .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache))
+            // Decode accounting follows the query's runtime, not the column
+            // cache: it holds with retention disabled too.
+            .with_memory_pool(Arc::clone(&state.runtime_env().memory_pool))
             .with_scan_policy(if complete_columns {
                 crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
             } else {

@@ -11,7 +11,6 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use bytes::Bytes;
 use datafusion::arrow::array::ArrayData;
 use datafusion::arrow::array::{Array, RecordBatch, RecordBatchOptions, make_array};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -24,8 +23,100 @@ use crate::column_cache::DecodedColumnCache;
 
 /// Consumer name of the reservations that hold decoded column buffers.
 const CACHE_FILL_CONSUMER: &str = "decoded-column-buffers";
-/// Consumer name of the byte ranges the Parquet decoder has read but not decoded.
+/// Consumer name of the Parquet decoder's in-flight fetch reservation.
 const PARQUET_DECODE_CONSUMER: &str = "parquet-decode-buffers";
+
+/// A Parquet decoder fetch that the shared pool refused. Distinct from a cache
+/// fill's admission denial: a decoder refusal fails the query, it never
+/// re-streams a file uncached.
+#[derive(Debug)]
+pub(crate) struct DecoderRefusal {
+    bytes: usize,
+    limit: Option<usize>,
+    reserved: usize,
+}
+
+impl fmt::Display for DecoderRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.limit {
+            Some(limit) => write!(
+                formatter,
+                "Parquet decoder fetch refused: {} bytes requested, shared memory limit {} bytes (--memory-limit), {} reserved",
+                self.bytes, limit, self.reserved
+            ),
+            None => write!(
+                formatter,
+                "Parquet decoder fetch refused: {} bytes requested, no finite shared memory limit (--memory-limit), {} reserved",
+                self.bytes, self.reserved
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DecoderRefusal {}
+
+/// Holds one decoder fetch's reservation. Dropping it releases the reservation;
+/// the fetched `Bytes` themselves stay valid for as long as the decoder or a
+/// downstream view buffer references them.
+#[derive(Debug)]
+pub(crate) struct ByteRangeReservation {
+    _reservation: Option<MemoryReservation>,
+}
+
+/// Reserve one Parquet decoder fetch (all ranges of a `get_byte_ranges` call)
+/// from the shared pool, reclaiming idle cached columns when needed.
+///
+/// A fetch larger than the whole limit is refused before any reclaim, so a
+/// request that can never fit does not evict a warm cache.
+///
+/// # Errors
+/// Returns a [`DecoderRefusal`] naming the bytes wanted, the pool limit and the
+/// bytes currently reserved.
+pub(crate) fn reserve_byte_ranges(
+    pool: &Arc<dyn MemoryPool>,
+    bytes: usize,
+) -> Result<ByteRangeReservation, DecoderRefusal> {
+    let limit = match pool.memory_limit() {
+        MemoryLimit::Finite(limit) if limit != usize::MAX => Some(limit),
+        _ => None,
+    };
+    if bytes == 0 {
+        return Ok(ByteRangeReservation { _reservation: None });
+    }
+    if let Some(limit) = limit
+        && bytes > limit
+    {
+        return Err(DecoderRefusal {
+            bytes,
+            limit: Some(limit),
+            reserved: pool.reserved(),
+        });
+    }
+    let reservation = MemoryConsumer::new(PARQUET_DECODE_CONSUMER).register(pool);
+    if reservation.try_grow(bytes).is_err() {
+        return Err(DecoderRefusal {
+            bytes,
+            limit,
+            reserved: pool.reserved(),
+        });
+    }
+    Ok(ByteRangeReservation {
+        _reservation: Some(reservation),
+    })
+}
+
+/// The message of a [`DecoderRefusal`] found anywhere in a `DataFusion` error's
+/// source chain, so a scan can surface it as a root resources-exhausted error.
+pub(crate) fn decoder_refusal_message(error: &DataFusionError) -> Option<String> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(refusal) = current.downcast_ref::<DecoderRefusal>() {
+            return Some(refusal.to_string());
+        }
+        source = current.source();
+    }
+    None
+}
 
 /// Retains spill fairness and consumer diagnostics while enforcing the total
 /// across both spillable query reservations and unspillable decoded buffers.
@@ -55,6 +146,12 @@ impl SharedCacheMemoryPool {
     #[must_use]
     pub const fn limit_bytes(&self) -> usize {
         self.limit
+    }
+
+    /// The consumers holding memory, as the pool reports them in its errors.
+    #[cfg(test)]
+    pub(crate) fn consumers_report(&self) -> String {
+        self.inner.report_top(32)
     }
 
     /// Memory the pool can still grant without reclaiming anything.
@@ -104,52 +201,6 @@ impl SharedCacheMemoryPool {
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
-    }
-
-    /// Claim one storage read's byte ranges with a single reservation. The
-    /// Parquet push decoder buffers a whole row group's projected column chunks
-    /// before decoding any batch, so these bytes are decode memory that must be
-    /// inside the pool's total. A partial grant must never hold memory, hence
-    /// one reservation for the whole call.
-    ///
-    /// The reservation follows the returned buffers: it is released when the
-    /// decoder has consumed and dropped every range of the call.
-    ///
-    /// # Errors
-    /// Returns an admission error naming the requested bytes and the shared
-    /// limit if the ranges do not fit; nothing is charged on failure.
-    pub fn claim_byte_ranges(self: &Arc<Self>, ranges: Vec<Bytes>) -> Result<Vec<Bytes>> {
-        let total = ranges.iter().map(Bytes::len).sum::<usize>();
-        if total == 0 {
-            return Ok(ranges);
-        }
-        let pool: Arc<dyn MemoryPool> = Arc::clone(self) as Arc<dyn MemoryPool>;
-        let reservation = MemoryConsumer::new(PARQUET_DECODE_CONSUMER).register(&pool);
-        reservation
-            .try_grow(total)
-            .map_err(|error| DataFusionError::External(Box::new(CacheAdmissionDenied(error))))?;
-        let lease = Arc::new(SharedByteRangeLease {
-            _reservation: reservation,
-        });
-        Ok(ranges
-            .into_iter()
-            .map(|bytes| {
-                Bytes::from_owner(SharedRange {
-                    bytes,
-                    _lease: Arc::clone(&lease),
-                })
-            })
-            .collect())
-    }
-
-    /// Claim a single storage range. See [`Self::claim_byte_ranges`].
-    ///
-    /// # Errors
-    /// Returns an admission error if the range does not fit.
-    pub fn claim_bytes(self: &Arc<Self>, bytes: Bytes) -> Result<Bytes> {
-        self.claim_byte_ranges(vec![bytes])?
-            .pop()
-            .ok_or_else(|| DataFusionError::Internal("claimed range disappeared".into()))
     }
 
     /// Bytes-owned buffers report zero Arrow capacity. Restore their charged
@@ -415,23 +466,6 @@ impl AsRef<[u8]> for BufferOwner {
     }
 }
 
-/// One reservation shared by every range of a decoder read.
-struct SharedByteRangeLease {
-    _reservation: MemoryReservation,
-}
-
-/// A byte range whose lifetime keeps the call's shared reservation alive.
-struct SharedRange {
-    bytes: Bytes,
-    _lease: Arc<SharedByteRangeLease>,
-}
-
-impl AsRef<[u8]> for SharedRange {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes.as_ref()
-    }
-}
-
 /// The error for a cache fill that must stream uncached instead.
 pub(crate) fn admission_denied(reason: impl Into<String>) -> DataFusionError {
     DataFusionError::External(Box::new(CacheAdmissionDenied(
@@ -439,8 +473,7 @@ pub(crate) fn admission_denied(reason: impl Into<String>) -> DataFusionError {
     )))
 }
 
-/// A cache-fill or decode-buffer admission failure, distinguishable from
-/// errors in the reader.
+/// A cache-fill admission failure, distinguishable from errors in the reader.
 #[derive(Debug)]
 struct CacheAdmissionDenied(DataFusionError);
 
@@ -457,19 +490,7 @@ impl std::error::Error for CacheAdmissionDenied {
 }
 
 pub(crate) fn is_cache_admission_denied(error: &DataFusionError) -> bool {
-    if matches!(error, DataFusionError::External(error) if error.is::<CacheAdmissionDenied>()) {
-        return true;
-    }
-    // A reader is wrapped by Parquet and DataFusion error types, so the marker
-    // sits below the outer error; admission still means "stream uncached".
-    let mut source = std::error::Error::source(error);
-    while let Some(error) = source {
-        if error.is::<CacheAdmissionDenied>() {
-            return true;
-        }
-        source = error.source();
-    }
-    false
+    matches!(error, DataFusionError::External(error) if error.is::<CacheAdmissionDenied>())
 }
 
 #[cfg(test)]
@@ -552,68 +573,88 @@ mod tests {
     }
 
     #[test]
-    fn claimed_byte_ranges_hold_one_reservation_until_every_range_drops() {
+    fn a_decoder_fetch_reserves_once_and_releases_on_drop() {
         let pool = Arc::new(SharedCacheMemoryPool::new(1 << 20));
-        let claimed = pool
-            .claim_byte_ranges(vec![
-                Bytes::from(vec![7u8; 4096]),
-                Bytes::from(vec![8u8; 1024]),
-            ])
-            .unwrap();
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let fetch = reserve_byte_ranges(&pool_trait, 5120).unwrap();
         assert_eq!(
             pool.reserved(),
             5120,
-            "one decoder read reserves the sum of its ranges"
+            "one decoder fetch reserves the sum of its ranges"
         );
-        let slice = claimed[0].slice(0..1024);
-        drop(claimed);
-        assert_eq!(
-            pool.reserved(),
-            5120,
-            "a page slice keeps the call's ranges reserved"
-        );
-        drop(slice);
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "the last reference releases every range of the call"
-        );
+        drop(fetch);
+        assert_eq!(pool.reserved(), 0, "moving on releases the fetch");
     }
 
     #[test]
-    fn a_byte_range_that_does_not_fit_is_denied_without_charging() {
+    fn a_decoder_fetch_larger_than_the_limit_is_refused_without_charging() {
         let pool = Arc::new(SharedCacheMemoryPool::new(1024));
-        let error = pool.claim_bytes(Bytes::from(vec![7u8; 2048])).unwrap_err();
-        assert!(is_cache_admission_denied(&error));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let error = reserve_byte_ranges(&pool_trait, 2048).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("shared memory budget (--memory-limit) 1024 bytes"),
-            "the refusal names the pool size: {error}"
+                .contains("2048 bytes requested, shared memory limit 1024 bytes (--memory-limit)"),
+            "the refusal names the bytes and the limit: {error}"
         );
-        assert_eq!(pool.reserved(), 0, "a refused range charges nothing");
+        assert_eq!(pool.reserved(), 0, "a refused fetch charges nothing");
         assert_eq!(
             pool.peak_reserved_bytes(),
             0,
-            "a refused range never raises the peak"
+            "a refused fetch never raises the peak"
         );
     }
 
+    #[tokio::test]
+    async fn a_fetch_bigger_than_the_limit_keeps_the_warm_cache_but_one_that_fits_reclaims_it() {
+        use std::collections::HashMap;
+
+        let limit = 1 << 20;
+        let pool = Arc::new(SharedCacheMemoryPool::new(limit));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let cache =
+            DecodedColumnCache::with_memory_pool(limit, Arc::clone(&pool), NonZeroUsize::MIN);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..100))],
+        )
+        .unwrap();
+        cache
+            .get_or_load(
+                "warm",
+                Arc::clone(&schema),
+                &[0],
+                &HashMap::from([(0, 800)]),
+                |_| async move { Ok(vec![batch]) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.stats().entries, 1);
+
+        // Nothing can make room for more than the whole limit, so the warm
+        // entry must survive the refusal.
+        assert!(reserve_byte_ranges(&pool_trait, limit + 1).is_err());
+        assert_eq!(cache.stats().entries, 1, "a hopeless fetch evicts nothing");
+        assert_eq!(cache.stats().evictions, 0);
+
+        // A fetch that fits only once the idle entry is gone reclaims it.
+        let fetch = reserve_byte_ranges(&pool_trait, limit).unwrap();
+        assert_eq!(cache.stats().entries, 0, "idle cached columns make room");
+        assert_eq!(pool.reserved(), limit);
+        drop(fetch);
+    }
+
     #[test]
-    fn a_multi_range_read_that_does_not_fit_charges_nothing() {
-        let pool = Arc::new(SharedCacheMemoryPool::new(4096));
-        let error = pool
-            .claim_byte_ranges(vec![
-                Bytes::from(vec![7u8; 2048]),
-                Bytes::from(vec![8u8; 4096]),
-            ])
-            .unwrap_err();
-        assert!(is_cache_admission_denied(&error));
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "a call that does not fit its whole read holds no partial grant"
-        );
+    fn a_decoder_refusal_is_found_through_the_parquet_error_chain() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let refusal = reserve_byte_ranges(&pool_trait, 2048).unwrap_err();
+        let error =
+            DataFusionError::from(parquet::errors::ParquetError::External(Box::new(refusal)));
+        let message = decoder_refusal_message(&error).expect("refusal is in the chain");
+        assert!(message.contains("2048 bytes requested"));
+        assert!(decoder_refusal_message(&DataFusionError::Execution("x".into())).is_none());
     }
 
     #[test]

@@ -363,7 +363,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   next fetch or the stream ends, not when downstream view buffers are dropped. A fetch larger
   than the pool is refused without evicting any cache entry; one that does not fit after
   reclaiming idle cache fails the query with the root resources-exhausted error naming the
-  bytes wanted, the pool size and `--memory-limit`. Decoded batches handed downstream are the
+  bytes wanted, the pool size and `--memory-limit`. The reservation comes from the query
+  runtime's pool, so it applies with `--column-cache-size 0` too. Decoded batches handed downstream are the
   consumer's to account, as any other Arrow batch in a DataFusion plan.
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes)` from the shared pool

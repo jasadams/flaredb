@@ -167,6 +167,29 @@ async fn query_pool_pressure_reclaims_idle_sql_cache_and_allows_refill() {
 }
 
 #[tokio::test]
+async fn scan_reserves_decoder_fetches_even_with_retention_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(tmp.path(), 1);
+    // A zero retention budget: the provider substitutes an unpooled cache, so
+    // decode accounting must come from the query's runtime pool.
+    let pool = Arc::new(SharedCacheMemoryPool::new(64 * 1024));
+    let cache = DecodedColumnCache::with_memory_pool(0, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = context(vec![local_segment(tmp.path(), None)], &cache);
+    assert_eq!(pool.peak_reserved_bytes(), 0);
+    assert_eq!(
+        rows(&ctx, "SELECT value FROM events").await.len(),
+        3,
+        "all rows are returned"
+    );
+    assert!(
+        pool.peak_reserved_bytes() > 0,
+        "the decoder's fetch is reserved although nothing is retained"
+    );
+    assert_eq!(cache.stats().entries, 0);
+    assert_eq!(pool.reserved(), 0, "released with the scan");
+}
+
+#[tokio::test]
 async fn sql_array_slice_keeps_shared_reservation_until_last_owner_drops() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
@@ -393,6 +416,7 @@ fn write_pressure_file_with_row_groups(
 async fn near_full_warm_projection_yields_memory_to_real_grouped_sql() {
     const ROWS: usize = 7 * 8192;
     const GROUPS: usize = 2048;
+    // Two decoded columns plus one 8192-row group of decoder fetch.
     const LIMIT: usize = 1055 * 1024;
     let tmp = tempfile::tempdir().unwrap();
     // One DataFusion batch per row group, so the small-row-group fixture does

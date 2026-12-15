@@ -113,8 +113,6 @@ pub struct ColumnCacheStats {
 struct FillAccount {
     /// Decoded-column room granted and not yet stored.
     remaining: usize,
-    /// One row group of decoder read-ahead, held for the fill's whole decode.
-    read_ahead: usize,
     /// Bytes this fill has charged to the shared pool, so already out of the
     /// pool's own free figure, and not yet stored.
     charged: usize,
@@ -190,10 +188,7 @@ impl Inner {
 
     /// Room granted to fills that have not stored it yet.
     fn pending_total(&self) -> usize {
-        self.fills
-            .values()
-            .map(|fill| fill.remaining.saturating_add(fill.read_ahead))
-            .sum()
+        self.fills.values().map(|fill| fill.remaining).sum()
     }
 
     /// Room the pool still owes to fills in flight: per fill, what it was
@@ -202,11 +197,7 @@ impl Inner {
     fn pool_owed(&self) -> usize {
         self.fills
             .values()
-            .map(|fill| {
-                fill.remaining
-                    .saturating_add(fill.read_ahead)
-                    .saturating_sub(fill.charged)
-            })
+            .map(|fill| fill.remaining.saturating_sub(fill.charged))
             .sum()
     }
 
@@ -359,7 +350,10 @@ struct CacheLookup {
 pub struct FillSizes<'a> {
     /// Expected decoded size by column index, from the file's own metadata.
     pub estimated_bytes: &'a HashMap<usize, usize>,
-    /// One row group of decoder read-ahead that the fill holds while decoding.
+    /// The largest row group's encoded bytes: what the Parquet decoder will
+    /// reserve from the pool while it decodes the fill. Admission only checks
+    /// that this fits beside the decoded columns. It is never granted or
+    /// retained: the decoder's own reservation is the only accounting for it.
     pub read_ahead_bytes: usize,
 }
 
@@ -731,7 +725,7 @@ impl DecodedColumnCache {
             })?;
             // Held until the columns are stored (or the fill fails or is
             // cancelled), so concurrent fills see what this one was granted.
-            let admission = self.admit_with_read_ahead(
+            let admission = self.admit(
                 file_key,
                 &missing,
                 sizes.estimated_bytes,
@@ -772,11 +766,13 @@ impl DecodedColumnCache {
     /// caller streams the file once instead of decoding it twice.
     ///
     /// Sizes come from the size measured when the column was last decoded,
-    /// else from `estimated_bytes`; a column with neither is an error. The
-    /// grant also covers `read_ahead_bytes`, the largest row group's encoded
-    /// column bytes, because the Parquet decoder buffers a whole row group
-    /// before it yields the batches those columns are decoded into.
-    fn admit_with_read_ahead(
+    /// else from `estimated_bytes`; a column with neither is an error.
+    /// `read_ahead_bytes`, the largest row group's encoded column bytes, is the
+    /// fetch the Parquet decoder will reserve from the pool while it decodes the
+    /// fill. Admission checks that it fits beside the decoded columns in free
+    /// pool memory, but it is not part of the grant and not retention: the
+    /// decoder's own reservation is the only accounting for it.
+    pub(crate) fn admit(
         &self,
         file_key: &str,
         missing: &[usize],
@@ -806,7 +802,6 @@ impl DecodedColumnCache {
                 "the file's columns are larger than the cache budget",
             ));
         }
-        let needed = decoded.saturating_add(read_ahead_bytes);
         let pending = inner.pending_total();
         // Only what the pool still owes to fills counts against its free
         // memory: the rest of a grant is already out of that figure.
@@ -816,8 +811,13 @@ impl DecodedColumnCache {
             .as_ref()
             .map_or(usize::MAX, |pool| pool.free_bytes().saturating_sub(owed));
         let budget_free = self.budget.saturating_sub(inner.stats.bytes + pending);
-        let free = budget_free.min(pool_free);
-        if needed > free {
+        // Retention needs the decoded columns only; the pool must also hold the
+        // decoder's fetch while they are decoded.
+        let pool_needed = decoded.saturating_add(read_ahead_bytes);
+        let shortfall = decoded
+            .saturating_sub(budget_free)
+            .max(pool_needed.saturating_sub(pool_free));
+        if shortfall > 0 {
             // The access that led here is already counted; the candidate
             // competes on its earlier accesses, so equal popularity never
             // displaces and a cyclic scan keeps a stable subset.
@@ -830,7 +830,7 @@ impl DecodedColumnCache {
                 })
                 .max()
                 .unwrap_or(0);
-            if !inner.displace(file_key, needed - free, candidate) {
+            if !inner.displace(file_key, shortfall, candidate) {
                 return Err(crate::cache_memory_pool::admission_denied(
                     "the cache is full of columns that are at least as popular",
                 ));
@@ -840,7 +840,6 @@ impl DecodedColumnCache {
             file_key.to_owned(),
             FillAccount {
                 remaining: decoded,
-                read_ahead: read_ahead_bytes,
                 charged: 0,
             },
         );
@@ -849,18 +848,6 @@ impl DecodedColumnCache {
             cache: self,
             file_key: file_key.to_owned(),
         })
-    }
-
-    /// Admit a fill without a decoder read-ahead grant. Test and utility entry;
-    /// production scans pass the largest row group's encoded bytes.
-    #[cfg(test)]
-    pub(crate) fn admit(
-        &self,
-        file_key: &str,
-        missing: &[usize],
-        estimated_bytes: &HashMap<usize, usize>,
-    ) -> Result<Admission<'_>> {
-        self.admit_with_read_ahead(file_key, missing, estimated_bytes, 0)
     }
 
     fn begin_load<'a>(&'a self, location: &str, file_key: &str) -> FileLoadLease<'a> {
@@ -1088,12 +1075,11 @@ impl DecodedColumnCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Room granted to other fills is theirs; this fill's own grant is free
-        // for its own columns. The row-group read-ahead is this fill's own room
-        // too and is not charged per stored column.
+        // for its own columns.
         let this_grant = inner
             .fills
             .get(&admission.file_key)
-            .map_or(0, |fill| fill.remaining.saturating_add(fill.read_ahead));
+            .map_or(0, |fill| fill.remaining);
         let others = inner.pending_total().saturating_sub(this_grant);
         self.store_column(&mut inner, key, column, lease, others);
         // Stored or dropped, the column leaves the grant in the same critical
@@ -1459,29 +1445,57 @@ mod tests {
     }
 
     #[test]
-    fn a_fill_grant_includes_one_row_groups_decoder_read_ahead() {
+    fn the_decoders_fetch_must_fit_the_pool_but_is_not_granted_or_retained() {
         let pool = Arc::new(SharedCacheMemoryPool::new(1000));
         let cache =
             DecodedColumnCache::with_memory_pool(10_000, Arc::clone(&pool), NonZeroUsize::MIN);
-        // Without read-ahead the decoded columns fit the pool.
-        drop(
-            cache
-                .admit_with_read_ahead("decoded", &[0], &HashMap::from([(0, 800)]), 0)
-                .unwrap(),
-        );
-        assert_eq!(pending(&cache), 0);
-        // The same columns plus a 300-byte row group do not.
-        let denied =
-            cache.admit_with_read_ahead("read-ahead", &[0], &HashMap::from([(0, 800)]), 300);
-        assert!(denied.is_err());
+        let columns = HashMap::from([(0, 800)]);
+        // Without a fetch the decoded columns fit the pool.
+        drop(cache.admit("decoded", &[0], &columns, 0).unwrap());
+        // The same columns plus a 300-byte fetch do not fit it.
+        assert!(cache.admit("too-big", &[0], &columns, 300).is_err());
         assert_eq!(pending(&cache), 0, "a refused fill grants nothing");
-        // The grant carries the read-ahead, so other fills see it as taken.
-        let admitted = cache
-            .admit_with_read_ahead("fits", &[0], &HashMap::from([(0, 800)]), 100)
-            .unwrap();
-        assert_eq!(pending(&cache), 900);
+        // One that fits is granted its decoded columns only.
+        let admitted = cache.admit("fits", &[0], &columns, 100).unwrap();
+        assert_eq!(pending(&cache), 800, "the fetch is not part of the grant");
         drop(admitted);
         assert_eq!(pending(&cache), 0);
+    }
+
+    #[test]
+    fn a_fetch_does_not_count_against_the_retention_budget() {
+        // Decoded 800 in a budget of 1000, with a 300-byte fetch the pool holds
+        // easily: the file is cached exactly as it was before fetches counted.
+        let pool = Arc::new(SharedCacheMemoryPool::new(10_000));
+        let cache =
+            DecodedColumnCache::with_memory_pool(1000, Arc::clone(&pool), NonZeroUsize::MIN);
+        assert!(
+            cache
+                .admit("fits", &[0], &HashMap::from([(0, 800)]), 300)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn two_concurrent_fills_see_no_phantom_shortfall() {
+        // The first fill's fetch is already reserved by its decoder (300 in the
+        // pool) and is not also owed by its grant, so the second fill, whose own
+        // fetch fits beside it, is admitted without evicting anything.
+        let pool = Arc::new(SharedCacheMemoryPool::new(2000));
+        let cache =
+            DecodedColumnCache::with_memory_pool(10_000, Arc::clone(&pool), NonZeroUsize::MIN);
+        let pool_trait: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::clone(&pool) as _;
+        let first = cache
+            .admit("first", &[0], &HashMap::from([(0, 600)]), 300)
+            .unwrap();
+        let first_fetch = crate::cache_memory_pool::reserve_byte_ranges(&pool_trait, 300).unwrap();
+        let second = cache
+            .admit("second", &[0], &HashMap::from([(0, 600)]), 300)
+            .unwrap();
+        assert_eq!(cache.stats().evictions, 0);
+        assert_eq!(pending(&cache), 1200);
+        drop((first, second, first_fetch));
     }
 
     #[tokio::test]
@@ -1490,25 +1504,31 @@ mod tests {
         let cache =
             DecodedColumnCache::with_memory_pool(4000, Arc::clone(&pool), NonZeroUsize::MIN);
         // A was granted 100 but its decode charges about 800 to the pool.
-        let _first = cache.admit("a", &[0], &HashMap::from([(0, 100)])).unwrap();
+        let _first = cache
+            .admit("a", &[0], &HashMap::from([(0, 100)]), 0)
+            .unwrap();
         let _claimed = cache
             .claim_fill_batch("a", data(&[0], 100).remove(0))
             .unwrap();
         let charged = pool.limit_bytes() - pool.free_bytes();
         assert!((800..=900).contains(&charged), "charged {charged}");
         // B was granted 1500 and has charged nothing yet.
-        let _second = cache.admit("b", &[0], &HashMap::from([(0, 1500)])).unwrap();
+        let _second = cache
+            .admit("b", &[0], &HashMap::from([(0, 1500)]), 0)
+            .unwrap();
         // The pool really has 4000 - charged - 1500 left for a third fill; A's
         // overcharge must not be netted against B's grant.
         let free = 4000 - charged - 1500;
         assert!(
             cache
-                .admit("c", &[0], &HashMap::from([(0, free + 1)]))
+                .admit("c", &[0], &HashMap::from([(0, free + 1)]), 0)
                 .is_err(),
             "one byte more than is really free is refused"
         );
         assert!(
-            cache.admit("c", &[0], &HashMap::from([(0, free)])).is_ok(),
+            cache
+                .admit("c", &[0], &HashMap::from([(0, free)]), 0)
+                .is_ok(),
             "exactly what is really free is admitted"
         );
     }
@@ -1518,7 +1538,9 @@ mod tests {
         let pool = Arc::new(SharedCacheMemoryPool::new(4000));
         let cache =
             DecodedColumnCache::with_memory_pool(4000, Arc::clone(&pool), NonZeroUsize::MIN);
-        let _fill = cache.admit("a", &[0], &HashMap::from([(0, 800)])).unwrap();
+        let _fill = cache
+            .admit("a", &[0], &HashMap::from([(0, 800)]), 0)
+            .unwrap();
         let claimed = cache
             .claim_fill_batch("a", data(&[0], 100).remove(0))
             .unwrap();
@@ -1535,7 +1557,9 @@ mod tests {
         let pool = Arc::new(SharedCacheMemoryPool::new(4000));
         let cache =
             DecodedColumnCache::with_memory_pool(4000, Arc::clone(&pool), NonZeroUsize::MIN);
-        let first = cache.admit("a", &[0], &HashMap::from([(0, 800)])).unwrap();
+        let first = cache
+            .admit("a", &[0], &HashMap::from([(0, 800)]), 0)
+            .unwrap();
         // The fill decodes and charges its whole grant to the pool.
         let claimed = cache
             .claim_fill_batch("a", data(&[0], 100).remove(0))
@@ -1545,7 +1569,9 @@ mod tests {
         // 3000 is free in the pool and in the budget. Counting the first grant
         // against the pool a second time would leave only 2200, so this fill
         // would have to displace someone; there is no one, so it would fail.
-        let second = cache.admit("b", &[0], &HashMap::from([(0, 3000)])).unwrap();
+        let second = cache
+            .admit("b", &[0], &HashMap::from([(0, 3000)]), 0)
+            .unwrap();
         assert_eq!(cache.stats().evictions, 0);
         drop((first, second, claimed));
         assert_eq!(pending(&cache), 0);
@@ -1615,10 +1641,14 @@ mod tests {
         // Two columns fit in the two free slots; a third would need the
         // resident, which is more popular than either newcomer.
         let first = cache
-            .admit("a", &[0], &HashMap::from([(0, col * 2)]))
+            .admit("a", &[0], &HashMap::from([(0, col * 2)]), 0)
             .unwrap();
         assert_eq!(pending(&cache), col * 2);
-        assert!(cache.admit("b", &[0], &HashMap::from([(0, col)])).is_err());
+        assert!(
+            cache
+                .admit("b", &[0], &HashMap::from([(0, col)]), 0)
+                .is_err()
+        );
         assert_eq!(
             cache.stats().evictions,
             0,
@@ -1626,7 +1656,11 @@ mod tests {
         );
         drop(first);
         assert_eq!(pending(&cache), 0);
-        assert!(cache.admit("b", &[0], &HashMap::from([(0, col)])).is_ok());
+        assert!(
+            cache
+                .admit("b", &[0], &HashMap::from([(0, col)]), 0)
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1634,7 +1668,7 @@ mod tests {
         let col = data(&[0], 8)[0].column(0).get_array_memory_size();
         let cache = DecodedColumnCache::new(col * 3);
         let granted = cache
-            .admit("granted", &[0], &HashMap::from([(0, col * 2)]))
+            .admit("granted", &[0], &HashMap::from([(0, col * 2)]), 0)
             .unwrap();
         // Estimated at one column, it decodes to three: only one column of room
         // is not promised to the other fill, so it is dropped, not stored.
