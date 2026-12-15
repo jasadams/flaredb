@@ -148,24 +148,47 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   `start_ingestion_pipeline` in `src/recovery.rs`). `--load-tables` and `.table` create tables
   from a config file that carries schema, ingestion and indexes; the table, with every setting,
   is created in Iceberg at once (section 8).
+- **Read-ahead.** Each partition holds one fixed Kafka read-ahead: `--kafka-read-ahead`
+  (default 4 MiB, env `FLAREDB_KAFKA_READ_AHEAD`), or the table's `kafkaReadAheadBytes`
+  setting when it has one. `KafkaReadAhead` (`src/ingestion/read_ahead.rs`) is the one place
+  that maps it onto librdkafka (`queued.max.messages.kbytes` at the setting's value,
+  `queued.min.messages` at the setting divided by the ~590 B FLA-200 record,
+  `fetch.max.bytes`/`fetch.message.max.bytes`/`message.max.bytes` at a quarter of it,
+  `fetch.queue.backoff.ms` 1). FlareDB does not read blindly: the dispatcher takes one record
+  at a time, so when it is slow (for example during a seal) the queue fills and librdkafka
+  stops fetching by itself; messages wait in Kafka. Nothing checks or pauses at run time.
+  A partition's Kafka client memory is not part of the ingestion reservation: it lives in
+  the headroom `--memory-limit` leaves outside the pool (75% of memory on Linux by default).
+  What a partition's client typically holds at a given read-ahead is measured in
+  `read_ahead.rs`: about 9 MiB for 4 MiB of 100 B values and 7-11 MiB for 4 MiB of gzip batches. Keys are
+  not counted by librdkafka's byte limit (`rdkafka_op.c:848`, `rdkafka_queue.h:408`), so
+  `queued.min.messages` (the setting divided by 590, 7,109 at the default) is the only limit
+  on them: a partition holds up to about `queued.min.messages × (key + value + 1 KiB)`,
+  which is 150 MB for 7,109 records of 20 KB keys and 6.4 GB for 900 KB keys. A compressed batch is unpacked whole by
+  librdkafka with no cap for gzip/snappy/lz4 (gzip `rdgz.c` mallocs the full inflated length,
+  snappy `rdkafka_msgset_reader.c` the declared length, lz4 `rdkafka_lz4.c` grows by
+  `rd_realloc`; only zstd `rdkafka_zstd.c` refuses a frame above
+  `receive.message.max.bytes`), so a producer can make one batch much larger than the
+  setting: an adversarial 4 MiB batch of zeros compressed ~184x under a 1 MiB topic limit
+  and decompressed to 16 MB on the consumer. Operators size the headroom for that worst
+  case. Changing the setting on a running table takes effect when its ingestion restarts:
+  `.stop <table>` pauses it, keeping every stored ingestion setting and recording a stopped
+  marker in the ingestion property (startup recovery does not start a stopped table), and
+  `.ingest <topic> <table> --read-ahead 8M` resumes it at the committed offset from those
+  settings, changing only what the command names (topic, `--brokers`, `--read-ahead`);
+  `--read-ahead default` clears the table's setting so it follows `--kafka-read-ahead`.
+  A table without stored settings starts from the defaults. A table without its own setting
+  follows `--kafka-read-ahead` on the next process start. A table's ingestion settings are
+  Iceberg table properties (section 8), so the override outlives a restart.
 - **Topics that are not there yet.** A table is created and queryable whether or not its
   topic exists. Each table has a `LiveSource` (`src/table_source.rs`) whose watcher asks the
-  brokers for the topic's partition count every `--ingestion-metadata-refresh-secs` (default
-  10, env `FLAREDB_INGESTION_METADATA_REFRESH_SECS`), the way a Kafka consumer refreshes its
-  metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
+  brokers for the topic's partition count every `--ingestion-metadata-refresh-secs`
+  (default 10, env `FLAREDB_INGESTION_METADATA_REFRESH_SECS`), the way a Kafka consumer
+  refreshes its metadata, and gives every partition that has no source one. The shared `IngestionRuntime`
   has no fixed registry: its dispatcher starts with the first table and takes sources as they
-  are activated. Each partition also holds a fixed 256 KiB native receive queue, which is part
-  of its table's reservation (section 10). The 256 KiB is what `native_queue_settings`
-  (`src/ingestion/task.rs`) lets librdkafka hold for records of 300 B or more: 47,000 queued
-  value bytes, at most 80 queued messages, one 24 KiB fetch response (up to 82 messages) and the
-  pinned buffer of a partly consumed response, with 1 KiB of overhead per message (the 320 B
-  fetch op, its share of the response buffer and headers, and framing and key up to about 500 B);
-  262,040 bytes in all. `fetch.queue.backoff.ms` is 1. Not bounded
-  by consumer settings (FLA-248): records under 300 B, large keys, compressed batches and a producer
-  batch larger than the fetch limit. A table whose reservation does not fit refuses to start with
-  its figure and the pool named. A missing topic shows in `/health` and `.status`
-  as `waiting_for_topic`; a broker or capacity failure shows as `error` and is retried on the
-  next refresh. One table's state never affects another's. FlareDB never creates the topic.
+  are activated. A missing topic shows in `/health` and `.status` as `waiting_for_topic`; a
+  broker, metadata or capacity failure shows as `error` and is retried on the next refresh.
+  One table's state never affects another's. FlareDB never creates the topic.
 - **Mutable segment.** `MutableSegment` (`src/ingestion/mutable_segment.rs`) holds rows in
   memory per partition in Arrow builders and serves query snapshots. String columns use a
   segment-level dictionary forward index (stable integer IDs), which also supports upsert.
@@ -331,10 +354,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
   checks for S3 (a custom cache; the design replaces it with DataFusion's).
 - **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of detected
   memory on Linux; elsewhere there is no limit unless `--memory-limit` is set) creates one
-  DataFusion memory pool shared by query operators, the column cache and ingestion
-  reservations; a query reservation evicts idle cache entries before failing.
+  DataFusion memory pool shared by query operators, the column cache and ingestion's
+  segment reservations; a query reservation evicts idle cache entries before failing.
+  Kafka client buffers are outside this pool (see the read-ahead bullet in section 7).
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
-  `partitions × (2 × max_segment_bytes + 256 KiB native receive queue)` from the shared pool
+  `partitions × (2 × max_segment_bytes)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata
   watcher adds a partition. The dispatcher seals inline, so no successor fills during a seal;
   the `2 ×` covers the segment being sealed and its dictionary-encoded capture (plus the sorted
@@ -344,6 +368,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   narrow table whose sort key is most of each row, while FLA-200-shaped rows stay inside it
   (measured 225 MiB growth for a 128 MiB segment against 256 MiB). A table that does not fit does not
   start; stopping or dropping it releases the reservation. There is no per-batch accounting.
+  The Kafka client's own buffers are not counted here; they are covered by the headroom
+  `--memory-limit` leaves.
   The upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots
   after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar
   builders' own working memory and the plain-text copy built for them are not part of this

@@ -44,6 +44,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     // A bad ingestion override fails the process before any table reads it.
     rust_olap::ingestion::config::validate_environment()?;
+    let kafka_read_ahead_bytes = cli::resolve_kafka_read_ahead(&cli.kafka_read_ahead)?.bytes();
     let start_time = Instant::now();
 
     let metrics_handle = {
@@ -187,12 +188,13 @@ async fn main() -> Result<()> {
             range: Some(Arc::clone(&range_cache)),
         },
     );
+    repl_state.kafka_read_ahead_bytes = kafka_read_ahead_bytes;
     repl_state.source_refresh_interval =
         std::time::Duration::from_secs(cli.ingestion_metadata_refresh_secs);
 
     repl_state.ingestion_memory_pool = Some(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>);
     tracing::info!(
-        "Ingestion memory is reserved per table from the shared pool (partitions x (2 x max_segment_bytes + native queue) for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); the upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar builders' working memory and the plain-text copy built for them are unaccounted"
+        "Ingestion segment memory is reserved per table from the shared pool (partitions x 2 x max_segment_bytes for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); each partition's Kafka client buffers (its read-ahead and any compressed batch unpacked whole) are outside the pool in the --memory-limit headroom; the upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar builders' working memory and the plain-text copy built for them are unaccounted"
     );
 
     if column_cache_bytes > 0 {
@@ -452,10 +454,10 @@ async fn main() -> Result<()> {
         println!("  .index <table> show                          — show current index config");
         println!("  .index                                       — list tables with indexes");
         println!(
-            "  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka"
+            "  .ingest <topic> <table> [--brokers host:port] [--read-ahead 4M|default] — start or resume streaming ingestion from Kafka"
         );
         println!(
-            "  .stop <table_name>                           — stop streaming ingestion and flush"
+            "  .stop <table_name>                           — stop streaming ingestion and flush; its settings are kept"
         );
         println!(
             "  .flush <table_name>                          — force-flush mutable segments to Parquet"
@@ -674,7 +676,7 @@ fn seed_recovery_registry(
             .filter_map(|name| {
                 let table = cat.get_table(name)?;
                 let needs_recovery =
-                    table.ingestion_config().is_some() && table.upsert_config().is_some();
+                    table.running_ingestion_config().is_some() && table.upsert_config().is_some();
                 let status = if needs_recovery {
                     rust_olap::health::RecoveryStatus::Recovering
                 } else {
@@ -748,7 +750,7 @@ fn seed_unstarted_tables(
                 let table = catalog
                     .get_table(name)
                     .context("listed table disappeared")?;
-                let status = if table.ingestion_config().is_some() {
+                let status = if table.running_ingestion_config().is_some() {
                     rust_olap::health::RecoveryStatus::Failed
                 } else {
                     rust_olap::health::RecoveryStatus::Ready

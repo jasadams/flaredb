@@ -346,9 +346,11 @@ Tickets, run one at a time in this order (most touch `task.rs`, `query_exec.rs`,
     default (after FLA-244).
 12. FLA-248 (after FLA-244): FlareDB never reads blindly off a topic. librdkafka reads
     ahead only a small fixed amount per partition, set by `--kafka-read-ahead` with a
-    per-table override; its worst-case native size (measured for tiny records, large keys
-    and large compressed batches) goes into FLA-244's fixed reservation. When FlareDB is
-    slow, the queue and read-ahead fill and fetching stops; messages wait in Kafka.
+    per-table override. As ClickHouse, StarRocks and Pinot do, FlareDB gives the Kafka client
+    its fetch and queue limits and does not prove a maximum for its memory: that memory is
+    outside the pool, in the headroom `--memory-limit` leaves, and the measured typical
+    figures are documented for sizing it. When FlareDB is slow, the queue and read-ahead
+    fill and fetching stops; messages wait in Kafka.
 13. FLA-249 (after FLA-239): publishing an upsert batch copies only the validity of the
     segments it touched, and a reader capture is O(1), so cost stays flat as sealed
     segments grow.

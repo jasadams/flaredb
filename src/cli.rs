@@ -42,13 +42,23 @@ pub struct Cli {
     )]
     pub ingestion_metadata_refresh_secs: u64,
 
+    /// Per-partition Kafka read-ahead size (e.g. 4M, 512K). librdkafka may hold
+    /// at most this much for a partition and fetches more only as ingestion
+    /// consumes it; its memory is outside the shared pool, in the headroom
+    /// `--memory-limit` leaves. A table's `kafkaReadAheadBytes` setting overrides
+    /// it. Environment: `FLAREDB_KAFKA_READ_AHEAD`.
+    #[arg(long, default_value = "4M", env = "FLAREDB_KAFKA_READ_AHEAD")]
+    pub kafka_read_ahead: String,
+
     /// Query timeout in seconds for every query (default: 30)
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     pub query_timeout_secs: u64,
 
-    /// Shared memory limit for queries, decoded columns and ingestion
-    /// reservations (e.g. 3G, 512M). Defaults to 75% of available system memory
-    /// on Linux; elsewhere there is no limit unless this is set.
+    /// Shared memory limit for queries, decoded columns and ingestion's segment
+    /// memory (e.g. 3G, 512M). Kafka client buffers (each partition's read-ahead
+    /// and any compressed batch librdkafka unpacks whole) are outside the pool
+    /// and covered by the headroom this leaves. Defaults to 75% of available
+    /// system memory on Linux; elsewhere there is no limit unless this is set.
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
 
@@ -312,6 +322,17 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<usize> {
     Ok(0)
 }
 
+/// Resolve `--kafka-read-ahead`: the node's default per-partition read-ahead,
+/// validated by the same derivation every table's setting goes through.
+pub fn resolve_kafka_read_ahead(
+    value: &str,
+) -> Result<rust_olap::ingestion::read_ahead::KafkaReadAhead> {
+    let bytes = parse_memory_size(value)
+        .with_context(|| format!("invalid --kafka-read-ahead value: '{value}'"))?;
+    rust_olap::ingestion::read_ahead::KafkaReadAhead::new(bytes)
+        .with_context(|| format!("invalid --kafka-read-ahead value: '{value}'"))
+}
+
 /// Resolve the retention ceiling; cached columns share the query memory budget.
 pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usize> {
     if value.eq_ignore_ascii_case("auto") {
@@ -336,6 +357,24 @@ pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kafka_read_ahead_flag_drives_the_derived_librdkafka_settings() {
+        let resolve = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            resolve_kafka_read_ahead(&cli.kafka_read_ahead)
+        };
+        let default = resolve(&["flaredb"]).unwrap();
+        assert_eq!(
+            default.bytes(),
+            rust_olap::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES
+        );
+        let one_mib = resolve(&["flaredb", "--kafka-read-ahead", "1M"]).unwrap();
+        assert_eq!(one_mib.bytes(), 1024 * 1024);
+        assert_ne!(one_mib.settings(), default.settings());
+        assert!(resolve(&["flaredb", "--kafka-read-ahead", "1K"]).is_err());
+        assert!(resolve(&["flaredb", "--kafka-read-ahead", "nope"]).is_err());
+    }
 
     #[test]
     fn automatic_column_cache_uses_shared_budget() {

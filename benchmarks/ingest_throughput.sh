@@ -8,6 +8,7 @@
 #
 #   benchmarks/ingest_throughput.sh [--rows N] [--bin PATH] [--segment-rows N]
 #                                   [--copy-from NETWORK:BROKERS] [--no-indexes] [--reverse]
+#                                   [--read-ahead SIZE]
 #
 # --copy-from reads the first N records of topic `unified-events` from another
 # Redpanda (read-only, no consumer group, through a throwaway container on that
@@ -25,6 +26,7 @@ SEGMENT_ROWS=100000
 COPY_FROM=
 NO_INDEXES=0
 REVERSE=0
+KAFKA_READ_AHEAD=4M
 RT=${CONTAINER_RT:-docker}
 PORT_KAFKA=29192
 PORT_HTTP=28214
@@ -37,6 +39,7 @@ while [ $# -gt 0 ]; do
     --copy-from) COPY_FROM=$2; shift 2 ;;
     --no-indexes) NO_INDEXES=1; shift ;;
     --reverse) REVERSE=1; shift ;;
+    --read-ahead) KAFKA_READ_AHEAD=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -96,8 +99,14 @@ if no_indexes == "1":
 json.dump(cfg, open(dst, "w"))
 PY
 
+# A binary from before the read-ahead setting (the baseline) has no such flag;
+# the same script still runs it, at its own fixed settings.
+READ_AHEAD_ARGS=()
+if "$BIN" --help 2>&1 | grep -q -- "--kafka-read-ahead"; then
+  READ_AHEAD_ARGS=(--kafka-read-ahead "$KAFKA_READ_AHEAD")
+fi
 NO_COLOR=1 "$BIN" --data-dir "$WORK/data" --http "127.0.0.1:$PORT_HTTP" --brokers "localhost:$PORT_KAFKA" \
-  --memory-limit 3G --load-tables "$WORK/tables" \
+  --memory-limit 3G "${READ_AHEAD_ARGS[@]}" --load-tables "$WORK/tables" \
   >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 

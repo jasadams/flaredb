@@ -216,6 +216,15 @@ impl TableMetadata {
         self.settings.ingestion.as_ref()
     }
 
+    /// The ingestion config of a table whose ingestion is not stopped: the one
+    /// startup recovery starts and that gates recovery status.
+    pub fn running_ingestion_config(&self) -> Option<&IngestionConfig> {
+        self.settings
+            .ingestion
+            .as_ref()
+            .filter(|config| !config.stopped)
+    }
+
     /// The transform configs, if any.
     pub fn transform_configs(&self) -> Option<&[TransformConfig]> {
         self.settings.transforms.as_deref()
@@ -1386,6 +1395,34 @@ mod tests {
         assert_eq!(stored.topic, "events-topic");
         assert_eq!(stored.table_name, "events");
         assert_eq!(stored.group_id, "rust-olap-events");
+    }
+
+    #[test]
+    fn a_stopped_table_keeps_its_config_but_is_not_running() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::new(tmp.path());
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .apply_config("events", |s| {
+                s.ingestion = Some(test_ingestion_config("events"));
+            })
+            .expect("should set ingestion config");
+        let table = catalog.get_table("events").expect("table should exist");
+        assert!(table.running_ingestion_config().is_some());
+
+        catalog
+            .apply_config("events", |s| {
+                s.ingestion.as_mut().expect("config").stopped = true;
+            })
+            .expect("should mark stopped");
+        let table = catalog.get_table("events").expect("table should exist");
+        assert!(table.running_ingestion_config().is_none());
+        assert_eq!(
+            table.ingestion_config().expect("settings kept").group_id,
+            "rust-olap-events"
+        );
     }
 
     #[test]

@@ -47,7 +47,8 @@ use polling::{Probe, ReceiverProbe};
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
 use super::mutable_segment::MutableSegment;
-use super::reservation::{IngestMemoryReservation, NATIVE_QUEUE_KIB};
+use super::read_ahead::KafkaReadAhead;
+use super::reservation::IngestMemoryReservation;
 use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
@@ -308,8 +309,12 @@ impl TopicMetadata {
 /// One finite node-wide processing and persistence lane.
 pub struct IngestionRuntime {
     /// The session's shared memory pool: every table reserves its worst-case
-    /// ingestion memory here once, when it starts.
+    /// ingestion segment memory here once, when it starts. Kafka client buffers
+    /// are outside the pool, covered by the headroom `--memory-limit` leaves.
     memory_pool: Arc<dyn MemoryPool>,
+    /// Node default per-partition Kafka read-ahead. A table's explicit setting
+    /// overrides it; both are resolved when a consumer is built.
+    kafka_read_ahead_bytes: usize,
     pending: Mutex<Vec<LoopContext>>,
     /// Held while the dispatcher is spawned or fed, so concurrent activations
     /// do not interleave.
@@ -330,74 +335,6 @@ pub struct IngestionRuntime {
     active_partition_queues: AtomicUsize,
 }
 
-/// Heap bytes librdkafka holds per queued message beyond its value, charged
-/// as 1 KiB: the fetch op (320 B as allocated), the message's share of its
-/// response's overhead (a 512 B `rd_kafka_buf_t`, two 72 B segments and the
-/// protocol and batch headers) and its framing and key up to about 500 B. Keys
-/// are not separate allocations. librdkafka's byte limit counts values only,
-/// so this is charged per message in the native queue worst case.
-const NATIVE_MESSAGE_OVERHEAD_BYTES: usize = 1024;
-
-/// Smallest record, framing included, the admitted figure holds for. Below it
-/// a fetch response carries more messages than the overhead charged here, and
-/// the remainder is FLA-248's: records under 300 B, large keys, compressed batches
-/// (decompressed after the broker's limit) and a producer batch larger than
-/// the fetch limit, which the broker returns whole.
-const NATIVE_RECORD_FLOOR_BYTES: usize = 300;
-
-/// Most messages queued before librdkafka stops fetching
-/// (`queued.min.messages`). The byte limit below is reached first by records
-/// of about 590 B or more (47,000 / 80), so this cap binds for smaller ones.
-const NATIVE_QUEUE_MAX_MESSAGES: usize = 80;
-
-/// Largest fetch response for one partition, in bytes. A message larger than
-/// this is still delivered whole by the broker.
-const NATIVE_FETCH_BYTES: usize = 24 * 1024;
-
-/// Messages one response can carry at the record floor.
-const NATIVE_RESPONSE_MAX_MESSAGES: usize = NATIVE_FETCH_BYTES.div_ceil(NATIVE_RECORD_FLOOR_BYTES);
-
-/// Value bytes librdkafka queues before it stops fetching
-/// (`queued.max.messages.kbytes`, which librdkafka counts in units of 1000
-/// bytes): what remains of the admitted [`NATIVE_QUEUE_KIB`] after the
-/// overhead of a full queue plus a full response, the response itself and the
-/// partly consumed response buffer that stays pinned by its queued messages.
-const NATIVE_QUEUE_VALUE_KB: usize = (NATIVE_QUEUE_KIB * 1024
-    - 2 * NATIVE_FETCH_BYTES
-    - (NATIVE_QUEUE_MAX_MESSAGES + NATIVE_RESPONSE_MAX_MESSAGES) * NATIVE_MESSAGE_OVERHEAD_BYTES)
-    / 1000;
-
-/// Pause, in ms, before librdkafka fetches again after a partition's queue hit
-/// its limit. The default is 1000 ms, which with a queue this small throttled
-/// ingest to a few thousand records per second (FLA-214). A full queue drains
-/// in about 2-5 ms at the measured rate, so the pause must stay well under
-/// that or the ingest lane runs dry; 1 ms wakes the fetch thread at most 1000
-/// times a second per full queue.
-const NATIVE_FETCH_BACKOFF_MS: &str = "1";
-
-/// librdkafka settings that size a partition's native queue and its fetches.
-///
-/// For records of at least [`NATIVE_RECORD_FLOOR_BYTES`] what the queue can
-/// hold is the native queue worst case, within the admitted
-/// [`NATIVE_QUEUE_KIB`]. Not bounded by any consumer setting (FLA-248): records
-/// under 300 B, large keys, compressed batches and a producer batch larger than the
-/// fetch limit.
-fn native_queue_settings() -> [(&'static str, String); 6] {
-    let fetch_bytes = NATIVE_FETCH_BYTES.to_string();
-    [
-        ("queued.min.messages", NATIVE_QUEUE_MAX_MESSAGES.to_string()),
-        (
-            "queued.max.messages.kbytes",
-            NATIVE_QUEUE_VALUE_KB.to_string(),
-        ),
-        ("fetch.queue.backoff.ms", NATIVE_FETCH_BACKOFF_MS.to_owned()),
-        ("fetch.message.max.bytes", fetch_bytes.clone()),
-        ("fetch.max.bytes", fetch_bytes.clone()),
-        // librdkafka requires fetch.max.bytes >= message.max.bytes.
-        ("message.max.bytes", fetch_bytes),
-    ]
-}
-
 impl std::fmt::Debug for IngestionRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IngestionRuntime")
@@ -408,11 +345,12 @@ impl std::fmt::Debug for IngestionRuntime {
 
 impl IngestionRuntime {
     /// Create the node-wide runtime over the session's shared memory pool.
-    pub fn new(memory_pool: Arc<dyn MemoryPool>) -> Self {
+    pub fn new(memory_pool: Arc<dyn MemoryPool>, kafka_read_ahead_bytes: usize) -> Self {
         let pending = Vec::new();
         let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             memory_pool,
+            kafka_read_ahead_bytes,
             pending: Mutex::new(pending),
             handle: Mutex::new(None),
             incoming,
@@ -463,13 +401,13 @@ impl IngestionRuntime {
     pub fn diagnostics(&self) -> String {
         let limit = super::reservation::format_memory_limit(&self.memory_pool.memory_limit());
         format!(
-            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} per_queue_kib={} processing_lanes=1; native decoding, storage/sealing, PK/validity and runtime control metadata are unaccounted",
+            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing, PK/validity and runtime control metadata are unaccounted",
             limit,
             self.memory_pool.reserved(),
             self.registered_partitions.load(Ordering::Acquire),
             self.active_consumers.load(Ordering::Acquire),
             self.active_partition_queues.load(Ordering::Acquire),
-            NATIVE_QUEUE_KIB,
+            self.kafka_read_ahead_bytes,
         )
     }
 
@@ -592,7 +530,7 @@ impl IngestionRuntime {
             return Ok(());
         }
         let mut contexts = contexts;
-        let group = match build_native_group(&mut contexts) {
+        let group = match build_native_group(&mut contexts, self.kafka_read_ahead_bytes) {
             Ok((queues, consumers)) => NativeGroup {
                 contexts,
                 queues,
@@ -613,7 +551,6 @@ impl IngestionRuntime {
         tracing::info!(
             consumer_count = group.consumers.len(),
             partition_queue_count = group.queues.len(),
-            per_queue_kib = NATIVE_QUEUE_KIB,
             processing_lanes = 1,
             persistence_lanes = 1,
             "ingestion sources activated; native broker/in-flight/decompression and decoder scratch remain unaccounted"
@@ -657,10 +594,11 @@ type NativeQueues = Vec<
 type NativeConsumers = Vec<Option<Arc<StreamConsumer>>>;
 
 /// Create one consumer per replay source among `contexts` and split one
-/// partition queue per context. Every queue has the same fixed size, admitted
-/// when its partition registered.
+/// partition queue per context. Every consumer gets the table's read-ahead
+/// limits; its memory is outside the shared pool.
 fn build_native_group(
     contexts: &mut [LoopContext],
+    default_kafka_read_ahead_bytes: usize,
 ) -> Result<(NativeQueues, Vec<Arc<StreamConsumer>>)> {
     let mut consumers: Vec<Arc<StreamConsumer>> = Vec::new();
     let mut queues = Vec::new();
@@ -675,8 +613,19 @@ fn build_native_group(
             continue;
         }
         let config = contexts[index].config.clone();
+        let read_ahead = KafkaReadAhead::for_table(
+            config.kafka_read_ahead_bytes,
+            default_kafka_read_ahead_bytes,
+        )?;
+        tracing::info!(
+            table = %config.table_name,
+            topic = %config.topic,
+            read_ahead_bytes = read_ahead.bytes(),
+            table_setting = config.kafka_read_ahead_bytes.is_some(),
+            "Kafka consumer read-ahead resolved"
+        );
         let mut client = ClientConfig::new();
-        for (key, value) in native_queue_settings() {
+        for (key, value) in read_ahead.settings() {
             client.set(key, value);
         }
         let consumer: StreamConsumer = client
@@ -721,7 +670,6 @@ fn build_native_group(
 
 /// Drop every split queue of a stopped source and, once all queues of a
 /// consumer are stopped, the consumer itself, before announcing the stop.
-/// Returns the number of native queue bytes released.
 fn release_stopped_sources(
     contexts: &[LoopContext],
     stopped: &[bool],
@@ -2018,47 +1966,6 @@ impl IngestionTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn native_queue_settings_bound_what_the_queue_holds_and_never_throttle() {
-        let settings: std::collections::HashMap<_, _> =
-            native_queue_settings().into_iter().collect();
-        let number = |key: &str| -> usize { settings[key].parse().unwrap() };
-        // At the record floor: queued value bytes (librdkafka counts a kbyte
-        // as 1000 bytes), the overhead of the queued messages and of a full
-        // response, the response, and one pinned response buffer.
-        let response_messages = number("fetch.max.bytes").div_ceil(NATIVE_RECORD_FLOOR_BYTES);
-        let worst_case = number("queued.max.messages.kbytes") * 1000
-            + (number("queued.min.messages") + response_messages) * NATIVE_MESSAGE_OVERHEAD_BYTES
-            + 2 * number("fetch.max.bytes");
-        assert!(
-            worst_case <= NATIVE_QUEUE_KIB * 1024,
-            "queue worst case {worst_case} B exceeds the admitted {NATIVE_QUEUE_KIB} KiB"
-        );
-        // The count cap is a real bound, and more than a quarter of the
-        // messages one response carries at the floor, so it is not so small
-        // that it starves the lane.
-        assert!(number("queued.min.messages") > response_messages / 4);
-        assert_eq!(number("fetch.max.bytes"), number("fetch.message.max.bytes"));
-        assert!(
-            number("fetch.max.bytes") >= number("message.max.bytes"),
-            "librdkafka rejects fetch.max.bytes below message.max.bytes"
-        );
-        // Fetching again must not wait out librdkafka's 1000 ms default once the
-        // queue has hit its limit, and must wake the fetch thread no more than
-        // about 1000 times a second per full queue.
-        assert!((1..=2).contains(&number("fetch.queue.backoff.ms")));
-        // The settings are accepted by librdkafka.
-        let mut client = ClientConfig::new();
-        for (key, value) in native_queue_settings() {
-            client.set(key, value);
-        }
-        client
-            .set("bootstrap.servers", "127.0.0.1:1")
-            .set("group.id", "native-queue-settings")
-            .create::<StreamConsumer>()
-            .expect("librdkafka accepts the native queue settings");
-    }
 
     #[test]
     fn shutdown_flag_default_is_false() {

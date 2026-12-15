@@ -65,6 +65,13 @@ struct IngestionConfigDef {
     max_segment_duration_ms: Option<u64>,
     #[serde(default = "default_max_segment_bytes")]
     max_segment_bytes: u64,
+    /// The table's per-partition Kafka read-ahead override; absent follows the
+    /// node's `--kafka-read-ahead`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kafka_read_ahead_bytes: Option<u64>,
+    /// Set by `.stop`: the settings stay, and startup does not start the table.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopped: bool,
     format: String,
 }
 
@@ -88,6 +95,8 @@ impl IngestionConfigDef {
                 .transpose()
                 .context("segment duration is too long")?,
             max_segment_bytes: config.max_segment_bytes,
+            kafka_read_ahead_bytes: config.kafka_read_ahead_bytes,
+            stopped: config.stopped,
             format,
         })
     }
@@ -109,6 +118,8 @@ impl IngestionConfigDef {
             .max_segment_duration_ms
             .map(std::time::Duration::from_millis);
         config.max_segment_bytes = self.max_segment_bytes;
+        config.kafka_read_ahead_bytes = self.kafka_read_ahead_bytes;
+        config.stopped = self.stopped;
         config.format = format;
         config
             .validate()
@@ -217,6 +228,7 @@ mod tests {
         ingestion.max_rows_per_segment = 1234;
         ingestion.max_segment_duration = Some(std::time::Duration::from_millis(15_500));
         ingestion.max_segment_bytes = 1_500_000;
+        ingestion.kafka_read_ahead_bytes = Some(8 * 1024 * 1024);
         TableSettings {
             star_tree: Some(
                 serde_json::from_value(serde_json::json!({
@@ -271,6 +283,24 @@ mod tests {
             Some(std::time::Duration::from_millis(15_500))
         );
         assert_eq!(ingestion.max_segment_bytes, 1_500_000);
+        assert_eq!(ingestion.kafka_read_ahead_bytes, Some(8 * 1024 * 1024));
+    }
+
+    #[test]
+    fn a_stopped_table_keeps_every_setting_and_the_marker_through_its_property() {
+        let mut settings = full();
+        settings.ingestion.as_mut().unwrap().stopped = true;
+        let properties = settings.to_properties().unwrap();
+        let decoded = TableSettings::from_properties("t", &properties).unwrap();
+        let ingestion = decoded.ingestion.unwrap();
+        assert!(ingestion.stopped);
+        assert_eq!(ingestion.kafka_brokers, "broker:9092");
+        assert_eq!(ingestion.group_id, "group");
+        assert_eq!(ingestion.max_segment_bytes, 1_500_000);
+        assert_eq!(ingestion.kafka_read_ahead_bytes, Some(8 * 1024 * 1024));
+        // A running table's property carries no marker.
+        let running = full().to_properties().unwrap();
+        assert!(!running[PROP_INGESTION].contains("stopped"));
     }
 
     #[test]

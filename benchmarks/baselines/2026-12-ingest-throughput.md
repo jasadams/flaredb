@@ -103,3 +103,20 @@ Earlier versions of the fix (a 128 KiB queue and responses with no count cap; th
 cap with 5 ms backoff) admitted 256 KiB but could hold several times that once per-message
 overhead and the in-flight response were counted, or ran the lane dry; they measured 1.65M rows/min
 at 106% and 1.37M at 93% on 300,000 generated events.
+
+## FLA-248: the read-ahead setting
+
+FLA-248 replaced `native_queue_settings` with `KafkaReadAhead` (`src/ingestion/read_ahead.rs`),
+which derives the same kind of limits from `--kafka-read-ahead` (default 4 MiB per partition).
+The Kafka client's memory sits outside the memory pool, in the headroom `--memory-limit` leaves;
+it is no longer part of the ingestion reservation.
+
+`benchmarks/ingest_throughput.sh`, 300,000 events, one partition, release builds, Docker Desktop
+on a loaded Mac (load average about 11, so rows/min is context and CPU seconds is the figure):
+
+| Build | Read-ahead | CPU s | rows/min |
+|---|---|---|---|
+| main ef0941e | fixed FLA-214 settings | 10.8 and 10.6 | 1.36M and 1.40M |
+| FLA-248 | 4 MiB (default) | 9.9 | 1.93M |
+| FLA-248 | 1 MiB | 10.2 | 1.86M |
+| FLA-248 | 16 MiB | 10.1 | 1.90M |

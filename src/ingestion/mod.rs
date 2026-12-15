@@ -7,6 +7,7 @@ pub mod forward_index;
 pub mod mutable_segment;
 pub mod mutable_table_provider;
 pub mod publish;
+pub mod read_ahead;
 pub mod reservation;
 pub mod task;
 pub mod transform;

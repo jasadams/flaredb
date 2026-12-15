@@ -391,7 +391,7 @@ pub fn recover_ingestions_tracked(
             .into_iter()
             .filter_map(|name| {
                 let table = cat.get_table(name)?;
-                let config = table.ingestion_config()?.clone();
+                let config = table.running_ingestion_config()?.clone();
                 Some((name.to_owned(), config))
             })
             .collect()
@@ -785,9 +785,11 @@ fn ensure_runtime(
             .as_ref()
             .context("writer ingestion memory pool missing")?
             .clone();
-        repl_state.ingestion_runtime = Some(Arc::new(
-            rust_olap::ingestion::task::IngestionRuntime::new(memory_pool),
-        ));
+        repl_state.ingestion_runtime =
+            Some(Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
+                memory_pool,
+                repl_state.kafka_read_ahead_bytes,
+            )));
     }
     repl_state
         .ingestion_runtime

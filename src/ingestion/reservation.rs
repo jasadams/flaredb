@@ -1,12 +1,15 @@
 //! One table's worst-case ingestion memory, reserved from the shared pool.
 //!
-//! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`],
-//! and each partition also holds its fixed native receive queue. The dispatcher
-//! seals inline, so no successor fills during a seal: what coexists is the
-//! segment being sealed and its dictionary-encoded capture (plus the sorted
-//! chunks taken from that capture when the sort column is unordered). One
-//! partition can therefore hold **two** full segments at once, which bounds a
-//! table's ingestion memory at `partitions × (2 × max_segment_bytes + queue)`.
+//! A mutable segment seals once it reaches [`IngestionConfig::max_segment_bytes`].
+//! The dispatcher seals inline, so no successor fills during a seal: what
+//! coexists is the segment being sealed and its dictionary-encoded capture (plus
+//! the sorted chunks taken from that capture when the sort column is unordered).
+//! One partition can therefore hold **two** full segments at once, which bounds
+//! a table's ingestion memory at `partitions × (2 × max_segment_bytes)`.
+//! The Kafka client's own buffers (the per-partition read-ahead and any
+//! compressed batch librdkafka unpacks whole, which can be much larger) are not
+//! in this figure and live in the headroom `--memory-limit` leaves outside the
+//! pool (`src/ingestion/read_ahead.rs` has the measurements).
 //! An out-of-order sort column adds its sort key and sort scratch on top of the
 //! figure during the seal: the merged key, `sort_to_indices`' temporary
 //! (value, index) array, and the 4 B/row sorted indices. That matters for a
@@ -32,10 +35,6 @@ use datafusion::execution::memory_pool::{
 
 use super::config::IngestionConfig;
 
-/// Native receive queue one partition holds, in KiB. It is part of the figure
-/// because the queue is memory the table owns for as long as it ingests.
-pub(crate) const NATIVE_QUEUE_KIB: usize = 256;
-
 /// Human-readable pool limit used by reservation errors and diagnostics.
 pub(crate) fn format_memory_limit(limit: &MemoryLimit) -> String {
     match limit {
@@ -44,16 +43,11 @@ pub(crate) fn format_memory_limit(limit: &MemoryLimit) -> String {
     }
 }
 
-/// Bytes of one partition's native receive queue.
-pub const fn native_queue_bytes() -> usize {
-    NATIVE_QUEUE_KIB * 1024
-}
-
 /// Worst-case bytes one partition of this table holds.
 ///
 /// That is `2 × max_segment_bytes` (the segment and its dictionary-encoded
 /// capture a seal builds from it, plus the sorted chunks of an unordered sort
-/// column) plus its native receive queue.
+/// column). The Kafka client's buffers are outside this figure.
 ///
 /// It does not include the sort key and sort scratch an out-of-order sort column
 /// holds during the seal: the merged key, `sort_to_indices`' temporary
@@ -69,13 +63,10 @@ pub const fn native_queue_bytes() -> usize {
 /// # Errors
 /// The byte limit does not fit `usize`.
 pub fn per_partition_bytes(config: &IngestionConfig) -> Result<usize> {
-    let segment = usize::try_from(config.max_segment_bytes)
+    usize::try_from(config.max_segment_bytes)
         .context("max_segment_bytes exceeds usize")?
         .checked_mul(2)
-        .context("2 x max_segment_bytes exceeds usize")?;
-    segment
-        .checked_add(native_queue_bytes())
-        .context("per-partition ingestion reservation overflow")
+        .context("2 x max_segment_bytes exceeds usize")
 }
 
 /// A table's registered consumer and reservation on the shared memory pool.
@@ -134,12 +125,11 @@ impl IngestMemoryReservation {
         self.reservation.try_grow(added).map_err(|error| {
             IngestReservationError {
                 message: format!(
-                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (2 x max_segment_bytes + {} byte native queue for the segment and its dictionary capture during a seal): pool limit {} with {} already reserved: {error}",
+                    "ingestion for table '{}' cannot reserve {} bytes for {} partition(s) x {} bytes (2 x max_segment_bytes for the segment and its dictionary capture during a seal): pool limit {} with {} already reserved: {error}",
                     self.table,
                     needed,
                     partitions,
                     self.per_partition_bytes,
-                    native_queue_bytes(),
                     self.limit(),
                     self.pool.reserved(),
                 ),
@@ -226,23 +216,17 @@ mod tests {
             "events-group".to_owned(),
         );
         let default = usize::try_from(crate::ingestion::config::DEFAULT_MAX_SEGMENT_BYTES).unwrap();
-        assert_eq!(
-            per_partition_bytes(&config).unwrap(),
-            2 * default + native_queue_bytes()
-        );
-        let pool = pool(2 * default + native_queue_bytes());
+        assert_eq!(per_partition_bytes(&config).unwrap(), 2 * default);
+        let pool = pool(2 * default);
         let mut reservation = IngestMemoryReservation::register(&pool, &config).unwrap();
         reservation.grow(1).unwrap();
-        assert_eq!(reservation.bytes(), 2 * default + native_queue_bytes());
+        assert_eq!(reservation.bytes(), 2 * default);
     }
 
     #[test]
-    fn the_figure_is_max_segment_bytes_plus_the_native_queue() {
+    fn the_figure_is_two_segments() {
         let config = config("events", 1_048_576);
-        assert_eq!(
-            per_partition_bytes(&config).unwrap(),
-            2 * 1_048_576 + native_queue_bytes()
-        );
+        assert_eq!(per_partition_bytes(&config).unwrap(), 2 * 1_048_576);
     }
 
     #[test]
@@ -257,16 +241,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("table 'second'"), "{error}");
-        assert!(error.contains("4456448"), "{error}");
+        assert!(error.contains("4194304"), "{error}");
         assert!(error.contains("pool limit 5242880 bytes"), "{error}");
         assert_eq!(
             first.partitions(),
             1,
             "the refused table did not affect the first"
         );
-        assert_eq!(first.bytes(), 2 * 1_048_576 + native_queue_bytes());
+        assert_eq!(first.bytes(), 2 * 1_048_576);
         first.grow(1).unwrap();
-        assert_eq!(first.bytes(), 2 * (2 * 1_048_576 + native_queue_bytes()));
+        assert_eq!(first.bytes(), 2 * (2 * 1_048_576));
     }
 
     #[test]
@@ -294,7 +278,7 @@ mod tests {
         reservation.grow(2).unwrap();
         reservation.shrink(1).unwrap();
         assert_eq!(reservation.partitions(), 1);
-        assert_eq!(reservation.bytes(), 2 * 1_048_576 + native_queue_bytes());
+        assert_eq!(reservation.bytes(), 2 * 1_048_576);
         assert_eq!(pool.reserved(), reservation.bytes());
     }
 

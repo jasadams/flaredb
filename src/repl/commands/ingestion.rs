@@ -17,7 +17,12 @@ pub async fn handle_ingest(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
-    let (topic, table_name, brokers) = parse_ingest_args(args)?;
+    let IngestArgs {
+        topic,
+        table_name,
+        brokers,
+        read_ahead,
+    } = parse_ingest_args(args)?;
 
     if repl_state.active_ingestions.contains_key(table_name) {
         bail!("ingestion is already active for table '{table_name}'");
@@ -32,23 +37,23 @@ pub async fn handle_ingest(
         }
     }
 
-    let config = IngestionConfig::new(
-        brokers,
-        topic.to_owned(),
-        table_name.to_owned(),
-        format!("rust-olap-{table_name}"),
-    )
-    .with_table_overrides(None, None, None)?;
-    config
-        .validate()
-        .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
-
     let previous_config = catalog
         .read()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
         .get_table(table_name)
         .and_then(|table| table.ingestion_config())
         .cloned();
+    let config = resume_config(
+        previous_config.as_ref(),
+        table_name,
+        topic,
+        brokers,
+        read_ahead,
+    )?;
+    config
+        .validate()
+        .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
+
     let previous_runtime = repl_state.ingestion_runtime.clone();
     let restore_registrations = capture_table_registrations(ctx, repl_state, table_name)?;
     let started = async {
@@ -108,6 +113,43 @@ pub async fn handle_ingest(
     }
 
     Ok(())
+}
+
+/// The settings `.ingest` starts a table with. A table that has stored ingestion
+/// settings (it was stopped, or its start failed) resumes from them: only what
+/// the command line names (topic, brokers, read-ahead) changes. A table without
+/// settings starts from the defaults.
+fn resume_config(
+    stored: Option<&IngestionConfig>,
+    table_name: &str,
+    topic: &str,
+    brokers: Option<String>,
+    read_ahead: ReadAheadArg,
+) -> Result<IngestionConfig> {
+    let mut config = match stored {
+        Some(stored) => {
+            let mut config = stored.clone();
+            topic.clone_into(&mut config.topic);
+            config.stopped = false;
+            config
+        }
+        None => IngestionConfig::new(
+            DEFAULT_BROKERS.to_owned(),
+            topic.to_owned(),
+            table_name.to_owned(),
+            format!("rust-olap-{table_name}"),
+        )
+        .with_table_overrides(None, None, None)?,
+    };
+    if let Some(brokers) = brokers {
+        config.kafka_brokers = brokers;
+    }
+    match read_ahead {
+        ReadAheadArg::Keep => {}
+        ReadAheadArg::FollowNode => config.kafka_read_ahead_bytes = None,
+        ReadAheadArg::Bytes(bytes) => config.kafka_read_ahead_bytes = Some(bytes),
+    }
+    Ok(config)
 }
 
 /// Capture only the table being started. Registry values are cloned handles, so
@@ -250,10 +292,12 @@ pub async fn handle_stop(
     repl_state
         .iceberg_sink
         .update_table_config(catalog, table_name, |settings| {
-            settings.ingestion = None;
+            if let Some(ingestion) = settings.ingestion.as_mut() {
+                ingestion.stopped = true;
+            }
         })
         .await
-        .context("failed to clear ingestion config in Iceberg")?;
+        .context("failed to mark the table's ingestion stopped in Iceberg")?;
 
     if repl_state.active_ingestions.is_empty()
         && let Some(runtime) = repl_state.ingestion_runtime.take()
@@ -371,16 +415,41 @@ pub fn handle_status(repl_state: &ReplState) {
     }
 }
 
-fn parse_ingest_args(args: &str) -> Result<(&str, &str, String)> {
+const DEFAULT_BROKERS: &str = "localhost:9092";
+
+/// What `--read-ahead` asked for on `.ingest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadAheadArg {
+    /// Not given: keep the table's stored setting.
+    Keep,
+    /// `--read-ahead default`: clear the table's setting so it follows the
+    /// node's `--kafka-read-ahead`.
+    FollowNode,
+    Bytes(u64),
+}
+
+#[derive(Debug)]
+struct IngestArgs<'a> {
+    topic: &'a str,
+    table_name: &'a str,
+    brokers: Option<String>,
+    read_ahead: ReadAheadArg,
+}
+
+fn parse_ingest_args(args: &str) -> Result<IngestArgs<'_>> {
     let parts: Vec<&str> = args.split_whitespace().collect();
 
     if parts.len() < 2 {
-        bail!("Usage: .ingest <topic> <table_name> [--brokers host:port]");
+        bail!(
+            "Usage: .ingest <topic> <table_name> [--brokers host:port] [--read-ahead 4M|default]"
+        );
     }
-
-    let topic = parts[0];
-    let table_name = parts[1];
-    let mut brokers = "localhost:9092".to_owned();
+    let mut parsed = IngestArgs {
+        topic: parts[0],
+        table_name: parts[1],
+        brokers: None,
+        read_ahead: ReadAheadArg::Keep,
+    };
 
     let mut i = 2;
     while i < parts.len() {
@@ -388,12 +457,99 @@ fn parse_ingest_args(args: &str) -> Result<(&str, &str, String)> {
             if i + 1 >= parts.len() {
                 bail!("--brokers requires a value (e.g. --brokers localhost:9092)");
             }
-            parts[i + 1].clone_into(&mut brokers);
+            parsed.brokers = Some(parts[i + 1].to_owned());
+            i += 2;
+        } else if parts[i] == "--read-ahead" {
+            if i + 1 >= parts.len() {
+                bail!("--read-ahead requires a size (e.g. --read-ahead 4M) or 'default'");
+            }
+            parsed.read_ahead = if parts[i + 1] == "default" {
+                ReadAheadArg::FollowNode
+            } else {
+                let bytes = crate::cli::parse_memory_size(parts[i + 1])
+                    .with_context(|| format!("invalid --read-ahead value: '{}'", parts[i + 1]))?;
+                ReadAheadArg::Bytes(u64::try_from(bytes).context("--read-ahead exceeds u64")?)
+            };
             i += 2;
         } else {
             bail!("Unknown argument: {}", parts[i]);
         }
     }
 
-    Ok((topic, table_name, brokers))
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingest_parses_an_optional_read_ahead_with_the_memory_size_syntax() {
+        let args = parse_ingest_args("events t --brokers b:9092").unwrap();
+        assert_eq!((args.topic, args.table_name), ("events", "t"));
+        assert_eq!(args.brokers.as_deref(), Some("b:9092"));
+        assert_eq!(args.read_ahead, ReadAheadArg::Keep);
+
+        let args = parse_ingest_args("events t --read-ahead 8M").unwrap();
+        assert_eq!(args.brokers, None);
+        assert_eq!(args.read_ahead, ReadAheadArg::Bytes(8 * 1024 * 1024));
+
+        let args = parse_ingest_args("events t --read-ahead default").unwrap();
+        assert_eq!(args.read_ahead, ReadAheadArg::FollowNode);
+
+        let error = parse_ingest_args("events t --read-ahead nope")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid --read-ahead value"), "{error}");
+    }
+
+    #[test]
+    fn resuming_keeps_stored_settings_and_changes_only_what_is_named() {
+        let mut stored = IngestionConfig::new(
+            "broker:9092".to_owned(),
+            "old-topic".to_owned(),
+            "t".to_owned(),
+            "my-group".to_owned(),
+        );
+        stored.max_segment_bytes = 4 * 1024 * 1024;
+        stored.max_rows_per_segment = 77;
+        stored.kafka_read_ahead_bytes = Some(2 * 1024 * 1024);
+        stored.stopped = true;
+
+        let kept =
+            resume_config(Some(&stored), "t", "new-topic", None, ReadAheadArg::Keep).unwrap();
+        assert_eq!(kept.topic, "new-topic");
+        assert_eq!(kept.kafka_brokers, "broker:9092");
+        assert_eq!(kept.group_id, "my-group");
+        assert_eq!(kept.max_segment_bytes, 4 * 1024 * 1024);
+        assert_eq!(kept.max_rows_per_segment, 77);
+        assert_eq!(kept.kafka_read_ahead_bytes, Some(2 * 1024 * 1024));
+        assert!(!kept.stopped);
+
+        let changed = resume_config(
+            Some(&stored),
+            "t",
+            "old-topic",
+            Some("other:9092".to_owned()),
+            ReadAheadArg::Bytes(8 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(changed.kafka_brokers, "other:9092");
+        assert_eq!(changed.kafka_read_ahead_bytes, Some(8 * 1024 * 1024));
+        assert_eq!(changed.max_segment_bytes, 4 * 1024 * 1024);
+
+        let cleared = resume_config(
+            Some(&stored),
+            "t",
+            "old-topic",
+            None,
+            ReadAheadArg::FollowNode,
+        )
+        .unwrap();
+        assert_eq!(cleared.kafka_read_ahead_bytes, None);
+
+        let fresh = resume_config(None, "t", "topic", None, ReadAheadArg::Keep).unwrap();
+        assert_eq!(fresh.kafka_brokers, DEFAULT_BROKERS);
+        assert_eq!(fresh.group_id, "rust-olap-t");
+    }
 }
