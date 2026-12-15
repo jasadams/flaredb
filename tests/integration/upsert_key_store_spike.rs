@@ -42,6 +42,10 @@
 //!   prepare, sort and ingest are timed separately and the memory they need is
 //!   inside the sampled window. `FLA250_REBUILD_BUDGET` selects `whole` or
 //!   `tenth` (default `tenth`).
+//! - **`FLA250_SETTINGS`** (any fjall arm) — `no-pinning` (index and filter blocks read
+//!   through the block cache instead of pinned), `write-buffer-cap`
+//!   (`max_write_buffer_size` = the memtable budget) or `one-worker`
+//!   (`worker_threads(1)`), to attribute the memory outside fjall's accounting.
 //! - **sweep-25**, **sweep-50**, **sweep-75** — the spilled budget total with
 //!   different memtable shares, to compare split strategies. Sweep 50/50 is the
 //!   same configuration as `fjall-tenth`, which gives a run-to-run variance
@@ -120,7 +124,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fjall::{Database, Keyspace, KeyspaceCreateOptions};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, PinningPolicy};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_olap::upsert::manager::{RecordLocation, SegmentRef, hash_pk_bytes};
@@ -129,6 +133,13 @@ use rust_olap::upsert::manager::{RecordLocation, SegmentRef, hash_pk_bytes};
 /// Asserted against the lock file at run time so a recorded result cannot
 /// silently refer to a different store.
 const FJALL_VERSION: &str = "3.1.13";
+
+/// `FLA250_SETTINGS` selects an fjall settings variant for the fjall arms, to find out which
+/// setting accounts for the memory outside `cache_size` and `write_buffer_size`: `none`
+/// (default), `no-pinning`, `write-buffer-cap` or `one-worker`.
+fn settings_variant() -> String {
+    std::env::var("FLA250_SETTINGS").unwrap_or_else(|_| "none".to_owned())
+}
 
 const ARMS: [&str; 10] = [
     "calibrate",
@@ -961,14 +972,32 @@ impl FjallArm {
         segment_ids: Vec<String>,
         manual_journal: bool,
     ) -> Self {
-        let db = Database::builder(&dir)
-            .cache_size(budget.cache_bytes)
-            .open()
-            .expect("open fjall database");
+        let variant = settings_variant();
+        let mut builder = Database::builder(&dir).cache_size(budget.cache_bytes);
+        match variant.as_str() {
+            "none" | "no-pinning" => {}
+            // The memtables of all keyspaces together may not exceed the memtable budget.
+            "write-buffer-cap" => {
+                builder = builder.max_write_buffer_size(Some(budget.memtable_bytes));
+            }
+            "one-worker" => builder = builder.worker_threads(1),
+            other => panic!(
+                "FLA250_SETTINGS={other} must be none, no-pinning, write-buffer-cap or one-worker"
+            ),
+        }
+        report_line(&[("fjall_settings_variant", variant.clone())]);
+        let db = builder.open().expect("open fjall database");
         let keyspace = db
             .keyspace(KEYSPACE_NAME, || {
-                let options =
+                let mut options =
                     KeyspaceCreateOptions::default().max_memtable_size(budget.memtable_bytes);
+                if variant == "no-pinning" {
+                    // Index and filter blocks are then read through the block cache, inside
+                    // `cache_size`, instead of staying resident per table.
+                    options = options
+                        .filter_block_pinning_policy(PinningPolicy::disabled())
+                        .index_block_pinning_policy(PinningPolicy::disabled());
+                }
                 if manual_journal {
                     options.manual_journal_persist(true)
                 } else {
