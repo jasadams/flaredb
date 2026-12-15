@@ -1387,17 +1387,72 @@ These are flagged, not resolved here.
    | whole map | 3.36 GB | 2.92 GB | 0.87× (inside) | 2.24 GB | not outside |
 
    At 1M keys the 34.6 MB budget grew 99 MB (2.9×). The memory arm costs 205 B/key at 1M, the
-   whole-map fjall store 292–298 B/key, the 10% store 79–99 B/key. **What the unattributed
-   memory is, I cannot say**: the harness reports only fjall's cache and memtable figures,
-   and we did not measure flush/compaction workspace, pinned L0/L1 index and filter blocks or
-   allocator retention separately, so none of them is claimed. What the data does show is its
-   scale: at 10M keys it is 136–147 MB for the two small budgets and ~600 MB for the 337 MB
-   budget, i.e. roughly a ~100–150 MB floor plus ~1.4× the budget, and it did not grow from
-   1M to 10M keys at the small budget (1M: 65 MB, 10M: 147 MB at 34.6 MB budget, a 2.3×
-   increase for 10× the keys). So `--upsert-key-memory` bounds only fjall's own cache and
-   memtables; **FLA-251 should reserve about 2.5× the configured budget plus ~100 MB** in
-   the container's limit (4.7× at the smallest budget, 2.3× at 10%), and say so in the flag's
-   help.
+   whole-map fjall store 292–298 B/key, the 10% store 79–99 B/key.
+
+   **Where the memory outside `cache_size` and `write_buffer_size` can come from (read from
+   fjall 3.1.13 / lsm-tree 3.1.10 source; paths below are inside those crates).** Only fjall's
+   block cache (`Database::builder().cache_size`) and the write-buffer counter are budgeted;
+   the following live outside them:
+   - **Pinned index and filter blocks, per table, resident for the table's life.** Default
+     pinning: index blocks pinned in L0 and L1, filter blocks pinned in L0 only
+     (`lsm-tree/src/config/mod.rs:263-264`; read in `table/mod.rs:506-545`, sizes at
+     `table/mod.rs:169-184`). Filters are bloom at 10 bits per key
+     (`config/mod.rs:288`) = 1.25 B/key; index entries are one per 4 KiB data block
+     (`config/mod.rs:259`, data blocks compress to ~25 B/key of disk), well under 1 B/key. So
+     pinned structures are ~1.5 B/key **only for L0 and L1**: L0 holds up to 4 tables and L1's
+     target is 4 × 64 MiB = 256 MiB (`compaction/leveled/mod.rs:138-139,184`), so they are
+     bounded at roughly 256 MiB ÷ 25 B/key × 1.5 B ≈ 15–30 MB regardless of total key count.
+     They do not explain a 570–620 MB gap at 10M keys.
+   - **Memtable heap above its accounted size.** `Memtable::insert` accounts
+     `key.len() + value.len() + size_of::<InternalValue>()` per entry
+     (`memtable/mod.rs:151-153`; this is where the 112 B/key calibration comes from), but the
+     entry is a skiplist node plus separately allocated key and value slices
+     (`memtable/mod.rs:22`: `SkipMap<InternalKey, UserValue>`), whose node overhead and
+     allocator rounding are not counted. The whole-map arm shows the size of this: 292 B/key
+     of RSS growth against 224 B/key accounted (2.24 GB at 10M), i.e. memtables cost about
+     **1.3× their accounted size**. At the 10% budget the memtable share (169 MB accounted)
+     therefore needs ~220 MB. fjall's `max_write_buffer_size` caps the total of all active
+     and sealed memtables (`fjall/src/builder.rs:139`, enforced through
+     `write_buffer_manager.rs`); it is `None` by default.
+   - **Flush and compaction workspace.** A table being written buffers one `u64` hash per key
+     for its bloom filter until it is finished (`table/writer/filter/full.rs:16`,
+     `partitioned.rs:26`), 8 B × keys in the output table (a 64 MiB table is ~2.5M keys, so
+     ~20 MB), once per concurrent flush or compaction; the worker pool runs up to
+     `min(cores, 4)` threads (`fjall/src/db_config.rs:53,70`). Input and output blocks in
+     flight are also outside the block cache. That is on the order of 100 MB for four
+     concurrent jobs, and it exists only while they run (a `major_compact` checkpoint at the end
+     of each arm sets it at its peak).
+   - **File descriptors.** The descriptor table defaults to the process's open-file limit
+     (`db_config.rs:75`; set with `max_cached_files`, `builder.rs:103`); entries are
+     `Arc<File>`, a few hundred bytes each, negligible.
+   - **Allocator retention.** Freed workspace is not returned to the OS promptly; this is
+     probably a large part of the remainder, but nothing in the source or our runs measures it.
+
+   Adding the bounded items gives ~15–30 MB (pinned) + ~0.3× memtable budget + ~100 MB
+   (workspace) — about 200 MB at the 10% budget at 10M, against the 573–618 MB observed.
+   **So roughly 350–400 MB remains unattributed**, and I am not claiming it is any one of the
+   above. The next experiment, which needs a quiet machine and is cheap at 10M, is to run the
+   10% arm three more times: with index/filter pinning disabled, with `max_write_buffer_size`
+   set to the memtable budget, and with `worker_threads` at 1; and to read RSS after the
+   compaction checkpoint. It is queued with the 100M window.
+
+   **Options fjall offers to keep these inside the budget.** There is no single
+   "count index and filter blocks in the cache" switch, but the equivalent exists per
+   keyspace: `filter_block_pinning_policy` and `index_block_pinning_policy`
+   (`fjall/src/keyspace/options.rs:561,570`); with pinning disabled an unpinned index or
+   filter block is read through `load_block`, which goes through the block cache
+   (`table/mod.rs:506-516,259-273`), so it is counted in `cache_size` and can be evicted. The
+   price is a cache lookup (and, on a miss, a disk read) per point lookup instead of a
+   resident read — which matters for the filters, which are what make new-key inserts cheap.
+   Memtable total is capped with `max_write_buffer_size`; compaction workspace by
+   `worker_threads`; descriptors by `max_cached_files`.
+
+   **Reservation rule for `--upsert-key-memory`.** Until the experiment above says otherwise,
+   the empirical rule is: **reserve 2.5× the configured budget plus ~100 MB** (measured 2.3×
+   at 10% of the map, 2.7× at 64 MiB, 4.7× at 34.6 MB with 10M keys). `--upsert-key-memory`
+   bounds only fjall's block cache and memtables; the pinned filter and index blocks
+   are ~1.5 B/key only in L0/L1 (≤ 30 MB), so the budget does **not** need a per-key
+   allowance for filters at 100M keys, and FLA-251 should say so in the flag's help.
 
    **Memtable versus block-cache split.** At the 337 MB total, 10M keys: 25% memtable
    4.16 us insert / 7.88 us update-uniform; 50% (= the 10% arm above) 4.55 / 19.0 us; 75%
@@ -1429,7 +1484,9 @@ These are flagged, not resolved here.
    four changes.** (1) Make `--upsert-key-memory` a fixed configuration budget that grows
    with the map (about 10% of the whole-map footprint, ~34 B per key, measured working at
    10M) and reserve about 2.5× it plus ~100 MB in the container's limit, because fjall's
-   process memory runs 2.3–4.7× its configured cache and memtables; a budget that is only
+   process memory runs 2.3–4.7× its configured cache and memtables (pinned index/filter
+   blocks are bounded to L0/L1, ≤ 30 MB, and are not the cause; roughly 350–400 MB at 10M
+   keys is still unattributed, see the source reading above); a budget that is only
    a few bytes per key (3.5 B/key measured) is 12–29× slower and must be warned about.
    (2) Open the store with `manual_journal_persist(true)` and persist once per batch (about
    2× cheaper on inserts at both sizes). (3) Rebuild with sorted bulk ingestion (about 20×
