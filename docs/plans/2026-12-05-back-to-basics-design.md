@@ -1288,7 +1288,7 @@ These are flagged, not resolved here.
    - Tickets: FLA-250 (spike: per-row cost cached and spilled, rebuild time, disk per key,
      no `-sys` crates) and FLA-251 (the switch). Phase 3 is not done until FLA-251 lands.
 
-   **FLA-250 measurement (2026-12-13).** `tests/upsert_key_store_spike.rs` is an ignored,
+   **FLA-250 measurement (2026-12-13).** `tests/integration/upsert_key_store_spike.rs` is an ignored,
    release-only measurement, one process per arm. Machine: Apple M1 Max, 10 cores, 32 GiB,
    macOS 27.2.1, rustc 1.100.0. fjall 3.1.13 / lsm-tree 3.1.10 with default features
    (`lz4`); the write-ahead log uses fjall's default per-write `PersistMode::Buffer` (no

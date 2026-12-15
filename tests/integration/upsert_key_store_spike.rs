@@ -97,16 +97,16 @@
 //! One process per arm, from the built test binary:
 //!
 //! ```text
-//! FLA250_ARM=memory FLA250_SIZES=1m <test-binary> --ignored --nocapture
+//! FLA250_ARM=memory FLA250_SIZES=1m <test-binary> upsert_key_store_spike --ignored --nocapture
 //! FLA250_ARM=fjall-whole FLA250_SIZES=1m \
-//!     FLA250_MEMTABLE_BYTES_PER_KEY=<n> <test-binary> --ignored --nocapture
+//!     FLA250_MEMTABLE_BYTES_PER_KEY=<n> <test-binary> upsert_key_store_spike --ignored --nocapture
 //! ```
 //!
 //! Build it with:
 //!
 //! ```text
 //! lockf -k ~/.cache/build-locks/flaredb.lock scripts/dev-build cargo test \
-//!     --locked --release --test upsert_key_store_spike --no-run
+//!     --locked --release --test integration --no-run
 //! ```
 //!
 //! The test refuses to run without `--release`, because none of these numbers
@@ -1600,7 +1600,7 @@ fn upsert_key_store_costs() {
     assert!(
         !cfg!(debug_assertions),
         "these are release measurements; build and run with \
-         `scripts/dev-build cargo test --locked --release --test upsert_key_store_spike --no-run`"
+         `scripts/dev-build cargo test --locked --release --test integration --no-run`"
     );
     assert_recorded_fjall_version();
     let arm = arm_from_env();
