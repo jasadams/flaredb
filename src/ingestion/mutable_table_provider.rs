@@ -536,7 +536,14 @@ impl MutableTableProvider {
     /// Freeze the existing in-memory hot tier alongside admitted cold metadata.
     /// The caller holds native catalog/retirement serialization. Memoized Arrow
     /// snapshots clone buffers; no raw history or query result is materialized.
-    pub(crate) fn admit_with_immutable(
+    ///
+    /// The production caller is [`crate::schema_provider::OlapSchema`], which
+    /// builds this view for every query. It is public so a test can give the cold
+    /// side a provider that records what reaches it.
+    ///
+    /// # Errors
+    /// `batches` do not match the table's schema.
+    pub fn admit_with_immutable(
         &self,
         immutable: Arc<dyn TableProvider>,
         batches: Vec<RecordBatch>,
@@ -1201,7 +1208,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "admitted_filter_pushdown_tests.rs"]
-mod admitted_filter_pushdown_tests;

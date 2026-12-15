@@ -1,11 +1,25 @@
-//! Private contract tests for frozen native cold/hot predicate handoff.
-use super::*;
-use datafusion::arrow::array::Int64Array;
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+//! FLA-193: the frozen cold/hot view a query reads hands each side only the
+//! predicates it can use, and keeps an exact residual above both.
+//!
+//! The view comes from `MutableTableProvider::admit_with_immutable`, the call
+//! `OlapSchema` makes for every query. The cold side is a recording provider so
+//! the test can see exactly which filters, limit and projection reach it.
+//! `managed_point_filter_pushdown` covers the same contract against real Parquet
+//! segments and Bloom filters.
+
+use std::sync::{Arc, Mutex, RwLock};
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::DataFusionError;
-use datafusion::datasource::MemTable;
-use datafusion::logical_expr::{Volatility, create_udf};
+use datafusion::datasource::{MemTable, TableType};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, Volatility, create_udf};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn schema() -> SchemaRef {
@@ -87,12 +101,20 @@ fn cold(capabilities: Vec<TableProviderFilterPushDown>, accepted: Vec<Expr>) -> 
         capability_error: false,
     })
 }
-fn admitted(cold: Arc<RecordingCold>) -> Arc<AdmittedMutableProvider> {
-    Arc::new(AdmittedMutableProvider {
-        schema: schema(),
-        immutable: cold,
-        hot: memory(&[0, 9]),
-    })
+/// The frozen view a query reads: `cold` as the sealed side and the hot rows
+/// `[0, 9]`, exactly as `OlapSchema` builds it through
+/// `MutableTableProvider::admit_with_immutable`.
+fn admitted(cold: Arc<RecordingCold>) -> Arc<dyn TableProvider> {
+    let cache = Arc::new(ParquetMetadataCache::new(0));
+    let live = MutableTableProvider::new(
+        schema(),
+        Arc::new(memory(&[])),
+        Arc::new(RwLock::new(Vec::new())),
+        cache,
+    )
+    .unwrap();
+    let hot = RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from(vec![0, 9]))]).unwrap();
+    live.admit_with_immutable(cold, vec![hot]).unwrap()
 }
 fn context() -> SessionContext {
     SessionContext::new_with_config(SessionConfig::new())

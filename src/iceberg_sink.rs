@@ -903,16 +903,6 @@ impl IcebergSink {
     ) -> Result<Option<CommittedSegmentInfo>> {
         Ok(self.commit_segment_internal(commit, None).await?.into_new())
     }
-    pub async fn commit_segment_with_generation(
-        &self,
-        commit: SegmentCommit<'_>,
-        native_uuid: &str,
-    ) -> Result<Option<CommittedSegmentInfo>> {
-        Ok(self
-            .commit_segment_internal(commit, Some(native_uuid))
-            .await?
-            .into_new())
-    }
 
     /// Commit a sealed segment and return its one data file: the file this call
     /// wrote, or, when the segment id was already committed (a re-seal after a

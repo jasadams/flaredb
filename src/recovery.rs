@@ -543,19 +543,6 @@ fn resume_ingestion(
     Ok(())
 }
 
-/// Probe/register/activate one started source. Test-only probe injection lets a
-/// test supply a multi-partition answer without a broker.
-fn probe_and_start(
-    source: &crate::table_source::LiveSource,
-    metadata: &rust_olap::ingestion::task::TopicMetadata,
-    probe: Option<Result<Option<i32>>>,
-) -> Result<()> {
-    probe.map_or_else(
-        || source.refresh_now(metadata),
-        |probe| source.apply_probe(probe),
-    )
-}
-
 /// Undo the session/provider/mutable registrations of a table whose activation
 /// failed. Every step is attempted; the error is only for a poisoned registry.
 fn unregister_started_table(ctx: &SessionContext, repl_state: &ReplState, table_name: &str) {
@@ -612,41 +599,6 @@ pub fn start_ingestion_pipeline(
     repl_state: &mut ReplState,
     table_name: &str,
     config: &IngestionConfig,
-) -> Result<()> {
-    start_ingestion_pipeline_with(ctx, data_dir, catalog, repl_state, table_name, config, None)
-}
-
-/// Test-only entry point that supplies the topic metadata answer, so a
-/// multi-partition refusal is exercised through the real start path.
-#[cfg(test)]
-pub(crate) fn start_ingestion_pipeline_with_probe(
-    ctx: &SessionContext,
-    data_dir: &Path,
-    catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
-    table_name: &str,
-    config: &IngestionConfig,
-    probe: Result<Option<i32>>,
-) -> Result<()> {
-    start_ingestion_pipeline_with(
-        ctx,
-        data_dir,
-        catalog,
-        repl_state,
-        table_name,
-        config,
-        Some(probe),
-    )
-}
-
-fn start_ingestion_pipeline_with(
-    ctx: &SessionContext,
-    data_dir: &Path,
-    catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
-    table_name: &str,
-    config: &IngestionConfig,
-    probe: Option<Result<Option<i32>>>,
 ) -> Result<()> {
     anyhow::ensure!(
         rust_olap::health::status_nonblocking(&repl_state.recovery, table_name)
@@ -737,7 +689,7 @@ fn start_ingestion_pipeline_with(
     }
     // Register before activating: on a registration failure nothing was
     // started, and on an activation failure the registrations are undone.
-    if let Err(error) = probe_and_start(&source, &metadata, probe) {
+    if let Err(error) = source.refresh_now(&metadata) {
         stop_unregistered_source(&source);
         unregister_started_table(ctx, repl_state, table_name);
         return Err(error);
@@ -889,7 +841,3 @@ fn live_provider(
         .context("failed to build immutable snapshot for live provider")?;
     Ok(provider)
 }
-
-#[cfg(test)]
-#[path = "recovery_acceptance.rs"]
-mod acceptance;

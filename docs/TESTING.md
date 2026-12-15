@@ -76,6 +76,10 @@ subcommand and its stderr, so a stalled catalog fails instead of hanging CI.
 2. A container runtime for `testcontainers`: the tests start their own private
    `apache/iceberg-rest-fixture` REST catalog and MinIO on a unique network and ports.
    Podman socket/Ryuk setup and the pinned images are in `docs/ICEBERG.md`.
+3. For `tests/kafka_ingest_e2e.rs` and `tests/server_process_e2e.rs`, the same container
+   runtime with the `redpandadata/redpanda:v24.3.7` image: each test starts its own private
+   broker, at most two at once per test binary. `server_process_e2e` also runs the real binary
+   and drives its REPL on a pseudo-terminal.
 
 CI installs the venv before the test step, so the cases run in the default suite.
 
@@ -99,8 +103,7 @@ These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service e
 | `tests/iceberg_position_delete_spike.rs` (`upsert_seals_publish_position_deletes_for_replaced_rows`) | Ignored as spike evidence: uses the carried prototype `RowDeltaAction` in the vendored fork; run with `--ignored --nocapture` to see its output |
 | `tests/iceberg_position_delete_spike.rs` (`pyiceberg_sees_only_latest_after_position_deletes`) | Ignored as spike evidence: container runtime (REST+MinIO) and the pinned PyIceberg venv |
 | `tests/s3_upsert_concurrent_e2e.rs` (`real_minio_streaming_overlaps_latency_and_is_correct`) | A real MinIO endpoint and credentials |
-| `src/recovery_acceptance.rs`, `src/ingestion/task.rs` (including `records_larger_than_the_native_fetch_limit_are_delivered_in_order`) | Container runtime: isolated Redpanda |
-| `src/ingestion/task_polling_acceptance.rs` | An external, owned Kafka broker |
+| `tests/kafka_ingest_e2e.rs` (`records_larger_than_the_native_fetch_limit_are_delivered_in_order`, `multi_partition_ingestion_consumes_all_partitions`) | Container runtime: isolated Redpanda; they move 13 MiB and a 2,000-record backlog |
 
 ## Manual REPL Testing
 
