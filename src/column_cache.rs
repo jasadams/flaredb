@@ -350,11 +350,35 @@ struct CacheLookup {
 pub struct FillSizes<'a> {
     /// Expected decoded size by column index, from the file's own metadata.
     pub estimated_bytes: &'a HashMap<usize, usize>,
-    /// The largest row group's encoded bytes: what the Parquet decoder will
-    /// reserve from the pool while it decodes the fill. Admission only checks
-    /// that this fits beside the decoded columns. It is never granted or
-    /// retained: the decoder's own reservation is the only accounting for it.
-    pub read_ahead_bytes: usize,
+    /// Each column's encoded bytes in each row group, from the file's footer.
+    /// The Parquet decoder will reserve, from the pool, the largest row group's
+    /// share of the columns a fill actually loads while it decodes them.
+    /// Admission only checks that this fits beside the decoded columns. It is
+    /// never granted or retained: the decoder's own reservation is the only
+    /// accounting for it.
+    pub row_group_bytes: &'a HashMap<usize, Vec<usize>>,
+}
+
+impl FillSizes<'_> {
+    /// The decoder's fetch for a fill of `missing`: the largest row group's
+    /// encoded bytes over just those columns.
+    pub(crate) fn read_ahead(&self, missing: &[usize]) -> usize {
+        let groups = missing
+            .iter()
+            .filter_map(|column| self.row_group_bytes.get(column))
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        (0..groups)
+            .map(|group| {
+                missing
+                    .iter()
+                    .filter_map(|column| self.row_group_bytes.get(column)?.get(group))
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// A process-shared LRU cache. A zero-byte budget disables retention.
@@ -672,7 +696,7 @@ impl DecodedColumnCache {
             projection,
             FillSizes {
                 estimated_bytes,
-                read_ahead_bytes: 0,
+                row_group_bytes: &HashMap::new(),
             },
             loader,
         )
@@ -729,7 +753,7 @@ impl DecodedColumnCache {
                 file_key,
                 &missing,
                 sizes.estimated_bytes,
-                sizes.read_ahead_bytes,
+                sizes.read_ahead(&missing),
             )?;
             let batches = loader(missing.clone())
                 .await?
@@ -806,17 +830,29 @@ impl DecodedColumnCache {
         // Only what the pool still owes to fills counts against its free
         // memory: the rest of a grant is already out of that figure.
         let owed = inner.pool_owed();
-        let pool_free = self
+        let budget_free = self.budget.saturating_sub(inner.stats.bytes + pending);
+        // Retention needs the decoded columns only. The pool must also hold
+        // what scans decode at once: the largest fetch this fill needs, or more
+        // once scans have shown more. That room is measured against the pool
+        // without what decoders hold at this instant, so the decision does not
+        // depend on how busy they are. A cache that fills the pool makes every
+        // later fetch evict what the cache holds, and the columns it evicts are
+        // decoded again by the next scan.
+        let pool_free_of_decoders = self.memory_pool.as_ref().map_or(usize::MAX, |pool| {
+            pool.free_bytes()
+                .saturating_add(pool.decode_reserved_bytes())
+                .saturating_sub(owed)
+        });
+        let decode_room = self
             .memory_pool
             .as_ref()
-            .map_or(usize::MAX, |pool| pool.free_bytes().saturating_sub(owed));
-        let budget_free = self.budget.saturating_sub(inner.stats.bytes + pending);
-        // Retention needs the decoded columns only; the pool must also hold the
-        // decoder's fetch while they are decoded.
-        let pool_needed = decoded.saturating_add(read_ahead_bytes);
-        let shortfall = decoded
-            .saturating_sub(budget_free)
-            .max(pool_needed.saturating_sub(pool_free));
+            .map_or(0, |pool| pool.decode_peak_bytes())
+            .max(read_ahead_bytes);
+        let shortfall = decoded.saturating_sub(budget_free).max(
+            decoded
+                .saturating_add(decode_room)
+                .saturating_sub(pool_free_of_decoders),
+        );
         if shortfall > 0 {
             // The access that led here is already counted; the candidate
             // competes on its earlier accesses, so equal popularity never
@@ -1314,7 +1350,7 @@ mod tests {
                 &[0],
                 FillSizes {
                     estimated_bytes: &HashMap::from([(0, estimate)]),
-                    read_ahead_bytes: 0,
+                    row_group_bytes: &HashMap::new(),
                 },
                 |missing| async move { Ok(data(&missing, rows)) },
             )
@@ -1336,7 +1372,7 @@ mod tests {
                 &[0],
                 FillSizes {
                     estimated_bytes: &HashMap::from([(0, one_column_bytes)]),
-                    read_ahead_bytes: 0,
+                    row_group_bytes: &HashMap::new(),
                 },
                 |_| async move {
                     Err(DataFusionError::Internal(
@@ -1463,6 +1499,43 @@ mod tests {
     }
 
     #[test]
+    fn admission_leaves_the_room_scans_have_shown_they_decode_in() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1000));
+        let cache =
+            DecodedColumnCache::with_memory_pool(10_000, Arc::clone(&pool), NonZeroUsize::MIN);
+        let pool_trait: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::clone(&pool) as _;
+        // Scans held 400 bytes at once, then finished.
+        let decode = crate::cache_memory_pool::DecodeReservation::new(&pool_trait);
+        decode.try_resize(400).unwrap();
+        decode.try_resize(0).unwrap();
+        assert_eq!(pool.decode_peak_bytes(), 400);
+
+        // 700 would leave less than the 400 scans have needed at once.
+        assert!(
+            cache
+                .admit("too-big", &[0], &HashMap::from([(0, 700)]), 0)
+                .is_err()
+        );
+        // Concurrent fills are admitted only while the observed room remains:
+        // two of 300 fit beside 400 of headroom, a third does not.
+        let first = cache
+            .admit("first", &[0], &HashMap::from([(0, 300)]), 0)
+            .unwrap();
+        let second = cache
+            .admit("second", &[0], &HashMap::from([(0, 300)]), 0)
+            .unwrap();
+        assert!(
+            cache
+                .admit("third", &[0], &HashMap::from([(0, 300)]), 0)
+                .is_err(),
+            "N fills admitted before any decoder reserves cannot all take the decode room"
+        );
+        assert_eq!(cache.stats().evictions, 0);
+        drop((first, second));
+    }
+
+    #[test]
     fn a_fetch_does_not_count_against_the_retention_budget() {
         // Decoded 800 in a budget of 1000, with a 300-byte fetch the pool holds
         // easily: the file is cached exactly as it was before fetches counted.
@@ -1489,7 +1562,8 @@ mod tests {
         let first = cache
             .admit("first", &[0], &HashMap::from([(0, 600)]), 300)
             .unwrap();
-        let first_fetch = crate::cache_memory_pool::reserve_byte_ranges(&pool_trait, 300).unwrap();
+        let first_fetch = crate::cache_memory_pool::DecodeReservation::new(&pool_trait);
+        first_fetch.try_resize(300).unwrap();
         let second = cache
             .admit("second", &[0], &HashMap::from([(0, 600)]), 300)
             .unwrap();
@@ -1595,7 +1669,7 @@ mod tests {
                 &[0],
                 FillSizes {
                     estimated_bytes: &estimate,
-                    read_ahead_bytes: 0,
+                    row_group_bytes: &HashMap::new(),
                 },
                 |_| async { Err(DataFusionError::Internal("loader failed".into())) },
             )
@@ -1612,7 +1686,7 @@ mod tests {
                 &[0],
                 FillSizes {
                     estimated_bytes: &estimate,
-                    read_ahead_bytes: 0,
+                    row_group_bytes: &HashMap::new(),
                 },
                 |_| {
                     assert_eq!(pending(&cache), col, "the grant is held while decoding");
@@ -1730,7 +1804,7 @@ mod tests {
                 &[0],
                 FillSizes {
                     estimated_bytes: &HashMap::from([(0, one_column_bytes)]),
-                    read_ahead_bytes: 0,
+                    row_group_bytes: &HashMap::new(),
                 },
                 |_| async move { Err(DataFusionError::Internal("must not decode".into())) },
             )
@@ -1883,7 +1957,7 @@ mod tests {
                     &[0],
                     FillSizes {
                         estimated_bytes: &est(&[0]),
-                        read_ahead_bytes: 0,
+                        row_group_bytes: &HashMap::new(),
                     },
                     |missing| async move { Ok(data(&missing, 10)) },
                 )
@@ -1930,7 +2004,7 @@ mod tests {
                         &[0],
                         FillSizes {
                             estimated_bytes: &est(&[0]),
-                            read_ahead_bytes: 0,
+                            row_group_bytes: &HashMap::new(),
                         },
                         |missing| async move {
                             started.notify_one();

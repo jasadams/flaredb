@@ -1208,6 +1208,50 @@ async fn decoded_two_file_budget(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_table_scan_refused_by_the_pool_fails_with_resources_exhausted_at_the_root() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionContext;
+    use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
+    use rust_olap::column_cache::DecodedColumnCache;
+    use rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks;
+    use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
+    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+
+    let tmp = tempfile::tempdir().expect("fixture");
+    let table = snapshot_with_deletes(tmp.path().to_str().expect("path"), true).await;
+    let metadata = Arc::new(ParquetMetadataCache::new(64));
+    let decoded = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
+    // Far smaller than any Parquet file's column chunks.
+    let pool = Arc::new(SharedCacheMemoryPool::new(16));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as _)
+        .build_arc()
+        .expect("runtime with the shared pool");
+    let config = rust_olap::default_session_config()
+        .with_batch_size(2)
+        .with_extension(WorkerIcebergReadHooks::extension(metadata, decoded));
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let provider = IcebergScanProvider::new(table, SnapshotId(1)).expect("owned provider");
+    let plan = provider
+        .scan(&ctx.state(), Some(&vec![2]), &[], None)
+        .await
+        .expect("scan plan");
+    let error = plan
+        .execute(0, ctx.task_ctx())
+        .expect("stream")
+        .try_collect::<Vec<RecordBatch>>()
+        .await
+        .expect_err("a 16-byte pool cannot hold any fetch");
+    assert!(
+        matches!(&error, DataFusionError::ResourcesExhausted(message)
+            if message.contains("(--memory-limit)")),
+        "the refusal is a root ResourcesExhausted naming --memory-limit: {error:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() {
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
     use futures::StreamExt as _;

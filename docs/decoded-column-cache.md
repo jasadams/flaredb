@@ -53,28 +53,37 @@ checking file identity before continuation.
 
 Cold fills reserve memory incrementally before retaining each decoded batch.
 Fill concurrency is bounded. Admission checks that the decoded columns fit the
-retention budget and that, with the Parquet decoder's fetch of the largest row
-group beside them, they fit free pool memory; the fetch is not part of the grant
-and is never retained. If complete-file caching cannot be admitted, the native
-scan uses its streaming reader without retaining the partial fill. Actual
-storage or decoding errors remain errors. Cancellation and failed fills release
-their reservations. Predicates, row selections and other selective scan paths
-continue to use their selective readers.
+retention budget and that, beside them, the pool keeps what the Parquet decoders
+need: the largest row group the fill reads, or, once scans have run, the most
+the decoders have held at once, measured without what they hold at this instant
+so the decision does not depend on how busy they are. Without that room a full
+cache makes every later fetch evict the columns it holds, and the next scan
+decodes them again. That room is not part of the grant and is never retained. If
+complete-file caching cannot be admitted, the native scan uses its streaming
+reader without retaining the partial fill. Actual storage or decoding errors
+remain errors. Cancellation and failed fills release their reservations.
+Predicates, row selections and other selective scan paths continue to use their
+selective readers.
 
-Every Parquet scan path reserves what its decoder fetches from storage from the
+Every Parquet scan path reserves what its decoder holds from storage from the
 query runtime's pool, whether or not anything is cached (so also with
 `--column-cache-size 0`): native segments, filtered scans, cache fills, sort
-pushdown and foreign Iceberg scans. One `get_byte_ranges` call is one
-reservation, made before the bytes are read, so a partial read never holds
-memory. It is released when the decoder asks for its next fetch or the stream
-ends or drops. It does not follow the buffers handed downstream: a batch of
-view-type columns may keep page buffers alive, and whoever keeps such a batch (a
-sort, an aggregate, the cache) accounts for it, so the same bytes are not
-reserved twice. A fetch larger than the whole pool limit fails at once and
-evicts nothing. One that does not fit reclaims idle cached columns first and, if
-it still does not fit, fails the query with DataFusion's resources-exhausted
-error naming the bytes wanted, the pool size and `--memory-limit`. A decoder
-refusal fails the query; it never falls back to streaming the file uncached.
+pushdown and foreign Iceberg scans. Each scan stream (partition) has one
+reservation, resized between fetches and kept across the boundary between its
+files, so another consumer, such as a spilling sort, cannot take the room a
+running scan still needs. What a reader holds is the row group it is working on:
+a filtered scan fetches the predicate columns of a row group first and the rest
+later and keeps both, so a fetch for the same row group adds to it and a fetch
+for another row group replaces it. The size is reserved before the bytes are
+read, so a partial read never holds memory. The reservation does not follow the
+buffers handed downstream: a batch of view-type columns may keep page buffers
+alive, and whoever keeps such a batch (a sort, an aggregate, the cache)
+accounts for it, so the same bytes are not reserved twice. A fetch larger than
+the whole pool limit fails at once and evicts nothing. One that does not fit
+reclaims idle cached columns first and, if it still does not fit, fails the
+query with DataFusion's resources-exhausted error naming the bytes wanted, the
+pool size and `--memory-limit`. A decoder refusal fails the query; it never
+falls back to streaming the file uncached.
 
 The writer engine installs the memory policy. Legacy local
 aggregation contexts inherit the worker runtime or the shared pool; they do not

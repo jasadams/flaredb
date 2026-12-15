@@ -51,7 +51,7 @@ use parquet::errors::ParquetError;
 use sha2::{Digest, Sha256};
 
 use crate::cache_memory_pool::{
-    ByteRangeReservation, decoder_refusal_message, is_cache_admission_denied, reserve_byte_ranges,
+    DecodeReservation, DecoderRefusal, is_cache_admission_denied, surface_decoder_refusal,
 };
 use crate::column_cache::DecodedColumnCache;
 
@@ -78,18 +78,138 @@ pub(crate) fn schema_fingerprint(schema: &datafusion::arrow::datatypes::Schema) 
     format!("{:x}", hasher.0.finalize())
 }
 
-/// Wrap a Parquet reader factory so each fetch its decoder makes from storage is
-/// reserved from the query memory pool while the decoder works on it.
+/// The query pool's view of what Parquet decoders hold from storage, one
+/// reservation per scan stream (partition).
 ///
 /// The push decoder buffers a whole row group's projected column chunks before
 /// decoding any batch from it. Those bytes are decode memory that no
-/// `DataFusion` operator reserves; without this wrapper a scan of many files
-/// holds many row groups of raw column bytes outside the pool.
+/// `DataFusion` operator reserves; without this a scan of many files holds many
+/// row groups of raw column bytes outside the pool.
+#[derive(Debug)]
+struct DecodePool {
+    pool: Arc<dyn MemoryPool>,
+    partitions:
+        std::sync::Mutex<std::collections::HashMap<usize, std::sync::Weak<PartitionDecode>>>,
+}
+
+impl DecodePool {
+    fn new(pool: Arc<dyn MemoryPool>) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            partitions: std::sync::Mutex::default(),
+        })
+    }
+
+    /// The reservation shared by every reader of `partition`, created when the
+    /// first asks and freed when the last user (readers and the morselizer that
+    /// keeps it across file boundaries) is gone.
+    fn partition(&self, partition: usize) -> Arc<PartitionDecode> {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = partitions
+            .get(&partition)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return existing;
+        }
+        let created = Arc::new(PartitionDecode::new(&self.pool));
+        partitions.insert(partition, Arc::downgrade(&created));
+        created
+    }
+}
+
+/// One partition's decode reservation. It is resized between fetches, never
+/// released and requested again, so another consumer cannot take the room a
+/// running scan still needs (a spilling sort in another partition can otherwise
+/// grow into it and leave the scan's next fetch refused).
+#[derive(Debug)]
+struct PartitionDecode {
+    state: std::sync::Mutex<PartitionDecodeState>,
+}
+
+#[derive(Debug)]
+struct PartitionDecodeState {
+    reservation: DecodeReservation,
+    /// What each live reader holds right now.
+    held: std::collections::HashMap<u64, usize>,
+    next_reader: u64,
+    /// The byte span of each row group of the files this partition has read the
+    /// footer of, by object location. The footer is read by one reader and the
+    /// row groups by another, so the spans are shared here.
+    row_groups: std::collections::HashMap<String, Arc<Vec<Range<u64>>>>,
+}
+
+impl PartitionDecode {
+    fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PartitionDecodeState {
+                reservation: DecodeReservation::new(pool),
+                held: std::collections::HashMap::new(),
+                next_reader: 0,
+                row_groups: std::collections::HashMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PartitionDecodeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn register_reader(&self) -> u64 {
+        let mut state = self.lock();
+        state.next_reader += 1;
+        state.next_reader
+    }
+
+    /// Set what reader `id` holds and resize the partition's reservation to the
+    /// total. A refusal leaves everything as it was.
+    fn set_held(&self, id: u64, bytes: usize) -> Result<(), DecoderRefusal> {
+        let mut state = self.lock();
+        let previous = state.held.insert(id, bytes);
+        let total = state.held.values().sum();
+        let resized = state.reservation.try_resize(total);
+        if resized.is_err() {
+            match previous {
+                Some(previous) => state.held.insert(id, previous),
+                None => state.held.remove(&id),
+            };
+        }
+        drop(state);
+        resized
+    }
+
+    fn set_row_groups(&self, location: &str, spans: Vec<Range<u64>>) {
+        self.lock()
+            .row_groups
+            .insert(location.to_owned(), Arc::new(spans));
+    }
+
+    /// The row group of `location` that holds byte `offset`, if its footer has
+    /// been read.
+    fn row_group_of(&self, location: &str, offset: u64) -> Option<usize> {
+        self.lock()
+            .row_groups
+            .get(location)?
+            .iter()
+            .position(|span| span.contains(&offset))
+    }
+
+    /// A finished reader stops counting at its next sibling's next fetch, not
+    /// now: the room stays reserved across a file boundary.
+    fn retire_reader(&self, id: u64) {
+        self.lock().held.remove(&id);
+    }
+}
+
 fn pooled_reader_factory(
     inner: Arc<dyn ParquetFileReaderFactory>,
-    pool: Arc<dyn MemoryPool>,
+    decode: Arc<DecodePool>,
 ) -> Arc<dyn ParquetFileReaderFactory> {
-    Arc::new(PooledParquetFileReaderFactory { inner, pool })
+    Arc::new(PooledParquetFileReaderFactory { inner, decode })
 }
 
 /// Reserve the fetches of a reader from the query pool. Public so a foreign
@@ -97,19 +217,19 @@ fn pooled_reader_factory(
 #[must_use]
 pub fn pooled_reader(
     reader: Box<dyn AsyncFileReader + Send>,
-    pool: Arc<dyn MemoryPool>,
+    pool: &Arc<dyn MemoryPool>,
 ) -> Box<dyn AsyncFileReader + Send> {
-    Box::new(PooledParquetFileReader {
-        inner: reader,
-        pool,
-        fetch: None,
-    })
+    Box::new(PooledParquetFileReader::new(
+        reader,
+        Arc::new(PartitionDecode::new(pool)),
+        String::new(),
+    ))
 }
 
 #[derive(Debug)]
 struct PooledParquetFileReaderFactory {
     inner: Arc<dyn ParquetFileReaderFactory>,
-    pool: Arc<dyn MemoryPool>,
+    decode: Arc<DecodePool>,
 }
 
 impl ParquetFileReaderFactory for PooledParquetFileReaderFactory {
@@ -120,31 +240,41 @@ impl ParquetFileReaderFactory for PooledParquetFileReaderFactory {
         metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Result<Box<dyn AsyncFileReader + Send>> {
-        Ok(pooled_reader(
+        let location = partitioned_file.object_meta.location.to_string();
+        Ok(Box::new(PooledParquetFileReader::new(
             self.inner.create_reader(
                 partition_index,
                 partitioned_file,
                 metadata_size_hint,
                 metrics,
             )?,
-            Arc::clone(&self.pool),
-        ))
+            self.decode.partition(partition_index),
+            location,
+        )))
     }
 }
 
-/// A reader that holds one reservation: the fetch its decoder is working on.
+/// A reader that accounts what its decoder holds to its partition's decode
+/// reservation.
 ///
-/// The reservation is made before the bytes are read, so a fetch the pool
-/// cannot hold is refused without allocating it. It is released when the
-/// decoder asks for its next fetch (it is then done with the last one) or when
-/// the reader drops. It never follows the fetched `Bytes` downstream: a batch
-/// of view-type columns may keep page buffers alive, and whoever holds such a
-/// batch (a sort, an aggregate, the column cache) accounts for it itself, so
-/// the same bytes are never reserved twice.
+/// What the decoder holds is the row group it is working on: a filtered scan
+/// fetches the predicate columns of a row group first and the rest of the
+/// projection later, keeping both, so a fetch for the same row group adds to
+/// the reader's share and a fetch for another row group replaces it (the
+/// decoder is done with the last one). The share is reserved before the bytes
+/// are read, so a fetch the pool cannot hold is refused without allocating it.
+/// It never follows the fetched `Bytes` downstream: a batch of view-type columns
+/// may keep page buffers alive, and whoever holds such a batch (a sort, an
+/// aggregate, the column cache) accounts for it itself, so the same bytes are
+/// never reserved twice.
 struct PooledParquetFileReader {
     inner: Box<dyn AsyncFileReader + Send>,
-    pool: Arc<dyn MemoryPool>,
-    fetch: Option<ByteRangeReservation>,
+    partition: Arc<PartitionDecode>,
+    id: u64,
+    /// The object this reader reads, to look up its row groups.
+    location: String,
+    current_group: Option<usize>,
+    held: usize,
 }
 
 impl fmt::Debug for PooledParquetFileReader {
@@ -155,15 +285,64 @@ impl fmt::Debug for PooledParquetFileReader {
     }
 }
 
+impl Drop for PooledParquetFileReader {
+    fn drop(&mut self) {
+        self.partition.retire_reader(self.id);
+    }
+}
+
+fn row_group_spans(metadata: &parquet::file::metadata::ParquetMetaData) -> Vec<Range<u64>> {
+    metadata
+        .row_groups()
+        .iter()
+        .map(|group| {
+            let chunks = group.columns().iter().map(|column| {
+                let (start, length) = column.byte_range();
+                start..start.saturating_add(length)
+            });
+            let start = chunks.clone().map(|chunk| chunk.start).min().unwrap_or(0);
+            let end = chunks.map(|chunk| chunk.end).max().unwrap_or(0);
+            start..end
+        })
+        .collect()
+}
+
 impl PooledParquetFileReader {
-    fn reserve_fetch(&mut self, bytes: u64) -> std::result::Result<(), ParquetError> {
-        self.fetch = None;
-        let bytes =
-            usize::try_from(bytes).map_err(|error| ParquetError::External(Box::new(error)))?;
-        self.fetch = Some(
-            reserve_byte_ranges(&self.pool, bytes)
-                .map_err(|refusal| ParquetError::External(Box::new(refusal)))?,
-        );
+    fn new(
+        inner: Box<dyn AsyncFileReader + Send>,
+        partition: Arc<PartitionDecode>,
+        location: String,
+    ) -> Self {
+        let id = partition.register_reader();
+        Self {
+            inner,
+            partition,
+            id,
+            location,
+            current_group: None,
+            held: 0,
+        }
+    }
+
+    fn reserve_fetch(&mut self, ranges: &[Range<u64>]) -> std::result::Result<(), ParquetError> {
+        let total = ranges.iter().fold(0u64, |sum, range| {
+            sum.saturating_add(range.end.saturating_sub(range.start))
+        });
+        let total =
+            usize::try_from(total).map_err(|error| ParquetError::External(Box::new(error)))?;
+        let group = ranges
+            .first()
+            .and_then(|range| self.partition.row_group_of(&self.location, range.start));
+        let held = if group.is_some() && group == self.current_group {
+            self.held.saturating_add(total)
+        } else {
+            total
+        };
+        self.partition
+            .set_held(self.id, held)
+            .map_err(|refusal| ParquetError::External(Box::new(refusal)))?;
+        self.held = held;
+        self.current_group = group;
         Ok(())
     }
 }
@@ -173,7 +352,7 @@ impl AsyncFileReader for PooledParquetFileReader {
         &mut self,
         range: Range<u64>,
     ) -> BoxFuture<'_, std::result::Result<Bytes, ParquetError>> {
-        if let Err(error) = self.reserve_fetch(range.end.saturating_sub(range.start)) {
+        if let Err(error) = self.reserve_fetch(std::slice::from_ref(&range)) {
             return futures::future::ready(Err(error)).boxed();
         }
         self.inner.get_bytes(range)
@@ -183,10 +362,7 @@ impl AsyncFileReader for PooledParquetFileReader {
         &mut self,
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, std::result::Result<Vec<Bytes>, ParquetError>> {
-        let total = ranges.iter().fold(0u64, |sum, range| {
-            sum.saturating_add(range.end.saturating_sub(range.start))
-        });
-        if let Err(error) = self.reserve_fetch(total) {
+        if let Err(error) = self.reserve_fetch(&ranges) {
             return futures::future::ready(Err(error)).boxed();
         }
         self.inner.get_byte_ranges(ranges)
@@ -199,23 +375,33 @@ impl AsyncFileReader for PooledParquetFileReader {
         'a,
         std::result::Result<Arc<parquet::file::metadata::ParquetMetaData>, ParquetError>,
     > {
-        self.inner.get_metadata(options)
+        let Self {
+            inner,
+            partition,
+            location,
+            ..
+        } = self;
+        let metadata = inner.get_metadata(options);
+        async move {
+            let metadata = metadata.await?;
+            partition.set_row_groups(location, row_group_spans(&metadata));
+            Ok(metadata)
+        }
+        .boxed()
     }
 }
 
-/// A decoder refusal is a resources-exhausted error at the root of the query's
-/// error, not a Parquet error somewhere inside it.
-fn surface_decoder_refusal(error: DataFusionError) -> DataFusionError {
-    decoder_refusal_message(&error).map_or(error, DataFusionError::ResourcesExhausted)
-}
-
-/// Surfaces a decoder refusal from everything a morselizer plans or streams.
+/// Surfaces a decoder refusal from everything a morselizer plans or streams,
+/// and keeps its partition's decode reservation across the files it scans.
 #[derive(Debug)]
-struct RefusalSurfacingMorselizer(Box<dyn Morselizer>);
+struct RefusalSurfacingMorselizer {
+    inner: Box<dyn Morselizer>,
+    _decode: Option<Arc<PartitionDecode>>,
+}
 
 impl Morselizer for RefusalSurfacingMorselizer {
     fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>> {
-        self.0
+        self.inner
             .plan_file(file)
             .map(surface_planner)
             .map_err(surface_decoder_refusal)
@@ -288,7 +474,7 @@ pub struct CachedParquetSource {
     metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
     /// The query runtime's pool, which the Parquet decoder reserves its fetches
     /// from. Independent of the decoded-column cache and its retention budget.
-    pool: Option<Arc<dyn MemoryPool>>,
+    pool: Option<Arc<DecodePool>>,
 }
 
 impl fmt::Debug for CachedParquetSource {
@@ -320,7 +506,7 @@ impl CachedParquetSource {
     /// Reserve the Parquet decoder's fetches from the query runtime's pool.
     #[must_use]
     pub fn with_memory_pool(mut self, pool: Arc<dyn MemoryPool>) -> Self {
-        self.pool = Some(pool);
+        self.pool = Some(DecodePool::new(pool));
         self
     }
 
@@ -473,7 +659,10 @@ impl FileSource for CachedParquetSource {
         partition: usize,
     ) -> Result<Box<dyn Morselizer>> {
         let morselizer = self.build_morselizer(store, config, partition)?;
-        Ok(Box::new(RefusalSurfacingMorselizer(morselizer)))
+        Ok(Box::new(RefusalSurfacingMorselizer {
+            inner: morselizer,
+            _decode: self.pool.as_ref().map(|pool| pool.partition(partition)),
+        }))
     }
 
     fn table_schema(&self) -> &TableSchema {
@@ -646,7 +835,7 @@ struct CachedScan {
     store_authority: String,
     schema_fingerprint: String,
     metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
-    pool: Option<Arc<dyn MemoryPool>>,
+    pool: Option<Arc<DecodePool>>,
 }
 
 impl fmt::Debug for CachedScan {
@@ -793,7 +982,7 @@ impl CachedScan {
         } else {
             let scan = Arc::clone(&self);
             let raw_file = file.clone();
-            let (estimates, read_ahead) = self.decoded_estimates(&file).await?;
+            let (estimates, row_group_bytes) = self.decoded_estimates(&file).await?;
             let batches = self
                 .cache
                 .get_or_load_at(
@@ -803,7 +992,7 @@ impl CachedScan {
                     &self.projection,
                     crate::column_cache::FillSizes {
                         estimated_bytes: &estimates,
-                        read_ahead_bytes: read_ahead,
+                        row_group_bytes: &row_group_bytes,
                     },
                     |missing| scan.load_missing(raw_file, key.clone(), missing),
                 )
@@ -885,7 +1074,10 @@ impl CachedScan {
     async fn decoded_estimates(
         &self,
         file: &PartitionedFile,
-    ) -> Result<(std::collections::HashMap<usize, usize>, usize)> {
+    ) -> Result<(
+        std::collections::HashMap<usize, usize>,
+        std::collections::HashMap<usize, Vec<usize>>,
+    )> {
         let parquet = self.source.downcast_ref::<ParquetSource>().ok_or_else(|| {
             DataFusionError::Execution("decoded cache requires a Parquet source".into())
         })?;
@@ -907,7 +1099,7 @@ impl CachedScan {
             rows += to_usize(group.num_rows())?;
         }
         let mut estimates = std::collections::HashMap::new();
-        let mut roots = Vec::with_capacity(self.projection.len());
+        let mut row_group_bytes = std::collections::HashMap::new();
         for &index in &self.projection {
             let field = schema.field(index);
             let root = descriptor
@@ -921,7 +1113,7 @@ impl CachedScan {
                         field.name()
                     ))
                 })?;
-            roots.push(root);
+            row_group_bytes.insert(index, column_row_group_bytes(&metadata, descriptor, root)?);
             let mut chunk_bytes = 0usize;
             for group in metadata.row_groups() {
                 let group_rows = to_usize(group.num_rows())?;
@@ -936,11 +1128,7 @@ impl CachedScan {
                 decoded_estimate(field.data_type(), rows, chunk_bytes),
             );
         }
-        // The push decoder requests every projected column chunk of the next
-        // row group before decoding a batch from it, so the largest row group is
-        // the fetch the decoder will reserve while this fill decodes.
-        let read_ahead = largest_row_group_bytes(&metadata, descriptor, &roots)?;
-        Ok((estimates, read_ahead))
+        Ok((estimates, row_group_bytes))
     }
 
     /// The reader factory for `file`. A remote object with a metadata cache
@@ -1075,28 +1263,30 @@ fn to_usize(value: i64) -> Result<usize> {
     usize::try_from(value).map_err(|error| DataFusionError::External(Box::new(error)))
 }
 
-/// Encoded bytes the push decoder requests for the largest row group of the
-/// projected top-level columns: the fetch it reserves from the pool.
-fn largest_row_group_bytes(
+/// Encoded bytes of one top-level column in each row group: what the push
+/// decoder requests for it when it reads that row group.
+fn column_row_group_bytes(
     metadata: &parquet::file::metadata::ParquetMetaData,
     descriptor: &parquet::schema::types::SchemaDescriptor,
-    roots: &[usize],
-) -> Result<usize> {
-    let mut largest = 0usize;
-    for group in metadata.row_groups() {
-        let mut group_bytes = 0usize;
-        for (leaf, column) in group.columns().iter().enumerate() {
-            if roots.contains(&descriptor.get_column_root_idx(leaf)) {
-                let (_, length) = column.byte_range();
-                group_bytes = group_bytes.saturating_add(
-                    usize::try_from(length)
-                        .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                );
-            }
-        }
-        largest = largest.max(group_bytes);
-    }
-    Ok(largest)
+    root: usize,
+) -> Result<Vec<usize>> {
+    metadata
+        .row_groups()
+        .iter()
+        .map(|group| {
+            group
+                .columns()
+                .iter()
+                .enumerate()
+                .filter(|(leaf, _)| descriptor.get_column_root_idx(*leaf) == root)
+                .try_fold(0usize, |sum, (_, column)| {
+                    let (_, length) = column.byte_range();
+                    let length = usize::try_from(length)
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                    Ok(sum.saturating_add(length))
+                })
+        })
+        .collect()
 }
 
 /// Bytes one column chunk is expected to take once decoded, for a variable-width
@@ -1457,11 +1647,13 @@ mod tests {
     }
 
     #[test]
-    fn read_ahead_is_the_largest_row_group_of_the_projections_chunks() {
+    fn read_ahead_is_the_largest_row_group_of_the_columns_a_fill_loads() {
+        use crate::column_cache::FillSizes;
         use datafusion::arrow::array::{Int64Array, StringArray};
         use parquet::arrow::ArrowWriter;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use parquet::file::properties::WriterProperties;
+        use std::collections::HashMap;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -1492,25 +1684,42 @@ mod tests {
         let metadata = Arc::clone(reader.metadata());
         let descriptor = metadata.file_metadata().schema_descr();
         assert_eq!(metadata.num_row_groups(), 3);
+        let row_group_bytes: HashMap<usize, Vec<usize>> = (0..2)
+            .map(|column| {
+                (
+                    column,
+                    column_row_group_bytes(&metadata, descriptor, column).unwrap(),
+                )
+            })
+            .collect();
+        let estimates = HashMap::new();
+        let sizes = FillSizes {
+            estimated_bytes: &estimates,
+            row_group_bytes: &row_group_bytes,
+        };
+        let read_ahead = |missing: &[usize]| sizes.read_ahead(missing);
 
-        let largest =
-            |roots: &[usize]| largest_row_group_bytes(&metadata, descriptor, roots).unwrap();
         assert_eq!(
-            largest(&[]),
+            read_ahead(&[]),
             0,
-            "a projection with no column chunks reads nothing"
+            "a fill that loads no column reads nothing"
         );
-        let id_bytes = largest(&[0]);
-        let label_bytes = largest(&[1]);
+        let id_bytes = read_ahead(&[0]);
+        let label_bytes = read_ahead(&[1]);
         assert!(
             id_bytes >= 1000 * std::mem::size_of::<i64>(),
             "one fixed-width column chunk per row group"
         );
         assert!(label_bytes > id_bytes, "the string chunk is larger");
         assert_eq!(
-            largest(&[0, 1]),
-            id_bytes + label_bytes,
-            "the read-ahead is the sum of the projected chunks"
+            read_ahead(&[0, 1]),
+            row_group_bytes[&0]
+                .iter()
+                .zip(&row_group_bytes[&1])
+                .map(|(a, b)| a + b)
+                .max()
+                .unwrap(),
+            "the read-ahead is the sum of the loaded columns in the largest row group"
         );
         let whole_file: usize = metadata
             .row_groups()
@@ -1519,9 +1728,12 @@ mod tests {
             .map(|column| usize::try_from(column.byte_range().1).unwrap())
             .sum();
         assert!(
-            largest(&[0, 1]) < whole_file,
+            read_ahead(&[0, 1]) < whole_file,
             "the read-ahead is one row group, not the whole file"
         );
+        // A partial fill (only `id` missing) is not charged for `label`.
+        assert_eq!(read_ahead(&[0]), id_bytes);
+        assert!(read_ahead(&[0]) < read_ahead(&[0, 1]));
     }
 
     /// A Parquet file of `groups` row groups of `rows_per_group` rows each, with
@@ -1609,18 +1821,159 @@ mod tests {
         Arc<dyn datafusion::physical_plan::ExecutionPlan>,
         datafusion::prelude::SessionContext,
     ) {
+        pooled_scan_of(&[&[fixture]], pool, label, None)
+    }
+
+    /// As `pooled_scan`, over one file group (partition) per entry of `groups`,
+    /// optionally with a predicate pushed into the Parquet decoder.
+    fn pooled_scan_of(
+        groups: &[&[&DecodeFixture]],
+        pool: &Arc<crate::cache_memory_pool::SharedCacheMemoryPool>,
+        label: DataType,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+    ) -> (
+        Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        datafusion::prelude::SessionContext,
+    ) {
         use datafusion::datasource::source::DataSourceExec;
 
         let pool_trait: Arc<dyn MemoryPool> = Arc::clone(pool) as Arc<dyn MemoryPool>;
+        let mut parquet = ParquetSource::new(table_schema(label));
+        if let Some(predicate) = predicate {
+            parquet = parquet
+                .with_predicate(predicate)
+                .with_pushdown_filters(true)
+                // Whole column chunks, not the pages a row selection keeps.
+                .with_enable_page_index(false);
+        }
         let source = CachedParquetSource::new(
-            Arc::new(ParquetSource::new(table_schema(label))),
+            Arc::new(parquet),
+            Arc::new(DecodedColumnCache::new(0)),
+            "file://".into(),
+        )
+        .with_memory_pool(Arc::clone(&pool_trait));
+        let mut config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source));
+        for group in groups {
+            config = config.with_file_group(FileGroup::new(
+                group
+                    .iter()
+                    .map(|fixture| PartitionedFile::new(fixture.path.clone(), fixture.size))
+                    .collect(),
+            ));
+        }
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(pool_trait)
+            .build_arc()
+            .unwrap();
+        let mut session = datafusion::prelude::SessionConfig::new().with_batch_size(512);
+        // The default 10 MiB merge reservation is larger than these small pools.
+        session.options_mut().execution.sort_spill_reservation_bytes = 4096;
+        let context = datafusion::prelude::SessionContext::new_with_config_rt(session, runtime);
+        (DataSourceExec::from_data_source(config.build()), context)
+    }
+
+    #[tokio::test]
+    async fn a_filtered_scan_holds_the_predicate_fetch_and_the_data_fetch_together() {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+
+        let fixture = decode_fixture(1, 4000);
+        let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(
+            64 << 20,
+        ));
+        let schema = table_schema(DataType::Utf8);
+        // `id` counts down from 4000, so this keeps the first hundred rows and
+        // the decoder fetches `id` first, then `label` for the same row group.
+        let predicate = binary(
+            col("id", &schema).unwrap(),
+            Operator::Gt,
+            lit(3900i64),
+            &schema,
+        )
+        .unwrap();
+        let (scan, context) =
+            pooled_scan_of(&[&[&fixture]], &pool, DataType::Utf8, Some(predicate));
+        let mut stream = scan.execute(0, context.task_ctx()).unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 100);
+        assert!(
+            pool.peak_reserved_bytes() >= fixture.largest_row_group,
+            "the predicate column's chunk is still held when the rest of the row group is fetched: peak {} < predicate + data {}",
+            pool.peak_reserved_bytes(),
+            fixture.largest_row_group
+        );
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Records what the pool holds each time a reader is created.
+    #[derive(Debug)]
+    struct ReservedAtCreation {
+        inner: Arc<dyn ParquetFileReaderFactory>,
+        pool: Arc<crate::cache_memory_pool::SharedCacheMemoryPool>,
+        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl ParquetFileReaderFactory for ReservedAtCreation {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            self.seen.lock().unwrap().push(self.pool.reserved());
+            self.inner.create_reader(
+                partition_index,
+                partitioned_file,
+                metadata_size_hint,
+                metrics,
+            )
+        }
+    }
+
+    /// A scan stream keeps its decode reservation across the boundary between
+    /// its files, so other consumers cannot take the room in between (a spilling
+    /// sort in another partition would, and the next fetch would be refused).
+    #[tokio::test]
+    async fn a_scan_stream_keeps_its_decode_reservation_across_a_file_boundary() {
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::physical_plan::ExecutionPlan;
+
+        let first = decode_fixture(2, 2000);
+        let second = decode_fixture(2, 2000);
+        let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(
+            64 << 20,
+        ));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording = ReservedAtCreation {
+            inner: Arc::new(DefaultParquetFileReaderFactory::new(store)),
+            pool: Arc::clone(&pool),
+            seen: Arc::clone(&seen),
+        };
+        let source = CachedParquetSource::new(
+            Arc::new(
+                ParquetSource::new(table_schema(DataType::Utf8))
+                    .with_parquet_file_reader_factory(Arc::new(recording)),
+            ),
             Arc::new(DecodedColumnCache::new(0)),
             "file://".into(),
         )
         .with_memory_pool(Arc::clone(&pool_trait));
         let config =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                .with_file(PartitionedFile::new(fixture.path.clone(), fixture.size))
+                .with_file_group(FileGroup::new(
+                    [&first, &second]
+                        .iter()
+                        .map(|fixture| PartitionedFile::new(fixture.path.clone(), fixture.size))
+                        .collect(),
+                ))
                 .build();
         let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
             .with_memory_pool(pool_trait)
@@ -1630,7 +1983,61 @@ mod tests {
             datafusion::prelude::SessionConfig::new().with_batch_size(512),
             runtime,
         );
-        (DataSourceExec::from_data_source(config), context)
+        let mut stream = DataSourceExec::from_data_source(config)
+            .execute(0, context.task_ctx())
+            .unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 8000);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "one reader per file: {seen:?}");
+        assert!(
+            seen[1] > 0,
+            "the second file's reader is created while the partition still holds its reservation: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spilling_sort_over_a_multi_file_table_finishes_beside_the_decoders() {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let files: Vec<_> = (0..4).map(|_| decode_fixture(3, 2000)).collect();
+        // Two partitions of two files each. The pool holds both decoders' row
+        // groups with little to spare, far less than the sort buffers, so the
+        // sort must spill while the scans keep fetching.
+        let row_group = files[0].largest_row_group;
+        let limit = row_group * 5;
+        let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(limit));
+        let (scan, context) = pooled_scan_of(
+            &[&[&files[0], &files[1]], &[&files[2], &files[3]]],
+            &pool,
+            DataType::Utf8,
+            None,
+        );
+        let order = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("label", 1)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let sort = SortExec::new(order, Arc::new(CoalescePartitionsExec::new(scan)));
+        let batches: Vec<RecordBatch> = sort
+            .execute(0, context.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .expect("the sort spills and finishes, as it does without the decoder reservation");
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            24000
+        );
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

@@ -166,7 +166,7 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
             super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)?;
         Ok(crate::cached_parquet_source::pooled_reader(
             reader,
-            Arc::clone(&self.execution.runtime.memory_pool),
+            &self.execution.runtime.memory_pool,
         ))
     }
 
