@@ -708,11 +708,11 @@ impl DecodedColumnCache {
     /// immutable version fingerprint and retain per-column reuse.
     ///
     /// `sizes` holds each column's expected decoded size (from the file's own
-    /// metadata) and the largest row group's encoded size for the same columns:
-    /// the decoder buffers one whole row group before decoding any batch, so
-    /// the grant includes it as well as the decoded result. Admission uses a
-    /// measured size first, then the estimate; a column with neither is an
-    /// internal error.
+    /// metadata) and each column's encoded size per row group. The grant is the
+    /// decoded result only; admission also checks that the pool has room for the
+    /// decoder's fetch of the largest row group of the columns the fill loads,
+    /// which the decoder reserves itself. Admission uses a measured size first,
+    /// then the estimate; a column with neither is an internal error.
     ///
     /// # Errors
     /// Propagates loader errors and rejects mismatched schemas or row counts.

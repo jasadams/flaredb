@@ -69,9 +69,9 @@ pub struct Cli {
     pub index_cache_size: String,
 
     /// Decoded column cache size within the shared memory limit.
-    /// Default: auto, which is 20% of `--memory-limit` (as `StarRocks` sizes its
-    /// data cache): a fixed room that query and decode memory cannot take
-    /// and that is not borrowed from them. Queries still reclaim idle entries.
+    /// Default: auto, which caps the cache at 20% of `--memory-limit` (as
+    /// `StarRocks` limits its data cache). Queries can still reclaim idle
+    /// entries when they need the room.
     /// Set 0 to disable retention, or specify a size such as 512M or 2G.
     #[arg(long, default_value = "auto", env = "FLAREDB_COLUMN_CACHE_SIZE")]
     pub column_cache_size: String,

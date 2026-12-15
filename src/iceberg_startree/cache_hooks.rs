@@ -172,11 +172,14 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
     ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
         // Metadata caching sits inside; the decoder's fetches are reserved from
         // the query runtime's pool outside it.
+        // Row groups are mapped per file: the pipeline opens several at once.
+        let location = context.path.clone();
         let reader =
             super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)?;
         Ok(crate::cached_parquet_source::pooled_reader(
             reader,
             Arc::clone(&self.partition),
+            location,
         ))
     }
 

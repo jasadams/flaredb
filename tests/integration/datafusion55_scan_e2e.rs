@@ -265,10 +265,15 @@ fn assert_parquet_filter_options(plan: &dyn ExecutionPlan, reorder: bool) -> usi
 
     let mut scans = 0;
     if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
-        // Sort negotiation exposes the actual inner Parquet source, retaining
-        // the options from SegmentTable and physical filter pushdown.
-        let (_, source) = exec
-            .downcast_to_file_source::<ParquetSource>()
+        // Sort negotiation keeps the actual inner Parquet source (behind the
+        // adapter that reserves its reads), retaining the options from
+        // SegmentTable and physical filter pushdown.
+        let (_, adapter) = exec
+            .downcast_to_file_source::<CachedParquetSource>()
+            .expect("sorted fixture must expose its adapter");
+        let source = adapter
+            .inner_source()
+            .downcast_ref::<ParquetSource>()
             .expect("sorted fixture must expose its typed Parquet source");
         let options = &source.table_parquet_options().global;
         assert_eq!(options.reorder_filters, reorder);

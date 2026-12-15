@@ -228,12 +228,9 @@ fn pooled_reader_factory(
 pub(crate) fn pooled_reader(
     reader: Box<dyn AsyncFileReader + Send>,
     partition: Arc<PartitionDecode>,
+    location: String,
 ) -> Box<dyn AsyncFileReader + Send> {
-    Box::new(PooledParquetFileReader::new(
-        reader,
-        partition,
-        String::new(),
-    ))
+    Box::new(PooledParquetFileReader::new(reader, partition, location))
 }
 
 #[derive(Debug)]
@@ -485,6 +482,10 @@ pub struct CachedParquetSource {
     /// The query runtime's pool, which the Parquet decoder reserves its fetches
     /// from. Independent of the decoded-column cache and its retention budget.
     pool: Option<Arc<DecodePool>>,
+    /// The source a sort negotiated: rows may be reordered, so it never reads
+    /// through or fills the decoded-column cache, but its reads are still
+    /// reserved and its refusals surfaced like any other scan's.
+    bypass_cache: bool,
 }
 
 impl fmt::Debug for CachedParquetSource {
@@ -510,6 +511,7 @@ impl CachedParquetSource {
             scan_policy: DecodedScanPolicy::Selective,
             metadata_cache: None,
             pool: None,
+            bypass_cache: false,
         }
     }
 
@@ -526,6 +528,12 @@ impl CachedParquetSource {
     pub(crate) fn with_decode_pool(mut self, pool: Arc<DecodePool>) -> Self {
         self.pool = Some(pool);
         self
+    }
+
+    /// The Parquet source this adapter reads through.
+    #[must_use]
+    pub const fn inner_source(&self) -> &Arc<dyn FileSource> {
+        &self.inner
     }
 
     pub(crate) const fn with_scan_policy(mut self, policy: DecodedScanPolicy) -> Self {
@@ -546,6 +554,7 @@ impl CachedParquetSource {
             .with_scan_policy(self.scan_policy);
         source.metadata_cache.clone_from(&self.metadata_cache);
         source.pool.clone_from(&self.pool);
+        source.bypass_cache = self.bypass_cache;
         Arc::new(source)
     }
 
@@ -588,7 +597,8 @@ impl CachedParquetSource {
         // Bind metadata coverage to the final source rather than a stale
         // plan-time predicate. Complete decoded reads keep footer-only coverage.
         let mut inner = Arc::clone(&self.inner);
-        if !self.store_authority.starts_with("file:")
+        if !self.bypass_cache
+            && !self.store_authority.starts_with("file:")
             && let Some(cache) = self.metadata_cache.as_ref()
             && let Some(parquet) = inner.downcast_ref::<ParquetSource>()
         {
@@ -613,7 +623,8 @@ impl CachedParquetSource {
         // Caching a filtered or truncated stream would corrupt physical row
         // positions. Keep the original selective reader unchanged; its decoder
         // read-ahead is still reserved, but nothing is retained.
-        if self.cache.budget_bytes() == 0
+        if self.bypass_cache
+            || self.cache.budget_bytes() == 0
             || self.inner.filter().is_some()
             || config.limit.is_some()
             || !config.table_partition_cols().is_empty()
@@ -712,16 +723,28 @@ impl FileSource for CachedParquetSource {
         order: &[PhysicalSortExpr],
         properties: &EquivalenceProperties,
     ) -> Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
-        // A negotiated Parquet source may reorder or reverse physical rows.
-        // Return that source directly so sorting retains its existing reader
-        // optimizations and never populates the normal physical column cache.
+        // A negotiated Parquet source may reorder or reverse physical rows, so
+        // it keeps its existing reader and never populates the normal physical
+        // column cache (`bypass_cache`). It stays this adapter so its decoder
+        // reads join the partition's reservation, held for the stream's life,
+        // and its refusals surface as a root resources-exhausted error.
         let result = self.inner.try_pushdown_sort(order, properties)?;
+        let bypass = |inner: Arc<dyn FileSource>| {
+            // Selective: the negotiated source accepts every pushdown (TopK's
+            // dynamic filter included), as the plain source it replaces did.
+            let mut source =
+                Self::new(inner, Arc::clone(&self.cache), self.store_authority.clone());
+            source.metadata_cache.clone_from(&self.metadata_cache);
+            source.pool.clone_from(&self.pool);
+            source.bypass_cache = true;
+            Arc::new(source) as Arc<dyn FileSource>
+        };
         Ok(match result {
             SortOrderPushdownResult::Exact { inner } => SortOrderPushdownResult::Exact {
-                inner: self.pooled_source(inner, None),
+                inner: bypass(inner),
             },
             SortOrderPushdownResult::Inexact { inner } => SortOrderPushdownResult::Inexact {
-                inner: self.pooled_source(inner, None),
+                inner: bypass(inner),
             },
             SortOrderPushdownResult::Unsupported => SortOrderPushdownResult::Unsupported,
         })
@@ -2047,11 +2070,42 @@ mod tests {
         assert_eq!(pool.reserved(), 500);
     }
 
+    /// Readers of different files open at once in one partition (an Iceberg scan
+    /// opens several) each map a fetch to their own file's row groups.
+    #[tokio::test]
+    async fn concurrent_readers_map_fetches_to_their_own_files_row_groups() {
+        let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(
+            1 << 20,
+        ));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let partition = Arc::new(PartitionDecode::new(&pool_trait));
+        partition.set_row_groups("a", vec![0..1000, 1000..2000]);
+        partition.set_row_groups("b", vec![0..200, 200..1000]);
+        let mut a = PooledParquetFileReader::new(
+            Box::new(ZeroReader),
+            Arc::clone(&partition),
+            "a".to_owned(),
+        );
+        let mut b = PooledParquetFileReader::new(
+            Box::new(ZeroReader),
+            Arc::clone(&partition),
+            "b".to_owned(),
+        );
+        a.get_byte_ranges(vec![0..100]).await.unwrap();
+        b.get_byte_ranges(vec![0..100]).await.unwrap();
+        // Offset 250 is row group 0 of file a, but row group 1 of file b.
+        a.get_byte_ranges(vec![250..900]).await.unwrap();
+        assert_eq!(
+            pool.reserved(),
+            100 + 750,
+            "a's second fetch is the same row group as its first (100 + 650), b holds 100"
+        );
+    }
+
     /// A scan stream keeps its decode reservation across the boundary between
     /// its files, so other consumers cannot take the room in between (a spilling
     /// sort in another partition would, and the next fetch would be refused).
-    #[tokio::test]
-    async fn a_scan_stream_keeps_its_decode_reservation_across_a_file_boundary() {
+    async fn assert_a_stream_keeps_its_reservation_across_a_file_boundary(sort_pushed: bool) {
         use datafusion::datasource::source::DataSourceExec;
         use datafusion::physical_plan::ExecutionPlan;
 
@@ -2077,15 +2131,34 @@ mod tests {
             "file://".into(),
         )
         .with_memory_pool(Arc::clone(&pool_trait));
-        let config =
-            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                .with_file_group(FileGroup::new(
-                    [&first, &second]
-                        .iter()
-                        .map(|fixture| PartitionedFile::new(fixture.path.clone(), fixture.size))
-                        .collect(),
-                ))
-                .build();
+        let source: Arc<dyn FileSource> = if sort_pushed {
+            use datafusion::arrow::compute::SortOptions;
+            use datafusion::physical_expr::expressions::Column;
+            // What Q46's `ORDER BY ... DESC LIMIT` negotiates with the scan.
+            let order = [PhysicalSortExpr::new(
+                Arc::new(Column::new("id", 0)),
+                SortOptions {
+                    descending: true,
+                    nulls_first: false,
+                },
+            )];
+            let properties = EquivalenceProperties::new(table_schema(DataType::Utf8));
+            match source.try_pushdown_sort(&order, &properties).unwrap() {
+                SortOrderPushdownResult::Exact { inner }
+                | SortOrderPushdownResult::Inexact { inner } => inner,
+                SortOrderPushdownResult::Unsupported => panic!("the scan must accept a sort"),
+            }
+        } else {
+            Arc::new(source)
+        };
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_file_group(FileGroup::new(
+                [&first, &second]
+                    .iter()
+                    .map(|fixture| PartitionedFile::new(fixture.path.clone(), fixture.size))
+                    .collect(),
+            ))
+            .build();
         let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
             .with_memory_pool(pool_trait)
             .build_arc()
@@ -2102,12 +2175,24 @@ mod tests {
             rows += batch.num_rows();
         }
         assert_eq!(rows, 8000);
+        drop(stream);
+        assert_eq!(pool.reserved(), 0, "released when the stream ends");
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "one reader per file: {seen:?}");
         assert!(
             seen[1] > 0,
             "the second file's reader is created while the partition still holds its reservation: {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_scan_stream_keeps_its_decode_reservation_across_a_file_boundary() {
+        assert_a_stream_keeps_its_reservation_across_a_file_boundary(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_sort_pushed_scan_stream_keeps_its_decode_reservation_across_a_file_boundary() {
+        assert_a_stream_keeps_its_reservation_across_a_file_boundary(true).await;
     }
 
     async fn spilling_sort_finishes_beside_the_decoders(filtered: bool) {
@@ -2369,8 +2454,11 @@ mod tests {
         else {
             panic!("expected supported descending row-group ordering");
         };
-        let parquet = inner.downcast_ref::<ParquetSource>().unwrap();
-        assert!(!inner.is::<CachedParquetSource>());
+        // The adapter around the negotiated source reserves its reads and
+        // surfaces refusals; it never reads through or fills the cache.
+        let adapter = inner.downcast_ref::<CachedParquetSource>().unwrap();
+        assert!(adapter.bypass_cache);
+        let parquet = adapter.inner.downcast_ref::<ParquetSource>().unwrap();
         assert!(!parquet.table_parquet_options().global.bloom_filter_on_read);
         assert!(parquet.table_parquet_options().global.pushdown_filters);
         assert!(parquet.table_parquet_options().global.reorder_filters);
