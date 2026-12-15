@@ -978,9 +978,7 @@ impl FjallArm {
         match variant.as_str() {
             "none" | "no-pinning" => {}
             "one-worker" => builder = builder.worker_threads(1),
-            other => panic!(
-                "FLA250_SETTINGS={other} must be none, no-pinning or one-worker"
-            ),
+            other => panic!("FLA250_SETTINGS={other} must be none, no-pinning or one-worker"),
         }
         report_line(&[("fjall_settings_variant", variant.clone())]);
         let db = builder.open().expect("open fjall database");
