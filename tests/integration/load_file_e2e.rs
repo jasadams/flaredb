@@ -2,7 +2,7 @@
 //! Iceberg commit with its indexes built at load, so the first query already
 //! uses the star-tree and no indexer job is needed.
 
-mod common;
+use crate::common;
 
 use common::{CLICKSTREAM_CSV, OptimizationTestHarness, clickstream_star_tree_config};
 use rust_olap::iceberg_sink::IcebergSink;

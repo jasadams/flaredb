@@ -17,7 +17,7 @@ use rust_olap::segment_query::{
     finalize_hll_columns,
 };
 
-mod common;
+use crate::common;
 
 fn write_fixture(directory: &Path) -> Arc<Schema> {
     let schema = Arc::new(Schema::new(vec![

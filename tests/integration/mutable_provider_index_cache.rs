@@ -20,7 +20,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
-mod common;
+use crate::common;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};

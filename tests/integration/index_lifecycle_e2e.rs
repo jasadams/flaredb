@@ -14,7 +14,7 @@
 //! persistence, real background indexer tasks, and real star-tree
 //! construction.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};

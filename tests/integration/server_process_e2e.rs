@@ -8,9 +8,8 @@
 //!
 //! A restart is a second process on the same data directory.
 
-mod common;
-#[path = "common/redpanda.rs"]
-mod redpanda;
+use crate::common;
+use crate::common::redpanda;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

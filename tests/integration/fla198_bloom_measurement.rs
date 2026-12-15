@@ -77,7 +77,7 @@ use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::scan_bloom_policy::ScanBloomPolicy;
 use rust_olap::table_provider::SegmentTable;
 
-mod common;
+use crate::common;
 
 const SEGMENTS: usize = 50;
 const ROWS_PER_SEGMENT: usize = 10_000;

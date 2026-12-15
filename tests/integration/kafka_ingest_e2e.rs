@@ -9,9 +9,8 @@
 //! Each test starts a private Redpanda broker (`common/redpanda.rs`) and a data
 //! directory of its own.
 
-mod common;
-#[path = "common/redpanda.rs"]
-mod redpanda;
+use crate::common;
+use crate::common::redpanda;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;

@@ -8,12 +8,10 @@
 //! test observes the shared memory pool (the aggregate's own reservation)
 //! returning to its baseline.
 
-mod common;
+use crate::common;
 
-#[path = "../src/flight_sql.rs"]
-mod flight_sql;
-#[path = "../src/http_api.rs"]
-mod http_api;
+use crate::flight_sql;
+use crate::http_api;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

@@ -4,7 +4,7 @@
 //!
 //! Include it with `#[path = "common/iceberg_rest_stack.rs"] mod
 //! iceberg_rest_stack;` from the test that needs it — **not** from
-//! `tests/common/mod.rs`, which every non-container test crate compiles and
+//! `tests/integration/common/mod.rs`, which every non-container test crate compiles and
 //! which must not pull `testcontainers` in.
 //!
 //! Every stack is private: its own network, container names and host ports, with

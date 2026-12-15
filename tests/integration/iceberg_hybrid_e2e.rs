@@ -32,7 +32,7 @@
 //! the in-memory object store, so they run on every `cargo test` with nothing
 //! external.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

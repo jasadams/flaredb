@@ -16,7 +16,7 @@ use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use tempfile::TempDir;
 
-mod common;
+use crate::common;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::schema_provider::OlapSchema;

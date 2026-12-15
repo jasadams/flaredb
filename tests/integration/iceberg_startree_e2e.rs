@@ -30,12 +30,12 @@
 //! Run it explicitly:
 //!
 //! ```sh
-//! cargo test --test iceberg_startree_e2e -- --ignored --nocapture
+//! cargo test --test integration iceberg_startree_e2e:: -- --ignored --nocapture
 //! ```
 //!
 //! Podman socket/Ryuk setup and the pinned images are in `docs/ICEBERG.md`.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -70,8 +70,7 @@ use rust_olap::query_exec::{QUERY_STATS, SegmentQueryPlanner};
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
-#[path = "common/iceberg_rest_stack.rs"]
-mod iceberg_rest_stack;
+use crate::common::iceberg_rest_stack;
 
 use iceberg_rest_stack::IcebergRestStack;
 
@@ -328,7 +327,7 @@ impl IcebergTestEnv {
     /// Start a fully isolated container environment for ONE test.
     ///
     /// Every environment gets its own network, container names and host ports
-    /// (`tests/common/iceberg_rest_stack.rs`), so libtest may run these tests in
+    /// (`tests/integration/common/iceberg_rest_stack.rs`), so libtest may run these tests in
     /// parallel and a crashed run's leftovers never collide with the next run.
     async fn start(token: &str) -> Self {
         let stack = IcebergRestStack::start(&format!("startree-{token}"))

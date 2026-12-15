@@ -18,7 +18,7 @@
 //! managed reader policy; it is not an allowed publication path for modern owned
 //! immutable objects or for an already admitted reader.
 
-mod common;
+use crate::common;
 
 use std::io::Write as _;
 use std::path::Path;

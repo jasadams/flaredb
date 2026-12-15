@@ -2,7 +2,7 @@
 # --exclude setuptools --exclude wheel`). setup-venv.sh installs with
 # `--constraint` so the independent reader (and every transcript of its
 # dependencies) cannot drift under the tests. Regenerate only with a version-gate
-# update in tests/iceberg_interop_e2e.rs and requirements.txt.
+# update in tests/integration/iceberg_interop_e2e.rs and requirements.txt.
 annotated-types==0.8.0
 cachetools==8.0.5
 certifi==2026.11.20

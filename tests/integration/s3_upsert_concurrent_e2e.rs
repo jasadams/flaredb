@@ -18,8 +18,7 @@
 //!   (c) results are correct — validity bitmaps are applied to S3-backed upsert
 //!       segments, and the append table's S3 segments are fully scanned.
 
-#[path = "../src/http_api.rs"]
-mod http_api;
+use crate::http_api;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -44,7 +43,7 @@ use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::upsert::manager::PartitionUpsertManager;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
-mod common;
+use crate::common;
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -726,7 +725,7 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
 //   FLA108_MINIO_ENDPOINT=http://192.168.1.100:9000 \
 //   FLA108_MINIO_BUCKET=flaredb \
 //   FLA108_MINIO_KEY=... FLA108_MINIO_SECRET=... \
-//   cargo test --test s3_upsert_concurrent_e2e -- --ignored --nocapture
+//   cargo test --test integration s3_upsert_concurrent_e2e:: -- --ignored --nocapture
 
 /// Process-unique suffix for test table names so segment keys never collide
 /// with (or pollute) real data in a shared bucket.

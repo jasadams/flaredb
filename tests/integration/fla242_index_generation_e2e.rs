@@ -2,7 +2,7 @@
 //! the file a running query resolved. The old query finishes from the old
 //! index; the next query resolves the generation `indexes.json` records.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

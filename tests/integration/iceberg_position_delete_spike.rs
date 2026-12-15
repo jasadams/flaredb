@@ -31,17 +31,15 @@
 //! snapshot (the recovery change the design needs).
 //!
 //! Run the container-free prototype with:
-//! `cargo test --test iceberg_position_delete_spike upsert_seals -- --ignored --nocapture`
+//! `cargo test --test integration iceberg_position_delete_spike::upsert_seals -- --ignored --nocapture`
 //! and the PyIceberg variant (Docker + the pinned venv) with
-//! `cargo test --test iceberg_position_delete_spike pyiceberg -- --ignored --nocapture`.
+//! `cargo test --test integration iceberg_position_delete_spike::pyiceberg -- --ignored --nocapture`.
 
-#[path = "common/iceberg_rest_stack.rs"]
-mod iceberg_rest_stack;
+use crate::common::iceberg_rest_stack;
 
-#[path = "common/pyiceberg_interop.rs"]
-mod pyiceberg_interop;
+use crate::common::pyiceberg_interop;
 
-mod common;
+use crate::common;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

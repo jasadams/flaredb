@@ -31,7 +31,7 @@ use rust_olap::catalog::BloomFilterColumnConfig;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::table_provider::SegmentTable;
 
-mod common;
+use crate::common;
 
 // ---------------------------------------------------------------------------
 // Helpers

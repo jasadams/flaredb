@@ -2,7 +2,7 @@
 //! searched value. The probe has to hash the same bytes the Parquet writer
 //! hashed (little-endian integers), not the decimal text of the literal.
 
-mod common;
+use crate::common;
 
 use common::OptimizationTestHarness;
 use datafusion::arrow::array::{Array, Int64Array};

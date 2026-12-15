@@ -9,7 +9,7 @@
 //! stops pinning (the vendored catalog-backed provider reloads the table on every
 //! scan), both sides would see three rows and this test fails.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

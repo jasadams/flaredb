@@ -4,7 +4,7 @@
 //! data moved here from `query_path_e2e.rs` so `plan_baseline.rs` can
 //! snapshot physical plans over exactly the fixtures the query-path
 //! contract tests exercise, without copying a second harness. Each test
-//! crate includes this module with `mod common;`.
+//! crate includes this module with `use crate::common;`.
 //!
 //! # Plan snapshots (FLA-201)
 //!
@@ -33,7 +33,7 @@
 //! later plan that collapses onto an earlier one changes the snapshot it
 //! lands on instead of being skipped.
 //!
-//! `tests/plan_baseline.rs` keeps the FLA-194 named snapshots for the cases
+//! `tests/integration/plan_baseline.rs` keeps the FLA-194 named snapshots for the cases
 //! `query_path_e2e.rs` does not exercise; it plans through
 //! [`OptimizationTestHarness::plan_unrecorded`] so those cases keep one
 //! named guard each rather than an extra harness snapshot.
@@ -45,6 +45,10 @@
     dead_code,
     reason = "each test crate uses a subset of the shared fixtures"
 )]
+
+pub mod iceberg_rest_stack;
+pub mod pyiceberg_interop;
+pub mod redpanda;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -91,7 +95,7 @@ const DATA_FILE_PLACEHOLDER: &str = "<DATA_FILE>.parquet";
 
 /// The insta settings every plan snapshot runs under — the local warehouse path
 /// and data-file write-id filters. Both the harness recorder and
-/// `tests/plan_baseline.rs`'s named snapshots use this one builder, so a filter
+/// `tests/integration/plan_baseline.rs`'s named snapshots use this one builder, so a filter
 /// change cannot make one of them normalise differently.
 pub fn plan_snapshot_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
@@ -279,7 +283,7 @@ pub fn record_plan_text(sql: &str, text: &str) {
     // be `common` for every snapshot; the name above already carries the
     // test crate and the test.
     settings.set_prepend_module_to_snapshot(false);
-    // Resolve relative to `tests/common` (the file this macro lives in) so
+    // Resolve relative to `tests/integration/common` (the file this macro lives in) so
     // harness snapshots sit beside the named `plan_baseline` ones.
     settings.set_snapshot_path(Path::new("..").join("snapshots"));
     settings.set_description(sql);
@@ -353,7 +357,7 @@ impl OptimizationTestHarness {
     }
 
     /// Same planning path as [`Self::physical_plan`] without recording a
-    /// snapshot. `tests/plan_baseline.rs` uses this: its cases are the
+    /// snapshot. `tests/integration/plan_baseline.rs` uses this: its cases are the
     /// statements `query_path_e2e.rs` does not exercise, and they keep the
     /// FLA-194 named snapshots instead of a second, unnamed one.
     pub async fn plan_unrecorded(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
@@ -1034,7 +1038,7 @@ pub fn oracle_session() -> SessionContext {
 /// are the server's. Around it the harness wires the caches and
 /// `OlapSchema` the way `src/main.rs` does. `None` for `s3_config` is a
 /// local-only run; pass [`in_memory_s3_config`] for an S3-configured run over
-/// the in-memory store `tests/s3_inmemory_e2e.rs` uses.
+/// the in-memory store `tests/integration/s3_inmemory_e2e.rs` uses.
 ///
 /// One deliberate deviation: `target_partitions` is pinned to
 /// [`TEST_TARGET_PARTITIONS`] instead of the machine's core count. The plan
@@ -1717,7 +1721,7 @@ pub async fn build_sealed_fixture(
     }
 }
 
-/// In-memory S3 store configuration shared with `tests/s3_inmemory_e2e.rs`
+/// In-memory S3 store configuration shared with `tests/integration/s3_inmemory_e2e.rs`
 /// (the same `IN_MEMORY_ENDPOINT` + fixed test credentials that suite uses).
 /// Registering the resulting config on a session mirrors `main.rs` with
 /// `--s3-endpoint`/`--s3-bucket` pointed at the in-memory store.
@@ -1733,8 +1737,8 @@ pub fn in_memory_s3_config(bucket: &str) -> Arc<rust_olap::object_storage::Objec
 }
 
 // ---------------------------------------------------------------------------
-// S3 events fixture — single source shared by `tests/s3_inmemory_e2e.rs` and
-// `tests/plan_baseline.rs` (FLA-194 finding 8: the copies had drifted).
+// S3 events fixture — single source shared by `tests/integration/s3_inmemory_e2e.rs` and
+// `tests/integration/plan_baseline.rs` (FLA-194 finding 8: the copies had drifted).
 // ---------------------------------------------------------------------------
 
 pub const S3_COUNTRY_CYCLE: [&str; 4] = ["US", "DE", "JP", "BR"];
@@ -1782,8 +1786,8 @@ pub fn s3_events_batch(base: i64, rows: i64) -> datafusion::arrow::record_batch:
 
 // ---------------------------------------------------------------------------
 // Upsert table fixture (the reset design's "an upsert table") — shared by
-// `tests/query_path_e2e.rs` (fla189_managed_nullable_count_and_mutable_invalidation)
-// and `tests/plan_baseline.rs` (FLA-194 finding 3: the fixture lived only in
+// `tests/integration/query_path_e2e.rs` (fla189_managed_nullable_count_and_mutable_invalidation)
+// and `tests/integration/plan_baseline.rs` (FLA-194 finding 3: the fixture lived only in
 // the e2e test, so the baseline had no upsert-table case).
 // ---------------------------------------------------------------------------
 

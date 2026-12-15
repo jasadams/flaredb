@@ -20,7 +20,7 @@
 //! rewrite; Phase 4's manifest-sourced identity (decision 7: manifest size + a
 //! fixed modified time) cannot, which is why the path must never be reused.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};

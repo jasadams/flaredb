@@ -7,7 +7,7 @@
 //! executing it afterwards must still read the pre-seal rows on both sides. A
 //! fresh statement sees the sealed row.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

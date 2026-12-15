@@ -13,7 +13,7 @@ use datafusion::prelude::SessionContext;
 use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
 
-mod common;
+use crate::common;
 
 use rust_olap::bitmap_registry::{
     BitmapRegistry, get_bitmap, new_bitmap_registry, register_bitmap,

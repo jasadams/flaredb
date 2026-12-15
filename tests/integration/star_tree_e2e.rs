@@ -21,7 +21,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
-mod common;
+use crate::common;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::query_exec::SegmentQueryPlanner;

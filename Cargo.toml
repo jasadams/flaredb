@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 
+# One integration-test binary: every file under tests/integration/ is a module.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
 # Keep local builds small and retain source locations in panic/backtrace output.
 [profile.dev]
 debug = "line-tables-only"

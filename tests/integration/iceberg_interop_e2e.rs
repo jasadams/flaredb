@@ -16,7 +16,7 @@
 //! # Catalog
 //!
 //! Both sides use a real `apache/iceberg-rest-fixture` REST catalog with a
-//! `MinIO` warehouse (`tests/common/iceberg_rest_stack.rs`), because a REST
+//! `MinIO` warehouse (`tests/integration/common/iceberg_rest_stack.rs`), because a REST
 //! catalog is the only shared catalog `FlareDB` can attach
 //! (`ATTACH ICEBERG CATALOG`), write through (`--iceberg-sink-uri`) and recover
 //! its owned tables from. Laptop mode's own file catalog is `FlareDB`-only by
@@ -109,13 +109,11 @@ use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::Admission;
 use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry, shared_manager};
 
-#[path = "common/iceberg_rest_stack.rs"]
-mod iceberg_rest_stack;
+use crate::common::iceberg_rest_stack;
 
-#[path = "common/pyiceberg_interop.rs"]
-mod pyiceberg_interop;
+use crate::common::pyiceberg_interop;
 
-mod common;
+use crate::common;
 
 use iceberg_rest_stack::IcebergRestStack;
 use pyiceberg_interop::{

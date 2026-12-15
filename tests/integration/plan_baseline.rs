@@ -3,7 +3,7 @@
 //! Snapshots the physical plans for the query-path corpus that
 //! `query_path_e2e.rs` does **not** exercise. Every statement that file
 //! plans or executes through the shared harness records its own snapshot
-//! from `tests/common/mod.rs` (FLA-201), named from the running test plus a
+//! from `tests/integration/common/mod.rs` (FLA-201), named from the running test plus a
 //! sequence number, so this file keeps only the cases with no
 //! `query_path_e2e.rs` counterpart.
 //!
@@ -39,7 +39,7 @@
 //! reader clock works on both, and the partitions are pinned, so the snapshots
 //! are the same on both.
 
-mod common;
+use crate::common;
 
 use common::*;
 
@@ -63,7 +63,7 @@ async fn snap(h: &OptimizationTestHarness, name: &str, sql: &str) {
 }
 
 /// Assert the named file snapshot from *this* file, so insta keeps the
-/// `plan_baseline__` prefix and `tests/snapshots/` location the FLA-194
+/// `plan_baseline__` prefix and `tests/integration/snapshots/` location the FLA-194
 /// snapshots already have. The filters are the harness recorder's own
 /// ([`plan_snapshot_settings`]).
 fn snapshot_plan(name: &str, text: &str) {

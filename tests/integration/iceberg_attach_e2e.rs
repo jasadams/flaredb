@@ -6,7 +6,7 @@
 //! Hermetic integration test for `ATTACH ICEBERG CATALOG` (Phase 0, Task 5).
 //!
 //! Brings up a private MinIO + `apache/iceberg-rest-fixture` stack
-//! (`tests/common/iceberg_rest_stack.rs`), seeds an *unpartitioned* table through
+//! (`tests/integration/common/iceberg_rest_stack.rs`), seeds an *unpartitioned* table through
 //! iceberg-rust's own writer, then proves `FlareDB` can `ATTACH ICEBERG CATALOG`
 //! and `SELECT` the seeded rows back through the live `DataFusion`
 //! `SessionContext`, alongside a native in-memory table (coexistence).
@@ -17,7 +17,7 @@
 //! real one: a container runtime and the pinned images. Run it explicitly:
 //!
 //! ```sh
-//! cargo test --test iceberg_attach_e2e -- --ignored --nocapture
+//! cargo test --test integration iceberg_attach_e2e:: -- --ignored --nocapture
 //! ```
 //!
 //! This project uses **podman**, not docker; the socket/Ryuk setup and the pinned
@@ -45,8 +45,7 @@ use parquet::file::properties::WriterProperties;
 
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 
-#[path = "common/iceberg_rest_stack.rs"]
-mod iceberg_rest_stack;
+use crate::common::iceberg_rest_stack;
 
 use iceberg_rest_stack::IcebergRestStack;
 

@@ -1,6 +1,6 @@
 //! FLA-193: real managed native point scans retain cold Bloom hints and an
 //! exact upper residual over the same admitted cold/hot snapshot.
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

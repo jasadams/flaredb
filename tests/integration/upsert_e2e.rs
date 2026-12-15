@@ -12,7 +12,7 @@
 //! Nothing is mocked. Every test uses real `MutableSegment` instances, real
 //! bitmap filtering, real Parquet files, and real catalog persistence.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, RwLock};
 

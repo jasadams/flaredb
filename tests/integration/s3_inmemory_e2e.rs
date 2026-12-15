@@ -21,13 +21,13 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
-mod common;
+use crate::common;
 use common::{in_memory_s3_config, s3_country_for, s3_events_batch, s3_events_schema};
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 //
-// The S3 events schema/batch live in `tests/common` (shared with
-// `tests/plan_baseline.rs`, FLA-194 finding 8).
+// The S3 events schema/batch live in `tests/integration/common` (shared with
+// `tests/integration/plan_baseline.rs`, FLA-194 finding 8).
 
 const ROWS_PER_SEGMENT: i64 = 2_000;
 

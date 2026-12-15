@@ -32,7 +32,7 @@
 //!
 //! ```text
 //! scripts/dev-build cargo test --locked --release \
-//!     --test fla249_validity_cost -- --ignored --nocapture
+//!     --test integration fla249_validity_cost:: -- --ignored --nocapture
 //! ```
 
 use std::collections::HashMap;

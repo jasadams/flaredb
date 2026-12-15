@@ -5,7 +5,7 @@
 //! queries through the production session show only the winning rows after the
 //! load and after a second restart, and no validity file is ever written.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};

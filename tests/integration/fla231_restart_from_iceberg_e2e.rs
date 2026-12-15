@@ -6,7 +6,7 @@
 //! the startup step. No Kafka and no
 //! containers are involved.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};

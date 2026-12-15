@@ -51,7 +51,7 @@ use std::sync::{Arc, RwLock};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
-mod common;
+use crate::common;
 
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog};
 use rust_olap::index_cache::{

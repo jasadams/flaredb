@@ -1,5 +1,5 @@
 //! Initial upsert validity and catalog membership publish as one visible state.
-mod common;
+use crate::common;
 
 use std::sync::{Arc, RwLock, TryLockError};
 use std::time::Duration;

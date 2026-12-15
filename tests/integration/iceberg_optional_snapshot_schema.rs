@@ -22,7 +22,7 @@ async fn fixture(
         .await
         .unwrap();
     let mut metadata: serde_json::Value = serde_json::from_str(include_str!(
-        "../vendor/iceberg-rust/crates/iceberg/testdata/table_metadata/TableMetadataV2ValidMinimal.json"
+        "../../vendor/iceberg-rust/crates/iceberg/testdata/table_metadata/TableMetadataV2ValidMinimal.json"
     )).unwrap();
     let mut snapshot = serde_json::json!({
         "snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1602638573590_i64,

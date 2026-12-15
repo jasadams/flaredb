@@ -25,7 +25,7 @@
 //! No Kafka is involved: a record the broker redelivers after the crash is the
 //! same `Admission::append` call.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};

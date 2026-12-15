@@ -7,14 +7,13 @@
 //! The harness inspects the physical plan via `extract_query_path()` without
 //! executing the query. This is fast and decoupled from result verification.
 
-#[path = "../src/http_api.rs"]
-mod http_api;
+use crate::http_api;
 
 use std::sync::{Arc, RwLock};
 
+use crate::common;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-mod common;
 
 use common::*;
 
@@ -1450,7 +1449,7 @@ async fn fla91_in_range_mutable_segment_is_not_pruned() {
 // (overcount), with the symmetric pair on upper bounds.
 //
 // Ground truth for every test is hand-computed from FLA93_EVENTS_CSV in
-// `tests/common` — NOT derived from the optimizer path under test.
+// `tests/integration/common` — NOT derived from the optimizer path under test.
 
 /// Run COUNT(*) and SUM(duration_ms) with the given WHERE clause through the
 /// full optimizer session and assert both against hand-computed ground truth.
@@ -2482,7 +2481,7 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla189_managed_nullable_count_and_mutable_invalidation() {
-    // The upsert-table fixture lives in `tests/common` (shared with the
+    // The upsert-table fixture lives in `tests/integration/common` (shared with the
     // FLA-194 plan baseline — FLA-194 finding 3).
     let h = build_upsert_nullable_harness().await;
     let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";

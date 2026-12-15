@@ -26,7 +26,7 @@ use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::table_provider::SegmentTable;
 use tempfile::TempDir;
 
-mod common;
+use crate::common;
 use common::in_memory_s3_config;
 
 const BUCKET: &str = "fla226-iceberg-bucket";

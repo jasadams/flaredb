@@ -5,28 +5,32 @@
 ```bash
 cargo test                    # run all tests (use scripts/dev-build, see .claude/build-test.md)
 cargo test --lib              # library unit tests only
-cargo test --test star_tree_e2e    # star-tree query correctness
-cargo test --test index_lifecycle_e2e  # index lifecycle operations
+cargo test --test integration star_tree_e2e::    # star-tree query correctness
+cargo test --test integration index_lifecycle_e2e::  # index lifecycle operations
 ```
+
+Every file under `tests/integration/` is a module of the one `integration` test binary
+(`tests/integration/main.rs`), so pick a file with its module name as the test filter. A new
+test file needs a `mod <name>;` line in `main.rs`.
 
 Test suites:
 
 | Suite | What it covers |
 |-------|----------------|
 | `src/` unit tests | Catalog, indexer, ingestion, star-tree builder/query/optimizer, segment query, table provider |
-| `tests/star_tree_e2e.rs` | Query correctness: indexed vs unindexed segments, partial coverage, config change, drop fallback, multi-segment re-aggregation |
-| `tests/index_lifecycle_e2e.rs` | Background indexer (build/delete/rebuild), cancel jobs, config hash, catalog metadata persistence, atomic writes, inline flush indexing, startup recovery |
+| `tests/integration/star_tree_e2e.rs` | Query correctness: indexed vs unindexed segments, partial coverage, config change, drop fallback, multi-segment re-aggregation |
+| `tests/integration/index_lifecycle_e2e.rs` | Background indexer (build/delete/rebuild), cancel jobs, config hash, catalog metadata persistence, atomic writes, inline flush indexing, startup recovery |
 
 ### Iceberg end-to-end tests
 
-`tests/iceberg_sink_e2e.rs` and `tests/iceberg_hybrid_e2e.rs` seal through the writer's file
+`tests/integration/iceberg_sink_e2e.rs` and `tests/integration/iceberg_hybrid_e2e.rs` seal through the writer's file
 catalog with an `s3://` warehouse in the in-memory object store, so they run in plain
 `cargo test` with no container runtime. `iceberg_sink_e2e` includes a restart (a sink reopened
 over the same directory).
 
 ### Iceberg interoperability tests (an independent engine)
 
-`tests/iceberg_interop_e2e.rs` proves both directions against **PyIceberg**, an independent
+`tests/integration/iceberg_interop_e2e.rs` proves both directions against **PyIceberg**, an independent
 Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
 
 - FlareDB writes an append-only table over every type it ingests through its REST sink, in
@@ -76,7 +80,7 @@ subcommand and its stderr, so a stalled catalog fails instead of hanging CI.
 2. A container runtime for `testcontainers`: the tests start their own private
    `apache/iceberg-rest-fixture` REST catalog and MinIO on a unique network and ports.
    Podman socket/Ryuk setup and the pinned images are in `docs/ICEBERG.md`.
-3. For `tests/kafka_ingest_e2e.rs` and `tests/server_process_e2e.rs`, the same container
+3. For `tests/integration/kafka_ingest_e2e.rs` and `tests/integration/server_process_e2e.rs`, the same container
    runtime with the `redpandadata/redpanda:v24.3.7` image: each test starts its own private
    broker, at most two at once per test binary. `server_process_e2e` also runs the real binary
    and drives its REPL on a pseudo-terminal.
@@ -97,13 +101,13 @@ These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service e
 
 | Test | What it needs |
 |------|---------------|
-| `tests/iceberg_attach_e2e.rs` | Container runtime: MinIO + a foreign Iceberg REST catalog |
-| `tests/iceberg_startree_e2e.rs` (`startree_serves_foreign_iceberg_aggregation`, `startree_not_yet_built_falls_back`) | Container runtime: MinIO + a foreign Iceberg REST catalog |
-| `tests/iceberg_startree_e2e.rs` (`startree_refuses_deletion_vector_table`) | Blocked upstream: iceberg-rust cannot commit a deletion vector |
-| `tests/iceberg_position_delete_spike.rs` (`upsert_seals_publish_position_deletes_for_replaced_rows`) | Ignored as spike evidence: uses the carried prototype `RowDeltaAction` in the vendored fork; run with `--ignored --nocapture` to see its output |
-| `tests/iceberg_position_delete_spike.rs` (`pyiceberg_sees_only_latest_after_position_deletes`) | Ignored as spike evidence: container runtime (REST+MinIO) and the pinned PyIceberg venv |
-| `tests/s3_upsert_concurrent_e2e.rs` (`real_minio_streaming_overlaps_latency_and_is_correct`) | A real MinIO endpoint and credentials |
-| `tests/kafka_ingest_e2e.rs` (`records_larger_than_the_native_fetch_limit_are_delivered_in_order`, `multi_partition_ingestion_consumes_all_partitions`) | Container runtime: isolated Redpanda; they move 13 MiB and a 2,000-record backlog |
+| `tests/integration/iceberg_attach_e2e.rs` | Container runtime: MinIO + a foreign Iceberg REST catalog |
+| `tests/integration/iceberg_startree_e2e.rs` (`startree_serves_foreign_iceberg_aggregation`, `startree_not_yet_built_falls_back`) | Container runtime: MinIO + a foreign Iceberg REST catalog |
+| `tests/integration/iceberg_startree_e2e.rs` (`startree_refuses_deletion_vector_table`) | Blocked upstream: iceberg-rust cannot commit a deletion vector |
+| `tests/integration/iceberg_position_delete_spike.rs` (`upsert_seals_publish_position_deletes_for_replaced_rows`) | Ignored as spike evidence: uses the carried prototype `RowDeltaAction` in the vendored fork; run with `--ignored --nocapture` to see its output |
+| `tests/integration/iceberg_position_delete_spike.rs` (`pyiceberg_sees_only_latest_after_position_deletes`) | Ignored as spike evidence: container runtime (REST+MinIO) and the pinned PyIceberg venv |
+| `tests/integration/s3_upsert_concurrent_e2e.rs` (`real_minio_streaming_overlaps_latency_and_is_correct`) | A real MinIO endpoint and credentials |
+| `tests/integration/kafka_ingest_e2e.rs` (`records_larger_than_the_native_fetch_limit_are_delivered_in_order`, `multi_partition_ingestion_consumes_all_partitions`) | Container runtime: isolated Redpanda; they move 13 MiB and a 2,000-record backlog |
 
 ## Manual REPL Testing
 
@@ -274,10 +278,10 @@ None currently. If a query that should use the star-tree index falls back to Par
 Add to the `#[cfg(test)] mod tests` block in the relevant source file. Follow existing patterns — use `tempfile::TempDir` for disk state, real Parquet/star-tree files, no mocks.
 
 ### E2E tests
-Add to `tests/star_tree_e2e.rs` (query correctness) or `tests/index_lifecycle_e2e.rs` (lifecycle operations). Use the shared helpers (`write_csv`, `load_csv_segment`, `create_session`, `drain_indexer`).
+Add to `tests/integration/star_tree_e2e.rs` (query correctness) or `tests/integration/index_lifecycle_e2e.rs` (lifecycle operations). Use the shared helpers (`write_csv`, `load_csv_segment`, `create_session`, `drain_indexer`).
 
 ### Testing a new query pattern
 1. Write the SQL query
 2. Run with `RUST_LOG=rust_olap=debug` to see which path it takes
 3. If it should use star-tree but doesn't, check the "star-tree skip" message
-4. Add an automated test in `tests/star_tree_e2e.rs` that verifies the results are correct regardless of path
+4. Add an automated test in `tests/integration/star_tree_e2e.rs` that verifies the results are correct regardless of path

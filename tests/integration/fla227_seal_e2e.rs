@@ -6,7 +6,7 @@
 //! commits, the absence of any local `data.parquet`, every recorded index hash,
 //! and that queries use the indexes (query path, not just results).
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::path::Path;

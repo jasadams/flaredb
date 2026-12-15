@@ -5,7 +5,7 @@
 //! `DataFusion` read of the same data, including pruning on the bridged columns:
 //! it must never be wrong, and for Int16/Int32 it must still prune.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

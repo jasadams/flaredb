@@ -1,5 +1,5 @@
 //! FLA-18: exercise decoded column caching through real native SQL scans.
-mod common;
+use crate::common;
 
 use std::num::NonZeroUsize;
 use std::path::Path;

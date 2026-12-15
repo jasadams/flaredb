@@ -8,7 +8,7 @@
 //!
 //! PR #97 fixed the GROUP BY half of FLA-119 by gating the *plan-time*
 //! prune-probe in `ParquetSegment::can_prune` behind star-tree serviceability
-//! (see `tests/prune_probe_startree_gate.rs`). This file covers the remaining
+//! (see `tests/integration/prune_probe_startree_gate.rs`). This file covers the remaining
 //! hole: a *bare* filtered `COUNT(*)` (no GROUP BY).
 //!
 //! In `SegmentQueryExec::execute`, the `is_filtered_count_star` INDEX_COUNT
@@ -46,7 +46,7 @@ use datafusion::arrow::array::Int64Array;
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
-mod common;
+use crate::common;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::{

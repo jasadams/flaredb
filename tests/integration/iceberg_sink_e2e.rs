@@ -14,7 +14,7 @@
 //! watermark in its summary and the rows readable back — and that the committed
 //! state survives a restart (a sink reopened over the same directory).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -8,7 +8,7 @@
 //! into a `MutableSegment`, and a seal is `MutableSegment::freeze` plus the
 //! production `seal_segment`.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::sync::Arc;

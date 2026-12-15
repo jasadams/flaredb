@@ -22,7 +22,7 @@
 //! Nothing here synchronises with sleeps: readers loop until the writer sets its
 //! done flag, and the writer's size is fixed, so a run is bounded by the writer.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};

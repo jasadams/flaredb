@@ -2,7 +2,7 @@
 //! (`kafka_ingest_e2e`).
 //!
 //! Include it with `#[path = "common/redpanda.rs"] mod redpanda;` from the test
-//! that needs it, **not** from `tests/common/mod.rs`, which every non-container
+//! that needs it, **not** from `tests/integration/common/mod.rs`, which every non-container
 //! test crate compiles and which must not pull `testcontainers` in.
 //!
 //! Each test starts its own broker and owns it: dropping it removes the container.

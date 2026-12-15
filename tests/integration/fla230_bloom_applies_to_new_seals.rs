@@ -6,7 +6,7 @@
 //! filter, and a value absent from that segment is pruned by it (query path, not
 //! just results).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
