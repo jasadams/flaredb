@@ -63,6 +63,20 @@ impl Warehouse {
         topic: &str,
         max_segment_bytes: Option<u64>,
     ) {
+        self.create_ingesting_table_as(table, brokers, topic, max_segment_bytes, true)
+            .await;
+    }
+
+    /// As [`Self::create_ingesting_table`]; with `upsert` false every record is a row,
+    /// so a record ingested twice shows as a duplicate.
+    async fn create_ingesting_table_as(
+        &self,
+        table: &str,
+        brokers: &str,
+        topic: &str,
+        max_segment_bytes: Option<u64>,
+        upsert: bool,
+    ) {
         let mut ingestion = rust_olap::ingestion::config::IngestionConfig::new(
             brokers.to_owned(),
             topic.to_owned(),
@@ -78,7 +92,7 @@ impl Warehouse {
                 table,
                 &schema(),
                 rust_olap::table_settings::TableSettings {
-                    upsert: Some(rust_olap::upsert::UpsertConfig {
+                    upsert: upsert.then(|| rust_olap::upsert::UpsertConfig {
                         mode: rust_olap::upsert::UpsertMode::Full,
                         primary_key_columns: vec!["id".to_owned()],
                         comparison_column: None,
@@ -195,7 +209,11 @@ impl Warehouse {
 
 /// A running `rust-olap` process, killed when dropped.
 struct Server {
-    child: Child,
+    child: Option<Child>,
+    /// The REPL's terminal, for a server started with [`Server::start_repl`].
+    terminal: Option<expectrl::Session>,
+    /// Everything the terminal printed so far.
+    transcript: String,
     base: String,
     log: PathBuf,
     client: reqwest::Client,
@@ -235,14 +253,20 @@ impl Server {
             .spawn()
             .expect("run the server binary");
         let mut server = Self {
-            child,
+            child: Some(child),
+            terminal: None,
+            transcript: String::new(),
             base: format!("http://127.0.0.1:{port}"),
             log,
             client: reqwest::Client::new(),
         };
         let started = tokio::time::Instant::now();
         loop {
-            if let Some(status) = server.child.try_wait().unwrap() {
+            if let Some(status) = server
+                .child
+                .as_mut()
+                .and_then(|child| child.try_wait().unwrap())
+            {
                 panic!(
                     "the server exited early with {status}:\n{}",
                     server.log_text()
@@ -301,7 +325,96 @@ impl Server {
         (status, std::fs::read_to_string(&log).unwrap_or_default())
     }
 
+    /// Start the server on a terminal, so its REPL runs, and wait for the first
+    /// prompt (startup recovery has finished by then). The HTTP listener is up too.
+    async fn start_repl(data_dir: &Path, extra: &[&str]) -> Self {
+        Self::start_repl_with_env(data_dir, extra, &[]).await
+    }
+
+    /// As [`Self::start_repl`], with environment variables set.
+    async fn start_repl_with_env(data_dir: &Path, extra: &[&str], env: &[(&str, &str)]) -> Self {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rust-olap"));
+        command
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--http")
+            .arg(format!("127.0.0.1:{port}"))
+            .args(if extra.contains(&"--memory-limit") {
+                [].as_slice()
+            } else {
+                ["--memory-limit", "2G"].as_slice()
+            })
+            .args(extra)
+            .env_remove("FLAREDB_MAX_SEGMENT_BYTES")
+            .env_remove("FLAREDB_MAX_ROWS_PER_SEGMENT")
+            .envs(env.iter().copied());
+        let mut terminal = expectrl::Session::spawn(command).expect("run the server on a terminal");
+        terminal.set_expect_timeout(Some(Duration::from_secs(120)));
+        // A wide terminal, so a long path typed at the prompt is not wrapped.
+        terminal
+            .get_process_mut()
+            .set_window_size(1000, 50)
+            .expect("size the terminal");
+        let mut server = Self {
+            child: None,
+            terminal: Some(terminal),
+            transcript: String::new(),
+            base: format!("http://127.0.0.1:{port}"),
+            log: PathBuf::new(),
+            client: reqwest::Client::new(),
+        };
+        let _ = server.wait_for_prompt();
+        let started = tokio::time::Instant::now();
+        while server
+            .client
+            .get(format!("{}/health", server.base))
+            .send()
+            .await
+            .is_err()
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the REPL server never answered /health:\n{}",
+                server.transcript
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        server
+    }
+
+    /// Read the terminal up to the next prompt and return what came before it.
+    fn wait_for_prompt(&mut self) -> String {
+        let terminal = self.terminal.as_mut().expect("a REPL server");
+        let outcome = terminal.expect("sql> ");
+        let before = match outcome {
+            Ok(found) => String::from_utf8_lossy(found.before()).into_owned(),
+            Err(error) => panic!(
+                "no prompt ({error}); the terminal showed:\n{}",
+                self.transcript
+            ),
+        };
+        self.transcript.push_str(&before);
+        before
+    }
+
+    /// Type one REPL line and return what it printed.
+    fn repl(&mut self, line: &str) -> String {
+        self.terminal
+            .as_mut()
+            .expect("a REPL server")
+            .send_line(line)
+            .expect("type into the terminal");
+        self.wait_for_prompt()
+    }
+
     fn log_text(&self) -> String {
+        if self.terminal.is_some() {
+            return self.transcript.clone();
+        }
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
@@ -365,15 +478,22 @@ impl Server {
     }
 
     fn stop(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill();
+    }
+
+    fn kill(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // Dropping the terminal session kills its process.
+        self.terminal = None;
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill();
     }
 }
 
@@ -1417,4 +1537,409 @@ async fn tables_registered_by_config_files_start_together_and_ingest() {
         wait_for_keys(&server, name, &["1", "2"]).await;
     }
     server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// The REPL: `.drop`, `.stop` and `.ingest`, typed into the real terminal
+// ---------------------------------------------------------------------------
+
+/// A table config file as `.table` and `--load-tables` read it.
+fn write_table_config(path: &Path, table: &str, brokers: &str, topic: &str, group: &str) {
+    std::fs::write(
+        path,
+        serde_json::to_vec(&serde_json::json!({
+            "tableName": table,
+            "schema": [{"name": "id", "type": "Int64", "nullable": true}],
+            "ingestionConfig": {
+                "topic": topic,
+                "brokers": brokers,
+                "groupId": group,
+                "maxSegmentBytes": SEGMENT_LIMIT
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+async fn wait_for_ingestion_status(server: &Server, table: &str, status: &str) -> Value {
+    let started = tokio::time::Instant::now();
+    loop {
+        let health = server.health().await;
+        if health["ingestion"][table]["status"] == status {
+            return health;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "'{table}' never reached status {status}: {health}\n{}",
+            server.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A table whose committed state could not be rebuilt stays refused at the REPL:
+/// marking tables ready does not clear it, ingestion recovery starts nothing for
+/// it, and a command to start its ingestion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_repl_keeps_an_unavailable_table_refused() {
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", "127.0.0.1:1", "topic", Some(SEGMENT_LIMIT))
+        .await;
+    warehouse
+        .commit_from_topic("events", "topic", 0, 20, &[20])
+        .await;
+    warehouse.delete_committed_file("events").await;
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &[]).await;
+    let health = server.health().await;
+    assert_eq!(
+        health["recovery"]["events"], "unavailable",
+        "marking the REPL's tables ready does not clear it: {health}"
+    );
+    assert!(
+        health["ingestion"]
+            .as_object()
+            .is_none_or(|tasks| tasks.values().all(|task| task["status"] == "error")),
+        "ingestion recovery started nothing for it: {health}"
+    );
+    let output = server.repl(".ingest topic events --brokers 127.0.0.1:1");
+    assert!(output.contains("unavailable"), "{output}");
+    let health = server.health().await;
+    assert_eq!(health["recovery"]["events"], "unavailable", "{health}");
+    assert!(
+        health["ingestion"]
+            .as_object()
+            .is_none_or(|tasks| tasks.values().all(|task| task["status"] == "error")),
+        "{health}"
+    );
+    server.stop();
+}
+
+/// Dropping an Unavailable table forgets the mark: the name can be created again,
+/// queried, and have ingestion started, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_unavailable_table_can_be_created_again() {
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", "127.0.0.1:1", "topic", Some(SEGMENT_LIMIT))
+        .await;
+    warehouse
+        .commit_from_topic("events", "topic", 0, 20, &[20])
+        .await;
+    warehouse.delete_committed_file("events").await;
+    let config = warehouse.dir.parent().unwrap().join("recreated.json");
+    write_table_config(&config, "events", "127.0.0.1:1", "topic", "recreated");
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &["--ingestion-metadata-refresh-secs", "3600"]).await;
+    assert_eq!(server.health().await["recovery"]["events"], "unavailable");
+    let output = server.repl(".drop events");
+    assert!(!output.contains("Error: "), "{output}");
+    assert!(server.health().await["recovery"]["events"].is_null());
+
+    let output = server.repl(&format!(".table {}", config.display()));
+    assert!(!output.contains("Error: "), "{output}");
+    assert_eq!(
+        server.column("SELECT COUNT(*) FROM events").await,
+        ["0"],
+        "the recreated table is queryable"
+    );
+    // The brokers are unreachable, which the table's source reports; the recreated
+    // table is not refused as unavailable.
+    let health = wait_for_ingestion_status(&server, "events", "error").await;
+    let error = health["ingestion"]["events"]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!error.contains("unavailable"), "{error}");
+    server.stop();
+}
+
+/// A DROP while ingestion is running stops it first and releases the table's
+/// registrations: the table is gone from queries, and a table of the same name
+/// and topic can be created and ingests again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_while_ingestion_is_running_stops_it_and_releases_its_registrations() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("dropping", 1).await;
+    produce_ids(&broker, "dropping", 0, &[1, 2, 3]).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "dropping", Some(SEGMENT_LIMIT))
+        .await;
+    let config = warehouse.dir.parent().unwrap().join("again.json");
+    write_table_config(&config, "events", broker.brokers(), "dropping", "again");
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &[]).await;
+    wait_for_keys(&server, "events", &["1", "2", "3"]).await;
+    let output = server.repl(".drop events");
+    assert!(!output.contains("Error: "), "{output}");
+    let (status, _) = server.sql("SELECT * FROM events").await;
+    assert_ne!(status, 200, "the dropped table is not queryable");
+    let health = server.health().await;
+    assert!(
+        health["ingestion"]["events"].is_null() && health["tables"] == 0,
+        "its ingestion and registrations are gone: {health}"
+    );
+
+    // The name, topic and group can be used again without a restart. The new table
+    // has no commits, so it reads the topic from the start.
+    let output = server.repl(&format!(".table {}", config.display()));
+    assert!(!output.contains("Error: "), "{output}");
+    produce_ids(&broker, "dropping", 0, &[4]).await;
+    wait_for_keys(&server, "events", &["1", "2", "3", "4"]).await;
+    server.stop();
+}
+
+/// A refused Iceberg drop (the catalog's pointer directory is read-only) changes
+/// nothing: the table is still there and its ingestion restarts at the committed
+/// offset plus one, so no record is repeated and none is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_drop_restarts_ingestion_at_the_committed_offset_without_duplicates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("refused", 1).await;
+    produce_ids(&broker, "refused", 0, &[1, 2, 3]).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table_as(
+            "events",
+            broker.brokers(),
+            "refused",
+            Some(SEGMENT_LIMIT),
+            false,
+        )
+        .await;
+    let pointers = warehouse.dir.join("iceberg_catalog").join("tables");
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &[]).await;
+    wait_for_keys(&server, "events", &["1", "2", "3"]).await;
+    let output = server.repl(".flush events");
+    assert!(!output.contains("Error: "), "{output}");
+
+    struct Writable(PathBuf);
+    impl Drop for Writable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = Writable(pointers.clone());
+    std::fs::set_permissions(&pointers, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = server.repl(".drop events");
+    std::fs::set_permissions(&pointers, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(output.contains("DROP not published"), "{output}");
+
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        ["1", "2", "3"],
+        "the table is unchanged"
+    );
+    produce_ids(&broker, "refused", 0, &[4, 5]).await;
+    wait_for_keys(&server, "events", &["1", "2", "3", "4", "5"]).await;
+    server.stop();
+}
+
+/// `.stop` gives the table's reservation back: a table the pool had refused at
+/// start can be started with `.ingest`, without a restart, once the first stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_table_returns_its_reservation_so_a_refused_table_starts() {
+    let broker = redpanda::Broker::start().await;
+    for topic in ["first-topic", "second-topic"] {
+        broker.create_topic(topic, 1).await;
+    }
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table(
+            "events",
+            broker.brokers(),
+            "first-topic",
+            Some(SEGMENT_LIMIT),
+        )
+        .await;
+    warehouse
+        .create_ingesting_table(
+            "mirror",
+            broker.brokers(),
+            "second-topic",
+            Some(SEGMENT_LIMIT),
+        )
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    // Room for one partition (32.25 MiB), not two.
+    let mut server = Server::start_repl_with_env(
+        &dir,
+        &[
+            "--memory-limit",
+            "48M",
+            "--ingestion-metadata-refresh-secs",
+            "1",
+        ],
+        // `.ingest` takes the segment limit from the environment, not from the
+        // table's earlier configuration.
+        &[("FLAREDB_MAX_SEGMENT_BYTES", "16777216")],
+    )
+    .await;
+    let health = server.health().await;
+    let (kept, refused, refused_topic) = if health["ingestion"]["events"]["error"].is_string() {
+        ("mirror", "events", "first-topic")
+    } else {
+        ("events", "mirror", "second-topic")
+    };
+    let error = wait_for_health_error(&server, refused).await;
+    assert!(error.contains("cannot reserve"), "{error}");
+
+    let output = server.repl(&format!(".stop {kept}"));
+    assert!(!output.contains("Error: "), "{output}");
+    let output = server.repl(&format!(
+        ".ingest {refused_topic} {refused} --brokers {}",
+        broker.brokers()
+    ));
+    assert!(!output.contains("Error: "), "{output}");
+    produce_ids(&broker, refused_topic, 0, &[9]).await;
+    wait_for_keys(&server, refused, &["9"]).await;
+    assert!(health_error(&server, refused).await.is_none());
+    server.stop();
+}
+
+/// Stopping a table whose source never activated (its topic does not exist)
+/// returns instead of waiting for a dispatcher that never saw it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_table_waiting_for_its_topic_does_not_hang() {
+    let broker = redpanda::Broker::start().await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table(
+            "events",
+            broker.brokers(),
+            "never-created",
+            Some(SEGMENT_LIMIT),
+        )
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &[]).await;
+    wait_for_ingestion_status(&server, "events", "waiting_for_topic").await;
+    let output = server.repl(".stop events");
+    assert!(!output.contains("Error: "), "{output}");
+    server.stop();
+}
+
+/// `.ingest` into a pool too small for one partition, or for a schema ingestion
+/// cannot buffer, is refused with the table and the cause named, and changes
+/// nothing: the table still answers and nothing consumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_refusals_name_the_cause_and_change_nothing() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("refusal", 1).await;
+    let warehouse = Warehouse::new().await;
+    warehouse.create_table("events").await;
+    warehouse
+        .sink
+        .create_table(
+            &warehouse.catalog,
+            "unsupported",
+            &Schema::new(vec![Field::new("id", DataType::Binary, true)]),
+            rust_olap::table_settings::TableSettings::default(),
+        )
+        .await
+        .unwrap();
+    let (_tmp, dir) = warehouse.close();
+
+    // A pool smaller than one partition's worst case.
+    let mut server = Server::start_repl(&dir, &["--memory-limit", "1M"]).await;
+    let output = server.repl(&format!(
+        ".ingest refusal events --brokers {}",
+        broker.brokers()
+    ));
+    assert!(output.contains("cannot reserve"), "{output}");
+    assert!(output.contains("table 'events'"), "{output}");
+    assert!(output.contains("pool limit 1048576 bytes"), "{output}");
+    assert_eq!(server.column("SELECT COUNT(*) FROM events").await, ["0"]);
+    let output = server.repl(&format!(
+        ".ingest refusal unsupported --brokers {}",
+        broker.brokers()
+    ));
+    assert!(output.contains("unsupported"), "{output}");
+    let health = server.health().await;
+    assert!(
+        health["ingestion"]
+            .as_object()
+            .is_none_or(|tasks| tasks.values().all(|task| task["status"] == "error")),
+        "nothing consumes after a refusal: {health}"
+    );
+    server.stop();
+}
+
+/// `.stop` of every table destroys the pool, leaves the published data serving,
+/// and `.ingest` afterwards starts again at the committed offsets: the next
+/// record is consumed exactly once and a stop commits it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_and_ingest_again_resume_at_the_committed_offsets() {
+    let broker = redpanda::Broker::start().await;
+    seed_history(&broker, "history").await;
+    let warehouse = Warehouse::new().await;
+    for table in ["events", "mirror"] {
+        warehouse
+            .create_ingesting_table(table, broker.brokers(), "history", Some(SEGMENT_LIMIT / 4))
+            .await;
+    }
+    warehouse
+        .commit_from_topic("events", "history", 0, 10, &[20, 10])
+        .await;
+    warehouse
+        .commit_from_topic("events", "history", 1, 7, &[200])
+        .await;
+    warehouse
+        .commit_from_topic("events", "history", 0, 25, &[40, 10])
+        .await;
+    warehouse
+        .commit_from_topic("mirror", "history", 0, 3, &[30, 20])
+        .await;
+    warehouse
+        .commit_from_topic("mirror", "history", 1, 7, &[200])
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &[]).await;
+    wait_for_keys(&server, "mirror", &["10", "20", "30", "40", "200"]).await;
+    for table in ["events", "mirror"] {
+        let output = server.repl(&format!(".stop {table}"));
+        assert!(!output.contains("Error: "), "{output}");
+    }
+    // Nothing consumes now: a record produced to the topic reaches neither table.
+    produce_ids(&broker, "history", 1, &[77]).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        ["10", "20", "40", "200"],
+        "the published data keeps serving, and nothing consumes"
+    );
+    assert_eq!(
+        server.column("SELECT id FROM mirror ORDER BY id").await,
+        ["10", "20", "30", "40", "200"]
+    );
+
+    let output = server.repl(&format!(
+        ".ingest history events --brokers {}",
+        broker.brokers()
+    ));
+    assert!(!output.contains("Error: "), "{output}");
+    produce_ids(&broker, "history", 0, &[50]).await;
+    // Resuming at (0, 26) and (1, 8), it takes the record that arrived while it was
+    // stopped as well as the new one, each once.
+    wait_for_keys(&server, "events", &["10", "20", "40", "50", "77", "200"]).await;
+    let output = server.repl(".stop events");
+    assert!(!output.contains("Error: "), "{output}");
+    // The stop sealed the record: it is the next committed offset.
+    server.stop();
+    let sink = local_warehouse_sink(&dir).await;
+    let watermark = sink.committed_watermark("events").await.unwrap().unwrap();
+    assert_eq!(watermark.offset(0), Some(26));
+    assert_eq!(watermark.offset(1), Some(8));
 }

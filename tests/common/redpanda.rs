@@ -34,30 +34,44 @@ pub struct Broker {
 impl Broker {
     pub async fn start() -> Self {
         let slot = SLOTS.acquire().await.expect("broker slots");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        let container = GenericImage::new("docker.io/redpandadata/redpanda", "v24.3.7")
-            .with_exposed_port(ContainerPort::Tcp(9092))
-            .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
-            .with_mapped_port(port, ContainerPort::Tcp(9092))
-            .with_cmd(vec![
-                "redpanda".to_owned(),
-                "start".to_owned(),
-                "--overprovisioned".to_owned(),
-                "--smp=1".to_owned(),
-                "--memory=512M".to_owned(),
-                "--reserve-memory=0M".to_owned(),
-                "--node-id=0".to_owned(),
-                "--check=false".to_owned(),
-                "--kafka-addr=0.0.0.0:9092".to_owned(),
-                format!("--advertise-kafka-addr=127.0.0.1:{port}"),
-                "--set".to_owned(),
-                "redpanda.kafka_batch_max_bytes=134217728".to_owned(),
-            ])
-            .start()
-            .await
-            .expect("start the isolated Redpanda broker");
+        // The broker advertises the host port it is published on, so the port is
+        // picked first; another process may take it before the container binds it,
+        // in which case a new one is picked.
+        let mut attempts = 0;
+        let (container, port) = loop {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+            let port = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            let started = GenericImage::new("docker.io/redpandadata/redpanda", "v24.3.7")
+                .with_exposed_port(ContainerPort::Tcp(9092))
+                .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
+                .with_mapped_port(port, ContainerPort::Tcp(9092))
+                .with_cmd(vec![
+                    "redpanda".to_owned(),
+                    "start".to_owned(),
+                    "--overprovisioned".to_owned(),
+                    "--smp=1".to_owned(),
+                    "--memory=512M".to_owned(),
+                    "--reserve-memory=0M".to_owned(),
+                    "--node-id=0".to_owned(),
+                    "--check=false".to_owned(),
+                    "--kafka-addr=0.0.0.0:9092".to_owned(),
+                    format!("--advertise-kafka-addr=127.0.0.1:{port}"),
+                    "--set".to_owned(),
+                    "redpanda.kafka_batch_max_bytes=134217728".to_owned(),
+                ])
+                .start()
+                .await;
+            match started {
+                Ok(container) => break (container, port),
+                Err(error)
+                    if attempts < 5 && error.to_string().contains("address already in use") =>
+                {
+                    attempts += 1;
+                }
+                Err(error) => panic!("start the isolated Redpanda broker: {error}"),
+            }
+        };
         Self {
             brokers: format!("127.0.0.1:{port}"),
             _container: container,
