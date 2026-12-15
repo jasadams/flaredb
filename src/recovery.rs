@@ -600,17 +600,6 @@ pub fn start_ingestion_pipeline(
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
-    start_ingestion_pipeline_with(ctx, data_dir, catalog, repl_state, table_name, config)
-}
-
-fn start_ingestion_pipeline_with(
-    ctx: &SessionContext,
-    data_dir: &Path,
-    catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
-    table_name: &str,
-    config: &IngestionConfig,
-) -> Result<()> {
     anyhow::ensure!(
         rust_olap::health::status_nonblocking(&repl_state.recovery, table_name)
             != Some(rust_olap::health::RecoveryStatus::Unavailable),

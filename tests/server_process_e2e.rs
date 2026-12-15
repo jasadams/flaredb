@@ -1781,7 +1781,8 @@ async fn stopping_a_table_returns_its_reservation_so_a_refused_table_starts() {
             "1",
         ],
         // `.ingest` takes the segment limit from the environment, not from the
-        // table's earlier configuration.
+        // table's earlier configuration (a gap FLA-248 fixes in `handle_ingest`;
+        // drop this variable once it lands).
         &[("FLAREDB_MAX_SEGMENT_BYTES", "16777216")],
     )
     .await;

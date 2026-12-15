@@ -163,7 +163,7 @@ impl LiveSource {
     /// # Errors
     /// The reservation or the partition registration failed. A broker failure is
     /// recorded in the table's health and is not an error: the topic may appear.
-    pub(crate) fn apply_probe(&self, probe: Result<Option<i32>>) -> Result<()> {
+    fn apply_probe(&self, probe: Result<Option<i32>>) -> Result<()> {
         let table = &self.spec.config.table_name;
         let outcome = probe.and_then(|count| {
             count.map_or_else(
