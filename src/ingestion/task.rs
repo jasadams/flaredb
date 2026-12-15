@@ -559,26 +559,12 @@ impl IngestionRuntime {
         self.remove_pending(|context| same_replay_source(&context.config, config));
     }
 
-    /// Activate every registered source (see [`Self::start_source`] for one
-    /// table's). The first call spawns the node-wide
-    /// dispatcher (possibly with no source yet); later calls hand new sources
-    /// to the running dispatcher, which serves them from its next sweep.
-    /// Independent table checkpoints never share a consumer even when their
-    /// broker/topic/group configuration matches.
-    ///
-    /// # Errors
-    /// The runtime is shut down, or the native consumers could not be created;
-    /// the sources stay registered and the next call retries them.
-    #[cfg(test)]
-    pub fn start(self: &Arc<Self>) -> Result<()> {
-        self.activate(|_| true)
-    }
-
     /// Activate only the registered sources of one table, so another table's
     /// stuck sources neither delay nor fail this table's.
     ///
     /// # Errors
-    /// As [`Self::start`], for this table's sources.
+    /// The runtime is shut down, or the native consumers could not be created;
+    /// the table's sources stay registered and the next call retries them.
     pub fn start_source(self: &Arc<Self>, config: &IngestionConfig) -> Result<()> {
         self.activate(|context| same_replay_source(&context.config, config))
     }
