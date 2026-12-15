@@ -345,12 +345,12 @@ impl std::fmt::Debug for IngestionRuntime {
 
 impl IngestionRuntime {
     /// Create the node-wide runtime over the session's shared memory pool.
-    pub fn new(memory_pool: Arc<dyn MemoryPool>, kafka_read_ahead_bytes: usize) -> Self {
+    pub fn new(memory_pool: Arc<dyn MemoryPool>) -> Self {
         let pending = Vec::new();
         let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             memory_pool,
-            kafka_read_ahead_bytes,
+            kafka_read_ahead_bytes: super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             pending: Mutex::new(pending),
             handle: Mutex::new(None),
             incoming,
@@ -395,6 +395,15 @@ impl IngestionRuntime {
     /// The table's byte limit cannot be expressed in `usize`.
     pub fn reserve_table(&self, config: &IngestionConfig) -> Result<IngestMemoryReservation> {
         IngestMemoryReservation::register(&self.memory_pool, config)
+    }
+
+    /// Set the node default per-partition Kafka read-ahead (`--kafka-read-ahead`)
+    /// that tables without their own setting use. The default is
+    /// [`super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES`].
+    #[must_use]
+    pub const fn with_kafka_read_ahead(mut self, bytes: usize) -> Self {
+        self.kafka_read_ahead_bytes = bytes;
+        self
     }
 
     /// Report the partition counts and the pool the tables reserve from.

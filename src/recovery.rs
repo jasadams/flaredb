@@ -785,11 +785,10 @@ fn ensure_runtime(
             .as_ref()
             .context("writer ingestion memory pool missing")?
             .clone();
-        repl_state.ingestion_runtime =
-            Some(Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
-                memory_pool,
-                repl_state.kafka_read_ahead_bytes,
-            )));
+        repl_state.ingestion_runtime = Some(Arc::new(
+            rust_olap::ingestion::task::IngestionRuntime::new(memory_pool)
+                .with_kafka_read_ahead(repl_state.kafka_read_ahead_bytes),
+        ));
     }
     repl_state
         .ingestion_runtime

@@ -1002,9 +1002,10 @@ async fn a_committed_watermark_of_another_topic_cannot_set_the_resume_point() {
 // Admission to the shared memory pool at start
 // ---------------------------------------------------------------------------
 
-// One partition of a table with a 16 MiB segment limit reserves 2 x 16 MiB plus a
-// 256 KiB queue (32.25 MiB) from the pool the server's `--memory-limit` sizes.
-// The limits below leave the queries 15 MiB of that pool.
+// One partition of a table with a 16 MiB segment limit reserves 2 x 16 MiB
+// (32 MiB) from the pool the server's `--memory-limit` sizes. The Kafka client's
+// buffers are not in the pool. The limits below leave the queries 16 MiB of that
+// pool.
 
 async fn health_error(server: &Server, table: &str) -> Option<String> {
     let health = server.health().await;
@@ -1162,7 +1163,7 @@ async fn a_table_with_the_default_byte_limit_reserves_the_default_figure() {
         .await;
     let (_tmp, dir) = warehouse.close();
 
-    // 2 x 128 MiB + 256 KiB fits in 300M, not in 200M.
+    // 2 x 128 MiB fits in 300M, not in 200M.
     let fits = Server::start(&dir, &["--memory-limit", "300M"]).await;
     produce_ids(&broker, "defaulted", 0, &[1]).await;
     wait_for_keys(&fits, "defaulted", &["1"]).await;
@@ -1771,7 +1772,7 @@ async fn stopping_a_table_returns_its_reservation_so_a_refused_table_starts() {
         .await;
     let (_tmp, dir) = warehouse.close();
 
-    // Room for one partition (32.25 MiB), not two.
+    // Room for one partition (32 MiB), not two.
     let mut server = Server::start_repl_with_env(
         &dir,
         &[
@@ -1780,10 +1781,9 @@ async fn stopping_a_table_returns_its_reservation_so_a_refused_table_starts() {
             "--ingestion-metadata-refresh-secs",
             "1",
         ],
-        // `.ingest` takes the segment limit from the environment, not from the
-        // table's earlier configuration (a gap FLA-248 fixes in `handle_ingest`;
-        // drop this variable once it lands).
-        &[("FLAREDB_MAX_SEGMENT_BYTES", "16777216")],
+        // `.ingest` resumes from the table's stored settings, so the 16 MiB
+        // segment limit needs no environment variable.
+        &[],
     )
     .await;
     let health = server.health().await;
@@ -1805,6 +1805,54 @@ async fn stopping_a_table_returns_its_reservation_so_a_refused_table_starts() {
     produce_ids(&broker, refused_topic, 0, &[9]).await;
     wait_for_keys(&server, refused, &["9"]).await;
     assert!(health_error(&server, refused).await.is_none());
+    server.stop();
+}
+
+/// `.stop` keeps the table's ingestion settings and a restart leaves it stopped;
+/// `.ingest` resumes from the stored settings (the brokers here are the stored
+/// ones, not a default) and changes only what it is given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_keeps_the_table_settings_across_a_restart_and_ingest_resumes_from_them() {
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("kept-topic", 1).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table(
+            "events",
+            broker.brokers(),
+            "kept-topic",
+            Some(SEGMENT_LIMIT),
+        )
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &[]).await;
+    produce_ids(&broker, "kept-topic", 0, &[1]).await;
+    wait_for_keys(&server, "events", &["1"]).await;
+    let output = server.repl(".stop events");
+    assert!(!output.contains("Error: "), "{output}");
+    server.stop();
+
+    // A restart does not start a stopped table, even with records waiting.
+    produce_ids(&broker, "kept-topic", 0, &[2]).await;
+    let mut server = Server::start_repl(&dir, &[]).await;
+    let status = server.repl(".status");
+    assert!(status.contains("No active ingestion tasks"), "{status}");
+    assert_eq!(
+        server.column("SELECT id FROM events ORDER BY id").await,
+        ["1"]
+    );
+
+    // No --brokers: the stored brokers, group and segment limit are kept.
+    let output = server.repl(".ingest kept-topic events --read-ahead 1M");
+    assert!(!output.contains("Error: "), "{output}");
+    wait_for_keys(&server, "events", &["1", "2"]).await;
+    let output = server.repl(".stop events");
+    assert!(!output.contains("Error: "), "{output}");
+    let output = server.repl(".ingest kept-topic events --read-ahead default");
+    assert!(!output.contains("Error: "), "{output}");
+    produce_ids(&broker, "kept-topic", 0, &[3]).await;
+    wait_for_keys(&server, "events", &["1", "2", "3"]).await;
     server.stop();
 }
 
