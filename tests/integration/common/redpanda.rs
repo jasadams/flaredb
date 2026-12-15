@@ -1,0 +1,154 @@
+//! A private Redpanda broker for the tests that ingest from real Kafka
+//! (`kafka_ingest_e2e`).
+//!
+//! Declared in `common/mod.rs`; a test that needs it writes
+//! `use crate::common::redpanda;`.
+//!
+//! Each test starts its own broker and owns it: dropping it removes the container.
+//! At most two run at once in a test binary (see [`Broker`]).
+
+use std::time::Duration;
+
+use rdkafka::ClientConfig;
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::client::DefaultClientContext;
+use rdkafka::producer::{FutureProducer, FutureRecord};
+use testcontainers::core::{ContainerPort, WaitFor};
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+
+/// How many brokers one test binary runs at once. Each is a 512 MiB container and
+/// the container VM's asynchronous-I/O budget is shared by every test process on
+/// the machine, so tests wait for a slot instead of starting a broker each.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// A private broker, removed when this value is dropped. It accepts messages up
+/// to 128 MiB.
+pub struct Broker {
+    brokers: String,
+    _container: ContainerAsync<GenericImage>,
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl Broker {
+    pub async fn start() -> Self {
+        let slot = SLOTS.acquire().await.expect("broker slots");
+        // The broker advertises the host port it is published on, so the port is
+        // picked first; another process may take it before the container binds it,
+        // in which case a new one is picked.
+        let mut attempts = 0;
+        let (container, port) = loop {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+            let port = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            let started = GenericImage::new("docker.io/redpandadata/redpanda", "v24.3.7")
+                .with_exposed_port(ContainerPort::Tcp(9092))
+                .with_wait_for(WaitFor::message_on_stderr("Successfully started Redpanda!"))
+                .with_mapped_port(port, ContainerPort::Tcp(9092))
+                .with_cmd(vec![
+                    "redpanda".to_owned(),
+                    "start".to_owned(),
+                    "--overprovisioned".to_owned(),
+                    "--smp=1".to_owned(),
+                    "--memory=512M".to_owned(),
+                    "--reserve-memory=0M".to_owned(),
+                    "--node-id=0".to_owned(),
+                    "--check=false".to_owned(),
+                    "--kafka-addr=0.0.0.0:9092".to_owned(),
+                    format!("--advertise-kafka-addr=127.0.0.1:{port}"),
+                    "--set".to_owned(),
+                    "redpanda.kafka_batch_max_bytes=134217728".to_owned(),
+                ])
+                .start()
+                .await;
+            match started {
+                Ok(container) => break (container, port),
+                Err(error)
+                    if attempts < 5 && error.to_string().contains("address already in use") =>
+                {
+                    attempts += 1;
+                }
+                Err(error) => panic!("start the isolated Redpanda broker: {error}"),
+            }
+        };
+        Self {
+            brokers: format!("127.0.0.1:{port}"),
+            _container: container,
+            _slot: slot,
+        }
+    }
+
+    /// The bootstrap address.
+    pub fn brokers(&self) -> &str {
+        &self.brokers
+    }
+
+    /// Create `topic` with `partitions` partitions.
+    pub async fn create_topic(&self, topic: &str, partitions: i32) {
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .expect("admin client");
+        admin
+            .create_topics(
+                &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
+                &AdminOptions::new(),
+            )
+            .await
+            .expect("create topic");
+    }
+
+    /// A producer for this broker.
+    pub fn producer(&self) -> FutureProducer {
+        ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .set("message.max.bytes", "134217728")
+            .set("queue.buffering.max.messages", "1000000")
+            .create()
+            .expect("producer")
+    }
+}
+
+/// Send one record and return its offset.
+pub async fn send(producer: &FutureProducer, topic: &str, partition: i32, payload: &str) -> i64 {
+    let delivery = producer
+        .send(
+            FutureRecord::to(topic)
+                .partition(partition)
+                .key("k")
+                .payload(payload),
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|(error, _)| error)
+        .expect("produce a record");
+    delivery.offset
+}
+
+/// Send `payloads` to `partition` of `topic` without waiting for each delivery
+/// in turn: the records are queued in chunks and every delivery is awaited.
+pub async fn send_all(producer: &FutureProducer, topic: &str, partition: i32, payloads: &[String]) {
+    for chunk in payloads.chunks(10_000) {
+        let deliveries: Vec<_> = chunk
+            .iter()
+            .map(|payload| {
+                producer
+                    .send_result(
+                        FutureRecord::to(topic)
+                            .partition(partition)
+                            .key("k")
+                            .payload(payload),
+                    )
+                    .map_err(|(error, _)| error)
+                    .expect("queue a record")
+            })
+            .collect();
+        for delivery in deliveries {
+            delivery
+                .await
+                .expect("delivery channel")
+                .map_err(|(error, _)| error)
+                .expect("deliver a record");
+        }
+    }
+}

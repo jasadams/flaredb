@@ -63,12 +63,12 @@ storage than FlareDB's own.
 
 ## Running the hermetic integration test
 
-The end-to-end test (`tests/iceberg_attach_e2e.rs`) brings up MinIO + an
+The end-to-end test (`tests/integration/iceberg_attach_e2e.rs`) brings up MinIO + an
 `apache/iceberg-rest-fixture` container via `testcontainers`, seeds an
 unpartitioned table with iceberg-rust's own writer, then attaches and queries it.
 It is `#[ignore]`d so plain `cargo test` stays fast. `iceberg_attach_e2e`,
 `iceberg_startree_e2e` and the default-suite `iceberg_interop_e2e` share
-`tests/common/iceberg_rest_stack.rs`, which starts a private stack (its own
+`tests/integration/common/iceberg_rest_stack.rs`, which starts a private stack (its own
 network, container names and host ports) per test. They pull
 `apache/iceberg-rest-fixture:1.10.1` and `bitnamilegacy/minio:2025.5.24`: Docker
 Hub no longer serves the `minio/minio` and `minio/mc` repositories, and that tag
@@ -76,7 +76,7 @@ is the same MinIO release the old `minio/minio:RELEASE.2025-05-24T17-08-30Z`
 carried. The warehouse bucket is created by MinIO's `MINIO_DEFAULT_BUCKETS` at
 start-up instead of a separate `mc` container.
 
-The interoperability tests (`tests/iceberg_interop_e2e.rs`) prove the other
+The interoperability tests (`tests/integration/iceberg_interop_e2e.rs`) prove the other
 direction with an independent Iceberg implementation, PyIceberg, and run in the
 default suite; see `docs/TESTING.md` for their prerequisites.
 
@@ -88,7 +88,7 @@ systemctl --user start podman.socket
 export DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/podman/podman.sock"
 export TESTCONTAINERS_RYUK_DISABLED=true
 
-cargo test --test iceberg_attach_e2e -- --ignored --nocapture
+cargo test --test integration iceberg_attach_e2e:: -- --ignored --nocapture
 ```
 
 ## Iceberg files in S3 (file catalog)

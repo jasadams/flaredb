@@ -1,0 +1,992 @@
+//! FLA-246: a crash at any point of an ingest and seal loses no acknowledged row
+//! and duplicates none.
+//!
+//! "Acknowledged" means committed to Iceberg: the commit is what makes a Kafka
+//! offset durable, and a restart resumes one past it. Everything else a task
+//! holds (the mutable segment, the key index, the validity registry, the
+//! published snapshot) is memory that a crash discards and a restart rebuilds
+//! from Iceberg alone.
+//!
+//! Each test runs the same public calls the ingestion task makes, in its order:
+//! `Admission::append`, the table's seal lock, `freeze_capture`, `seal_segment`,
+//! `SealedPublication::publish`. It stops after one of them, drops every
+//! in-memory object (the crash), reopens the warehouse the way a restarted
+//! server does (`recover_from_iceberg`), and asserts what a reader sees and where
+//! ingestion resumes.
+//!
+//! Two durable states are reachable between those calls:
+//! - **uncommitted**: rows were admitted and captured, the data file may even be
+//!   on disk, but the Iceberg commit did not happen. The replay of the topic from
+//!   the committed offset must bring the rows back exactly once.
+//! - **committed, not published**: the commit happened and nothing after it did.
+//!   The rows must be there exactly once after the restart, and sealing the same
+//!   offsets again must not commit a second copy.
+//!
+//! No Kafka is involved: a record the broker redelivers after the crash is the
+//! same `Admission::append` call.
+
+use crate::common;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use common::{RecoveryCaches, SealSpec, local_warehouse_sink, new_harness_catalog, seal_with};
+use datafusion::arrow::array::{Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use rust_olap::bitmap_registry::BitmapRegistry;
+use rust_olap::catalog::{Catalog, SegmentMetadata};
+use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
+use rust_olap::ingestion::publish::SealedPublication;
+use rust_olap::query_exec::MutableSegmentsRegistry;
+use rust_olap::table_provider::SegmentTable;
+use rust_olap::upsert::manager::{Admission, PartitionUpsertManager};
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use tempfile::TempDir;
+
+const TABLE: &str = "events";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Append,
+    Upsert,
+}
+
+fn upsert_config() -> UpsertConfig {
+    UpsertConfig {
+        mode: UpsertMode::Full,
+        primary_key_columns: vec!["id".to_owned()],
+        comparison_column: None,
+        max_entries: None,
+    }
+}
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]))
+}
+
+/// One Kafka record's rows: `ids[i]` with value `values[i]`.
+fn batch(ids: &[i64], values: &[i64]) -> RecordBatch {
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(Int64Array::from(values.to_vec())),
+        ],
+    )
+    .expect("build batch")
+}
+
+/// The table, its live mutable segment and the session readers query through.
+struct Rig {
+    data_dir: PathBuf,
+    sink: Arc<IcebergSink>,
+    catalog: Arc<RwLock<Catalog>>,
+    bitmaps: BitmapRegistry,
+    ctx: datafusion::prelude::SessionContext,
+    pk: rust_olap::upsert::PkIndexRegistry,
+    provider: Arc<MutableTableProvider>,
+    /// The live mutable segment of each partition, by partition number.
+    segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
+    manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
+}
+
+impl Rig {
+    /// A new warehouse with the table created and nothing in it.
+    async fn create(data_dir: &Path, kind: Kind) -> Self {
+        let sink = local_warehouse_sink(data_dir).await;
+        let catalog = new_harness_catalog(data_dir);
+        sink.create_table(
+            &catalog,
+            TABLE,
+            &schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: (kind == Kind::Upsert).then(upsert_config),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create table");
+        drop(sink);
+        drop(catalog);
+        Self::open(data_dir, kind).await
+    }
+
+    /// As [`Self::create`], with one live segment for each of `partitions`.
+    async fn create_partitioned(data_dir: &Path, kind: Kind, partitions: &[i32]) -> Self {
+        let rig = Self::create(data_dir, kind).await;
+        drop(rig);
+        Self::open_partitioned(data_dir, kind, partitions).await
+    }
+
+    /// A restart: every in-memory object is built from Iceberg alone, and the
+    /// live segment starts one past the committed offset.
+    async fn open(data_dir: &Path, kind: Kind) -> Self {
+        Self::open_partitioned(data_dir, kind, &[0]).await
+    }
+
+    async fn open_partitioned(data_dir: &Path, kind: Kind, partitions: &[i32]) -> Self {
+        let sink = local_warehouse_sink(data_dir).await;
+        let recovered = common::recover_from_iceberg(data_dir, &sink, &RecoveryCaches::new()).await;
+        let watermark = sink
+            .committed_watermark(TABLE)
+            .await
+            .expect("committed watermark");
+        let schema = schema();
+        let segments: Vec<(i32, Arc<MutableSegment>)> = partitions
+            .iter()
+            .map(|partition| {
+                let resume = watermark
+                    .as_ref()
+                    .and_then(|watermark| watermark.offset(*partition))
+                    .map_or(0, |committed| committed + 1);
+                let segment = Arc::new(match kind {
+                    Kind::Append => MutableSegment::new(Arc::clone(&schema), *partition, resume),
+                    Kind::Upsert => {
+                        MutableSegment::new_with_upsert(Arc::clone(&schema), *partition, resume)
+                    }
+                });
+                (*partition, segment)
+            })
+            .collect();
+        let manager = (kind == Kind::Upsert).then(|| {
+            rust_olap::upsert::shared_manager(&recovered.pk, TABLE, &upsert_config())
+                .expect("shared upsert manager")
+        });
+        let list = Arc::new(RwLock::new(
+            segments
+                .iter()
+                .map(|(_, segment)| Arc::clone(segment))
+                .collect::<Vec<_>>(),
+        ));
+        let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
+            std::collections::HashMap::from([(TABLE.to_owned(), Arc::clone(&list))]),
+        ));
+        let (ctx, _inverted, table_providers) = common::create_test_session_with_bitmaps(
+            &recovered.catalog,
+            data_dir,
+            None,
+            Some(registry),
+            None,
+            Arc::clone(&sink),
+            Arc::clone(&recovered.bitmaps),
+        );
+        let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            Vec::new(),
+            Arc::clone(&cache),
+        ));
+        let provider = Arc::new(
+            MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
+                .expect("mutable table provider")
+                .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),
+        );
+        provider
+            .refresh_from_catalog(&recovered.catalog, TABLE)
+            .expect("refresh immutable snapshot");
+        ctx.register_table(
+            format!("public.{TABLE}"),
+            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .expect("register mutable table provider");
+        register_table_provider(&table_providers, TABLE, Arc::clone(&provider))
+            .expect("register provider in the planner registry");
+        Self {
+            data_dir: data_dir.to_owned(),
+            sink,
+            catalog: recovered.catalog,
+            bitmaps: recovered.bitmaps,
+            ctx,
+            pk: recovered.pk,
+            provider,
+            segments: segments
+                .into_iter()
+                .map(|(partition, segment)| (partition, Mutex::new(segment)))
+                .collect(),
+            manager,
+        }
+    }
+
+    fn slot(&self, partition: i32) -> &Mutex<Arc<MutableSegment>> {
+        &self
+            .segments
+            .iter()
+            .find(|(candidate, _)| *candidate == partition)
+            .expect("partition")
+            .1
+    }
+
+    fn segment(&self) -> Arc<MutableSegment> {
+        self.segment_of(0)
+    }
+
+    fn segment_of(&self, partition: i32) -> Arc<MutableSegment> {
+        self.slot(partition).lock().expect("segment slot").clone()
+    }
+
+    /// Admit one record at `offset`, as the Kafka task does.
+    fn append(&self, ids: &[i64], values: &[i64], offset: i64) {
+        self.append_to(0, ids, values, offset);
+    }
+
+    fn try_append_batch(&self, batch: &RecordBatch, offset: i64) -> anyhow::Result<()> {
+        let segment = self.segment();
+        Admission::new(
+            &self.provider,
+            &segment,
+            self.manager.as_deref(),
+            &self.bitmaps,
+            TABLE,
+        )
+        .append(batch, offset)
+    }
+
+    fn append_to(&self, partition: i32, ids: &[i64], values: &[i64], offset: i64) {
+        let segment = self.segment_of(partition);
+        Admission::new(
+            &self.provider,
+            &segment,
+            self.manager.as_deref(),
+            &self.bitmaps,
+            TABLE,
+        )
+        .append(&batch(ids, values), offset)
+        .expect("admit batch");
+    }
+
+    /// The first half of a seal: capture the rows and commit them to Iceberg.
+    /// Nothing in memory changes afterwards; a crash here is "committed, not
+    /// published".
+    async fn commit(&self) -> (SegmentMetadata, i64) {
+        self.commit_partition(0).await
+    }
+
+    async fn commit_partition(&self, partition: i32) -> (SegmentMetadata, i64) {
+        let _seal = self.provider.seal_lock().lock_owned().await;
+        let (frozen, latest_offset) = self
+            .segment_of(partition)
+            .freeze_capture()
+            .expect("freeze_capture");
+        let meta = seal_with(
+            &self.sink,
+            SealSpec::new(
+                &self.data_dir,
+                TABLE,
+                schema(),
+                frozen.to_vec(),
+                partition,
+                latest_offset,
+            ),
+        )
+        .await;
+        (meta, latest_offset)
+    }
+
+    /// The second half: publish the committed segment, which retires the
+    /// flushed mutable rows in the same snapshot.
+    async fn publish(&self, meta: SegmentMetadata) {
+        self.publish_partition(0, meta).await;
+    }
+
+    async fn publish_partition(&self, partition: i32, meta: SegmentMetadata) {
+        let segment = self.segment_of(partition);
+        let table_uuid = self
+            .catalog
+            .read()
+            .expect("catalog read")
+            .get_table(TABLE)
+            .expect("table exists")
+            .table_uuid()
+            .to_owned();
+        let publication = SealedPublication {
+            provider: &self.provider,
+            catalog: &self.catalog,
+            bitmaps: &self.bitmaps,
+            manager: self.manager.as_deref(),
+            segment: &segment,
+            table_name: TABLE,
+            table_uuid: &table_uuid,
+        };
+        let keys = publication
+            .read_sealed_keys(&self.sink, &meta)
+            .await
+            .expect("read sealed keys");
+        let successor = publication
+            .publish(meta, keys.as_deref())
+            .expect("publish sealed segment");
+        *self.slot(partition).lock().expect("segment slot") = successor;
+    }
+
+    /// A whole seal.
+    async fn seal(&self) -> i64 {
+        self.seal_partition(0).await
+    }
+
+    async fn seal_partition(&self, partition: i32) -> i64 {
+        let (meta, offset) = self.commit_partition(partition).await;
+        self.publish_partition(partition, meta).await;
+        offset
+    }
+
+    /// Every row a reader sees, as `id=v` sorted by id.
+    async fn rows(&self) -> Vec<String> {
+        let batches = self
+            .ctx
+            .sql("SELECT id, v FROM events ORDER BY id, v")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query");
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id");
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("v");
+            rows.extend(
+                (0..batch.num_rows())
+                    .map(|row| format!("{}={}", ids.value(row), values.value(row))),
+            );
+        }
+        rows
+    }
+
+    /// The offset ingestion resumes at: one past the last commit.
+    async fn resume_offset(&self) -> i64 {
+        self.resume_offset_of(0).await
+    }
+
+    async fn resume_offset_of(&self, partition: i32) -> i64 {
+        self.sink
+            .committed_watermark(TABLE)
+            .await
+            .expect("committed watermark")
+            .and_then(|watermark| watermark.offset(partition))
+            .map_or(0, |committed| committed + 1)
+    }
+
+    /// The Iceberg snapshot the table is at: it changes with every commit.
+    async fn snapshot(&self) -> Option<i64> {
+        self.sink.current_snapshot_id(TABLE).await
+    }
+}
+
+fn expected(rows: &[(i64, i64)]) -> Vec<String> {
+    let mut rows: Vec<_> = rows.to_vec();
+    rows.sort_unstable();
+    rows.iter().map(|(id, v)| format!("{id}={v}")).collect()
+}
+
+/// Ids `0..10` at offsets 0..9, committed and published. Returns the rig.
+async fn first_commit(dir: &Path, kind: Kind) -> Rig {
+    let rig = Rig::create(dir, kind).await;
+    let ids: Vec<i64> = (0..10).collect();
+    for id in &ids {
+        rig.append(&[*id], &[*id], *id);
+    }
+    assert_eq!(rig.seal().await, 9);
+    rig
+}
+
+/// The second record batch: for an append-only table new ids 10..20, for an
+/// upsert table ids 5..15 (five overwrite committed keys, five are new), with
+/// values 100 + id so a winner is visible.
+fn second_batch(kind: Kind) -> Vec<(i64, i64)> {
+    match kind {
+        Kind::Append => (10..20).map(|id| (id, 100 + id)).collect(),
+        Kind::Upsert => (5..15).map(|id| (id, 100 + id)).collect(),
+    }
+}
+
+fn admit_second(rig: &Rig, kind: Kind) {
+    for (index, (id, value)) in second_batch(kind).into_iter().enumerate() {
+        rig.append(&[id], &[value], 10 + i64::try_from(index).unwrap());
+    }
+}
+
+/// What a reader must see once the first commit and the second batch are both
+/// durable: no row lost, none twice, and for an upsert table each key at its
+/// latest value.
+fn after_both(kind: Kind) -> Vec<String> {
+    let mut rows: Vec<(i64, i64)> = (0..10).map(|id| (id, id)).collect();
+    match kind {
+        Kind::Append => rows.extend(second_batch(kind)),
+        Kind::Upsert => {
+            rows.retain(|(id, _)| *id < 5);
+            rows.extend(second_batch(kind));
+        }
+    }
+    expected(&rows)
+}
+
+fn after_first_only() -> Vec<String> {
+    expected(&(0..10).map(|id| (id, id)).collect::<Vec<_>>())
+}
+
+/// Admitted and captured but never committed (the data file is even on disk):
+/// the restart sees exactly the committed rows and resumes at the first
+/// uncommitted offset; the broker's redelivery then brings each row back once.
+async fn crash_before_the_commit(kind: Kind) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = first_commit(&dir, kind).await;
+    admit_second(&rig, kind);
+    // Live, a reader already sees the uncommitted rows: that is why they are not
+    // acknowledged until the commit.
+    assert_ne!(rig.rows().await, after_first_only());
+    // The capture wrote nothing durable; leave a stray data file in the table's
+    // warehouse directory, as a crash between the file write and the commit does.
+    let (frozen, _) = rig.segment().freeze_capture().expect("freeze_capture");
+    let stray = stray_data_file(&dir, &frozen.to_vec());
+    let snapshot = rig.snapshot().await;
+    drop(rig);
+
+    let restarted = Rig::open(&dir, kind).await;
+    assert!(stray.exists(), "the stray file is still there");
+    assert_eq!(restarted.snapshot().await, snapshot, "no commit was made");
+    assert_eq!(restarted.rows().await, after_first_only());
+    assert_eq!(restarted.resume_offset().await, 10);
+
+    // The broker redelivers offsets 10.. and the task seals them.
+    admit_second(&restarted, kind);
+    assert_eq!(restarted.seal().await, 19);
+    assert_eq!(restarted.rows().await, after_both(kind));
+    assert_eq!(restarted.resume_offset().await, 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_only_crash_before_the_commit_loses_nothing_acknowledged_and_replays_each_row_once()
+ {
+    crash_before_the_commit(Kind::Append).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_crash_before_the_commit_keeps_the_committed_winner_and_replays_the_new_one_once()
+{
+    crash_before_the_commit(Kind::Upsert).await;
+}
+
+/// The commit happened, nothing after it did (the publication, the validity, the
+/// key index and the offset bookkeeping were all in memory): the restart finds
+/// every row once, and sealing the same offsets again commits nothing.
+async fn crash_after_the_commit_before_the_publish(kind: Kind) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = first_commit(&dir, kind).await;
+    admit_second(&rig, kind);
+    let (meta, offset) = rig.commit().await;
+    assert_eq!(offset, 19);
+    let committed_at = rig.snapshot().await;
+    drop(rig);
+
+    let restarted = Rig::open(&dir, kind).await;
+    assert_eq!(restarted.snapshot().await, committed_at);
+    assert_eq!(restarted.rows().await, after_both(kind));
+    assert_eq!(restarted.resume_offset().await, 20);
+
+    // A task that did not know the commit happened seals the same offsets
+    // again: the sink recognises the segment and commits nothing.
+    restarted.append(&[], &[], 0);
+    drop(meta);
+    let again = seal_with(
+        &restarted.sink,
+        SealSpec::new(&dir, TABLE, schema(), second_rows(kind), 0, 19),
+    )
+    .await;
+    assert_eq!(
+        again.id,
+        rust_olap::ingestion::flush::streaming_segment_id(TABLE, 0, 19)
+    );
+    assert_eq!(restarted.snapshot().await, committed_at, "no second commit");
+    assert_eq!(restarted.rows().await, after_both(kind));
+}
+
+fn second_rows(kind: Kind) -> Vec<RecordBatch> {
+    let (ids, values): (Vec<i64>, Vec<i64>) = second_batch(kind).into_iter().unzip();
+    vec![batch(&ids, &values)]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_only_crash_after_the_commit_keeps_each_row_once_and_resealing_commits_nothing() {
+    crash_after_the_commit_before_the_publish(Kind::Append).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_crash_after_the_commit_keeps_one_winner_per_key_and_resealing_commits_nothing() {
+    crash_after_the_commit_before_the_publish(Kind::Upsert).await;
+}
+
+/// The publication completed and the table served the new rows; a crash after
+/// it loses only what was never committed (the rows still in the mutable tier).
+async fn crash_after_the_publish(kind: Kind) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = first_commit(&dir, kind).await;
+    admit_second(&rig, kind);
+    assert_eq!(rig.seal().await, 19);
+    let live = rig.rows().await;
+    assert_eq!(live, after_both(kind));
+    // A third record is admitted and visible, but never sealed.
+    rig.append(&[0], &[900], 20);
+    assert!(rig.rows().await.contains(&"0=900".to_owned()) || kind == Kind::Append);
+    drop(rig);
+
+    let restarted = Rig::open(&dir, kind).await;
+    assert_eq!(
+        restarted.rows().await,
+        live,
+        "only the committed rows survive"
+    );
+    assert_eq!(restarted.resume_offset().await, 20);
+    // The unsealed record is redelivered and wins.
+    restarted.append(&[0], &[900], 20);
+    assert_eq!(restarted.seal().await, 20);
+    let mut expected_rows = live;
+    match kind {
+        Kind::Append => expected_rows.push("0=900".to_owned()),
+        Kind::Upsert => {
+            let at = expected_rows
+                .iter()
+                .position(|row| row == "0=0")
+                .expect("key 0");
+            expected_rows[at] = "0=900".to_owned();
+        }
+    }
+    expected_rows.sort_by_key(|row| {
+        let (id, value) = row.split_once('=').unwrap();
+        (id.parse::<i64>().unwrap(), value.parse::<i64>().unwrap())
+    });
+    assert_eq!(restarted.rows().await, expected_rows);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_only_crash_after_the_publish_loses_only_the_unsealed_rows() {
+    crash_after_the_publish(Kind::Append).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_crash_after_the_publish_loses_only_the_unsealed_overwrite() {
+    crash_after_the_publish(Kind::Upsert).await;
+}
+
+/// Writes `batches` as a Parquet file under the table's warehouse directory
+/// without telling Iceberg: the file a crash between the write and the commit
+/// leaves.
+fn stray_data_file(data_dir: &Path, batches: &[RecordBatch]) -> PathBuf {
+    let table_dir = find_table_dir(data_dir);
+    let path = table_dir.join("data").join("uncommitted-crash.parquet");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer =
+        datafusion::parquet::arrow::ArrowWriter::try_new(file, schema(), None).unwrap();
+    for batch in batches {
+        writer.write(batch).unwrap();
+    }
+    writer.close().unwrap();
+    path
+}
+
+/// The directory of the Iceberg table named `TABLE` under the warehouse.
+fn find_table_dir(root: &Path) -> PathBuf {
+    fn walk(directory: &Path, found: &mut Option<PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == TABLE)
+                    && path.join("metadata").is_dir()
+                {
+                    *found = Some(path);
+                    return;
+                }
+                walk(&path, found);
+            }
+        }
+    }
+    let mut found = None;
+    walk(root, &mut found);
+    found.expect("the Iceberg table directory")
+}
+
+// ---------------------------------------------------------------------------
+// A refused record leaves the table as it was (the live rollback that matters
+// while the server keeps running).
+// ---------------------------------------------------------------------------
+
+/// A record the table refuses (its columns are not the table's) changes
+/// nothing: the prior winner is still served, the segment's offset has not
+/// moved, and the next valid record for the key wins.
+async fn a_refused_record_changes_nothing(kind: Kind) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = first_commit(&dir, kind).await;
+    rig.append(&[3], &[300], 10);
+    let before = rig.rows().await;
+    let offset_before = rig.segment().latest_offset();
+
+    let wrong_columns = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("other", DataType::Int64, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![3])),
+            Arc::new(Int64Array::from(vec![999])),
+        ],
+    )
+    .unwrap();
+    let error = rig
+        .try_append_batch(&wrong_columns, 11)
+        .expect_err("a batch with other columns is refused");
+    assert!(
+        format!("{error:#}").contains("schema mismatch"),
+        "{error:#}"
+    );
+
+    assert_eq!(
+        rig.rows().await,
+        before,
+        "the refused record changed no row"
+    );
+    assert_eq!(rig.segment().latest_offset(), offset_before);
+    // The next record for the same key is admitted and wins.
+    rig.append(&[3], &[301], 12);
+    let rows = rig.rows().await;
+    match kind {
+        Kind::Upsert => {
+            assert!(rows.contains(&"3=301".to_owned()) && !rows.contains(&"3=300".to_owned()))
+        }
+        Kind::Append => {
+            assert!(rows.contains(&"3=301".to_owned()) && rows.contains(&"3=300".to_owned()))
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_only_table_refuses_a_record_with_other_columns_and_admits_the_next() {
+    a_refused_record_changes_nothing(Kind::Append).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_table_refuses_a_record_with_other_columns_and_keeps_the_prior_winner() {
+    a_refused_record_changes_nothing(Kind::Upsert).await;
+}
+
+// ---------------------------------------------------------------------------
+// Two partitions of one upsert table
+// ---------------------------------------------------------------------------
+
+/// Sealing partition 0 leaves partition 1's live keys alone, and each
+/// partition's committed offset is its own: after the crash both partitions'
+/// committed rows are back, each resumes after its own commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_partitions_seal_independently_and_a_restart_resumes_each_after_its_own_commit() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+    rig.append_to(1, &[7], &[1], 0);
+    rig.append_to(0, &[1], &[1], 0);
+    assert_eq!(rig.seal_partition(0).await, 0);
+    rig.append_to(1, &[7], &[2], 2);
+    // Partition 1's live key was not touched by partition 0's seal.
+    assert_eq!(rig.rows().await, expected(&[(1, 1), (7, 2)]));
+    assert_eq!(rig.seal_partition(1).await, 2);
+    // A third record on partition 0 is never sealed.
+    rig.append_to(0, &[1], &[9], 1);
+    assert_eq!(rig.rows().await, expected(&[(1, 9), (7, 2)]));
+    drop(rig);
+
+    let restarted = Rig::open_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+    assert_eq!(restarted.rows().await, expected(&[(1, 1), (7, 2)]));
+    assert_eq!(restarted.resume_offset_of(0).await, 1);
+    assert_eq!(restarted.resume_offset_of(1).await, 3);
+    // Partition 0's record is redelivered and wins; partition 1's winner stays.
+    restarted.append_to(0, &[1], &[9], 1);
+    restarted.seal_partition(0).await;
+    assert_eq!(restarted.rows().await, expected(&[(1, 9), (7, 2)]));
+}
+
+// ---------------------------------------------------------------------------
+// `.load` and streaming into one table
+// ---------------------------------------------------------------------------
+
+impl Rig {
+    fn load_registries(&self) -> rust_olap::file_load::LoadRegistries {
+        let registries = rust_olap::file_load::LoadRegistries {
+            bitmaps: Arc::clone(&self.bitmaps),
+            pk_index: Arc::clone(&self.pk),
+            ..Default::default()
+        };
+        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+            &registries.providers,
+            TABLE,
+            Arc::clone(&self.provider),
+        )
+        .expect("register the live provider for the load");
+        registries
+    }
+
+    /// `.load` of `rows` into the table, as the REPL runs it.
+    async fn load(&self, name: &str, rows: &[(i64, i64)]) -> anyhow::Result<usize> {
+        let mut text = String::from("id,v\n");
+        for (id, value) in rows {
+            text.push_str(&format!("{id},{value}\n"));
+        }
+        let file = self.data_dir.parent().expect("temp dir").join(name);
+        std::fs::write(&file, text).expect("write the load file");
+        rust_olap::file_load::load_file(
+            &self.catalog,
+            &self.data_dir,
+            &file,
+            TABLE,
+            &self.sink,
+            &self.load_registries(),
+        )
+        .await
+    }
+}
+
+/// A loaded row supersedes a row in the mutable tier and one in a sealed
+/// segment, and a later streamed row supersedes the loaded one: each at once
+/// through the running table, and the same after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_and_a_streamed_row_supersede_each_other_live_and_after_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create(&dir, Kind::Upsert).await;
+    rig.append(&[1], &[1], 0); // a
+    rig.append(&[2], &[1], 1); // b
+    rig.seal().await;
+    rig.append(&[3], &[1], 2); // c stays in the mutable tier
+    rig.load("load.csv", &[(3, 9), (1, 9)]).await.expect("load");
+    assert_eq!(rig.rows().await, expected(&[(1, 9), (2, 1), (3, 9)]));
+
+    rig.append(&[1], &[5], 3);
+    assert_eq!(rig.rows().await, expected(&[(1, 5), (2, 1), (3, 9)]));
+    rig.seal().await;
+    assert_eq!(rig.rows().await, expected(&[(1, 5), (2, 1), (3, 9)]));
+    drop(rig);
+    let restarted = Rig::open(&dir, Kind::Upsert).await;
+    assert_eq!(restarted.rows().await, expected(&[(1, 5), (2, 1), (3, 9)]));
+}
+
+/// An append-only load into a table being streamed into is visible through the
+/// live provider at once, with no flush and no refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_only_load_is_visible_through_the_live_provider_and_after_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create(&dir, Kind::Append).await;
+    assert!(rig.rows().await.is_empty());
+    rig.load("load.csv", &[(1, 1), (2, 2)]).await.expect("load");
+    assert_eq!(rig.rows().await, expected(&[(1, 1), (2, 2)]));
+    drop(rig);
+    let restarted = Rig::open(&dir, Kind::Append).await;
+    assert_eq!(restarted.rows().await, expected(&[(1, 1), (2, 2)]));
+}
+
+/// A load and a flush of the same key serialize on the table's seal lock. While
+/// a flush holds the lock (here the test holds it, as the flush does for its
+/// whole capture-commit-publish) the load does not commit; once it is released
+/// the load commits after it and wins, live and after a restart. Never both rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_waits_for_the_seal_lock_and_commits_after_the_flush_that_held_it() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Arc::new(Rig::create(&dir, Kind::Upsert).await);
+    rig.append(&[1], &[1], 0);
+    let before = rig.snapshot().await;
+
+    let flush_holds_the_lock = rig.provider.seal_lock().lock_owned().await;
+    let loading = {
+        let rig = Arc::clone(&rig);
+        tokio::spawn(async move { rig.load("load.csv", &[(1, 2)]).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !loading.is_finished(),
+        "the load must wait for the seal lock"
+    );
+    assert_eq!(
+        rig.snapshot().await,
+        before,
+        "the load committed nothing while it waited"
+    );
+
+    // The flush finishes (its commit and publication both run under the lock),
+    // then the load proceeds.
+    let (frozen, latest) = rig.segment().freeze_capture().expect("capture");
+    let meta = seal_with(
+        &rig.sink,
+        SealSpec::new(&dir, TABLE, schema(), frozen.to_vec(), 0, latest),
+    )
+    .await;
+    rig.publish(meta).await;
+    drop(flush_holds_the_lock);
+    loading.await.expect("join").expect("load");
+
+    assert_eq!(
+        rig.rows().await,
+        expected(&[(1, 2)]),
+        "the later commit wins live"
+    );
+    let rig = Arc::try_unwrap(rig).ok().expect("no other owner");
+    drop(rig);
+    let restarted = Rig::open(&dir, Kind::Upsert).await;
+    assert_eq!(
+        restarted.rows().await,
+        expected(&[(1, 2)]),
+        "and after a restart"
+    );
+}
+
+/// The other order: the load commits first, a streamed row for the same key
+/// arrives afterwards and seals: the streamed row wins live and after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_row_sealed_after_a_load_wins_live_and_after_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create(&dir, Kind::Upsert).await;
+    rig.load("load.csv", &[(1, 2)]).await.expect("load");
+    rig.append(&[1], &[3], 0);
+    rig.seal().await;
+    assert_eq!(rig.rows().await, expected(&[(1, 3)]));
+    drop(rig);
+    let restarted = Rig::open(&dir, Kind::Upsert).await;
+    assert_eq!(restarted.rows().await, expected(&[(1, 3)]));
+}
+
+// ---------------------------------------------------------------------------
+// A refused record while a reader holds the sealed winner
+// ---------------------------------------------------------------------------
+
+/// The sealed winner of a key survives a refused overwrite and a reader that
+/// planned before it: the refused record changes no answer, the next valid
+/// record replaces the winner for new queries only, and the old plan still reads
+/// the winner it was planned against.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sealed_winner_survives_a_refused_overwrite_and_an_old_plan_reads_it_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create(&dir, Kind::Upsert).await;
+    rig.append(&[1], &[1], 0);
+    rig.seal().await;
+    let old_plan = rig
+        .ctx
+        .sql("SELECT v FROM events")
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+
+    let wrong_columns = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("other", DataType::Int64, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![2])),
+        ],
+    )
+    .unwrap();
+    rig.try_append_batch(&wrong_columns, 1)
+        .expect_err("the batch is refused");
+    assert_eq!(rig.rows().await, expected(&[(1, 1)]));
+    assert_eq!(rig.segment().num_rows(), 0, "nothing was buffered");
+    assert_eq!(rig.resume_offset().await, 1);
+
+    rig.append(&[1], &[2], 1);
+    assert_eq!(rig.rows().await, expected(&[(1, 2)]));
+    let old = datafusion::physical_plan::collect(old_plan, rig.ctx.task_ctx())
+        .await
+        .expect("the old plan runs");
+    let old_values: Vec<i64> = old
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(
+        old_values,
+        [1],
+        "the old plan keeps the winner it planned against"
+    );
+    rig.seal().await;
+    assert_eq!(rig.rows().await, expected(&[(1, 2)]));
+    assert_eq!(rig.resume_offset().await, 2);
+}
+
+/// The one validity store is the in-memory registry: nothing validity-related is
+/// ever written next to the data, however many seals overwrite keys, and a
+/// restart rebuilds the same winners from Iceberg alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_winners() {
+    fn files(root: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create(&dir, Kind::Upsert).await;
+    rig.append(&[1], &[1], 0);
+    rig.append(&[2], &[1], 1);
+    rig.seal().await;
+    rig.append(&[1], &[2], 2);
+    rig.append(&[3], &[1], 3);
+    rig.seal().await;
+    rig.append(&[2], &[2], 4);
+    let live = expected(&[(1, 2), (2, 2), (3, 1)]);
+    assert_eq!(rig.rows().await, live);
+    rig.seal().await;
+    assert_eq!(rig.rows().await, live);
+    drop(rig);
+
+    let mut found = Vec::new();
+    files(&dir, &mut found);
+    let validity: Vec<_> = found
+        .iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+            name.contains("valid") || name.contains("bitmap")
+        })
+        .collect();
+    assert!(validity.is_empty(), "validity stored on disk: {validity:?}");
+    // Nor does anything record an offset: Iceberg's commits are the only record.
+    let offsets: Vec<_> = found
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("offsets")
+        })
+        .collect();
+    assert!(offsets.is_empty(), "an offsets file is kept: {offsets:?}");
+    let restarted = Rig::open(&dir, Kind::Upsert).await;
+    assert_eq!(restarted.rows().await, live);
+}

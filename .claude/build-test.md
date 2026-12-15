@@ -42,7 +42,7 @@ server for its entire lifetime. Do not stop an existing build to adopt this setu
 
 ## Test Commands
 - `scripts/dev-build cargo test --locked`
-- Query-heavy local tests: `scripts/dev-build cargo test --locked --profile fast-test --test <target> <filter>` (light optimization, incremental; use `--release` for benchmarks)
+- Query-heavy local tests: `scripts/dev-build cargo test --locked --profile fast-test --test integration <file>::<filter>` (light optimization, incremental; use `--release` for benchmarks)
 - `scripts/dev-build cargo clippy --locked` (pedantic + nursery enabled, zero warnings required)
 - `cargo fmt --check`
 
@@ -54,8 +54,8 @@ server for its entire lifetime. Do not stop an existing build to adopt this setu
 `.github/workflows/pr-validation.yml` runs on every pull request, including drafts
 and changes to source, tests, Cargo manifests/lockfiles, vendored dependencies,
 and other executable inputs. It checks out the exact PR head SHA and verifies it,
-uses Rust 1.98.0 (above `Cargo.toml`'s minimum `rust-version` of 1.95) with rustfmt
-and clippy, then runs these gates in order:
+uses the Rust version pinned in `rust-toolchain.toml` (1.98.0, above `Cargo.toml`'s
+minimum `rust-version` of 1.95) with rustfmt and clippy, then runs these gates in order:
 
 ```bash
 cargo fmt --check
@@ -69,15 +69,21 @@ Rust 1.99.0 and introduced strict `double_must_use` failures in `async_trait`
 expansions plus an atomic `fetch_update` deprecation failure; compiler/lint
 upgrades require explicit review and validation. Rust 1.99 compatibility is tracked
 separately in **FLA-155**.
-To reproduce CI locally, install Rust 1.98.0 with rustfmt and clippy and insert
-`+1.98.0` immediately after `cargo` in each command above. The pin preserves all
-strict lint and test gates; it does not establish compatibility with newer Rust.
+`rust-toolchain.toml` is the only place the version is set: rustup reads it for every
+local `cargo` command and CI installs from it, so local builds and CI use the same
+compiler and one build folder. Do not add `+<version>` to cargo commands. Changing the
+version is a reviewed change to that file; the pin does not establish compatibility with
+newer Rust.
+
+All integration tests are one binary (`tests/integration/main.rs`, every file a module),
+so linking DataFusion, Arrow and Iceberg happens once. Add a test file as a `mod` line in
+`main.rs`. Keep a test out of it only if it needs its own process.
 
 Tests use the default profile and features. Strict clippy covers production
 library/binary targets; the separate test/example lint backlog remains FLA-140.
 The Iceberg end-to-end tests that use the writer's own file catalog (a local or
 in-memory `s3://` warehouse) run in the regular suite with no container runtime.
-The Iceberg interoperability tests (`tests/iceberg_interop_e2e.rs`) also run in
+The Iceberg interoperability tests (`tests/integration/iceberg_interop_e2e.rs`) also run in
 the regular suite, but they start their own REST catalog and MinIO containers and
 need the pinned PyIceberg venv (`scripts/iceberg-interop/setup-venv.sh`); CI
 installs it, and a missing interpreter, a wrong PyIceberg/pyarrow version or a
@@ -95,8 +101,8 @@ inputs; cache hits never skip validation commands.
 pushes (or manual dispatch on `main`). It compiles the same default check, clippy,
 and test dependencies, without running tests or providing `Executable validation`.
 Both workflows use an explicit shared cache namespace, because rust-cache otherwise
-includes the job ID. The namespace also hashes `.cargo/**`, `vendor/**`, and
-`scripts/dev-build`, preventing fallback restores across native/config/path dependency
+includes the job ID. The namespace also hashes `.cargo/**`, `vendor/**`,
+`scripts/dev-build`, and `rust-toolchain.toml`, preventing fallback restores across native/config/path dependency
 changes; rust-cache adds the OS/architecture, installed Rust toolchains, compiler
 environment, Cargo manifests/lockfiles, and Cargo configuration to its keys.
 Source-only main pushes can skip cache warming on an exact hit: workspace outputs

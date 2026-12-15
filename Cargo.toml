@@ -4,10 +4,22 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 
+# One integration-test binary: every file under tests/integration/ is a module.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
 # Keep local builds small and retain source locations in panic/backtrace output.
 [profile.dev]
 debug = "line-tables-only"
 incremental = true
+
+# Dependencies need no line tables: panics and backtraces from our own code keep
+# file:line, and the build folder is a quarter smaller (FLA-255).
+[profile.dev.package."*"]
+debug = false
 
 # For query-heavy local tests: some optimization without a full release build.
 # Performance measurements still use --release.

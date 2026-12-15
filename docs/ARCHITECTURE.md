@@ -105,9 +105,9 @@ star-tree source that emits partial aggregate state for DataFusion's final aggre
 
 `src/query_path.rs` classifies a physical plan as `SegmentQuery`, `DataFusionScan`,
 `MetadataOnly` (unfiltered `COUNT(*)` from segment metadata) or `InvertedCount`, with
-indexed and scanned segment counts. `tests/query_path_e2e.rs` uses it (`assert_uses_index`,
+indexed and scanned segment counts. `tests/integration/query_path_e2e.rs` uses it (`assert_uses_index`,
 `assert_bypasses_optimizer`, `assert_partial_index`). That is the contract that an index
-feature must use its index. `tests/plan_baseline.rs` and `tests/snapshots/` pin physical
+feature must use its index. `tests/integration/plan_baseline.rs` and `tests/integration/snapshots/` pin physical
 plans with `insta`; CI runs them with `--unreferenced=reject`.
 
 ## 6. Indexes
@@ -206,8 +206,8 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   then recorded in the in-memory catalog and the primary-key index and validity are updated
   (`finalize_committed_segment` in `task.rs`).
 - **Recovery** (`src/committed_recovery.rs`, `src/recovery.rs`; tests in
-  `tests/fla231_restart_from_iceberg_e2e.rs`, `tests/ingest_crash_restart_e2e.rs` and
-  `tests/server_process_e2e.rs`): one path.
+  `tests/integration/fla231_restart_from_iceberg_e2e.rs`, `tests/integration/ingest_crash_restart_e2e.rs` and
+  `tests/integration/server_process_e2e.rs`): one path.
   Before any query is served, the startup step first builds the in-memory catalog from Iceberg
   (every table Iceberg holds, with its declared schema and settings, section 8), then reads each
   table's committed Iceberg snapshot and
@@ -407,9 +407,9 @@ The read replica was removed in Phase 2 (FLA-225) and is to be restored after Ph
   missing. Its upsert case is `#[ignore]`d for FLA-254 (upsert deletes are not written to
   Iceberg). Only tests that need a real external service are `#[ignore]`d: a foreign REST
   catalog with MinIO (`iceberg_attach_e2e`, `iceberg_startree_e2e`), real MinIO
-  (`s3_upsert_concurrent_e2e`), two Kafka tests that move a lot of data (`tests/kafka_ingest_e2e.rs`), and one case blocked upstream
+  (`s3_upsert_concurrent_e2e`), two Kafka tests that move a lot of data (`tests/integration/kafka_ingest_e2e.rs`), and one case blocked upstream
   (`startree_refuses_deletion_vector_table`).
-- `tests/query_path_e2e.rs` (index use), `tests/plan_baseline.rs` and `tests/snapshots/`
+- `tests/integration/query_path_e2e.rs` (index use), `tests/integration/plan_baseline.rs` and `tests/integration/snapshots/`
   (plan snapshots, `cargo insta test --unreferenced=reject`).
 - Benchmarks use ClickBench: `benchmarks/clickbench_benchmark.sh`, table and star-tree
   configs in `benchmarks/clickbench/`, and the committed baseline in

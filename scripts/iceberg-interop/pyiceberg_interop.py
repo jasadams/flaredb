@@ -8,7 +8,7 @@ Three subcommands speak JSON on stdout:
 
   read              load a table through its REST catalog and print its Iceberg
                     schema, its Arrow schema and its rows in the canonical form
-                    tests/iceberg_interop_e2e.rs compares.
+                    tests/integration/iceberg_interop_e2e.rs compares.
   write             create the append-only streaming-interop table and append its
                     dataset in two snapshots.
   write-nested      create the `.load`-types table (decimal, binary, time,
