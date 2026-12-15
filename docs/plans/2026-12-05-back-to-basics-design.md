@@ -1411,9 +1411,12 @@ These are flagged, not resolved here.
      allocator rounding are not counted. The whole-map arm shows the size of this: 292 B/key
      of RSS growth against 224 B/key accounted (2.24 GB at 10M), i.e. memtables cost about
      **1.3× their accounted size**. At the 10% budget the memtable share (169 MB accounted)
-     therefore needs ~220 MB. fjall's `max_write_buffer_size` caps the total of all active
-     and sealed memtables (`fjall/src/builder.rs:139`, enforced through
-     `write_buffer_manager.rs`); it is `None` by default.
+     therefore needs ~220 MB. Nothing caps the total of all memtables: fjall's
+     `Builder::max_write_buffer_size` is `#[deprecated]` and its value is never read
+     (`fjall/src/builder.rs:127-146`; the field `max_write_buffer_size_in_bytes` has no reader in
+     `fjall/src`), so only each keyspace's `max_memtable_size` bounds memtables. The
+     `max_journaling_size` (default 512 MiB, `builder.rs:118`) only decides when to rotate
+     keyspaces to shrink the journal (`worker_pool.rs:212`).
    - **Flush and compaction workspace.** A table being written buffers one `u64` hash per key
      for its bloom filter until it is finished (`table/writer/filter/full.rs:16`,
      `partitioned.rs:26`), 8 B × keys in the output table (a 64 MiB table is ~2.5M keys, so
@@ -1432,8 +1435,8 @@ These are flagged, not resolved here.
    (workspace) — about 200 MB at the 10% budget at 10M, against the 573–618 MB observed.
    **So roughly 350–400 MB remains unattributed**, and I am not claiming it is any one of the
    above. The next experiment, which needs a quiet machine and is cheap at 10M, is to run the
-   10% arm three more times: with index/filter pinning disabled, with `max_write_buffer_size`
-   set to the memtable budget, and with `worker_threads` at 1; and to read RSS after the
+   10% arm two more times: with index/filter pinning disabled and with `worker_threads` at 1
+   (the third idea, `max_write_buffer_size`, is a no-op in this fjall version); and to read RSS after the
    compaction checkpoint. It is queued with the 100M window.
 
    **Options fjall offers to keep these inside the budget.** There is no single
@@ -1444,7 +1447,7 @@ These are flagged, not resolved here.
    (`table/mod.rs:506-516,259-273`), so it is counted in `cache_size` and can be evicted. The
    price is a cache lookup (and, on a miss, a disk read) per point lookup instead of a
    resident read — which matters for the filters, which are what make new-key inserts cheap.
-   Memtable total is capped with `max_write_buffer_size`; compaction workspace by
+   Memtables are bounded only by each keyspace's `max_memtable_size`; compaction workspace by
    `worker_threads`; descriptors by `max_cached_files`.
 
    **Reservation rule for `--upsert-key-memory`.** Until the experiment above says otherwise,
