@@ -37,6 +37,10 @@ pub struct IngestionSource {
     /// Absent means the documented 128 MiB default.
     #[serde(default)]
     pub max_segment_bytes: Option<u64>,
+    /// Per-partition Kafka read-ahead in bytes. Absent follows the node's
+    /// `--kafka-read-ahead`; a value is stored as a table setting.
+    #[serde(default)]
+    pub kafka_read_ahead_bytes: Option<u64>,
 }
 
 fn deserialize_group_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -112,5 +116,17 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn source_read_ahead_is_an_optional_byte_setting() {
+        let omitted: IngestionSource =
+            serde_json::from_value(serde_json::json!({"topic":"events"})).unwrap();
+        assert_eq!(omitted.kafka_read_ahead_bytes, None);
+        let explicit: IngestionSource = serde_json::from_value(
+            serde_json::json!({"topic":"events","kafkaReadAheadBytes":8388608}),
+        )
+        .unwrap();
+        assert_eq!(explicit.kafka_read_ahead_bytes, Some(8_388_608));
     }
 }

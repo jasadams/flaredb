@@ -59,6 +59,13 @@ pub struct IngestionConfig {
     pub max_segment_bytes: u64,
     /// Deserialization format for Kafka message payloads.
     pub format: MessageFormat,
+    /// The table's explicit per-partition Kafka read-ahead, in bytes. `None`
+    /// follows the node's `--kafka-read-ahead`; a `Some` value is stored in the
+    /// table's Iceberg properties and overrides the flag when ingestion starts.
+    pub kafka_read_ahead_bytes: Option<u64>,
+    /// The table's ingestion was stopped with `.stop`: its settings are kept and
+    /// startup recovery does not start it. `.ingest` resumes it from them.
+    pub stopped: bool,
 }
 
 /// Validate the ingestion environment overrides once, before startup, so an
@@ -118,6 +125,8 @@ impl IngestionConfig {
             max_segment_duration: DEFAULT_MAX_SEGMENT_DURATION,
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             format: MessageFormat::Json,
+            kafka_read_ahead_bytes: None,
+            stopped: false,
         }
     }
 
@@ -190,6 +199,13 @@ impl IngestionConfig {
         Ok(self)
     }
 
+    /// Set the table's explicit read-ahead, if its settings carry one.
+    #[must_use]
+    pub const fn with_kafka_read_ahead(mut self, bytes: Option<u64>) -> Self {
+        self.kafka_read_ahead_bytes = bytes;
+        self
+    }
+
     /// Validate that all configuration values are within acceptable bounds.
     ///
     /// Checks:
@@ -231,6 +247,15 @@ impl IngestionConfig {
                 "max_segment_bytes ({}) is below minimum (1,048,576 / 1 MB)",
                 self.max_segment_bytes
             );
+        }
+
+        // A table's read-ahead override must be a size the derivation accepts;
+        // an invalid setting is a table error, never a silent default.
+        if let Some(bytes) = self.kafka_read_ahead_bytes {
+            super::read_ahead::KafkaReadAhead::new(
+                usize::try_from(bytes).context("kafka read-ahead exceeds usize")?,
+            )
+            .context("invalid kafka_read_ahead_bytes")?;
         }
 
         // Kafka broker format: must contain at least one colon (host:port)
@@ -475,6 +500,22 @@ mod tests {
             err.contains("max_segment_bytes") && err.contains("below minimum"),
             "should reject sub-1MB bytes: {err}"
         );
+    }
+
+    #[test]
+    fn validate_rejects_a_read_ahead_outside_the_accepted_range() {
+        let mut config = valid_config();
+        config.kafka_read_ahead_bytes = Some(1024);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("kafka_read_ahead_bytes"), "{err}");
+        config.kafka_read_ahead_bytes = Some(
+            u64::try_from(crate::ingestion::read_ahead::MAX_KAFKA_READ_AHEAD_BYTES).unwrap() + 1,
+        );
+        assert!(config.validate().is_err());
+        config.kafka_read_ahead_bytes = Some(
+            u64::try_from(crate::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES).unwrap(),
+        );
+        assert!(config.validate().is_ok());
     }
 
     #[test]

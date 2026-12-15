@@ -186,6 +186,9 @@ pub struct ReplState {
     pub source_refresh_interval: std::time::Duration,
     /// How long one topic metadata request may take before it fails.
     pub source_metadata_timeout: std::time::Duration,
+    /// Node default per-partition Kafka read-ahead for tables without their own
+    /// setting, from `--kafka-read-ahead`.
+    pub kafka_read_ahead_bytes: usize,
     pub indexer: BackgroundIndexer,
     pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
@@ -291,6 +294,8 @@ impl ReplState {
                 crate::cli::DEFAULT_INGESTION_METADATA_REFRESH_SECS,
             ),
             source_metadata_timeout: rust_olap::ingestion::task::TopicMetadata::DEFAULT_TIMEOUT,
+            kafka_read_ahead_bytes:
+                rust_olap::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
                 .with_object_store_config(object_store_config.clone()),

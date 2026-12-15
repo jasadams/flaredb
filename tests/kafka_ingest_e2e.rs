@@ -1342,8 +1342,8 @@ async fn idle_time_and_manual_flushes_seal_and_a_shared_shutdown_leaves_an_indep
     assert_eq!(runtime.native_queue_counts(), (0, 0));
 }
 
-/// FLA-214: the native queue is a quarter-megabyte, so a single record can be
-/// many times larger than the 24 KiB fetch limit. Each one must still be
+/// FLA-214: the read-ahead's fetch limit is small, so a single record can be
+/// many times larger than the fetch limit. Each one must still be
 /// delivered whole, in order, with the small records around it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Kafka: moves 13 MiB of records"]

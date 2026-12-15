@@ -59,7 +59,8 @@ fn ingestion_config(config: &TableConfig) -> Result<Option<IngestionConfig>> {
                 ingestion.max_rows_per_segment,
                 ingestion.max_segment_bytes,
                 ingestion.max_segment_duration_secs,
-            )?;
+            )?
+            .with_kafka_read_ahead(ingestion.kafka_read_ahead_bytes);
             ic.validate().with_context(|| {
                 format!("invalid ingestion config for table '{}'", config.table_name)
             })?;
