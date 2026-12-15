@@ -1,12 +1,9 @@
 //! Shared PyIceberg tooling for the container-backed Iceberg interoperability
 //! tests (`iceberg_interop_e2e` and `iceberg_position_delete_spike`).
 //!
-//! Include it with
-//! `#[path = "common/pyiceberg_interop.rs"] mod pyiceberg_interop;` **after**
-//! declaring `iceberg_rest_stack` (this module uses
-//! `crate::common::iceberg_rest_stack::IcebergRestStack`). Do not include it from
-//! `tests/integration/common/mod.rs`: every non-container test crate compiles that module
-//! and must not pull testcontainers or the interpreter gate in.
+//! Declared in `common/mod.rs`; a test that needs it writes
+//! `use crate::common::pyiceberg_interop;`. It uses
+//! `crate::common::iceberg_rest_stack::IcebergRestStack`.
 //!
 //! The pinned versions are the single gate for every test that reads through
 //! PyIceberg; keep them in step with

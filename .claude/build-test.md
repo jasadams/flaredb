@@ -101,8 +101,8 @@ inputs; cache hits never skip validation commands.
 pushes (or manual dispatch on `main`). It compiles the same default check, clippy,
 and test dependencies, without running tests or providing `Executable validation`.
 Both workflows use an explicit shared cache namespace, because rust-cache otherwise
-includes the job ID. The namespace also hashes `.cargo/**`, `vendor/**`, and
-`scripts/dev-build`, preventing fallback restores across native/config/path dependency
+includes the job ID. The namespace also hashes `.cargo/**`, `vendor/**`,
+`scripts/dev-build`, and `rust-toolchain.toml`, preventing fallback restores across native/config/path dependency
 changes; rust-cache adds the OS/architecture, installed Rust toolchains, compiler
 environment, Cargo manifests/lockfiles, and Cargo configuration to its keys.
 Source-only main pushes can skip cache warming on an exact hit: workspace outputs

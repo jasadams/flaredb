@@ -1,9 +1,8 @@
 //! A private Redpanda broker for the tests that ingest from real Kafka
 //! (`kafka_ingest_e2e`).
 //!
-//! Include it with `#[path = "common/redpanda.rs"] mod redpanda;` from the test
-//! that needs it, **not** from `tests/integration/common/mod.rs`, which every non-container
-//! test crate compiles and which must not pull `testcontainers` in.
+//! Declared in `common/mod.rs`; a test that needs it writes
+//! `use crate::common::redpanda;`.
 //!
 //! Each test starts its own broker and owns it: dropping it removes the container.
 //! At most two run at once in a test binary (see [`Broker`]).

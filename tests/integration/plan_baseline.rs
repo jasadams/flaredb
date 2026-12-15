@@ -63,7 +63,7 @@ async fn snap(h: &OptimizationTestHarness, name: &str, sql: &str) {
 }
 
 /// Assert the named file snapshot from *this* file, so insta keeps the
-/// `plan_baseline__` prefix and `tests/integration/snapshots/` location the FLA-194
+/// `integration__plan_baseline__` prefix and `tests/integration/snapshots/` location the FLA-194
 /// snapshots already have. The filters are the harness recorder's own
 /// ([`plan_snapshot_settings`]).
 fn snapshot_plan(name: &str, text: &str) {

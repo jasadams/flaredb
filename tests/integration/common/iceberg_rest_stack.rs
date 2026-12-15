@@ -2,10 +2,8 @@
 //! Iceberg integration tests (`iceberg_interop_e2e`, `iceberg_attach_e2e`,
 //! `iceberg_startree_e2e`).
 //!
-//! Include it with `#[path = "common/iceberg_rest_stack.rs"] mod
-//! iceberg_rest_stack;` from the test that needs it — **not** from
-//! `tests/integration/common/mod.rs`, which every non-container test crate compiles and
-//! which must not pull `testcontainers` in.
+//! Declared in `common/mod.rs`; a test that needs it writes
+//! `use crate::common::iceberg_rest_stack;`.
 //!
 //! Every stack is private: its own network, container names and host ports, with
 //! a time-based unique suffix, so parallel tests and other agents on the same

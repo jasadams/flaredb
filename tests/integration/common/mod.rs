@@ -38,13 +38,10 @@
 //! [`OptimizationTestHarness::plan_unrecorded`] so those cases keep one
 //! named guard each rather than an extra harness snapshot.
 //!
-//! The module exposes a fixture superset; individual crates use only what
+//! The module exposes a fixture superset; individual test modules use only what
 //! they need (hence `allow(dead_code)`).
 
-#![allow(
-    dead_code,
-    reason = "each test crate uses a subset of the shared fixtures"
-)]
+#![allow(dead_code, reason = "not every module uses every fixture")]
 
 pub mod iceberg_rest_stack;
 pub mod pyiceberg_interop;
