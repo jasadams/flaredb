@@ -349,14 +349,24 @@ primary-key columns, optional comparison column). It is merge-on-write:
   `--bloom-filter-cache-size`).
 - **Decoded column cache** (`src/column_cache.rs`, `docs/decoded-column-cache.md`): whole
   decoded Parquet columns, keyed by immutable file identity; filters and validity apply after.
-  `--column-cache-size` (default `auto`).
+  `--column-cache-size` (default `auto`, 20% of `--memory-limit`, as StarRocks sizes its data cache).
 - **Footer cache** (`src/parquet_metadata_cache.rs`): Parquet metadata, with object identity
   checks for S3 (a custom cache; the design replaces it with DataFusion's).
 - **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of detected
   memory on Linux; elsewhere there is no limit unless `--memory-limit` is set) creates one
   DataFusion memory pool shared by query operators, the column cache and ingestion's
   segment reservations; a query reservation evicts idle cache entries before failing.
-  Kafka client buffers are outside this pool (see the read-ahead bullet in section 7).
+  Kafka client buffers are outside this pool (see the read-ahead bullet in section 7). The
+  Parquet decoder's buffered fetches are reserved from the same pool on every Parquet scan path
+  (native segments, filtered scans, cache fills, sort pushdown and foreign Iceberg scans):
+  each scan stream (partition) has one reservation that only grows, to the most the stream has
+  held at once, shared by its readers across files and released once when the stream ends, not tied to downstream view
+  buffers. A fetch larger
+  than the pool is refused without evicting any cache entry; one that does not fit after
+  reclaiming idle cache fails the query with the root resources-exhausted error naming the
+  bytes wanted, the pool size and `--memory-limit`. The reservation comes from the query
+  runtime's pool, so it applies with `--column-cache-size 0` too. Decoded batches handed downstream are the
+  consumer's to account, as any other Arrow batch in a DataFusion plan.
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata

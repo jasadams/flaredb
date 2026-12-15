@@ -35,9 +35,10 @@ a stable subset instead of decoding and discarding the whole table on every run,
 newly hot table displaces entries nobody reads any more.
 
 Caching is enabled by default. `--column-cache-size auto` (also
-`FLAREDB_COLUMN_CACHE_SIZE=auto`) sets the retention ceiling to the shared
-memory limit. Cached data borrows otherwise unused managed memory; query
-reservations can reclaim it. `--column-cache-size 0` disables retention. An
+`FLAREDB_COLUMN_CACHE_SIZE=auto`) sizes the cache at 20% of the shared memory
+limit, a fixed room separate from query and decode memory (the same default as
+StarRocks' data cache). Query reservations can still reclaim idle entries.
+`--column-cache-size 0` disables retention. An
 explicit ceiling such as `2G` must fit within `--memory-limit`. The existing
 memory limit defaults to 75% of detected system/container memory. If detection
 is unavailable, specify the memory limit explicitly to use caching.
@@ -52,11 +53,38 @@ columns, the scan resumes its ordered reader after the rows already emitted,
 checking file identity before continuation.
 
 Cold fills reserve memory incrementally before retaining each decoded batch.
-Fill concurrency is bounded. If complete-file caching cannot be admitted, the
-native scan uses its streaming reader without retaining the partial fill. Actual
-storage or decoding errors remain errors. Cancellation and failed fills release
-their reservations. Predicates, row selections and other selective scan paths
-continue to use their selective readers.
+Fill concurrency is bounded. Admission checks that the decoded columns fit the
+cache's own budget and that, beside them, the pool has room for the Parquet
+decoder's fetch of the largest row group of the columns the fill loads. That
+fetch is not part of the grant and is never retained. If
+complete-file caching cannot be admitted, the native scan uses its streaming
+reader without retaining the partial fill. Actual storage or decoding errors
+remain errors. Cancellation and failed fills release their reservations.
+Predicates, row selections and other selective scan paths continue to use their
+selective readers.
+
+Every Parquet scan path reserves what its decoder holds from storage from the
+query runtime's pool, whether or not anything is cached (so also with
+`--column-cache-size 0`): native segments, filtered scans, cache fills, sort
+pushdown and foreign Iceberg scans. Each scan stream (partition) has one
+reservation. It only grows, to the most the stream has held at once, and is
+released once when the stream ends, as a sort keeps its merge reservation: a scan
+that gave room back between row groups would hand it to a spilling operator in
+another partition and could not get it back. Every reader of the stream shares it
+(consecutive files; for an Iceberg scan the data file, its delete files and the
+raw cached read). What a reader holds is the row group it is working on: a
+filtered scan fetches the predicate columns of a row group first and the rest
+later and keeps both, so a fetch for the same row group adds to it and a fetch
+for another row group replaces it. The size is reserved before the bytes are
+read, so a partial read never holds memory. The reservation does not follow the
+buffers handed downstream: a batch of view-type columns may keep page buffers
+alive, and whoever keeps such a batch (a sort, an aggregate, the cache)
+accounts for it, so the same bytes are not reserved twice. A fetch larger than
+the whole pool limit fails at once and evicts nothing. One that does not fit
+reclaims idle cached columns first and, if it still does not fit, fails the
+query with DataFusion's resources-exhausted error naming the bytes wanted, the
+pool size and `--memory-limit`. A decoder refusal fails the query; it never
+falls back to streaming the file uncached.
 
 The writer engine installs the memory policy. Legacy local
 aggregation contexts inherit the worker runtime or the shared pool; they do not
@@ -67,12 +95,15 @@ worker-local memory policy arbitrates reservations; DataFusion operators own
 local execution and spilling. Cluster scheduling and network exchanges do not
 belong to either layer.
 
-This is a shared budget for managed query reservations and decoded columns, not
-a process RSS cap. Parquet decoder/I/O buffers, allocations outside DataFusion's
-reservation APIs, ingestion and other index caches also consume memory. The
-DataFusion trait includes infallible reservations; those can exceed the limit
-when pinned or other non-reclaimable memory prevents eviction. Checked operator
-reservations and cache fills enforce admission against the shared limit.
+This is a shared budget for managed query reservations, decoded columns and the
+Parquet decoder's buffered row groups, not a process RSS cap. Allocations
+outside DataFusion's reservation APIs, ingestion and other index caches also
+consume memory; the default 75% limit leaves the rest of the container for the
+process, batches held downstream and allocator overhead. The DataFusion trait
+includes infallible reservations; those can exceed the limit when pinned or
+other non-reclaimable memory prevents eviction. Checked operator reservations,
+cache fills and streaming decoder ranges enforce admission against the shared
+limit.
 
 The current validation and observed timings on the frozen 20-million-row
 Arcstream dataset are in [the shared-memory benchmark report](archive/benchmarks/fla18-shared-memory-cache.md).

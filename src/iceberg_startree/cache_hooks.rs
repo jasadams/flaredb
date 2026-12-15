@@ -25,6 +25,7 @@ use object_store::{
 use parquet::arrow::async_reader::AsyncFileReader;
 use sha2::{Digest, Sha256};
 
+use crate::cached_parquet_source::{DecodePool, PartitionDecode};
 use crate::column_cache::DecodedColumnCache;
 use crate::parquet_metadata_cache::{ParquetMetadataCache, PreloadedMetadataReaderFactory};
 use crate::query_exec::ScanExecutionContext;
@@ -34,19 +35,28 @@ pub struct WorkerIcebergReadHooks {
     execution: ScanExecutionContext,
     metadata: Arc<ParquetMetadataCache>,
     decoded: Arc<DecodedColumnCache>,
+    /// The scan stream's decode reservation, shared by every reader it opens
+    /// (data files, delete files, the raw cached read), so none of them frees
+    /// and re-requests the room between files.
+    decode: Arc<DecodePool>,
+    partition: Arc<PartitionDecode>,
 }
 
 impl WorkerIcebergReadHooks {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         execution: ScanExecutionContext,
         metadata: Arc<ParquetMetadataCache>,
         decoded: Arc<DecodedColumnCache>,
     ) -> Self {
+        let decode = DecodePool::new(Arc::clone(&execution.runtime.memory_pool));
+        let partition = decode.partition(0);
         Self {
             execution,
             metadata,
             decoded,
+            decode,
+            partition,
         }
     }
 
@@ -122,12 +132,14 @@ impl WorkerIcebergReadHooks {
                     .unwrap_or_else(|| self.execution.config.batch_size()),
             );
         let source: Arc<dyn FileSource> = source;
-        let source: Arc<dyn FileSource> =
-            Arc::new(crate::cached_parquet_source::CachedParquetSource::new(
+        let source: Arc<dyn FileSource> = Arc::new(
+            crate::cached_parquet_source::CachedParquetSource::new(
                 source,
                 Arc::clone(&self.decoded),
                 url.as_str().to_owned(),
-            ));
+            )
+            .with_decode_pool(Arc::clone(&self.decode)),
+        );
         let projection = (0..scan.resolved_schema.fields().len())
             .filter(|index| scan.projection.leaf_included(*index))
             .collect();
@@ -158,18 +170,30 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
         context: ParquetReadContext,
         reader: Box<dyn AsyncFileReader>,
     ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
-        super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)
+        // Metadata caching sits inside; the decoder's fetches are reserved from
+        // the query runtime's pool outside it.
+        // Row groups are mapped per file: the pipeline opens several at once.
+        let location = context.path.clone();
+        let reader =
+            super::metadata_hooks::wrap_reader(Arc::clone(&self.metadata), context, reader)?;
+        Ok(crate::cached_parquet_source::pooled_reader(
+            reader,
+            Arc::clone(&self.partition),
+            location,
+        ))
     }
 
     fn read_raw(
         &self,
         scan: RawParquetScan,
     ) -> BoxFuture<'static, iceberg::Result<Option<iceberg::scan::ArrowRecordBatchStream>>> {
-        let hooks = Self::new(
-            self.execution.clone(),
-            Arc::clone(&self.metadata),
-            Arc::clone(&self.decoded),
-        );
+        let hooks = Self {
+            execution: self.execution.clone(),
+            metadata: Arc::clone(&self.metadata),
+            decoded: Arc::clone(&self.decoded),
+            decode: Arc::clone(&self.decode),
+            partition: Arc::clone(&self.partition),
+        };
         Box::pin(async move {
             if !scan.cache_eligible || hooks.decoded.budget_bytes() == 0 {
                 return Ok(None);

@@ -167,6 +167,29 @@ async fn query_pool_pressure_reclaims_idle_sql_cache_and_allows_refill() {
 }
 
 #[tokio::test]
+async fn scan_reserves_decoder_fetches_even_with_retention_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(tmp.path(), 1);
+    // A zero retention budget: the provider substitutes an unpooled cache, so
+    // decode accounting must come from the query's runtime pool.
+    let pool = Arc::new(SharedCacheMemoryPool::new(64 * 1024));
+    let cache = DecodedColumnCache::with_memory_pool(0, Arc::clone(&pool), NonZeroUsize::MIN);
+    let ctx = context(vec![local_segment(tmp.path(), None)], &cache);
+    assert_eq!(pool.peak_reserved_bytes(), 0);
+    assert_eq!(
+        rows(&ctx, "SELECT value FROM events").await.len(),
+        3,
+        "all rows are returned"
+    );
+    assert!(
+        pool.peak_reserved_bytes() > 0,
+        "the decoder's fetch is reserved although nothing is retained"
+    );
+    assert_eq!(cache.stats().entries, 0);
+    assert_eq!(pool.reserved(), 0, "released with the scan");
+}
+
+#[tokio::test]
 async fn sql_array_slice_keeps_shared_reservation_until_last_owner_drops() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
@@ -218,7 +241,10 @@ async fn sql_array_slice_keeps_shared_reservation_until_last_owner_drops() {
 async fn native_scan_streams_correctly_when_full_file_cache_fill_cannot_fit() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
-    let (cache, pool) = shared_cache(1);
+    // The retention budget refuses the fill; the pool is large enough for the
+    // scan's own decoder row group and batches, so the file streams.
+    let pool = Arc::new(SharedCacheMemoryPool::new(64 * 1024));
+    let cache = DecodedColumnCache::with_memory_pool(1, Arc::clone(&pool), NonZeroUsize::MIN);
     let ctx = context(vec![local_segment(tmp.path(), None)], &cache);
     assert_eq!(
         rows(&ctx, "SELECT value FROM events").await,
@@ -339,13 +365,63 @@ fn write_pressure_file(directory: &Path, row_count: usize, group_count: usize) {
     writer.close().unwrap();
 }
 
+/// The same rows in small row groups, so a fill's decoder read-ahead is a
+/// small fraction of its decoded columns and a cache can still fill its pool.
+fn write_pressure_file_with_row_groups(
+    directory: &Path,
+    row_count: usize,
+    group_count: usize,
+    row_group_rows: usize,
+) {
+    use parquet::file::properties::WriterProperties;
+
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(
+                (0..row_count)
+                    .map(|row| i64::try_from(row % group_count).unwrap())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                (0..row_count)
+                    .map(|row| i64::try_from(row).unwrap())
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(vec![None::<&str>; row_count])),
+        ],
+    )
+    .unwrap();
+    let path = directory.join("data.parquet");
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(row_group_rows))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        schema(),
+        Some(properties),
+    )
+    .unwrap();
+    // ArrowWriter flushes a row group per written batch.
+    let mut written = 0;
+    while written < row_count {
+        let rows = (row_count - written).min(row_group_rows);
+        writer.write(&batch.slice(written, rows)).unwrap();
+        written += rows;
+    }
+    writer.close().unwrap();
+}
+
 #[tokio::test]
 async fn near_full_warm_projection_yields_memory_to_real_grouped_sql() {
     const ROWS: usize = 7 * 8192;
     const GROUPS: usize = 2048;
-    const LIMIT: usize = 936 * 1024;
+    // Two decoded columns plus one 8192-row group of decoder fetch.
+    const LIMIT: usize = 1055 * 1024;
     let tmp = tempfile::tempdir().unwrap();
-    write_pressure_file(tmp.path(), ROWS, GROUPS);
+    // One DataFusion batch per row group, so the small-row-group fixture does
+    // not over-allocate decoder buffers (which would exceed any small pool).
+    write_pressure_file_with_row_groups(tmp.path(), ROWS, GROUPS, 8192);
     let segment = local_segment_with_rows(tmp.path(), None, ROWS);
     let baseline_pool = Arc::new(SharedCacheMemoryPool::new(LIMIT));
     let baseline_cache =
@@ -377,8 +453,8 @@ async fn near_full_warm_projection_yields_memory_to_real_grouped_sql() {
     drop(warm);
     assert_eq!(cache.stats().entries, 2);
     assert!(
-        pool.reserved() > LIMIT * 9 / 10,
-        "warm projection must occupy nearly all the managed budget"
+        pool.reserved() > LIMIT * 8 / 10,
+        "warm projection must occupy most of the managed budget"
     );
     let before = cache.stats();
     assert_eq!(
@@ -402,7 +478,7 @@ async fn near_full_warm_projection_yields_memory_to_real_grouped_sql() {
     );
     assert!(
         pool.peak_reserved_bytes() <= LIMIT,
-        "managed cache and operator reservations must fit the shared budget together"
+        "managed cache, decoder read-ahead and operator reservations fit the shared budget"
     );
 
     let refill_before = cache.stats();
@@ -460,7 +536,9 @@ fn sum_request() -> AggregationRequest {
 #[tokio::test]
 async fn oversized_local_legacy_sum_streams_with_cache_enabled() {
     const ROWS: usize = 7 * 8192;
-    const LIMIT: usize = 64 * 1024;
+    // The pool fits one row group of the file but not the decoded columns, so
+    // retention is refused and the scan streams within the pool.
+    const LIMIT: usize = 1024 * 1024;
     let tmp = tempfile::tempdir().unwrap();
     write_pressure_file(tmp.path(), ROWS, 2048);
     let request = sum_request();
@@ -1283,8 +1361,11 @@ async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_
 /// FLA-202 fixtures: `FILES` segments of two `Int64` columns (about 512 KiB
 /// decoded per file) under `root`, one directory each.
 const FLA202_ROWS: usize = 4 * 8192;
-/// Fits three files and a little more, not four.
-const FLA202_LIMIT: usize = 1700 * 1024;
+/// Fits three files plus the deepest fill's decoder read-ahead, not four.
+const FLA202_LIMIT: usize = 2100 * 1024;
+/// Fits two files and a decoder fetch, and clearly not a third, so the subset
+/// does not depend on how busy the decoders are when a fill is admitted.
+const FLA202_SMALL_LIMIT: usize = 1800 * 1024;
 const FLA202_SUM: &str = "SELECT SUM(id), SUM(value) FROM events";
 
 fn fla202_segments(root: &Path, files: usize) -> Vec<Arc<ParquetSegment>> {
@@ -1399,13 +1480,13 @@ async fn scan_larger_than_cache_keeps_a_stable_subset(budget: usize, pool_limit:
 
 #[tokio::test]
 async fn scan_larger_than_cache_retains_a_stable_subset_instead_of_churning() {
-    scan_larger_than_cache_keeps_a_stable_subset(FLA202_LIMIT, FLA202_LIMIT).await;
+    scan_larger_than_cache_keeps_a_stable_subset(FLA202_SMALL_LIMIT, FLA202_SMALL_LIMIT).await;
 }
 
 #[tokio::test]
 async fn scan_larger_than_a_cache_budget_below_the_pool_limit_never_decodes_then_drops() {
     // The retention budget is the binding limit; the pool has plenty of room.
-    scan_larger_than_cache_keeps_a_stable_subset(FLA202_LIMIT, FLA202_LIMIT * 4).await;
+    scan_larger_than_cache_keeps_a_stable_subset(FLA202_SMALL_LIMIT, FLA202_SMALL_LIMIT * 4).await;
 }
 
 /// FLA-202: the stable subset must not freeze the cache. When the working set

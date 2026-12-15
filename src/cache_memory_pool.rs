@@ -23,6 +23,108 @@ use crate::column_cache::DecodedColumnCache;
 
 /// Consumer name of the reservations that hold decoded column buffers.
 const CACHE_FILL_CONSUMER: &str = "decoded-column-buffers";
+/// Consumer name of the Parquet decoder's in-flight fetch reservation.
+const PARQUET_DECODE_CONSUMER: &str = "parquet-decode-buffers";
+
+/// A Parquet decoder fetch that the shared pool refused. Distinct from a cache
+/// fill's admission denial: a decoder refusal fails the query, it never
+/// re-streams a file uncached.
+#[derive(Debug)]
+pub(crate) struct DecoderRefusal {
+    bytes: usize,
+    limit: Option<usize>,
+    reserved: usize,
+}
+
+impl fmt::Display for DecoderRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.limit {
+            Some(limit) => write!(
+                formatter,
+                "Parquet decoder fetch refused: {} bytes requested, shared memory limit {} bytes (--memory-limit), {} reserved",
+                self.bytes, limit, self.reserved
+            ),
+            None => write!(
+                formatter,
+                "Parquet decoder fetch refused: {} bytes requested, no finite shared memory limit (--memory-limit), {} reserved",
+                self.bytes, self.reserved
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DecoderRefusal {}
+
+/// One scan stream's reservation for what its Parquet decoder holds from
+/// storage. It is registered once and resized between fetches, so the room is
+/// never released to other consumers and asked for again; dropping it frees it.
+#[derive(Debug)]
+pub(crate) struct DecodeReservation {
+    reservation: MemoryReservation,
+    limit: Option<usize>,
+    pool: Arc<dyn MemoryPool>,
+}
+
+impl DecodeReservation {
+    pub(crate) fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        let limit = match pool.memory_limit() {
+            MemoryLimit::Finite(limit) if limit != usize::MAX => Some(limit),
+            _ => None,
+        };
+        Self {
+            reservation: MemoryConsumer::new(PARQUET_DECODE_CONSUMER).register(pool),
+            limit,
+            pool: Arc::clone(pool),
+        }
+    }
+
+    /// Make the reservation exactly `bytes`, growing from the shared pool
+    /// (reclaiming idle cached columns when needed) or returning the
+    /// difference. A size larger than the whole limit is refused before any
+    /// reclaim, so a request that can never fit does not evict a warm cache.
+    /// A refused growth leaves the reservation as it was.
+    ///
+    /// # Errors
+    /// Returns a [`DecoderRefusal`] naming the bytes wanted, the pool limit and
+    /// the bytes currently reserved.
+    pub(crate) fn try_resize(&self, bytes: usize) -> Result<(), DecoderRefusal> {
+        let refusal = |pool: &Arc<dyn MemoryPool>, limit| DecoderRefusal {
+            bytes,
+            limit,
+            reserved: pool.reserved(),
+        };
+        if self.limit.is_some_and(|limit| bytes > limit) {
+            return Err(refusal(&self.pool, self.limit));
+        }
+        self.reservation
+            .try_resize(bytes)
+            .map_err(|_| refusal(&self.pool, self.limit))
+    }
+}
+
+/// A decoder refusal as a root resources-exhausted error; any other error as is.
+pub(crate) fn surface_decoder_refusal(error: DataFusionError) -> DataFusionError {
+    decoder_refusal_message(&error).map_or(error, DataFusionError::ResourcesExhausted)
+}
+
+/// The message of a [`DecoderRefusal`], or of a resources-exhausted error that
+/// already carries one, found anywhere in an error's source chain, so a scan
+/// can surface it as a root resources-exhausted error.
+pub(crate) fn decoder_refusal_message(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(refusal) = current.downcast_ref::<DecoderRefusal>() {
+            return Some(refusal.to_string());
+        }
+        if let Some(DataFusionError::ResourcesExhausted(message)) =
+            current.downcast_ref::<DataFusionError>()
+        {
+            return Some(message.clone());
+        }
+        source = current.source();
+    }
+    None
+}
 
 /// Retains spill fairness and consumer diagnostics while enforcing the total
 /// across both spillable query reservations and unspillable decoded buffers.
@@ -52,6 +154,12 @@ impl SharedCacheMemoryPool {
     #[must_use]
     pub const fn limit_bytes(&self) -> usize {
         self.limit
+    }
+
+    /// The consumers holding memory, as the pool reports them in its errors.
+    #[cfg(test)]
+    pub(crate) fn consumers_report(&self) -> String {
+        self.inner.report_top(32)
     }
 
     /// Memory the pool can still grant without reclaiming anything.
@@ -284,7 +392,7 @@ impl MemoryPool for SharedCacheMemoryPool {
                     let reserved = *total;
                     drop(total);
                     Err(DataFusionError::ResourcesExhausted(format!(
-                        "shared memory budget {} bytes: {} reserved, {} requested",
+                        "shared memory budget (--memory-limit) {} bytes: {} reserved, {} requested",
                         self.limit, reserved, additional
                     )))
                 } else {
@@ -379,11 +487,7 @@ struct CacheAdmissionDenied(DataFusionError);
 
 impl fmt::Display for CacheAdmissionDenied {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "decoded column cache admission denied: {}",
-            self.0
-        )
+        write!(formatter, "shared memory admission denied: {}", self.0)
     }
 }
 
@@ -475,6 +579,100 @@ mod tests {
         drop(batch);
         assert_eq!(pool.reserved(), 0);
     }
+
+    #[test]
+    fn a_decoder_fetch_reserves_once_and_releases_on_drop() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1 << 20));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let decode = DecodeReservation::new(&pool_trait);
+        decode.try_resize(5120).unwrap();
+        assert_eq!(pool.reserved(), 5120, "a fetch reserves its bytes");
+        decode.try_resize(1000).unwrap();
+        assert_eq!(
+            pool.reserved(),
+            1000,
+            "a smaller next fetch gives the rest back"
+        );
+        drop(decode);
+        assert_eq!(pool.reserved(), 0, "the end of the scan releases it");
+    }
+
+    #[test]
+    fn a_decoder_fetch_larger_than_the_limit_is_refused_without_charging() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let error = DecodeReservation::new(&pool_trait)
+            .try_resize(2048)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("2048 bytes requested, shared memory limit 1024 bytes (--memory-limit)"),
+            "the refusal names the bytes and the limit: {error}"
+        );
+        assert_eq!(pool.reserved(), 0, "a refused fetch charges nothing");
+        assert_eq!(
+            pool.peak_reserved_bytes(),
+            0,
+            "a refused fetch never raises the peak"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fetch_bigger_than_the_limit_keeps_the_warm_cache_but_one_that_fits_reclaims_it() {
+        use std::collections::HashMap;
+
+        let limit = 1 << 20;
+        let pool = Arc::new(SharedCacheMemoryPool::new(limit));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let cache =
+            DecodedColumnCache::with_memory_pool(limit, Arc::clone(&pool), NonZeroUsize::MIN);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..100))],
+        )
+        .unwrap();
+        cache
+            .get_or_load(
+                "warm",
+                Arc::clone(&schema),
+                &[0],
+                &HashMap::from([(0, 800)]),
+                |_| async move { Ok(vec![batch]) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.stats().entries, 1);
+
+        // Nothing can make room for more than the whole limit, so the warm
+        // entry must survive the refusal.
+        let decode = DecodeReservation::new(&pool_trait);
+        assert!(decode.try_resize(limit + 1).is_err());
+        assert_eq!(cache.stats().entries, 1, "a hopeless fetch evicts nothing");
+        assert_eq!(cache.stats().evictions, 0);
+
+        // A fetch that fits only once the idle entry is gone reclaims it.
+        decode.try_resize(limit).unwrap();
+        assert_eq!(cache.stats().entries, 0, "idle cached columns make room");
+        assert_eq!(pool.reserved(), limit);
+        drop(decode);
+    }
+
+    #[test]
+    fn a_decoder_refusal_is_found_through_the_parquet_error_chain() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024));
+        let pool_trait: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let refusal = DecodeReservation::new(&pool_trait)
+            .try_resize(2048)
+            .unwrap_err();
+        let error =
+            DataFusionError::from(parquet::errors::ParquetError::External(Box::new(refusal)));
+        let message = decoder_refusal_message(&error).expect("refusal is in the chain");
+        assert!(message.contains("2048 bytes requested"));
+        assert!(decoder_refusal_message(&DataFusionError::Execution("x".into())).is_none());
+    }
+
     #[test]
     fn dictionary_keys_and_values_are_zero_copy_and_accounted() {
         use datafusion::arrow::array::{DictionaryArray, Int8Array};

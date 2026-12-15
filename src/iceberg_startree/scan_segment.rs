@@ -350,12 +350,17 @@ impl ExecutionPlan for IcebergScanExec {
         // Iceberg's reader loads equality-delete keys independently of the
         // output projection, then applies deletes before returning batches.
         let stream = futures::stream::once(async move {
-            let stream = scan
-                .to_arrow_with_hooks(hooks)
-                .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let stream = scan.to_arrow_with_hooks(hooks).await.map_err(|error| {
+                crate::cache_memory_pool::surface_decoder_refusal(DataFusionError::External(
+                    Box::new(error),
+                ))
+            })?;
             Ok::<_, DataFusionError>(stream.map(move |batch| {
-                let batch = batch.map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let batch = batch.map_err(|error| {
+                    crate::cache_memory_pool::surface_decoder_refusal(DataFusionError::External(
+                        Box::new(error),
+                    ))
+                })?;
                 if batch.num_columns() == 0 {
                     return Ok(batch);
                 }

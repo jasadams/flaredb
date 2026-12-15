@@ -104,7 +104,9 @@ impl BasicDeleteFileLoader {
         let record_batch_stream =
             ParquetRecordBatchStreamBuilder::new_with_metadata(parquet_file_reader, arrow_metadata)
                 .build()?
-                .map_err(|e| Error::new(ErrorKind::Unexpected, format!("{e}")));
+                // Keep the Parquet error as the source so a caller can still find
+                // what it was (a memory-pool refusal, for one).
+                .map_err(|e| Error::new(ErrorKind::Unexpected, format!("{e}")).with_source(e));
 
         Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
     }
