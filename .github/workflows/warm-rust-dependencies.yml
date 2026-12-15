@@ -40,17 +40,17 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git log -1 --format='%H %s'
 
-      - name: Install supported Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: rustfmt, clippy
+      - name: Install the Rust toolchain pinned in rust-toolchain.toml
+        # The version lives only in rust-toolchain.toml, so CI and local builds
+        # cannot drift. Review compiler/lint upgrades explicitly there.
+        run: rustup toolchain install
 
       - name: Cache Cargo dependencies
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
           # Keep identical to PR validation, including native/config invalidation.
-          shared-key: rust-default-v1-${{ hashFiles('.cargo/**', 'vendor/**', 'scripts/dev-build') }}
+          shared-key: rust-default-v1-${{ hashFiles('.cargo/**', 'vendor/**', 'scripts/dev-build', 'rust-toolchain.toml') }}
 
       # This job only seeds dependency artifacts; it never supplies PR validation.
       # rust-cache drops workspace outputs before saving, so source-only pushes
