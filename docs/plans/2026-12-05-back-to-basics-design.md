@@ -1320,7 +1320,11 @@ These are flagged, not resolved here.
    | 10M | fjall, whole map | 3.36 GB (2.35 + 1.01) | 5.19 us / 200k rows/s | 5.83 us / 170k rows/s | 6.03 us / 162k rows/s |
    | 10M | fjall, 10% budget | 337 MB (169 + 168) | 4.55 us / 220k rows/s | 19.0 us / 51k rows/s | 7.20 us / 119k rows/s |
    | 10M | fjall, **fixed 34.6 MB** (the 1M-derived tenth) | 34.6 MB (17.8 + 16.8) | **100 us** / 7.7k rows/s | **223 us** / 4.4k rows/s | **116 us** / 7.6k rows/s |
-   | 100M | every arm | — | **100M: pending** | **100M: pending** | **100M: pending** |
+   | 100M | fjall, 10% budget | 3.36 GB (1.68 + 1.68) | 6.38 us / 153k rows/s | 10.9 us / 68k rows/s | 10.9 us / 91k rows/s |
+   | 100M | today's `HashMap`, fjall whole map | not run (about 17 GB and 29 GB of RAM on a shared 32 GiB machine) | — | — | — |
+
+   The 100M insert median is over 100 batches of 1M rows; its two update workloads are 5M
+   rows each (5 batches). Load average 3.8–5.4 throughout, no swapping.
 
    Run-to-run variance is large for the spilled arm: the same 10M tenth configuration
    measured 9.07 us update-uniform in an earlier sweep and 19.0 us in this one (the split
@@ -1359,7 +1363,12 @@ These are flagged, not resolved here.
    | 1M | sorted bulk ingest of real `(key, value)` pairs | 0.19 s (0.009 prepare + 0.035 sort + 0.147 ingest) | 6.8M rows/s ingest | +60 MB | 17.31 B/key |
    | 10M | row-by-row `insert` | 35.6 s | 281k rows/s | +582 MB | 25.33 B/key |
    | 10M | sorted bulk ingest of real pairs | 1.74 s (0.088 prepare + 0.458 sort + 1.194 ingest) | 8.4M rows/s ingest | +566 MB | 19.37 B/key |
-   | 100M | both | **100M: pending** | | | |
+   | 100M | row-by-row `insert` (67 tables, 14 in L0 after insert) | 492 s | 203k rows/s | +4.27 GB | 26.33 B/key |
+   | 100M | sorted bulk ingest of real pairs | 17.8 s (0.91 prepare + 5.02 sort + 11.86 ingest) | 8.4M rows/s ingest | +5.49 GB | 20.22 B/key |
+
+   At 100M, bulk is 28× faster than row by row; the budget used is the 3.36 GB tenth for both,
+   and the bulk RSS (+5.49 GB, of which 4.80 GB is the pair vector at 48 B/pair) is *more*
+   than the 3.36 GB budget, so a bulk rebuild is not bounded by `--upsert-key-memory`.
 
    Bulk ingest is about 14–20× faster than row by row. It needs the **real pairs in memory**,
    because the value belongs to the key: 48 B/pair (`(u64, [u8; 40])`), so 48 MB at 1M,
@@ -1384,6 +1393,7 @@ These are flagged, not resolved here.
    | fixed 34.6 MB | 34.6 MB | 164 MB | 4.7× | 16.7 MB | 147 MB |
    | 64 MiB (earlier run) | 67 MB | 182 MB | 2.7× | 46 MB | 136 MB |
    | 10% of whole map | 337 MB | 786 MB | 2.3× | 168–213 MB | 573–618 MB |
+   | 100M keys, 10% of whole map | 3.36 GB | 6.42 GB | 1.9× | 1.68 GB (cache) | 4.74 GB |
    | whole map | 3.36 GB | 2.92 GB | 0.87× (inside) | 2.24 GB | not outside |
 
    At 1M keys the 34.6 MB budget grew 99 MB (2.9×). The memory arm costs 205 B/key at 1M, the
@@ -1434,10 +1444,25 @@ These are flagged, not resolved here.
    Adding the bounded items gives ~15–30 MB (pinned) + ~0.3× memtable budget + ~100 MB
    (workspace) — about 200 MB at the 10% budget at 10M, against the 573–618 MB observed.
    **So roughly 350–400 MB remains unattributed**, and I am not claiming it is any one of the
-   above. The next experiment, which needs a quiet machine and is cheap at 10M, is to run the
-   10% arm two more times: with index/filter pinning disabled and with `worker_threads` at 1
-   (the third idea, `max_write_buffer_size`, is a no-op in this fjall version); and to read RSS after the
-   compaction checkpoint. It is queued with the 100M window.
+   above. **Experiment (2026-12-21, 10M keys, 337 MB tenth budget, load 4–6):** against the
+   default settings (786 MB RSS growth, 449 MB outside fjall's accounting, insert / update-
+   uniform / update-recent 4.55 / 19.0 / 7.20 us):
+
+   | setting | RSS growth | outside accounting | insert / update-uniform / update-recent |
+   |---|---|---|---|
+   | index and filter pinning disabled | 682 MB | 345 MB | 107 / 79.2 / 105 us |
+   | `worker_threads(1)` | 785 MB | 448 MB | 4.75 / 8.35 / 6.54 us |
+
+   Pinning disabled saves about 100 MB (index and filter blocks then go through the block
+   cache; more than the 15–30 MB estimated above) but is **15–23× slower** for inserts and
+   4–15× for updates, because every lookup of a new key now reads filter blocks through the
+   cache; it is not an option. One worker thread changes neither memory nor speed, so
+   compaction workspace is not the cause either (its update-uniform 8.35 us is inside the
+   run-to-run spread seen above). Together the two settings account for ≤ 100 MB of the
+   449 MB: the remaining ~350 MB at 10M is not fjall configuration; memtable heap above its
+   accounted size and allocator retention are the likely remainder but are not measured.
+   `max_write_buffer_size` is a no-op in this version and was not run. **FLA-251 keeps the
+   default pinning and worker settings.**
 
    **Options fjall offers to keep these inside the budget.** There is no single
    "count index and filter blocks in the cache" switch, but the equivalent exists per
@@ -1454,7 +1479,7 @@ These are flagged, not resolved here.
    the empirical rule is: **reserve 2.5× the configured budget plus ~100 MB** (measured 2.3×
    at 10% of the map, 2.7× at 64 MiB, 4.7× at 34.6 MB with 10M keys). `--upsert-key-memory`
    bounds only fjall's block cache and memtables; the pinned filter and index blocks
-   are ~1.5 B/key only in L0/L1 (≤ 30 MB), so the budget does **not** need a per-key
+   are ~1.5 B/key only in L0/L1 (estimated ≤ 30 MB, measured ~100 MB at 10M), so the budget does **not** need a per-key
    allowance for filters at 100M keys, and FLA-251 should say so in the flag's help.
 
    **Memtable versus block-cache split.** At the 337 MB total, 10M keys: 25% memtable
@@ -1477,29 +1502,36 @@ These are flagged, not resolved here.
    once per ingestion batch or never; a crash loses the unflushed journal tail, which the
    Iceberg rebuild re-creates.
 
-   **100M keys: pending.** The whole-map and in-memory arms are **not run at 100M**: scaling
-   the measured per-key RSS puts them at about 29 GB and 17 GB on a shared 32 GiB machine,
-   which would swap other teams' work out. Those are estimates, not measurements; measuring
-   them needs a larger machine. The spilled arm (10% budget, 3.37 GB) and both rebuild arms
-   at 100M are to be run in a quiet window and their numbers added here.
+   **100M keys.** The 10% budget (3.36 GB) and both rebuilds ran at 100M (tables above). RSS
+   grew 6.42 GB (64 B/key, 1.9× the budget; 4.74 GB outside fjall's own accounting); the
+   multiple falls from 2.3× at 10M to 1.9× at 100M, so the "2.5× the budget" rule holds with
+   margin. Per-row CPU is 6.3 / 10.7 / 8.8 us (insert / update-uniform / update-recent), 15–25%
+   of FLA-214's 42 us. The whole-map and in-memory arms are **not run at 100M**: scaling the
+   measured per-key RSS puts them at about 29 GB and 17 GB on a shared 32 GiB machine, which
+   would swap other teams' work out. Those are estimates, not measurements; measuring them
+   needs a larger machine.
 
-   **Recommendation (draft, to be confirmed by the 100M runs): proceed with FLA-251, with
-   four changes.** (1) Make `--upsert-key-memory` a fixed configuration budget that grows
-   with the map (about 10% of the whole-map footprint, ~34 B per key, measured working at
-   10M) and reserve about 2.5× it plus ~100 MB in the container's limit, because fjall's
-   process memory runs 2.3–4.7× its configured cache and memtables (pinned index/filter
-   blocks are bounded to L0/L1, ≤ 30 MB, and are not the cause; roughly 350–400 MB at 10M
-   keys is still unattributed, see the source reading above); a budget that is only
-   a few bytes per key (3.5 B/key measured) is 12–29× slower and must be warned about.
-   (2) Open the store with `manual_journal_persist(true)` and persist once per batch (about
-   2× cheaper on inserts at both sizes). (3) Rebuild with sorted bulk ingestion (about 20×
-   faster than row by row), but budget its pair vector (48 B/pair, ~4.8 GB at 100M) or
-   stream pairs from Iceberg in key order. (4) Keep a 50/50 split; the sweep does not
-   separate the shares reliably. With those changes fjall costs 5–7 us of CPU per row for
-   whole-map-sized budgets and about 5–20 us at the 10% budget, 12–50% of FLA-214's ingest
-   CPU per row, 19–25 B/key of tables and one 64 MiB journal per process, against 0.1–0.4 us
-   and 170–205 B/key in memory for today's map. Nothing measured argues against fjall; the
-   100M runs decide whether the 10% budget still holds at 10× the keys.
+   **Recommendation: proceed with FLA-251, with four changes.** (1) Make
+   `--upsert-key-memory` a fixed configuration budget that grows with the map (about 10% of
+   the whole-map footprint, ~34 B per key; measured working at 10M and 100M) and reserve
+   about 2.5× it plus ~100 MB in the container's limit: fjall's process memory ran 1.9× its
+   configured cache and memtables at 100M, 2.3× at 10M and 2.7–4.7× at smaller budgets. A
+   budget of only a few bytes per key (3.5 B/key measured) is 12–29× slower and must be
+   warned about. Keep fjall's default pinning (turning it off saves ~100 MB and costs
+   15–23× the speed) and default worker threads. (2) Open the store with
+   `manual_journal_persist(true)` and persist once per batch (about 2× cheaper on inserts at
+   both sizes; the 10M figure was measured under load). (3) Rebuild with sorted bulk ingestion
+   (14–28× faster than row by row: 17.8 s against 492 s at 100M), but it needs the pair
+   vector in memory (48 B/pair, 4.8 GB at 100M, 5.5 GB RSS), which is above the 3.36 GB
+   budget, so either stream the pairs from Iceberg already sorted by hash or accept
+   row-by-row rebuild (203k rows/s, +4.3 GB RSS) where memory is tight. (4) Keep a 50/50
+   split; the sweep does not separate the shares reliably. With those changes fjall costs
+   5–7 us per row for whole-map-sized budgets and 6–11 us at the 10% budget at 100M, 15–25% of
+   FLA-214's ingest CPU per row, 20–26 B/key of tables and one 64 MiB journal per process,
+   against 0.1–0.4 us and 170–205 B/key in memory for today's map. Nothing measured argues
+   against fjall. Not measured: whole-map and in-memory arms at 100M (they need a larger
+   machine), and the ~350 MB (10M) to ~3 GB (100M) of RSS that no source reading or setting
+   attributes (allocator retention is the likely candidate).
 
 5. **Server crate granularity. Decided 2026-12-12 (Jason): keep the crate count low until
    there is a reason.** Three crates as above: `flaredb-engine`, `flaredb-kafka` and one
