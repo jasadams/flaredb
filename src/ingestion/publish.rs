@@ -82,6 +82,38 @@ impl std::fmt::Debug for SealedPublication<'_> {
 }
 
 impl SealedPublication<'_> {
+    /// Take the keys of the rows that stopped being valid since the capture out
+    /// of the staged set. Returns their positions in the sealed file.
+    ///
+    /// The cost is the rows invalidated during the seal, not the segment's size.
+    fn drop_rows_lost_since_capture(
+        &self,
+        mgr: &PartitionUpsertManager,
+        staged: &mut crate::upsert::manager::StagedSegment,
+        flushed_row_count: usize,
+    ) -> Result<Option<roaring::RoaringBitmap>> {
+        let Some((lost, captured_rows)) = self.segment.validity_change_since_capture()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            usize::try_from(captured_rows).is_ok_and(|rows| rows == flushed_row_count),
+            "the committed segment has {flushed_row_count} rows but the capture of the mutable \
+             segment had {captured_rows}: the committed file is from an earlier capture"
+        );
+        if lost.is_empty() {
+            return Ok(None);
+        }
+        let mut hashes = Vec::new();
+        for doc_id in &lost {
+            let batch = self
+                .segment
+                .read_row_ignoring_validity(doc_id)?
+                .context("a row invalidated since the capture is missing from the segment")?;
+            hashes.push(mgr.hash_primary_key(&batch, 0)?);
+        }
+        Ok(Some(staged.exclude_keys(&hashes)))
+    }
+
     /// Read the sealed segment's key columns back from the committed Iceberg
     /// generation, for an upsert table (`None` for an append-only one). Storage
     /// I/O: call it before [`Self::publish`]; no publication lock is held.
@@ -155,14 +187,6 @@ impl SealedPublication<'_> {
         // the last fallible catalog step; the rotation note after the staging
         // block describes what happens if the provider's snapshot rebuild fails
         // afterwards.
-        // Rows of the captured file that another partition's newer row of the
-        // same key invalidated while the seal was committing: they are born
-        // invalid and the key stays pointed at the newer row.
-        let lost_since_capture = if publication_manager.is_some() {
-            self.segment.rows_invalidated_since_capture()?
-        } else {
-            None
-        };
         let mut initial_bitmap = if publication_manager.is_some() {
             prepare_initial_validity(
                 self.catalog,
@@ -174,19 +198,6 @@ impl SealedPublication<'_> {
         } else {
             None
         };
-        let staged_rows = lost_since_capture
-            .as_ref()
-            .map(|lost| -> Result<roaring::RoaringBitmap> {
-                let mut valid = roaring::RoaringBitmap::new();
-                valid
-                    .insert_range(0..u32::try_from(flushed_row_count).context("sealed row count")?);
-                valid -= lost;
-                Ok(valid)
-            })
-            .transpose()?;
-        if let (Some(initial), Some(valid)) = (initial_bitmap.as_mut(), staged_rows.as_ref()) {
-            *initial = valid.clone();
-        }
         // Stage the key-index entries without changing the live index. Every
         // fallible index step happens here, before catalog membership.
         let staged_index = if let Some(ref mgr) = publication_manager {
@@ -203,13 +214,22 @@ impl SealedPublication<'_> {
                 drop(cat);
                 resolved
             };
-            let staged = mgr
+            let mut staged = mgr
                 .stage_segment_index(
                     &new_segment_id,
                     key_batches.context("prepared PK storage input missing")?,
-                    staged_rows.as_ref(),
+                    None,
                 )
                 .context("failed to prepare sealed PK index")?;
+            // Rows another partition's newer row of the same key invalidated while
+            // the seal was committing are in the file but are born invalid, and
+            // their keys stay with the newer row.
+            if let Some(born_invalid) =
+                self.drop_rows_lost_since_capture(mgr, &mut staged, flushed_row_count)?
+                && let Some(initial) = initial_bitmap.as_mut()
+            {
+                *initial -= born_invalid;
+            }
             Some((staged, pk_max_entries))
         } else {
             None

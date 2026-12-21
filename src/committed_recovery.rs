@@ -362,6 +362,9 @@ async fn install_upsert_state(
     committed: Option<&CommittedSnapshot>,
     files: &[CommittedDataFile],
 ) -> Result<()> {
+    // A table that is already registered (a refused DROP rebuilding it) gives its
+    // keyspace and memtable memory back first, so the rebuild does not hold two.
+    targets.pk_index_registry.release_table(table)?;
     let (manager, validity) = match committed {
         Some(view) => {
             let state = view

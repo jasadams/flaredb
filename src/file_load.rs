@@ -515,8 +515,10 @@ fn publish_loaded_upsert(
             match &prior {
                 None => added += 1,
                 Some(previous @ StoredLocation::Mutable { .. }) => {
-                    let location = manager.resolve(previous.clone())?;
-                    if let SegmentRef::Mutable(mutable) = &location.segment_ref {
+                    // A retired segment's row is gone: nothing to invalidate.
+                    if let Some(location) = manager.resolve(previous.clone())
+                        && let SegmentRef::Mutable(mutable) = &location.segment_ref
+                    {
                         crate::upsert::manager::push_hot_invalidation(
                             &mut hot,
                             mutable,

@@ -6,6 +6,7 @@ use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
@@ -260,6 +261,12 @@ pub async fn handle_stop(
         .active_ingestions
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
+    // The unsealed rows a stop discards: the key index forgets their segments.
+    let discarded: Vec<Arc<MutableSegment>> = active
+        .mutable_segments
+        .read()
+        .map_err(|e| anyhow::anyhow!("mutable segment list poisoned: {e}"))?
+        .clone();
 
     if let Err(stop_error) = active.stop().await {
         // A failed stop still finishes the stop: the rows past the committed
@@ -269,7 +276,8 @@ pub async fn handle_stop(
         // clearing fails; the release still runs because the dropped source
         // would release anyway, and the error names both failures. The table
         // can be ingested again.
-        let cleared = clear_stopped_table(table_name, repl_state);
+        let cleared = clear_stopped_table(table_name, repl_state)
+            .and_then(|()| forget_discarded(table_name, repl_state, &discarded));
         active.source.release_memory();
         return Err(match cleared {
             Ok(()) => stop_error,
@@ -298,6 +306,7 @@ pub async fn handle_stop(
     {
         provider.clear_mutable(table_name)?;
     }
+    forget_discarded(table_name, repl_state, &discarded)?;
 
     repl_state
         .iceberg_sink
@@ -318,6 +327,25 @@ pub async fn handle_stop(
 
     println!("Ingestion stopped for '{table_name}'");
 
+    Ok(())
+}
+
+/// Tell an upsert table's key index that its unsealed mutable segments are gone,
+/// so their buffers are released; entries still naming them are stale.
+fn forget_discarded(
+    table_name: &str,
+    repl_state: &ReplState,
+    discarded: &[Arc<MutableSegment>],
+) -> Result<()> {
+    let Some(manager) = repl_state.pk_index_registry.get(table_name)? else {
+        return Ok(());
+    };
+    let mut manager = manager
+        .lock()
+        .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?;
+    for segment in discarded {
+        manager.forget_mutable(segment);
+    }
     Ok(())
 }
 

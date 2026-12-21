@@ -44,6 +44,17 @@ pub struct StagedSegment {
     winners: HashMap<u64, u32>,
 }
 
+impl StagedSegment {
+    /// Drop keys whose newest row is not in this file; returns the file positions
+    /// of their rows here, which are born invalid.
+    pub fn exclude_keys(&mut self, hashes: &[u64]) -> RoaringBitmap {
+        hashes
+            .iter()
+            .filter_map(|hash| self.winners.remove(hash))
+            .collect()
+    }
+}
+
 /// Per-table primary key index for upsert deduplication.
 ///
 /// Maps each hashed primary key to its current location across all segments
@@ -149,9 +160,10 @@ impl PartitionUpsertManager {
         id
     }
 
-    /// Stop tracking a sealed mutable segment. Every entry that named it has
-    /// been overwritten by the sealed segment's entries.
-    pub(crate) fn forget_mutable(&mut self, segment: &Arc<MutableSegment>) {
+    /// Stop tracking a mutable segment that is sealed (every entry that named it
+    /// was overwritten by the sealed segment's entries) or discarded by a stop
+    /// (the entries that still name it are stale, see [`Self::resolve`]).
+    pub fn forget_mutable(&mut self, segment: &Arc<MutableSegment>) {
         self.mutables
             .retain(|(_, candidate)| !Arc::ptr_eq(candidate, segment));
     }
@@ -171,13 +183,12 @@ impl PartitionUpsertManager {
         }
     }
 
-    /// A stored location as a record location.
-    ///
-    /// # Errors
-    /// The location names a mutable segment the manager does not track.
-    pub(crate) fn resolve(&self, stored: StoredLocation) -> Result<RecordLocation> {
+    /// A stored location as a record location. `None` for a location in a
+    /// mutable segment that was retired (a stop discarded its rows): the row no
+    /// longer exists, so the entry is stale and the key is replaced like any other.
+    pub(crate) fn resolve(&self, stored: StoredLocation) -> Option<RecordLocation> {
         match stored {
-            StoredLocation::Immutable { segment_id, doc_id } => Ok(RecordLocation {
+            StoredLocation::Immutable { segment_id, doc_id } => Some(RecordLocation {
                 segment_ref: SegmentRef::Immutable { segment_id },
                 doc_id,
             }),
@@ -188,8 +199,7 @@ impl PartitionUpsertManager {
                 .map(|(_, mutable)| RecordLocation {
                     segment_ref: SegmentRef::Mutable(Arc::clone(mutable)),
                     doc_id,
-                })
-                .ok_or_else(|| anyhow!("key index names unknown mutable segment {segment}")),
+                }),
         }
     }
 
@@ -264,7 +274,7 @@ impl PartitionUpsertManager {
         let previous = self.lookup_stored(pk_hash)?;
         let stored = self.stored(&segment_ref, doc_id);
         self.write_stored([(pk_hash, stored)], u64::from(previous.is_none()))?;
-        previous.map(|previous| self.resolve(previous)).transpose()
+        Ok(previous.and_then(|previous| self.resolve(previous)))
     }
 
     /// Hash the primary key columns for a specific row in a batch.
@@ -376,12 +386,15 @@ impl PartitionUpsertManager {
         let mut removed = 0_usize;
         let mut pending: Vec<[u8; 8]> = Vec::new();
         let store = Arc::clone(&self.store);
-        let flush = |pending: &mut Vec<[u8; 8]>| -> Result<()> {
+        let entries = &mut self.entries;
+        let mut flush = |pending: &mut Vec<[u8; 8]>| -> Result<()> {
             let mut batch = store.batch();
+            let count = pending.len() as u64;
             for key in pending.drain(..) {
                 batch.remove(&keyspace, key);
             }
             batch.commit().context("evict from the upsert key index")?;
+            *entries -= count;
             Ok(())
         };
         for guard in keyspace.iter() {
@@ -398,7 +411,6 @@ impl PartitionUpsertManager {
             }
         }
         flush(&mut pending)?;
-        self.entries -= removed as u64;
         Ok(removed)
     }
 
@@ -409,9 +421,9 @@ impl PartitionUpsertManager {
     /// # Errors
     /// fjall cannot read.
     pub fn lookup(&self, pk_hash: u64) -> Result<Option<RecordLocation>> {
-        self.lookup_stored(pk_hash)?
-            .map(|stored| self.resolve(stored))
-            .transpose()
+        Ok(self
+            .lookup_stored(pk_hash)?
+            .and_then(|stored| self.resolve(stored)))
     }
 
     /// Convenience wrapper around [`hash_pk_bytes`] for callers that have a
@@ -866,9 +878,6 @@ impl<'a> Admission<'a> {
                     }
                 }
                 self.validate_prior_validity(&prior)?;
-                for stored in prior.values().flatten() {
-                    mgr.resolve(stored.clone())?;
-                }
                 mgr.mutable_id(self.segment);
                 Ok::<_, anyhow::Error>((hashes, prior))
             })
@@ -957,14 +966,14 @@ impl<'a> Admission<'a> {
                     invalidations.entry(sealed).or_default().insert(doc_id);
                 }
                 Some(stored @ StoredLocation::Mutable { .. }) => {
-                    let RecordLocation {
+                    // A retired segment's row is gone: nothing to invalidate.
+                    if let Some(RecordLocation {
                         segment_ref: SegmentRef::Mutable(old),
                         doc_id,
-                    } = mgr.resolve(stored)?
-                    else {
-                        bail!("a mutable stored location resolved to a sealed one");
-                    };
-                    push_hot_invalidation(&mut hot_invalidations, &old, doc_id);
+                    }) = mgr.resolve(stored)
+                    {
+                        push_hot_invalidation(&mut hot_invalidations, &old, doc_id);
+                    }
                 }
                 None => {}
             }

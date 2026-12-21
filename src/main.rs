@@ -188,6 +188,7 @@ async fn main() -> Result<()> {
             object_store_config: object_store_config.clone(),
             iceberg_sink: Arc::clone(&iceberg_sink),
             upsert_key_store: Arc::clone(&upsert_key_store),
+            memory_pool: Arc::clone(&memory_pool) as Arc<dyn MemoryPool>,
         },
         crate::repl::IndexCaches {
             // Zero budget: the SegmentTable native-scan path threaded through
@@ -888,6 +889,9 @@ mod tests {
         )
         .await
         .expect("open the default file-catalog sink");
+        let key_store = rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(16 << 20)
+            .expect("open a temporary upsert key store");
+        let memory_pool = Arc::clone(key_store.pool());
         let mut state = ReplState::new(
             catalog,
             &data_dir_buf,
@@ -897,10 +901,8 @@ mod tests {
             crate::repl::StorageWiring {
                 object_store_config: None, // no S3 config in tests
                 iceberg_sink: Arc::new(sink),
-                upsert_key_store: rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(
-                    16 << 20,
-                )
-                .expect("open a temporary upsert key store"),
+                upsert_key_store: key_store,
+                memory_pool,
             },
             crate::repl::IndexCaches {
                 // Zero budget mirrors OlapSchema::table — the SegmentTable path

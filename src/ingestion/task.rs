@@ -1446,7 +1446,12 @@ impl IngestionTask {
     ) {
         let ctx = &contexts[index];
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            crate::blocking::in_place(|| Self::process_record(ctx, payload, offset))
+            if ctx.upsert_manager.is_some() {
+                // An upsert table's admission reads and writes the key index.
+                crate::blocking::in_place(|| Self::process_record(ctx, payload, offset))
+            } else {
+                Self::process_record(ctx, payload, offset)
+            }
         }));
         match result {
             Ok(Ok(())) => {}
@@ -1663,9 +1668,19 @@ impl IngestionTask {
         // after the commit, publication switches the partition to a fresh
         // successor and the captured segment stays queryable for older
         // snapshots. On a flush failure the same rows remain live for the retry.
+        // For an upsert table the capture is taken under the table's writer lock, so
+        // it falls between two admissions of any partition and the validity it
+        // sees is one a batch published (never one a failed batch is about to
+        // put back).
+        let capture_writer = ctx
+            .upsert_manager
+            .as_ref()
+            .map(|_| ctx.table_provider.publication_writer())
+            .transpose()?;
         let (frozen, latest_offset) = segment
             .freeze_capture_encoded()
             .context("failed to capture mutable segment for flush")?;
+        drop(capture_writer);
 
         if frozen.is_empty() {
             // A previous attempt may have committed and published this offset

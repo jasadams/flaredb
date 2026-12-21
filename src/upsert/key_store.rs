@@ -91,7 +91,6 @@ impl UpsertKeyBudget {
     ///
     /// The cache gets what the largest filter block needs (80% of one shard must
     /// hold it), capped at half the budget; the rest is memtables.
-    ///
     #[must_use]
     pub fn new(total: usize, cpus: usize) -> Self {
         let shards = (cpus.max(1) * SHARDS_PER_CPU).next_power_of_two();
@@ -148,6 +147,8 @@ pub struct UpsertKeyStore {
     /// The budget's memtable share covers the first table; later tables reserve
     /// their own. `true` while no table holds it.
     allowance_free: Mutex<bool>,
+    /// Reservations of keyspaces whose deletion failed: they still hold memory.
+    undeleted: Mutex<Vec<MemoryReservation>>,
     next_keyspace: AtomicU64,
     /// Held for the store's life; dropping it returns the budget to the pool.
     _reservation: MemoryReservation,
@@ -256,6 +257,7 @@ impl UpsertKeyStore {
             budget,
             pool: Arc::clone(pool),
             allowance_free: Mutex::new(true),
+            undeleted: Mutex::new(Vec::new()),
             next_keyspace: AtomicU64::new(0),
             _reservation: reservation,
             _lock: lock,
@@ -299,12 +301,6 @@ impl UpsertKeyStore {
     #[must_use]
     pub const fn budget(&self) -> &UpsertKeyBudget {
         &self.budget
-    }
-
-    /// The store's directory.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 
     /// What fjall accounts for in memory right now: the write buffer (active and
@@ -413,13 +409,22 @@ impl UpsertKeyStore {
             holds_allowance,
         } = keys;
         let name = keyspace.name().to_string();
-        let result = self
-            .db
-            .delete_keyspace(keyspace)
-            .map_err(|error| anyhow!("delete the upsert keyspace '{name}': {error}"));
-        reservation.free();
-        self.return_allowance(holds_allowance);
-        result
+        match self.db.delete_keyspace(keyspace) {
+            Ok(()) => {
+                reservation.free();
+                self.return_allowance(holds_allowance);
+                Ok(())
+            }
+            Err(error) => {
+                // The keyspace and its memtables are still there: its memory
+                // stays reserved (and its allowance taken) for the store's life.
+                self.undeleted
+                    .lock()
+                    .map_err(|e| anyhow!("upsert key store lock poisoned: {e}"))?
+                    .push(reservation);
+                Err(anyhow!("delete the upsert keyspace '{name}': {error}"))
+            }
+        }
     }
 }
 
@@ -462,12 +467,6 @@ impl TableKeys {
     #[must_use]
     pub const fn keyspace(&self) -> &Keyspace {
         &self.keyspace
-    }
-
-    /// Bytes this table reserved from the pool beyond the store's budget.
-    #[must_use]
-    pub fn reserved_bytes(&self) -> usize {
-        self.reservation.size()
     }
 
     /// Whether this table's memtable memory is the budget's own share.

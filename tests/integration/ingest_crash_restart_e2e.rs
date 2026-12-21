@@ -1343,6 +1343,83 @@ mod key_store {
         assert_eq!(manager.len(), 50, "the count equals a full scan");
     }
 
+    /// A stop discards a partition's unsealed rows and the key index forgets the
+    /// segment (its buffers are released); entries that still name it are stale:
+    /// a lookup finds no live row, and the key is replaced like any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_segments_entries_are_stale_and_its_buffer_is_released() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+        rig.append_to(0, &[1], &[1], 0);
+        let segment = rig.segment_of(0);
+        let before = Arc::strong_count(&segment);
+        let hash = {
+            let mut manager = rig.manager.as_ref().unwrap().lock().unwrap();
+            let hash = manager.hash_primary_key(&batch(&[1], &[1]), 0).unwrap();
+            assert!(manager.lookup(hash).unwrap().is_some(), "a live hot row");
+            manager.forget_mutable(&segment);
+            hash
+        };
+        assert_eq!(
+            Arc::strong_count(&segment),
+            before - 1,
+            "the index no longer holds the segment"
+        );
+        let manager = rig.manager.as_ref().unwrap().lock().unwrap();
+        assert!(
+            manager.lookup(hash).unwrap().is_none(),
+            "the entry names a retired segment: stale, not an error"
+        );
+        drop(manager);
+        // The key arrives again on another partition: replaced, no error, still one key.
+        rig.append_to(1, &[1], &[2], 0);
+        let manager = rig.manager.as_ref().unwrap().lock().unwrap();
+        assert_eq!(manager.len(), 1);
+        assert!(manager.lookup(hash).unwrap().is_some());
+    }
+
+    /// A refused DROP rebuilds a table that is still registered: the old
+    /// manager's memory is given back first, so the rebuild does not need the
+    /// pool to hold two tables' memtables.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebuilding_a_registered_table_does_not_reserve_a_second_set_of_memtables() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        drop(Rig::create(&dir, Kind::Upsert).await);
+        let (_pool, store) = small_store(&dir);
+        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        rig.append(&[1, 2, 3], &[1, 2, 3], 0);
+        assert_eq!(rig.seal().await, 0);
+        drop(rig);
+        drop(store);
+
+        // The pool holds the budget and no second table's memtables.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(SMALL_BUDGET + 100_000));
+        let store = UpsertKeyStore::open(&dir.join("upsert-keys"), SMALL_BUDGET, &pool).unwrap();
+        let recovered = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        assert_eq!(store.keyspace_count(), 1);
+        let caches = RecoveryCaches::new();
+        rust_olap::committed_recovery::recover_committed_table(
+            &dir,
+            &recovered.catalog,
+            rust_olap::committed_recovery::RecoveryTargets {
+                sink: recovered.sink.as_ref(),
+                bitmap_registry: &recovered.bitmaps,
+                pk_index_registry: &recovered.pk,
+                parquet_metadata_cache: &caches.metadata,
+                star_tree_cache: &caches.star_tree,
+                inverted_cache: &caches.inverted,
+                bloom_cache: &caches.bloom,
+                range_cache: None,
+            },
+            TABLE,
+        )
+        .await
+        .expect("the rebuild of a registered table fits the pool");
+        assert_eq!(store.keyspace_count(), 1, "one keyspace after the rebuild");
+    }
+
     /// An admission that fails before it publishes changes nothing: no rows are
     /// left in the segment without a key entry.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
