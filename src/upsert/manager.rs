@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,8 +16,10 @@ const COLUMN_SEPARATOR: u8 = 0xFF;
 const NULL_MARKER: u8 = 0x00;
 
 /// Entries written to fjall in one write batch when a whole segment or an
-/// eviction is applied.
-const WRITE_CHUNK: usize = 50_000;
+/// eviction is applied: about a record batch, so the active memtable overshoots
+/// its size check by at most one small batch (a batch is checked for rotation only
+/// after it lands).
+const WRITE_CHUNK: usize = 1_000;
 
 /// Identifies which segment holds a record.
 #[derive(Debug, Clone)]
@@ -59,6 +61,16 @@ pub struct PartitionUpsertManager {
     next_mutable: u64,
     /// Distinct keys in the keyspace, kept exact by every write.
     entries: u64,
+}
+
+impl Drop for PartitionUpsertManager {
+    /// A manager that goes away without a DROP (a failed rebuild, a refused
+    /// start) gives its keyspace and its memtable reservation back.
+    fn drop(&mut self) {
+        if let Err(error) = self.retire() {
+            tracing::warn!("upsert key index cleanup failed: {error:#}");
+        }
+    }
 }
 
 impl PartitionUpsertManager {
@@ -316,30 +328,34 @@ impl PartitionUpsertManager {
         if self.len() <= max_entries {
             return Ok(0);
         }
-        // Pass 1: the distinct immutable segment ids (a small set).
+        // Pass 1 counts each immutable segment's keys (a small map).
         let keyspace = self.keyspace()?.clone();
-        let mut segment_ids = BTreeSet::new();
+        let mut per_segment: BTreeMap<String, usize> = BTreeMap::new();
         for guard in keyspace.iter() {
             let value = guard.value().context("scan the upsert key index")?;
             if let StoredLocation::Immutable { segment_id, .. } = StoredLocation::decode(&value)? {
-                segment_ids.insert(segment_id);
+                *per_segment.entry(segment_id).or_default() += 1;
             }
         }
-        let mut total_evicted = 0_usize;
-        for seg_id in &segment_ids {
-            if self.len() <= max_entries {
+        // The oldest segments, until the index is back under the cap.
+        let mut remaining = self.len();
+        let mut evict = BTreeSet::new();
+        for (segment_id, keys) in per_segment {
+            if remaining <= max_entries {
                 break;
             }
-            let removed = self.remove_entries_of(seg_id)?;
-            total_evicted += removed;
-            tracing::info!(
-                table = table_name,
-                segment_id = %seg_id,
-                entries_removed = removed,
-                remaining = self.len(),
-                "evicted PK index entries for old segment",
-            );
+            remaining = remaining.saturating_sub(keys);
+            evict.insert(segment_id);
         }
+        // Pass 2 removes them all in one scan.
+        let total_evicted = self.remove_entries_of(&evict)?;
+        tracing::info!(
+            table = table_name,
+            segments = evict.len(),
+            entries_removed = total_evicted,
+            remaining = self.len(),
+            "evicted PK index entries for old segments",
+        );
         if total_evicted > 0 {
             metrics::counter!(
                 "flaredb_pk_index_evictions_total",
@@ -350,8 +366,12 @@ impl PartitionUpsertManager {
         Ok(total_evicted)
     }
 
-    /// Remove every key whose location is in `segment_id`; returns how many.
-    fn remove_entries_of(&mut self, segment_id: &str) -> Result<usize> {
+    /// Remove every key whose location is in one of `segment_ids`, in one scan;
+    /// returns how many.
+    fn remove_entries_of(&mut self, segment_ids: &BTreeSet<String>) -> Result<usize> {
+        if segment_ids.is_empty() {
+            return Ok(0);
+        }
         let keyspace = self.keyspace()?.clone();
         let mut removed = 0_usize;
         let mut pending: Vec<[u8; 8]> = Vec::new();
@@ -368,7 +388,7 @@ impl PartitionUpsertManager {
             let (key, value) = guard.into_inner().context("scan the upsert key index")?;
             if matches!(
                 StoredLocation::decode(&value)?,
-                StoredLocation::Immutable { segment_id: ref id, .. } if id == segment_id
+                StoredLocation::Immutable { ref segment_id, .. } if segment_ids.contains(segment_id)
             ) {
                 pending.push(encode_key(decode_key(&key)?));
                 removed += 1;
@@ -438,7 +458,7 @@ impl PartitionUpsertManager {
         batches: &[RecordBatch],
         bitmap: Option<&RoaringBitmap>,
     ) -> Result<()> {
-        self.remove_entries_of(segment_id)?;
+        self.remove_entries_of(&BTreeSet::from([segment_id.to_owned()]))?;
         self.index_segment_batches(segment_id, batches, bitmap)
     }
 
@@ -592,7 +612,8 @@ impl PartitionUpsertManager {
 impl PartitionUpsertManager {
     /// Remove all entries pointing at a given immutable segment.
     pub(crate) fn remove_segment(&mut self, segment_id: &str) -> Result<()> {
-        self.remove_entries_of(segment_id).map(drop)
+        self.remove_entries_of(&BTreeSet::from([segment_id.to_owned()]))
+            .map(drop)
     }
 }
 
@@ -767,7 +788,7 @@ impl std::fmt::Debug for Admission<'_> {
 }
 
 /// Add one hot row to its segment's batched invalidation list.
-fn push_hot_invalidation(
+pub(crate) fn push_hot_invalidation(
     invalidations: &mut Vec<(Arc<MutableSegment>, Vec<u32>)>,
     segment: &Arc<MutableSegment>,
     doc_id: u32,
@@ -827,11 +848,13 @@ impl<'a> Admission<'a> {
                     .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))
             })
             .transpose()?;
-        // Validate PK extraction and prior validity access before publishing any
-        // append. Each distinct key is read from the key index once.
+        // Validate everything that can fail before the append is published: the
+        // keys, the prior rows' validity and that every prior location resolves.
+        // Each distinct key is read from the key index once.
         let keys = manager
-            .as_ref()
+            .as_mut()
             .map(|mgr| {
+                u32::try_from(batch.num_rows()).context("record has more than u32::MAX rows")?;
                 let hashes = (0..batch.num_rows())
                     .map(|row| mgr.hash_primary_key(batch, row))
                     .collect::<Result<Vec<_>>>()?;
@@ -843,13 +866,27 @@ impl<'a> Admission<'a> {
                     }
                 }
                 self.validate_prior_validity(&prior)?;
+                for stored in prior.values().flatten() {
+                    mgr.resolve(stored.clone())?;
+                }
+                mgr.mutable_id(self.segment);
                 Ok::<_, anyhow::Error>((hashes, prior))
             })
             .transpose()?;
         let start_row = self.segment.append_prepared(prepared)?;
         let sealed_changed =
             if let (Some(manager), Some((hashes, prior))) = (manager.as_mut(), keys) {
-                self.publish_upsert_rows(manager, hashes, prior, start_row, previous_offset)?
+                match self.publish_upsert_rows(manager, hashes, prior, start_row) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        // Whatever failed, the rows are not published: take them out
+                        // again, after the index and hot validity were put back.
+                        self.segment
+                            .rollback_append(start_row, previous_offset)
+                            .context("roll back the unpublished append")?;
+                        return Err(error);
+                    }
+                }
             } else {
                 false
             };
@@ -870,13 +907,16 @@ impl<'a> Admission<'a> {
         Ok(())
     }
 
+    /// Update the key index and the validity of the rows this record replaces.
+    ///
+    /// On an error everything this function changed is put back (hot validity and
+    /// the key index); the append is the caller's to roll back.
     fn publish_upsert_rows(
         &self,
         mgr: &mut PartitionUpsertManager,
         hashes: Vec<u64>,
         mut prior: HashMap<u64, Option<StoredLocation>>,
         start_row: u32,
-        previous_offset: i64,
     ) -> Result<bool> {
         let segment_id = mgr.mutable_id(self.segment);
         // What the key index will hold after this batch (the last row of a key
@@ -934,7 +974,7 @@ impl<'a> Admission<'a> {
         let mut applied_hot: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
         for (segment, rows) in hot_invalidations {
             if let Err(error) = segment.invalidate_rows(&rows) {
-                self.rollback_admission(&applied_hot, start_row, previous_offset)?;
+                Self::restore_hot(&applied_hot)?;
                 return Err(error.context("unpublished upsert validity rolled back"));
             }
             applied_hot.push((segment, rows));
@@ -943,7 +983,7 @@ impl<'a> Admission<'a> {
         // index write is the step that can be put back, the validity
         // generation is not.
         if let Err(error) = mgr.write_stored(writes, added) {
-            self.rollback_admission(&applied_hot, start_row, previous_offset)?;
+            Self::restore_hot(&applied_hot)?;
             return Err(error.context("unpublished upsert key index change dropped"));
         }
         // Publish the whole batch's sealed-segment invalidations as one
@@ -955,29 +995,19 @@ impl<'a> Admission<'a> {
                 &invalidations,
             )
         {
-            mgr.restore_stored(undo, added)
-                .context("restore the key index after an unpublished batch")?;
-            self.rollback_admission(&applied_hot, start_row, previous_offset)?;
+            let restored = mgr.restore_stored(undo, added);
+            Self::restore_hot(&applied_hot)?;
+            restored.context("restore the key index after an unpublished batch")?;
             return Err(error.context("unpublished upsert validity rolled back"));
         }
         Ok(!invalidations.is_empty())
     }
 
-    /// Undo an unpublished admission batch: restore the hot rows the batch
-    /// invalidated, then roll back the append.
-    ///
-    /// Sealed-segment validity needs no undo: the batch's invalidations are only
-    /// published after every row succeeded, in one generation.
-    fn rollback_admission(
-        &self,
-        applied_hot: &[(Arc<MutableSegment>, Vec<u32>)],
-        start_row: u32,
-        previous_offset: i64,
-    ) -> Result<()> {
+    /// Mark the hot rows a failed batch had invalidated valid again.
+    fn restore_hot(applied_hot: &[(Arc<MutableSegment>, Vec<u32>)]) -> Result<()> {
         for (segment, rows) in applied_hot {
             segment.mark_rows_valid(rows)?;
         }
-        self.segment.rollback_append(start_row, previous_offset)?;
         Ok(())
     }
 }

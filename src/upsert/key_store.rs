@@ -151,6 +151,8 @@ pub struct UpsertKeyStore {
     next_keyspace: AtomicU64,
     /// Held for the store's life; dropping it returns the budget to the pool.
     _reservation: MemoryReservation,
+    /// The store directory's process lock, released after the database closes.
+    _lock: std::fs::File,
     /// A temporary store's directory, removed after the database closes
     /// (fields drop in declaration order).
     temp: Option<tempfile::TempDir>,
@@ -196,6 +198,25 @@ impl UpsertKeyStore {
                 pool.reserved()
             )
         })?;
+        // One process owns the store directory: the lock is taken before the old
+        // store is deleted, so a second process cannot delete a live one.
+        let lock_path = dir.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create '{}'", parent.display()))?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open the lock file '{}'", lock_path.display()))?;
+        lock.try_lock().map_err(|error| {
+            anyhow!(
+                "another FlareDB process holds the upsert key store '{}' ({error})",
+                dir.display()
+            )
+        })?;
         match std::fs::remove_dir_all(dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -237,6 +258,7 @@ impl UpsertKeyStore {
             allowance_free: Mutex::new(true),
             next_keyspace: AtomicU64::new(0),
             _reservation: reservation,
+            _lock: lock,
             temp: None,
         }))
     }
@@ -283,6 +305,16 @@ impl UpsertKeyStore {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// What fjall accounts for in memory right now: the write buffer (active and
+    /// sealed memtables, by fjall's own counter) and the block cache's size.
+    #[must_use]
+    pub fn accounted_memory(&self) -> AccountedMemory {
+        AccountedMemory {
+            write_buffer: self.db.write_buffer_size(),
+            cache: self.db.cache_size(),
+        }
     }
 
     /// How many keyspaces (upsert tables) the database holds.
@@ -388,6 +420,23 @@ impl UpsertKeyStore {
         reservation.free();
         self.return_allowance(holds_allowance);
         result
+    }
+}
+
+/// What fjall counts as in use (see [`UpsertKeyStore::accounted_memory`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountedMemory {
+    /// Active plus sealed memtables, by fjall's per-entry accounting.
+    pub write_buffer: u64,
+    /// Bytes in the block cache.
+    pub cache: u64,
+}
+
+impl AccountedMemory {
+    /// The two together.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.write_buffer + self.cache
     }
 }
 

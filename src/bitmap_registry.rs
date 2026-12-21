@@ -125,6 +125,16 @@ impl ValidityRegistry {
         }
     }
 
+    /// Follow a bitmap's size change: an invalidation can shrink a bitmap or,
+    /// when removals split its run containers, grow it.
+    fn resize(&self, before: usize, after: usize) {
+        if after >= before {
+            self.grow(after - before);
+        } else {
+            self.shrink(before - after);
+        }
+    }
+
     fn shrink(&self, bytes: usize) {
         if let Some(account) = &self.account {
             account.shrink(bytes.min(account.size()));
@@ -225,9 +235,9 @@ pub fn invalidate_rows<S: std::hash::BuildHasher>(
     let table = reg
         .get_mut(table_name)
         .with_context(|| format!("no validity registered for table '{table_name}'"))?;
-    let freed = apply_invalidations(table, invalidations);
+    let (before, after) = apply_invalidations(table, invalidations);
     drop(reg);
-    registry.shrink(freed);
+    registry.resize(before, after);
     Ok(())
 }
 
@@ -308,8 +318,8 @@ pub fn publish_segment(
                 registry.shrink(bitmap_bytes(&old));
             }
         }
-        let freed = apply_invalidations(table, &invalidations);
-        registry.shrink(freed);
+        let (before, after) = apply_invalidations(table, &invalidations);
+        registry.resize(before, after);
     }
     drop(registry_guard);
     drop(catalog);
@@ -339,12 +349,14 @@ fn validate_invalidations<S: std::hash::BuildHasher>(
 /// The caller holds the registry write lock, which is what makes the batch
 /// atomic for readers, and ran [`validate_invalidations`] first. Each touched
 /// entry is copied once; the persistent map shares every untouched entry with
-/// the generations readers already hold.
+/// the generations readers already hold. Returns the touched bitmaps' counted
+/// size before and after: scattered removals split run containers, so it can
+/// grow.
 fn apply_invalidations<S: std::hash::BuildHasher>(
     table: &mut TableValidity,
     invalidations: &HashMap<String, RoaringBitmap, S>,
-) -> usize {
-    let mut freed = 0;
+) -> (usize, usize) {
+    let (mut before_total, mut after_total) = (0, 0);
     let segments = table.segments_mut();
     for (segment_id, removed) in invalidations {
         let bitmap = segments
@@ -356,9 +368,10 @@ fn apply_invalidations<S: std::hash::BuildHasher>(
         let updated = Arc::make_mut(bitmap);
         let before = bitmap_bytes(updated);
         *updated -= removed;
-        freed += before.saturating_sub(bitmap_bytes(updated));
+        before_total += before;
+        after_total += bitmap_bytes(updated);
     }
-    freed
+    (before_total, after_total)
 }
 
 /// Clone one table's current validity generation.
@@ -542,6 +555,51 @@ mod tests {
         remove_table_bitmaps(&registry, "orders").unwrap();
         assert_eq!(registry.accounted_bytes(), 0);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A sealed segment's bitmap is built with `insert_range` (run containers);
+    /// scattered invalidations split the runs and the bitmap grows. The count
+    /// follows it, and the segment's removal returns exactly what was counted,
+    /// so other segments' counts are never touched.
+    #[test]
+    fn validity_growth_from_split_runs_is_counted() {
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let registry = new_accounted_bitmap_registry(&pool);
+        let rows = 1_000_000_u32;
+        let sealed = |_: ()| {
+            let mut bitmap = RoaringBitmap::new();
+            bitmap.insert_range(0..rows);
+            bitmap
+        };
+        register_bitmap(&registry, "orders", "seg_a", sealed(())).unwrap();
+        register_bitmap(&registry, "orders", "seg_b", sealed(())).unwrap();
+        let whole = sealed(()).serialized_size();
+        assert_eq!(registry.accounted_bytes(), 2 * whole);
+
+        // 2,000 scattered removals per 65,536-row chunk of seg_a.
+        let scattered: RoaringBitmap = (0..rows).filter(|row| row % 32 == 0).collect();
+        let mut batch = HashMap::new();
+        batch.insert("seg_a".to_owned(), scattered);
+        invalidate_rows(&registry, "orders", &batch).unwrap();
+        let split = get_bitmap(&registry, "orders", "seg_a")
+            .unwrap()
+            .serialized_size();
+        assert!(split > whole, "removals split the runs: {split} > {whole}");
+        assert_eq!(
+            registry.accounted_bytes(),
+            split + whole,
+            "growth is counted"
+        );
+
+        remove_segment_bitmap(&registry, "orders", "seg_a").unwrap();
+        assert_eq!(
+            registry.accounted_bytes(),
+            whole,
+            "seg_b keeps its own count"
+        );
+        remove_table_bitmaps(&registry, "orders").unwrap();
+        assert_eq!(registry.accounted_bytes(), 0);
     }
 
     #[test]

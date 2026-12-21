@@ -223,7 +223,7 @@ impl CommittedSnapshot {
         }
 
         let started = std::time::Instant::now();
-        let mut manager =
+        let manager =
             crate::upsert::manager::PartitionUpsertManager::new(store, pk_columns.to_vec())?;
         let total_rows = usize::try_from(
             self.data_files
@@ -259,29 +259,52 @@ impl CommittedSnapshot {
                 }
             }
         }
-        rows.sort_unstable();
-        // The last row of each key wins; ascending keys are what bulk ingestion needs.
-        let mut validity: Vec<roaring::RoaringBitmap> =
-            vec![roaring::RoaringBitmap::new(); self.data_files.len()];
-        let mut winners = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            if rows.get(index + 1).is_none_or(|next| next.hash != row.hash) {
-                validity[row.segment as usize].insert(row.doc_id);
-                winners.push(*row);
+        let segment_ids: Vec<String> = self
+            .data_files
+            .iter()
+            .map(|file| file.segment_id.clone())
+            .collect();
+        // Sorting, the bulk load and the compaction are blocking work: off the
+        // async threads.
+        let (manager, validity) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut manager = manager;
+            rows.sort_unstable();
+            // The last row of each key wins: keep it, in place, so the rows
+            // vector the reservation covers is the only one. Ascending keys are
+            // what bulk ingestion needs.
+            let mut winners = 0;
+            for index in 0..rows.len() {
+                if rows
+                    .get(index + 1)
+                    .is_none_or(|next| next.hash != rows[index].hash)
+                {
+                    rows[winners] = rows[index];
+                    winners += 1;
+                }
             }
-        }
-        drop(rows);
-        manager.bulk_load(winners.iter().map(|row| {
-            (
-                row.hash,
-                StoredLocation::Immutable {
-                    segment_id: self.data_files[row.segment as usize].segment_id.clone(),
-                    doc_id: row.doc_id,
-                },
-            )
-        }))?;
-        drop(winners);
-        drop(working);
+            rows.truncate(winners);
+            let mut validity: Vec<roaring::RoaringBitmap> =
+                vec![roaring::RoaringBitmap::new(); segment_ids.len()];
+            for row in &rows {
+                validity[row.segment as usize].insert(row.doc_id);
+            }
+            manager.bulk_load(rows.iter().map(|row| {
+                (
+                    row.hash,
+                    StoredLocation::Immutable {
+                        segment_id: segment_ids[row.segment as usize].clone(),
+                        doc_id: row.doc_id,
+                    },
+                )
+            }))?;
+            drop(rows);
+            drop(working);
+            let validity: Vec<(String, roaring::RoaringBitmap)> =
+                segment_ids.into_iter().zip(validity).collect();
+            Ok((manager, validity))
+        })
+        .await
+        .context("the upsert key index rebuild task failed")??;
         tracing::info!(
             keys = manager.len(),
             rows = total_rows,
@@ -291,12 +314,6 @@ impl CommittedSnapshot {
         );
         // Every committed segment is present; absence of a winner means every
         // physical row was superseded, not all-valid.
-        let validity = self
-            .data_files
-            .iter()
-            .zip(validity)
-            .map(|(file, bitmap)| (file.segment_id.clone(), bitmap))
-            .collect();
         Ok(CommittedUpsertState { manager, validity })
     }
 }

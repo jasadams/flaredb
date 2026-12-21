@@ -171,7 +171,7 @@ impl Rig {
         let manager = (kind == Kind::Upsert).then(|| {
             recovered
                 .pk
-                .shared_manager(TABLE, &upsert_config())
+                .shared_manager(TABLE)
                 .expect("shared upsert manager")
         });
         let list = Arc::new(RwLock::new(
@@ -1086,7 +1086,7 @@ mod key_store {
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
         let mut offset = 0;
         let mut peak = 0;
-        let mut admit =
+        let admit =
             |rig: &Rig, ids: Vec<i64>, value: i64, offset: &mut i64, peak: &mut usize| {
                 for chunk in ids.chunks(CHUNK as usize) {
                     let values: Vec<i64> = chunk.iter().map(|id| id * 10 + value).collect();
@@ -1270,6 +1270,84 @@ mod key_store {
                 && message.contains("--memory-limit"),
             "{message}"
         );
+        // The failed table gave its keyspace and its share of the budget back, so
+        // an unrelated table still gets them.
+        assert_eq!(store.keyspace_count(), 0, "the failed rebuild left no keyspace");
+        assert!(
+            store.open_table().expect("another table").holds_allowance(),
+            "the failed table did not keep the budget's memtable share"
+        );
+    }
+
+    /// A key that arrives on two partitions (the topic is meant to be partitioned
+    /// by key, so this is outside the contract). Partition 0's seal captures a
+    /// row; before it publishes, partition 1 admits a newer row of the same key,
+    /// which invalidates the captured row in partition 0's live segment. The
+    /// seal then publishes the captured row as valid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "FLA-251 audit: shows the duplicate row of a key on two partitions (old code did the same); a fix is the coordinator's decision"]
+    async fn a_key_on_two_partitions_is_read_once_after_the_first_partition_seals() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+        rig.append_to(0, &[7], &[1], 0);
+        let (meta, _) = rig.commit_partition(0).await;
+        // Partition 1's newer row of key 7 arrives while partition 0's seal is
+        // between its capture and its publication.
+        rig.append_to(1, &[7], &[2], 0);
+        rig.publish_partition(0, meta).await;
+        assert_eq!(
+            rig.rows().await,
+            expected(&[(7, 2)]),
+            "one visible row for key 7, the newer one"
+        );
+        // A later update of the key leaves one row, not two.
+        rig.append_to(1, &[7], &[3], 1);
+        assert_eq!(rig.rows().await, expected(&[(7, 3)]));
+    }
+
+    /// The exact key count survives `max_entries` eviction and a seal: mutable
+    /// entries are never evicted, so every key a seal re-points was counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_key_count_stays_exact_across_eviction_and_a_seal() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        let ids: Vec<i64> = (0..100).collect();
+        rig.append(&ids, &ids, 0);
+        assert_eq!(rig.seal().await, 0);
+        let more: Vec<i64> = (100..150).collect();
+        rig.append(&more, &more, 1);
+        {
+            let mut manager = rig.manager.as_ref().unwrap().lock().unwrap();
+            // Over the cap: the sealed segment's keys go, the 50 mutable ones stay.
+            let evicted = manager.evict_if_over_cap(60, TABLE).unwrap();
+            assert_eq!(evicted, 100);
+            assert_eq!(manager.len(), 50);
+        }
+        assert_eq!(rig.seal().await, 1);
+        let manager = rig.manager.as_ref().unwrap().lock().unwrap();
+        let (total, mutable) = manager.count_entries_scanning().unwrap();
+        assert_eq!((total, mutable), (50, 0));
+        assert_eq!(manager.len(), 50, "the count equals a full scan");
+    }
+
+    /// An admission that fails before it publishes changes nothing: no rows are
+    /// left in the segment without a key entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_admission_leaves_no_rows_without_a_key_entry() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        rig.append(&[1, 2], &[1, 2], 0);
+        // The table's key index goes away (as a DROP does) under a live segment.
+        rig.manager.as_ref().unwrap().lock().unwrap().retire().unwrap();
+        let before = rig.rows().await;
+        let error = rig
+            .try_append_batch(&batch(&[3], &[3]), 1)
+            .expect_err("no key index");
+        assert!(format!("{error:#}").contains("key index"), "{error:#}");
+        assert_eq!(rig.rows().await, before, "the refused record added no row");
     }
 
     /// DROP deletes the table's keyspace and its memtable reservation, and a
@@ -1286,7 +1364,7 @@ mod key_store {
         // A second table pays for its own memtables.
         let second = rig
             .pk
-            .shared_manager("second", &upsert_config())
+            .reserve_table("second", &upsert_config())
             .expect("second table");
         assert_eq!(store.keyspace_count(), 2);
         assert!(

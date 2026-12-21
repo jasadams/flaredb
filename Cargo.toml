@@ -87,7 +87,7 @@ iceberg-datafusion = { git = "https://github.com/apache/iceberg-rust", rev = "66
 iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879", default-features = false, features = ["opendal-s3"] }
 # FLA-251: the upsert primary-key map lives in fjall (pure Rust LSM store, version
 # measured by FLA-250).
-fjall = "3.1"
+fjall = "=3.1.13"
 # Pinned as a direct dependency (not just transitive) to force the unified TLS
 # backend to rustls — iceberg + iceberg-catalog-rest pull reqwest, and the
 # pure-Rust policy forbids the native-tls/OpenSSL path. Feature unification across

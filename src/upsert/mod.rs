@@ -194,11 +194,32 @@ impl PkIndex {
         Ok(())
     }
 
-    /// The table's one shared manager, created empty when none is registered yet.
+    /// The table's one shared manager, registered when the table was created or
+    /// recovered.
     ///
     /// # Errors
-    /// The registry lock is poisoned, or the pool refuses the table's memtable memory.
+    /// The registry lock is poisoned, or no key index was reserved for the table.
     pub fn shared_manager(
+        &self,
+        table_name: &str,
+    ) -> Result<Arc<Mutex<manager::PartitionUpsertManager>>> {
+        self.get(table_name)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "upsert table '{table_name}' has no key index: it is reserved when the table is \
+                 created or recovered"
+            )
+        })
+    }
+
+    /// Reserve a new upsert table's key index: its keyspace and its memtable
+    /// memory. Done when the table is created (and, for a recovered table, at
+    /// startup), so a pool that cannot cover it refuses the table up front. A
+    /// table that already has one keeps it.
+    ///
+    /// # Errors
+    /// The registry lock is poisoned, or the pool refuses the table's memtable
+    /// memory (the message names the numbers).
+    pub fn reserve_table(
         &self,
         table_name: &str,
         upsert: &UpsertConfig,

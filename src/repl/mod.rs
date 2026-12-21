@@ -1055,7 +1055,13 @@ async fn handle_input(
     }
 
     if let Some(rest) = input.strip_prefix(".create") {
-        handle_create(catalog, &repl_state.iceberg_sink, rest.trim()).await?;
+        handle_create(
+            catalog,
+            &repl_state.iceberg_sink,
+            &repl_state.pk_index_registry,
+            rest.trim(),
+        )
+        .await?;
         return Ok(false);
     }
 

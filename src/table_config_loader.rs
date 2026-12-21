@@ -527,6 +527,7 @@ mod tests {
         crate::repl::commands::table::handle_create(
             &catalog,
             &sink,
+            &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
             r#"accounts '[{"name":"id","type":"Int64","nullable":false}]' --upsert '{"mode":"FULL","primary_key_columns":["id"]}'"#,
         )
         .await
@@ -631,6 +632,7 @@ mod tests {
         let error = crate::repl::commands::table::handle_create(
             &empty,
             &sink,
+            &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
             r#"cities '[{"name":"id","type":"Int64","nullable":false}]'"#,
         )
         .await

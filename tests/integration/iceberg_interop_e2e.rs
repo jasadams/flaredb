@@ -1183,7 +1183,7 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
     let segment_slot = Mutex::new(Arc::clone(&segment));
     let pk_registry = new_temporary_pk_index_registry().unwrap();
     let manager = pk_registry
-        .shared_manager(UPSERT_TABLE, &config)
+        .reserve_table(UPSERT_TABLE, &config)
         .expect("upsert manager");
     let bitmaps = new_bitmap_registry();
     let mutable_segments = Arc::new(RwLock::new(vec![Arc::clone(&segment)]));

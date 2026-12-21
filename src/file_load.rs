@@ -412,7 +412,7 @@ async fn publish_loaded(
         let pk_batches = view
             .read_pk_batches(file, &upsert.primary_key_columns)
             .await?;
-        publish_loaded_upsert(target, &upsert, segment, &pk_batches)?;
+        crate::blocking::in_place(|| publish_loaded_upsert(target, &upsert, segment, &pk_batches))?;
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
@@ -454,7 +454,7 @@ fn publish_loaded_upsert(
     } = *target;
     // The flush's order: the table's writer lock, then the key index manager.
     let change = || -> Result<()> {
-        let manager = registries.pk_index.shared_manager(table_name, upsert)?;
+        let manager = registries.pk_index.shared_manager(table_name)?;
         let mut manager = manager
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
@@ -494,30 +494,33 @@ fn publish_loaded_upsert(
             }
             priors.insert(*hash, prior);
         }
-        crate::bitmap_registry::publish_segment(
-            catalog,
-            &registries.bitmaps,
-            table_name,
-            native_uuid,
-            segment,
-            Some(initial),
-            invalidations,
-        )?;
-        // The validity side is published; only mutable-tier rows and the key
-        // index remain to update.
-        // Every key's entry moves in one write batch; the mutable-tier rows
-        // they replace are invalidated after it.
+        // Everything that can fail happens before the publication: the hot rows
+        // the loaded keys supersede are resolved and invalidated, then the key
+        // index moves; the publication is last, and a failed one puts both back.
         let mut writes = Vec::with_capacity(winners.len());
-        let mut mutable_rows = Vec::new();
+        let mut undo = Vec::with_capacity(winners.len());
+        let mut hot: Vec<(
+            Arc<crate::ingestion::mutable_segment::MutableSegment>,
+            Vec<u32>,
+        )> = Vec::new();
         let mut added = 0_u64;
         for (hash, doc_id) in winners {
-            match priors.remove(&hash).flatten() {
+            let prior = priors.remove(&hash).flatten();
+            match &prior {
                 None => added += 1,
                 Some(previous @ StoredLocation::Mutable { .. }) => {
-                    mutable_rows.push(manager.resolve(previous)?);
+                    let location = manager.resolve(previous.clone())?;
+                    if let SegmentRef::Mutable(mutable) = &location.segment_ref {
+                        crate::upsert::manager::push_hot_invalidation(
+                            &mut hot,
+                            mutable,
+                            location.doc_id,
+                        );
+                    }
                 }
                 Some(StoredLocation::Immutable { .. }) => {}
             }
+            undo.push((hash, prior));
             writes.push((
                 hash,
                 StoredLocation::Immutable {
@@ -526,12 +529,45 @@ fn publish_loaded_upsert(
                 },
             ));
         }
-        manager.write_stored(writes, added)?;
-        for previous in mutable_rows {
-            if let SegmentRef::Mutable(mutable) = previous.segment_ref {
-                mutable.invalidate_row(previous.doc_id)?;
+        let mut applied: Vec<(
+            Arc<crate::ingestion::mutable_segment::MutableSegment>,
+            Vec<u32>,
+        )> = Vec::new();
+        let restore_hot = |applied: &[(
+            Arc<crate::ingestion::mutable_segment::MutableSegment>,
+            Vec<u32>,
+        )]| {
+            applied
+                .iter()
+                .try_for_each(|(segment, rows)| segment.mark_rows_valid(rows))
+        };
+        for (segment, rows) in hot {
+            if let Err(error) = segment.invalidate_rows(&rows) {
+                restore_hot(&applied)?;
+                return Err(error);
             }
+            applied.push((segment, rows));
         }
+        if let Err(error) = manager.write_stored(writes, added) {
+            restore_hot(&applied)?;
+            return Err(error);
+        }
+        if let Err(error) = crate::bitmap_registry::publish_segment(
+            catalog,
+            &registries.bitmaps,
+            table_name,
+            native_uuid,
+            segment,
+            Some(initial),
+            invalidations,
+        ) {
+            let restored = manager.restore_stored(undo, added);
+            restore_hot(&applied)?;
+            restored.context("restore the key index after an unpublished load")?;
+            return Err(error);
+        }
+        // Only the cap remains after the publication; it fails only when fjall is
+        // poisoned, which stops every later write too.
         manager.enforce_max_entries(upsert.max_entries, table_name)?;
         drop(manager);
         Ok(())

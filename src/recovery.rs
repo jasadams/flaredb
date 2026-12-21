@@ -737,20 +737,18 @@ fn table_pipeline_inputs(
 
 /// One `PartitionUpsertManager` is shared by every partition of an upsert table
 /// and registered once in the PK registry, so N partitions never clobber each
-/// other. The startup step registered the one rebuilt from Iceberg; a table first
-/// started here gets an empty one.
+/// other. CREATE or the startup step registered it (its keyspace and memtable
+/// memory are reserved then, not here).
 fn shared_upsert_manager(
     repl_state: &ReplState,
     table_name: &str,
     upsert: Option<&rust_olap::upsert::UpsertConfig>,
 ) -> Result<Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>> {
-    let Some(upsert) = upsert else {
+    if upsert.is_none() {
         return Ok(None);
-    };
+    }
     Ok(Some(
-        repl_state
-            .pk_index_registry
-            .shared_manager(table_name, upsert)?,
+        repl_state.pk_index_registry.shared_manager(table_name)?,
     ))
 }
 

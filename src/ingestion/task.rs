@@ -1446,7 +1446,7 @@ impl IngestionTask {
     ) {
         let ctx = &contexts[index];
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            Self::process_record(ctx, payload, offset)
+            crate::blocking::in_place(|| Self::process_record(ctx, payload, offset))
         }));
         match result {
             Ok(Ok(())) => {}
@@ -1865,7 +1865,9 @@ impl IngestionTask {
         pk_batches: Option<&[RecordBatch]>,
         segment: &Arc<MutableSegment>,
     ) -> Result<()> {
-        let successor = Self::sealed_publication(ctx, segment).publish(meta, pk_batches)?;
+        let successor = crate::blocking::in_place(|| {
+            Self::sealed_publication(ctx, segment).publish(meta, pk_batches)
+        })?;
         ctx.set_mutable_segment(successor)
     }
 
