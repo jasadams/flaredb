@@ -3,6 +3,7 @@ mod flight_sql;
 mod http_api;
 mod recovery;
 mod repl;
+mod system_memory;
 mod table_config_loader;
 mod table_source;
 #[cfg(test)]
@@ -119,14 +120,11 @@ async fn main() -> Result<()> {
         256 * 1024 * 1024,
     ));
 
-    let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
+    let memory_budget = resolve_memory_limit(cli.memory_limit.as_deref())?;
+    let memory_limit_bytes = memory_budget.bytes;
     let column_cache_bytes = resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?;
     let memory_pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
-        if memory_limit_bytes == 0 {
-            usize::MAX
-        } else {
-            memory_limit_bytes
-        },
+        memory_limit_bytes,
     ));
     let upsert_key_bytes = match cli.upsert_key_memory.as_deref() {
         Some(value) => parse_memory_size(value)
@@ -148,9 +146,11 @@ async fn main() -> Result<()> {
         const { std::num::NonZeroUsize::new(16).unwrap() },
     );
     tracing::info!(
-        column_cache_bytes,
         memory_limit_bytes,
-        "Decoded column cache sized within the shared memory limit (auto is 20% of it)"
+        column_cache_bytes,
+        upsert_key_bytes,
+        memory_limit_from = memory_budget.source,
+        "Shared memory pool sized; the column cache and upsert key store are inside it"
     );
 
     let parquet_metadata_cache =
@@ -314,17 +314,8 @@ async fn main() -> Result<()> {
     query_config = query_config.with_extension(Arc::clone(&repl_state.iceberg_sink));
     let config = query_config.with_extension(Arc::clone(&column_cache));
 
-    let runtime_builder = RuntimeEnvBuilder::new();
-    let runtime_builder = if memory_limit_bytes > 0 {
-        tracing::info!(
-            memory_limit_mb = memory_limit_bytes / (1024 * 1024),
-            "Shared query and decoded-column memory pool configured"
-        );
-        runtime_builder.with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
-    } else {
-        runtime_builder
-    };
-    let runtime_env = runtime_builder
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
         .build_arc()
         .context("failed to build DataFusion RuntimeEnv")?;
     let config = config.with_extension(

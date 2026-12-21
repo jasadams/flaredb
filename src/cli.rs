@@ -14,8 +14,10 @@ pub struct Cli {
     #[arg(long, default_value = "./data")]
     pub data_dir: PathBuf,
 
-    /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099)
-    #[arg(long)]
+    /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099).
+    /// Default: no HTTP listener. The container image sets it to 0.0.0.0:8099.
+    /// Environment: `FLAREDB_HTTP`.
+    #[arg(long, env = "FLAREDB_HTTP")]
     pub http: Option<String>,
 
     /// Start Arrow Flight SQL server on the given address (e.g. 0.0.0.0:8815)
@@ -57,8 +59,10 @@ pub struct Cli {
     /// Shared memory limit for queries, decoded columns and ingestion's segment
     /// memory (e.g. 3G, 512M). Kafka client buffers (each partition's read-ahead
     /// and any compressed batch librdkafka unpacks whole) are outside the pool
-    /// and covered by the headroom this leaves. Defaults to 75% of available
-    /// system memory on Linux; elsewhere there is no limit unless this is set.
+    /// and covered by the headroom this leaves. Default: 75% of the machine's
+    /// memory: on Linux the cgroup limit when one is set, otherwise physical
+    /// memory; on macOS physical memory. Other platforms must set it.
+    /// Environment: `FLAREDB_MEMORY_LIMIT`.
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
 
@@ -253,88 +257,33 @@ fn decimal(input: &str) -> Result<u128, SizeError> {
     })
 }
 
-/// The cgroup v1 sentinel value for "no limit" (`LONG_MAX` page-aligned down to 4096 bytes).
-#[cfg(target_os = "linux")]
-const CGROUP_V1_NO_LIMIT: usize = 9_223_372_036_854_771_712;
-
-/// Detect the available memory on the current system.
-///
-/// On Linux, tries cgroup limits first (v2, then v1), then falls back to
-/// `/proc/meminfo`. This correctly handles containers where cgroup limits
-/// are lower than the host's physical memory.
-///
-/// Returns `None` on non-Linux platforms or if detection fails.
-#[cfg(target_os = "linux")]
-fn detect_available_memory() -> Option<usize> {
-    // Cgroup v2: /sys/fs/cgroup/memory.max
-    if let Ok(contents) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        let trimmed = contents.trim();
-        if trimmed != "max"
-            && let Ok(bytes) = trimmed.parse::<usize>()
-        {
-            return Some(bytes);
-        }
-    }
-
-    // Cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
-    if let Ok(contents) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-        && let Ok(bytes) = contents.trim().parse::<usize>()
-        && bytes < CGROUP_V1_NO_LIMIT
-    {
-        return Some(bytes);
-    }
-
-    // /proc/meminfo: MemTotal line (value is in kB).
-    if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
-        for line in contents.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                let rest = rest.trim();
-                // Format is "12345 kB"
-                if let Some(kb_str) = rest.strip_suffix("kB").or_else(|| rest.strip_suffix("KB"))
-                    && let Ok(kb) = kb_str.trim().parse::<usize>()
-                {
-                    return Some(kb * 1024);
-                }
-            }
-        }
-    }
-
-    None
+/// The shared memory limit and how it was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBudget {
+    pub bytes: usize,
+    pub source: &'static str,
 }
 
-/// No cgroup or `/proc/meminfo` source on this platform.
-#[cfg(not(target_os = "linux"))]
-const fn detect_available_memory() -> Option<usize> {
-    None
-}
-
-/// Compute the `DataFusion` memory pool limit based on CLI flag, env var,
-/// or auto-detection. Returns 0 if no limit could be determined.
-pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<usize> {
+/// The shared memory pool's size: `--memory-limit` (or its environment
+/// variable), otherwise 75% of the detected memory.
+pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<MemoryBudget> {
     if let Some(limit_str) = cli_memory_limit {
         let bytes = parse_memory_size(limit_str)
             .with_context(|| format!("invalid --memory-limit value: '{limit_str}'"))?;
         if bytes == 0 {
             bail!("--memory-limit must be greater than zero");
         }
-        return Ok(bytes);
+        return Ok(MemoryBudget {
+            bytes,
+            source: "--memory-limit / FLAREDB_MEMORY_LIMIT",
+        });
     }
-
-    // Auto-detect: 75% of available memory (integer math: total - total/4).
-    if let Some(total) = detect_available_memory() {
-        let limit = total - total / 4;
-        tracing::info!(
-            detected_mb = total / (1024 * 1024),
-            limit_mb = limit / (1024 * 1024),
-            "Auto-detected system memory, using 75% for queries, decoded columns and ingestion reservations"
-        );
-        return Ok(limit);
-    }
-
-    tracing::warn!(
-        "Could not detect system memory. DataFusion will run without a memory pool limit."
-    );
-    Ok(0)
+    let detected = crate::system_memory::detect()?;
+    // 75%, in integer math.
+    Ok(MemoryBudget {
+        bytes: detected.bytes - detected.bytes / 4,
+        source: detected.source,
+    })
 }
 
 /// Resolve `--kafka-read-ahead`: the node's default per-partition read-ahead,
@@ -352,18 +301,10 @@ pub fn resolve_kafka_read_ahead(
 /// size may not exceed the limit.
 pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usize> {
     if value.eq_ignore_ascii_case("auto") {
-        if memory_limit == 0 {
-            bail!(
-                "cannot size the decoded column cache without a memory limit; specify --memory-limit"
-            );
-        }
         return Ok(memory_limit / 5);
     }
     let bytes = parse_memory_size(value)
         .with_context(|| format!("invalid --column-cache-size value: '{value}'"))?;
-    if bytes > 0 && memory_limit == 0 {
-        bail!("decoded column caching requires a shared memory limit; specify --memory-limit");
-    }
     if bytes > memory_limit {
         bail!("--column-cache-size must not exceed the shared --memory-limit");
     }
@@ -393,15 +334,29 @@ mod tests {
     }
 
     #[test]
+    fn help_states_the_memory_limit_default() {
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("Default: 75% of the machine's"), "{help}");
+        assert!(!help.contains("there is no limit"), "{help}");
+    }
+
+    #[test]
+    fn an_explicit_memory_limit_overrides_detection() {
+        let budget = resolve_memory_limit(Some("3G")).unwrap();
+        assert_eq!(budget.bytes, 3 << 30);
+        assert!(resolve_memory_limit(Some("0")).is_err());
+    }
+
+    #[test]
     fn automatic_column_cache_is_a_fifth_of_the_shared_budget() {
         assert_eq!(resolve_column_cache_size("auto", 5 << 30).unwrap(), 1 << 30);
         assert_eq!(
             resolve_column_cache_size("auto", 20 << 30).unwrap(),
             4 << 30
         );
-        assert_eq!(resolve_column_cache_size("0", 0).unwrap(), 0);
-        assert!(resolve_column_cache_size("auto", 0).is_err());
-        assert!(resolve_column_cache_size("1G", 0).is_err());
+        assert_eq!(resolve_column_cache_size("0", 5 << 30).unwrap(), 0);
         assert!(resolve_column_cache_size("2G", 1 << 30).is_err());
     }
 

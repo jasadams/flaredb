@@ -2050,3 +2050,50 @@ fn startup_refuses_an_upsert_key_memory_the_pool_cannot_cover() {
         "{stderr}"
     );
 }
+
+/// FLA-257: with no arguments and no memory settings the binary sizes its own
+/// memory, logs the split and answers a query at its prompt.
+#[test]
+fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
+    let tmp = TempDir::new().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-olap"));
+    command
+        .current_dir(tmp.path())
+        .env_remove("RUST_LOG")
+        .env_remove("FLAREDB_MEMORY_LIMIT")
+        .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
+        .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
+        .env("NO_COLOR", "1");
+    let mut terminal = expectrl::Session::spawn(command).expect("run the server on a terminal");
+    terminal.set_expect_timeout(Some(Duration::from_secs(120)));
+
+    let startup = terminal.expect("sql> ").expect("a prompt");
+    let startup = String::from_utf8_lossy(startup.before()).into_owned();
+    let split = startup
+        .lines()
+        .find(|line| line.contains("Shared memory pool sized"))
+        .unwrap_or_else(|| panic!("no memory split was logged:\n{startup}"));
+    let field = |name: &str| -> usize {
+        split
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in: {split}"))
+    };
+    let limit = field("memory_limit_bytes");
+    assert_eq!(field("column_cache_bytes"), limit / 5);
+    assert_eq!(
+        field("upsert_key_bytes"),
+        rust_olap::upsert::key_store::default_budget_bytes(
+            limit,
+            rust_olap::upsert::key_store::available_cpus()
+        )
+    );
+
+    terminal.send_line("SELECT 41 + 1 AS answer;").unwrap();
+    let answer = terminal.expect("sql> ").expect("the next prompt");
+    let answer = String::from_utf8_lossy(answer.before()).into_owned();
+    assert!(answer.contains("| 42 "), "{answer}");
+    terminal.send_line(".quit").unwrap();
+    terminal.expect(expectrl::Eof).expect("the server exits");
+}
