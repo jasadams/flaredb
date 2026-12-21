@@ -1531,9 +1531,9 @@ These are flagged, not resolved here.
    (~15 MB at this checkpoint, from the whole-map arm's ratio), pinned index and filter
    blocks (~100 MB, measured on macOS only by disabling pinning), and flush and
    compaction workspace); free-but-resident allocator memory 285 MB; plus the harness's own
-   160 MB outside the arm. **Unexplained:** the split of the ~287 MB live-unaccounted
-   between memtable overhead, pinned blocks and workspace is not measured (the macOS heap
-   histogram has no type names without `MallocStackLogging`); why glibc retention is 36%
+   160 MB outside the arm. **Unexplained:** the ~287 MB live-unaccounted is attributed by heaptrack (below) to
+   memtables (410 MB at a heaptrack-slowed peak) and block buffers, not to pinned blocks or
+   workspace; the split at the uninstrumented `after_updates` instant was not repeated; why glibc retention is 36%
    rather than the 19% at preload is attributed to churn but not traced to a code path.
 
    **Measured settings experiments (observations only).** Against the default settings
@@ -1590,19 +1590,54 @@ These are flagged, not resolved here.
      arenas, where the update phase ran at 10.7 us/row rather than 107 us. So the 10–17×
      arena-cap slowdown is the same cost (a 1.5 MB filter block re-read and checksummed on
      lookup), appearing when the block is not retained in the cache.
-   - **Why the block is or is not retained is not explained.** It is not simply the cache
-     size: 1M keys with a 120, 160, 200 or 337 MB budget (all above the 34.6 MB that is
-     slow) ran at 4.1–6.8 us with default arenas and with `MALLOC_ARENA_MAX=2` and showed 0–20
-     reads in 3 s, so at 1M the arena cap does *not* reproduce the slowdown (two runs each at
-     337 MB, one at the others). lsm-tree builds its cache with `.hot_allocation(0.8)`
-     (`lsm-tree/src/cache.rs:85`), so a shard refuses blocks over 80% of its capacity
-     (`quick_cache/src/shard.rs:341,1019,1083`); with 64 shards a 16.8 MB cache cannot hold a
-     ~1 MB block, but the same arithmetic says a 60 MB cache should not either, and it did, so
-     the admission arithmetic is incomplete and is not offered as the cause. Whether
-     retention of the 1.5 MB block at 10M depends on which shard it hashes to and what else
-     lives there, on the order in which tables were created, or on something the arena cap
-     changes, was not determined. The arena-cap slowdown was seen in three of three Linux runs
-     at 10M and in none of four default-arena runs, but only at that size.
+   - **Why the block is retained in some runs and not others (quick_cache 0.6.24 as
+     lsm-tree configures it, plus counts).** The cache is 64 shards (cores × 4 rounded up to
+     a power of two, `quick_cache/src/sync.rs:143`), each a CLOCK-Pro-style queue with a
+     shard capacity of `cache bytes ÷ 64` and a **hot target of 80% of that**
+     (`lsm-tree/src/cache.rs:85`; `quick_cache/src/shard.rs:341`). An item weighs
+     `header + uncompressed length` (`lsm-tree/src/cache.rs:32-37`), so a ~1 MB filter block
+     weighs ~1 MB. (1) *Rejection:* `insert` drops any item heavier than the hot target and
+     removes a resident copy (`shard.rs:1019-1027`, `handle_insert_overweight` at 1128-1151).
+     With the 34.6 MB budget a shard is 262 KB and the hot target 210 KB, so the 995 KB filter
+     block is always refused: a gdb breakpoint on `handle_insert_overweight` (block-cache
+     instantiation) counted 3,527 and 8,678 hits in 8 s of the 1M update phase with default
+     arenas and 6,557 with the arena cap, about one rejection per lookup, which matches the
+     `pread` counts. (2) *Competition:* an item that passes is admitted hot only while
+     `weight_hot + weight ≤ hot target`, otherwise cold; sweeps (`advance_cold` at
+     `shard.rs:738`, `advance_hot` at 799) give a block at most two reference credits
+     (`MAX_F = 2`, `shard.rs:20`), consumed one per hand pass, and evict it at zero. On the
+     337 MB budget a shard is 2.6 MB with a 2.1 MB hot target, so a 1.5 MB filter block fits,
+     but **two such blocks in the same shard cannot both stay hot**, and the one evicted is
+     read and checksummed again on its next lookup. Which shard a block lands in is the
+     `FxHash` of `(tag, tree_id, table_id, offset)` (`lsm-tree/src/cache.rs:112-118`), and
+     table ids come from the order of flushes and compactions; with a handful of 1.5 MB
+     filters spread over 64 shards, a collision is likely in some layouts and not others
+     (about 15–45% for 5–9 blocks by the birthday arithmetic). That is a source-derived
+     explanation of runs that are bimodal on identical settings; it was **not measured**
+     (the shard of each block was not captured). It also settles the apparent contradiction
+     about the 1M runs at 120–337 MB: the filter block's size follows the key count of the
+     table it belongs to, which follows the memtable size (larger budget, larger flushes),
+     so those runs' blocks were not necessarily ~1 MB; their sizes were not measured because
+     nothing was read from disk. Counts at 10M (337 MB): update-uniform per row in six
+     `MALLOC_ARENA_MAX=2` runs was 112.9, 183.1, 93.0, 107.3, 10.3 and 10.3 us, and in five
+     default-arena runs 11.0, 11.4, 10.7, 35.0 and 10.0 us; the two fast cap runs and the
+     35 us default run were the ones with gdb breakpoints on the cache attached, which
+     perturb timing. In uninstrumented runs the cap was slow 4 of 4 times and default 0 of 3,
+     so the association is real, but **how an allocator setting changes which shard the
+     blocks hash to (or the order of table ids) was not shown**; the only route I can see in
+     the source is timing of flush and compaction threads, and that was not tested.
+   - **RocksDB's remedy for the same failure mode, and what lsm-tree 3.1.10 has (finding
+     only).** RocksDB users reduce a large monolithic filter or index block churning through
+     the block cache with partitioned filters and indexes and by caching index and filter
+     blocks at high priority (and pinning the top-level partition index). lsm-tree has a
+     partitioned filter and index writer (`table/writer/mod.rs:162-169`) enabled by a
+     default policy only for level 3 and deeper (`config/mod.rs:269-270`), so levels 0–2
+     keep a single filter block per table; the partition size policy and the top-level
+     pinning policy are marked `TODO: implement` (`config/mod.rs:266-267,272-273`); an
+     unpinned filter whose top-level index is partitioned hits
+     `unimplemented!("unpinned filter TLI not supported")` (`table/mod.rs:265-266`); and the
+     cache has one priority class with the 80% hot allocation, no high-priority class for
+     index and filter blocks.
    - **Linux versus macOS at 1M (215 us versus 48.6 us on the same small-budget arm).** Both
      machines have 10 CPUs and so 64 cache shards. macOS was not profiled (the macOS binary
      is stripped and was not rebuilt); the Linux profile shows the time is in the xxh3
@@ -1623,19 +1658,41 @@ These are flagged, not resolved here.
    slowdown: 77% of its samples are the block read and its checksum, matching the strace
    count above.
 
-   **Live memory fjall does not account for (heaptrack on the 1M, 34.6 MB-budget arm, default
-   arenas).** Peak live heap 69.8 MB (RSS 117.6 MB with heaptrack). Grouped by allocation
-   stack at that peak: harness vectors 8.8 MB (the 1M key hashes 8.0 MB, update targets
-   0.8 MB); 12.3 MB in 5,057 blocks read from table files (`Block::from_file` →
-   `read_exact`: cache entries and in-flight loads of the ~1 MB filter block) out of
-   18.0 MB of `ByteView` buffer allocations; memtable entries 9.8 MB (`Memtable::insert`'s key
-   and value `Slice`s, 1,000,000 calls, from `Keyspace::insert`) plus 8.8 MB of skiplist nodes
-   (`crossbeam_skiplist insert_internal`, 100,000 live nodes at the peak); and **19.5 MB
-   (1,094,330 calls, 28% of the peak) in allocations whose stack heaptrack could not unwind
-   (leaf frame `0x0`)** and 4.8 MB more `ByteView::new` allocations not split further. That
-   is the first stack-level breakdown, at 1M keys and the small budget, with an unnamed
-   28%; it was not repeated at 10M or on the 337 MB budget, so it does not yet explain the
-   ~287 MB measured there.
+   **Live memory fjall does not account for: heaptrack by allocation stack (Linux glibc,
+   default arenas, frame-pointer build so every stack unwinds; update phase 100k rows).** The
+   first 1M-key run had 28% of its peak in stacks heaptrack could not unwind (leaf `0x0`);
+   rebuilding with `-C force-frame-pointers=yes` cut that to 13% at 1M and 0.2% at 10M.
+   *10M keys, 337 MB budget (the arm where ~287 MB was measured):* peak live heap
+   **659.6 MB** (RSS 852 MB including heaptrack's own overhead; the run was slowed by
+   heaptrack, insert 51.8 us/row, so flushes lagged and more memtables were live than in an
+   uninstrumented run):
+
+   | what, by stack | peak bytes | calls |
+   |---|---|---|
+   | memtable skiplist nodes (`crossbeam_skiplist insert_internal` ← memtable `insert` ← `append_entry`) | 265.3 MB | 10.0M |
+   | memtable value slices (`ByteView::new` ← `Slice::from` ← `Keyspace::insert`) | 144.7 MB | 10.0M |
+   | blocks read from table files (`Block::from_file` → `read_exact`): data blocks 136.3 MB (38,491), small blocks 15.1 MB (354,720), filter/index loads 5.8 MB (7), top-level index 1.7 MB, other 1.4 MB | 161.5 MB | 0.49M |
+   | harness key hashes (`pk_hashes`) | 80.0 MB | 1 |
+   | `Vec` growth in the keyspace insert path | 4.9 MB | 0.29M |
+   | harness update targets | 1.6 MB | 10 |
+   | unwound-to-`0x0` and hash-table resizes | 1.6 MB | |
+
+   So fjall's own live heap at the peak is ~577 MB (the 659.6 MB minus the harness's 81.6 MB),
+   of which **memtables are 410 MB (62% of the peak heap)**, against a memtable budget of
+   169 MB (fjall's counter read 129 MB at `after_updates`); the block buffers are 161 MB
+   against the 168 MB cache; and nothing else is larger than 5 MB. The memtable figure is
+   the live memory fjall does not account for: heap held by memtables beyond one
+   `max_memtable_size` (sealed memtables queued for flush, up to four, see the memtable
+   bound above) plus the per-entry cost beyond the 112 B/entry the counter charges (a
+   skiplist node and a separately allocated 40-byte value slice per entry). *1M keys, 34.6 MB
+   budget:* peak 69.8 MB: skiplist nodes 18.0 MB, memtable value slices 14.6 MB (9.8 preload
+   + 2.4 + 2.4 updates), block reads 17.6 MB (data blocks 12.4 MB, 3.95 MB small blocks,
+   0.99 MB the filter block read in flight, 0.21 MB top-level index), harness 8.8 MB, `0x0`
+   9.3 MB (13%, 199,007 calls, not resolved), and 1.3 MB `Vec` growth. Not captured: the
+   accounted memtable bytes at the exact instant of the peak, so the ratio of live memtable
+   heap to its accounting at that instant is not computed; and this run was under heaptrack,
+   so it does not show the uninstrumented peak (macOS and glibc `malloc_info` runs above
+   show the uninstrumented totals).
 
    **Memtable versus block-cache split (observation).** At the 337 MB total, 10M keys: 25%
    memtable 4.16 us insert / 7.88 us update-uniform; 50% (the 10% arm) 4.55 / 19.0 us; 75%
