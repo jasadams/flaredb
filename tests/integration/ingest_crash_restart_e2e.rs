@@ -1297,7 +1297,6 @@ mod key_store {
     /// which invalidates the captured row in partition 0's live segment. The
     /// seal then publishes the captured row as valid.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "FLA-251 audit: shows the duplicate row of a key on two partitions (old code did the same); a fix is the coordinator's decision"]
     async fn a_key_on_two_partitions_is_read_once_after_the_first_partition_seals() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("data");

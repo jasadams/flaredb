@@ -1267,6 +1267,11 @@ pub struct MutableSegment {
     /// Upsert validity for the hot rows, copy-on-write: writers replace the
     /// `Arc` with an updated bitmap and never clear bits in one a reader holds.
     valid_doc_ids: Option<RwLock<Arc<RoaringBitmap>>>,
+    /// The validity the last seal capture saw (upsert segments). The rows of the
+    /// sealed file are this bitmap's set bits in order, so a row invalidated
+    /// between the capture and the publication (by another partition's newer
+    /// row) can be found again at publication.
+    captured_validity: std::sync::Mutex<Option<Arc<RoaringBitmap>>>,
     query_ctx: std::sync::OnceLock<SessionContext>,
     snapshot_generation: AtomicU64,
     snapshot_cache: RwLock<Option<SnapshotCache>>,
@@ -1417,6 +1422,7 @@ impl MutableSegment {
             estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: upsert.then(|| RwLock::new(Arc::new(RoaringBitmap::new()))),
+            captured_validity: std::sync::Mutex::new(None),
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
@@ -1499,6 +1505,40 @@ impl MutableSegment {
                     .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned: {e}"))
             })
             .transpose()
+    }
+
+    /// The rows of the sealed file that stopped being valid between the last
+    /// capture and now, as positions in the sealed file (`None`: none did, or the
+    /// segment is not an upsert segment).
+    ///
+    /// The sealed file holds the captured segment's valid rows in order, so a
+    /// source row's file position is its rank among the captured bits. The cost
+    /// is proportional to the rows invalidated since the capture.
+    ///
+    /// # Errors
+    /// A lock is poisoned.
+    pub fn rows_invalidated_since_capture(&self) -> Result<Option<RoaringBitmap>> {
+        let Some(captured) = self
+            .captured_validity
+            .lock()
+            .map_err(|e| anyhow::anyhow!("captured validity lock poisoned: {e}"))?
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let Some(current) = self.validity_snapshot()? else {
+            return Ok(None);
+        };
+        let lost = &*captured - &*current;
+        if lost.is_empty() {
+            return Ok(None);
+        }
+        let mut positions = RoaringBitmap::new();
+        for row in &lost {
+            // `rank` counts the set bits up to and including `row`.
+            positions.insert(u32::try_from(captured.rank(row) - 1).context("sealed row position")?);
+        }
+        Ok(Some(positions))
     }
 
     /// Append a `RecordBatch` to the segment.
@@ -1917,6 +1957,11 @@ impl MutableSegment {
             };
 
             let offset = self.latest_offset.load(Ordering::Relaxed);
+            *self
+                .captured_validity
+                .lock()
+                .map_err(|e| anyhow::anyhow!("captured validity lock poisoned: {e}"))? =
+                bitmap.clone();
             let batches = guard.raw_batches()?;
             drop(guard);
             (batches, offset, bitmap)

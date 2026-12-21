@@ -155,7 +155,15 @@ impl SealedPublication<'_> {
         // the last fallible catalog step; the rotation note after the staging
         // block describes what happens if the provider's snapshot rebuild fails
         // afterwards.
-        let initial_bitmap = if publication_manager.is_some() {
+        // Rows of the captured file that another partition's newer row of the
+        // same key invalidated while the seal was committing: they are born
+        // invalid and the key stays pointed at the newer row.
+        let lost_since_capture = if publication_manager.is_some() {
+            self.segment.rows_invalidated_since_capture()?
+        } else {
+            None
+        };
+        let mut initial_bitmap = if publication_manager.is_some() {
             prepare_initial_validity(
                 self.catalog,
                 self.table_name,
@@ -166,6 +174,19 @@ impl SealedPublication<'_> {
         } else {
             None
         };
+        let staged_rows = lost_since_capture
+            .as_ref()
+            .map(|lost| -> Result<roaring::RoaringBitmap> {
+                let mut valid = roaring::RoaringBitmap::new();
+                valid
+                    .insert_range(0..u32::try_from(flushed_row_count).context("sealed row count")?);
+                valid -= lost;
+                Ok(valid)
+            })
+            .transpose()?;
+        if let (Some(initial), Some(valid)) = (initial_bitmap.as_mut(), staged_rows.as_ref()) {
+            *initial = valid.clone();
+        }
         // Stage the key-index entries without changing the live index. Every
         // fallible index step happens here, before catalog membership.
         let staged_index = if let Some(ref mgr) = publication_manager {
@@ -186,7 +207,7 @@ impl SealedPublication<'_> {
                 .stage_segment_index(
                     &new_segment_id,
                     key_batches.context("prepared PK storage input missing")?,
-                    None,
+                    staged_rows.as_ref(),
                 )
                 .context("failed to prepare sealed PK index")?;
             Some((staged, pk_max_entries))
