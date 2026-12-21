@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use imbl::HashMap as PersistentMap;
 use roaring::RoaringBitmap;
 
@@ -63,11 +64,6 @@ impl TableValidity {
     const fn segments_mut(&mut self) -> &mut PersistentMap<String, SegmentValidity> {
         &mut self.segments
     }
-
-    /// Register one segment's initial all-valid bitmap.
-    fn insert(&mut self, segment_id: String, bitmap: RoaringBitmap) {
-        self.segments_mut().insert(segment_id, Arc::new(bitmap));
-    }
 }
 
 /// Shared registry mapping `table_name → current validity generation`.
@@ -75,11 +71,89 @@ impl TableValidity {
 /// Used by the ingestion path to publish in-memory bitmaps and by readers to take
 /// the generation a query started with. In memory only; rebuilt from Iceberg at
 /// startup.
-pub type BitmapRegistry = Arc<RwLock<HashMap<String, TableValidity>>>;
+pub type BitmapRegistry = Arc<ValidityRegistry>;
 
-/// Create a new empty bitmap registry.
+/// The registry's tables and, in the server, the one pool consumer that counts
+/// the bitmaps they hold.
+///
+/// The consumer is grown (never refused) as bitmaps are registered or grow, and
+/// shrunk as they are replaced or dropped, so the shared pool and the decoded
+/// column cache see validity memory. Bitmaps a reader's generation still holds
+/// after a copy-on-write replacement are transient and not counted.
+#[derive(Debug, Default)]
+pub struct ValidityRegistry {
+    tables: RwLock<HashMap<String, TableValidity>>,
+    account: Option<MemoryReservation>,
+}
+
+impl ValidityRegistry {
+    fn new(tables: HashMap<String, TableValidity>, account: Option<MemoryReservation>) -> Self {
+        Self {
+            tables: RwLock::new(tables),
+            account,
+        }
+    }
+
+    /// Read the tables.
+    pub fn read(
+        &self,
+    ) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, HashMap<String, TableValidity>>> {
+        self.tables.read()
+    }
+
+    /// Write the tables. Callers keep the accounting in step through this
+    /// module's functions.
+    pub fn write(
+        &self,
+    ) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, HashMap<String, TableValidity>>>
+    {
+        self.tables.write()
+    }
+
+    /// Bytes the registry's bitmaps are counted as in the pool.
+    #[must_use]
+    pub fn accounted_bytes(&self) -> usize {
+        self.account.as_ref().map_or(0, MemoryReservation::size)
+    }
+
+    fn grow(&self, bytes: usize) {
+        if let Some(account) = &self.account {
+            account.grow(bytes);
+        }
+    }
+
+    fn shrink(&self, bytes: usize) {
+        if let Some(account) = &self.account {
+            account.shrink(bytes.min(account.size()));
+        }
+    }
+}
+
+/// What one bitmap costs: its serialized size.
+fn bitmap_bytes(bitmap: &RoaringBitmap) -> usize {
+    bitmap.serialized_size()
+}
+
+fn table_bytes(table: &TableValidity) -> usize {
+    table
+        .segments
+        .values()
+        .map(|bitmap| bitmap_bytes(bitmap))
+        .sum()
+}
+
+/// Create a new empty bitmap registry that does not report to a pool.
 pub fn new_bitmap_registry() -> BitmapRegistry {
-    Arc::new(RwLock::new(HashMap::new()))
+    Arc::new(ValidityRegistry::new(HashMap::new(), None))
+}
+
+/// Create an empty bitmap registry whose bitmaps are counted in `pool` by one
+/// consumer.
+pub fn new_accounted_bitmap_registry(pool: &Arc<dyn MemoryPool>) -> BitmapRegistry {
+    Arc::new(ValidityRegistry::new(
+        HashMap::new(),
+        Some(MemoryConsumer::new("upsert-validity-bitmaps").register(pool)),
+    ))
 }
 
 /// Insert one bitmap for a `(table_name, segment_id)` pair.
@@ -113,10 +187,16 @@ pub fn register_bitmaps(
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
     let table = reg.entry(table_name.to_owned()).or_default();
     let segments = table.segments_mut();
+    let (mut added, mut replaced) = (0, 0);
     for (segment_id, bitmap) in bitmaps {
-        segments.insert(segment_id, Arc::new(bitmap));
+        added += bitmap_bytes(&bitmap);
+        if let Some(old) = segments.insert(segment_id, Arc::new(bitmap)) {
+            replaced += bitmap_bytes(&old);
+        }
     }
     drop(reg);
+    registry.grow(added);
+    registry.shrink(replaced);
     Ok(())
 }
 
@@ -142,8 +222,9 @@ pub fn invalidate_rows<S: std::hash::BuildHasher>(
     let table = reg
         .get_mut(table_name)
         .with_context(|| format!("no validity registered for table '{table_name}'"))?;
-    apply_invalidations(table, invalidations);
+    let freed = apply_invalidations(table, invalidations);
     drop(reg);
+    registry.shrink(freed);
     Ok(())
 }
 
@@ -219,9 +300,13 @@ pub fn publish_segment(
     if let Some(reg) = &mut registry_guard {
         let table = reg.entry(table_name.to_owned()).or_default();
         if publish_initial && let Some(bitmap) = initial_bitmap {
-            table.insert(segment_id, bitmap);
+            registry.grow(bitmap_bytes(&bitmap));
+            if let Some(old) = table.segments_mut().insert(segment_id, Arc::new(bitmap)) {
+                registry.shrink(bitmap_bytes(&old));
+            }
         }
-        apply_invalidations(table, &invalidations);
+        let freed = apply_invalidations(table, &invalidations);
+        registry.shrink(freed);
     }
     drop(registry_guard);
     drop(catalog);
@@ -255,7 +340,8 @@ fn validate_invalidations<S: std::hash::BuildHasher>(
 fn apply_invalidations<S: std::hash::BuildHasher>(
     table: &mut TableValidity,
     invalidations: &HashMap<String, RoaringBitmap, S>,
-) {
+) -> usize {
+    let mut freed = 0;
     let segments = table.segments_mut();
     for (segment_id, removed) in invalidations {
         let bitmap = segments
@@ -265,8 +351,11 @@ fn apply_invalidations<S: std::hash::BuildHasher>(
         // is shared with every reader that took this generation, so `make_mut`
         // clones instead of mutating the bitmap those readers hold.
         let updated = Arc::make_mut(bitmap);
+        let before = bitmap_bytes(updated);
         *updated -= removed;
+        freed += before.saturating_sub(bitmap_bytes(updated));
     }
+    freed
 }
 
 /// Clone one table's current validity generation.
@@ -314,7 +403,7 @@ pub fn current_table_validity(
 pub fn frozen_registry(table_name: &str, validity: &TableValidity) -> BitmapRegistry {
     let mut tables = HashMap::new();
     tables.insert(table_name.to_owned(), validity.clone());
-    Arc::new(RwLock::new(tables))
+    Arc::new(ValidityRegistry::new(tables, None))
 }
 
 /// Look up a bitmap by `(table_name, segment_id)`.
@@ -344,10 +433,13 @@ pub fn remove_segment_bitmap(
         .write()
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
 
-    if let Some(table_bitmaps) = reg.get_mut(table_name) {
-        table_bitmaps.segments_mut().remove(segment_id);
-    }
+    let removed = reg
+        .get_mut(table_name)
+        .and_then(|table_bitmaps| table_bitmaps.segments_mut().remove(segment_id));
     drop(reg);
+    if let Some(removed) = removed {
+        registry.shrink(bitmap_bytes(&removed));
+    }
     Ok(())
 }
 
@@ -357,14 +449,44 @@ pub fn remove_table_bitmaps(registry: &BitmapRegistry, table_name: &str) -> Resu
         .write()
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
 
-    reg.remove(table_name);
+    let removed = reg.remove(table_name);
     drop(reg);
+    if let Some(removed) = removed {
+        registry.shrink(table_bytes(&removed));
+    }
+    Ok(())
+}
+
+/// Put a table's validity back as `captured` found it (`None`: no entry), with
+/// the pool accounting following.
+///
+/// # Errors
+/// The registry lock is poisoned.
+pub fn restore_table_validity(
+    registry: &BitmapRegistry,
+    table_name: &str,
+    captured: Option<TableValidity>,
+) -> Result<()> {
+    let mut reg = registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+    let grown = captured.as_ref().map_or(0, table_bytes);
+    let current = match captured {
+        Some(previous) => reg.insert(table_name.to_owned(), previous),
+        None => reg.remove(table_name),
+    };
+    drop(reg);
+    registry.grow(grown);
+    if let Some(current) = current {
+        registry.shrink(table_bytes(&current));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::execution::memory_pool::MemoryPool;
 
     fn range(start: u32, end: u32) -> RoaringBitmap {
         (start..end).collect()
@@ -382,6 +504,41 @@ mod tests {
             100,
             "bitmap should contain 100 entries"
         );
+    }
+
+    /// Validity is counted in the shared pool as bitmaps are registered,
+    /// invalidated and dropped, and is never refused: a pool already over its
+    /// limit still grows.
+    #[test]
+    fn validity_bytes_are_counted_in_the_pool_and_never_refused() {
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(1));
+        let registry = new_accounted_bitmap_registry(&pool);
+        let full = range(0, 100_000);
+        let size = full.serialized_size();
+        register_bitmap(&registry, "orders", "seg_001", full.clone()).unwrap();
+        register_bitmap(&registry, "orders", "seg_002", full).unwrap();
+        assert_eq!(registry.accounted_bytes(), 2 * size);
+        assert_eq!(
+            pool.reserved(),
+            2 * size,
+            "over the 1-byte limit, not refused"
+        );
+
+        let mut cleared = HashMap::new();
+        cleared.insert("seg_001".to_owned(), range(0, 99_000));
+        invalidate_rows(&registry, "orders", &cleared).unwrap();
+        let after = get_bitmap(&registry, "orders", "seg_001")
+            .unwrap()
+            .serialized_size();
+        assert!(after < size);
+        assert_eq!(registry.accounted_bytes(), size + after);
+
+        remove_segment_bitmap(&registry, "orders", "seg_002").unwrap();
+        assert_eq!(registry.accounted_bytes(), after);
+        remove_table_bitmaps(&registry, "orders").unwrap();
+        assert_eq!(registry.accounted_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]

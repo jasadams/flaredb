@@ -666,7 +666,7 @@ impl HarnessBuilder {
             &csv_path,
             &self.table_name,
             &sink,
-            &rust_olap::file_load::LoadRegistries::default(),
+            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .expect("load the first segment");
@@ -683,7 +683,7 @@ impl HarnessBuilder {
                 &extra_path,
                 &self.table_name,
                 &sink,
-                &rust_olap::file_load::LoadRegistries::default(),
+                &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
             )
             .await
             .expect("load an extra segment");
@@ -1281,9 +1281,24 @@ pub async fn recover_from_iceberg(
     sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
     caches: &RecoveryCaches,
 ) -> RecoveredTables {
+    let store = rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(
+        rust_olap::upsert::key_store::MIN_BUDGET_BYTES,
+    )
+    .unwrap();
+    recover_from_iceberg_in(data_dir, sink, caches, &store).await
+}
+
+/// [`recover_from_iceberg`] over the given key store, as a server restarts with
+/// its own `--upsert-key-memory`.
+pub async fn recover_from_iceberg_in(
+    data_dir: &Path,
+    sink: &Arc<rust_olap::iceberg_sink::IcebergSink>,
+    caches: &RecoveryCaches,
+    store: &Arc<rust_olap::upsert::key_store::UpsertKeyStore>,
+) -> RecoveredTables {
     let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
-    let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
-    let pk = rust_olap::upsert::new_pk_index_registry();
+    let bitmaps = rust_olap::bitmap_registry::new_accounted_bitmap_registry(store.pool());
+    let pk = rust_olap::upsert::new_pk_index_registry(store);
     let definitions =
         rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, sink.as_ref())
             .await

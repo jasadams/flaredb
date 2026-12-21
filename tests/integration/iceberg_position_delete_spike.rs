@@ -444,7 +444,7 @@ async fn owned_count(ctx: &SessionContext) -> Result<usize> {
 /// The committed row position of `key` if it currently points at `segment_id`.
 fn committed_position(manager: &PartitionUpsertManager, segment_id: &str, key: i64) -> Result<u32> {
     let hash = manager.hash_primary_key(&batch(&[(key, "")]), 0)?;
-    let location = manager.lookup(hash).context("old key is indexed")?;
+    let location = manager.lookup(hash)?.context("old key is indexed")?;
     let SegmentRef::Immutable {
         segment_id: located,
     } = &location.segment_ref
@@ -516,13 +516,16 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
     // Derive the replaced positions the way startup does: `rebuild_upsert` reads
     // every committed row in commit order and returns the winner bitmaps. The
     // complement of a segment's bitmap is exactly the set a seal must delete.
+    let store = rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(
+        rust_olap::upsert::key_store::MIN_BUDGET_BYTES,
+    )?;
     let captured = sink
         .capture_committed_snapshot(TABLE)
         .await
         .context("capture both segments")?
         .context("committed table")?;
     let rebuilt = captured
-        .rebuild_upsert(&["id".to_owned()])
+        .rebuild_upsert(&["id".to_owned()], &store)
         .await
         .context("rebuild upsert validity")?;
     let validity: HashMap<String, RoaringBitmap> = rebuilt.validity.into_iter().collect();
@@ -836,13 +839,16 @@ async fn pyiceberg_sees_only_latest_after_position_deletes() -> Result<()> {
         ),
     )
     .await;
+    let store = rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(
+        rust_olap::upsert::key_store::MIN_BUDGET_BYTES,
+    )?;
     let captured = sink
         .capture_committed_snapshot(TABLE)
         .await
         .context("capture both segments")?
         .context("committed table")?;
     let rebuilt = captured
-        .rebuild_upsert(&["id".to_owned()])
+        .rebuild_upsert(&["id".to_owned()], &store)
         .await
         .context("rebuild upsert validity")?;
     let validity: HashMap<String, RoaringBitmap> = rebuilt.validity.into_iter().collect();

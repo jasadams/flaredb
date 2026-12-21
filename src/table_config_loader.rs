@@ -647,7 +647,7 @@ mod tests {
         let failures = {
             let targets = (
                 rust_olap::bitmap_registry::new_bitmap_registry(),
-                rust_olap::upsert::new_pk_index_registry(),
+                rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
                 rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16),
                 rust_olap::index_cache::StarTreeIndexCache::new(0),
                 rust_olap::index_cache::InvertedIndexCache::new(0),

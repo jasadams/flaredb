@@ -547,7 +547,7 @@ async fn startup_deletes_local_state_left_by_a_drop_that_crashed_before_the_loca
     // A whole DROP: the table leaves memory and Iceberg, and its directory goes.
     let registries = rust_olap::storage_drop::DropRegistries {
         bitmaps: &rust_olap::bitmap_registry::new_bitmap_registry(),
-        pk_index: &rust_olap::upsert::new_pk_index_registry(),
+        pk_index: &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
         table_providers: &Default::default(),
         mutable_segments: &Default::default(),
         health: &Default::default(),
@@ -647,7 +647,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
             &parquet,
             "events",
             &warehouse.sink,
-            &rust_olap::file_load::LoadRegistries::default(),
+            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap(),
@@ -677,7 +677,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
     copy_dir(&table_dir, &backup);
     let registries = rust_olap::storage_drop::DropRegistries {
         bitmaps: &rust_olap::bitmap_registry::new_bitmap_registry(),
-        pk_index: &rust_olap::upsert::new_pk_index_registry(),
+        pk_index: &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
         table_providers: &Default::default(),
         mutable_segments: &Default::default(),
         health: &Default::default(),

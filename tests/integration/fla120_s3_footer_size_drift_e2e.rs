@@ -375,9 +375,9 @@ async fn s3_upsert_table_readable_after_footer_drift_post_restart() {
         )
         .expect("create profiles");
     }
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new_in_temporary_store(vec!["user_id".to_owned()]).unwrap(),
+    ));
 
     let segment_id = flush_segment_to_s3(
         profiles_batch(0, TOTAL),

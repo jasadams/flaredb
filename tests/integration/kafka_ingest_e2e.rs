@@ -187,9 +187,9 @@ async fn register(
             .unwrap();
     }
     let manager = spec.upsert.then(|| {
-        Arc::new(Mutex::new(PartitionUpsertManager::new(vec![
-            "city".to_owned(),
-        ])))
+        Arc::new(Mutex::new(
+            PartitionUpsertManager::new_in_temporary_store(vec!["city".to_owned()]).unwrap(),
+        ))
     });
     let segments: Vec<Arc<MutableSegment>> = spec
         .partitions
@@ -1557,7 +1557,7 @@ fn drop_registries() -> (
 ) {
     (
         new_bitmap_registry(),
-        rust_olap::upsert::new_pk_index_registry(),
+        rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
         Arc::default(),
         Arc::default(),
         Arc::default(),

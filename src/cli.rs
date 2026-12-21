@@ -62,6 +62,17 @@ pub struct Cli {
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
 
+    /// Memory for the upsert primary-key store (e.g. 512M, 2G). An upsert table's
+    /// map from each primary key to its latest row lives in an on-disk store
+    /// (under the data directory) whose memtables and block cache use this much,
+    /// reserved once from the shared `--memory-limit` pool at startup; the rest of
+    /// the keys stay on local disk. Startup refuses if the pool cannot cover it.
+    /// Default: 10% of `--memory-limit`, at least 64M. Each further upsert table
+    /// also reserves its own memtable memory from the pool. Environment:
+    /// `FLAREDB_UPSERT_KEY_MEMORY`.
+    #[arg(long, env = "FLAREDB_UPSERT_KEY_MEMORY")]
+    pub upsert_key_memory: Option<String>,
+
     /// Maximum memory for the star-tree index LRU cache (e.g. 512M, 1G).
     /// Default: 256M. Indexes are loaded lazily on first query and evicted
     /// under memory pressure.

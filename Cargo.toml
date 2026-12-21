@@ -85,6 +85,9 @@ iceberg-datafusion = { git = "https://github.com/apache/iceberg-rust", rev = "66
 # opendal's S3 service + reqsign use reqwest (rustls) with zero new FFI. Not in
 # the original 3-crate plan; added because the rev's RestCatalog mandates it.
 iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879", default-features = false, features = ["opendal-s3"] }
+# FLA-251: the upsert primary-key map lives in fjall (pure Rust LSM store, version
+# measured by FLA-250).
+fjall = "3.1"
 # Pinned as a direct dependency (not just transitive) to force the unified TLS
 # backend to rustls — iceberg + iceberg-catalog-rest pull reqwest, and the
 # pure-Rust policy forbids the native-tls/OpenSSL path. Feature unification across
@@ -93,9 +96,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [dev-dependencies]
 crc32fast = "1"
-# FLA-250: measurement-only spike for the upsert primary-key map (open decision 4).
-# Dev-dependency only; production does not use it until FLA-251.
-fjall = "3.1"
 tower = { version = "0.5", features = ["util"] }
 testcontainers = "0.25"
 expectrl = { version = "0.7", default-features = false }

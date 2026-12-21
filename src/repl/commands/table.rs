@@ -215,7 +215,8 @@ mod drop_tests {
         fn new() -> Self {
             Self {
                 bitmaps: rust_olap::bitmap_registry::new_bitmap_registry(),
-                pk_index: rust_olap::upsert::new_pk_index_registry(),
+                pk_index: rust_olap::upsert::new_temporary_pk_index_registry()
+                    .expect("temporary key store"),
                 table_providers: new_table_provider_registry(),
                 mutable_segments: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 health: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -280,7 +281,7 @@ mod drop_tests {
             &csv,
             "t",
             &sink,
-            &rust_olap::file_load::LoadRegistries::default(),
+            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await?;
         assert_eq!(loaded, 2);
@@ -340,13 +341,17 @@ mod drop_tests {
             "segment",
             roaring::RoaringBitmap::new(),
         )?;
-        let pk_index = rust_olap::upsert::new_pk_index_registry();
-        pk_index.write().unwrap().insert(
-            "t".to_owned(),
-            Arc::new(std::sync::Mutex::new(
-                rust_olap::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]),
-            )),
-        );
+        let pk_index = rust_olap::upsert::new_temporary_pk_index_registry()?;
+        pk_index.insert(
+            "t",
+            rust_olap::upsert::manager::PartitionUpsertManager::new(
+                pk_index.store(),
+                vec!["id".to_owned()],
+            )?,
+        )?;
+        let store = Arc::clone(pk_index.store());
+        assert_eq!(store.keyspace_count(), 1);
+        let reserved_before = store.pool().reserved();
         let providers = new_table_provider_registry();
         let mutable_segments = Arc::new(RwLock::new(Vec::new()));
         let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
@@ -394,8 +399,14 @@ mod drop_tests {
             "validity bitmaps must not outlive the table"
         );
         assert!(
-            pk_index.read().unwrap().get("t").is_none(),
+            pk_index.get("t")?.is_none(),
             "the upsert key index must not outlive the table"
+        );
+        assert_eq!(store.keyspace_count(), 0, "the table's keyspace is deleted");
+        assert_eq!(
+            store.pool().reserved(),
+            reserved_before,
+            "the table's memtable reservation is returned"
         );
         assert!(
             get_table_provider(&providers, "t").is_none(),
@@ -427,7 +438,8 @@ mod drop_tests {
         let (catalog, sink) = fixture(root.path()).await?;
         let csv = root.path().join("rows.csv");
         std::fs::write(&csv, "id\n7\n")?;
-        let registries = rust_olap::file_load::LoadRegistries::default();
+        let registries =
+            rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store");
         let load = || {
             rust_olap::file_load::load_file(&catalog, root.path(), &csv, "t", &sink, &registries)
         };
@@ -476,7 +488,8 @@ mod drop_tests {
                     &csv,
                     "t",
                     &sink,
-                    &rust_olap::file_load::LoadRegistries::default(),
+                    &rust_olap::file_load::LoadRegistries::temporary()
+                        .expect("temporary key store"),
                 )
                 .await?,
                 3
@@ -598,7 +611,7 @@ mod drop_tests {
                 &csv,
                 "t",
                 &sink,
-                &rust_olap::file_load::LoadRegistries::default(),
+                &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
             )
             .await?,
             2

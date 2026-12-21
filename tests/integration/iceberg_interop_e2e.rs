@@ -107,7 +107,7 @@ use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_provider::SegmentTable;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::Admission;
-use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry, shared_manager};
+use rust_olap::upsert::{UpsertConfig, UpsertMode, new_temporary_pk_index_registry};
 
 use crate::common::iceberg_rest_stack;
 
@@ -1045,7 +1045,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
         &parquet,
         LOAD_TABLE,
         sink.as_ref(),
-        &LoadRegistries::default(),
+        &LoadRegistries::temporary().expect("temporary key store"),
     )
     .await
     .expect("FlareDB .loads the nested table");
@@ -1181,8 +1181,10 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
     // The upsert writer's state, as the Kafka task builds it.
     let segment = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
     let segment_slot = Mutex::new(Arc::clone(&segment));
-    let pk_registry = new_pk_index_registry();
-    let manager = shared_manager(&pk_registry, UPSERT_TABLE, &config).expect("upsert manager");
+    let pk_registry = new_temporary_pk_index_registry().unwrap();
+    let manager = pk_registry
+        .shared_manager(UPSERT_TABLE, &config)
+        .expect("upsert manager");
     let bitmaps = new_bitmap_registry();
     let mutable_segments = Arc::new(RwLock::new(vec![Arc::clone(&segment)]));
     let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(

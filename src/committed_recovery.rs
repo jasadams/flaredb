@@ -154,7 +154,8 @@ pub async fn recover_committed_table(
 /// returned in the failures; the other tables are unaffected.
 ///
 /// # Errors
-/// The catalog cannot be read.
+/// The catalog cannot be read, or the shared pool cannot cover an upsert table's
+/// key store memory (startup refuses).
 pub async fn recover_committed_tables(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -170,6 +171,14 @@ pub async fn recover_committed_tables(
     let mut failures = Vec::new();
     for name in names {
         if let Err(error) = recover_committed_table(data_dir, catalog, targets, &name).await {
+            // The pool cannot cover the upsert key store's memory for this table:
+            // startup refuses, naming the numbers, rather than serving without it.
+            if error
+                .chain()
+                .any(|cause| cause.is::<crate::upsert::key_store::PoolRefusal>())
+            {
+                return Err(error.context(format!("recover upsert table '{name}'")));
+            }
             failures.push(TableRecoveryFailure { table: name, error });
         }
     }
@@ -355,11 +364,19 @@ async fn install_upsert_state(
 ) -> Result<()> {
     let (manager, validity) = match committed {
         Some(view) => {
-            let state = view.rebuild_upsert(&upsert.primary_key_columns).await?;
+            let state = view
+                .rebuild_upsert(
+                    &upsert.primary_key_columns,
+                    targets.pk_index_registry.store(),
+                )
+                .await?;
             (state.manager, state.validity)
         }
         None => (
-            PartitionUpsertManager::new(upsert.primary_key_columns.clone()),
+            PartitionUpsertManager::new(
+                targets.pk_index_registry.store(),
+                upsert.primary_key_columns.clone(),
+            )?,
             Vec::new(),
         ),
     };
@@ -375,10 +392,6 @@ async fn install_upsert_state(
         manager.len(),
         files.len(),
     );
-    targets
-        .pk_index_registry
-        .write()
-        .map_err(|error| anyhow::anyhow!("pk registry lock: {error}"))?
-        .insert(table.to_owned(), Arc::new(std::sync::Mutex::new(manager)));
+    targets.pk_index_registry.insert(table, manager)?;
     Ok(())
 }

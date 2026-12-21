@@ -747,11 +747,11 @@ fn shared_upsert_manager(
     let Some(upsert) = upsert else {
         return Ok(None);
     };
-    Ok(Some(rust_olap::upsert::shared_manager(
-        &repl_state.pk_index_registry,
-        table_name,
-        upsert,
-    )?))
+    Ok(Some(
+        repl_state
+            .pk_index_registry
+            .shared_manager(table_name, upsert)?,
+    ))
 }
 
 /// The offsets the table's Iceberg commits have recorded, checked against the

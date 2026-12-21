@@ -26,12 +26,13 @@ use crate::ingestion::transform::TransformConfig;
 use crate::segment::read_source_batches;
 use crate::star_tree::StarTreeConfig;
 use crate::table_settings::TableSettings;
+use crate::upsert::key_store::StoredLocation;
 use crate::upsert::manager::SegmentRef;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
 
 /// The in-memory state a load into an upsert table updates: the primary-key
 /// index and the validity registry, the same ones the streaming seal updates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LoadRegistries {
     /// Primary-key index of every upsert table.
     pub pk_index: PkIndexRegistry,
@@ -40,6 +41,21 @@ pub struct LoadRegistries {
     /// The live table providers: a table that is being streamed into has one, and
     /// the load publishes through it.
     pub providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+}
+
+impl LoadRegistries {
+    /// Empty registries over a temporary key store, for tests and tools that have
+    /// no data directory.
+    ///
+    /// # Errors
+    /// The temporary store cannot be created.
+    pub fn temporary() -> Result<Self> {
+        Ok(Self {
+            pk_index: crate::upsert::new_temporary_pk_index_registry()?,
+            bitmaps: crate::bitmap_registry::new_bitmap_registry(),
+            providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        })
+    }
 }
 
 /// Where a load publishes: the table, its registries and its live provider.
@@ -438,7 +454,7 @@ fn publish_loaded_upsert(
     } = *target;
     // The flush's order: the table's writer lock, then the key index manager.
     let change = || -> Result<()> {
-        let manager = crate::upsert::shared_manager(&registries.pk_index, table_name, upsert)?;
+        let manager = registries.pk_index.shared_manager(table_name, upsert)?;
         let mut manager = manager
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
@@ -466,15 +482,17 @@ fn publish_loaded_upsert(
         // validates every touched segment there before membership changes.
         let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
             std::collections::HashMap::new();
+        let mut priors: std::collections::HashMap<u64, Option<StoredLocation>> =
+            std::collections::HashMap::with_capacity(winners.len());
         for hash in winners.keys() {
-            if let Some(previous) = manager.lookup(*hash)
-                && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
-            {
+            let prior = manager.lookup_stored(*hash)?;
+            if let Some(StoredLocation::Immutable { segment_id, doc_id }) = &prior {
                 invalidations
                     .entry(segment_id.clone())
                     .or_default()
-                    .insert(previous.doc_id);
+                    .insert(*doc_id);
             }
+            priors.insert(*hash, prior);
         }
         crate::bitmap_registry::publish_segment(
             catalog,
@@ -487,21 +505,34 @@ fn publish_loaded_upsert(
         )?;
         // The validity side is published; only mutable-tier rows and the key
         // index remain to update.
+        // Every key's entry moves in one write batch; the mutable-tier rows
+        // they replace are invalidated after it.
+        let mut writes = Vec::with_capacity(winners.len());
+        let mut mutable_rows = Vec::new();
+        let mut added = 0_u64;
         for (hash, doc_id) in winners {
-            let previous = manager.add_record(
+            match priors.remove(&hash).flatten() {
+                None => added += 1,
+                Some(previous @ StoredLocation::Mutable { .. }) => {
+                    mutable_rows.push(manager.resolve(previous)?);
+                }
+                Some(StoredLocation::Immutable { .. }) => {}
+            }
+            writes.push((
                 hash,
-                SegmentRef::Immutable {
+                StoredLocation::Immutable {
                     segment_id: segment_id.clone(),
+                    doc_id,
                 },
-                doc_id,
-            );
-            if let Some((SegmentRef::Mutable(mutable), doc)) =
-                previous.map(|previous| (previous.segment_ref, previous.doc_id))
-            {
-                mutable.invalidate_row(doc)?;
+            ));
+        }
+        manager.write_stored(writes, added)?;
+        for previous in mutable_rows {
+            if let SegmentRef::Mutable(mutable) = previous.segment_ref {
+                mutable.invalidate_row(previous.doc_id)?;
             }
         }
-        manager.enforce_max_entries(upsert.max_entries, table_name);
+        manager.enforce_max_entries(upsert.max_entries, table_name)?;
         drop(manager);
         Ok(())
     };

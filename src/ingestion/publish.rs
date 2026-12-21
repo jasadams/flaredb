@@ -217,14 +217,17 @@ impl SealedPublication<'_> {
         )?;
 
         // Membership and validity are visible together. Apply the staged key
-        // index, evict over the cap, re-point any remaining hot entries and
-        // move the live list to the successor; all infallible.
+        // index, evict over the cap and forget the sealed mutable segment. A
+        // key-index write that fails here reports the seal as failed and the
+        // partition stops, as for a failed snapshot rebuild below.
         if let (Some(ref mut mgr), Some((staged, pk_max_entries))) =
             (publication_manager.as_mut(), staged_index)
         {
-            mgr.apply_staged_segment_index(&new_segment_id, staged);
-            mgr.enforce_max_entries(pk_max_entries, self.table_name);
-            mgr.remap_source_to_immutable(self.segment, &new_segment_id);
+            mgr.apply_staged_segment_index(&staged)?;
+            mgr.enforce_max_entries(pk_max_entries, self.table_name)?;
+            // Every row the source held was admitted through the index and is in
+            // the sealed file, so the staged entries replaced all of the source's.
+            mgr.forget_mutable(self.segment);
         }
         drop(publication_manager);
 
@@ -330,10 +333,11 @@ mod tests {
             .unwrap()
             .table_uuid()
             .to_owned();
-        let manager =
-            std::sync::Mutex::new(crate::upsert::manager::PartitionUpsertManager::new(vec![
+        let manager = std::sync::Mutex::new(
+            crate::upsert::manager::PartitionUpsertManager::new_in_temporary_store(vec![
                 "id".to_owned(),
-            ]));
+            ])?,
+        );
         // The live row was admitted through the key index before the seal.
         {
             let hash = manager.lock().unwrap().hash_primary_key(&batch, 0)?;
@@ -341,7 +345,7 @@ mod tests {
                 hash,
                 crate::upsert::manager::SegmentRef::Mutable(Arc::clone(&source)),
                 0,
-            );
+            )?;
         }
         let (_warehouse, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
         let meta = crate::test_utils::seal_plain(

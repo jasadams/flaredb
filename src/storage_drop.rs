@@ -246,11 +246,8 @@ async fn targeted_table_is_present(
 
 fn release_in_memory_state(name: &str, registries: &DropRegistries<'_>) -> Result<()> {
     crate::bitmap_registry::remove_table_bitmaps(registries.bitmaps, name)?;
-    registries
-        .pk_index
-        .write()
-        .map_err(|error| anyhow::anyhow!("pk registry poisoned: {error}"))?
-        .remove(name);
+    // Deletes the table's keyspace and returns its memtable memory to the pool.
+    registries.pk_index.release_table(name)?;
     crate::ingestion::mutable_table_provider::deregister_table_provider(
         registries.table_providers,
         name,

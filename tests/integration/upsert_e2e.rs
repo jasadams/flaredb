@@ -608,7 +608,8 @@ async fn bitmap_registry_invalidation_across_segments() {
 
     // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
     let bitmap_registry = bitmap_registry::new_bitmap_registry();
-    let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
+    let mut upsert_mgr =
+        PartitionUpsertManager::new_in_temporary_store(vec!["id".to_owned()]).unwrap();
 
     // ── Step 3: Ingest batch 1 into a MutableSegment ─────────────────
     let seg1 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
@@ -666,7 +667,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     // Use the same hashing as the upsert manager to look up bob's existing
     // location. hash_pk_bytes uses the same xxhash64 algorithm as the manager.
     let bob_pk_hash = rust_olap::upsert::manager::hash_pk_bytes(&[&2_i64.to_le_bytes()]);
-    let old_location = upsert_mgr.lookup(bob_pk_hash);
+    let old_location = upsert_mgr.lookup(bob_pk_hash).unwrap();
 
     assert!(
         old_location.is_some(),
@@ -903,7 +904,8 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
 
     // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
     let bitmap_registry = bitmap_registry::new_bitmap_registry();
-    let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
+    let mut upsert_mgr =
+        PartitionUpsertManager::new_in_temporary_store(vec!["id".to_owned()]).unwrap();
 
     // ── Step 3: Ingest batch 1 — three rows with two distinct names ──
     let seg1 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));

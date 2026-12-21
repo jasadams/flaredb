@@ -1,3 +1,4 @@
+pub mod key_store;
 pub mod manager;
 
 use std::collections::HashMap;
@@ -77,43 +78,165 @@ impl UpsertConfig {
     }
 }
 
-/// Registry mapping table names to their PK index managers.
+/// Registry mapping table names to their PK index managers, and the key store
+/// they live in.
 ///
 /// Shared between the ingestion pipeline (writes) and the query optimizer
 /// (reads). Each table has at most one `PartitionUpsertManager` registered
 /// (single-partition for now; multi-partition would use a `Vec`).
 ///
 /// The outer `RwLock` protects the map itself (add/remove tables).
-/// The inner `Mutex` protects each per-table manager (concurrent read-only
-/// lookups still need a lock because `PartitionUpsertManager` is mutable
-/// during ingestion).
-pub type PkIndexRegistry =
-    Arc<RwLock<HashMap<String, Arc<Mutex<manager::PartitionUpsertManager>>>>>;
-
-/// The table's one shared manager, created empty when none is registered yet.
-///
-/// # Errors
-/// The registry lock is poisoned.
-pub fn shared_manager(
-    registry: &PkIndexRegistry,
-    table_name: &str,
-    upsert: &UpsertConfig,
-) -> anyhow::Result<Arc<Mutex<manager::PartitionUpsertManager>>> {
-    let mut registry = registry
-        .write()
-        .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?;
-    Ok(Arc::clone(
-        registry.entry(table_name.to_owned()).or_insert_with(|| {
-            Arc::new(Mutex::new(manager::PartitionUpsertManager::new(
-                upsert.primary_key_columns.clone(),
-            )))
-        }),
-    ))
+/// The inner `Mutex` protects each per-table manager.
+#[derive(Debug)]
+pub struct PkIndex {
+    managers: RwLock<HashMap<String, Arc<Mutex<manager::PartitionUpsertManager>>>>,
+    store: Arc<key_store::UpsertKeyStore>,
 }
 
-/// Create an empty PK index registry.
-pub fn new_pk_index_registry() -> PkIndexRegistry {
-    Arc::new(RwLock::new(HashMap::new()))
+/// The shared handle every writer and reader holds.
+pub type PkIndexRegistry = Arc<PkIndex>;
+
+impl PkIndex {
+    /// The key store the registered managers live in.
+    #[must_use]
+    pub const fn store(&self) -> &Arc<key_store::UpsertKeyStore> {
+        &self.store
+    }
+
+    /// Put a table's registration back as `captured` found it: the manager that
+    /// was registered, or nothing. A manager registered since (a refused start's
+    /// fresh one) is retired.
+    ///
+    /// # Errors
+    /// A lock is poisoned or a keyspace cannot be deleted.
+    pub fn restore(
+        &self,
+        table_name: &str,
+        captured: Option<Arc<Mutex<manager::PartitionUpsertManager>>>,
+    ) -> Result<()> {
+        match captured {
+            None => self.release_table(table_name),
+            Some(previous) => {
+                let current = self.get(table_name)?;
+                if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &previous)) {
+                    return Ok(());
+                }
+                self.managers
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?
+                    .insert(table_name.to_owned(), previous);
+                if let Some(current) = current {
+                    current
+                        .lock()
+                        .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?
+                        .retire()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The table's manager, if one is registered.
+    ///
+    /// # Errors
+    /// The registry lock is poisoned.
+    pub fn get(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<Arc<Mutex<manager::PartitionUpsertManager>>>> {
+        Ok(self
+            .managers
+            .read()
+            .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?
+            .get(table_name)
+            .cloned())
+    }
+
+    /// Register a table's manager, retiring (deleting the keyspace of) any
+    /// manager it replaces.
+    ///
+    /// # Errors
+    /// The registry lock is poisoned or the replaced manager's keyspace cannot
+    /// be deleted.
+    pub fn insert(&self, table_name: &str, manager: manager::PartitionUpsertManager) -> Result<()> {
+        let replaced = self
+            .managers
+            .write()
+            .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?
+            .insert(table_name.to_owned(), Arc::new(Mutex::new(manager)));
+        if let Some(replaced) = replaced {
+            replaced
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?
+                .retire()?;
+        }
+        Ok(())
+    }
+
+    /// Remove a table's manager and delete its keyspace, returning its
+    /// memtable memory to the pool. Nothing is registered under the name
+    /// afterwards.
+    ///
+    /// # Errors
+    /// A lock is poisoned or the keyspace cannot be deleted.
+    pub fn release_table(&self, table_name: &str) -> Result<()> {
+        let removed = self
+            .managers
+            .write()
+            .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?
+            .remove(table_name);
+        if let Some(manager) = removed {
+            manager
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?
+                .retire()?;
+        }
+        Ok(())
+    }
+
+    /// The table's one shared manager, created empty when none is registered yet.
+    ///
+    /// # Errors
+    /// The registry lock is poisoned, or the pool refuses the table's memtable memory.
+    pub fn shared_manager(
+        &self,
+        table_name: &str,
+        upsert: &UpsertConfig,
+    ) -> Result<Arc<Mutex<manager::PartitionUpsertManager>>> {
+        let mut managers = self
+            .managers
+            .write()
+            .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?;
+        if let Some(existing) = managers.get(table_name) {
+            return Ok(Arc::clone(existing));
+        }
+        let created = Arc::new(Mutex::new(manager::PartitionUpsertManager::new(
+            &self.store,
+            upsert.primary_key_columns.clone(),
+        )?));
+        managers.insert(table_name.to_owned(), Arc::clone(&created));
+        Ok(created)
+    }
+}
+
+/// Create an empty PK index registry over `store`.
+pub fn new_pk_index_registry(store: &Arc<key_store::UpsertKeyStore>) -> PkIndexRegistry {
+    Arc::new(PkIndex {
+        managers: RwLock::new(HashMap::new()),
+        store: Arc::clone(store),
+    })
+}
+
+/// A registry over a temporary 64 MiB store with an unlimited pool, for tests
+/// and tools that have no data directory. The store's directory is removed when
+/// the last handle drops.
+///
+/// # Errors
+/// The temporary store cannot be created.
+pub fn new_temporary_pk_index_registry() -> Result<PkIndexRegistry> {
+    Ok(new_pk_index_registry(
+        &key_store::UpsertKeyStore::open_temporary(key_store::MIN_BUDGET_BYTES)?,
+    ))
 }
 
 #[cfg(test)]

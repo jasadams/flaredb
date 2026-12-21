@@ -355,7 +355,7 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
     .await?;
     let registry = new_bitmap_registry();
     let registries = LoadRegistries {
-        pk_index: rust_olap::upsert::new_pk_index_registry(),
+        pk_index: rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
         bitmaps: Arc::clone(&registry),
         providers: Default::default(),
     };

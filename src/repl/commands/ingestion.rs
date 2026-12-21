@@ -169,8 +169,18 @@ fn capture_table_registrations(
     };
     let mutable = capture_entry(&state.mutable_segments_registry, table)?;
     let published = capture_entry(&state.table_provider_registry, table)?;
-    let pk = capture_entry(&state.pk_index_registry, table)?;
-    let bitmaps = capture_entry(&state.bitmap_registry, table)?;
+    let pk = {
+        let registry = Arc::clone(&state.pk_index_registry);
+        let captured = registry.get(table)?;
+        let table = table.to_owned();
+        move || registry.restore(&table, captured)
+    };
+    let bitmaps = {
+        let registry = Arc::clone(&state.bitmap_registry);
+        let captured = rust_olap::bitmap_registry::table_validity(&registry, table)?;
+        let table = table.to_owned();
+        move || rust_olap::bitmap_registry::restore_table_validity(&registry, &table, captured)
+    };
     let health = capture_health(&state.health_registry, table)?;
     let ctx = ctx.clone();
     Ok(move || {
