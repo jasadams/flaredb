@@ -1737,11 +1737,14 @@ These are flagged, not resolved here.
    journal, pinning, worker or allocator settings on the strength of this spike. Recorded
    measurements, not proposals: manual journal persist, disabling pinning, one worker, a
    2-arena cap (the image already sets it) and a post-ingest compaction after bulk rebuild
-   (2.1 s at 10M) each changed the numbers as tabled above. **Unexplained or not measured:**
-   the split of the ~287 MB of unaccounted live memory; why an arena cap of 2 made
-   update-uniform 10–17× slower in two runs; the mechanism of the small-budget slowdown (cache
-   hit rate not counted); the cost of compaction after bulk ingest at 100M; Linux behaviour
-   at 100M; and the whole-map and in-memory arms at 100M (they need a larger machine).
+   (2.1 s at 10M) each changed the numbers as tabled above. **Unexplained or not measured:** how the arena cap changes which cache
+   shard the filter blocks land in (or the order of table ids), since the slowdown it
+   showed is the cache-retention cost of a 1.5 MB filter block re-read and checksummed per
+   lookup, not allocator work; the shard of each block (not captured); the 4.4× Linux versus
+   macOS difference in the small-budget slowdown (macOS not profiled); the accounted
+   memtable bytes at the instant of the 10M heap peak and an uninstrumented heaptrack peak;
+   the compaction time after bulk ingest at 100M; Linux behaviour at 100M; and the whole-map
+   and in-memory arms at 100M (they need a larger machine).
 
 5. **Server crate granularity. Decided 2026-12-12 (Jason): keep the crate count low until
    there is a reason.** Three crates as above: `flaredb-engine`, `flaredb-kafka` and one
