@@ -93,6 +93,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [dev-dependencies]
 crc32fast = "1"
+# FLA-250: measurement-only spike for the upsert primary-key map (open decision 4).
+# Dev-dependency only; production does not use it until FLA-251.
+fjall = "3.1"
 tower = { version = "0.5", features = ["util"] }
 testcontainers = "0.25"
 expectrl = { version = "0.7", default-features = false }

@@ -1287,6 +1287,542 @@ These are flagged, not resolved here.
      checkpoint/restore support, a question for Koral's own backlog.
    - Tickets: FLA-250 (spike: per-row cost cached and spilled, rebuild time, disk per key,
      no `-sys` crates) and FLA-251 (the switch). Phase 3 is not done until FLA-251 lands.
+
+   **FLA-250 measurement (2026-12-16).** `tests/integration/upsert_key_store_spike.rs` is an
+   ignored, release-only measurement (`!cfg!(debug_assertions)` is asserted), one process per
+   arm and size. Machine: Apple M1 Max, 10 cores, 32 GiB, macOS 27.2.1, rustc 1.98.0, profile
+   `release`. fjall 3.1.13 / lsm-tree 3.1.10 with default features (`lz4`); the write-ahead
+   log uses fjall's default per-write `PersistMode::Buffer` (no `fsync`) unless the arm says
+   otherwise; default worker pool. fjall's dependency tree is pure Rust: no `-sys` crate and
+   no build script in the `fjall` subtree (its only system-binding crate is `libc`, already
+   a transitive dependency of FlareDB through tokio/parking_lot, and it compiles no C). The
+   key is the manager's xxh64 PK hash (8 bytes). The value is the real `RecordLocation`: in
+   memory a `SegmentRef::Immutable` with an owned segment id (29-byte fixture ids;
+   `size_of::<RecordLocation>()` = 32) plus `doc_id`; in fjall a 40-byte encoding of the
+   same fields, decoded and asserted equal before measuring. The in-memory baseline is the
+   rebuilt-from-Iceberg state (one owned `segment_id` string per entry); live ingestion
+   stores `SegmentRef::Mutable(Arc)` and is cheaper per entry, so "spilled fjall uses less
+   memory than today's map" is a statement about the rebuilt state. Three workloads, every
+   row a lookup plus a write, medians over batches (100k-row batches at 1M keys, 1M-row
+   batches at 10M). The whole-map budget is 3× the measured whole-map memtable footprint
+   (112 B/key) at **70% memtable / 30% block cache**; the spilled case is **one tenth of the
+   whole-map budget total at 50/50**; `FLA250_BUDGET_TOTAL_BYTES` fixes the total.
+
+   All 1M and 10M figures below are one sweep on 2026-12-15/16 with load average 4–6 (rebuild
+   arms 17–21; the manual-journal 10M arm 8–28; see the notes). No arm swapped.
+
+   | keys | arm | budget (memtable + cache) | insert | update-uniform | update-recent |
+   |---|---|---|---|---|---|
+   | 1M | today's `HashMap` | — | 105 ns / 7.4M rows/s | 358 ns / 2.8M rows/s | 285 ns / 3.5M rows/s |
+   | 1M | fjall, whole map | 337 MB (236 + 101) | 3.23 us / 292k rows/s | 4.86 us / 206k rows/s | 5.14 us / 195k rows/s |
+   | 1M | fjall, 10% budget | 34.6 MB (17.8 + 16.8) | 3.46 us / 85k rows/s | 48.6 us / 19.9k rows/s | 18.1 us / 38.4k rows/s |
+   | 10M | today's `HashMap` | — | 140 ns / 5.9M rows/s | 425 ns / 2.3M rows/s | 387 ns / 2.6M rows/s |
+   | 10M | fjall, whole map | 3.36 GB (2.35 + 1.01) | 5.19 us / 200k rows/s | 5.83 us / 170k rows/s | 6.03 us / 162k rows/s |
+   | 10M | fjall, 10% budget | 337 MB (169 + 168) | 4.55 us / 220k rows/s | 19.0 us / 51k rows/s | 7.20 us / 119k rows/s |
+   | 10M | fjall, **fixed 34.6 MB** (the 1M-derived tenth) | 34.6 MB (17.8 + 16.8) | **100 us** / 7.7k rows/s | **223 us** / 4.4k rows/s | **116 us** / 7.6k rows/s |
+   | 100M | fjall, 10% budget | 3.36 GB (1.68 + 1.68) | 6.38 us / 153k rows/s | 10.9 us / 68k rows/s | 10.9 us / 91k rows/s |
+   | 100M | today's `HashMap`, fjall whole map | not run (about 17 GB and 29 GB of RAM on a shared 32 GiB machine) | — | — | — |
+
+   The 100M insert median is over 100 batches of 1M rows; its two update workloads are 5M
+   rows each (5 batches). Load average 3.8–5.4 throughout, no swapping.
+
+   Run-to-run variance is large for the spilled arm: the same 10M tenth configuration
+   measured 9.07 us update-uniform in an earlier sweep and 19.0 us in this one (the split
+   sweep's 50/50 arm, which is the same configuration, measured 11.5 us). Treat differences
+   under 2× between spilled-arm runs as noise; the whole-map arm repeated within 15%.
+
+   **Finding 1: the budget has to scale with the map.** The fixed 34.6 MB budget on 10M keys
+   (3.5 B per key) is 12–22× slower than the same fjall on a 337 MB budget (34 B per key):
+   insert 22×, update-uniform 12×, update-recent 16×. The same 34.6 MB budget on 1M keys
+   (35 B per key) was fast on inserts (3.46 us, so 100 us at 10M is 29× worse) and 4.6×
+   slower on update-uniform. The slowdown is measured; its mechanism is discussed
+   under "Cause of each slowdown measured" below. The point between 3.5 and 34 B/key where
+   it starts was not measured, so no threshold is claimed.
+
+   Process CPU per row (`ps -o time` over the workload; includes fjall's background flush and
+   compaction threads): memory 0.145/0.43/0.39 us at 10M; fjall whole 5.2/5.8/6.0 us;
+   fjall 10% 4.8/20.6/7.6 us; fixed 34.6 MB 102/226/119 us. CPU tracks wall time closely
+   (background threads are not hidden), so wall per-row figures are fair for the ingest
+   comparison below.
+
+   **Ingest impact.** FLA-214's single-partition ingest path costs about 41–44 us of CPU
+   per row. Adding fjall's CPU per row: whole map at 10M adds 12–14% (5.2–6.0 us); the 10%
+   budget adds 11% for inserts (4.8 us), 49% for update-uniform (20.6 us; this arm varied 2×
+   between sweeps) and 18% for update-recent (7.6 us); the fixed 34.6 MB budget at 10M would
+   add 240–540% and is not viable. Manual journal persist at 10M took 3.05 us of CPU per insert (7%) and
+   7.4 us per update-uniform (17%).
+
+   **Rebuild from scratch** (one fresh keyspace per row, 10% budget — 34.6 MB at 1M, 337 MB at
+   10M — at load 17–21):
+
+   | keys | path | time | throughput | RSS growth | table disk |
+   |---|---|---|---|---|---|
+   | 1M | row-by-row `insert` | 2.58 s | 387k rows/s | +62 MB | 22.27 B/key |
+   | 1M | sorted bulk ingest of real `(key, value)` pairs | 0.19 s (0.009 prepare + 0.035 sort + 0.147 ingest) | 6.8M rows/s ingest | +60 MB | 17.31 B/key |
+   | 10M | row-by-row `insert` | 35.6 s | 281k rows/s | +582 MB | 25.33 B/key |
+   | 10M | sorted bulk ingest of real pairs | 1.74 s (0.088 prepare + 0.458 sort + 1.194 ingest) | 8.4M rows/s ingest | +566 MB | 19.37 B/key |
+   | 100M | row-by-row `insert` (67 tables, 14 in L0 after insert) | 492 s | 203k rows/s | +4.27 GB | 26.33 B/key |
+   | 100M | sorted bulk ingest of real pairs | 17.8 s (0.91 prepare + 5.02 sort + 11.86 ingest) | 8.4M rows/s ingest | +5.49 GB | 20.22 B/key |
+
+   At 100M, bulk is 28× faster than row by row; the budget used is the 3.36 GB tenth for both,
+   and the bulk RSS (+5.49 GB, of which 4.80 GB is the pair vector at 48 B/pair) is *more*
+   than the 3.36 GB budget, so a bulk rebuild is not bounded by `--upsert-key-memory`.
+
+   Bulk ingest is about 14–20× faster than row by row. It needs the **real pairs in memory**,
+   because the value belongs to the key: 48 B/pair (`(u64, [u8; 40])`), so 48 MB at 1M,
+   480 MB at 10M and ~4.8 GB at 100M, measured inside the sampled window (sort time and
+   memory included; RSS growth equals the pair vector). A 100M bulk rebuild therefore needs
+   either ~5 GB of scratch memory or a source that yields the pairs already sorted by hash,
+   which is an FLA-251 design point. Row-by-row rebuild keeps memory bounded by the budget.
+
+   **The store right after a bulk rebuild.** Decision 4 rebuilds the map from Iceberg at every
+   startup, so the state production runs on is the one a rebuild leaves, not the settled one.
+   lsm-tree opens bulk-ingested tables as L0 runs with `pin_filter = false` and
+   `pin_index = false` (`lsm-tree/src/tree/ingest.rs:288-303`), and the `rebuild-bulk` arm
+   above compacts straight after ingest without running the workloads. The
+   `bulk-then-workloads` arm ingests the first 90% of 10M keys the same way (10% budget, load
+   ~4) and then runs the three workloads, with and without a `major_compact` in between:
+
+   | store state | insert (1M new keys) | update-uniform | update-recent | tables after |
+   |---|---|---|---|---|
+   | bulk ingest, no compaction (7 L0 tables, 1.10 s) | **18.1 us** | 18.9 us | 7.1 us | 14 (3 in L0) |
+   | bulk ingest, then `major_compact` (2.09 s, 7 → 3 tables, +13 MB RSS) | 3.82 us | 8.16 us | 5.97 us | 14 (3 in L0) |
+   | row-by-row rebuild (the default store, for reference) | 4.55 us | 19.0 us | 7.20 us | — |
+
+   Leaving the freshly bulk-ingested runs unpinned makes inserts of new keys 4.7× slower
+   (every absent-key lookup reads a filter through the block cache, the same mechanism that
+   made the pinning-disabled variant 15–23× slower); the update workloads stay within the
+   2× run-to-run spread seen elsewhere. A compaction right after ingest restores the pinned
+   state for 2.1 s at 10M and no extra memory. **Compaction time at 100M was not measured**
+   (compaction rewrites the data, so it grows with it), so FLA-251 must either time it there
+   or accept row-by-row rebuild (203k rows/s at 100M, bounded memory).
+
+   **Disk.** After the memtable is rotated and `major_compact` settles, keyspace tables are
+   22.3 B/key at 1M and 25.5 B/key at 10M for row-by-row stores, and 17.3/19.4 B/key for
+   bulk-ingested ones. fjall preallocates 64 MiB per **journal file**, and a database has one
+   journal shared by all keyspaces, so FLA-251's one store per process pays it once, not per
+   upsert table. A budget that never flushes (the whole-map case) never rotates that
+   journal, so the WAL grows with the writes until the first flush.
+
+   **Memory: what `--upsert-key-memory` can and cannot bound.** Peak RSS is sampled every
+   250 ms. fjall's own accounting is `write_buffer_size` (memtables) plus `cache_size` (block
+   cache). Process RSS growth over the starting process, by budget (10M keys unless noted):
+
+   **One definition** is used for the "outside" columns: *outside the budget* = peak RSS
+   growth minus the configured budget total. (Checkpoint lines in the raw output give
+   *outside fjall's accounting* = RSS growth now minus cache plus memtable bytes now, both read
+   at the same moment; the 2026-12-21 reruns report that, and the earlier runs' mixed
+   peak-versus-checkpoint figure is no longer used.)
+
+   | budget | total budget | peak RSS growth | multiple of budget | outside the budget |
+   |---|---|---|---|---|
+   | fixed 34.6 MB, 10M keys | 34.6 MB | 164 MB | 4.7× | 129 MB |
+   | 64 MiB, 10M keys (earlier run) | 67 MB | 182 MB | 2.7× | 115 MB |
+   | 10% of whole map, 10M keys | 337 MB | 786 MB | 2.3× | 449 MB |
+   | 10% of whole map, 100M keys | 3.36 GB | 6.42 GB | 1.9× | 3.06 GB |
+   | whole map, 10M keys | 3.36 GB | 2.92 GB | 0.87× | inside |
+
+   At 1M keys the 34.6 MB budget grew 99 MB (2.9×). The memory arm costs 205 B/key at 1M, the
+   whole-map fjall store 292–298 B/key, the 10% store 79–99 B/key.
+
+   **Where the memory outside `cache_size` and `write_buffer_size` can come from (read from
+   fjall 3.1.13 / lsm-tree 3.1.10 source; paths below are inside those crates).** Only fjall's
+   block cache (`Database::builder().cache_size`) and the write-buffer counter are budgeted;
+   the following live outside them:
+   - **Pinned index and filter blocks, per table, resident for the table's life.** Default
+     pinning: index blocks pinned in L0 and L1, filter blocks pinned in L0 only
+     (`lsm-tree/src/config/mod.rs:263-264`; read in `table/mod.rs:506-545`, sizes at
+     `table/mod.rs:169-184`). Filters are bloom at 10 bits per key
+     (`config/mod.rs:288`) = 1.25 B/key; index entries are one per 4 KiB data block
+     (`config/mod.rs:261`, data blocks compress to ~25 B/key of disk), well under 1 B/key. So
+     pinned structures are ~1.5 B/key **only for L0 and L1**: L1's target is 4 × 64 MiB = 256 MiB (`compaction/leveled/mod.rs:138-139,184`). L0 is
+     triggered at 4 tables but is not capped there: **14 L0 tables were measured at 100M**, and
+     writes only stall at 20 L0 runs and halt at 30 (`fjall/src/keyspace/mod.rs:800-810`,
+     `check_write_halt` at 793). So the pinned estimate is ~15–30 MB for a settled store, and
+     more while compaction lags. Heaptrack at 10M (below) shows 5.8 MB of filter and index
+     block loads and 1.7 MB of top-level index at the peak.
+     They do not explain a 570–620 MB gap at 10M keys.
+   - **Memtable heap above its accounted size.** fjall's counter rises on each insert
+     (`fjall/src/keyspace/mod.rs:954`, by `key.len() + value.len() + size_of::<InternalValue>()`
+     from `lsm-tree/src/memtable/mod.rs:151-153`, the 112 B/entry calibration) and falls only
+     after a flush has finished (`fjall/src/flush/worker.rs:32`, by the sum of the flushed
+     memtables' sizes, `lsm-tree/src/abstract_tree.rs:96`), so it already includes sealed
+     memtables that are waiting to flush. *Per entry:* heaptrack's per-call sizes for the
+     update inserts are 88 B for the skiplist node (4.40 MB over 50,000 calls) and 48 B for
+     the value slice (2.40 MB over 50,000), 136 B against the counter's 112 B, so 1.21×
+     (the node is `value` 16 B + `InternalKey` 32 B + `refs_and_height` 8 B + a tower of 8 B
+     pointers per level, `crossbeam-skiplist/src/base.rs:77-92`, plus glibc rounding). *At the
+     10M peak that does not account for the observed heap:* heaptrack saw 265.3 MB of nodes
+     and 144.7 MB of value slices, which is 3.01M entries at 88 B and at 48 B; fjall's counter
+     peaked at 167,178,816 B (`memtable_peak_bytes` in the run log), 1.49M entries at 112 B.
+     So about **1.5M entries, one full `max_memtable_size` of them, were alive that the
+     counter did not count**, 2.0× the counted entries and 2.4× the counted bytes. The sealed
+     queue cannot explain it (it is counted). *Confirmed (gdb, 1M keys, 34.6 MB budget,
+     `target/fla250-runs/memdrop_1m.txt` and `memdrop_1m_bt.txt`):* a flushed memtable stays
+     alive until the **next rotation**, not until its own flush finishes. `register_tables`
+     appends a new `SuperVersion` without the flushed sealed memtables
+     (`lsm-tree/src/tree/mod.rs:469-477`, `version/super_version.rs:148-150`) and the counter
+     drops at once (`fjall/src/flush/worker.rs:32`), but the `maintenance` that
+     `register_tables` runs uses the old GC watermark, and `maintenance` keeps the newest
+     version below the watermark (`version/super_version.rs:70-100`), which is the one whose
+     sealed list holds the flushed memtable. The watermark is only pulled up by
+     `Keyspace::inner_rotate_memtable` (`fjall/src/keyspace/mod.rs:756-777`: `pullup()`, then
+     `maintenance` with the new watermark), so the memtable's `Arc<SealedMemtables>` is
+     dropped there. Breakpoints on `Arc<Memtable>::drop_slow`, `Tree::register_tables`
+     and `Tree::rotate_memtable` during the 1M preload logged 7 rotations, 6 flush
+     registrations and 5 memtable frees; **every free was within 1 ms of a rotation**, and a
+     free came 0.311, 0.335, 0.322, 0.352 and 0.388 s after the registration of its flush
+     (the stack of each free is `drop_slow<Memtable>` ← `SealedMemtables` ← `SuperVersion`
+     ← `maintenance` ← `inner_rotate_memtable` ← `worker_tick`). So between a flush's
+     completion and the next rotation (about 0.33 s of each ~0.45 s memtable cycle in this
+     run) one more full memtable is alive than the counter charges, which is the
+     ~1.5M-entry excess at the 10M peak. (`lsm-tree` even has
+     `SuperVersions::memtable_size_sum`, `version/super_version.rs:44`, `abstract_tree.rs:30`,
+     which sums memtable bytes across retained versions; fjall never calls it.) This
+     explains the size of the excess by arithmetic and by the measured timing; the live
+     memtable bytes were not re-measured at the same instant with both counts. *Bound:* fjall halts
+     writes when 4 sealed memtables are queued (`keyspace/mod.rs:811-818`), so the count is at
+     most 5 per keyspace, but the bytes are not bounded by 5 × `max_memtable_size`: rotation is
+     requested with `try_send` and carried out by a worker (`keyspace/mod.rs:825-832`), so the
+     active memtable keeps growing past `max_memtable_size` while the workers are busy, by an
+     amount that was not measured. In these runs the counter's peak stayed at or below one
+     `max_memtable_size` (1.11 GB against 1.68 GB at 100M row-by-row). Nothing caps the
+     total across keyspaces: fjall's `Builder::max_write_buffer_size` is `#[deprecated]` and
+     its value is never read (`fjall/src/builder.rs:127-146`; the field
+     `max_write_buffer_size_in_bytes` has no reader in `fjall/src`), so only each keyspace's
+     `max_memtable_size` bounds memtables. The `max_journaling_size` (default 512 MiB,
+     `builder.rs:118`) only decides when to rotate keyspaces to shrink the journal
+     (`worker_pool.rs:212`).
+   - **Flush and compaction workspace.** A table being written buffers one `u64` hash per key
+     for its bloom filter until it is finished (`table/writer/filter/full.rs:16`,
+     `partitioned.rs:26`), 8 B × keys in the output table (a 64 MiB table is ~2.5M keys, so
+     ~20 MB), once per concurrent flush or compaction; the worker pool runs up to
+     `min(cores, 4)` threads (`fjall/src/db_config.rs:53,70`). Input and output blocks in
+     flight are also outside the block cache. That is on the order of 100 MB for four
+     concurrent jobs, and it exists only while they run (a `major_compact` checkpoint at the end
+     of each arm sets it at its peak).
+   - **File descriptors.** The descriptor table holds 150 entries on macOS and 900 elsewhere
+     (`db_config.rs:52-60,75`; set with `max_cached_files`, `builder.rs:103`); entries are
+     `Arc<File>`, a few hundred bytes each, negligible.
+   - **Allocator retention.** Freed workspace is not returned to the OS promptly; this is
+     probably a large part of the remainder, but nothing in the source or our runs measures it.
+
+   **What was measured to attribute the rest (2026-12-21, 10M keys, 337 MB tenth budget,
+   default settings).** The harness ran the arm with `FLA250_PROBE=1`, which at the
+   `after_preload` and `after_updates` checkpoints runs `footprint`, `vmmap -summary` and
+   `heap -s` against its own pid on macOS, and on Linux (Docker linux/arm64 on
+   `rust:1.98.0-trixie`, 10 CPUs, load 2–5) reads `/proc/self/smaps_rollup` and calls glibc
+   `malloc_info` through `gdb`. At each checkpoint the RSS and fjall's accounting were read at
+   the same moment. Results at `after_updates`:
+
+   | | Linux glibc, default arenas | Linux glibc, `MALLOC_ARENA_MAX=2` | macOS system allocator |
+   |---|---|---|---|
+   | RSS (anonymous) | 935 MB (920) | 897 MB (883) | footprint 668 MB |
+   | RSS growth over the arm's baseline, now / peak | 778 / 796 MB | 740 / 760 MB | 762 / 808 MB |
+   | fjall accounted (cache + memtables) | 213 MB | 212 MB | 213 MB |
+   | allocator arenas / zones | 7 arenas, 785 MB | 2 arenas, 746 MB | 1 zone, 804 MB virtual, 777 MB resident |
+   | live bytes in the allocator | ~500 MB (arenas minus free) | ~499 MB | 592 MB (includes the harness's own ~160 MB) |
+   | **free but resident in the allocator** | **285 MB (36% of arenas)** | **247 MB (33%)** | **148 MB fragmented (20%) + 107 MB freed large blocks; footprint calls 225 MB "reclaimable"** |
+   | memory outside fjall's accounting, now | 565 MB | 528 MB | 549 MB |
+
+   The harness's own vectors (the 10M hashes and the update targets, ~160 MB) are
+   `mmap`ed chunks that glibc reports separately (11 chunks, 160 MB) and are in the arm's
+   baseline, not in its growth. Arena memory 785 MB = 213 MB fjall accounts + ~287 MB live
+   that fjall does not account + 285 MB free-but-resident. So on Linux the 565 MB outside
+   fjall's accounting is **about half live structures and half retained free memory**; the
+   macOS split is the same order (live 592 − 160 harness − 213 accounted = ~220 MB, free 185–290 MB).
+   The retention grows with churn: at `after_preload` glibc held 135 MB free of 717 MB (19%),
+   at `after_updates` 285 MB of 785 MB (36%) while flushes, compactions and cache turnover ran.
+   The free memory is not a few idle arenas: 285 MB is spread over 32,419 free chunks (mean
+   8.8 KB), against the ~5 KB cache blocks (the macOS heap histogram shows 32,782 live
+   5 KB allocations, the block cache) that churn through the same arenas; that is
+   fragmentation between allocations of different lifetimes.
+
+   **Does it match the known RocksDB/glibc pattern?** Partly. RSS above cache plus memtables
+   from allocator retention under block-cache churn is the pattern Cloudflare, Confluent and
+   Mark Callaghan describe, and the size here is of that kind (retained free memory is
+   285 MB, 36% of the heap, growing with churn). The *per-thread-arena* mechanism is not what
+   we see: only 7 arenas existed with default settings, and capping at 2 (diagnostic only)
+   reduced free-but-resident memory by 13% (285 → 247 MB) and peak RSS growth by 4.5%
+   (796 → 760 MB); fragmentation inside the arenas dominates. **The shipped image already
+   sets `MALLOC_ARENA_MAX=2` (`Dockerfile`, the `ENV` after the `FROM scratch` stage), so the
+   `MALLOC_ARENA_MAX=2` column is the production-equivalent one.** In two runs of that
+   setting update-uniform took 113 and 183 us/row against 11.0 us with default arenas
+   (CPU 114 and 186 us/row, so it is CPU time, not waiting), update-recent 18.0 and 19.2 against
+   8.8 us, and insert was unchanged (4.4 and 4.6 against 4.5 us). The second run's memory:
+   RSS growth now 717 MB, 719 MB in the two arenas of which 219 MB free (30%). The cause of
+   the arena-cap slowdown was not examined (lock contention between the foreground thread
+   and the flush and compaction threads for two arenas is a hypothesis, untested); it
+   is a measured difference between the default and the shipped setting on this workload and
+   is raised to the coordinator.
+
+   **Attributed memory breakdown (10M keys, 10% budget, Linux, default arenas, `after_updates`).**
+   fjall's cache 168 MB and memtables 45 MB (accounted); live structures fjall does not
+   account ~287 MB; free-but-resident allocator memory 285 MB; plus the harness's own 160 MB
+   outside the arm. The heaptrack stack breakdown (below) names the live part: at its peak
+   memtable skiplist nodes and value slices (410 MB, against a counter that peaked at 167 MB)
+   and block buffers (161 MB), with pinned filter and index loads at 5.8 + 1.7 MB. The ~287 MB
+   was measured at `after_updates` and the heaptrack peak at a different instant under a
+   slowed run, so the two are not the same quantity; **unexplained:** the share of the
+   ~287 MB at `after_updates` that is memtable heap, which entries the counter missed (the
+   retained-`SuperVersion` cause above is confirmed by gdb at 1M, not measured at 10M), and why glibc retention is 36%
+   at `after_updates` against 19% at preload (attributed to churn, not traced to a code path).
+
+   **Measured settings experiments (observations only).** Against the default settings
+   (10M, 337 MB tenth budget, load 4–6; macOS: 786 MB RSS growth, insert / update-uniform /
+   update-recent 4.55 / 19.0 / 7.20 us):
+
+   | setting | RSS growth | insert / update-uniform / update-recent |
+   |---|---|---|
+   | index and filter pinning disabled | 682 MB | 107 / 79.2 / 105 us |
+   | `worker_threads(1)` | 785 MB | 4.75 / 8.35 / 6.54 us |
+   | `manual_journal_persist(true)` (load 8–28, the less reliable run) | 88 B/key vs 79 | 2.55 / 6.67 / — us (1M, 34.6 MB: insert 1.98 vs 3.46 us, updates unchanged) |
+
+   Pinning disabled lowered RSS growth by 104 MB in a run that was 4–23× slower, so that
+   figure is not a measurement of pinned blocks (heaptrack shows 5.8 + 1.7 MB at 10M); one worker changes
+   neither memory nor speed; manual journal persist lowers insert and update-uniform time.
+   These are recorded as measurements. None of them is proposed for FLA-251.
+   `max_write_buffer_size` is a no-op in this fjall version and was not run. fjall options
+   worth knowing: keyspace options are stored when the keyspace is created and ignored on
+   every later open (`fjall/src/db.rs:468-480` creates only when absent;
+   `fjall/src/recovery.rs:76` reloads the stored options), so changing pinning, block size or
+   filter settings in code has no effect on an existing store; the cache size is fixed when
+   the database is opened (`builder.rs:48`, no runtime resize); the cache is split into
+   shards, `cores × 4` rounded up to a power of two (`quick_cache/src/options.rs:128`,
+   `sync.rs:143`) — 64 shards on a 10-core machine, so a 168 MB cache is 64 shards of
+   ~2.6 MB — and an item is admitted only if its weight is at most the shard's hot
+   allocation, which lsm-tree sets to 80% (`lsm-tree/src/cache.rs:85`, `.hot_allocation(0.8)`,
+   overriding quick_cache's 97% default at `quick_cache/src/options.rs:1`; the check is at
+   `quick_cache/src/shard.rs:341,1019,1083`). So a block heavier than 80% of one shard
+   (168 MB cache: 2.1 MB of a 2.6 MB shard; 16.8 MB cache: 210 KB of a 262 KB shard) is never
+   cached.
+
+   **Cause of each slowdown measured (perf, strace and heaptrack on Linux, 2026-12-21).**
+   Profiled at 1M keys on Linux in Docker (linux/arm64, `rust:1.98.0-trixie`, 10 CPUs, load
+   1–4) with a build that keeps symbols (`strip = true` in `[profile.release]` otherwise
+   leaves perf with bare addresses), update phase shortened to 50k rows with
+   `FLA250_UPDATE_BATCH_ROWS`:
+   - **Small budget (34.6 MB at 1M keys, 215–260 us per update-uniform row, CPU = wall).**
+     `perf record` of the update phase: **84.7% of samples in
+     `xxhash_rust::xxh3::hash_long_internal_loop`** (NEON loop), 9.8% in the kernel's
+     `__arch_copy_to_user` under `pread64`, under 1% in everything else (skiplist, quick_cache,
+     malloc). The call graph (dwarf unwinding) is `FjallArm::update` → `Tree::get` →
+     `Table::get` → `util::load_block` → `Block::from_file` → `xxh3_128_long_impl` (the
+     block checksum), i.e. each lookup reads a block from the table file and checksums all of
+     it. `strace -e pread64` over the whole 50,000-row update-uniform phase
+     (`target/fla250-runs/phase_strace_1m_default.txt`) counted 73,142 reads, of which
+     **39,035 were 994,853 bytes** (a ~1 MB block, the full-table filter block read in
+     `Table::get`, `lsm-tree/src/table/mod.rs:245-273`) and the rest ~4.7 KB data blocks: 0.78
+     large reads per lookup. The profile share (85% in the block checksum plus 10% in the copy
+     from the file) shows where the time goes; per-row time (419–530 us under the tracers, 215–260 us
+     untraced) was not divided between the read, the checksum and the rest beyond that.
+   - **Unpinned blocks (4–23× slower):** same code path: a block that is not pinned is
+     read through `load_block` (`table/mod.rs:259-273`); with the cache unable to retain it
+     the read and checksum repeat on every lookup, as above.
+   - **At 10M keys on the 337 MB budget the same thing happens in the slow runs, which
+     were the `MALLOC_ARENA_MAX=2` ones:** `strace` over the whole 100,000-row update-uniform
+     phase of a capped run (`phase_strace_10m_arena2.txt`; 182 us/row under strace) counted 84,850
+     reads, **11,716 of them 1,532,790 bytes** (the 10M-key filter block): 0.12 per lookup, one
+     lookup in 8.5. A default-arena run read 45 blocks in a 6 s window
+     (`strace10m_default.txt`, 10.7 us/row). Perf of the update phase (above) put 77% of the
+     capped run's samples in the checksum and the file copy. The gdb count on the capped run
+     (`phase_gdb_10m_arena2.txt`) shows **no overweight rejection** at 10M (the 1.5 MB block
+     is under the 2.1 MB hot target) but 8,356 `advance_hot` and 58,553 `advance_cold` sweeps
+     in the phase, so at 10M the block is admitted and then evicted, unlike at 1M where it is
+     rejected.
+   - **Why the block is retained in some runs and not others (quick_cache 0.6.24 as
+     lsm-tree configures it, plus counts).** The cache is 64 shards (cores × 4 rounded up to
+     a power of two, `quick_cache/src/sync.rs:143`), each a CLOCK-Pro-style queue with a
+     shard capacity of `cache bytes ÷ 64` and a **hot target of 80% of that**
+     (`lsm-tree/src/cache.rs:85`; `quick_cache/src/shard.rs:341`). An item weighs
+     `header + uncompressed length` (`lsm-tree/src/cache.rs:32-37`), so a ~1 MB filter block
+     weighs ~1 MB. (1) *Rejection:* `insert` drops any item heavier than the hot target and
+     removes a resident copy (`shard.rs:1019-1027`, `handle_insert_overweight` at 1128-1151).
+     With the 34.6 MB budget a shard is 262 KB and the hot target 210 KB, so the 995 KB filter
+     block is always refused: a gdb breakpoint on `handle_insert_overweight` (block-cache
+     instantiation) counted **37,379 hits over the 50,000-row update phase** (0.75 per lookup;
+     `phase_gdb_1m_default.txt`), with 13,070 `advance_hot` and 27,775 `advance_cold` sweeps,
+     which matches the 39,035 large reads (0.78 per lookup) in the strace of the same phase. (2) *Competition:* an item that passes is admitted hot only while
+     `weight_hot + weight ≤ hot target`, otherwise cold; sweeps (`advance_cold` at
+     `shard.rs:738`, `advance_hot` at 799) give a block at most two reference credits
+     (`MAX_F = 2`, `shard.rs:20`), consumed one per hand pass, and evict it at zero. On the
+     337 MB budget a shard is 2.6 MB with a 2.1 MB hot target, so a 1.5 MB filter block fits,
+     but **two such blocks in the same shard cannot both stay hot**, and the one evicted is
+     read and checksummed again on its next lookup. Which shard a block lands in is the
+     `FxHash` of `(tag, tree_id, table_id, offset)` (the key is built at
+     `lsm-tree/src/cache.rs:118` and `:129`, the shard chosen by `hash.rotate_right(32) &
+     shards_mask` at `quick_cache/src/sync.rs:229-235`), and
+     table ids come from the order of flushes and compactions; with a handful of 1.5 MB
+     filters spread over 64 shards, a collision is likely in some layouts and not others
+     (about 15–45% for 5–9 blocks by the birthday arithmetic). That is a source-derived
+     explanation of runs that are bimodal on identical settings; it was **not measured**
+     (the shard of each block was not captured). It also settles the apparent contradiction
+     about the 1M runs at 120–337 MB: the filter block's size follows the key count of the
+     table it belongs to, which follows the memtable size (larger budget, larger flushes),
+     so those runs' blocks were not necessarily ~1 MB; their sizes were not measured because
+     nothing was read from disk. Update-uniform per row at 10M (337 MB), every run:
+
+     | setting | tracer attached during the update phase | us/row |
+     |---|---|---|
+     | default arenas | none | 11.0 |
+     | default arenas | perf | 11.4 |
+     | default arenas | strace | 10.7 |
+     | default arenas | gdb (cache breakpoints) | 35.0, 10.0 |
+     | `MALLOC_ARENA_MAX=2` | none | 112.9, 183.1 |
+     | `MALLOC_ARENA_MAX=2` | perf | 93.0 |
+     | `MALLOC_ARENA_MAX=2` | strace | 107.3, 182.2 (full-phase run) |
+     | `MALLOC_ARENA_MAX=2` | gdb (cache breakpoints) | 10.3, 10.3, 147.6 (full-phase run) |
+
+     With no tracer in the update phase the cap was slow in 2 of 2 runs and default arenas
+     fast in 1 of 1; with a tracer the cap was slow in 4 of 6 and default arenas slow in 1 of
+     4 (the gdb 35 us run). The association between the cap and the slow state is
+     suggestive and **not established**, and **how an allocator setting would change which
+     shard the blocks hash to (or the order of table ids) was not shown**; the only route I
+     can see in the source is timing of flush and compaction threads, which was not tested.
+   - **RocksDB's remedy for the same failure mode, and what lsm-tree 3.1.10 has (finding
+     only).** RocksDB users reduce a large monolithic filter or index block churning through
+     the block cache with partitioned filters and indexes and by caching index and filter
+     blocks at high priority (and pinning the top-level partition index). lsm-tree has a
+     partitioned filter and index writer (`table/writer/mod.rs:162-169`) enabled by a
+     default policy only for level 3 and deeper (`config/mod.rs:269-270`), so levels 0–2
+     keep a single filter block per table; the partition size policy and the top-level
+     pinning policy are marked `TODO: implement` (`config/mod.rs:266-267,272-273`); an
+     unpinned filter whose top-level index is partitioned hits
+     `unimplemented!("unpinned filter TLI not supported")` (`table/mod.rs:265-266`); and the
+     cache has one priority class with the 80% hot allocation, no high-priority class for
+     index and filter blocks.
+   - **Linux versus macOS at 1M (215 us versus 48.6 us on the same small-budget arm).** Both
+     machines have 10 CPUs and so 64 cache shards. macOS was not profiled (the macOS binary
+     is stripped and was not rebuilt); the Linux profile shows the time is in the xxh3
+     checksum of a ~1 MB block (about 5 GB/s), so the likely difference is the speed of that
+     read and checksum in the Docker VM versus on the host; that was not measured.
+   - **Row-by-row rebuild versus bulk ingest (492 s vs 17.8 s at 100M):** bulk ingest writes
+     table files directly (`lsm-tree/src/tree/ingest.rs`) and skips the per-row lookup, the
+     journal, the memtable and the flush and compaction of memtable data that the row path
+     does. How the 28× divides among those was not profiled.
+   **10M keys, 337 MB budget, perf of the update phase (100k rows) under each arena
+   setting.** With `MALLOC_ARENA_MAX=2`: 57.3% in `xxh3::hash_long_internal_loop`, 20.1% in
+   the kernel's `__arch_copy_to_user` (the `pread64` of the block), 5.0% in the memtable
+   skiplist range scan, 2.2% `memcmp`; 107 us/row. With default arenas: 4.4% xxh3, 6.1%
+   `__arch_copy_to_user`, 22.0% skiplist range scan, 8.3% `memcmp`, 3.8% `free`; 10.7 us/row.
+   Allocator functions are 3.8% (`free`) or less in the default run and do not appear in the
+   arena-cap run's top entries (`_int_malloc`, `malloc` and `_int_free` were 0.2% together at
+   1M), so malloc consolidation and bin walking are not the cause of the arena-cap
+   slowdown: 77% of its samples are the block read and its checksum, matching the strace
+   count above.
+
+   **Live memory fjall does not account for: heaptrack by allocation stack (Linux glibc,
+   default arenas, frame-pointer build so every stack unwinds; update phase 100k rows).** The
+   first 1M-key run had 28% of its peak in stacks heaptrack could not unwind (leaf `0x0`);
+   rebuilding with `-C force-frame-pointers=yes` cut that to 13% at 1M and 0.2% at 10M.
+   *10M keys, 337 MB budget (the arm where ~287 MB was measured):* peak live heap
+   **659.6 MB** (RSS 852 MB including heaptrack's own overhead; the run was slowed by
+   heaptrack, insert 51.8 us/row, so flushes lagged and more memtables were live than in an
+   uninstrumented run):
+
+   | what, by stack | peak bytes | calls |
+   |---|---|---|
+   | memtable skiplist nodes (`crossbeam_skiplist insert_internal` ← memtable `insert` ← `append_entry`) | 265.3 MB | 10.0M |
+   | memtable value slices (`ByteView::new` ← `Slice::from` ← `Keyspace::insert`) | 144.7 MB | 10.0M |
+   | blocks read from table files (`Block::from_file` → `read_exact`): data blocks 136.3 MB (38,491), small blocks 15.1 MB (354,720), filter/index loads 5.8 MB (7), top-level index 1.7 MB, other 1.4 MB | 161.5 MB | 0.49M |
+   | harness key hashes (`pk_hashes`) | 80.0 MB | 1 |
+   | `Vec` growth in the keyspace insert path | 4.9 MB | 0.29M |
+   | harness update targets | 1.6 MB | 10 |
+   | unwound-to-`0x0` and hash-table resizes | 1.6 MB | |
+
+   So fjall's own live heap at the peak is ~577 MB (the 659.6 MB minus the harness's 81.6 MB),
+   of which **memtables are 410 MB (62% of the peak heap)**, against a memtable budget of
+   169 MB (fjall's counter read 129 MB at `after_updates` and peaked at 167 MB); the block buffers are 161 MB
+   against the 168 MB cache; and nothing else is larger than 5 MB. The memtable figure is
+   the live memory fjall does not account for. It is not explained by sealed memtables
+   (the counter includes those) and the per-entry cost beyond the counter's 112 B is 136 B
+   (1.21×); the entries that were alive but not counted are discussed under "Memtable heap
+   above its accounted size" above (confirmed at 1M: a flushed memtable is held by an older
+   `SuperVersion` until the next rotation; note the counter peaked at 167,178,816 B, one
+   `max_memtable_size`, while 3.01M entries were live). *1M keys, 34.6 MB
+   budget:* peak 69.8 MB: skiplist nodes 18.0 MB, memtable value slices 14.6 MB (9.8 preload
+   + 2.4 + 2.4 updates), block reads 17.6 MB (data blocks 12.4 MB, 3.95 MB small blocks,
+   0.99 MB the filter block read in flight, 0.21 MB top-level index), harness 8.8 MB, `0x0`
+   9.3 MB (13%, 199,007 calls, not resolved), and 1.3 MB `Vec` growth. Not captured: the
+   accounted memtable bytes at the exact instant of the peak, so the ratio of live memtable
+   heap to its accounting at that instant is not computed; and this run was under heaptrack,
+   so it does not show the uninstrumented peak (macOS and glibc `malloc_info` runs above
+   show the uninstrumented totals).
+
+   **Memtable versus block-cache split (observation).** At the 337 MB total, 10M keys: 25%
+   memtable 4.16 us insert / 7.88 us update-uniform; 50% (the 10% arm) 4.55 / 19.0 us; 75%
+   5.23 us / 133 us (the 75% run was at load 35 with 28k swapouts, so only a direction). At 1M
+   (34.6 MB): 25% 27.0 / 72.3 us, 50% 3.46 / 48.6 us, 75% 2.99 / 59.6 us. The sizes disagree and
+   the same configuration varies 2× run to run, so the data does not separate the shares.
+
+   **The store right after a bulk rebuild** (above): left uncompacted it runs unpinned, with
+   the slowdown above on inserts of new keys.
+
+   **Sizing rule for FLA-251 (arithmetic from the named causes; no tuning).**
+   *Memory outside fjall's counter:* budget for fjall's cache, plus the memtables of each
+   keyspace as **(`max_memtable_size` for the active memtable + one more `max_memtable_size`
+   for the flushed memtable held until the next rotation, confirmed above) × 136 B per live
+   entry ÷ 112 B per counted entry** (the counter charges 112 B, the heap holds 88 B node +
+   48 B value slice = 136 B), that is 2 × 1.21 = 2.4 × `max_memtable_size` per keyspace in
+   steady state, plus the sealed memtables that are queued while flushes lag and any
+   overshoot of the active memtable (neither bounded nor measured). At the 10M heaptrack
+   peak the live memtable heap was 410 MB against a counter peak of 167 MB (2.4×), plus the table-block buffers in flight (161 MB at the 10M peak
+   against a 168 MB cache), plus the allocator's free-but-resident memory measured at 10M on
+   Linux/glibc (247–285 MB, 33–36% of the arena heap; macOS 148 MB fragmented plus 107 MB
+   of freed large blocks). Measured totals: process growth 740–780 MB against a 337 MB budget at
+   10M (2.2–2.3×), 6.42 GB against 3.36 GB at 100M (1.9×; macOS), 4.7× at 3.5 B/key. These
+   come from the shared pool, not from spare container headroom. Only the 10M Linux
+   breakdown was measured; the 100M run was macOS only. *Cache size, from the cause of the
+   slowdown:* the cache has to be able to keep the largest filter block, which is a function
+   of the table's key count, not of the total key count. A table of K keys has a filter
+   block of about 10 bits × K (995 KB and 1.53 MB were observed; a 64 MiB table of about
+   2.5M keys would be ~3.1 MB). A shard admits a block only up to 80% of
+   `cache bytes ÷ shards` (`lsm-tree/src/cache.rs:85`; `quick_cache/src/shard.rs:341,1019`),
+   with `shards = next_power_of_two(CPUs × 4)` (`quick_cache/src/options.rs:128`,
+   `sync.rs:143`) and `CPUs` from `std::thread::available_parallelism`, which follows a
+   container CPU limit, so a CPU-limited container has fewer, larger shards. With 10 CPUs
+   (64 shards) a 1.5 MB filter needs a cache of at least 1.5 ÷ 0.8 × 64 = 120 MB and a
+   3.1 MB filter 248 MB; with 2 CPUs (8 shards) the same blocks need 15 MB and 31 MB. A cache
+   below that rejects the block on every lookup (measured: 0.75 rejections per lookup at
+   34.6 MB, 1M keys). Meeting that size is necessary, not sufficient: at 10M keys on a 337 MB
+   cache the 1.5 MB block was admitted and then evicted in the slow runs, and why is
+   unexplained (the shard-collision explanation above is not measured), so no bytes-per-key
+   budget is claimed as working; the 34 B/key at which the 10M arm ran fast under default
+   arenas was slow in every capped-arena run without a tracer.
+
+   **100M keys.** The 10% budget (3.36 GB) and both rebuilds ran at 100M (tables above). RSS
+   grew 6.42 GB (64 B/key, 1.9× the budget; 4.74 GB outside fjall's own accounting); the
+   multiple falls from 2.3× at 10M to 1.9× at 100M (macOS). Per-row CPU is 6.3 / 10.7 / 8.8 us (insert / update-uniform / update-recent), 15–25%
+   of FLA-214's 42 us. The whole-map and in-memory arms are **not run at 100M**: scaling the
+   measured per-key RSS puts them at about 29 GB and 17 GB on a shared 32 GiB machine, which
+   would swap other teams' work out. Those are estimates, not measurements; measuring them
+   needs a larger machine.
+
+   **Recommendation: proceed with FLA-251; no tuning is proposed.** The numbers support
+   moving the primary-key map to fjall: per-row cost 5–7 us at a whole-map budget and
+   6–11 us at a 10% budget at 100M (15–25% of FLA-214's 42 us of ingest CPU per row), 20–26
+   B/key of tables on disk, one 64 MiB journal per process, a rebuild of 100M keys in 492 s
+   row by row or 17.8 s by sorted bulk ingest. The plain sizing rule is the one above: the
+   cache must be large enough to keep the largest filter block (80% of a shard, shards from
+   the CPU count), the memtables are budgeted at their measured per-entry heap cost
+   (136 B/entry, one keyspace per upsert table so the share is divided among tables, with
+   the extra flushed memtable held until the next rotation), and the allocator's retained free memory and
+   in-flight block buffers are added from the measured totals; all of it from the shared
+   pool. FLA-251 should not change journal, pinning, worker or allocator settings on the
+   strength of this spike. Recorded measurements, not proposals: manual journal persist,
+   disabling pinning, one worker, a 2-arena cap (the image already sets it) and a
+   post-ingest compaction after bulk rebuild (2.1 s at 10M) each changed the numbers as
+   tabled above. **Unexplained or not measured:** the retained-memtable cause measured at 1M but not re-measured at 10M; how the arena cap changes which cache
+   shard the filter blocks land in (or the order of table ids), since the slowdown it
+   showed is the cache-retention cost of a 1.5 MB filter block re-read and checksummed per
+   lookup, not allocator work; the shard of each block (not captured); the 4.4× Linux versus
+   macOS difference in the small-budget slowdown (macOS not profiled); the accounted
+   memtable bytes at the instant of the 10M heap peak and an uninstrumented heaptrack peak;
+   how far the active memtable overshoots `max_memtable_size` while workers are busy; why
+   glibc keeps 36% of the heap free after the updates against 19% after the preload;
+   the compaction time after bulk ingest at 100M; Linux behaviour at 100M; and the whole-map
+   and in-memory arms at 100M (they need a larger machine).
+
 5. **Server crate granularity. Decided 2026-12-12 (Jason): keep the crate count low until
    there is a reason.** Three crates as above: `flaredb-engine`, `flaredb-kafka` and one
    `flaredb-server` holding HTTP, Flight SQL and the REPL as modules, each behind a Cargo

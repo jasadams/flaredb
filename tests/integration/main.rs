@@ -63,4 +63,5 @@ mod star_tree_e2e;
 mod star_tree_partial_state_spike;
 mod table_snapshot_e2e;
 mod upsert_e2e;
+mod upsert_key_store_spike;
 mod upsert_scan_bitmap_order;
