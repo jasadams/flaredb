@@ -2023,7 +2023,7 @@ fn startup_refuses_a_default_upsert_key_memory_the_pool_cannot_cover() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("cannot reserve --upsert-key-memory")
-            && stderr.contains("bytes wanted")
+            && stderr.contains("67108864 bytes wanted")
             && stderr.contains("41943040 bytes"),
         "{stderr}"
     );

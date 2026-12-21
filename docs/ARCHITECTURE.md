@@ -391,7 +391,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
   snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range
   sidecar builders' own working memory and the plain-text copy built for them are not part of
   this reservation.
-- **Upsert key store** (`--upsert-key-memory`, default 10% of `--memory-limit` or the cache need plus 32 MiB, whichever is larger, at least 64 MiB; about 420 MB on 10 CPUs, 80 MB on 2):
+- **Upsert key store** (`--upsert-key-memory`, default 10% of `--memory-limit` or the cache need plus 32 MiB, whichever is larger, at least 64 MiB; about 421 MB (402 MiB) on 10 CPUs, 82 MB (78 MiB) on 2):
   reserved once from the pool at startup (startup refuses, naming the numbers, if the pool cannot
   cover it; the default is refused the same way, with no smaller fallback). The cache gets what
   fjall's largest filter block needs (80% of one of `next_power_of_two(CPUs x 4)` shards must hold
