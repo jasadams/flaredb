@@ -41,16 +41,17 @@ const DEFAULT_BUDGET_DIVISOR: usize = 10;
 const TABLE_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Smallest table bytes per key FLA-250 measured (17.31 B/key, bulk-ingested
-/// 1M keys). The densest table holds the most keys and so has the largest
-/// filter block.
-const TABLE_BYTES_PER_KEY: f64 = 17.31;
+/// 1M keys), in thousandths. The densest table holds the most keys and so has
+/// the largest filter block.
+const TABLE_MILLIBYTES_PER_KEY: u64 = 17_310;
 
 /// Bloom filter bits per key (`lsm-tree` default).
-const FILTER_BITS_PER_KEY: f64 = 10.0;
+const FILTER_BITS_PER_KEY: u64 = 10;
 
-/// A block is admitted to the cache only up to this share of one shard
-/// (`lsm-tree` `.hot_allocation(0.8)`).
-const SHARD_HOT_ALLOCATION: f64 = 0.8;
+/// A block is admitted to the cache only up to 4/5 of one shard (`lsm-tree`
+/// `.hot_allocation(0.8)`), so a shard must be 5/4 of the block.
+const SHARD_FOR_BLOCK_NUMERATOR: u64 = 5;
+const SHARD_FOR_BLOCK_DENOMINATOR: u64 = 4;
 
 /// Cache shards per CPU (`quick_cache`: `CPUs x 4`, rounded up to a power of two).
 const SHARDS_PER_CPU: usize = 4;
@@ -94,9 +95,10 @@ impl UpsertKeyBudget {
     #[must_use]
     pub fn new(total: usize, cpus: usize) -> Self {
         let shards = (cpus.max(1) * SHARDS_PER_CPU).next_power_of_two();
-        let keys_in_table = TABLE_TARGET_BYTES as f64 / TABLE_BYTES_PER_KEY;
-        let filter_bytes = keys_in_table * FILTER_BITS_PER_KEY / 8.0;
-        let cache_need = (filter_bytes / SHARD_HOT_ALLOCATION * shards as f64).ceil() as usize;
+        let keys_in_table = TABLE_TARGET_BYTES * 1000 / TABLE_MILLIBYTES_PER_KEY;
+        let filter_bytes = keys_in_table * FILTER_BITS_PER_KEY / 8;
+        let shard_bytes = filter_bytes * SHARD_FOR_BLOCK_NUMERATOR / SHARD_FOR_BLOCK_DENOMINATOR;
+        let cache_need = usize::try_from(shard_bytes * shards as u64).unwrap_or(usize::MAX);
         let cache = cache_need.min(total / 2);
         let memtable = total - cache;
         let max_memtable_size =
@@ -151,7 +153,7 @@ pub struct UpsertKeyStore {
     _reservation: MemoryReservation,
     /// A temporary store's directory, removed after the database closes
     /// (fields drop in declaration order).
-    _temp: Option<tempfile::TempDir>,
+    temp: Option<tempfile::TempDir>,
 }
 
 impl std::fmt::Debug for UpsertKeyStore {
@@ -159,6 +161,7 @@ impl std::fmt::Debug for UpsertKeyStore {
         f.debug_struct("UpsertKeyStore")
             .field("dir", &self.dir)
             .field("budget", &self.budget)
+            .field("temporary", &self.temp.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -234,7 +237,7 @@ impl UpsertKeyStore {
             allowance_free: Mutex::new(true),
             next_keyspace: AtomicU64::new(0),
             _reservation: reservation,
-            _temp: None,
+            temp: None,
         }))
     }
 
@@ -254,7 +257,7 @@ impl UpsertKeyStore {
             Self::open(&temp.path().join("upsert-keys"), total_bytes, &pool).map(|store| {
                 Arc::try_unwrap(store).map_err(|_| anyhow!("temporary key store is shared"))
             })??;
-        store._temp = Some(temp);
+        store.temp = Some(temp);
         Ok(Arc::new(store))
     }
 

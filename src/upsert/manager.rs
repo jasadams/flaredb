@@ -98,7 +98,7 @@ impl PartitionUpsertManager {
 
     /// The keyspace's handle and reservation, for tests and DROP checks.
     #[must_use]
-    pub fn table_keys(&self) -> Option<&TableKeys> {
+    pub const fn table_keys(&self) -> Option<&TableKeys> {
         self.keys.as_ref()
     }
 
@@ -145,6 +145,7 @@ impl PartitionUpsertManager {
     }
 
     /// The stored form of a location.
+    #[cfg(test)]
     pub(crate) fn stored(&mut self, segment_ref: &SegmentRef, doc_id: u32) -> StoredLocation {
         match segment_ref {
             SegmentRef::Mutable(segment) => StoredLocation::Mutable {
@@ -241,6 +242,7 @@ impl PartitionUpsertManager {
     ///
     /// # Errors
     /// fjall cannot read or write.
+    #[cfg(test)]
     pub(crate) fn add_record(
         &mut self,
         pk_hash: u64,
@@ -262,8 +264,8 @@ impl PartitionUpsertManager {
     }
 
     /// The number of distinct keys.
-    pub const fn len(&self) -> usize {
-        self.entries as usize
+    pub fn len(&self) -> usize {
+        usize::try_from(self.entries).unwrap_or(usize::MAX)
     }
 
     /// Whether the PK index is empty.
@@ -420,7 +422,7 @@ impl PartitionUpsertManager {
     ) -> Result<()> {
         let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
         let mut added = 0_u64;
-        for (hash, _) in &staged.winners {
+        for hash in staged.winners.keys() {
             added += u64::from(self.lookup_stored(*hash)?.is_none());
         }
         self.write_staged(&staged, added)
@@ -889,16 +891,17 @@ impl<'a> Admission<'a> {
         // The same batching for hot rows: one copy per touched mutable segment.
         let mut hot_invalidations: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
         for (row, hash) in hashes.into_iter().enumerate() {
-            let previous = if let Some(written) = writes.get(&hash) {
-                Some(written.clone())
-            } else {
-                // First row of this key in the batch: its prior is what the
-                // index held.
-                let stored = prior.remove(&hash).flatten();
-                added += u64::from(stored.is_none());
-                undo.push((hash, stored.clone()));
-                stored
-            };
+            let previous = writes.get(&hash).cloned().map_or_else(
+                || {
+                    // First row of this key in the batch: its prior is what the
+                    // index held.
+                    let stored = prior.remove(&hash).flatten();
+                    added += u64::from(stored.is_none());
+                    undo.push((hash, stored.clone()));
+                    stored
+                },
+                Some,
+            );
             writes.insert(
                 hash,
                 StoredLocation::Mutable {

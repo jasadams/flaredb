@@ -87,7 +87,10 @@ pub struct ValidityRegistry {
 }
 
 impl ValidityRegistry {
-    fn new(tables: HashMap<String, TableValidity>, account: Option<MemoryReservation>) -> Self {
+    const fn new(
+        tables: HashMap<String, TableValidity>,
+        account: Option<MemoryReservation>,
+    ) -> Self {
         Self {
             tables: RwLock::new(tables),
             account,

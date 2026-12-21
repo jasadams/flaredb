@@ -203,19 +203,22 @@ impl PkIndex {
         table_name: &str,
         upsert: &UpsertConfig,
     ) -> Result<Arc<Mutex<manager::PartitionUpsertManager>>> {
+        use std::collections::hash_map::Entry;
         let mut managers = self
             .managers
             .write()
             .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?;
-        if let Some(existing) = managers.get(table_name) {
-            return Ok(Arc::clone(existing));
+        match managers.entry(table_name.to_owned()) {
+            Entry::Occupied(existing) => Ok(Arc::clone(existing.get())),
+            Entry::Vacant(slot) => {
+                let created = Arc::new(Mutex::new(manager::PartitionUpsertManager::new(
+                    &self.store,
+                    upsert.primary_key_columns.clone(),
+                )?));
+                slot.insert(Arc::clone(&created));
+                Ok(created)
+            }
         }
-        let created = Arc::new(Mutex::new(manager::PartitionUpsertManager::new(
-            &self.store,
-            upsert.primary_key_columns.clone(),
-        )?));
-        managers.insert(table_name.to_owned(), Arc::clone(&created));
-        Ok(created)
     }
 }
 

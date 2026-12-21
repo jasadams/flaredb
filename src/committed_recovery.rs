@@ -174,8 +174,8 @@ pub async fn recover_committed_tables(
             // The pool cannot cover the upsert key store's memory for this table:
             // startup refuses, naming the numbers, rather than serving without it.
             if error
-                .chain()
-                .any(|cause| cause.is::<crate::upsert::key_store::PoolRefusal>())
+                .root_cause()
+                .is::<crate::upsert::key_store::PoolRefusal>()
             {
                 return Err(error.context(format!("recover upsert table '{name}'")));
             }
