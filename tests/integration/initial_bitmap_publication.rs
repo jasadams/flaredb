@@ -355,10 +355,19 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
     .await?;
     let registry = new_bitmap_registry();
     let registries = LoadRegistries {
-        pk_index: rust_olap::upsert::new_pk_index_registry(),
+        pk_index: rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
         bitmaps: Arc::clone(&registry),
         providers: Default::default(),
     };
+    registries.pk_index.reserve_table(
+        "events",
+        &UpsertConfig {
+            mode: UpsertMode::Full,
+            primary_key_columns: vec!["id".into()],
+            comparison_column: None,
+            max_entries: None,
+        },
+    )?;
     let load = |value: i64| {
         let catalog = Arc::clone(&catalog);
         let sink = Arc::clone(&sink);

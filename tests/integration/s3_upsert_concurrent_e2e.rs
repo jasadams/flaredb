@@ -431,9 +431,9 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
             .expect("create events");
     }
 
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new_in_temporary_store(vec!["user_id".to_owned()]).unwrap(),
+    ));
 
     // ── Initial ingest: 3 profiles segments + 3 events segments, all to S3 ──
     const INITIAL_SEGMENTS: i64 = 3;
@@ -786,9 +786,9 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
         )
         .expect("create table");
     }
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new_in_temporary_store(vec!["user_id".to_owned()]).unwrap(),
+    ));
 
     // Ingest N segments to real MinIO; supersede some rows in each so every
     // segment carries a partial validity bitmap (the streaming-with-access-plan
@@ -875,9 +875,9 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
         )
         .expect("create single-seg table");
     }
-    let single_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let single_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new_in_temporary_store(vec!["user_id".to_owned()]).unwrap(),
+    ));
     let single_id = flush_segment_to_s3(
         profiles_batch(0),
         &single_table,

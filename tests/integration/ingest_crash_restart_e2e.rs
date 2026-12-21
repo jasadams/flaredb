@@ -93,6 +93,8 @@ struct Rig {
     /// The live mutable segment of each partition, by partition number.
     segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
     manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
+    /// The provider's list of live mutable segments.
+    list: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
 }
 
 impl Rig {
@@ -130,8 +132,23 @@ impl Rig {
     }
 
     async fn open_partitioned(data_dir: &Path, kind: Kind, partitions: &[i32]) -> Self {
+        let store = rust_olap::upsert::key_store::UpsertKeyStore::open_temporary(
+            rust_olap::upsert::key_store::MIN_BUDGET_BYTES,
+        )
+        .expect("temporary key store");
+        Self::open_in(data_dir, kind, partitions, &store).await
+    }
+
+    /// As [`Self::open_partitioned`], over the given key store.
+    async fn open_in(
+        data_dir: &Path,
+        kind: Kind,
+        partitions: &[i32],
+        store: &Arc<rust_olap::upsert::key_store::UpsertKeyStore>,
+    ) -> Self {
         let sink = local_warehouse_sink(data_dir).await;
-        let recovered = common::recover_from_iceberg(data_dir, &sink, &RecoveryCaches::new()).await;
+        let recovered =
+            common::recover_from_iceberg_in(data_dir, &sink, &RecoveryCaches::new(), store).await;
         let watermark = sink
             .committed_watermark(TABLE)
             .await
@@ -154,7 +171,9 @@ impl Rig {
             })
             .collect();
         let manager = (kind == Kind::Upsert).then(|| {
-            rust_olap::upsert::shared_manager(&recovered.pk, TABLE, &upsert_config())
+            recovered
+                .pk
+                .shared_manager(TABLE)
                 .expect("shared upsert manager")
         });
         let list = Arc::new(RwLock::new(
@@ -182,7 +201,7 @@ impl Rig {
             Arc::clone(&cache),
         ));
         let provider = Arc::new(
-            MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
+            MutableTableProvider::new(Arc::clone(&schema), empty, Arc::clone(&list), cache)
                 .expect("mutable table provider")
                 .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),
         );
@@ -209,6 +228,7 @@ impl Rig {
                 .map(|(partition, segment)| (partition, Mutex::new(segment)))
                 .collect(),
             manager,
+            list,
         }
     }
 
@@ -726,7 +746,7 @@ impl Rig {
         let registries = rust_olap::file_load::LoadRegistries {
             bitmaps: Arc::clone(&self.bitmaps),
             pk_index: Arc::clone(&self.pk),
-            ..Default::default()
+            ..rust_olap::file_load::LoadRegistries::temporary().unwrap()
         };
         rust_olap::ingestion::mutable_table_provider::register_table_provider(
             &registries.providers,
@@ -989,4 +1009,593 @@ async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_win
     assert!(offsets.is_empty(), "an offsets file is kept: {offsets:?}");
     let restarted = Rig::open(&dir, Kind::Upsert).await;
     assert_eq!(restarted.rows().await, live);
+}
+
+// ─── FLA-251: the upsert primary-key map lives in fjall ────────────────────────
+//
+// The key store is a disposable cache under `--upsert-key-memory`: it is rebuilt
+// from Iceberg at every start, and its memory is reserved from the shared pool.
+
+mod key_store {
+    use super::*;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use rust_olap::upsert::key_store::UpsertKeyStore;
+
+    /// A small budget: its memtable holds a few thousand keys, so most of the
+    /// table's keys must live on disk.
+    const SMALL_BUDGET: usize = 2 << 20;
+    const POOL_LIMIT: usize = 64 << 20;
+
+    fn small_store(dir: &Path) -> (Arc<dyn MemoryPool>, Arc<UpsertKeyStore>) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_LIMIT));
+        let store = UpsertKeyStore::open(&dir.join("upsert-keys"), SMALL_BUDGET, &pool)
+            .expect("open the key store");
+        (pool, store)
+    }
+
+    async fn count(rig: &Rig) -> i64 {
+        let batches = rig
+            .ctx
+            .sql("SELECT COUNT(*) FROM events")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query");
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0)
+    }
+
+    async fn value_of(rig: &Rig, id: i64) -> Vec<i64> {
+        let batches = rig
+            .ctx
+            .sql(&format!("SELECT v FROM events WHERE id = {id}"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("v");
+                (0..batch.num_rows())
+                    .map(|row| column.value(row))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    const KEYS: i64 = 60_000;
+    const CHUNK: i64 = 5_000;
+
+    /// A table with far more keys than its budget keeps ingesting correctly:
+    /// old and new keys are updated across a seal, `COUNT(*)` and the latest
+    /// values are right, most keys are on disk, and the pool never goes over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upsert_table_with_more_keys_than_its_budget_stays_correct_and_inside_the_pool() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        drop(Rig::create(&dir, Kind::Upsert).await);
+        let (pool, store) = small_store(&dir);
+        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        let mut offset = 0;
+        let mut peak = 0;
+        let admit = |rig: &Rig, ids: Vec<i64>, value: i64, offset: &mut i64, peak: &mut usize| {
+            for chunk in ids.chunks(CHUNK as usize) {
+                let values: Vec<i64> = chunk.iter().map(|id| id * 10 + value).collect();
+                rig.append(chunk, &values, *offset);
+                *offset += 1;
+                *peak = (*peak).max(pool.reserved());
+                assert!(
+                    pool.reserved() <= POOL_LIMIT,
+                    "the pool is never over its limit"
+                );
+                // What fjall itself counts (memtables by its entry accounting,
+                // plus its block cache) stays inside the reserved budget.
+                let held = store.accounted_memory();
+                assert!(
+                    held.total() <= SMALL_BUDGET as u64,
+                    "fjall holds {} + {} bytes against a {SMALL_BUDGET}-byte budget",
+                    held.write_buffer,
+                    held.cache
+                );
+            }
+        };
+
+        // Every key once, sealed; then update the older half and add new keys.
+        admit(&rig, (0..KEYS).collect(), 1, &mut offset, &mut peak);
+        assert_eq!(rig.seal().await, offset - 1);
+        admit(&rig, (0..KEYS / 2).collect(), 2, &mut offset, &mut peak);
+        admit(
+            &rig,
+            (KEYS..KEYS + KEYS / 2).collect(),
+            3,
+            &mut offset,
+            &mut peak,
+        );
+        // Keys of the sealed segment and of the mutable one, in one batch.
+        admit(
+            &rig,
+            vec![0, 1, KEYS, KEYS + 1, 5, 5],
+            4,
+            &mut offset,
+            &mut peak,
+        );
+        assert_eq!(rig.seal().await, offset - 1);
+        admit(&rig, vec![KEYS / 2, KEYS + 7], 5, &mut offset, &mut peak);
+
+        assert_eq!(count(&rig).await, KEYS + KEYS / 2);
+        for (id, latest) in [
+            (0, 4),
+            (1, 4),
+            (5, 4),
+            (7, 2),
+            (KEYS / 2, 5),
+            (KEYS / 2 + 1, 1),
+            (KEYS, 4),
+            (KEYS + 7, 5),
+            (KEYS + 100, 3),
+        ] {
+            assert_eq!(value_of(&rig, id).await, [id * 10 + latest], "key {id}");
+        }
+
+        // The index holds every distinct key; none still names the sealed
+        // mutable source; most of them are on disk, not in the memtable.
+        let manager = rig.manager.as_ref().expect("upsert manager");
+        let manager = manager.lock().unwrap();
+        let (total, mutable) = manager.count_entries_scanning().unwrap();
+        assert_eq!(total, u64::try_from(KEYS + KEYS / 2).unwrap());
+        assert_eq!(manager.len() as u64, total, "the key count stays exact");
+        assert_eq!(mutable, 2, "only the two rows still in the live segment");
+        let table_count = manager.table_keys().expect("keys").keyspace().table_count();
+        assert!(table_count > 0, "the keys spilled to disk tables");
+        assert!(
+            store.disk_bytes().unwrap() > 100_000,
+            "{} keys cannot fit a {SMALL_BUDGET}-byte budget",
+            total
+        );
+        assert!(peak <= POOL_LIMIT);
+    }
+
+    /// A restart rebuilds the keyspace from Iceberg alone, and upserts after it
+    /// replace the right rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_rebuilds_the_keyspace_from_iceberg_and_upserts_still_replace_the_right_rows()
+    {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        drop(Rig::create(&dir, Kind::Upsert).await);
+        let (_pool, store) = small_store(&dir);
+        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        let ids: Vec<i64> = (0..20_000).collect();
+        let values: Vec<i64> = ids.iter().map(|id| id * 10 + 1).collect();
+        rig.append(&ids, &values, 0);
+        assert_eq!(rig.seal().await, 0);
+        // Second segment overwrites a slice of the first.
+        let ids: Vec<i64> = (10_000..30_000).collect();
+        let values: Vec<i64> = ids.iter().map(|id| id * 10 + 2).collect();
+        rig.append(&ids, &values, 1);
+        assert_eq!(rig.seal().await, 1);
+        drop(rig);
+        drop(store);
+
+        // A new process: a new store, its directory deleted and rebuilt.
+        let (_pool, store) = small_store(&dir);
+        assert_eq!(store.keyspace_count(), 0, "the old store is gone");
+        let restarted = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        assert_eq!(store.keyspace_count(), 1, "one keyspace for the one table");
+        {
+            let manager = restarted.manager.as_ref().unwrap().lock().unwrap();
+            let (total, mutable) = manager.count_entries_scanning().unwrap();
+            assert_eq!((total, mutable), (30_000, 0));
+            assert_eq!(manager.len(), 30_000);
+        }
+        assert_eq!(count(&restarted).await, 30_000);
+        assert_eq!(value_of(&restarted, 5).await, [51]);
+        assert_eq!(value_of(&restarted, 15_000).await, [150_002]);
+
+        // Upserts after the restart replace the right rows, in the old
+        // segments' ranges and among new keys.
+        restarted.append(&[5, 15_000, 29_999, 30_000], &[0, 0, 0, 0], 2);
+        assert_eq!(count(&restarted).await, 30_001);
+        for id in [5, 15_000, 29_999, 30_000] {
+            assert_eq!(value_of(&restarted, id).await, [0], "key {id}");
+        }
+        assert_eq!(value_of(&restarted, 6).await, [61]);
+        assert_eq!(restarted.seal().await, 2);
+        assert_eq!(count(&restarted).await, 30_001);
+    }
+
+    /// Startup refuses, naming the numbers, when the pool cannot cover the budget.
+    #[test]
+    fn opening_the_store_refuses_when_the_budget_does_not_fit_the_pool() {
+        let tmp = TempDir::new().unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let error = UpsertKeyStore::open(&tmp.path().join("keys"), 2 << 20, &pool)
+            .expect_err("a 2 MiB budget cannot fit a 1 MiB pool");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--upsert-key-memory")
+                && message.contains("2097152")
+                && message.contains("1048576 bytes"),
+            "{message}"
+        );
+        assert_eq!(pool.reserved(), 0, "a refused budget reserves nothing");
+    }
+
+    /// A recovered table whose rebuild memory the pool cannot cover refuses
+    /// startup instead of being served without its key index.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_startup_rebuild_that_does_not_fit_the_pool_refuses_with_the_numbers() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        drop(Rig::create(&dir, Kind::Upsert).await);
+        let (_pool, store) = small_store(&dir);
+        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        let ids: Vec<i64> = (0..40_000).collect();
+        rig.append(&ids, &ids, 0);
+        assert_eq!(rig.seal().await, 0);
+        drop(rig);
+        drop(store);
+
+        // The budget fits; the 40,000 x 16-byte rebuild vector does not.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(SMALL_BUDGET + 100_000));
+        let store = UpsertKeyStore::open(&dir.join("upsert-keys"), SMALL_BUDGET, &pool).unwrap();
+        let sink = local_warehouse_sink(&dir).await;
+        let catalog = Arc::new(RwLock::new(Catalog::new(&dir)));
+        rust_olap::committed_recovery::load_catalog_from_iceberg(&catalog, sink.as_ref())
+            .await
+            .unwrap();
+        let caches = RecoveryCaches::new();
+        let bitmaps = rust_olap::bitmap_registry::new_accounted_bitmap_registry(store.pool());
+        let pk = rust_olap::upsert::new_pk_index_registry(&store);
+        let error = rust_olap::committed_recovery::recover_committed_tables(
+            &dir,
+            &catalog,
+            rust_olap::committed_recovery::RecoveryTargets {
+                sink: sink.as_ref(),
+                bitmap_registry: &bitmaps,
+                pk_index_registry: &pk,
+                parquet_metadata_cache: &caches.metadata,
+                star_tree_cache: &caches.star_tree,
+                inverted_cache: &caches.inverted,
+                bloom_cache: &caches.bloom,
+                range_cache: None,
+            },
+        )
+        .await
+        .expect_err("startup refuses");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("640000 bytes")
+                && message.contains("startup rebuild")
+                && message.contains("--memory-limit"),
+            "{message}"
+        );
+        // The failed table gave its keyspace and its share of the budget back, so
+        // an unrelated table still gets them.
+        assert_eq!(
+            store.keyspace_count(),
+            0,
+            "the failed rebuild left no keyspace"
+        );
+        assert!(
+            store.open_table().expect("another table").holds_allowance(),
+            "the failed table did not keep the budget's memtable share"
+        );
+    }
+
+    /// A key that arrives on two partitions (the topic is meant to be partitioned
+    /// by key, so this is outside the contract). Partition 0's seal captures a
+    /// row; before it publishes, partition 1 admits a newer row of the same key,
+    /// which invalidates the captured row in partition 0's live segment. The
+    /// seal then publishes the captured row as valid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_on_two_partitions_is_read_once_after_the_first_partition_seals() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+        rig.append_to(0, &[7], &[1], 0);
+        let (meta, _) = rig.commit_partition(0).await;
+        // Partition 1's newer row of key 7 arrives while partition 0's seal is
+        // between its capture and its publication.
+        rig.append_to(1, &[7], &[2], 0);
+        rig.publish_partition(0, meta).await;
+        assert_eq!(
+            rig.rows().await,
+            expected(&[(7, 2)]),
+            "one visible row for key 7, the newer one"
+        );
+        // A later update of the key leaves one row, not two.
+        rig.append_to(1, &[7], &[3], 1);
+        assert_eq!(rig.rows().await, expected(&[(7, 3)]));
+    }
+
+    /// The exact key count survives `max_entries` eviction and a seal: mutable
+    /// entries are never evicted, so every key a seal re-points was counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_key_count_stays_exact_across_eviction_and_a_seal() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        let ids: Vec<i64> = (0..100).collect();
+        rig.append(&ids, &ids, 0);
+        assert_eq!(rig.seal().await, 0);
+        let more: Vec<i64> = (100..150).collect();
+        rig.append(&more, &more, 1);
+        {
+            let mut manager = rig.manager.as_ref().unwrap().lock().unwrap();
+            // Over the cap: the sealed segment's keys go, the 50 mutable ones stay.
+            let evicted = manager.evict_if_over_cap(60, TABLE).unwrap();
+            assert_eq!(evicted, 100);
+            assert_eq!(manager.len(), 50);
+        }
+        assert_eq!(rig.seal().await, 1);
+        let manager = rig.manager.as_ref().unwrap().lock().unwrap();
+        let (total, mutable) = manager.count_entries_scanning().unwrap();
+        assert_eq!((total, mutable), (50, 0));
+        assert_eq!(manager.len(), 50, "the count equals a full scan");
+    }
+
+    /// A stop discards a partition's unsealed rows: the key index removes the keys
+    /// whose latest row was one of them (one scan), releases the segment's buffer
+    /// and keeps its key count exact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_removes_the_keys_of_the_discarded_rows_and_releases_their_segment() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+        rig.append(&[1, 2, 3], &[1, 2, 3], 0);
+        assert_eq!(rig.seal().await, 0);
+        // Keys 2 and 9 get a hot row on partition 0; key 5 a hot row on partition 1.
+        rig.append_to(0, &[2, 9], &[20, 90], 1);
+        rig.append_to(1, &[5], &[50], 0);
+        let discarded = rig.segment_of(0);
+        let before = Arc::strong_count(&discarded);
+        let removed = {
+            let mut manager = rig.manager.as_ref().unwrap().lock().unwrap();
+            assert_eq!(manager.len(), 5);
+            manager
+                .discard_mutables(std::slice::from_ref(&discarded))
+                .unwrap()
+        };
+        assert_eq!(
+            removed, 2,
+            "keys 2 and 9: their latest row was a discarded one"
+        );
+        assert_eq!(
+            Arc::strong_count(&discarded),
+            before - 1,
+            "the index no longer holds the segment"
+        );
+        let manager = rig.manager.as_ref().unwrap().lock().unwrap();
+        let (total, mutable) = manager.count_entries_scanning().unwrap();
+        assert_eq!(
+            (total, mutable),
+            (3, 1),
+            "keys 1, 3 sealed and 5 on partition 1"
+        );
+        assert_eq!(manager.len(), 3, "the count follows the scan");
+    }
+
+    /// What a stop does to a key whose sealed row a discarded hot row had
+    /// superseded. Sealed 1=1, hot 1=2, stop, query, ingest again (the
+    /// topic replays the discarded record), query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a stop hides a key whose sealed row a discarded hot row superseded; FLA-256"]
+    async fn stop_then_ingest_again_after_a_hot_row_superseded_a_sealed_one() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        rig.append(&[1, 2], &[1, 2], 0);
+        assert_eq!(rig.seal().await, 0);
+        rig.append(&[1], &[10], 1);
+        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
+        // .stop: the unsealed rows are discarded.
+        let discarded = rig.segment();
+        rig.provider.clear_mutable(TABLE).unwrap();
+        rig.manager
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .discard_mutables(std::slice::from_ref(&discarded))
+            .unwrap();
+        // The discarded hot row is gone, so key 1 is back to its sealed value.
+        assert_eq!(rig.rows().await, expected(&[(1, 1), (2, 2)]));
+        // .ingest again: a new live segment resumes after the committed offset
+        // and the topic replays the discarded record.
+        let successor = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 1));
+        rig.list.write().unwrap().push(Arc::clone(&successor));
+        *rig.slot(0).lock().unwrap() = successor;
+        rig.provider.publish_current(TABLE).unwrap();
+        rig.append(&[1], &[10], 1);
+        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
+    }
+
+    /// A refused DROP rebuilds a table that is still registered: the old
+    /// manager's memory is given back first, so the rebuild does not need the
+    /// pool to hold two tables' memtables.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebuilding_a_registered_table_does_not_reserve_a_second_set_of_memtables() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        drop(Rig::create(&dir, Kind::Upsert).await);
+        let (_pool, store) = small_store(&dir);
+        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        rig.append(&[1, 2, 3], &[1, 2, 3], 0);
+        assert_eq!(rig.seal().await, 0);
+        drop(rig);
+        drop(store);
+
+        // The pool holds the budget and no second table's memtables.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(SMALL_BUDGET + 100_000));
+        let store = UpsertKeyStore::open(&dir.join("upsert-keys"), SMALL_BUDGET, &pool).unwrap();
+        let recovered = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        assert_eq!(store.keyspace_count(), 1);
+        let caches = RecoveryCaches::new();
+        rust_olap::committed_recovery::recover_committed_table(
+            &dir,
+            &recovered.catalog,
+            rust_olap::committed_recovery::RecoveryTargets {
+                sink: recovered.sink.as_ref(),
+                bitmap_registry: &recovered.bitmaps,
+                pk_index_registry: &recovered.pk,
+                parquet_metadata_cache: &caches.metadata,
+                star_tree_cache: &caches.star_tree,
+                inverted_cache: &caches.inverted,
+                bloom_cache: &caches.bloom,
+                range_cache: None,
+            },
+            TABLE,
+        )
+        .await
+        .expect("the rebuild of a registered table fits the pool");
+        assert_eq!(store.keyspace_count(), 1, "one keyspace after the rebuild");
+    }
+
+    /// An admission that fails before it publishes changes nothing: no rows are
+    /// left in the segment without a key entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_admission_leaves_no_rows_without_a_key_entry() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        rig.append(&[1, 2], &[1, 2], 0);
+        // The table's key index goes away (as a DROP does) under a live segment.
+        rig.manager
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retire()
+            .unwrap();
+        let before = rig.rows().await;
+        let error = rig
+            .try_append_batch(&batch(&[3], &[3]), 1)
+            .expect_err("no key index");
+        assert!(format!("{error:#}").contains("key index"), "{error:#}");
+        assert_eq!(rig.rows().await, before, "the refused record added no row");
+    }
+
+    /// DROP deletes the table's keyspace and its memtable reservation, and a
+    /// table created again under the name starts empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_table_deletes_its_keyspace_and_returns_its_memory() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        drop(Rig::create(&dir, Kind::Upsert).await);
+        let (pool, store) = small_store(&dir);
+        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        rig.append(&[1, 2, 3], &[1, 2, 3], 0);
+        let reserved = pool.reserved();
+        // A second table pays for its own memtables.
+        let second = rig
+            .pk
+            .reserve_table("second", &upsert_config())
+            .expect("second table");
+        assert_eq!(store.keyspace_count(), 2);
+        assert!(
+            pool.reserved() > reserved,
+            "the second table reserved memory"
+        );
+        drop(second);
+        rig.pk.release_table("second").unwrap();
+        assert_eq!(store.keyspace_count(), 1);
+        assert_eq!(pool.reserved(), reserved, "its reservation came back");
+        rig.pk.release_table(TABLE).unwrap();
+        assert_eq!(
+            store.keyspace_count(),
+            0,
+            "DROP removed the table's keyspace"
+        );
+        // The first table's memtable memory is part of the store's own budget, not
+        // a separate reservation, so the store still holds exactly its budget.
+        assert_eq!(pool.reserved(), reserved);
+    }
+
+    /// FLA-251 measurement, release only: upsert ingest throughput through the
+    /// real admission path, the seal, and the startup rebuild, at `FLA251_KEYS`
+    /// distinct keys (default 1,000,000). The same test body ran on the base
+    /// commit (in-memory map) and on this one (fjall), on the same machine.
+    ///
+    /// ```text
+    /// FLA251_KEYS=1000000 cargo test --release --test integration \
+    ///   ingest_crash_restart_e2e::key_store::measure -- --ignored --nocapture
+    /// ```
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "FLA-251 measurement; release builds only"]
+    async fn measure_upsert_ingest_seal_and_rebuild() {
+        assert!(!cfg!(debug_assertions), "measure in a release build");
+        let keys: i64 = std::env::var("FLA251_KEYS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1_000_000);
+        const BATCH: i64 = 1_000;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        drop(rig);
+        let rig = Rig::open(&dir, Kind::Upsert).await;
+        let report = |phase: &str, rows: i64, elapsed: std::time::Duration| {
+            eprintln!(
+                "FLA251 {phase}: {rows} rows in {:.2} s = {:.0} rows/s, {:.2} us/row",
+                elapsed.as_secs_f64(),
+                rows as f64 / elapsed.as_secs_f64(),
+                elapsed.as_secs_f64() * 1e6 / rows as f64
+            );
+        };
+        let mut offset = 0_i64;
+        let started = std::time::Instant::now();
+        for start in (0..keys).step_by(BATCH as usize) {
+            let ids: Vec<i64> = (start..(start + BATCH).min(keys)).collect();
+            rig.append(&ids, &ids, offset);
+            offset += 1;
+        }
+        report("insert-new-keys", keys, started.elapsed());
+
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random_key = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::try_from(state % u64::try_from(keys).unwrap()).unwrap()
+        };
+        let started = std::time::Instant::now();
+        for _ in (0..keys).step_by(BATCH as usize) {
+            let ids: Vec<i64> = (0..BATCH).map(|_| random_key()).collect();
+            rig.append(&ids, &ids, offset);
+            offset += 1;
+        }
+        report("update-uniform-live", keys, started.elapsed());
+
+        let started = std::time::Instant::now();
+        rig.seal().await;
+        report("seal", keys, started.elapsed());
+
+        // Sealed keys are now immutable entries: update them again.
+        let started = std::time::Instant::now();
+        for _ in (0..keys).step_by(BATCH as usize) {
+            let ids: Vec<i64> = (0..BATCH).map(|_| random_key()).collect();
+            rig.append(&ids, &ids, offset);
+            offset += 1;
+        }
+        report("update-uniform-sealed", keys, started.elapsed());
+        rig.seal().await;
+        drop(rig);
+
+        let started = std::time::Instant::now();
+        let restarted = Rig::open(&dir, Kind::Upsert).await;
+        report("startup-recovery (rebuild)", keys, started.elapsed());
+        drop(restarted);
+    }
 }

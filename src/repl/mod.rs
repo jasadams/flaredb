@@ -172,6 +172,11 @@ pub struct StorageWiring {
     pub object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
     /// The sink every seal commits through.
     pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
+    /// The upsert primary-key store, opened with its memory reserved from the
+    /// shared pool.
+    pub upsert_key_store: Arc<rust_olap::upsert::key_store::UpsertKeyStore>,
+    /// The shared memory pool the upsert validity bitmaps are counted in.
+    pub memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 }
 
 /// Mutable REPL state shared across command handlers.
@@ -274,6 +279,8 @@ impl ReplState {
         let StorageWiring {
             object_store_config,
             iceberg_sink,
+            upsert_key_store,
+            memory_pool,
         } = storage;
         let IndexCaches {
             star_tree: star_tree_cache,
@@ -281,8 +288,9 @@ impl ReplState {
             bloom: bloom_cache,
             range: range_cache,
         } = index_caches;
-        let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
-        let pk_index_registry = rust_olap::upsert::new_pk_index_registry();
+        let bitmap_registry =
+            rust_olap::bitmap_registry::new_accounted_bitmap_registry(&memory_pool);
+        let pk_index_registry = rust_olap::upsert::new_pk_index_registry(&upsert_key_store);
         let table_provider_registry =
             rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
 
@@ -1050,7 +1058,13 @@ async fn handle_input(
     }
 
     if let Some(rest) = input.strip_prefix(".create") {
-        handle_create(catalog, &repl_state.iceberg_sink, rest.trim()).await?;
+        handle_create(
+            catalog,
+            &repl_state.iceberg_sink,
+            &repl_state.pk_index_registry,
+            rest.trim(),
+        )
+        .await?;
         return Ok(false);
     }
 

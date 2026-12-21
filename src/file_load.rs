@@ -26,12 +26,13 @@ use crate::ingestion::transform::TransformConfig;
 use crate::segment::read_source_batches;
 use crate::star_tree::StarTreeConfig;
 use crate::table_settings::TableSettings;
+use crate::upsert::key_store::StoredLocation;
 use crate::upsert::manager::SegmentRef;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
 
 /// The in-memory state a load into an upsert table updates: the primary-key
 /// index and the validity registry, the same ones the streaming seal updates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LoadRegistries {
     /// Primary-key index of every upsert table.
     pub pk_index: PkIndexRegistry,
@@ -40,6 +41,21 @@ pub struct LoadRegistries {
     /// The live table providers: a table that is being streamed into has one, and
     /// the load publishes through it.
     pub providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+}
+
+impl LoadRegistries {
+    /// Empty registries over a temporary key store, for tests and tools that have
+    /// no data directory.
+    ///
+    /// # Errors
+    /// The temporary store cannot be created.
+    pub fn temporary() -> Result<Self> {
+        Ok(Self {
+            pk_index: crate::upsert::new_temporary_pk_index_registry()?,
+            bitmaps: crate::bitmap_registry::new_bitmap_registry(),
+            providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        })
+    }
 }
 
 /// Where a load publishes: the table, its registries and its live provider.
@@ -396,7 +412,7 @@ async fn publish_loaded(
         let pk_batches = view
             .read_pk_batches(file, &upsert.primary_key_columns)
             .await?;
-        publish_loaded_upsert(target, &upsert, segment, &pk_batches)?;
+        crate::blocking::in_place(|| publish_loaded_upsert(target, &upsert, segment, &pk_batches))?;
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
@@ -416,6 +432,30 @@ async fn publish_loaded(
         }
     }
     Ok(())
+}
+
+/// The last row of each key in the loaded file (earlier ones are invalid at
+/// birth) and the segment's initial validity.
+fn loaded_winners(
+    manager: &crate::upsert::manager::PartitionUpsertManager,
+    pk_batches: &[RecordBatch],
+) -> Result<(std::collections::HashMap<u64, u32>, roaring::RoaringBitmap)> {
+    let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut initial = roaring::RoaringBitmap::new();
+    let mut doc_id = 0_u32;
+    for batch in pk_batches {
+        for row in 0..batch.num_rows() {
+            let hash = manager.hash_primary_key(batch, row)?;
+            initial.insert(doc_id);
+            if let Some(earlier) = winners.insert(hash, doc_id) {
+                initial.remove(earlier);
+            }
+            doc_id = doc_id
+                .checked_add(1)
+                .context("loaded segment row count exceeds u32::MAX")?;
+        }
+    }
+    Ok((winners, initial))
 }
 
 /// Publish a loaded segment of an upsert table: membership, its initial validity
@@ -438,27 +478,12 @@ fn publish_loaded_upsert(
     } = *target;
     // The flush's order: the table's writer lock, then the key index manager.
     let change = || -> Result<()> {
-        let manager = crate::upsert::shared_manager(&registries.pk_index, table_name, upsert)?;
+        let manager = registries.pk_index.shared_manager(table_name)?;
         let mut manager = manager
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
         let segment_id = segment.id.clone();
-        // The last row of a key in the file wins; earlier ones are invalid at birth.
-        let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-        let mut initial = roaring::RoaringBitmap::new();
-        let mut doc_id = 0_u32;
-        for batch in pk_batches {
-            for row in 0..batch.num_rows() {
-                let hash = manager.hash_primary_key(batch, row)?;
-                initial.insert(doc_id);
-                if let Some(earlier) = winners.insert(hash, doc_id) {
-                    initial.remove(earlier);
-                }
-                doc_id = doc_id
-                    .checked_add(1)
-                    .context("loaded segment row count exceeds u32::MAX")?;
-            }
-        }
+        let (winners, initial) = loaded_winners(&manager, pk_batches)?;
         // Collect every prior immutable row the loaded rows supersede before
         // anything is published. They are applied in the same catalog+registry
         // critical section as the new segment, so a reader can never observe the
@@ -466,17 +491,58 @@ fn publish_loaded_upsert(
         // validates every touched segment there before membership changes.
         let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
             std::collections::HashMap::new();
+        let mut priors: std::collections::HashMap<u64, Option<StoredLocation>> =
+            std::collections::HashMap::with_capacity(winners.len());
         for hash in winners.keys() {
-            if let Some(previous) = manager.lookup(*hash)
-                && let SegmentRef::Immutable { segment_id } = &previous.segment_ref
-            {
+            let prior = manager.lookup_stored(*hash)?;
+            if let Some(StoredLocation::Immutable { segment_id, doc_id }) = &prior {
                 invalidations
                     .entry(segment_id.clone())
                     .or_default()
-                    .insert(previous.doc_id);
+                    .insert(*doc_id);
             }
+            priors.insert(*hash, prior);
         }
-        crate::bitmap_registry::publish_segment(
+        // Everything that can fail happens before the publication: the hot rows
+        // the loaded keys supersede are resolved and invalidated, then the key
+        // index moves; the publication is last, and a failed one puts both back.
+        let mut writes = Vec::with_capacity(winners.len());
+        let mut undo = Vec::with_capacity(winners.len());
+        let mut hot: Vec<crate::upsert::manager::HotRows> = Vec::new();
+        let mut added = 0_u64;
+        for (hash, doc_id) in winners {
+            let prior = priors.remove(&hash).flatten();
+            match &prior {
+                None => added += 1,
+                Some(previous @ StoredLocation::Mutable { .. }) => {
+                    // A retired segment's row is gone: nothing to invalidate.
+                    if let Some(location) = manager.resolve(previous.clone())
+                        && let SegmentRef::Mutable(mutable) = &location.segment_ref
+                    {
+                        crate::upsert::manager::push_hot_invalidation(
+                            &mut hot,
+                            mutable,
+                            location.doc_id,
+                        );
+                    }
+                }
+                Some(StoredLocation::Immutable { .. }) => {}
+            }
+            undo.push((hash, prior));
+            writes.push((
+                hash,
+                StoredLocation::Immutable {
+                    segment_id: segment_id.clone(),
+                    doc_id,
+                },
+            ));
+        }
+        let applied = crate::upsert::manager::invalidate_hot_rows(hot)?;
+        if let Err(error) = manager.write_stored(writes, added) {
+            crate::upsert::manager::restore_hot_rows(&applied)?;
+            return Err(error);
+        }
+        if let Err(error) = crate::bitmap_registry::publish_segment(
             catalog,
             &registries.bitmaps,
             table_name,
@@ -484,24 +550,15 @@ fn publish_loaded_upsert(
             segment,
             Some(initial),
             invalidations,
-        )?;
-        // The validity side is published; only mutable-tier rows and the key
-        // index remain to update.
-        for (hash, doc_id) in winners {
-            let previous = manager.add_record(
-                hash,
-                SegmentRef::Immutable {
-                    segment_id: segment_id.clone(),
-                },
-                doc_id,
-            );
-            if let Some((SegmentRef::Mutable(mutable), doc)) =
-                previous.map(|previous| (previous.segment_ref, previous.doc_id))
-            {
-                mutable.invalidate_row(doc)?;
-            }
+        ) {
+            let restored = manager.restore_stored(undo, added);
+            crate::upsert::manager::restore_hot_rows(&applied)?;
+            restored.context("restore the key index after an unpublished load")?;
+            return Err(error);
         }
-        manager.enforce_max_entries(upsert.max_entries, table_name);
+        // Only the cap remains after the publication; it fails only when fjall is
+        // poisoned, which stops every later write too.
+        manager.enforce_max_entries(upsert.max_entries, table_name)?;
         drop(manager);
         Ok(())
     };

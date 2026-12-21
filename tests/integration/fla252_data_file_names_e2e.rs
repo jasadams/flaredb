@@ -190,7 +190,7 @@ async fn a_recreated_table_seals_the_same_offsets_at_new_data_file_paths() {
     // DROP through the production path. It deliberately does not clear the
     // footer / decoded-column caches: their stale entries must never match the
     // recreated table's files.
-    let pk_index = rust_olap::upsert::new_pk_index_registry();
+    let pk_index = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
     let providers = rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
     let mutable_segments: MutableSegmentsRegistry =
         Arc::new(RwLock::new(std::collections::HashMap::new()));

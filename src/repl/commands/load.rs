@@ -125,7 +125,7 @@ mod tests {
             csv.to_str().unwrap(),
             "events",
             &sink,
-            &LoadRegistries::default(),
+            &LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap();
@@ -173,7 +173,7 @@ mod tests {
             csv.to_str().unwrap(),
             "events",
             &sink,
-            &LoadRegistries::default(),
+            &LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap();
@@ -227,7 +227,7 @@ mod tests {
                 csv.to_str().unwrap(),
                 "events",
                 &sink,
-                &LoadRegistries::default()
+                &LoadRegistries::temporary().expect("temporary key store")
             )
             .await
             .is_err()
@@ -266,7 +266,7 @@ mod tests {
                 csv.to_str().unwrap(),
                 "events",
                 &sink,
-                &LoadRegistries::default()
+                &LoadRegistries::temporary().expect("temporary key store")
             )
             .await
             .is_err()
@@ -352,7 +352,7 @@ mod tests {
             f.folder.to_str().unwrap(),
             "parts",
             &f.sink,
-            &LoadRegistries::default(),
+            &LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap();
@@ -372,7 +372,7 @@ mod tests {
             &pattern,
             "parts",
             &f.sink,
-            &LoadRegistries::default(),
+            &LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap();
@@ -390,7 +390,7 @@ mod tests {
             f.folder.to_str().unwrap(),
             "parts",
             &f.sink,
-            &LoadRegistries::default(),
+            &LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap_err();
@@ -422,7 +422,7 @@ mod tests {
                     &path,
                     "parts",
                     &f.sink,
-                    &LoadRegistries::default()
+                    &LoadRegistries::temporary().expect("temporary key store")
                 )
                 .await
                 .is_err(),
@@ -458,7 +458,19 @@ mod tests {
         // Key 2 is in part-1 and again in the later key-overlap file.
         write_parquet(&f.folder.join("part-3.parquet"), &[2, 8], "later");
         std::fs::remove_dir_all(f.folder.join("day=1")).unwrap();
-        let registries = LoadRegistries::default();
+        let registries = LoadRegistries::temporary().expect("temporary key store");
+        registries
+            .pk_index
+            .reserve_table(
+                "keyed",
+                &rust_olap::upsert::UpsertConfig {
+                    mode: rust_olap::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                },
+            )
+            .unwrap();
         handle_load(
             &f.catalog,
             &f.data_dir,
@@ -506,7 +518,7 @@ mod tests {
             f.folder.join("part-0.parquet").to_str().unwrap(),
             "parts",
             &f.sink,
-            &LoadRegistries::default(),
+            &LoadRegistries::temporary().expect("temporary key store"),
         )
         .await;
         loaded.unwrap();
@@ -521,7 +533,7 @@ mod tests {
                 path.to_str().unwrap(),
                 "parts",
                 &f.sink,
-                &LoadRegistries::default(),
+                &LoadRegistries::temporary().expect("temporary key store"),
             )
             .await
             .unwrap_err();

@@ -326,7 +326,14 @@ Upsert is configured per table (`src/upsert/mod.rs`: `UpsertConfig`, full-row mo
 primary-key columns, optional comparison column). It is merge-on-write:
 
 - `PartitionUpsertManager` (`src/upsert/manager.rs`) keeps a primary-key index mapping each
-  key to its current segment and row. Ingesting a newer row invalidates the older one.
+  key (its xxh64 hash) to its current segment and row. Ingesting a newer row invalidates the
+  older one. The index lives in one [fjall](https://docs.rs/fjall) store per process
+  (`src/upsert/key_store.rs`, `<data>/upsert-keys/`), one keyspace per upsert table: hot keys stay
+  in fjall's memtable and block cache within `--upsert-key-memory`, the rest on local disk behind
+  fjall's bloom filters. The store is a disposable cache: fjall's default write-ahead log (no
+  fsync), no recovery logic, the directory deleted at every start and each table's keyspace
+  rebuilt from Iceberg (rows sorted by key, last row wins, fjall bulk ingest, then a compaction).
+  A table's DROP deletes its keyspace. Only the live mutable segments' `Arc`s stay in memory.
 - Validity is a `RoaringBitmap` per immutable segment, held in `BitmapRegistry`
   (`src/bitmap_registry.rs`). That in-memory registry is the **one validity store**: nothing
   is written to disk or to the index store. Validity is copy-on-write: a segment's bitmap is
@@ -380,10 +387,24 @@ primary-key columns, optional comparison column). It is merge-on-write:
   start; stopping or dropping it releases the reservation. There is no per-batch accounting.
   The Kafka client's own buffers are not counted here; they are covered by the headroom
   `--memory-limit` leaves.
-  The upsert primary-key index and validity bitmaps, segments kept alive by readers' snapshots
-  after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar
-  builders' own working memory and the plain-text copy built for them are not part of this
-  reservation (a later ticket moves the key map to a disk-backed store with its own budget).
+  The upsert key store takes its own reservation (below). Segments kept alive by readers'
+  snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range
+  sidecar builders' own working memory and the plain-text copy built for them are not part of
+  this reservation.
+- **Upsert key store** (`--upsert-key-memory`, default 10% of `--memory-limit` or the cache need plus 32 MiB, whichever is larger, at least 64 MiB; about 421 MB (402 MiB) on 10 CPUs, 82 MB (78 MiB) on 2):
+  reserved once from the pool at startup (startup refuses, naming the numbers, if the pool cannot
+  cover it; the default is refused the same way, with no smaller fallback). The cache gets what
+  fjall's largest filter block needs (80% of one of `next_power_of_two(CPUs x 4)` shards must hold
+  a 64 MiB table's filter) when the budget is at least that plus 32 MiB, and the rest is memtables;
+  below that (an explicit flag only) the cache is capped at half the budget.
+  `max_memtable_size` is the memtable share / 2.4 (a flushed
+  memtable stays alive until the next rotation and an entry costs 136 B against fjall's 112 B
+  count). The budget covers the first upsert table; each further table reserves its own
+  2.4 x `max_memtable_size` when it is created or recovered and gives it back on DROP. A budget
+  below the cache need logs one warning: results are correct but lookups of keys on disk are much
+  slower. The startup rebuild reserves 16 B per committed row from the pool while it runs.
+  Validity bitmaps are counted in the pool by one consumer that grows as bitmaps are registered
+  and is never refused.
 
 ## 11. HTTP and Flight APIs
 

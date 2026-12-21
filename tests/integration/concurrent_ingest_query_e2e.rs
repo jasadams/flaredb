@@ -160,9 +160,10 @@ impl Rig {
             Kind::Append => MutableSegment::new(Arc::clone(&schema), 0, 0),
             Kind::Upsert => MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0),
         });
-        let pk_registry = rust_olap::upsert::new_pk_index_registry();
+        let pk_registry = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
         let manager = (kind == Kind::Upsert).then(|| {
-            rust_olap::upsert::shared_manager(&pk_registry, TABLE, &upsert_config())
+            pk_registry
+                .reserve_table(TABLE, &upsert_config())
                 .expect("shared upsert manager")
         });
         let list = Arc::new(RwLock::new(vec![Arc::clone(&segment)]));

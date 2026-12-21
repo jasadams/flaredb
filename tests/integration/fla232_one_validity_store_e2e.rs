@@ -68,7 +68,7 @@ async fn start(data_dir: &Path) -> Server {
     let sink = common::local_warehouse_sink(data_dir).await;
     let catalog = Arc::new(RwLock::new(Catalog::new(data_dir)));
     let bitmaps = new_bitmap_registry();
-    let pk = rust_olap::upsert::new_pk_index_registry();
+    let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
     let metadata = rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16);
     let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);
@@ -363,7 +363,14 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
 
     // A later streamed key still finds the loaded row in the key index.
     assert_eq!(
-        server.pk.read().unwrap()["accounts"].lock().unwrap().len(),
+        server
+            .pk
+            .get("accounts")
+            .unwrap()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len(),
         5
     );
 

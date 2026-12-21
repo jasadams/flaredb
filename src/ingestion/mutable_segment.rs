@@ -1267,6 +1267,10 @@ pub struct MutableSegment {
     /// Upsert validity for the hot rows, copy-on-write: writers replace the
     /// `Arc` with an updated bitmap and never clear bits in one a reader holds.
     valid_doc_ids: Option<RwLock<Arc<RoaringBitmap>>>,
+    /// The validity the last seal capture saw (upsert segments), to find the
+    /// rows another partition's newer row invalidated between the capture and
+    /// the publication.
+    captured_validity: std::sync::Mutex<Option<Arc<RoaringBitmap>>>,
     query_ctx: std::sync::OnceLock<SessionContext>,
     snapshot_generation: AtomicU64,
     snapshot_cache: RwLock<Option<SnapshotCache>>,
@@ -1279,6 +1283,30 @@ pub struct MutableSegment {
     /// Rows presented to full-schema snapshot casts, excluding memoized returns.
     #[cfg(test)]
     snapshot_cast_row_counter: AtomicUsize,
+}
+
+/// A seal capture taken but not yet filtered (see
+/// [`MutableSegment::begin_capture`]).
+pub(crate) struct SealCapture {
+    frozen: Vec<RecordBatch>,
+    offset: i64,
+    bitmap: Option<Arc<RoaringBitmap>>,
+}
+
+impl SealCapture {
+    /// Keep only the valid rows.
+    ///
+    /// Filters by the validity bitmap BEFORE casting dict to Utf8 so dead rows are
+    /// never materialized. Arrow's `filter_record_batch` handles Dictionary arrays
+    /// natively.
+    pub(crate) fn finish(self) -> Result<(CapturedInput, i64)> {
+        let filtered = if let Some(ref bitmap) = self.bitmap {
+            filter_batches_by_bitmap(&self.frozen, bitmap)?
+        } else {
+            self.frozen
+        };
+        Ok((CapturedInput(Arc::new(filtered)), self.offset))
+    }
 }
 
 impl std::fmt::Debug for MutableSegment {
@@ -1417,6 +1445,7 @@ impl MutableSegment {
             estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: upsert.then(|| RwLock::new(Arc::new(RoaringBitmap::new()))),
+            captured_validity: std::sync::Mutex::new(None),
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
@@ -1498,6 +1527,53 @@ impl MutableSegment {
                     .map(|bitmap| Arc::clone(&bitmap))
                     .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned: {e}"))
             })
+            .transpose()
+    }
+
+    /// What changed in this segment's validity since the last seal capture, as
+    /// `(rows no longer valid, row count of the capture)`; `None` for a segment
+    /// that is not an upsert segment or was never captured.
+    ///
+    /// A row another partition's newer row of the same key invalidated while the
+    /// seal was committing is in the sealed file but must not be valid there.
+    ///
+    /// # Errors
+    /// A lock is poisoned, or a row became valid after the capture (a seal
+    /// capture is taken under the table's writer lock, so that cannot happen; the
+    /// file would then miss a live row).
+    pub fn validity_change_since_capture(&self) -> Result<Option<(RoaringBitmap, u64)>> {
+        let Some(captured) = self
+            .captured_validity
+            .lock()
+            .map_err(|e| anyhow::anyhow!("captured validity lock poisoned: {e}"))?
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let Some(current) = self.validity_snapshot()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            (&*current - &*captured).is_empty(),
+            "a row of the mutable segment became valid after the seal captured it"
+        );
+        Ok(Some((&*captured - &*current, captured.len())))
+    }
+
+    /// One row of the segment whether or not it is still valid (a row another
+    /// partition invalidated is still in the sealed file), as a one-row batch.
+    ///
+    /// # Errors
+    /// A lock is poisoned or the row cannot be read.
+    pub fn read_row_ignoring_validity(&self, doc_id: u32) -> Result<Option<RecordBatch>> {
+        let row = {
+            let guard = self
+                .buffer
+                .read()
+                .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on read: {e}"))?;
+            guard.row_at(usize::try_from(doc_id).context("doc_id overflow")?)?
+        };
+        row.map(|batch| cast_to_table_schema(&batch, &self.schema))
             .transpose()
     }
 
@@ -1899,6 +1975,14 @@ impl MutableSegment {
     /// the table schema one batch at a time as it writes, so the capture and its
     /// converted copy never coexist whole.
     pub(crate) fn freeze_capture_encoded(&self) -> Result<(CapturedInput, i64)> {
+        self.begin_capture()?.finish()
+    }
+
+    /// The consistent part of a seal capture: the segment's batches, validity and
+    /// offset at one instant. It is cheap (the batches are shared, not copied), so
+    /// an upsert seal takes it under the table's writer lock and does the
+    /// filtering ([`SealCapture::finish`]) after releasing it.
+    pub(crate) fn begin_capture(&self) -> Result<SealCapture> {
         let (frozen, offset, bitmap_snapshot) = {
             let guard = self
                 .buffer
@@ -1917,21 +2001,19 @@ impl MutableSegment {
             };
 
             let offset = self.latest_offset.load(Ordering::Relaxed);
+            self.captured_validity
+                .lock()
+                .map_err(|e| anyhow::anyhow!("captured validity lock poisoned: {e}"))?
+                .clone_from(&bitmap);
             let batches = guard.raw_batches()?;
             drop(guard);
             (batches, offset, bitmap)
         };
-
-        // Filter by validity bitmap BEFORE casting dict→Utf8 so dead rows
-        // are never materialized. Arrow's filter_record_batch handles
-        // Dictionary arrays natively.
-        let filtered = if let Some(ref bitmap) = bitmap_snapshot {
-            filter_batches_by_bitmap(&frozen, bitmap)?
-        } else {
-            frozen
-        };
-
-        Ok((CapturedInput(Arc::new(filtered)), offset))
+        Ok(SealCapture {
+            frozen,
+            offset,
+            bitmap: bitmap_snapshot,
+        })
     }
 
     /// Test-only reset: clear the buffer, validity bitmap and snapshot cache.

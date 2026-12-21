@@ -243,6 +243,13 @@ impl Server {
             } else {
                 ["--memory-limit", "2G"].as_slice()
             })
+            // The ingestion pool arithmetic below is exact; the upsert key store's
+            // reservation is small unless a test is about it.
+            .args(if extra.contains(&"--upsert-key-memory") {
+                [].as_slice()
+            } else {
+                ["--upsert-key-memory", "256K"].as_slice()
+            })
             .args(extra)
             .env_remove("FLAREDB_MAX_SEGMENT_BYTES")
             .env_remove("FLAREDB_MAX_ROWS_PER_SEGMENT")
@@ -346,6 +353,13 @@ impl Server {
                 [].as_slice()
             } else {
                 ["--memory-limit", "2G"].as_slice()
+            })
+            // The ingestion pool arithmetic below is exact; the upsert key store's
+            // reservation is small unless a test is about it.
+            .args(if extra.contains(&"--upsert-key-memory") {
+                [].as_slice()
+            } else {
+                ["--upsert-key-memory", "256K"].as_slice()
             })
             .args(extra)
             .env_remove("FLAREDB_MAX_SEGMENT_BYTES")
@@ -547,7 +561,7 @@ async fn startup_deletes_local_state_left_by_a_drop_that_crashed_before_the_loca
     // A whole DROP: the table leaves memory and Iceberg, and its directory goes.
     let registries = rust_olap::storage_drop::DropRegistries {
         bitmaps: &rust_olap::bitmap_registry::new_bitmap_registry(),
-        pk_index: &rust_olap::upsert::new_pk_index_registry(),
+        pk_index: &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
         table_providers: &Default::default(),
         mutable_segments: &Default::default(),
         health: &Default::default(),
@@ -647,7 +661,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
             &parquet,
             "events",
             &warehouse.sink,
-            &rust_olap::file_load::LoadRegistries::default(),
+            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap(),
@@ -677,7 +691,7 @@ async fn startup_sweeps_a_reused_name_left_by_a_dropped_generation() {
     copy_dir(&table_dir, &backup);
     let registries = rust_olap::storage_drop::DropRegistries {
         bitmaps: &rust_olap::bitmap_registry::new_bitmap_registry(),
-        pk_index: &rust_olap::upsert::new_pk_index_registry(),
+        pk_index: &rust_olap::upsert::new_temporary_pk_index_registry().unwrap(),
         table_providers: &Default::default(),
         mutable_segments: &Default::default(),
         health: &Default::default(),
@@ -1990,4 +2004,49 @@ async fn stop_and_ingest_again_resume_at_the_committed_offsets() {
     let watermark = sink.committed_watermark("events").await.unwrap().unwrap();
     assert_eq!(watermark.offset(0), Some(26));
     assert_eq!(watermark.offset(1), Some(8));
+}
+
+/// With no `--upsert-key-memory`, a pool smaller than the default (the cache need
+/// plus 32 MiB) refuses to start, naming the numbers: no smaller fallback.
+#[test]
+fn startup_refuses_a_default_upsert_key_memory_the_pool_cannot_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["--memory-limit", "40M"])
+        .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the server binary");
+    assert!(!output.status.success(), "startup must refuse");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot reserve --upsert-key-memory")
+            && stderr.contains("bytes wanted")
+            && stderr.contains("41943040 bytes"),
+        "{stderr}"
+    );
+}
+
+/// Startup refuses, naming the budget and the pool, when `--upsert-key-memory`
+/// does not fit `--memory-limit`.
+#[test]
+fn startup_refuses_an_upsert_key_memory_the_pool_cannot_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["--memory-limit", "200M", "--upsert-key-memory", "300M"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the server binary");
+    assert!(!output.status.success(), "startup must refuse");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot reserve --upsert-key-memory")
+            && stderr.contains("314572800 bytes wanted")
+            && stderr.contains("209715200 bytes"),
+        "{stderr}"
+    );
 }

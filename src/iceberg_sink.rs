@@ -195,27 +195,125 @@ impl CommittedSnapshot {
     }
 
     /// Rebuild winners from committed physical rows, ignoring unbound local or
-    /// shared bitmap caches. Only one file's PK batches are retained at a time;
-    /// the existing PK index and bitmap representation remain storage-owned.
+    /// shared bitmap caches, into a new keyspace of `store`.
+    ///
+    /// Every committed row's `(key hash, segment, row)` is collected in commit
+    /// order and sorted; the last row of each key is its winner. The winners
+    /// load the keyspace with fjall's sorted bulk ingestion and give each
+    /// segment's validity directly. The collected rows (16 bytes each) are
+    /// reserved from the shared pool for the rebuild only; only one file's PK
+    /// batches are read at a time.
     ///
     /// # Errors
-    /// A committed file cannot be read or contains invalid primary keys.
-    pub async fn rebuild_upsert(&self, pk_columns: &[String]) -> Result<CommittedUpsertState> {
-        let mut manager = crate::upsert::manager::PartitionUpsertManager::new(pk_columns.to_vec());
-        for file in &self.data_files {
-            let batches = read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await?;
-            manager.index_segment_batches(&file.segment_id, &batches, None)?;
+    /// A committed file cannot be read or contains invalid primary keys, the pool
+    /// cannot cover the rebuild's memory, or fjall fails.
+    pub async fn rebuild_upsert(
+        &self,
+        pk_columns: &[String],
+        store: &Arc<crate::upsert::key_store::UpsertKeyStore>,
+    ) -> Result<CommittedUpsertState> {
+        use crate::upsert::key_store::StoredLocation;
+
+        /// One committed row, ordered by key then commit order.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct KeyRow {
+            hash: u64,
+            segment: u32,
+            doc_id: u32,
         }
-        let mut winners = manager.valid_doc_ids_by_segment();
-        let validity = self
+
+        let started = std::time::Instant::now();
+        let manager =
+            crate::upsert::manager::PartitionUpsertManager::new(store, pk_columns.to_vec())?;
+        let total_rows = usize::try_from(
+            self.data_files
+                .iter()
+                .map(|file| file.record_count)
+                .sum::<u64>(),
+        )
+        .context("committed row count exceeds usize")?;
+        let working = store.reserve_working_memory(
+            total_rows.saturating_mul(std::mem::size_of::<KeyRow>()),
+            "the startup rebuild of the upsert key index",
+        )?;
+        let mut rows: Vec<KeyRow> = Vec::with_capacity(total_rows);
+        for (segment, file) in self.data_files.iter().enumerate() {
+            let segment = u32::try_from(segment).context("more than u32::MAX committed files")?;
+            let batches = read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await?;
+            let mut doc_id = 0_u32;
+            for batch in &batches {
+                for row in 0..batch.num_rows() {
+                    anyhow::ensure!(
+                        rows.len() < total_rows,
+                        "committed file '{}' holds more rows than the table's files record",
+                        file.url
+                    );
+                    rows.push(KeyRow {
+                        hash: crate::upsert::manager::hash_primary_key(pk_columns, batch, row)?,
+                        segment,
+                        doc_id,
+                    });
+                    doc_id = doc_id
+                        .checked_add(1)
+                        .context("committed segment row count exceeds u32::MAX")?;
+                }
+            }
+        }
+        let segment_ids: Vec<String> = self
             .data_files
             .iter()
-            .map(|file| {
-                // Absence means every physical row was superseded, not all-valid.
-                let bitmap = winners.remove(&file.segment_id).unwrap_or_default();
-                (file.segment_id.clone(), bitmap)
-            })
+            .map(|file| file.segment_id.clone())
             .collect();
+        // Sorting, the bulk load and the compaction are blocking work: off the
+        // async threads.
+        let (manager, validity) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut manager = manager;
+            rows.sort_unstable();
+            // The last row of each key wins: keep it, in place, so the rows
+            // vector the reservation covers is the only one. Ascending keys are
+            // what bulk ingestion needs.
+            let mut winners = 0;
+            for index in 0..rows.len() {
+                if rows
+                    .get(index + 1)
+                    .is_none_or(|next| next.hash != rows[index].hash)
+                {
+                    rows[winners] = rows[index];
+                    winners += 1;
+                }
+            }
+            rows.truncate(winners);
+            let mut validity: Vec<roaring::RoaringBitmap> =
+                vec![roaring::RoaringBitmap::new(); segment_ids.len()];
+            for row in &rows {
+                validity[row.segment as usize].insert(row.doc_id);
+            }
+            manager.bulk_load(rows.iter().map(|row| {
+                (
+                    row.hash,
+                    StoredLocation::Immutable {
+                        segment_id: segment_ids[row.segment as usize].clone(),
+                        doc_id: row.doc_id,
+                    },
+                )
+            }))?;
+            drop(rows);
+            drop(working);
+            let validity: Vec<(String, roaring::RoaringBitmap)> =
+                segment_ids.into_iter().zip(validity).collect();
+            Ok((manager, validity))
+        })
+        .await
+        .context("the upsert key index rebuild task failed")??;
+        tracing::info!(
+            keys = manager.len(),
+            rows = total_rows,
+            segments = self.data_files.len(),
+            seconds = started.elapsed().as_secs_f64(),
+            "rebuilt an upsert key index from Iceberg"
+        );
+        // Every committed segment is present; absence of a winner means every
+        // physical row was superseded, not all-valid.
         Ok(CommittedUpsertState { manager, validity })
     }
 }
@@ -2316,6 +2414,10 @@ mod tests {
     async fn captured_recovery_preserves_generation_and_all_partition_offsets() {
         let (_directory, sink, schema) = recovery_sink().await;
         let config = recovery_upsert_config();
+        let store = crate::upsert::key_store::UpsertKeyStore::open_temporary(
+            crate::upsert::key_store::MIN_BUDGET_BYTES,
+        )
+        .unwrap();
         create_upsert_events(&sink, &schema, &config).await;
         commit_recovery_rows(&sink, &schema, 0, 10, vec![1]).await;
         commit_recovery_rows(&sink, &schema, 1, 7, vec![2]).await;
@@ -2328,7 +2430,7 @@ mod tests {
         // must still reconstruct the old generation.
         commit_recovery_rows(&sink, &schema, 0, 20, vec![1]).await;
         let before = captured
-            .rebuild_upsert(&config.primary_key_columns)
+            .rebuild_upsert(&config.primary_key_columns, &store)
             .await
             .unwrap();
         assert_eq!(captured.data_files.len(), 2);
@@ -2350,7 +2452,7 @@ mod tests {
             Some(OffsetWatermark::new("source", vec![(0, 20), (1, 7)]))
         );
         let after = current
-            .rebuild_upsert(&config.primary_key_columns)
+            .rebuild_upsert(&config.primary_key_columns, &store)
             .await
             .unwrap();
         assert_eq!(after.manager.len(), 2);
@@ -2377,6 +2479,10 @@ mod tests {
     async fn committed_validity_uses_physical_positions_and_read_failure_is_fatal() {
         let (_directory, sink, schema) = recovery_sink().await;
         let config = recovery_upsert_config();
+        let store = crate::upsert::key_store::UpsertKeyStore::open_temporary(
+            crate::upsert::key_store::MIN_BUDGET_BYTES,
+        )
+        .unwrap();
         create_upsert_events(&sink, &schema, &config).await;
         commit_recovery_rows(&sink, &schema, 0, 10, vec![20, 10]).await;
         commit_recovery_rows(&sink, &schema, 0, 20, vec![20]).await;
@@ -2386,7 +2492,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let recovered = captured
-            .rebuild_upsert(&config.primary_key_columns)
+            .rebuild_upsert(&config.primary_key_columns, &store)
             .await
             .unwrap();
         assert_eq!(captured.data_files[0].record_count, 2);
@@ -2400,7 +2506,7 @@ mod tests {
             .unwrap();
         assert!(
             captured
-                .rebuild_upsert(&config.primary_key_columns)
+                .rebuild_upsert(&config.primary_key_columns, &store)
                 .await
                 .is_err(),
             "missing committed data must fail recovery, never become all-valid"

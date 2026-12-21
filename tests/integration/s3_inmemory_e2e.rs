@@ -289,7 +289,7 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
     let sink2 = common::s3_warehouse_sink(&data_dir, &config, "warehouse").await;
     let catalog2 = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps2 = bitmap_registry::new_bitmap_registry();
-    let pk = rust_olap::upsert::new_pk_index_registry();
+    let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
     let metadata = ParquetMetadataCache::new(16);
     let star_tree = rust_olap::index_cache::StarTreeIndexCache::new(1 << 20);
     let inverted = rust_olap::index_cache::InvertedIndexCache::new(1 << 20);

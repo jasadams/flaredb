@@ -111,6 +111,7 @@ fn cleanup_dropped_table(
 pub async fn handle_create(
     catalog: &Arc<RwLock<Catalog>>,
     sink: &rust_olap::iceberg_sink::IcebergSink,
+    pk_index: &rust_olap::upsert::PkIndexRegistry,
     args: &str,
 ) -> Result<()> {
     let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
@@ -134,16 +135,33 @@ pub async fn handle_create(
         .transpose()
         .context("failed to parse upsert config JSON")?;
 
-    sink.create_table(
-        catalog,
-        &table_name,
-        &schema,
-        TableSettings {
-            upsert: upsert_config,
-            ..TableSettings::default()
-        },
-    )
-    .await?;
+    // An upsert table's key index (its keyspace and its memtable memory in the
+    // shared pool) is reserved first, so a pool that cannot cover it refuses the
+    // table before anything is created; a failed create gives it back.
+    let reserved = match upsert_config.as_ref() {
+        Some(upsert) if pk_index.get(&table_name)?.is_none() => {
+            pk_index.reserve_table(&table_name, upsert)?;
+            true
+        }
+        _ => false,
+    };
+    let created = sink
+        .create_table(
+            catalog,
+            &table_name,
+            &schema,
+            TableSettings {
+                upsert: upsert_config,
+                ..TableSettings::default()
+            },
+        )
+        .await;
+    if let Err(error) = created {
+        if reserved {
+            pk_index.release_table(&table_name)?;
+        }
+        return Err(error);
+    }
 
     println!("Created table '{table_name}'");
     Ok(())
@@ -215,7 +233,8 @@ mod drop_tests {
         fn new() -> Self {
             Self {
                 bitmaps: rust_olap::bitmap_registry::new_bitmap_registry(),
-                pk_index: rust_olap::upsert::new_pk_index_registry(),
+                pk_index: rust_olap::upsert::new_temporary_pk_index_registry()
+                    .expect("temporary key store"),
                 table_providers: new_table_provider_registry(),
                 mutable_segments: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 health: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -280,7 +299,7 @@ mod drop_tests {
             &csv,
             "t",
             &sink,
-            &rust_olap::file_load::LoadRegistries::default(),
+            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await?;
         assert_eq!(loaded, 2);
@@ -326,6 +345,58 @@ mod drop_tests {
         Ok(())
     }
 
+    /// CREATE reserves an upsert table's key index first: a pool that cannot
+    /// cover another table's memtable memory refuses the table, naming the
+    /// numbers, and nothing is created in Iceberg, the catalog or the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_refuses_an_upsert_table_the_pool_cannot_cover() -> Result<()> {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let root = tempfile::tempdir()?;
+        let (catalog, sink) = fixture(root.path()).await?;
+        let budget = 4 << 20;
+        let need =
+            rust_olap::upsert::key_store::UpsertKeyBudget::new(budget, 1).table_memtable_bytes();
+        // At 4 MiB the cache is capped at half the budget on any CPU count.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget + need - 1));
+        let store = rust_olap::upsert::key_store::UpsertKeyStore::open(
+            &root.path().join("upsert-keys"),
+            budget,
+            &pool,
+        )?;
+        let pk_index = rust_olap::upsert::new_pk_index_registry(&store);
+        let args = |name: &str| {
+            format!(
+                r#"{name} '[{{"name":"id","type":"Int64","nullable":false}}]' --upsert '{{"mode":"FULL","primary_key_columns":["id"]}}'"#
+            )
+        };
+        handle_create(&catalog, &sink, &pk_index, &args("first")).await?;
+        assert_eq!(store.keyspace_count(), 1);
+
+        let error = handle_create(&catalog, &sink, &pk_index, &args("second"))
+            .await
+            .expect_err("the pool cannot cover a second table");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&need.to_string()) && message.contains("--memory-limit"),
+            "{message}"
+        );
+        assert!(catalog.read().unwrap().get_table("second").is_none());
+        assert!(
+            !sink
+                .list_owned_tables()
+                .await?
+                .contains(&"second".to_owned()),
+            "nothing was created in Iceberg"
+        );
+        assert_eq!(
+            store.keyspace_count(),
+            1,
+            "no keyspace for the refused table"
+        );
+        assert_eq!(pool.reserved(), budget);
+        Ok(())
+    }
+
     /// Also fixed: DROP releases the table's validity bitmaps, upsert manager,
     /// published provider (snapshot cell) and mutable segment lists.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -340,12 +411,31 @@ mod drop_tests {
             "segment",
             roaring::RoaringBitmap::new(),
         )?;
-        let pk_index = rust_olap::upsert::new_pk_index_registry();
-        pk_index.write().unwrap().insert(
-            "t".to_owned(),
-            Arc::new(std::sync::Mutex::new(
-                rust_olap::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]),
-            )),
+        let pk_index = rust_olap::upsert::new_temporary_pk_index_registry()?;
+        // A first table holds the store's own memtable share; `t` is the second
+        // table and reserves its own memory from the pool.
+        let upsert = UpsertConfig {
+            mode: rust_olap::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+            max_entries: None,
+        };
+        pk_index.reserve_table("first", &upsert)?;
+        pk_index.insert(
+            "t",
+            rust_olap::upsert::manager::PartitionUpsertManager::new(
+                pk_index.store(),
+                vec!["id".to_owned()],
+            )?,
+        )?;
+        let store = Arc::clone(pk_index.store());
+        assert_eq!(store.keyspace_count(), 2);
+        let table_memory = store.budget().table_memtable_bytes();
+        let reserved_before = store.pool().reserved();
+        assert_eq!(
+            reserved_before,
+            store.budget().total + table_memory,
+            "the second table reserved its own memtable memory"
         );
         let providers = new_table_provider_registry();
         let mutable_segments = Arc::new(RwLock::new(Vec::new()));
@@ -394,8 +484,14 @@ mod drop_tests {
             "validity bitmaps must not outlive the table"
         );
         assert!(
-            pk_index.read().unwrap().get("t").is_none(),
+            pk_index.get("t")?.is_none(),
             "the upsert key index must not outlive the table"
+        );
+        assert_eq!(store.keyspace_count(), 1, "the table's keyspace is deleted");
+        assert_eq!(
+            store.pool().reserved(),
+            reserved_before - table_memory,
+            "the table's memtable reservation is returned"
         );
         assert!(
             get_table_provider(&providers, "t").is_none(),
@@ -427,7 +523,8 @@ mod drop_tests {
         let (catalog, sink) = fixture(root.path()).await?;
         let csv = root.path().join("rows.csv");
         std::fs::write(&csv, "id\n7\n")?;
-        let registries = rust_olap::file_load::LoadRegistries::default();
+        let registries =
+            rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store");
         let load = || {
             rust_olap::file_load::load_file(&catalog, root.path(), &csv, "t", &sink, &registries)
         };
@@ -476,7 +573,8 @@ mod drop_tests {
                     &csv,
                     "t",
                     &sink,
-                    &rust_olap::file_load::LoadRegistries::default(),
+                    &rust_olap::file_load::LoadRegistries::temporary()
+                        .expect("temporary key store"),
                 )
                 .await?,
                 3
@@ -598,7 +696,7 @@ mod drop_tests {
                 &csv,
                 "t",
                 &sink,
-                &rust_olap::file_load::LoadRegistries::default(),
+                &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
             )
             .await?,
             2

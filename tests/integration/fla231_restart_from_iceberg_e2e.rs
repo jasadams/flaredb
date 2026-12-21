@@ -502,7 +502,11 @@ async fn restart_serves_the_same_data_with_the_indexes_it_already_has() {
     assert_eq!(valid(&segments[0]), [0]);
     assert_eq!(valid(&segments[1]), [0, 1, 2]);
     assert_eq!(
-        restarted.pk.read().unwrap()["accounts"]
+        restarted
+            .pk
+            .get("accounts")
+            .unwrap()
+            .unwrap()
             .lock()
             .unwrap()
             .len(),
@@ -943,7 +947,7 @@ async fn a_runtime_recovery_leaves_superseded_index_files_in_place() {
     let sink = common::local_warehouse_sink(&data_dir).await;
     let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let bitmaps = new_bitmap_registry();
-    let pk = rust_olap::upsert::new_pk_index_registry();
+    let pk = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
     let caches = common::RecoveryCaches::new();
     let failures = load_catalog_from_iceberg(&catalog, &sink)
         .await
@@ -1619,7 +1623,7 @@ async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
             &first,
             "t",
             &sink,
-            &rust_olap::file_load::LoadRegistries::default(),
+            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
         )
         .await
         .unwrap();
@@ -1643,7 +1647,7 @@ async fn a_table_created_by_loading_parquet_loads_again_after_a_restart() {
         &second,
         "t",
         &restarted.sink,
-        &rust_olap::file_load::LoadRegistries::default(),
+        &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
     )
     .await
     .unwrap();

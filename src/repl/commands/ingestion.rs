@@ -6,6 +6,7 @@ use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
@@ -169,8 +170,18 @@ fn capture_table_registrations(
     };
     let mutable = capture_entry(&state.mutable_segments_registry, table)?;
     let published = capture_entry(&state.table_provider_registry, table)?;
-    let pk = capture_entry(&state.pk_index_registry, table)?;
-    let bitmaps = capture_entry(&state.bitmap_registry, table)?;
+    let pk = {
+        let registry = Arc::clone(&state.pk_index_registry);
+        let captured = registry.get(table)?;
+        let table = table.to_owned();
+        move || registry.restore(&table, captured)
+    };
+    let bitmaps = {
+        let registry = Arc::clone(&state.bitmap_registry);
+        let captured = rust_olap::bitmap_registry::table_validity(&registry, table)?;
+        let table = table.to_owned();
+        move || rust_olap::bitmap_registry::restore_table_validity(&registry, &table, captured)
+    };
     let health = capture_health(&state.health_registry, table)?;
     let ctx = ctx.clone();
     Ok(move || {
@@ -250,8 +261,21 @@ pub async fn handle_stop(
         .active_ingestions
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
+    let stopped = active.stop().await;
+    // The unsealed rows a stop discards (read once the tasks have ended, so a
+    // successor or a partition added meanwhile is in the list): the key index
+    // forgets their segments.
+    let (discarded, list_error) = match active.mutable_segments.read() {
+        Ok(list) => (list.clone(), None),
+        Err(error) => (
+            Vec::new(),
+            Some(anyhow::anyhow!(
+                "the mutable segment list of '{table_name}' is poisoned: {error}"
+            )),
+        ),
+    };
 
-    if let Err(stop_error) = active.stop().await {
+    if let Err(stop_error) = stopped {
         // A failed stop still finishes the stop: the rows past the committed
         // offset are discarded (Kafka replays them), the provider's mutable
         // rows are cleared, and only then is the reservation released. The
@@ -259,7 +283,9 @@ pub async fn handle_stop(
         // clearing fails; the release still runs because the dropped source
         // would release anyway, and the error names both failures. The table
         // can be ingested again.
-        let cleared = clear_stopped_table(table_name, repl_state);
+        let cleared = clear_stopped_table(table_name, repl_state)
+            .and_then(|()| forget_discarded(table_name, repl_state, &discarded))
+            .and_then(|()| list_error.map_or(Ok(()), Err));
         active.source.release_memory();
         return Err(match cleared {
             Ok(()) => stop_error,
@@ -288,6 +314,9 @@ pub async fn handle_stop(
     {
         provider.clear_mutable(table_name)?;
     }
+    // The key index's cleanup comes last of the in-memory steps and does not stop
+    // the stop: a failure is reported after the table is marked stopped.
+    let forgotten = forget_discarded(table_name, repl_state, &discarded);
 
     repl_state
         .iceberg_sink
@@ -308,6 +337,29 @@ pub async fn handle_stop(
 
     println!("Ingestion stopped for '{table_name}'");
 
+    let cleanup = "the table is stopped, but its key index was not cleaned";
+    list_error.map_or_else(
+        || forgotten.context(cleanup),
+        |error| Err(error.context(cleanup)),
+    )
+}
+
+/// Tell an upsert table's key index that its unsealed mutable segments are gone:
+/// their buffers are released and the keys whose latest row was in them are
+/// removed (one scan of the keyspace).
+fn forget_discarded(
+    table_name: &str,
+    repl_state: &ReplState,
+    discarded: &[Arc<MutableSegment>],
+) -> Result<()> {
+    let Some(manager) = repl_state.pk_index_registry.get(table_name)? else {
+        return Ok(());
+    };
+    let mut manager = manager
+        .lock()
+        .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?;
+    manager.discard_mutables(discarded)?;
+    drop(manager);
     Ok(())
 }
 

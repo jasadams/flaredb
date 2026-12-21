@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod bitmap_registry;
+pub mod blocking;
 pub mod bloom_filter;
 pub mod bounded_query;
 pub mod cache_memory_pool;

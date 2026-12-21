@@ -410,7 +410,7 @@ impl IngestionRuntime {
     pub fn diagnostics(&self) -> String {
         let limit = super::reservation::format_memory_limit(&self.memory_pool.memory_limit());
         format!(
-            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing, PK/validity and runtime control metadata are unaccounted",
+            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing and runtime control metadata are unaccounted",
             limit,
             self.memory_pool.reserved(),
             self.registered_partitions.load(Ordering::Acquire),
@@ -1446,7 +1446,12 @@ impl IngestionTask {
     ) {
         let ctx = &contexts[index];
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            Self::process_record(ctx, payload, offset)
+            if ctx.upsert_manager.is_some() {
+                // An upsert table's admission reads and writes the key index.
+                crate::blocking::in_place(|| Self::process_record(ctx, payload, offset))
+            } else {
+                Self::process_record(ctx, payload, offset)
+            }
         }));
         match result {
             Ok(Ok(())) => {}
@@ -1663,8 +1668,24 @@ impl IngestionTask {
         // after the commit, publication switches the partition to a fresh
         // successor and the captured segment stays queryable for older
         // snapshots. On a flush failure the same rows remain live for the retry.
-        let (frozen, latest_offset) = segment
-            .freeze_capture_encoded()
+        // For an upsert table the capture is taken under the table's writer lock, so
+        // it falls between two admissions of any partition and the validity it
+        // sees is one a batch published (never one a failed batch is about to
+        // put back).
+        let capture = crate::blocking::in_place(|| {
+            let capture_writer = ctx
+                .upsert_manager
+                .as_ref()
+                .map(|_| ctx.table_provider.publication_writer())
+                .transpose()?;
+            let capture = segment
+                .begin_capture()
+                .context("failed to capture mutable segment for flush");
+            drop(capture_writer);
+            capture
+        })?;
+        let (frozen, latest_offset) = capture
+            .finish()
             .context("failed to capture mutable segment for flush")?;
 
         if frozen.is_empty() {
@@ -1865,7 +1886,9 @@ impl IngestionTask {
         pk_batches: Option<&[RecordBatch]>,
         segment: &Arc<MutableSegment>,
     ) -> Result<()> {
-        let successor = Self::sealed_publication(ctx, segment).publish(meta, pk_batches)?;
+        let successor = crate::blocking::in_place(|| {
+            Self::sealed_publication(ctx, segment).publish(meta, pk_batches)
+        })?;
         ctx.set_mutable_segment(successor)
     }
 

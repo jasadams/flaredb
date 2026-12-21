@@ -1,17 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
+use fjall::Keyspace;
 use roaring::RoaringBitmap;
 use xxhash_rust::xxh64::xxh64;
 
+use super::key_store::{StoredLocation, TableKeys, UpsertKeyStore, decode_key, encode_key};
 use crate::ingestion::mutable_segment::MutableSegment;
 
 const COLUMN_SEPARATOR: u8 = 0xFF;
 const NULL_MARKER: u8 = 0x00;
+
+/// Entries written to fjall in one write batch when a whole segment or an
+/// eviction is applied: about a record batch, so the active memtable overshoots
+/// its size check by at most one small batch (a batch is checked for rotation only
+/// after it lands).
+const WRITE_CHUNK: usize = 1_000;
 
 /// Identifies which segment holds a record.
 #[derive(Debug, Clone)]
@@ -27,48 +35,246 @@ pub struct RecordLocation {
     pub doc_id: u32,
 }
 
-/// Per-partition primary key index for upsert deduplication.
+/// One sealed segment's index entries, built before catalog membership and
+/// applied after it.
+#[derive(Debug)]
+pub struct StagedSegment {
+    segment_id: String,
+    /// The last row of each key in the file wins.
+    winners: HashMap<u64, u32>,
+}
+
+impl StagedSegment {
+    /// Drop keys whose newest row is not in this file; returns the file positions
+    /// of their rows here, which are born invalid.
+    pub fn exclude_keys(&mut self, hashes: &[u64]) -> RoaringBitmap {
+        hashes
+            .iter()
+            .filter_map(|hash| self.winners.remove(hash))
+            .collect()
+    }
+}
+
+/// Per-table primary key index for upsert deduplication.
 ///
-/// Maintains a `HashMap<u64, RecordLocation>` mapping hashed primary keys to
-/// their current location across all segments (mutable and immutable) in a
-/// single Kafka partition.
-#[derive(Debug, Clone)]
+/// Maps each hashed primary key to its current location across all segments
+/// (mutable and immutable) of the table, in a fjall keyspace
+/// ([`UpsertKeyStore`]). Only the mutable segments' `Arc`s stay in memory, one
+/// per live segment, because a stored location names a mutable segment by a
+/// process-local id.
+#[derive(Debug)]
 pub struct PartitionUpsertManager {
     primary_key_columns: Vec<String>,
-    pk_index: HashMap<u64, RecordLocation>,
-    /// Entries visited by per-segment retains in this manager. Test-only: proves
-    /// startup recovery is insert-only and a seal rebuild retains exactly once.
-    #[cfg(test)]
-    retain_visits: std::cell::Cell<u64>,
+    store: Arc<UpsertKeyStore>,
+    /// `None` once the table is dropped.
+    keys: Option<TableKeys>,
+    mutables: Vec<(u64, Arc<MutableSegment>)>,
+    next_mutable: u64,
+    /// Distinct keys in the keyspace, kept exact by every write.
+    entries: u64,
+}
+
+impl Drop for PartitionUpsertManager {
+    /// A manager that goes away without a DROP (a failed rebuild, a refused
+    /// start) gives its keyspace and its memtable reservation back.
+    fn drop(&mut self) {
+        if let Err(error) = self.retire() {
+            tracing::warn!("upsert key index cleanup failed: {error:#}");
+        }
+    }
 }
 
 impl PartitionUpsertManager {
-    pub fn new(primary_key_columns: Vec<String>) -> Self {
-        Self {
+    /// An empty index with its own keyspace.
+    ///
+    /// # Errors
+    /// The pool refuses the table's memtable memory or the keyspace cannot be created.
+    pub fn new(store: &Arc<UpsertKeyStore>, primary_key_columns: Vec<String>) -> Result<Self> {
+        Ok(Self {
             primary_key_columns,
-            pk_index: HashMap::new(),
-            #[cfg(test)]
-            retain_visits: std::cell::Cell::new(0),
+            store: Arc::clone(store),
+            keys: Some(store.open_table()?),
+            mutables: Vec::new(),
+            next_mutable: 0,
+            entries: 0,
+        })
+    }
+
+    /// An empty index in its own temporary store (64 MiB, unlimited pool), for
+    /// tests and tools that have no data directory.
+    ///
+    /// # Errors
+    /// The temporary store cannot be created.
+    pub fn new_in_temporary_store(primary_key_columns: Vec<String>) -> Result<Self> {
+        Self::new(
+            &UpsertKeyStore::open_temporary(super::key_store::MIN_BUDGET_BYTES)?,
+            primary_key_columns,
+        )
+    }
+
+    fn keyspace(&self) -> Result<&Keyspace> {
+        self.keys
+            .as_ref()
+            .map(TableKeys::keyspace)
+            .context("the upsert table's key index was dropped")
+    }
+
+    /// The keyspace's handle and reservation, for tests and DROP checks.
+    #[must_use]
+    pub const fn table_keys(&self) -> Option<&TableKeys> {
+        self.keys.as_ref()
+    }
+
+    /// The store this index lives in.
+    #[must_use]
+    pub const fn store(&self) -> &Arc<UpsertKeyStore> {
+        &self.store
+    }
+
+    /// Delete the table's keyspace and give its memtable memory back. The
+    /// manager is unusable afterwards.
+    ///
+    /// # Errors
+    /// The keyspace cannot be deleted.
+    pub fn retire(&mut self) -> Result<()> {
+        self.mutables.clear();
+        self.entries = 0;
+        match self.keys.take() {
+            Some(keys) => self.store.retire_table(keys),
+            None => Ok(()),
         }
+    }
+
+    /// The process-local id a stored location uses for a mutable segment.
+    pub(crate) fn mutable_id(&mut self, segment: &Arc<MutableSegment>) -> u64 {
+        if let Some((id, _)) = self
+            .mutables
+            .iter()
+            .find(|(_, candidate)| Arc::ptr_eq(candidate, segment))
+        {
+            return *id;
+        }
+        let id = self.next_mutable;
+        self.next_mutable += 1;
+        self.mutables.push((id, Arc::clone(segment)));
+        id
+    }
+
+    /// Stop tracking a mutable segment that is sealed: every entry that named it
+    /// was overwritten by the sealed segment's entries. A stop uses
+    /// [`Self::discard_mutables`], which also removes the entries.
+    pub fn forget_mutable(&mut self, segment: &Arc<MutableSegment>) {
+        self.mutables
+            .retain(|(_, candidate)| !Arc::ptr_eq(candidate, segment));
+    }
+
+    /// The stored form of a location.
+    #[cfg(test)]
+    pub(crate) fn stored(&mut self, segment_ref: &SegmentRef, doc_id: u32) -> StoredLocation {
+        match segment_ref {
+            SegmentRef::Mutable(segment) => StoredLocation::Mutable {
+                segment: self.mutable_id(segment),
+                doc_id,
+            },
+            SegmentRef::Immutable { segment_id } => StoredLocation::Immutable {
+                segment_id: segment_id.clone(),
+                doc_id,
+            },
+        }
+    }
+
+    /// A stored location as a record location. `None` for a location in a
+    /// mutable segment that was retired (a stop discarded its rows): the row no
+    /// longer exists, so the entry is stale and the key is replaced like any other.
+    pub(crate) fn resolve(&self, stored: StoredLocation) -> Option<RecordLocation> {
+        match stored {
+            StoredLocation::Immutable { segment_id, doc_id } => Some(RecordLocation {
+                segment_ref: SegmentRef::Immutable { segment_id },
+                doc_id,
+            }),
+            StoredLocation::Mutable { segment, doc_id } => self
+                .mutables
+                .iter()
+                .find(|(id, _)| *id == segment)
+                .map(|(_, mutable)| RecordLocation {
+                    segment_ref: SegmentRef::Mutable(Arc::clone(mutable)),
+                    doc_id,
+                }),
+        }
+    }
+
+    /// The stored location of a key.
+    ///
+    /// # Errors
+    /// fjall cannot read, or the stored value is corrupt.
+    pub(crate) fn lookup_stored(&self, pk_hash: u64) -> Result<Option<StoredLocation>> {
+        self.keyspace()?
+            .get(encode_key(pk_hash))
+            .context("read the upsert key index")?
+            .map(|value| StoredLocation::decode(&value))
+            .transpose()
+    }
+
+    /// Write locations in one atomic batch. `added` is how many of the keys
+    /// were absent before.
+    ///
+    /// # Errors
+    /// fjall cannot write.
+    pub(crate) fn write_stored(
+        &mut self,
+        writes: impl IntoIterator<Item = (u64, StoredLocation)>,
+        added: u64,
+    ) -> Result<()> {
+        let keyspace = self.keyspace()?.clone();
+        let mut batch = self.store.batch();
+        for (hash, location) in writes {
+            batch.insert(&keyspace, encode_key(hash), location.encode());
+        }
+        batch.commit().context("write the upsert key index")?;
+        self.entries += added;
+        Ok(())
+    }
+
+    /// Put each key back as it was: its prior location, or removed.
+    ///
+    /// # Errors
+    /// fjall cannot write.
+    pub(crate) fn restore_stored(
+        &mut self,
+        undo: Vec<(u64, Option<StoredLocation>)>,
+        added: u64,
+    ) -> Result<()> {
+        let keyspace = self.keyspace()?.clone();
+        let mut batch = self.store.batch();
+        for (hash, previous) in undo {
+            match previous {
+                Some(location) => batch.insert(&keyspace, encode_key(hash), location.encode()),
+                None => batch.remove(&keyspace, encode_key(hash)),
+            }
+        }
+        batch.commit().context("restore the upsert key index")?;
+        self.entries -= added;
+        Ok(())
     }
 
     /// Insert or replace a record in the PK index.
     ///
     /// Returns the old `RecordLocation` if the PK already existed (caller must
     /// invalidate that row), or `None` if this is a new PK.
+    ///
+    /// # Errors
+    /// fjall cannot read or write.
+    #[cfg(test)]
     pub(crate) fn add_record(
         &mut self,
         pk_hash: u64,
         segment_ref: SegmentRef,
         doc_id: u32,
-    ) -> Option<RecordLocation> {
-        self.pk_index.insert(
-            pk_hash,
-            RecordLocation {
-                segment_ref,
-                doc_id,
-            },
-        )
+    ) -> Result<Option<RecordLocation>> {
+        let previous = self.lookup_stored(pk_hash)?;
+        let stored = self.stored(&segment_ref, doc_id);
+        self.write_stored([(pk_hash, stored)], u64::from(previous.is_none()))?;
+        Ok(previous.and_then(|previous| self.resolve(previous)))
     }
 
     /// Hash the primary key columns for a specific row in a batch.
@@ -76,113 +282,30 @@ impl PartitionUpsertManager {
     /// Concatenates each PK column's value with a 0xFF separator byte,
     /// then hashes the result with xxhash64.
     pub fn hash_primary_key(&self, batch: &RecordBatch, row: usize) -> Result<u64> {
-        if row >= batch.num_rows() {
-            bail!(
-                "row index {row} out of bounds for batch with {} rows",
-                batch.num_rows()
-            );
-        }
-
-        let mut buf = Vec::with_capacity(64);
-
-        for (i, col_name) in self.primary_key_columns.iter().enumerate() {
-            if i > 0 {
-                buf.push(COLUMN_SEPARATOR);
-            }
-
-            let col_idx = batch.schema().index_of(col_name).map_err(|_| {
-                anyhow::anyhow!("primary key column '{col_name}' not found in batch")
-            })?;
-
-            let array = batch.column(col_idx);
-
-            if array.is_null(row) {
-                buf.push(NULL_MARKER);
-                continue;
-            }
-
-            append_value_to_buf(array.as_ref(), row, &mut buf)
-                .with_context(|| format!("failed to hash PK column '{col_name}'"))?;
-        }
-
-        Ok(xxh64(&buf, 0))
+        hash_primary_key(&self.primary_key_columns, batch, row)
     }
 
-    /// Re-point all entries currently referencing the mutable segment to
-    /// an immutable segment after a flush.
-    ///
-    /// **Important:** After `freeze()` compacts invalidated rows, the mutable
-    /// `doc_id` values no longer correspond to Parquet row positions. Callers
-    /// MUST call [`Self::rebuild_segment_index_from_batches`] immediately after
-    /// this method to correct the `doc_id` values from the written data file.
-    #[cfg(test)]
-    pub(crate) fn remap_mutable_to_immutable(&mut self, new_segment_id: &str) {
-        for loc in self.pk_index.values_mut() {
-            if matches!(&loc.segment_ref, SegmentRef::Mutable(_)) {
-                loc.segment_ref = SegmentRef::Immutable {
-                    segment_id: new_segment_id.to_owned(),
-                };
-            }
-        }
-    }
-
-    /// Re-point only this published source; other partitions remain mutable.
-    pub(crate) fn remap_source_to_immutable(
-        &mut self,
-        source: &Arc<MutableSegment>,
-        new_segment_id: &str,
-    ) {
-        for location in self.pk_index.values_mut() {
-            if matches!(&location.segment_ref, SegmentRef::Mutable(segment) if Arc::ptr_eq(segment, source))
-            {
-                location.segment_ref = SegmentRef::Immutable {
-                    segment_id: new_segment_id.to_owned(),
-                };
-            }
-        }
-    }
-
-    /// Rebuild PK index entries for a single immutable segment from its rows,
-    /// removing the stale entries that point to it first.
-    ///
-    /// Single-copy (M3): a sealed segment has no local Parquet — its rows are read
-    /// back from the Iceberg copy (the sealed source of truth), in committed order,
-    /// and re-indexed with correct `doc_id`s.
-    pub fn rebuild_segment_index_from_batches(
-        &mut self,
-        segment_id: &str,
-        batches: &[RecordBatch],
-        bitmap: Option<&RoaringBitmap>,
-    ) -> Result<()> {
-        let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
-        self.apply_staged_segment_index(segment_id, staged);
-        Ok(())
-    }
-
+    /// The number of distinct keys.
     pub fn len(&self) -> usize {
-        self.pk_index.len()
+        usize::try_from(self.entries).unwrap_or(usize::MAX)
     }
 
     /// Whether the PK index is empty.
-    pub fn is_empty(&self) -> bool {
-        self.pk_index.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.entries == 0
     }
 
-    /// Evict PK index entries for the oldest segments when the index exceeds
-    /// `max_entries`.
-    ///
-    /// Segments are sorted lexicographically by ID — this works for both the
-    /// deterministic `{table}__p{partition}__o{offset}` format (higher offsets
-    /// are newer) and legacy ULID-based IDs (ULIDs are time-ordered). Starting
-    /// from the oldest segment, all entries for that segment are removed until
-    /// the index is at or below the cap.
-    ///
-    /// Returns the total number of entries evicted. Mutable segment entries are
-    /// never evicted (they represent in-flight data not yet flushed).
     /// Apply the table's `max_entries` cap, if it has one, and log what it evicted.
-    pub fn enforce_max_entries(&mut self, max_entries: Option<usize>, table_name: &str) {
+    ///
+    /// # Errors
+    /// fjall cannot read or write.
+    pub fn enforce_max_entries(
+        &mut self,
+        max_entries: Option<usize>,
+        table_name: &str,
+    ) -> Result<()> {
         if let Some(max_entries) = max_entries {
-            let evicted = self.evict_if_over_cap(max_entries, table_name);
+            let evicted = self.evict_if_over_cap(max_entries, table_name)?;
             if evicted > 0 {
                 tracing::info!(
                     table = table_name,
@@ -193,57 +316,56 @@ impl PartitionUpsertManager {
                 );
             }
         }
+        Ok(())
     }
 
-    pub fn evict_if_over_cap(&mut self, max_entries: usize, table_name: &str) -> usize {
-        if self.pk_index.len() <= max_entries {
-            return 0;
+    /// Evict PK index entries for the oldest segments when the index exceeds
+    /// `max_entries`.
+    ///
+    /// Segments are sorted lexicographically by ID — this works for both the
+    /// deterministic `{table}__p{partition}__o{offset}` format (higher offsets
+    /// are newer) and legacy ULID-based IDs (ULIDs are time-ordered). Starting
+    /// from the oldest segment, all entries for that segment are removed until
+    /// the index is at or below the cap. The keyspace is scanned only when the
+    /// index is over the cap.
+    ///
+    /// Returns the total number of entries evicted. Mutable segment entries are
+    /// never evicted (they represent in-flight data not yet flushed).
+    ///
+    /// # Errors
+    /// fjall cannot read or write.
+    pub fn evict_if_over_cap(&mut self, max_entries: usize, table_name: &str) -> Result<usize> {
+        if self.len() <= max_entries {
+            return Ok(0);
         }
-
-        // Collect distinct immutable segment IDs.
-        // Uses owned Strings so the borrow on `pk_index` is released before
-        // we call `retain()`.
-        let mut segment_ids: Vec<String> = self
-            .pk_index
-            .values()
-            .filter_map(|loc| {
-                if let SegmentRef::Immutable { segment_id } = &loc.segment_ref {
-                    Some(segment_id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        segment_ids.sort_unstable();
-        segment_ids.dedup();
-
-        let mut total_evicted: usize = 0;
-
-        for seg_id in &segment_ids {
-            if self.pk_index.len() <= max_entries {
+        // Pass 1 counts each immutable segment's keys (a small map).
+        let keyspace = self.keyspace()?.clone();
+        let mut per_segment: BTreeMap<String, usize> = BTreeMap::new();
+        for guard in keyspace.iter() {
+            let value = guard.value().context("scan the upsert key index")?;
+            if let StoredLocation::Immutable { segment_id, .. } = StoredLocation::decode(&value)? {
+                *per_segment.entry(segment_id).or_default() += 1;
+            }
+        }
+        // The oldest segments, until the index is back under the cap.
+        let mut remaining = self.len();
+        let mut evict = BTreeSet::new();
+        for (segment_id, keys) in per_segment {
+            if remaining <= max_entries {
                 break;
             }
-
-            let before = self.pk_index.len();
-            self.pk_index.retain(|_, loc| {
-                !matches!(
-                    &loc.segment_ref,
-                    SegmentRef::Immutable { segment_id } if segment_id == seg_id
-                )
-            });
-            let removed = before - self.pk_index.len();
-
-            total_evicted += removed;
-
-            tracing::info!(
-                table = table_name,
-                segment_id = %seg_id,
-                entries_removed = removed,
-                remaining = self.pk_index.len(),
-                "evicted PK index entries for old segment",
-            );
+            remaining = remaining.saturating_sub(keys);
+            evict.insert(segment_id);
         }
-
+        // Pass 2 removes them all in one scan.
+        let total_evicted = self.remove_entries_of(&evict)?;
+        tracing::info!(
+            table = table_name,
+            segments = evict.len(),
+            entries_removed = total_evicted,
+            remaining = self.len(),
+            "evicted PK index entries for old segments",
+        );
         if total_evicted > 0 {
             metrics::counter!(
                 "flaredb_pk_index_evictions_total",
@@ -251,26 +373,92 @@ impl PartitionUpsertManager {
             )
             .increment(total_evicted as u64);
         }
-
-        total_evicted
+        Ok(total_evicted)
     }
 
-    /// Restore an unpublished update while the table writer lock and manager
-    /// lock are held. Authoritative PK backing remains storage-owned.
-    pub(crate) fn restore_record(&mut self, pk_hash: u64, previous: Option<RecordLocation>) {
-        if let Some(previous) = previous {
-            self.pk_index.insert(pk_hash, previous);
-        } else {
-            self.pk_index.remove(&pk_hash);
+    /// Remove every key whose location is in one of `segment_ids`, in one scan;
+    /// returns how many.
+    fn remove_entries_of(&mut self, segment_ids: &BTreeSet<String>) -> Result<usize> {
+        if segment_ids.is_empty() {
+            return Ok(0);
         }
+        self.remove_entries_where(|location| {
+            matches!(
+                location,
+                StoredLocation::Immutable { segment_id, .. } if segment_ids.contains(segment_id)
+            )
+        })
+    }
+
+    /// A stop discards these mutable segments' unsealed rows: remove the keys
+    /// whose latest row was in one (one scan; a stop is rare) and stop tracking
+    /// the segments, so neither their buffers nor stale entries stay. Returns how
+    /// many keys were removed.
+    ///
+    /// # Errors
+    /// fjall cannot read or write.
+    pub fn discard_mutables(&mut self, segments: &[Arc<MutableSegment>]) -> Result<usize> {
+        let ids: Vec<u64> = self
+            .mutables
+            .iter()
+            .filter(|(_, tracked)| segments.iter().any(|segment| Arc::ptr_eq(segment, tracked)))
+            .map(|(id, _)| *id)
+            .collect();
+        let removed = if ids.is_empty() {
+            0
+        } else {
+            self.remove_entries_where(|location| {
+                matches!(location, StoredLocation::Mutable { segment, .. } if ids.contains(segment))
+            })?
+        };
+        for segment in segments {
+            self.forget_mutable(segment);
+        }
+        Ok(removed)
+    }
+
+    /// Remove every key whose location satisfies `matches`, in one scan, in write
+    /// batches; the key count follows each committed batch.
+    fn remove_entries_where(&mut self, matches: impl Fn(&StoredLocation) -> bool) -> Result<usize> {
+        let keyspace = self.keyspace()?.clone();
+        let mut removed = 0_usize;
+        let mut pending: Vec<[u8; 8]> = Vec::new();
+        let store = Arc::clone(&self.store);
+        let entries = &mut self.entries;
+        let mut flush = |pending: &mut Vec<[u8; 8]>| -> Result<()> {
+            let mut batch = store.batch();
+            let count = pending.len() as u64;
+            for key in pending.drain(..) {
+                batch.remove(&keyspace, key);
+            }
+            batch.commit().context("remove from the upsert key index")?;
+            *entries -= count;
+            Ok(())
+        };
+        for guard in keyspace.iter() {
+            let (key, value) = guard.into_inner().context("scan the upsert key index")?;
+            if matches(&StoredLocation::decode(&value)?) {
+                pending.push(encode_key(decode_key(&key)?));
+                removed += 1;
+                if pending.len() >= WRITE_CHUNK {
+                    flush(&mut pending)?;
+                }
+            }
+        }
+        flush(&mut pending)?;
+        Ok(removed)
     }
 
     /// Look up the record location for a given PK hash.
     ///
-    /// Returns `None` if the key is not in the index. Used by the PK index
-    /// optimizer for sub-millisecond point lookups on upsert tables.
-    pub fn lookup(&self, pk_hash: u64) -> Option<&RecordLocation> {
-        self.pk_index.get(&pk_hash)
+    /// Returns `None` if the key is not in the index.
+    ///
+    /// # Errors
+    /// fjall cannot read.
+    pub fn lookup(&self, pk_hash: u64) -> Result<Option<RecordLocation>> {
+        Ok(self
+            .lookup_stored(pk_hash)?
+            .and_then(|stored| self.resolve(stored)))
     }
 
     /// Convenience wrapper around [`hash_pk_bytes`] for callers that have a
@@ -284,27 +472,6 @@ impl PartitionUpsertManager {
         &self.primary_key_columns
     }
 
-    /// Derive each immutable segment's valid (still-current) doc-id set from the
-    /// rebuilt PK index: a `doc_id` is valid iff the index still points at it for
-    /// its primary key. This is the **ground-truth validity** a reader with no
-    /// local config reconstructs from committed data, independent of any published /
-    /// shared validity bitmap (which can lag the writer's live state). Build the
-    /// index over ALL physical rows (no input bitmap) oldest-first first, then
-    /// call this — last-writer-wins leaves only current doc-ids in the index.
-    #[must_use]
-    pub fn valid_doc_ids_by_segment(&self) -> HashMap<String, RoaringBitmap> {
-        let mut by_segment: HashMap<String, RoaringBitmap> = HashMap::new();
-        for loc in self.pk_index.values() {
-            if let SegmentRef::Immutable { segment_id } = &loc.segment_ref {
-                by_segment
-                    .entry(segment_id.clone())
-                    .or_default()
-                    .insert(loc.doc_id);
-            }
-        }
-        by_segment
-    }
-
     /// Index a single segment's (PK-projected) record batches into the PK index.
     ///
     /// Doc IDs are assigned by row position in file order across the batches;
@@ -312,13 +479,8 @@ impl PartitionUpsertManager {
     /// skipped. Newer segments must be indexed after older ones so their entries
     /// win (last-writer-wins).
     ///
-    /// Startup recovery reads each committed segment's primary-key columns from
-    /// its Iceberg data file and indexes them here, oldest commit first.
-    ///
-    /// Insert-only: each call touches only the new segment's keys, so recovery
-    /// over N files costs O(total keys), not O(N x index size). Callers that may
-    /// re-index a segment which already has entries use
-    /// [`Self::rebuild_segment_index_from_batches`] instead.
+    /// # Errors
+    /// A primary key column is missing, a row cannot be hashed, or fjall fails.
     pub fn index_segment_batches(
         &mut self,
         segment_id: &str,
@@ -326,8 +488,25 @@ impl PartitionUpsertManager {
         bitmap: Option<&RoaringBitmap>,
     ) -> Result<()> {
         let staged = self.stage_segment_index(segment_id, batches, bitmap)?;
-        self.pk_index.extend(staged);
-        Ok(())
+        let mut added = 0_u64;
+        for hash in staged.winners.keys() {
+            added += u64::from(self.lookup_stored(*hash)?.is_none());
+        }
+        self.write_staged(&staged, added)
+    }
+
+    /// Re-index one immutable segment from its rows.
+    ///
+    /// # Errors
+    /// A primary key column is missing, a row cannot be hashed, or fjall fails.
+    pub fn rebuild_segment_index_from_batches(
+        &mut self,
+        segment_id: &str,
+        batches: &[RecordBatch],
+        bitmap: Option<&RoaringBitmap>,
+    ) -> Result<()> {
+        self.remove_entries_of(&BTreeSet::from([segment_id.to_owned()]))?;
+        self.index_segment_batches(segment_id, batches, bitmap)
     }
 
     /// Build one immutable segment's index entries without changing the live
@@ -346,83 +525,174 @@ impl PartitionUpsertManager {
         segment_id: &str,
         batches: &[RecordBatch],
         bitmap: Option<&RoaringBitmap>,
-    ) -> Result<HashMap<u64, RecordLocation>> {
-        // Track the global row offset across batches within this segment.
+    ) -> Result<StagedSegment> {
         let mut global_row: u32 = 0;
-        let mut staged = HashMap::new();
-
+        let mut winners = HashMap::new();
         for batch in batches {
             let num_rows = batch.num_rows();
-
             for row_offset in 0..num_rows {
                 let doc_id = global_row
                     .checked_add(
                         u32::try_from(row_offset).context("row offset overflow in rebuild")?,
                     )
                     .context("doc_id overflow in rebuild")?;
-
-                // Skip invalidated rows (cleared bits in the bitmap).
                 if let Some(bm) = bitmap
                     && !bm.contains(doc_id)
                 {
                     continue;
                 }
-
                 let pk_hash = self.hash_primary_key(batch, row_offset).with_context(|| {
                     format!("failed to hash PK for row {doc_id} in segment '{segment_id}'")
                 })?;
-
-                // Insert (or overwrite) — newer segments are processed later
-                // so their entries naturally win.
-                staged.insert(
-                    pk_hash,
-                    RecordLocation {
-                        segment_ref: SegmentRef::Immutable {
-                            segment_id: segment_id.to_owned(),
-                        },
-                        doc_id,
-                    },
-                );
+                // Newer rows of the same key overwrite older ones.
+                winners.insert(pk_hash, doc_id);
             }
-
             global_row = global_row
                 .checked_add(
                     u32::try_from(num_rows).context("batch row count overflow in rebuild")?,
                 )
                 .context("global row offset overflow in rebuild")?;
         }
-
-        Ok(staged)
+        Ok(StagedSegment {
+            segment_id: segment_id.to_owned(),
+            winners,
+        })
     }
 
-    /// Replace one immutable segment's live index entries with the staged set.
+    /// Point the staged keys at their sealed segment.
     ///
-    /// Infallible: everything that can fail (hashing, columns) happened in
-    /// [`Self::stage_segment_index`].
-    pub fn apply_staged_segment_index(
-        &mut self,
-        segment_id: &str,
-        staged: HashMap<u64, RecordLocation>,
-    ) {
-        #[cfg(test)]
-        let mut visited = 0_u64;
-        self.pk_index.retain(|_, loc| {
-            #[cfg(test)]
-            {
-                visited += 1;
-            }
-            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
-        });
-        #[cfg(test)]
-        self.retain_visits.set(self.retain_visits.get() + visited);
-        self.pk_index.extend(staged);
+    /// A seal publishes rows that were all admitted through this index, so each
+    /// staged key already has an entry (naming the mutable source) and the key
+    /// count does not change.
+    ///
+    /// # Errors
+    /// fjall cannot write.
+    pub fn apply_staged_segment_index(&mut self, staged: &StagedSegment) -> Result<()> {
+        self.write_staged(staged, 0)
     }
 
-    /// Entries visited by per-segment retains so far. Test-only.
-    #[cfg(test)]
-    pub fn retain_visits(&self) -> u64 {
-        self.retain_visits.get()
+    fn write_staged(&mut self, staged: &StagedSegment, added: u64) -> Result<()> {
+        let keyspace = self.keyspace()?.clone();
+        let mut entries = staged.winners.iter();
+        loop {
+            let mut batch = self.store.batch();
+            let mut count = 0;
+            for (hash, doc_id) in entries.by_ref().take(WRITE_CHUNK) {
+                batch.insert(
+                    &keyspace,
+                    encode_key(*hash),
+                    StoredLocation::Immutable {
+                        segment_id: staged.segment_id.clone(),
+                        doc_id: *doc_id,
+                    }
+                    .encode(),
+                );
+                count += 1;
+            }
+            if count == 0 {
+                break;
+            }
+            batch
+                .commit()
+                .context("write the sealed segment's key entries")?;
+        }
+        self.entries += added;
+        Ok(())
     }
+
+    /// Load an empty keyspace from keys in strictly ascending order with fjall's
+    /// bulk ingestion, then compact it (fjall opens ingested tables unpinned;
+    /// FLA-250 measured new-key inserts 4.7x slower until a compaction).
+    ///
+    /// # Errors
+    /// The keyspace is not empty or fjall fails.
+    ///
+    /// # Panics
+    /// `entries` is not in strictly ascending key order (fjall asserts it).
+    pub(crate) fn bulk_load(
+        &mut self,
+        entries: impl Iterator<Item = (u64, StoredLocation)>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.entries == 0, "bulk load needs an empty key index");
+        let keyspace = self.keyspace()?.clone();
+        let mut ingestion = keyspace
+            .start_ingestion()
+            .context("start the key index bulk load")?;
+        let mut count = 0_u64;
+        for (hash, location) in entries {
+            ingestion
+                .write(encode_key(hash), location.encode())
+                .context("bulk load the key index")?;
+            count += 1;
+        }
+        ingestion
+            .finish()
+            .context("finish the key index bulk load")?;
+        if count > 0 {
+            keyspace
+                .major_compact()
+                .context("compact the key index after the bulk load")?;
+        }
+        self.entries = count;
+        Ok(())
+    }
+
+    /// Whether any entry names a mutable segment. Test support: a full scan.
+    ///
+    /// # Errors
+    /// fjall cannot read.
+    pub fn count_entries_scanning(&self) -> Result<(u64, u64)> {
+        let (mut total, mut mutable) = (0, 0);
+        for guard in self.keyspace()?.iter() {
+            let value = guard.value().context("scan the upsert key index")?;
+            total += 1;
+            mutable += u64::from(matches!(
+                StoredLocation::decode(&value)?,
+                StoredLocation::Mutable { .. }
+            ));
+        }
+        Ok((total, mutable))
+    }
+}
+
+#[cfg(test)]
+impl PartitionUpsertManager {
+    /// Remove all entries pointing at a given immutable segment.
+    pub(crate) fn remove_segment(&mut self, segment_id: &str) -> Result<()> {
+        self.remove_entries_of(&BTreeSet::from([segment_id.to_owned()]))
+            .map(drop)
+    }
+}
+
+/// Hash a row's primary key columns with xxhash64, columns separated by 0xFF.
+///
+/// # Errors
+/// The row is out of bounds, a column is missing or a column's type cannot be hashed.
+pub fn hash_primary_key(columns: &[String], batch: &RecordBatch, row: usize) -> Result<u64> {
+    if row >= batch.num_rows() {
+        bail!(
+            "row index {row} out of bounds for batch with {} rows",
+            batch.num_rows()
+        );
+    }
+    let mut buf = Vec::with_capacity(64);
+    for (i, col_name) in columns.iter().enumerate() {
+        if i > 0 {
+            buf.push(COLUMN_SEPARATOR);
+        }
+        let col_idx = batch
+            .schema()
+            .index_of(col_name)
+            .map_err(|_| anyhow!("primary key column '{col_name}' not found in batch"))?;
+        let array = batch.column(col_idx);
+        if array.is_null(row) {
+            buf.push(NULL_MARKER);
+            continue;
+        }
+        append_value_to_buf(array.as_ref(), row, &mut buf)
+            .with_context(|| format!("failed to hash PK column '{col_name}'"))?;
+    }
+    Ok(xxh64(&buf, 0))
 }
 
 /// Compute a PK hash from raw byte slices, using the same algorithm
@@ -565,7 +835,7 @@ impl std::fmt::Debug for Admission<'_> {
 }
 
 /// Add one hot row to its segment's batched invalidation list.
-fn push_hot_invalidation(
+pub(crate) fn push_hot_invalidation(
     invalidations: &mut Vec<(Arc<MutableSegment>, Vec<u32>)>,
     segment: &Arc<MutableSegment>,
     doc_id: u32,
@@ -607,7 +877,7 @@ impl<'a> Admission<'a> {
     ///
     /// # Errors
     /// A poisoned lock, a primary key that cannot be hashed, a missing validity
-    /// bitmap for a prior row, or a failed append.
+    /// bitmap for a prior row, a failed key-index read or write, or a failed append.
     pub fn append(&self, batch: &RecordBatch, offset: i64) -> Result<()> {
         // Expensive batch preparation happens before the table-wide writer
         // lock; only the owning partition mutates this segment.
@@ -625,25 +895,45 @@ impl<'a> Admission<'a> {
                     .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))
             })
             .transpose()?;
-        // Validate PK extraction and prior validity access before publishing any
-        // append.
-        let hashes = manager
-            .as_ref()
+        // Validate everything that can fail before the append is published: the
+        // keys, the prior rows' validity and that every prior location resolves.
+        // Each distinct key is read from the key index once.
+        let keys = manager
+            .as_mut()
             .map(|mgr| {
-                (0..batch.num_rows())
+                u32::try_from(batch.num_rows()).context("record has more than u32::MAX rows")?;
+                let hashes = (0..batch.num_rows())
                     .map(|row| mgr.hash_primary_key(batch, row))
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Result<Vec<_>>>()?;
+                let mut prior: HashMap<u64, Option<StoredLocation>> =
+                    HashMap::with_capacity(hashes.len());
+                for hash in &hashes {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = prior.entry(*hash) {
+                        slot.insert(mgr.lookup_stored(*hash)?);
+                    }
+                }
+                self.validate_prior_validity(&prior)?;
+                mgr.mutable_id(self.segment);
+                Ok::<_, anyhow::Error>((hashes, prior))
             })
             .transpose()?;
-        if let (Some(manager), Some(hashes)) = (manager.as_ref(), hashes.as_ref()) {
-            self.validate_prior_validity(manager, hashes)?;
-        }
         let start_row = self.segment.append_prepared(prepared)?;
-        let sealed_changed = if let (Some(manager), Some(hashes)) = (manager.as_mut(), hashes) {
-            self.publish_upsert_rows(manager, hashes, start_row, previous_offset)?
-        } else {
-            false
-        };
+        let sealed_changed =
+            if let (Some(manager), Some((hashes, prior))) = (manager.as_mut(), keys) {
+                match self.publish_upsert_rows(manager, hashes, prior, start_row) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        // Whatever failed, the rows are not published: take them out
+                        // again, after the index and hot validity were put back.
+                        self.segment
+                            .rollback_append(start_row, previous_offset)
+                            .context("roll back the unpublished append")?;
+                        return Err(error);
+                    }
+                }
+            } else {
+                false
+            };
         self.provider
             .publish_mutable_locked_with(self.table_name, !sealed_changed)?;
         drop(manager);
@@ -651,15 +941,9 @@ impl<'a> Admission<'a> {
         Ok(())
     }
 
-    fn validate_prior_validity(
-        &self,
-        manager: &PartitionUpsertManager,
-        hashes: &[u64],
-    ) -> Result<()> {
-        for hash in hashes {
-            if let Some(old) = manager.lookup(*hash)
-                && let SegmentRef::Immutable { segment_id } = &old.segment_ref
-            {
+    fn validate_prior_validity(&self, prior: &HashMap<u64, Option<StoredLocation>>) -> Result<()> {
+        for old in prior.values().flatten() {
+            if let StoredLocation::Immutable { segment_id, .. } = old {
                 crate::bitmap_registry::get_bitmap(self.bitmaps, self.table_name, segment_id)
                     .context("prior row bitmap missing")?;
             }
@@ -667,51 +951,77 @@ impl<'a> Admission<'a> {
         Ok(())
     }
 
+    /// Update the key index and the validity of the rows this record replaces.
+    ///
+    /// On an error everything this function changed is put back (hot validity and
+    /// the key index); the append is the caller's to roll back.
     fn publish_upsert_rows(
         &self,
         mgr: &mut PartitionUpsertManager,
         hashes: Vec<u64>,
+        mut prior: HashMap<u64, Option<StoredLocation>>,
         start_row: u32,
-        previous_offset: i64,
     ) -> Result<bool> {
-        let mut undo: Vec<(u64, Option<RecordLocation>)> = Vec::new();
+        let segment_id = mgr.mutable_id(self.segment);
+        // What the key index will hold after this batch (the last row of a key
+        // wins) and what to put back if the batch does not publish.
+        let mut writes: HashMap<u64, StoredLocation> = HashMap::with_capacity(hashes.len());
+        let mut undo: Vec<(u64, Option<StoredLocation>)> = Vec::new();
+        let mut added = 0_u64;
         // One batch's sealed-segment invalidations, published together after
         // every row has been admitted. Keyed by segment so each bitmap is
         // copied once no matter how many rows of the batch touch it.
-        let mut invalidations: std::collections::HashMap<String, RoaringBitmap> =
-            std::collections::HashMap::new();
+        let mut invalidations: HashMap<String, RoaringBitmap> = HashMap::new();
         // The same batching for hot rows: one copy per touched mutable segment.
         let mut hot_invalidations: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
         for (row, hash) in hashes.into_iter().enumerate() {
-            let previous = mgr.add_record(
-                hash,
-                SegmentRef::Mutable(Arc::clone(self.segment)),
-                start_row + u32::try_from(row)?,
+            let previous = writes.get(&hash).cloned().map_or_else(
+                || {
+                    // First row of this key in the batch: its prior is what the
+                    // index held.
+                    let stored = prior.remove(&hash).flatten();
+                    added += u64::from(stored.is_none());
+                    undo.push((hash, stored.clone()));
+                    stored
+                },
+                Some,
             );
-            if let Some(previous) = previous.as_ref() {
-                match &previous.segment_ref {
-                    SegmentRef::Mutable(old) => {
-                        push_hot_invalidation(&mut hot_invalidations, old, previous.doc_id);
-                    }
-                    SegmentRef::Immutable { segment_id } => {
-                        invalidations
-                            .entry(segment_id.clone())
-                            .or_default()
-                            .insert(previous.doc_id);
+            writes.insert(
+                hash,
+                StoredLocation::Mutable {
+                    segment: segment_id,
+                    doc_id: start_row + u32::try_from(row)?,
+                },
+            );
+            match previous {
+                Some(StoredLocation::Immutable {
+                    segment_id: sealed,
+                    doc_id,
+                }) => {
+                    invalidations.entry(sealed).or_default().insert(doc_id);
+                }
+                Some(stored @ StoredLocation::Mutable { .. }) => {
+                    // A retired segment's row is gone: nothing to invalidate.
+                    if let Some(RecordLocation {
+                        segment_ref: SegmentRef::Mutable(old),
+                        doc_id,
+                    }) = mgr.resolve(stored)
+                    {
+                        push_hot_invalidation(&mut hot_invalidations, &old, doc_id);
                     }
                 }
+                None => {}
             }
-            undo.push((hash, previous));
         }
         // The whole batch's hot invalidations: at most one bitmap copy per
         // touched segment.
-        let mut applied_hot: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
-        for (segment, rows) in hot_invalidations {
-            if let Err(error) = segment.invalidate_rows(&rows) {
-                self.rollback_admission(mgr, undo, &applied_hot, start_row, previous_offset)?;
-                return Err(error.context("unpublished upsert validity rolled back"));
-            }
-            applied_hot.push((segment, rows));
+        let applied_hot = invalidate_hot_rows(hot_invalidations)?;
+        // The key index moves before the sealed validity is published: the
+        // index write is the step that can be put back, the validity
+        // generation is not.
+        if let Err(error) = mgr.write_stored(writes, added) {
+            Self::restore_hot(&applied_hot)?;
+            return Err(error.context("unpublished upsert key index change dropped"));
         }
         // Publish the whole batch's sealed-segment invalidations as one
         // generation, so a reader sees all of them or none.
@@ -722,44 +1032,43 @@ impl<'a> Admission<'a> {
                 &invalidations,
             )
         {
-            self.rollback_admission(mgr, undo, &applied_hot, start_row, previous_offset)?;
+            let restored = mgr.restore_stored(undo, added);
+            Self::restore_hot(&applied_hot)?;
+            restored.context("restore the key index after an unpublished batch")?;
             return Err(error.context("unpublished upsert validity rolled back"));
         }
         Ok(!invalidations.is_empty())
     }
 
-    /// Undo an unpublished admission batch: restore the hot rows the batch
-    /// invalidated and the key-index winners, then roll back the append.
-    ///
-    /// Sealed-segment validity needs no undo: the batch's invalidations are only
-    /// published after every row succeeded, in one generation.
-    fn rollback_admission(
-        &self,
-        mgr: &mut PartitionUpsertManager,
-        undo: Vec<(u64, Option<RecordLocation>)>,
-        applied_hot: &[(Arc<MutableSegment>, Vec<u32>)],
-        start_row: u32,
-        previous_offset: i64,
-    ) -> Result<()> {
-        for (segment, rows) in applied_hot {
-            segment.mark_rows_valid(rows)?;
-        }
-        for (hash, old) in undo.into_iter().rev() {
-            mgr.restore_record(hash, old);
-        }
-        self.segment.rollback_append(start_row, previous_offset)?;
-        Ok(())
+    /// Mark the hot rows a failed batch had invalidated valid again.
+    fn restore_hot(applied_hot: &[HotRows]) -> Result<()> {
+        restore_hot_rows(applied_hot)
     }
 }
 
-#[cfg(test)]
-impl PartitionUpsertManager {
-    /// Remove all entries pointing at a given immutable segment.
-    pub(crate) fn remove_segment(&mut self, segment_id: &str) {
-        self.pk_index.retain(|_, loc| {
-            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: id } if id == segment_id)
-        });
+/// The rows of one mutable segment a batch invalidates.
+pub(crate) type HotRows = (Arc<MutableSegment>, Vec<u32>);
+
+/// Invalidate each segment's rows (one bitmap copy per segment). On a failure
+/// the ones already done are made valid again before the error returns.
+pub(crate) fn invalidate_hot_rows(hot: Vec<HotRows>) -> Result<Vec<HotRows>> {
+    let mut applied: Vec<HotRows> = Vec::with_capacity(hot.len());
+    for (segment, rows) in hot {
+        if let Err(error) = segment.invalidate_rows(&rows) {
+            restore_hot_rows(&applied)?;
+            return Err(error.context("unpublished upsert validity rolled back"));
+        }
+        applied.push((segment, rows));
     }
+    Ok(applied)
+}
+
+/// Mark rows a failed publication had invalidated valid again.
+pub(crate) fn restore_hot_rows(applied: &[HotRows]) -> Result<()> {
+    for (segment, rows) in applied {
+        segment.mark_rows_valid(rows)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -798,36 +1107,46 @@ mod tests {
 
     #[test]
     fn add_record_new_pk_returns_none() {
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        let result = mgr.add_record(
-            123,
-            SegmentRef::Immutable {
-                segment_id: "seg1".into(),
-            },
-            0,
-        );
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec![
+            "tenant_id".into(),
+            "user_id".into(),
+        ])
+        .unwrap();
+        let result = mgr
+            .add_record(
+                123,
+                SegmentRef::Immutable {
+                    segment_id: "seg1".into(),
+                },
+                0,
+            )
+            .unwrap();
         assert!(result.is_none(), "new PK should return None");
         assert_eq!(mgr.len(), 1);
     }
 
     #[test]
     fn add_record_existing_pk_returns_old_location() {
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into()]);
+        let mut mgr =
+            PartitionUpsertManager::new_in_temporary_store(vec!["tenant_id".into()]).unwrap();
         mgr.add_record(
             42,
             SegmentRef::Immutable {
                 segment_id: "seg1".into(),
             },
             5,
-        );
+        )
+        .unwrap();
 
-        let old = mgr.add_record(
-            42,
-            SegmentRef::Immutable {
-                segment_id: "seg2".into(),
-            },
-            10,
-        );
+        let old = mgr
+            .add_record(
+                42,
+                SegmentRef::Immutable {
+                    segment_id: "seg2".into(),
+                },
+                10,
+            )
+            .unwrap();
         assert!(old.is_some(), "existing PK should return old location");
 
         let old = old.unwrap();
@@ -845,7 +1164,11 @@ mod tests {
     #[test]
     fn rebuild_segment_index_from_batches_replaces_stale_and_assigns_doc_ids() {
         let schema = pk_schema();
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec![
+            "tenant_id".into(),
+            "user_id".into(),
+        ])
+        .unwrap();
         let batch = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[10, 20]);
         let h0 = mgr.hash_primary_key(&batch, 0).expect("hash row 0");
         let h1 = mgr.hash_primary_key(&batch, 1).expect("hash row 1");
@@ -857,118 +1180,35 @@ mod tests {
                 segment_id: "seg1".into(),
             },
             99,
-        );
+        )
+        .unwrap();
         mgr.add_record(
             424_242,
             SegmentRef::Immutable {
                 segment_id: "seg2".into(),
             },
             7,
-        );
+        )
+        .unwrap();
 
         mgr.rebuild_segment_index_from_batches("seg1", std::slice::from_ref(&batch), None)
             .expect("rebuild from batches");
 
         // seg1's rows now carry batch-order doc_ids (0, 1), replacing the stale 99.
-        let l0 = mgr.lookup(h0).expect("t1/u1 present");
+        let l0 = mgr.lookup(h0).unwrap().expect("t1/u1 present");
         assert_eq!(l0.doc_id, 0, "row 0 must be re-indexed at doc_id 0");
         assert!(
             matches!(&l0.segment_ref, SegmentRef::Immutable { segment_id } if segment_id == "seg1")
         );
         assert_eq!(
-            mgr.lookup(h1).expect("t2/u2 present").doc_id,
+            mgr.lookup(h1).unwrap().expect("t2/u2 present").doc_id,
             1,
             "row 1 must be re-indexed at doc_id 1"
         );
         // The other segment's entry must survive the rebuild.
-        assert!(mgr.lookup(424_242).is_some(), "seg2 entry must survive");
-    }
-
-    /// Recovery indexes one committed file at a time and must not rescan the
-    /// growing index for each new segment; only a rebuild of an existing
-    /// segment retains, and exactly once.
-    #[test]
-    fn recovery_indexing_never_rescans_the_index() {
-        let schema = pk_schema();
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        for file in 0..100_u32 {
-            let tenant = format!("t{file}");
-            let batch = make_batch(
-                &schema,
-                &[tenant.as_str(), tenant.as_str()],
-                &["u0", "u1"],
-                &[i64::from(file), i64::from(file)],
-            );
-            mgr.index_segment_batches(
-                &format!("file-{file:03}"),
-                std::slice::from_ref(&batch),
-                None,
-            )
-            .expect("index a committed file");
-        }
-        assert_eq!(mgr.len(), 200);
-        assert_eq!(
-            mgr.retain_visits(),
-            0,
-            "recovery must insert only; any retain here makes cost O(files x keys)"
-        );
-
-        let tenant = "t0";
-        let rebuilt = make_batch(&schema, &[tenant, tenant], &["u0", "u1"], &[7, 7]);
-        mgr.rebuild_segment_index_from_batches("file-000", std::slice::from_ref(&rebuilt), None)
-            .expect("rebuild an existing segment");
-        assert_eq!(
-            mgr.retain_visits(),
-            200,
-            "a rebuild retains the live index once, not twice"
-        );
-        assert_eq!(
-            mgr.len(),
-            200,
-            "the segment's two keys are replaced in place"
-        );
-    }
-
-    /// Ground-truth validity (fix B): after indexing all committed
-    /// segments oldest-first, `valid_doc_ids_by_segment` returns each segment's
-    /// still-current doc-ids — a row superseded by a later segment is excluded
-    /// from the older segment's valid set. This is what a reader with no local config
-    /// reconstructs from committed data, independent of any published bitmap.
-    #[test]
-    fn valid_doc_ids_by_segment_reflects_cross_segment_supersession() {
-        let schema = pk_schema();
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
-        // seg1 (older): t1/u1 @ doc 0, t2/u2 @ doc 1.
-        let seg1 = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[10, 20]);
-        // seg2 (newer): t1/u1 @ doc 0 — supersedes seg1's t1/u1.
-        let seg2 = make_batch(&schema, &["t1"], &["u1"], &[99]);
-        mgr.index_segment_batches("seg1", std::slice::from_ref(&seg1), None)
-            .expect("index seg1");
-        mgr.index_segment_batches("seg2", std::slice::from_ref(&seg2), None)
-            .expect("index seg2");
-
-        let by_seg = mgr.valid_doc_ids_by_segment();
-        let seg1_valid: Vec<u32> = by_seg
-            .get("seg1")
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .collect();
-        let seg2_valid: Vec<u32> = by_seg
-            .get("seg2")
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .collect();
-        assert_eq!(
-            seg1_valid,
-            vec![1u32],
-            "seg1 keeps only doc 1 (t2/u2); doc 0 (t1/u1) was superseded by seg2"
-        );
-        assert_eq!(
-            seg2_valid,
-            vec![0u32],
-            "seg2's t1/u1 is the current version"
+        assert!(
+            mgr.lookup(424_242).unwrap().is_some(),
+            "seg2 entry must survive"
         );
     }
 
@@ -976,7 +1216,11 @@ mod tests {
     fn hash_primary_key_consistent_for_same_values() {
         let schema = pk_schema();
         let batch = make_batch(&schema, &["t1", "t1"], &["u1", "u1"], &[100, 200]);
-        let mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        let mgr = PartitionUpsertManager::new_in_temporary_store(vec![
+            "tenant_id".into(),
+            "user_id".into(),
+        ])
+        .unwrap();
 
         let h1 = mgr
             .hash_primary_key(&batch, 0)
@@ -991,7 +1235,11 @@ mod tests {
     fn hash_primary_key_differs_for_different_values() {
         let schema = pk_schema();
         let batch = make_batch(&schema, &["t1", "t2"], &["u1", "u1"], &[100, 100]);
-        let mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        let mgr = PartitionUpsertManager::new_in_temporary_store(vec![
+            "tenant_id".into(),
+            "user_id".into(),
+        ])
+        .unwrap();
 
         let h1 = mgr
             .hash_primary_key(&batch, 0)
@@ -1010,7 +1258,11 @@ mod tests {
         let schema = pk_schema();
         let batch = make_batch(&schema, &["a", "b"], &["b", "a"], &[1, 1]);
 
-        let mgr_ab = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        let mgr_ab = PartitionUpsertManager::new_in_temporary_store(vec![
+            "tenant_id".into(),
+            "user_id".into(),
+        ])
+        .unwrap();
         let h1 = mgr_ab
             .hash_primary_key(&batch, 0)
             .expect("hash should succeed");
@@ -1024,7 +1276,7 @@ mod tests {
     fn hash_primary_key_out_of_bounds() {
         let schema = pk_schema();
         let batch = make_batch(&schema, &["t1"], &["u1"], &[1]);
-        let mgr = PartitionUpsertManager::new(vec!["tenant_id".into()]);
+        let mgr = PartitionUpsertManager::new_in_temporary_store(vec!["tenant_id".into()]).unwrap();
 
         let result = mgr.hash_primary_key(&batch, 5);
         assert!(result.is_err(), "out of bounds should fail");
@@ -1034,7 +1286,8 @@ mod tests {
     fn hash_primary_key_missing_column() {
         let schema = pk_schema();
         let batch = make_batch(&schema, &["t1"], &["u1"], &[1]);
-        let mgr = PartitionUpsertManager::new(vec!["nonexistent".into()]);
+        let mgr =
+            PartitionUpsertManager::new_in_temporary_store(vec!["nonexistent".into()]).unwrap();
 
         let result = mgr.hash_primary_key(&batch, 0);
         assert!(result.is_err(), "missing column should fail");
@@ -1055,7 +1308,7 @@ mod tests {
         )
         .unwrap();
 
-        let mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
         let h1 = mgr.hash_primary_key(&batch, 0).unwrap();
         let h2 = mgr.hash_primary_key(&batch, 1).unwrap();
         let h3 = mgr.hash_primary_key(&batch, 2).unwrap();
@@ -1066,31 +1319,34 @@ mod tests {
 
     #[test]
     fn remove_segment_clears_matching_entries() {
-        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
         mgr.add_record(
             1,
             SegmentRef::Immutable {
                 segment_id: "seg-a".into(),
             },
             0,
-        );
+        )
+        .unwrap();
         mgr.add_record(
             2,
             SegmentRef::Immutable {
                 segment_id: "seg-a".into(),
             },
             1,
-        );
+        )
+        .unwrap();
         mgr.add_record(
             3,
             SegmentRef::Immutable {
                 segment_id: "seg-b".into(),
             },
             0,
-        );
+        )
+        .unwrap();
 
         assert_eq!(mgr.len(), 3);
-        mgr.remove_segment("seg-a");
+        mgr.remove_segment("seg-a").unwrap();
         assert_eq!(mgr.len(), 1, "should only keep seg-b entries");
     }
 
@@ -1099,54 +1355,20 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let seg = Arc::new(MutableSegment::new_with_upsert(schema, 0, 0));
 
-        let mut mgr = PartitionUpsertManager::new(vec!["v".into()]);
-        mgr.add_record(1, SegmentRef::Mutable(Arc::clone(&seg)), 0);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["v".into()]).unwrap();
+        mgr.add_record(1, SegmentRef::Mutable(Arc::clone(&seg)), 0)
+            .unwrap();
         mgr.add_record(
             2,
             SegmentRef::Immutable {
                 segment_id: "seg-x".into(),
             },
             0,
-        );
+        )
+        .unwrap();
 
-        mgr.remove_segment("seg-x");
+        mgr.remove_segment("seg-x").unwrap();
         assert_eq!(mgr.len(), 1, "mutable entry should remain");
-    }
-
-    #[test]
-    fn remap_mutable_to_immutable_updates_refs() {
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let seg = Arc::new(MutableSegment::new_with_upsert(schema, 0, 0));
-
-        let mut mgr = PartitionUpsertManager::new(vec!["v".into()]);
-        mgr.add_record(1, SegmentRef::Mutable(Arc::clone(&seg)), 0);
-        mgr.add_record(2, SegmentRef::Mutable(Arc::clone(&seg)), 1);
-        mgr.add_record(
-            3,
-            SegmentRef::Immutable {
-                segment_id: "existing-seg".into(),
-            },
-            5,
-        );
-
-        mgr.remap_mutable_to_immutable("new-seg-id");
-        assert_eq!(mgr.len(), 3);
-
-        // Entries 1 and 2 should now be Immutable pointing at "new-seg-id".
-        mgr.remove_segment("new-seg-id");
-        assert_eq!(
-            mgr.len(),
-            1,
-            "previously-mutable entries should now be immutable at new-seg-id"
-        );
-
-        // The remaining entry should be the pre-existing "existing-seg" entry.
-        mgr.remove_segment("existing-seg");
-        assert_eq!(
-            mgr.len(),
-            0,
-            "pre-existing immutable entry should be unchanged after remap"
-        );
     }
 
     #[test]
@@ -1155,7 +1377,11 @@ mod tests {
         let batch1 = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[100, 200]);
         let batch2 = make_batch(&schema, &["t1"], &["u1"], &[300]);
 
-        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec![
+            "tenant_id".into(),
+            "user_id".into(),
+        ])
+        .unwrap();
 
         let h0 = mgr.hash_primary_key(&batch1, 0).unwrap();
         let h1 = mgr.hash_primary_key(&batch1, 1).unwrap();
@@ -1167,6 +1393,7 @@ mod tests {
                 },
                 0
             )
+            .unwrap()
             .is_none()
         );
         assert!(
@@ -1177,6 +1404,7 @@ mod tests {
                 },
                 1
             )
+            .unwrap()
             .is_none()
         );
         assert_eq!(mgr.len(), 2);
@@ -1187,13 +1415,15 @@ mod tests {
             "same PK should produce same hash across batches"
         );
 
-        let old = mgr.add_record(
-            h_update,
-            SegmentRef::Immutable {
-                segment_id: "s2".into(),
-            },
-            0,
-        );
+        let old = mgr
+            .add_record(
+                h_update,
+                SegmentRef::Immutable {
+                    segment_id: "s2".into(),
+                },
+                0,
+            )
+            .unwrap();
         assert!(old.is_some(), "should replace existing entry");
         assert_eq!(old.unwrap().doc_id, 0);
         assert_eq!(mgr.len(), 2, "count should stay the same after replacement");
@@ -1203,7 +1433,7 @@ mod tests {
 
     #[test]
     fn evict_no_op_when_under_cap() {
-        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
         for i in 0..10u64 {
             mgr.add_record(
                 i,
@@ -1211,18 +1441,19 @@ mod tests {
                     segment_id: "seg_a".into(),
                 },
                 i as u32,
-            );
+            )
+            .unwrap();
         }
         assert_eq!(mgr.len(), 10);
 
-        let evicted = mgr.evict_if_over_cap(100, "test_table");
+        let evicted = mgr.evict_if_over_cap(100, "test_table").unwrap();
         assert_eq!(evicted, 0, "should not evict when under cap");
         assert_eq!(mgr.len(), 10, "all entries should remain");
     }
 
     #[test]
     fn evict_no_op_when_exactly_at_cap() {
-        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
         for i in 0..50u64 {
             mgr.add_record(
                 i,
@@ -1230,18 +1461,19 @@ mod tests {
                     segment_id: "seg_a".into(),
                 },
                 i as u32,
-            );
+            )
+            .unwrap();
         }
         assert_eq!(mgr.len(), 50);
 
-        let evicted = mgr.evict_if_over_cap(50, "test_table");
+        let evicted = mgr.evict_if_over_cap(50, "test_table").unwrap();
         assert_eq!(evicted, 0, "should not evict when exactly at cap");
         assert_eq!(mgr.len(), 50);
     }
 
     #[test]
     fn evict_removes_oldest_segment_first() {
-        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
 
         // Segment A (oldest): 20 entries with hashes 0..20.
         for i in 0..20u64 {
@@ -1251,7 +1483,8 @@ mod tests {
                     segment_id: "table__p0__o0000000100".into(),
                 },
                 i as u32,
-            );
+            )
+            .unwrap();
         }
         // Segment B (middle): 20 entries with hashes 20..40.
         for i in 20..40u64 {
@@ -1261,7 +1494,8 @@ mod tests {
                     segment_id: "table__p0__o0000000200".into(),
                 },
                 (i - 20) as u32,
-            );
+            )
+            .unwrap();
         }
         // Segment C (newest): 20 entries with hashes 40..60.
         for i in 40..60u64 {
@@ -1271,27 +1505,28 @@ mod tests {
                     segment_id: "table__p0__o0000000300".into(),
                 },
                 (i - 40) as u32,
-            );
+            )
+            .unwrap();
         }
 
         assert_eq!(mgr.len(), 60);
 
         // Cap at 50 — should evict segment A (20 entries), leaving 40.
-        let evicted = mgr.evict_if_over_cap(50, "test_table");
+        let evicted = mgr.evict_if_over_cap(50, "test_table").unwrap();
         assert_eq!(evicted, 20, "should evict 20 entries from oldest segment");
         assert_eq!(mgr.len(), 40, "should have 40 remaining");
 
         // Verify segment A entries are gone.
         for i in 0..20u64 {
             assert!(
-                mgr.lookup(i).is_none(),
+                mgr.lookup(i).unwrap().is_none(),
                 "entry {i} from oldest segment should be evicted"
             );
         }
         // Segments B and C should still exist.
         for i in 20..60u64 {
             assert!(
-                mgr.lookup(i).is_some(),
+                mgr.lookup(i).unwrap().is_some(),
                 "entry {i} from newer segments should remain"
             );
         }
@@ -1299,7 +1534,7 @@ mod tests {
 
     #[test]
     fn evict_removes_multiple_segments_until_under_cap() {
-        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
 
         // 5 segments, 20 entries each = 100 total.
         let segment_ids = [
@@ -1318,7 +1553,8 @@ mod tests {
                         segment_id: (*seg_id).to_owned(),
                     },
                     i as u32,
-                );
+                )
+                .unwrap();
             }
         }
         assert_eq!(mgr.len(), 100);
@@ -1326,21 +1562,21 @@ mod tests {
         // Cap at 50 — need to evict 3 oldest segments (60 entries) to get to 40.
         // After evicting segment 0 (20 removed → 80), segment 1 (20 removed → 60),
         // segment 2 (20 removed → 40). 40 <= 50, done.
-        let evicted = mgr.evict_if_over_cap(50, "test_table");
+        let evicted = mgr.evict_if_over_cap(50, "test_table").unwrap();
         assert_eq!(evicted, 60, "should evict entries from 3 oldest segments");
         assert_eq!(mgr.len(), 40, "should have 40 remaining (segments 3 and 4)");
 
         // Verify oldest 3 segments are gone.
         for i in 0..60u64 {
             assert!(
-                mgr.lookup(i).is_none(),
+                mgr.lookup(i).unwrap().is_none(),
                 "entry {i} from evicted segments should be gone"
             );
         }
         // Newest 2 segments remain.
         for i in 60..100u64 {
             assert!(
-                mgr.lookup(i).is_some(),
+                mgr.lookup(i).unwrap().is_some(),
                 "entry {i} from newest segments should remain"
             );
         }
@@ -1351,11 +1587,12 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let seg = Arc::new(MutableSegment::new_with_upsert(schema, 0, 0));
 
-        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
 
         // 10 mutable entries.
         for i in 0..10u64 {
-            mgr.add_record(i, SegmentRef::Mutable(Arc::clone(&seg)), i as u32);
+            mgr.add_record(i, SegmentRef::Mutable(Arc::clone(&seg)), i as u32)
+                .unwrap();
         }
         // 10 immutable entries.
         for i in 10..20u64 {
@@ -1365,13 +1602,14 @@ mod tests {
                     segment_id: "seg_old".into(),
                 },
                 (i - 10) as u32,
-            );
+            )
+            .unwrap();
         }
 
         assert_eq!(mgr.len(), 20);
 
         // Cap at 5 — evict all immutable entries but mutable entries remain.
-        let evicted = mgr.evict_if_over_cap(5, "test_table");
+        let evicted = mgr.evict_if_over_cap(5, "test_table").unwrap();
         assert_eq!(evicted, 10, "should evict all 10 immutable entries");
         assert_eq!(
             mgr.len(),
@@ -1381,13 +1619,16 @@ mod tests {
 
         // Mutable entries still present.
         for i in 0..10u64 {
-            assert!(mgr.lookup(i).is_some(), "mutable entry {i} should remain");
+            assert!(
+                mgr.lookup(i).unwrap().is_some(),
+                "mutable entry {i} should remain"
+            );
         }
     }
 
     #[test]
     fn evict_returns_total_evicted_count() {
-        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        let mut mgr = PartitionUpsertManager::new_in_temporary_store(vec!["id".into()]).unwrap();
 
         for i in 0..30u64 {
             let seg_id = if i < 10 {
@@ -1403,12 +1644,13 @@ mod tests {
                     segment_id: seg_id.into(),
                 },
                 (i % 10) as u32,
-            );
+            )
+            .unwrap();
         }
 
         // Cap at 15 — evict seg_a (10), leaving 20. Still over 15, evict
         // seg_b (10), leaving 10.
-        let evicted = mgr.evict_if_over_cap(15, "test_table");
+        let evicted = mgr.evict_if_over_cap(15, "test_table").unwrap();
         assert_eq!(evicted, 20, "should evict 20 entries total (seg_a + seg_b)");
         assert_eq!(mgr.len(), 10, "only seg_c should remain");
     }

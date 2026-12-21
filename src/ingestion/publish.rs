@@ -82,6 +82,46 @@ impl std::fmt::Debug for SealedPublication<'_> {
 }
 
 impl SealedPublication<'_> {
+    /// Take the keys of the rows that stopped being valid since the capture out
+    /// of the staged set. Returns their positions in the sealed file.
+    ///
+    /// The cost is the rows invalidated during the seal, not the segment's size.
+    fn drop_rows_lost_since_capture(
+        &self,
+        mgr: &PartitionUpsertManager,
+        staged: &mut crate::upsert::manager::StagedSegment,
+        flushed_row_count: usize,
+    ) -> Result<Option<roaring::RoaringBitmap>> {
+        let Some((lost, captured_rows)) = self.segment.validity_change_since_capture()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            usize::try_from(captured_rows).is_ok_and(|rows| rows == flushed_row_count),
+            "the committed segment has {flushed_row_count} rows but the capture of the mutable \
+             segment had {captured_rows}: the committed file is from an earlier capture"
+        );
+        if lost.is_empty() {
+            return Ok(None);
+        }
+        let mut hashes = Vec::new();
+        for doc_id in &lost {
+            let batch = self
+                .segment
+                .read_row_ignoring_validity(doc_id)?
+                .context("a row invalidated since the capture is missing from the segment")?;
+            hashes.push(mgr.hash_primary_key(&batch, 0)?);
+        }
+        let positions = staged.exclude_keys(&hashes);
+        anyhow::ensure!(
+            positions.len() == lost.len(),
+            "{} rows of the mutable segment were invalidated since its capture but only {} of \
+             their keys are in the committed file",
+            lost.len(),
+            positions.len()
+        );
+        Ok(Some(positions))
+    }
+
     /// Read the sealed segment's key columns back from the committed Iceberg
     /// generation, for an upsert table (`None` for an append-only one). Storage
     /// I/O: call it before [`Self::publish`]; no publication lock is held.
@@ -155,7 +195,7 @@ impl SealedPublication<'_> {
         // the last fallible catalog step; the rotation note after the staging
         // block describes what happens if the provider's snapshot rebuild fails
         // afterwards.
-        let initial_bitmap = if publication_manager.is_some() {
+        let mut initial_bitmap = if publication_manager.is_some() {
             prepare_initial_validity(
                 self.catalog,
                 self.table_name,
@@ -168,6 +208,7 @@ impl SealedPublication<'_> {
         };
         // Stage the key-index entries without changing the live index. Every
         // fallible index step happens here, before catalog membership.
+        let mut born_invalid: Option<roaring::RoaringBitmap> = None;
         let staged_index = if let Some(ref mgr) = publication_manager {
             // Manager precedes catalog, matching admission.
             let pk_max_entries = {
@@ -182,13 +223,23 @@ impl SealedPublication<'_> {
                 drop(cat);
                 resolved
             };
-            let staged = mgr
+            let mut staged = mgr
                 .stage_segment_index(
                     &new_segment_id,
                     key_batches.context("prepared PK storage input missing")?,
                     None,
                 )
                 .context("failed to prepare sealed PK index")?;
+            // Rows another partition's newer row of the same key invalidated while
+            // the seal was committing are in the file but are born invalid, and
+            // their keys stay with the newer row.
+            born_invalid =
+                self.drop_rows_lost_since_capture(mgr, &mut staged, flushed_row_count)?;
+            if let (Some(born_invalid), Some(initial)) =
+                (born_invalid.as_ref(), initial_bitmap.as_mut())
+            {
+                *initial -= born_invalid;
+            }
             Some((staged, pk_max_entries))
         } else {
             None
@@ -206,6 +257,15 @@ impl SealedPublication<'_> {
         // error and the partition stops, and because rotation already
         // happened, a later publication rebuilds this table as the sealed
         // segment plus the empty successor - never as sealed plus hot rows.
+        // A segment already in the catalog (a replayed publication) keeps its live
+        // bitmap, so the rows born invalid are cleared in it as an invalidation.
+        let replayed_invalid: Vec<(String, roaring::RoaringBitmap)> =
+            match (initial_bitmap.is_none(), born_invalid) {
+                (true, Some(born_invalid)) if !born_invalid.is_empty() => {
+                    vec![(new_segment_id, born_invalid)]
+                }
+                _ => Vec::new(),
+            };
         crate::bitmap_registry::publish_segment(
             self.catalog,
             self.bitmaps,
@@ -213,18 +273,21 @@ impl SealedPublication<'_> {
             self.table_uuid,
             meta,
             initial_bitmap,
-            std::iter::empty(),
+            replayed_invalid,
         )?;
 
         // Membership and validity are visible together. Apply the staged key
-        // index, evict over the cap, re-point any remaining hot entries and
-        // move the live list to the successor; all infallible.
+        // index, evict over the cap and forget the sealed mutable segment. A
+        // key-index write that fails here reports the seal as failed and the
+        // partition stops, as for a failed snapshot rebuild below.
         if let (Some(ref mut mgr), Some((staged, pk_max_entries))) =
             (publication_manager.as_mut(), staged_index)
         {
-            mgr.apply_staged_segment_index(&new_segment_id, staged);
-            mgr.enforce_max_entries(pk_max_entries, self.table_name);
-            mgr.remap_source_to_immutable(self.segment, &new_segment_id);
+            mgr.apply_staged_segment_index(&staged)?;
+            mgr.enforce_max_entries(pk_max_entries, self.table_name)?;
+            // Every row the source held was admitted through the index and is in
+            // the sealed file, so the staged entries replaced all of the source's.
+            mgr.forget_mutable(self.segment);
         }
         drop(publication_manager);
 
@@ -330,10 +393,11 @@ mod tests {
             .unwrap()
             .table_uuid()
             .to_owned();
-        let manager =
-            std::sync::Mutex::new(crate::upsert::manager::PartitionUpsertManager::new(vec![
+        let manager = std::sync::Mutex::new(
+            crate::upsert::manager::PartitionUpsertManager::new_in_temporary_store(vec![
                 "id".to_owned(),
-            ]));
+            ])?,
+        );
         // The live row was admitted through the key index before the seal.
         {
             let hash = manager.lock().unwrap().hash_primary_key(&batch, 0)?;
@@ -341,7 +405,7 @@ mod tests {
                 hash,
                 crate::upsert::manager::SegmentRef::Mutable(Arc::clone(&source)),
                 0,
-            );
+            )?;
         }
         let (_warehouse, sink) = crate::test_utils::file_catalog_sink("flaredb").await;
         let meta = crate::test_utils::seal_plain(
