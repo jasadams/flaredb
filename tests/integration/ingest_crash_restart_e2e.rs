@@ -1086,19 +1086,27 @@ mod key_store {
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
         let mut offset = 0;
         let mut peak = 0;
-        let admit =
-            |rig: &Rig, ids: Vec<i64>, value: i64, offset: &mut i64, peak: &mut usize| {
-                for chunk in ids.chunks(CHUNK as usize) {
-                    let values: Vec<i64> = chunk.iter().map(|id| id * 10 + value).collect();
-                    rig.append(chunk, &values, *offset);
-                    *offset += 1;
-                    *peak = (*peak).max(pool.reserved());
-                    assert!(
-                        pool.reserved() <= POOL_LIMIT,
-                        "the pool is never over its limit"
-                    );
-                }
-            };
+        let admit = |rig: &Rig, ids: Vec<i64>, value: i64, offset: &mut i64, peak: &mut usize| {
+            for chunk in ids.chunks(CHUNK as usize) {
+                let values: Vec<i64> = chunk.iter().map(|id| id * 10 + value).collect();
+                rig.append(chunk, &values, *offset);
+                *offset += 1;
+                *peak = (*peak).max(pool.reserved());
+                assert!(
+                    pool.reserved() <= POOL_LIMIT,
+                    "the pool is never over its limit"
+                );
+                // What fjall itself counts (memtables by its entry accounting,
+                // plus its block cache) stays inside the reserved budget.
+                let held = store.accounted_memory();
+                assert!(
+                    held.total() <= SMALL_BUDGET as u64,
+                    "fjall holds {} + {} bytes against a {SMALL_BUDGET}-byte budget",
+                    held.write_buffer,
+                    held.cache
+                );
+            }
+        };
 
         // Every key once, sealed; then update the older half and add new keys.
         admit(&rig, (0..KEYS).collect(), 1, &mut offset, &mut peak);
@@ -1272,7 +1280,11 @@ mod key_store {
         );
         // The failed table gave its keyspace and its share of the budget back, so
         // an unrelated table still gets them.
-        assert_eq!(store.keyspace_count(), 0, "the failed rebuild left no keyspace");
+        assert_eq!(
+            store.keyspace_count(),
+            0,
+            "the failed rebuild left no keyspace"
+        );
         assert!(
             store.open_table().expect("another table").holds_allowance(),
             "the failed table did not keep the budget's memtable share"
@@ -1341,7 +1353,13 @@ mod key_store {
         let rig = Rig::create(&dir, Kind::Upsert).await;
         rig.append(&[1, 2], &[1, 2], 0);
         // The table's key index goes away (as a DROP does) under a live segment.
-        rig.manager.as_ref().unwrap().lock().unwrap().retire().unwrap();
+        rig.manager
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retire()
+            .unwrap();
         let before = rig.rows().await;
         let error = rig
             .try_append_batch(&batch(&[3], &[3]), 1)

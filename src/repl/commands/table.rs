@@ -354,8 +354,8 @@ mod drop_tests {
         let root = tempfile::tempdir()?;
         let (catalog, sink) = fixture(root.path()).await?;
         let budget = 4 << 20;
-        let need = rust_olap::upsert::key_store::UpsertKeyBudget::new(budget, 1)
-            .table_memtable_bytes();
+        let need =
+            rust_olap::upsert::key_store::UpsertKeyBudget::new(budget, 1).table_memtable_bytes();
         // At 4 MiB the cache is capped at half the budget on any CPU count.
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget + need - 1));
         let store = rust_olap::upsert::key_store::UpsertKeyStore::open(
@@ -388,7 +388,11 @@ mod drop_tests {
                 .contains(&"second".to_owned()),
             "nothing was created in Iceberg"
         );
-        assert_eq!(store.keyspace_count(), 1, "no keyspace for the refused table");
+        assert_eq!(
+            store.keyspace_count(),
+            1,
+            "no keyspace for the refused table"
+        );
         assert_eq!(pool.reserved(), budget);
         Ok(())
     }
