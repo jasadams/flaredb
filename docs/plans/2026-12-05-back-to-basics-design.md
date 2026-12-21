@@ -1612,10 +1612,16 @@ These are flagged, not resolved here.
      table files directly (`lsm-tree/src/tree/ingest.rs`) and skips the per-row lookup, the
      journal, the memtable and the flush and compaction of memtable data that the row path
      does. How the 28× divides among those was not profiled.
-   None of the update-phase profiles show allocator time: `_int_malloc`, `malloc` and
-   `_int_free` together are about 0.2% of samples at 1M, so malloc consolidation and bin
-   walking are not the cause of the 10M arena-cap slowdown, which is the cache-retention cost
-   above.
+   **10M keys, 337 MB budget, perf of the update phase (100k rows) under each arena
+   setting.** With `MALLOC_ARENA_MAX=2`: 57.3% in `xxh3::hash_long_internal_loop`, 20.1% in
+   the kernel's `__arch_copy_to_user` (the `pread64` of the block), 5.0% in the memtable
+   skiplist range scan, 2.2% `memcmp`; 107 us/row. With default arenas: 4.4% xxh3, 6.1%
+   `__arch_copy_to_user`, 22.0% skiplist range scan, 8.3% `memcmp`, 3.8% `free`; 10.7 us/row.
+   Allocator functions are 3.8% (`free`) or less in the default run and do not appear in the
+   arena-cap run's top entries (`_int_malloc`, `malloc` and `_int_free` were 0.2% together at
+   1M), so malloc consolidation and bin walking are not the cause of the arena-cap
+   slowdown: 77% of its samples are the block read and its checksum, matching the strace
+   count above.
 
    **Live memory fjall does not account for (heaptrack on the 1M, 34.6 MB-budget arm, default
    arenas).** Peak live heap 69.8 MB (RSS 117.6 MB with heaptrack). Grouped by allocation
