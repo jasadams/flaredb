@@ -1457,19 +1457,30 @@ These are flagged, not resolved here.
      peaked at 167,178,816 B (`memtable_peak_bytes` in the run log), 1.49M entries at 112 B.
      So about **1.5M entries, one full `max_memtable_size` of them, were alive that the
      counter did not count**, 2.0× the counted entries and 2.4× the counted bytes. The sealed
-     queue cannot explain it (it is counted). *Candidate, from the source, not confirmed:*
-     flushed memtables stay alive after the flush in an older `SuperVersion`.
-     `register_tables` appends a new `SuperVersion` without the flushed sealed memtables
+     queue cannot explain it (it is counted). *Confirmed (gdb, 1M keys, 34.6 MB budget,
+     `target/fla250-runs/memdrop_1m.txt` and `memdrop_1m_bt.txt`):* a flushed memtable stays
+     alive until the **next rotation**, not until its own flush finishes. `register_tables`
+     appends a new `SuperVersion` without the flushed sealed memtables
      (`lsm-tree/src/tree/mod.rs:469-477`, `version/super_version.rs:148-150`) and the counter
-     drops at once; `maintenance` then removes only the versions older than the newest one
-     below the GC watermark (`version/super_version.rs:70-100`, watermark from
-     `snapshot_tracker.rs:131`), so the previous `SuperVersion`, whose sealed list holds the
-     flushed memtables, survives until the next version upgrade. lsm-tree has a function that
-     sums memtable bytes across every retained version
-     (`SuperVersions::memtable_size_sum`, `version/super_version.rs:44`; `abstract_tree.rs:30`)
-     and fjall does not call it. The arithmetic (one extra memtable) is consistent with this;
-     the number of retained versions and the memtables they hold were not measured, because
-     the tree is not reachable from fjall's public API in the harness. *Bound:* fjall halts
+     drops at once (`fjall/src/flush/worker.rs:32`), but the `maintenance` that
+     `register_tables` runs uses the old GC watermark, and `maintenance` keeps the newest
+     version below the watermark (`version/super_version.rs:70-100`), which is the one whose
+     sealed list holds the flushed memtable. The watermark is only pulled up by
+     `Keyspace::inner_rotate_memtable` (`fjall/src/keyspace/mod.rs:756-777`: `pullup()`, then
+     `maintenance` with the new watermark), so the memtable's `Arc<SealedMemtables>` is
+     dropped there. Breakpoints on `Arc<Memtable>::drop_slow`, `Tree::register_tables`
+     and `Tree::rotate_memtable` during the 1M preload logged 7 rotations, 6 flush
+     registrations and 5 memtable frees; **every free was within 1 ms of a rotation**, and a
+     free came 0.311, 0.335, 0.322, 0.352 and 0.388 s after the registration of its flush
+     (the stack of each free is `drop_slow<Memtable>` ← `SealedMemtables` ← `SuperVersion`
+     ← `maintenance` ← `inner_rotate_memtable` ← `worker_tick`). So between a flush's
+     completion and the next rotation (about 0.33 s of each ~0.45 s memtable cycle in this
+     run) one more full memtable is alive than the counter charges, which is the
+     ~1.5M-entry excess at the 10M peak. (`lsm-tree` even has
+     `SuperVersions::memtable_size_sum`, `version/super_version.rs:44`, `abstract_tree.rs:30`,
+     which sums memtable bytes across retained versions; fjall never calls it.) This
+     explains the size of the excess by arithmetic and by the measured timing; the live
+     memtable bytes were not re-measured at the same instant with both counts. *Bound:* fjall halts
      writes when 4 sealed memtables are queued (`keyspace/mod.rs:811-818`), so the count is at
      most 5 per keyspace, but the bytes are not bounded by 5 × `max_memtable_size`: rotation is
      requested with `try_send` and carried out by a worker (`keyspace/mod.rs:825-832`), so the
@@ -1554,7 +1565,7 @@ These are flagged, not resolved here.
    was measured at `after_updates` and the heaptrack peak at a different instant under a
    slowed run, so the two are not the same quantity; **unexplained:** the share of the
    ~287 MB at `after_updates` that is memtable heap, which entries the counter missed (the
-   retained-`SuperVersion` candidate above is not confirmed), and why glibc retention is 36%
+   retained-`SuperVersion` cause above is confirmed by gdb at 1M, not measured at 10M), and why glibc retention is 36%
    at `after_updates` against 19% at preload (attributed to churn, not traced to a code path).
 
    **Measured settings experiments (observations only).** Against the default settings
@@ -1726,8 +1737,8 @@ These are flagged, not resolved here.
    the live memory fjall does not account for. It is not explained by sealed memtables
    (the counter includes those) and the per-entry cost beyond the counter's 112 B is 136 B
    (1.21×); the entries that were alive but not counted are discussed under "Memtable heap
-   above its accounted size" above (candidate: flushed memtables held by an older
-   `SuperVersion`, unconfirmed; note the counter peaked at 167,178,816 B, one
+   above its accounted size" above (confirmed at 1M: a flushed memtable is held by an older
+   `SuperVersion` until the next rotation; note the counter peaked at 167,178,816 B, one
    `max_memtable_size`, while 3.01M entries were live). *1M keys, 34.6 MB
    budget:* peak 69.8 MB: skiplist nodes 18.0 MB, memtable value slices 14.6 MB (9.8 preload
    + 2.4 + 2.4 updates), block reads 17.6 MB (data blocks 12.4 MB, 3.95 MB small blocks,
@@ -1751,7 +1762,7 @@ These are flagged, not resolved here.
    *Memory outside fjall's counter:* budget for fjall's cache, plus its memtables at the
    per-entry heap cost, not the counter's: 136 B per entry (88 B skiplist node + 48 B value
    slice) against the counter's 112 B, plus whatever entries older versions still hold
-   (candidate above; at the 10M heaptrack peak the live memtable heap was 410 MB against a
+   (confirmed above; at the 10M heaptrack peak the live memtable heap was 410 MB against a
    counter peak of 167 MB), plus the table-block buffers in flight (161 MB at the 10M peak
    against a 168 MB cache), plus the allocator's free-but-resident memory measured at 10M on
    Linux/glibc (247–285 MB, 33–36% of the arena heap; macOS 148 MB fragmented plus 107 MB
@@ -1792,14 +1803,13 @@ These are flagged, not resolved here.
    cache must be large enough to keep the largest filter block (80% of a shard, shards from
    the CPU count), the memtables are budgeted at their measured per-entry heap cost
    (136 B/entry, one keyspace per upsert table so the share is divided among tables, with
-   the retained-version excess unconfirmed), and the allocator's retained free memory and
+   the extra flushed memtable held until the next rotation), and the allocator's retained free memory and
    in-flight block buffers are added from the measured totals; all of it from the shared
    pool. FLA-251 should not change journal, pinning, worker or allocator settings on the
    strength of this spike. Recorded measurements, not proposals: manual journal persist,
    disabling pinning, one worker, a 2-arena cap (the image already sets it) and a
    post-ingest compaction after bulk rebuild (2.1 s at 10M) each changed the numbers as
-   tabled above. **Unexplained or not measured:** which entries the memtable counter missed at the 10M peak
-   (the retained-version candidate is unconfirmed); how the arena cap changes which cache
+   tabled above. **Unexplained or not measured:** the retained-memtable cause measured at 1M but not re-measured at 10M; how the arena cap changes which cache
    shard the filter blocks land in (or the order of table ids), since the slowdown it
    showed is the cache-retention cost of a 1.5 MB filter block re-read and checksummed per
    lookup, not allocator work; the shard of each block (not captured); the 4.4× Linux versus
