@@ -335,8 +335,9 @@ pub async fn handle_stop(
     Ok(())
 }
 
-/// Tell an upsert table's key index that its unsealed mutable segments are gone,
-/// so their buffers are released; entries still naming them are stale.
+/// Tell an upsert table's key index that its unsealed mutable segments are gone:
+/// their buffers are released and the keys whose latest row was in them are
+/// removed (one scan of the keyspace).
 fn forget_discarded(
     table_name: &str,
     repl_state: &ReplState,
@@ -348,9 +349,7 @@ fn forget_discarded(
     let mut manager = manager
         .lock()
         .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?;
-    for segment in discarded {
-        manager.forget_mutable(segment);
-    }
+    manager.discard_mutables(discarded)?;
     drop(manager);
     Ok(())
 }

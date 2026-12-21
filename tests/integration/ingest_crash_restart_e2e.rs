@@ -93,6 +93,8 @@ struct Rig {
     /// The live mutable segment of each partition, by partition number.
     segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
     manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
+    /// The provider's list of live mutable segments.
+    list: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
 }
 
 impl Rig {
@@ -199,7 +201,7 @@ impl Rig {
             Arc::clone(&cache),
         ));
         let provider = Arc::new(
-            MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
+            MutableTableProvider::new(Arc::clone(&schema), empty, Arc::clone(&list), cache)
                 .expect("mutable table provider")
                 .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),
         );
@@ -226,6 +228,7 @@ impl Rig {
                 .map(|(partition, segment)| (partition, Mutex::new(segment)))
                 .collect(),
             manager,
+            list,
         }
     }
 
@@ -1343,40 +1346,81 @@ mod key_store {
         assert_eq!(manager.len(), 50, "the count equals a full scan");
     }
 
-    /// A stop discards a partition's unsealed rows and the key index forgets the
-    /// segment (its buffers are released); entries that still name it are stale:
-    /// a lookup finds no live row, and the key is replaced like any other.
+    /// A stop discards a partition's unsealed rows: the key index removes the keys
+    /// whose latest row was one of them (one scan), releases the segment's buffer
+    /// and keeps its key count exact.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_stopped_segments_entries_are_stale_and_its_buffer_is_released() {
+    async fn a_stop_removes_the_keys_of_the_discarded_rows_and_releases_their_segment() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("data");
         let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
-        rig.append_to(0, &[1], &[1], 0);
-        let segment = rig.segment_of(0);
-        let before = Arc::strong_count(&segment);
-        let hash = {
+        rig.append(&[1, 2, 3], &[1, 2, 3], 0);
+        assert_eq!(rig.seal().await, 0);
+        // Keys 2 and 9 get a hot row on partition 0; key 5 a hot row on partition 1.
+        rig.append_to(0, &[2, 9], &[20, 90], 1);
+        rig.append_to(1, &[5], &[50], 0);
+        let discarded = rig.segment_of(0);
+        let before = Arc::strong_count(&discarded);
+        let removed = {
             let mut manager = rig.manager.as_ref().unwrap().lock().unwrap();
-            let hash = manager.hash_primary_key(&batch(&[1], &[1]), 0).unwrap();
-            assert!(manager.lookup(hash).unwrap().is_some(), "a live hot row");
-            manager.forget_mutable(&segment);
-            hash
+            assert_eq!(manager.len(), 5);
+            manager
+                .discard_mutables(std::slice::from_ref(&discarded))
+                .unwrap()
         };
         assert_eq!(
-            Arc::strong_count(&segment),
+            removed, 2,
+            "keys 2 and 9: their latest row was a discarded one"
+        );
+        assert_eq!(
+            Arc::strong_count(&discarded),
             before - 1,
             "the index no longer holds the segment"
         );
         let manager = rig.manager.as_ref().unwrap().lock().unwrap();
-        assert!(
-            manager.lookup(hash).unwrap().is_none(),
-            "the entry names a retired segment: stale, not an error"
+        let (total, mutable) = manager.count_entries_scanning().unwrap();
+        assert_eq!(
+            (total, mutable),
+            (3, 1),
+            "keys 1, 3 sealed and 5 on partition 1"
         );
-        drop(manager);
-        // The key arrives again on another partition: replaced, no error, still one key.
-        rig.append_to(1, &[1], &[2], 0);
-        let manager = rig.manager.as_ref().unwrap().lock().unwrap();
-        assert_eq!(manager.len(), 1);
-        assert!(manager.lookup(hash).unwrap().is_some());
+        assert_eq!(manager.len(), 3, "the count follows the scan");
+    }
+
+    /// FLA-251 audit: what a stop does to a key whose sealed row a discarded hot
+    /// row had superseded. Sealed 1=1, hot 1=2, stop, query, ingest again (the
+    /// topic replays the discarded record), query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_then_ingest_again_after_a_hot_row_superseded_a_sealed_one() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        rig.append(&[1, 2], &[1, 2], 0);
+        assert_eq!(rig.seal().await, 0);
+        rig.append(&[1], &[10], 1);
+        eprintln!("FLA251 before stop: {:?}", rig.rows().await);
+        // .stop: the unsealed rows are discarded.
+        let discarded = rig.segment();
+        rig.provider.clear_mutable(TABLE).unwrap();
+        rig.manager
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .discard_mutables(std::slice::from_ref(&discarded))
+            .unwrap();
+        let after_stop = rig.rows().await;
+        eprintln!("FLA251 after stop: {after_stop:?}");
+        // .ingest again: a new live segment resumes after the committed offset
+        // and the topic replays the discarded record.
+        let successor = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 1));
+        rig.list.write().unwrap().push(Arc::clone(&successor));
+        *rig.slot(0).lock().unwrap() = successor;
+        rig.provider.publish_current(TABLE).unwrap();
+        rig.append(&[1], &[10], 1);
+        let after_replay = rig.rows().await;
+        eprintln!("FLA251 after replay: {after_replay:?}");
+        assert_eq!(after_replay, expected(&[(1, 10), (2, 2)]));
     }
 
     /// A refused DROP rebuilds a table that is still registered: the old

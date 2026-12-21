@@ -160,9 +160,9 @@ impl PartitionUpsertManager {
         id
     }
 
-    /// Stop tracking a mutable segment that is sealed (every entry that named it
-    /// was overwritten by the sealed segment's entries) or discarded by a stop
-    /// (the entries that still name it are stale, see [`Self::resolve`]).
+    /// Stop tracking a mutable segment that is sealed: every entry that named it
+    /// was overwritten by the sealed segment's entries. A stop uses
+    /// [`Self::discard_mutables`], which also removes the entries.
     pub fn forget_mutable(&mut self, segment: &Arc<MutableSegment>) {
         self.mutables
             .retain(|(_, candidate)| !Arc::ptr_eq(candidate, segment));
@@ -382,6 +382,44 @@ impl PartitionUpsertManager {
         if segment_ids.is_empty() {
             return Ok(0);
         }
+        self.remove_entries_where(|location| {
+            matches!(
+                location,
+                StoredLocation::Immutable { segment_id, .. } if segment_ids.contains(segment_id)
+            )
+        })
+    }
+
+    /// A stop discards these mutable segments' unsealed rows: remove the keys
+    /// whose latest row was in one (one scan; a stop is rare) and stop tracking
+    /// the segments, so neither their buffers nor stale entries stay. Returns how
+    /// many keys were removed.
+    ///
+    /// # Errors
+    /// fjall cannot read or write.
+    pub fn discard_mutables(&mut self, segments: &[Arc<MutableSegment>]) -> Result<usize> {
+        let ids: Vec<u64> = self
+            .mutables
+            .iter()
+            .filter(|(_, tracked)| segments.iter().any(|segment| Arc::ptr_eq(segment, tracked)))
+            .map(|(id, _)| *id)
+            .collect();
+        let removed = if ids.is_empty() {
+            0
+        } else {
+            self.remove_entries_where(|location| {
+                matches!(location, StoredLocation::Mutable { segment, .. } if ids.contains(segment))
+            })?
+        };
+        for segment in segments {
+            self.forget_mutable(segment);
+        }
+        Ok(removed)
+    }
+
+    /// Remove every key whose location satisfies `matches`, in one scan, in write
+    /// batches; the key count follows each committed batch.
+    fn remove_entries_where(&mut self, matches: impl Fn(&StoredLocation) -> bool) -> Result<usize> {
         let keyspace = self.keyspace()?.clone();
         let mut removed = 0_usize;
         let mut pending: Vec<[u8; 8]> = Vec::new();
@@ -393,16 +431,13 @@ impl PartitionUpsertManager {
             for key in pending.drain(..) {
                 batch.remove(&keyspace, key);
             }
-            batch.commit().context("evict from the upsert key index")?;
+            batch.commit().context("remove from the upsert key index")?;
             *entries -= count;
             Ok(())
         };
         for guard in keyspace.iter() {
             let (key, value) = guard.into_inner().context("scan the upsert key index")?;
-            if matches!(
-                StoredLocation::decode(&value)?,
-                StoredLocation::Immutable { ref segment_id, .. } if segment_ids.contains(segment_id)
-            ) {
+            if matches(&StoredLocation::decode(&value)?) {
                 pending.push(encode_key(decode_key(&key)?));
                 removed += 1;
                 if pending.len() >= WRITE_CHUNK {
