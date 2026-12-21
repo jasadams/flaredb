@@ -410,7 +410,7 @@ impl IngestionRuntime {
     pub fn diagnostics(&self) -> String {
         let limit = super::reservation::format_memory_limit(&self.memory_pool.memory_limit());
         format!(
-            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing, PK/validity and runtime control metadata are unaccounted",
+            "Ingestion memory pool limit={} reserved={} partition_slots={} consumers={} partition_queues={} node_default_read_ahead_bytes={} processing_lanes=1; native decoding, storage/sealing and runtime control metadata are unaccounted",
             limit,
             self.memory_pool.reserved(),
             self.registered_partitions.load(Ordering::Acquire),
@@ -1672,15 +1672,21 @@ impl IngestionTask {
         // it falls between two admissions of any partition and the validity it
         // sees is one a batch published (never one a failed batch is about to
         // put back).
-        let capture_writer = ctx
-            .upsert_manager
-            .as_ref()
-            .map(|_| ctx.table_provider.publication_writer())
-            .transpose()?;
-        let (frozen, latest_offset) = segment
-            .freeze_capture_encoded()
+        let capture = crate::blocking::in_place(|| {
+            let capture_writer = ctx
+                .upsert_manager
+                .as_ref()
+                .map(|_| ctx.table_provider.publication_writer())
+                .transpose()?;
+            let capture = segment
+                .begin_capture()
+                .context("failed to capture mutable segment for flush");
+            drop(capture_writer);
+            capture
+        })?;
+        let (frozen, latest_offset) = capture
+            .finish()
             .context("failed to capture mutable segment for flush")?;
-        drop(capture_writer);
 
         if frozen.is_empty() {
             // A previous attempt may have committed and published this offset

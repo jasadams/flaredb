@@ -261,14 +261,19 @@ pub async fn handle_stop(
         .active_ingestions
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
-    // The unsealed rows a stop discards: the key index forgets their segments.
-    let discarded: Vec<Arc<MutableSegment>> = active
-        .mutable_segments
-        .read()
-        .map_err(|e| anyhow::anyhow!("mutable segment list poisoned: {e}"))?
-        .clone();
+    let stopped = active.stop().await;
+    // The unsealed rows a stop discards (read once the tasks have ended, so a
+    // successor or a partition added meanwhile is in the list): the key index
+    // forgets their segments.
+    let discarded: Vec<Arc<MutableSegment>> = match active.mutable_segments.read() {
+        Ok(list) => list.clone(),
+        Err(error) => {
+            active.source.release_memory();
+            bail!("mutable segment list of '{table_name}' poisoned: {error}");
+        }
+    };
 
-    if let Err(stop_error) = active.stop().await {
+    if let Err(stop_error) = stopped {
         // A failed stop still finishes the stop: the rows past the committed
         // offset are discarded (Kafka replays them), the provider's mutable
         // rows are cleared, and only then is the reservation released. The

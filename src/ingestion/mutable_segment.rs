@@ -1285,6 +1285,30 @@ pub struct MutableSegment {
     snapshot_cast_row_counter: AtomicUsize,
 }
 
+/// A seal capture taken but not yet filtered (see
+/// [`MutableSegment::begin_capture`]).
+pub(crate) struct SealCapture {
+    frozen: Vec<RecordBatch>,
+    offset: i64,
+    bitmap: Option<Arc<RoaringBitmap>>,
+}
+
+impl SealCapture {
+    /// Keep only the valid rows.
+    ///
+    /// Filters by the validity bitmap BEFORE casting dict to Utf8 so dead rows are
+    /// never materialized. Arrow's `filter_record_batch` handles Dictionary arrays
+    /// natively.
+    pub(crate) fn finish(self) -> Result<(CapturedInput, i64)> {
+        let filtered = if let Some(ref bitmap) = self.bitmap {
+            filter_batches_by_bitmap(&self.frozen, bitmap)?
+        } else {
+            self.frozen
+        };
+        Ok((CapturedInput(Arc::new(filtered)), self.offset))
+    }
+}
+
 impl std::fmt::Debug for MutableSegment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MutableSegment")
@@ -1951,6 +1975,14 @@ impl MutableSegment {
     /// the table schema one batch at a time as it writes, so the capture and its
     /// converted copy never coexist whole.
     pub(crate) fn freeze_capture_encoded(&self) -> Result<(CapturedInput, i64)> {
+        self.begin_capture()?.finish()
+    }
+
+    /// The consistent part of a seal capture: the segment's batches, validity and
+    /// offset at one instant. It is cheap (the batches are shared, not copied), so
+    /// an upsert seal takes it under the table's writer lock and does the
+    /// filtering ([`SealCapture::finish`]) after releasing it.
+    pub(crate) fn begin_capture(&self) -> Result<SealCapture> {
         let (frozen, offset, bitmap_snapshot) = {
             let guard = self
                 .buffer
@@ -1977,17 +2009,11 @@ impl MutableSegment {
             drop(guard);
             (batches, offset, bitmap)
         };
-
-        // Filter by validity bitmap BEFORE casting dict→Utf8 so dead rows
-        // are never materialized. Arrow's filter_record_batch handles
-        // Dictionary arrays natively.
-        let filtered = if let Some(ref bitmap) = bitmap_snapshot {
-            filter_batches_by_bitmap(&frozen, bitmap)?
-        } else {
-            frozen
-        };
-
-        Ok((CapturedInput(Arc::new(filtered)), offset))
+        Ok(SealCapture {
+            frozen,
+            offset,
+            bitmap: bitmap_snapshot,
+        })
     }
 
     /// Test-only reset: clear the buffer, validity bitmap and snapshot cache.

@@ -111,7 +111,15 @@ impl SealedPublication<'_> {
                 .context("a row invalidated since the capture is missing from the segment")?;
             hashes.push(mgr.hash_primary_key(&batch, 0)?);
         }
-        Ok(Some(staged.exclude_keys(&hashes)))
+        let positions = staged.exclude_keys(&hashes);
+        anyhow::ensure!(
+            positions.len() == lost.len(),
+            "{} rows of the mutable segment were invalidated since its capture but only {} of \
+             their keys are in the committed file",
+            lost.len(),
+            positions.len()
+        );
+        Ok(Some(positions))
     }
 
     /// Read the sealed segment's key columns back from the committed Iceberg
@@ -200,6 +208,7 @@ impl SealedPublication<'_> {
         };
         // Stage the key-index entries without changing the live index. Every
         // fallible index step happens here, before catalog membership.
+        let mut born_invalid: Option<roaring::RoaringBitmap> = None;
         let staged_index = if let Some(ref mgr) = publication_manager {
             // Manager precedes catalog, matching admission.
             let pk_max_entries = {
@@ -224,9 +233,10 @@ impl SealedPublication<'_> {
             // Rows another partition's newer row of the same key invalidated while
             // the seal was committing are in the file but are born invalid, and
             // their keys stay with the newer row.
-            if let Some(born_invalid) =
-                self.drop_rows_lost_since_capture(mgr, &mut staged, flushed_row_count)?
-                && let Some(initial) = initial_bitmap.as_mut()
+            born_invalid =
+                self.drop_rows_lost_since_capture(mgr, &mut staged, flushed_row_count)?;
+            if let (Some(born_invalid), Some(initial)) =
+                (born_invalid.as_ref(), initial_bitmap.as_mut())
             {
                 *initial -= born_invalid;
             }
@@ -247,6 +257,15 @@ impl SealedPublication<'_> {
         // error and the partition stops, and because rotation already
         // happened, a later publication rebuilds this table as the sealed
         // segment plus the empty successor - never as sealed plus hot rows.
+        // A segment already in the catalog (a replayed publication) keeps its live
+        // bitmap, so the rows born invalid are cleared in it as an invalidation.
+        let replayed_invalid: Vec<(String, roaring::RoaringBitmap)> =
+            match (initial_bitmap.is_none(), born_invalid) {
+                (true, Some(born_invalid)) if !born_invalid.is_empty() => {
+                    vec![(new_segment_id.clone(), born_invalid)]
+                }
+                _ => Vec::new(),
+            };
         crate::bitmap_registry::publish_segment(
             self.catalog,
             self.bitmaps,
@@ -254,7 +273,7 @@ impl SealedPublication<'_> {
             self.table_uuid,
             meta,
             initial_bitmap,
-            std::iter::empty(),
+            replayed_invalid,
         )?;
 
         // Membership and validity are visible together. Apply the staged key
