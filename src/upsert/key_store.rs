@@ -82,8 +82,9 @@ pub fn cache_need_bytes(cpus: usize) -> usize {
 }
 
 /// The default `--upsert-key-memory`: 10% of the memory limit, but at least the
-/// cache need plus 32 MiB of memtables (and 64 MiB). `memory_limit` is zero when
-/// the process has no limit. A default the pool cannot cover is refused at
+/// cache need plus 32 MiB of memtables (and 64 MiB).
+///
+/// `memory_limit` is zero when the process has no limit. A default the pool cannot cover is refused at
 /// startup like an explicit value; there is no smaller fallback.
 #[must_use]
 pub fn default_budget_bytes(memory_limit: usize, cpus: usize) -> usize {
