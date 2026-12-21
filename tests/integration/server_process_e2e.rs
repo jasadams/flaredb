@@ -2060,6 +2060,7 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
     command
         .current_dir(tmp.path())
         .env_remove("RUST_LOG")
+        .env_remove("FLAREDB_HTTP")
         .env_remove("FLAREDB_MEMORY_LIMIT")
         .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
         .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
@@ -2096,4 +2097,55 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
     assert!(answer.contains("| 42 "), "{answer}");
     terminal.send_line(".quit").unwrap();
     terminal.expect(expectrl::Eof).expect("the server exits");
+}
+
+/// FLA-257: the container's start: no arguments, no terminal, the listener from
+/// `FLAREDB_HTTP`.
+#[tokio::test]
+async fn starting_with_no_arguments_and_no_terminal_serves_flaredb_http() {
+    let tmp = TempDir::new().unwrap();
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
+        .current_dir(tmp.path())
+        .env("FLAREDB_HTTP", format!("127.0.0.1:{port}"))
+        .env_remove("FLAREDB_MEMORY_LIMIT")
+        .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
+        .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run the server binary");
+    let mut server = Server {
+        child: Some(child),
+        terminal: None,
+        transcript: String::new(),
+        base: format!("http://127.0.0.1:{port}"),
+        log: PathBuf::new(),
+        client: reqwest::Client::new(),
+    };
+    let started = tokio::time::Instant::now();
+    let response = loop {
+        let request = server
+            .client
+            .post(format!("{}/query/sql", server.base))
+            .json(&serde_json::json!({ "sql": "SELECT 41 + 1 AS answer" }));
+        if let Ok(response) = request.send().await {
+            break response;
+        }
+        assert!(
+            server.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "the server exited early"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the server never answered"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["result_table"]["rows"][0][0], 42, "{body}");
 }

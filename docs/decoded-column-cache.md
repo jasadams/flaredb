@@ -39,9 +39,10 @@ Caching is enabled by default. `--column-cache-size auto` (also
 limit, a fixed room separate from query and decode memory (the same default as
 StarRocks' data cache). Query reservations can still reclaim idle entries.
 `--column-cache-size 0` disables retention. An
-explicit ceiling such as `2G` must fit within `--memory-limit`. The existing
-memory limit defaults to 75% of detected system/container memory. If detection
-is unavailable, specify the memory limit explicitly to use caching.
+explicit ceiling such as `2G` must fit within `--memory-limit`. The memory limit
+defaults to 75% of the machine's memory (the cgroup limit on Linux when one is
+set, otherwise physical memory). If detection fails, or on a platform other than
+Linux and macOS, the server does not start without `--memory-limit`.
 
 Cached arrays are immutable, zero-copy Arrow buffers. Memory charges follow the
 backing buffers, including slices, nested arrays and null buffers. Removing a

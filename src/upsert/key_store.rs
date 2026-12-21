@@ -198,7 +198,7 @@ impl std::fmt::Debug for UpsertKeyStore {
 
 fn pool_limit_text(pool: &Arc<dyn MemoryPool>) -> String {
     match pool.memory_limit() {
-        MemoryLimit::Finite(limit) if limit != usize::MAX => format!("{limit} bytes"),
+        MemoryLimit::Finite(limit) => format!("{limit} bytes"),
         _ => "no finite limit".to_owned(),
     }
 }

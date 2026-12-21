@@ -41,9 +41,13 @@ supported. Entrypoint `/usr/local/bin/flaredb`, ports 8099/8815, `IMAGE_TAG`, an
 The image sets `FLAREDB_HTTP=0.0.0.0:8099`, so `docker run <image>` needs no
 arguments: it serves HTTP, sizes its memory from the container's cgroup limit and
 keeps its data in `/data`. Other arguments do not remove the listener; `--http`
-replaces the address. With `docker run -it` the REPL runs as well. A container
-started with only `--flight` listens for HTTP inside the container too. Flight SQL
+replaces the address. With `docker run -it` the REPL runs as well. Flight SQL
 is off unless `--flight` is given.
+
+The HTTP listener has no authentication, and a container started with only
+`--flight` has it too: `--flight-token` does not protect it. It is reachable from
+the container's network, and from every host interface with `--network host`.
+`--http 127.0.0.1:8099` limits it to the container itself.
 
 For certificate or library security updates, rebuild the entire image with
 `--pull --no-cache` through `scripts/dev-build podman build`, keeping the GNU binary
