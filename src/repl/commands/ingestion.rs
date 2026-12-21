@@ -337,12 +337,11 @@ pub async fn handle_stop(
 
     println!("Ingestion stopped for '{table_name}'");
 
-    match list_error {
-        Some(error) => {
-            Err(error.context("the table is stopped, but its key index was not cleaned"))
-        }
-        None => forgotten.context("the table is stopped, but its key index was not cleaned"),
-    }
+    let cleanup = "the table is stopped, but its key index was not cleaned";
+    list_error.map_or_else(
+        || forgotten.context(cleanup),
+        |error| Err(error.context(cleanup)),
+    )
 }
 
 /// Tell an upsert table's key index that its unsealed mutable segments are gone:

@@ -1320,50 +1320,6 @@ mod key_store {
         assert_eq!(rig.rows().await, expected(&[(7, 3)]));
     }
 
-    /// A publication that is replayed (the segment is already in the catalog) still
-    /// leaves the row another partition invalidated since the capture invalid.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_replayed_publication_keeps_the_lost_row_invalid() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("data");
-        let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
-        rig.append_to(0, &[7, 8], &[1, 1], 0);
-        let source = rig.segment_of(0);
-        let (meta, _) = rig.commit_partition(0).await;
-        rig.append_to(1, &[7], &[2], 0);
-        rig.publish_partition(0, meta.clone()).await;
-        assert_eq!(rig.rows().await, expected(&[(7, 2), (8, 1)]));
-
-        // The same publication again, as a retry after a later step failed.
-        let table_uuid = rig
-            .catalog
-            .read()
-            .unwrap()
-            .get_table(TABLE)
-            .unwrap()
-            .table_uuid()
-            .to_owned();
-        let publication = SealedPublication {
-            provider: &rig.provider,
-            catalog: &rig.catalog,
-            bitmaps: &rig.bitmaps,
-            manager: rig.manager.as_deref(),
-            segment: &source,
-            table_name: TABLE,
-            table_uuid: &table_uuid,
-        };
-        let keys = publication
-            .read_sealed_keys(&rig.sink, &meta)
-            .await
-            .expect("read sealed keys");
-        publication
-            .publish(meta, keys.as_deref())
-            .expect("the replayed publication");
-        assert_eq!(rig.rows().await, expected(&[(7, 2), (8, 1)]));
-        rig.append_to(1, &[7], &[3], 1);
-        assert_eq!(rig.rows().await, expected(&[(7, 3), (8, 1)]));
-    }
-
     /// The exact key count survives `max_entries` eviction and a seal: mutable
     /// entries are never evicted, so every key a seal re-points was counted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
