@@ -2452,3 +2452,169 @@ async fn a_rebuild_the_pool_refuses_at_stop_names_the_numbers_and_is_retried_by_
     chmod(&["-R", "u+w"], &dir.join("warehouse"));
     server.stop();
 }
+
+// FLA-258: a query past `--query-timeout-secs` is reported at its deadline and
+// stops using the CPU, while the server keeps answering.
+
+/// Joins that would run for far longer than the test, on every worker: the
+/// three ways a join can work without returning control.
+const RUNAWAY_QUERIES: [&str; 3] = [
+    "SELECT SUM(a.value * b.value) FROM generate_series(1, 200000) a \
+     CROSS JOIN generate_series(1, 200000) b;",
+    "SELECT COUNT(*) FROM generate_series(1, 200000) a \
+     JOIN generate_series(1, 200000) b ON a.value + b.value < 0;",
+    "SELECT SUM(a.v * b.v) FROM (SELECT value % 1 AS k, value AS v FROM generate_series(1, 200000)) a \
+     JOIN (SELECT value % 1 AS k, value AS v FROM generate_series(1, 200000)) b ON a.k = b.k;",
+];
+const RUNAWAY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How late the timeout may be reported, and how long any other answer may take.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// The CPU time the process has used, to `ps`'s resolution (a second on Linux).
+fn cpu_seconds(pid: i32) -> f64 {
+    let out = Command::new("ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .split(':')
+        .fold(0.0, |total, part| {
+            total * 60.0 + part.parse::<f64>().expect("ps CPU time")
+        })
+}
+
+/// Wait until the process uses at most one CPU second over three seconds: one
+/// thread still running the query would use about three.
+async fn assert_cpu_stops(pid: i32, after: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let before = cpu_seconds(pid);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let used = cpu_seconds(pid) - before;
+        if used <= 1.0 {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "the query is still running after {after}: {used} CPU seconds in 3 s"
+        );
+    }
+}
+
+/// While a runaway query runs: `/health` and another query still answer.
+async fn assert_server_answers(server: &Server) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(PROMPT, server.health())
+        .await
+        .expect("/health while a query runs");
+    let (status, body) = tokio::time::timeout(PROMPT, server.sql("SELECT 1"))
+        .await
+        .expect("SELECT 1 while a query runs");
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_past_its_timeout_is_reported_on_time_and_stops_at_every_entry_point() {
+    use arrow_flight::flight_service_client::FlightServiceClient;
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use futures::StreamExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let flight_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let flight = format!("127.0.0.1:{flight_port}");
+    let timeout_secs = RUNAWAY_TIMEOUT.as_secs().to_string();
+    let mut server = Server::start_repl(
+        &data_dir,
+        &["--query-timeout-secs", &timeout_secs, "--flight", &flight],
+    )
+    .await;
+    let pid = server
+        .terminal
+        .as_ref()
+        .unwrap()
+        .get_process()
+        .pid()
+        .as_raw();
+    let channel = tonic::transport::Channel::from_shared(format!("http://{flight}"))
+        .unwrap()
+        .connect()
+        .await
+        .expect("connect to Flight SQL");
+
+    for query in RUNAWAY_QUERIES {
+        // REPL.
+        let started = std::time::Instant::now();
+        server
+            .terminal
+            .as_mut()
+            .unwrap()
+            .send_line(query)
+            .expect("type into the terminal");
+        assert_server_answers(&server).await;
+        let printed = server.wait_for_prompt();
+        let elapsed = started.elapsed();
+        assert!(
+            printed.contains("query timed out after 2s"),
+            "REPL: {query}: {printed}"
+        );
+        assert!(
+            elapsed < RUNAWAY_TIMEOUT + PROMPT,
+            "REPL: {query}: reported after {elapsed:?}"
+        );
+        assert_cpu_stops(pid, "the REPL timeout").await;
+
+        // HTTP.
+        let started = std::time::Instant::now();
+        let ((status, body), ()) = tokio::join!(server.sql(query), assert_server_answers(&server));
+        let elapsed = started.elapsed();
+        assert_eq!(status, 408, "HTTP: {query}: {body}");
+        assert!(
+            elapsed < RUNAWAY_TIMEOUT + PROMPT,
+            "HTTP: {query}: reported after {elapsed:?}"
+        );
+        assert_cpu_stops(pid, "the HTTP timeout").await;
+
+        // Flight SQL.
+        let info = FlightSqlServiceClient::new(channel.clone())
+            .execute(query.trim_end_matches(';').to_owned(), None)
+            .await
+            .expect("plan over Flight");
+        let ticket = info.endpoint[0].ticket.clone().expect("flight ticket");
+        let started = std::time::Instant::now();
+        let status = async {
+            let mut stream = FlightServiceClient::new(channel.clone())
+                .do_get(ticket)
+                .await?
+                .into_inner();
+            while let Some(item) = stream.next().await {
+                item?;
+            }
+            Ok::<_, tonic::Status>(())
+        };
+        let (status, ()) = tokio::join!(status, assert_server_answers(&server));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            status.expect_err("the Flight stream must fail").code(),
+            tonic::Code::DeadlineExceeded,
+            "Flight: {query}"
+        );
+        assert!(
+            elapsed < RUNAWAY_TIMEOUT + PROMPT,
+            "Flight: {query}: reported after {elapsed:?}"
+        );
+        assert_cpu_stops(pid, "the Flight timeout").await;
+    }
+
+    let terminal = server.terminal.as_mut().unwrap();
+    terminal.send_line(".quit").expect("type into the terminal");
+    // Reading to the end keeps the terminal drained while the server exits.
+    terminal.set_expect_timeout(Some(PROMPT * 3));
+    terminal
+        .expect(expectrl::Eof)
+        .expect(".quit did not return after timed-out queries");
+}

@@ -42,6 +42,7 @@ mod information_schema_e2e;
 mod ingest_crash_restart_e2e;
 mod ingestion_env_e2e;
 mod initial_bitmap_publication;
+mod join_cancel_e2e;
 mod kafka_ingest_e2e;
 mod load_file_e2e;
 mod managed_point_filter_pushdown;

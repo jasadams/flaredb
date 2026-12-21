@@ -27,6 +27,8 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   `.ingest`, plus SQL). It also starts the HTTP and Flight listeners and the background tasks.
 - `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
   `Cargo.toml` (`vendor/iceberg-rust/PATCHES.md`).
+- `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators with the joins patched to
+  yield (`vendor/datafusion-physical-plan/PATCHES.md`), so `datafusion` is pinned to 55.1.0.
 - Dependencies that matter: `datafusion` 55.1, `parquet`/`arrow`, `rdkafka` (the one approved
   FFI dependency), `roaring`, `object_store`, `iceberg` and `iceberg-catalog-rest`.
 
@@ -432,6 +434,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
 - Both listeners are bound before either serves, in server and REPL mode; a taken address
   stops the start. With neither flag, `FLAREDB_DEFAULT_HTTP` (set by the container image)
   names the HTTP address. Server mode shuts down in order on SIGINT or SIGTERM.
+- Aborting a query takes effect when its task next returns control. All three entry points
+  share one tokio runtime with the queries, so an operator that loops without yielding would
+  also delay the timer and every other request.
 - Both run SQL only. Table creation, load, index and ingestion control are REPL commands or
   the `--load-tables` directory, not API calls.
 
