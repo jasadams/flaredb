@@ -351,6 +351,7 @@ fn forget_discarded(
     for segment in discarded {
         manager.forget_mutable(segment);
     }
+    drop(manager);
     Ok(())
 }
 

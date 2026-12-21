@@ -262,7 +262,7 @@ impl SealedPublication<'_> {
         let replayed_invalid: Vec<(String, roaring::RoaringBitmap)> =
             match (initial_bitmap.is_none(), born_invalid) {
                 (true, Some(born_invalid)) if !born_invalid.is_empty() => {
-                    vec![(new_segment_id.clone(), born_invalid)]
+                    vec![(new_segment_id, born_invalid)]
                 }
                 _ => Vec::new(),
             };
