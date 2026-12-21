@@ -165,11 +165,23 @@ impl Warehouse {
         offset: i64,
         keys: &[i64],
     ) {
+        self.commit_batch(table, topic, partition, offset, batch(keys))
+            .await;
+    }
+
+    async fn commit_batch(
+        &self,
+        table: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        rows: RecordBatch,
+    ) {
         self.sink
             .commit_segment(rust_olap::iceberg_sink::SegmentCommit {
                 table,
-                arrow_schema: &schema(),
-                batches: &[batch(keys)],
+                arrow_schema: &rows.schema(),
+                batches: std::slice::from_ref(&rows),
                 segment_id: &format!("{table}__p{partition}__o{offset}"),
                 watermark: &rust_olap::iceberg_sink::OffsetWatermark::new(
                     topic,
@@ -2208,4 +2220,202 @@ fn an_empty_flight_token_stops_the_start() {
     );
     assert!(!status.success(), "{log}");
     assert!(log.contains("--flight-token must not be empty"), "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// FLA-256: a failed `.stop` keeps every committed key
+// ---------------------------------------------------------------------------
+
+/// An upsert table `events (id, v)` ingesting `valued`, with 1=1, 2=2 and 3=3
+/// committed, and a server on which 1=10, 2=20 and 4=4 are in memory only.
+async fn server_with_unsealed_updates(broker: &redpanda::Broker) -> (TempDir, PathBuf, Server) {
+    broker.create_topic("valued", 1).await;
+    let producer = broker.producer();
+    for row in [(1, 1), (2, 2), (3, 3)] {
+        produce_valued(&producer, row).await;
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let warehouse = Warehouse::new().await;
+    let ingestion = rust_olap::ingestion::config::IngestionConfig::new(
+        broker.brokers().to_owned(),
+        "valued".to_owned(),
+        "events".to_owned(),
+        "e2e-events".to_owned(),
+    );
+    warehouse
+        .sink
+        .create_table(
+            &warehouse.catalog,
+            "events",
+            &schema,
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(rust_olap::upsert::UpsertConfig {
+                    mode: rust_olap::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+                ingestion: Some(ingestion),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let committed = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+        ],
+    )
+    .unwrap();
+    warehouse
+        .commit_batch("events", "valued", 0, 2, committed)
+        .await;
+    let (tmp, dir) = warehouse.close();
+    let server = Server::start_repl(&dir, &[]).await;
+    for row in [(1, 10), (2, 20), (4, 4)] {
+        produce_valued(&producer, row).await;
+    }
+    wait_for_rows(&server, UPDATED_ROWS).await;
+    (tmp, dir, server)
+}
+
+const COMMITTED_ROWS: &[&str] = &["1=1", "2=2", "3=3"];
+const UPDATED_ROWS: &[&str] = &["1=10", "2=20", "3=3", "4=4"];
+
+async fn produce_valued(producer: &rdkafka::producer::FutureProducer, (id, v): (i64, i64)) {
+    redpanda::send(producer, "valued", 0, &format!("{{\"id\":{id},\"v\":{v}}}")).await;
+}
+
+/// `events` as `id=v`, ordered by id.
+async fn valued_rows(server: &Server) -> Vec<String> {
+    server
+        .column("SELECT CONCAT(id, '=', v) FROM events ORDER BY id")
+        .await
+        .iter()
+        .map(|cell| cell.trim_matches('"').to_owned())
+        .collect()
+}
+
+async fn wait_for_rows(server: &Server, expected: &[&str]) {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while valued_rows(server).await != expected {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never showed {expected:?}\n{}", server.log_text()));
+}
+
+fn chmod(mode: &[&str], path: &Path) {
+    let status = Command::new("chmod").args(mode).arg(path).status().unwrap();
+    assert!(status.success(), "chmod {mode:?} {}", path.display());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_then_ingest_again_after_a_hot_row_superseded_a_sealed_one() {
+    let broker = redpanda::Broker::start().await;
+    let (_tmp, dir, mut server) = server_with_unsealed_updates(&broker).await;
+    // The warehouse can be read but not written: the stop's last seal fails.
+    chmod(&["-R", "a-w"], &dir.join("warehouse"));
+    let output = server.repl(".stop events");
+    assert!(output.contains("failed to stop ingestion"), "{output}");
+    assert_eq!(valued_rows(&server).await, COMMITTED_ROWS);
+    chmod(&["-R", "u+w"], &dir.join("warehouse"));
+    let output = server.repl(".ingest valued events");
+    assert!(!output.contains("Error: "), "{output}");
+    wait_for_rows(&server, UPDATED_ROWS).await;
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_stop_with_an_unreachable_warehouse_is_recovered_without_a_restart() {
+    let broker = redpanda::Broker::start().await;
+    let (_tmp, dir, mut server) = server_with_unsealed_updates(&broker).await;
+    // Neither the last seal nor the rebuild can reach the warehouse.
+    chmod(&["000"], &dir.join("warehouse"));
+    let output = server.repl(".stop events");
+    assert!(
+        output.contains("rebuilding 'events' from Iceberg failed")
+            && output.contains(".stop events")
+            && output.contains("no restart needed"),
+        "{output}"
+    );
+    let (status, body) = server.sql("SELECT COUNT(*) FROM events").await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.to_string().contains("unavailable"), "{body}");
+    // Retrying while the warehouse is still unreachable fails the same way.
+    for command in [".stop events", ".ingest valued events"] {
+        let output = server.repl(command);
+        assert!(
+            output.contains("rebuilding 'events' from Iceberg failed"),
+            "{command}: {output}"
+        );
+    }
+    chmod(&["755"], &dir.join("warehouse"));
+    let output = server.repl(".ingest valued events");
+    assert!(output.contains("available again"), "{output}");
+    assert!(!output.contains("Error: "), "{output}");
+    wait_for_rows(&server, UPDATED_ROWS).await;
+    assert!(health_error(&server, "events").await.is_none());
+    server.stop();
+}
+
+/// The rebuild's working memory does not fit beside the stopping table's
+/// ingestion reservation; once that is released, `.stop` rebuilds the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_the_pool_refuses_at_stop_names_the_numbers_and_is_retried_by_stop() {
+    const KEYS: i64 = 1_500_000;
+    let broker = redpanda::Broker::start().await;
+    broker.create_topic("large", 1).await;
+    produce_ids(&broker, "large", 0, &[1, 2]).await;
+    let warehouse = Warehouse::new().await;
+    warehouse
+        .create_ingesting_table("events", broker.brokers(), "large", Some(SEGMENT_LIMIT))
+        .await;
+    let keys: Vec<i64> = (1..=KEYS).collect();
+    warehouse
+        .commit_from_topic("events", "large", 0, 1, &keys)
+        .await;
+    let (_tmp, dir) = warehouse.close();
+
+    let mut server = Server::start_repl(&dir, &["--memory-limit", "48M"]).await;
+    produce_ids(&broker, "large", 0, &[1, 0]).await;
+    let count = async |server: &Server| server.column("SELECT COUNT(*) FROM events").await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while count(&server).await != [(KEYS + 1).to_string()] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the new key never arrived\n{}", server.log_text()));
+
+    chmod(&["-R", "a-w"], &dir.join("warehouse"));
+    let output = server.repl(".stop events");
+    let needed = (KEYS * 16).to_string();
+    assert!(
+        output.contains("rebuilding 'events' from Iceberg failed")
+            && output.contains(&needed)
+            && output.contains("--memory-limit"),
+        "{output}"
+    );
+    let (status, body) = server.sql("SELECT COUNT(*) FROM events").await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.to_string().contains("unavailable"), "{body}");
+
+    let output = server.repl(".stop events");
+    assert!(output.contains("available again"), "{output}");
+    assert_eq!(count(&server).await, [KEYS.to_string()]);
+    assert_eq!(
+        server
+            .column("SELECT COUNT(*) FROM events WHERE id = 1")
+            .await,
+        ["1"]
+    );
+    chmod(&["-R", "u+w"], &dir.join("warehouse"));
+    server.stop();
 }

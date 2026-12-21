@@ -93,8 +93,6 @@ struct Rig {
     /// The live mutable segment of each partition, by partition number.
     segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
     manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
-    /// The provider's list of live mutable segments.
-    list: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
 }
 
 impl Rig {
@@ -228,7 +226,6 @@ impl Rig {
                 .map(|(partition, segment)| (partition, Mutex::new(segment)))
                 .collect(),
             manager,
-            list,
         }
     }
 
@@ -1385,41 +1382,6 @@ mod key_store {
             "keys 1, 3 sealed and 5 on partition 1"
         );
         assert_eq!(manager.len(), 3, "the count follows the scan");
-    }
-
-    /// What a stop does to a key whose sealed row a discarded hot row had
-    /// superseded. Sealed 1=1, hot 1=2, stop, query, ingest again (the
-    /// topic replays the discarded record), query.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "a stop hides a key whose sealed row a discarded hot row superseded; FLA-256"]
-    async fn stop_then_ingest_again_after_a_hot_row_superseded_a_sealed_one() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("data");
-        let rig = Rig::create(&dir, Kind::Upsert).await;
-        rig.append(&[1, 2], &[1, 2], 0);
-        assert_eq!(rig.seal().await, 0);
-        rig.append(&[1], &[10], 1);
-        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
-        // .stop: the unsealed rows are discarded.
-        let discarded = rig.segment();
-        rig.provider.clear_mutable(TABLE).unwrap();
-        rig.manager
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .discard_mutables(std::slice::from_ref(&discarded))
-            .unwrap();
-        // The discarded hot row is gone, so key 1 is back to its sealed value.
-        assert_eq!(rig.rows().await, expected(&[(1, 1), (2, 2)]));
-        // .ingest again: a new live segment resumes after the committed offset
-        // and the topic replays the discarded record.
-        let successor = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 1));
-        rig.list.write().unwrap().push(Arc::clone(&successor));
-        *rig.slot(0).lock().unwrap() = successor;
-        rig.provider.publish_current(TABLE).unwrap();
-        rig.append(&[1], &[10], 1);
-        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
     }
 
     /// A refused DROP rebuilds a table that is still registered: the old

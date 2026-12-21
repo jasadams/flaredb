@@ -1,6 +1,6 @@
 pub mod commands;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -200,6 +200,9 @@ pub struct ReplState {
     /// Per-table recovery status. A server replaces it with the registry its
     /// query path reads; an `Unavailable` table starts no ingestion.
     pub recovery: rust_olap::health::RecoveryRegistry,
+    /// Tables whose rebuild after a failed stop did not finish: `.stop` or
+    /// `.ingest` retries it.
+    pub stop_recovery_pending: HashSet<String>,
     /// Shared startup and background-task failures exposed by `AppState`.
     pub task_health: TaskHealthRegistry,
     /// Shared PK index registry for upsert tables. Ingestion tasks register
@@ -298,6 +301,7 @@ impl ReplState {
             ingestion_memory_pool: None,
             ingestion_runtime: None,
             active_ingestions: HashMap::new(),
+            stop_recovery_pending: HashSet::new(),
             source_refresh_interval: std::time::Duration::from_secs(
                 crate::cli::DEFAULT_INGESTION_METADATA_REFRESH_SECS,
             ),
@@ -640,6 +644,9 @@ pub async fn drop_table_command(
         )
         .await?;
     }
+    if dropped.is_ok() {
+        repl_state.stop_recovery_pending.remove(table_name);
+    }
     dropped
 }
 
@@ -948,19 +955,24 @@ async fn rebuild_table_from_iceberg(
     rust_olap::committed_recovery::recover_committed_table(
         data_dir,
         catalog,
-        rust_olap::committed_recovery::RecoveryTargets {
-            sink: &repl_state.iceberg_sink,
-            bitmap_registry: &repl_state.bitmap_registry,
-            pk_index_registry: &repl_state.pk_index_registry,
-            parquet_metadata_cache: &repl_state.parquet_metadata_cache,
-            star_tree_cache: &repl_state.star_tree_cache,
-            inverted_cache: &repl_state.inverted_cache,
-            bloom_cache: &repl_state.bloom_cache,
-            range_cache: repl_state.range_cache.as_deref(),
-        },
+        recovery_targets(repl_state),
         table_name,
     )
     .await
+}
+
+/// The process state a rebuild from Iceberg fills or invalidates.
+fn recovery_targets(repl_state: &ReplState) -> rust_olap::committed_recovery::RecoveryTargets<'_> {
+    rust_olap::committed_recovery::RecoveryTargets {
+        sink: &repl_state.iceberg_sink,
+        bitmap_registry: &repl_state.bitmap_registry,
+        pk_index_registry: &repl_state.pk_index_registry,
+        parquet_metadata_cache: &repl_state.parquet_metadata_cache,
+        star_tree_cache: &repl_state.star_tree_cache,
+        inverted_cache: &repl_state.inverted_cache,
+        bloom_cache: &repl_state.bloom_cache,
+        range_cache: repl_state.range_cache.as_deref(),
+    }
 }
 
 /// Point the captured provider at the rebuilt catalog: its mutable rows belong
@@ -1099,7 +1111,7 @@ async fn handle_input(
             println!("Usage: .stop <table_name>");
             return Ok(false);
         }
-        handle_stop(ctx, table_name, catalog, repl_state).await?;
+        handle_stop(table_name, data_dir, catalog, repl_state).await?;
         return Ok(false);
     }
 

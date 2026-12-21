@@ -7,6 +7,7 @@ use datafusion::prelude::SessionContext;
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
@@ -36,6 +37,9 @@ pub async fn handle_ingest(
         if cat.get_table(table_name).is_none() {
             bail!("table '{table_name}' not found in catalog");
         }
+    }
+    if repl_state.stop_recovery_pending.contains(table_name) {
+        recover_stopped_table(table_name, data_dir, catalog, repl_state).await?;
     }
 
     let previous_config = catalog
@@ -252,19 +256,37 @@ fn capture_entry<T: Clone>(
 }
 
 pub async fn handle_stop(
-    ctx: &SessionContext,
     table_name: &str,
+    data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
-    let mut active = repl_state
-        .active_ingestions
-        .remove(table_name)
-        .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
-    let stopped = active.stop().await;
-    // The unsealed rows a stop discards (read once the tasks have ended, so a
-    // successor or a partition added meanwhile is in the list): the key index
-    // forgets their segments.
+    let Some(mut active) = repl_state.active_ingestions.remove(table_name) else {
+        if repl_state.stop_recovery_pending.contains(table_name) {
+            return recover_stopped_table(table_name, data_dir, catalog, repl_state).await;
+        }
+        bail!("no active ingestion for table '{table_name}'");
+    };
+    if let Err(stop_error) = active.stop().await {
+        // A failed stop still finishes the stop: the rows past the committed
+        // offset are discarded (Kafka replays them) and only then is the
+        // reservation released. The exception is a poisoned registry lock or a
+        // missing provider, where clearing fails; the release still runs
+        // because the dropped source would release anyway, and the error names
+        // both failures. The table can be ingested again.
+        let cleared = clear_stopped_table(table_name, data_dir, catalog, repl_state).await;
+        active.source.release_memory();
+        return Err(match cleared {
+            Ok(()) => stop_error,
+            Err(error) => anyhow::anyhow!(
+                "stopping '{table_name}' failed ({stop_error:#}) and clearing its rows failed ({error:#})"
+            ),
+        });
+    }
+
+    // The unsealed segments a stop leaves behind (read once the tasks have
+    // ended, so a successor or a partition added meanwhile is in the list): a
+    // successful stop sealed their rows, and the key index forgets them.
     let (discarded, list_error) = match active.mutable_segments.read() {
         Ok(list) => (list.clone(), None),
         Err(error) => (
@@ -274,26 +296,6 @@ pub async fn handle_stop(
             )),
         ),
     };
-
-    if let Err(stop_error) = stopped {
-        // A failed stop still finishes the stop: the rows past the committed
-        // offset are discarded (Kafka replays them), the provider's mutable
-        // rows are cleared, and only then is the reservation released. The
-        // exception is a poisoned registry lock or a missing provider, where
-        // clearing fails; the release still runs because the dropped source
-        // would release anyway, and the error names both failures. The table
-        // can be ingested again.
-        let cleared = clear_stopped_table(table_name, repl_state)
-            .and_then(|()| forget_discarded(table_name, repl_state, &discarded))
-            .and_then(|()| list_error.map_or(Ok(()), Err));
-        active.source.release_memory();
-        return Err(match cleared {
-            Ok(()) => stop_error,
-            Err(error) => anyhow::anyhow!(
-                "stopping '{table_name}' failed ({stop_error:#}) and clearing its rows failed ({error:#})"
-            ),
-        });
-    }
 
     {
         let mut registry = repl_state
@@ -333,7 +335,6 @@ pub async fn handle_stop(
     {
         runtime.shutdown().await?;
     }
-    let _ = ctx;
 
     println!("Ingestion stopped for '{table_name}'");
 
@@ -364,9 +365,16 @@ fn forget_discarded(
 }
 
 /// Finish a stop whose tasks failed to persist: release the table's mutable
-/// segment registration and rows. The caller releases the reservation after this
-/// succeeds, so unsealed memory is accounted until it is actually gone.
-fn clear_stopped_table(table_name: &str, repl_state: &ReplState) -> Result<()> {
+/// segment registration and discard its unsealed rows. An upsert table is rebuilt
+/// from Iceberg, because those rows had superseded committed ones. The caller
+/// releases the reservation after this, so unsealed memory is accounted until it
+/// is actually gone.
+async fn clear_stopped_table(
+    table_name: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
     {
         let mut registry = repl_state
             .mutable_segments_registry
@@ -374,12 +382,68 @@ fn clear_stopped_table(table_name: &str, repl_state: &ReplState) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?;
         registry.remove(table_name);
     }
-    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+    let upsert = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+        .get_table(table_name)
+        .is_some_and(|table| table.upsert_config().is_some());
+    if upsert {
+        recover_stopped_table(table_name, data_dir, catalog, repl_state).await
+    } else {
+        stopped_provider(table_name, repl_state)?.clear_mutable(table_name)
+    }
+}
+
+fn stopped_provider(table_name: &str, repl_state: &ReplState) -> Result<Arc<MutableTableProvider>> {
+    rust_olap::ingestion::mutable_table_provider::get_table_provider(
         &repl_state.table_provider_registry,
         table_name,
     )
-    .context("published ingestion provider missing while finishing a failed stop")?;
-    provider.clear_mutable(table_name)
+    .context("published ingestion provider missing while finishing a failed stop")
+}
+
+/// Rebuild an upsert table from Iceberg after a failed stop. A rebuild that
+/// fails leaves the table `Unavailable` and pending, so that `.stop` or
+/// `.ingest` retries it once the cause is gone.
+async fn recover_stopped_table(
+    table_name: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let provider = stopped_provider(table_name, repl_state)?;
+    let recovered = rust_olap::committed_recovery::recover_after_failed_stop(
+        data_dir,
+        catalog,
+        crate::repl::recovery_targets(repl_state),
+        &provider,
+        table_name,
+    )
+    .await;
+    if let Err(error) = recovered {
+        let error = anyhow::anyhow!(
+            "rebuilding '{table_name}' from Iceberg failed: {error:#}. The table is unavailable; once the cause is fixed, run `.stop {table_name}` or `.ingest <topic> {table_name}` to rebuild it (no restart needed)"
+        );
+        repl_state
+            .stop_recovery_pending
+            .insert(table_name.to_owned());
+        crate::recovery::record_unavailable_table(repl_state, table_name, &error)?;
+        return Err(error);
+    }
+    if repl_state.stop_recovery_pending.remove(table_name) {
+        rust_olap::health::mark(
+            &repl_state.recovery,
+            table_name,
+            rust_olap::health::RecoveryStatus::Ready,
+        )?;
+        repl_state
+            .health_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("ingestion health poisoned: {e}"))?
+            .remove(table_name);
+        println!("Rebuilt '{table_name}' from Iceberg; it is available again");
+    }
+    Ok(())
 }
 
 pub async fn handle_flush(

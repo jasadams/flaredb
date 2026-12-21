@@ -23,6 +23,7 @@ use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexRecordState, SegmentIndexes};
+use crate::ingestion::mutable_table_provider::MutableTableProvider;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
@@ -148,6 +149,33 @@ pub async fn recover_committed_table(
     }
 }
 
+/// Put an upsert table back to its committed rows after a stop that failed.
+///
+/// The discarded rows had superseded committed ones in the key index and the
+/// validity bitmaps, so both are rebuilt from Iceberg. Queries keep reading the
+/// published snapshot until the rebuild is done, then see the committed rows in
+/// one swap. A failed rebuild publishes no rows.
+///
+/// # Errors
+/// The table's committed state cannot be rebuilt or published.
+pub async fn recover_after_failed_stop(
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    targets: RecoveryTargets<'_>,
+    provider: &MutableTableProvider,
+    table: &str,
+) -> Result<()> {
+    let recovered = recover_committed_table(data_dir, catalog, targets, table).await;
+    let published = provider.clear_mutable_and_refresh(catalog, table);
+    match (recovered, published) {
+        (Ok(()), published) => published,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(publish)) => Err(anyhow::anyhow!(
+            "{error:#}; publishing the empty table failed: {publish:#}"
+        )),
+    }
+}
+
 /// Rebuild every table's committed state from Iceberg.
 ///
 /// A table whose committed state cannot be read serves no segments and is
@@ -231,6 +259,28 @@ async fn recover_table(
     let committed = targets.sink.capture_committed_snapshot(table).await?;
     let files: &[CommittedDataFile] = committed.as_ref().map_or(&[], |view| &view.data_files);
     let inputs = table_inputs(catalog, table)?;
+    if let Some(upsert) = inputs.upsert.as_ref() {
+        install_upsert_state(targets, table, upsert, committed.as_ref(), files).await?;
+    }
+    install_segments(data_dir, catalog, targets, table, files)
+}
+
+/// Install one catalog entry per committed data file, with the indexes its local
+/// record describes.
+///
+/// The catalog stays write-locked from reading the records to installing them,
+/// so an index build cannot attach in between and be lost or have its file
+/// retired.
+fn install_segments(
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    targets: RecoveryTargets<'_>,
+    table: &str,
+    files: &[CommittedDataFile],
+) -> Result<()> {
+    let mut catalog = catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
 
     let table_dir = data_dir.join("tables").join(table);
     let mut segments = Vec::with_capacity(files.len());
@@ -272,14 +322,7 @@ async fn recover_table(
         std::fs::create_dir_all(table_dir.join(&segment.id))?;
     }
 
-    if let Some(upsert) = inputs.upsert.as_ref() {
-        install_upsert_state(targets, table, upsert, committed.as_ref(), files).await?;
-    }
-
-    catalog
-        .write()
-        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
-        .replace_segments(table, segments)
+    catalog.replace_segments(table, segments)
 }
 
 /// What the catalog holds for `table`, read under one short lock.
