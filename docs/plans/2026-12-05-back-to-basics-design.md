@@ -1759,11 +1759,14 @@ These are flagged, not resolved here.
    the slowdown above on inserts of new keys.
 
    **Sizing rule for FLA-251 (arithmetic from the named causes; no tuning).**
-   *Memory outside fjall's counter:* budget for fjall's cache, plus its memtables at the
-   per-entry heap cost, not the counter's: 136 B per entry (88 B skiplist node + 48 B value
-   slice) against the counter's 112 B, plus whatever entries older versions still hold
-   (confirmed above; at the 10M heaptrack peak the live memtable heap was 410 MB against a
-   counter peak of 167 MB), plus the table-block buffers in flight (161 MB at the 10M peak
+   *Memory outside fjall's counter:* budget for fjall's cache, plus the memtables of each
+   keyspace as **(`max_memtable_size` for the active memtable + one more `max_memtable_size`
+   for the flushed memtable held until the next rotation, confirmed above) × 136 B per live
+   entry ÷ 112 B per counted entry** (the counter charges 112 B, the heap holds 88 B node +
+   48 B value slice = 136 B), that is 2 × 1.21 = 2.4 × `max_memtable_size` per keyspace in
+   steady state, plus the sealed memtables that are queued while flushes lag and any
+   overshoot of the active memtable (neither bounded nor measured). At the 10M heaptrack
+   peak the live memtable heap was 410 MB against a counter peak of 167 MB (2.4×), plus the table-block buffers in flight (161 MB at the 10M peak
    against a 168 MB cache), plus the allocator's free-but-resident memory measured at 10M on
    Linux/glibc (247–285 MB, 33–36% of the arena heap; macOS 148 MB fragmented plus 107 MB
    of freed large blocks). Measured totals: process growth 740–780 MB against a 337 MB budget at
@@ -1815,6 +1818,8 @@ These are flagged, not resolved here.
    lookup, not allocator work; the shard of each block (not captured); the 4.4× Linux versus
    macOS difference in the small-budget slowdown (macOS not profiled); the accounted
    memtable bytes at the instant of the 10M heap peak and an uninstrumented heaptrack peak;
+   how far the active memtable overshoots `max_memtable_size` while workers are busy; why
+   glibc keeps 36% of the heap free after the updates against 19% after the preload;
    the compaction time after bulk ingest at 100M; Linux behaviour at 100M; and the whole-map
    and in-memory arms at 100M (they need a larger machine).
 
