@@ -142,7 +142,7 @@ fn settings_variant() -> String {
     std::env::var("FLA250_SETTINGS").unwrap_or_else(|_| "none".to_owned())
 }
 
-const ARMS: [&str; 10] = [
+const ARMS: [&str; 11] = [
     "calibrate",
     "memory",
     "fjall-whole",
@@ -150,6 +150,7 @@ const ARMS: [&str; 10] = [
     "fjall-tenth-manual-journal",
     "rebuild-row-by-row",
     "rebuild-bulk",
+    "bulk-then-workloads",
     "sweep-25",
     "sweep-50",
     "sweep-75",
@@ -374,6 +375,58 @@ fn current_rss_bytes() -> Option<u64> {
         .parse()
         .ok()?;
     Some(kb * 1024)
+}
+
+/// `FLA250_PROBE=1`: at a checkpoint, print what the OS says this process holds, to split
+/// live allocator bytes from free-but-resident bytes. macOS: `footprint`, `vmmap -summary`
+/// and `heap -s` run as subprocesses on this pid; Linux: `/proc/self/smaps_rollup` and
+/// `/proc/self/status`. Lines are prefixed `probe`; output is capped.
+fn probe_process(arm: &str, checkpoint: &str) {
+    if std::env::var("FLA250_PROBE").is_err() {
+        return;
+    }
+    let pid = std::process::id().to_string();
+    let dump = |tool: &str, text: String, cap: usize| {
+        for line in text.lines().take(cap) {
+            println!("probe arm={arm} checkpoint={checkpoint} tool={tool} | {line}");
+        }
+    };
+    if cfg!(target_os = "linux") {
+        for file in ["/proc/self/smaps_rollup", "/proc/self/status"] {
+            if let Ok(text) = std::fs::read_to_string(file) {
+                let keep: String = text
+                    .lines()
+                    .filter(|line| {
+                        file.ends_with("rollup")
+                            || line.starts_with("Vm")
+                            || line.starts_with("Rss")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                dump(file, keep, 60);
+            }
+        }
+    } else {
+        for (tool, args, cap) in [
+            ("footprint", vec![pid.as_str()], 60),
+            ("vmmap-summary", vec!["-summary", pid.as_str()], 80),
+            ("heap-s", vec!["-s", pid.as_str()], 90),
+        ] {
+            let binary = tool.split('-').next().unwrap_or(tool);
+            match std::process::Command::new(binary).args(&args).output() {
+                Ok(out) => dump(
+                    tool,
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                    cap,
+                ),
+                Err(error) => println!("probe tool={tool} failed: {error}"),
+            }
+        }
+    }
 }
 
 /// Cumulative process CPU seconds (user + system, all threads) from
@@ -1080,7 +1133,15 @@ impl FjallArm {
         )
     }
 
-    fn report_accounting(&self, arm: &str, keys: usize, checkpoint: &str, rss_growth: u64) {
+    /// Accounting and RSS are read at the same moment: `rss_growth_now` is the
+    /// process RSS right now minus the arm's baseline, and the unattributed
+    /// figure is that minus what fjall accounts for right now. The running peak
+    /// is reported next to it but never subtracted from a checkpoint's
+    /// accounting.
+    fn report_accounting(&self, arm: &str, keys: usize, checkpoint: &str, sampler: &RssSampler) {
+        let rss_growth = current_rss_bytes()
+            .unwrap_or_else(|| sampler.peak())
+            .saturating_sub(sampler.baseline());
         let memtable_bytes = self.db.write_buffer_size();
         let cache_bytes = self.db.cache_size();
         let cache_capacity_bytes = self.db.cache_capacity();
@@ -1096,9 +1157,10 @@ impl FjallArm {
                 cache_capacity_bytes.to_string(),
             ),
             ("fjall_accounted_bytes", accounted.to_string()),
-            ("measured_rss_growth_bytes", rss_growth.to_string()),
+            ("rss_growth_now_bytes", rss_growth.to_string()),
+            ("rss_growth_peak_so_far_bytes", sampler.growth().to_string()),
             (
-                "rss_outside_fjall_accounting_bytes",
+                "rss_outside_fjall_accounting_now_bytes",
                 rss_growth.saturating_sub(accounted).to_string(),
             ),
             (
@@ -1274,7 +1336,8 @@ fn run_fjall_arm(
         ("memtable_peak_bytes", arm.write_buffer_peak.to_string()),
     ]);
     report_rss(arm_name, count, &sampler, Some(budget.total_bytes()));
-    arm.report_accounting(arm_name, count, "after_preload", sampler.growth());
+    arm.report_accounting(arm_name, count, "after_preload", &sampler);
+    probe_process(arm_name, "after_preload");
 
     let mut update_uniform = Workload::default();
     arm.update(keys, &uniform, &mut update_uniform);
@@ -1285,11 +1348,11 @@ fn run_fjall_arm(
         report_workload(arm_name, count, "update-recent", &update_recent);
     }
     report_rss(arm_name, count, &sampler, Some(budget.total_bytes()));
-    arm.report_accounting(arm_name, count, "after_updates", sampler.growth());
+    arm.report_accounting(arm_name, count, "after_updates", &sampler);
+    probe_process(arm_name, "after_updates");
 
     let (keyspace_bytes, journal_bytes) = arm.settle_and_measure_disk();
-    let rss_growth = sampler.growth();
-    arm.report_accounting(arm_name, count, "after_compaction", rss_growth);
+    arm.report_accounting(arm_name, count, "after_compaction", &sampler);
     let (baseline, peak) = sampler.stop();
     let dir = arm.take_dir();
     remove_dir(&dir);
@@ -1551,6 +1614,106 @@ fn run_rebuild_bulk(base: &Path, keys: &[u64]) {
     ]);
 }
 
+/// The store as production finds it right after a rebuild from Iceberg: the first 90% of the
+/// keys are bulk-ingested (sorted, real `(key, value)` pairs) as L0 runs with pinning off,
+/// and the three workloads then run on it — insert of the remaining 10% as new keys,
+/// update-uniform and update-recent over all keys. `FLA250_AFTER_BULK` is `none` (no
+/// compaction, the point of this arm) or `compact` (a timed `major_compact` first, with the
+/// RSS it needs sampled).
+fn run_bulk_then_workloads(base: &Path, keys: &[u64]) {
+    let arm_name = "bulk-then-workloads";
+    let after = std::env::var("FLA250_AFTER_BULK").unwrap_or_else(|_| "none".to_owned());
+    assert!(
+        after == "none" || after == "compact",
+        "FLA250_AFTER_BULK={after} must be `none` or `compact`"
+    );
+    let (whole, budget, budget_kind) = rebuild_arm_budget(base, keys.len());
+    report_budgets(arm_name, keys.len(), whole, budget);
+    let count = keys.len();
+    let ingested = count / 10 * 9;
+    let dir = fresh_dir(base, arm_name);
+    let segment_ids = fixture_segment_ids(count);
+    let (uniform, recent) = pregenerated_targets(count);
+    report_line(&[
+        ("arm", arm_name.to_owned()),
+        ("keys", count.to_string()),
+        ("rebuild_budget", budget_kind),
+        ("after_bulk", after.clone()),
+        ("bulk_ingested_keys", ingested.to_string()),
+        ("insert_workload_new_keys", (count - ingested).to_string()),
+    ]);
+    let sampler = RssSampler::start(arm_name);
+    let mut pairs: Vec<(u64, [u8; RECORD_VALUE_BYTES])> = keys[..ingested]
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (*key, encode_fixture_value(&segment_ids, index)))
+        .collect();
+    pairs.sort_unstable_by_key(|(key, _)| *key);
+    let mut arm = FjallArm::open(dir, budget, segment_ids, false);
+    let start = Instant::now();
+    let mut ingestion = arm
+        .keyspace
+        .start_ingestion()
+        .expect("start fjall bulk ingestion");
+    for (key, value) in &pairs {
+        ingestion
+            .write(key.to_be_bytes(), *value)
+            .expect("bulk ingest row");
+    }
+    ingestion.finish().expect("finish fjall bulk ingestion");
+    let ingest_secs = start.elapsed().as_secs_f64();
+    drop(pairs);
+    report_line(&[
+        ("arm", arm_name.to_owned()),
+        ("keys", count.to_string()),
+        ("bulk_ingest_seconds", format!("{ingest_secs:.3}")),
+        ("after_bulk_ingest", arm.table_counts()),
+    ]);
+    arm.report_accounting(arm_name, count, "after_bulk_ingest", &sampler);
+    probe_process(arm_name, "after_bulk_ingest");
+    if after == "compact" {
+        let rss_before = sampler.growth();
+        let start = Instant::now();
+        arm.keyspace.major_compact().expect("compact after bulk");
+        report_line(&[
+            ("arm", arm_name.to_owned()),
+            ("keys", count.to_string()),
+            (
+                "compact_after_bulk_seconds",
+                format!("{:.3}", start.elapsed().as_secs_f64()),
+            ),
+            (
+                "rss_growth_peak_before_compact_bytes",
+                rss_before.to_string(),
+            ),
+            ("after_compact", arm.table_counts()),
+        ]);
+        arm.report_accounting(arm_name, count, "after_compact", &sampler);
+    }
+
+    let new_keys = &keys[ingested..];
+    let batches = preload_batches(new_keys.len());
+    let mut insert = Workload::default();
+    arm.preload(new_keys, &batches, &mut insert);
+    report_workload(arm_name, count, "insert", &insert);
+    let mut update_uniform = Workload::default();
+    arm.update(keys, &uniform, &mut update_uniform);
+    report_workload(arm_name, count, "update-uniform", &update_uniform);
+    let mut update_recent = Workload::default();
+    arm.update(keys, &recent, &mut update_recent);
+    report_workload(arm_name, count, "update-recent", &update_recent);
+    report_line(&[
+        ("arm", arm_name.to_owned()),
+        ("keys", count.to_string()),
+        ("after_workloads", arm.table_counts()),
+    ]);
+    arm.report_accounting(arm_name, count, "after_workloads", &sampler);
+    report_rss(arm_name, count, &sampler, Some(budget.total_bytes()));
+    let (_, _) = sampler.stop();
+    let dir = arm.take_dir();
+    remove_dir(&dir);
+}
+
 /// One memtable/block-cache split at the spilled (tenth) budget total. Every
 /// split runs in its own process, as does every other arm.
 fn run_split_sweep(base: &Path, keys: &[u64], memtable_share: u64) {
@@ -1665,6 +1828,7 @@ fn upsert_key_store_costs() {
             "fjall-tenth-manual-journal" => run_fjall_tenth(&base, &keys, true),
             "rebuild-row-by-row" => run_rebuild_row_by_row(&base, &keys),
             "rebuild-bulk" => run_rebuild_bulk(&base, &keys),
+            "bulk-then-workloads" => run_bulk_then_workloads(&base, &keys),
             "sweep-25" => run_split_sweep(&base, &keys, 25),
             "sweep-50" => run_split_sweep(&base, &keys, 50),
             "sweep-75" => run_split_sweep(&base, &keys, 75),
