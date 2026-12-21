@@ -359,6 +359,15 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
         bitmaps: Arc::clone(&registry),
         providers: Default::default(),
     };
+    registries.pk_index.reserve_table(
+        "events",
+        &UpsertConfig {
+            mode: UpsertMode::Full,
+            primary_key_columns: vec!["id".into()],
+            comparison_column: None,
+            max_entries: None,
+        },
+    )?;
     let load = |value: i64| {
         let catalog = Arc::clone(&catalog);
         let sink = Arc::clone(&sink);

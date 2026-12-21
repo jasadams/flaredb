@@ -459,6 +459,18 @@ mod tests {
         write_parquet(&f.folder.join("part-3.parquet"), &[2, 8], "later");
         std::fs::remove_dir_all(f.folder.join("day=1")).unwrap();
         let registries = LoadRegistries::temporary().expect("temporary key store");
+        registries
+            .pk_index
+            .reserve_table(
+                "keyed",
+                &rust_olap::upsert::UpsertConfig {
+                    mode: rust_olap::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                },
+            )
+            .unwrap();
         handle_load(
             &f.catalog,
             &f.data_dir,

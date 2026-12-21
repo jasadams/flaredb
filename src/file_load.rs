@@ -434,6 +434,30 @@ async fn publish_loaded(
     Ok(())
 }
 
+/// The last row of each key in the loaded file (earlier ones are invalid at
+/// birth) and the segment's initial validity.
+fn loaded_winners(
+    manager: &crate::upsert::manager::PartitionUpsertManager,
+    pk_batches: &[RecordBatch],
+) -> Result<(std::collections::HashMap<u64, u32>, roaring::RoaringBitmap)> {
+    let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut initial = roaring::RoaringBitmap::new();
+    let mut doc_id = 0_u32;
+    for batch in pk_batches {
+        for row in 0..batch.num_rows() {
+            let hash = manager.hash_primary_key(batch, row)?;
+            initial.insert(doc_id);
+            if let Some(earlier) = winners.insert(hash, doc_id) {
+                initial.remove(earlier);
+            }
+            doc_id = doc_id
+                .checked_add(1)
+                .context("loaded segment row count exceeds u32::MAX")?;
+        }
+    }
+    Ok((winners, initial))
+}
+
 /// Publish a loaded segment of an upsert table: membership, its initial validity
 /// bitmap and the invalidation of every sealed row a loaded row overwrites are one
 /// catalog+registry critical section, then the primary-key index entries move.
@@ -459,22 +483,7 @@ fn publish_loaded_upsert(
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
         let segment_id = segment.id.clone();
-        // The last row of a key in the file wins; earlier ones are invalid at birth.
-        let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-        let mut initial = roaring::RoaringBitmap::new();
-        let mut doc_id = 0_u32;
-        for batch in pk_batches {
-            for row in 0..batch.num_rows() {
-                let hash = manager.hash_primary_key(batch, row)?;
-                initial.insert(doc_id);
-                if let Some(earlier) = winners.insert(hash, doc_id) {
-                    initial.remove(earlier);
-                }
-                doc_id = doc_id
-                    .checked_add(1)
-                    .context("loaded segment row count exceeds u32::MAX")?;
-            }
-        }
+        let (winners, initial) = loaded_winners(&manager, pk_batches)?;
         // Collect every prior immutable row the loaded rows supersede before
         // anything is published. They are applied in the same catalog+registry
         // critical section as the new segment, so a reader can never observe the
@@ -499,10 +508,7 @@ fn publish_loaded_upsert(
         // index moves; the publication is last, and a failed one puts both back.
         let mut writes = Vec::with_capacity(winners.len());
         let mut undo = Vec::with_capacity(winners.len());
-        let mut hot: Vec<(
-            Arc<crate::ingestion::mutable_segment::MutableSegment>,
-            Vec<u32>,
-        )> = Vec::new();
+        let mut hot: Vec<crate::upsert::manager::HotRows> = Vec::new();
         let mut added = 0_u64;
         for (hash, doc_id) in winners {
             let prior = priors.remove(&hash).flatten();
@@ -529,27 +535,9 @@ fn publish_loaded_upsert(
                 },
             ));
         }
-        let mut applied: Vec<(
-            Arc<crate::ingestion::mutable_segment::MutableSegment>,
-            Vec<u32>,
-        )> = Vec::new();
-        let restore_hot = |applied: &[(
-            Arc<crate::ingestion::mutable_segment::MutableSegment>,
-            Vec<u32>,
-        )]| {
-            applied
-                .iter()
-                .try_for_each(|(segment, rows)| segment.mark_rows_valid(rows))
-        };
-        for (segment, rows) in hot {
-            if let Err(error) = segment.invalidate_rows(&rows) {
-                restore_hot(&applied)?;
-                return Err(error);
-            }
-            applied.push((segment, rows));
-        }
+        let applied = crate::upsert::manager::invalidate_hot_rows(hot)?;
         if let Err(error) = manager.write_stored(writes, added) {
-            restore_hot(&applied)?;
+            crate::upsert::manager::restore_hot_rows(&applied)?;
             return Err(error);
         }
         if let Err(error) = crate::bitmap_registry::publish_segment(
@@ -562,7 +550,7 @@ fn publish_loaded_upsert(
             invalidations,
         ) {
             let restored = manager.restore_stored(undo, added);
-            restore_hot(&applied)?;
+            crate::upsert::manager::restore_hot_rows(&applied)?;
             restored.context("restore the key index after an unpublished load")?;
             return Err(error);
         }

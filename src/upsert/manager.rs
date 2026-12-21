@@ -971,14 +971,7 @@ impl<'a> Admission<'a> {
         }
         // The whole batch's hot invalidations: at most one bitmap copy per
         // touched segment.
-        let mut applied_hot: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
-        for (segment, rows) in hot_invalidations {
-            if let Err(error) = segment.invalidate_rows(&rows) {
-                Self::restore_hot(&applied_hot)?;
-                return Err(error.context("unpublished upsert validity rolled back"));
-            }
-            applied_hot.push((segment, rows));
-        }
+        let applied_hot = invalidate_hot_rows(hot_invalidations)?;
         // The key index moves before the sealed validity is published: the
         // index write is the step that can be put back, the validity
         // generation is not.
@@ -1004,12 +997,34 @@ impl<'a> Admission<'a> {
     }
 
     /// Mark the hot rows a failed batch had invalidated valid again.
-    fn restore_hot(applied_hot: &[(Arc<MutableSegment>, Vec<u32>)]) -> Result<()> {
-        for (segment, rows) in applied_hot {
-            segment.mark_rows_valid(rows)?;
-        }
-        Ok(())
+    fn restore_hot(applied_hot: &[HotRows]) -> Result<()> {
+        restore_hot_rows(applied_hot)
     }
+}
+
+/// The rows of one mutable segment a batch invalidates.
+pub(crate) type HotRows = (Arc<MutableSegment>, Vec<u32>);
+
+/// Invalidate each segment's rows (one bitmap copy per segment). On a failure
+/// the ones already done are made valid again before the error returns.
+pub(crate) fn invalidate_hot_rows(hot: Vec<HotRows>) -> Result<Vec<HotRows>> {
+    let mut applied: Vec<HotRows> = Vec::with_capacity(hot.len());
+    for (segment, rows) in hot {
+        if let Err(error) = segment.invalidate_rows(&rows) {
+            restore_hot_rows(&applied)?;
+            return Err(error.context("unpublished upsert validity rolled back"));
+        }
+        applied.push((segment, rows));
+    }
+    Ok(applied)
+}
+
+/// Mark rows a failed publication had invalidated valid again.
+pub(crate) fn restore_hot_rows(applied: &[HotRows]) -> Result<()> {
+    for (segment, rows) in applied {
+        segment.mark_rows_valid(rows)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
