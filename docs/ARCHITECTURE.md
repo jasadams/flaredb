@@ -391,11 +391,13 @@ primary-key columns, optional comparison column). It is merge-on-write:
   snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range
   sidecar builders' own working memory and the plain-text copy built for them are not part of
   this reservation.
-- **Upsert key store** (`--upsert-key-memory`, default 10% of `--memory-limit`, at least 64 MiB):
+- **Upsert key store** (`--upsert-key-memory`, default 10% of `--memory-limit` or the cache need plus 32 MiB, whichever is larger, at least 64 MiB; about 420 MB on 10 CPUs, 80 MB on 2):
   reserved once from the pool at startup (startup refuses, naming the numbers, if the pool cannot
-  cover it). The cache gets what fjall's largest filter block needs (80% of one of
-  `next_power_of_two(CPUs x 4)` shards must hold a 64 MiB table's filter), capped at half the
-  budget, and the rest is memtables with `max_memtable_size` = the memtable share / 2.4 (a flushed
+  cover it; the default is refused the same way, with no smaller fallback). The cache gets what
+  fjall's largest filter block needs (80% of one of `next_power_of_two(CPUs x 4)` shards must hold
+  a 64 MiB table's filter) when the budget is at least that plus 32 MiB, and the rest is memtables;
+  below that (an explicit flag only) the cache is capped at half the budget.
+  `max_memtable_size` is the memtable share / 2.4 (a flushed
   memtable stays alive until the next rotation and an entry costs 136 B against fjall's 112 B
   count). The budget covers the first upsert table; each further table reserves its own
   2.4 x `max_memtable_size` when it is created or recovered and gives it back on DROP. A budget

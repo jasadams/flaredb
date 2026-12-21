@@ -2006,6 +2006,29 @@ async fn stop_and_ingest_again_resume_at_the_committed_offsets() {
     assert_eq!(watermark.offset(1), Some(8));
 }
 
+/// With no `--upsert-key-memory`, a pool smaller than the default (the cache need
+/// plus 32 MiB) refuses to start, naming the numbers: no smaller fallback.
+#[test]
+fn startup_refuses_a_default_upsert_key_memory_the_pool_cannot_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["--memory-limit", "40M"])
+        .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the server binary");
+    assert!(!output.status.success(), "startup must refuse");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot reserve --upsert-key-memory")
+            && stderr.contains("bytes wanted")
+            && stderr.contains("41943040 bytes"),
+        "{stderr}"
+    );
+}
+
 /// Startup refuses, naming the budget and the pool, when `--upsert-key-memory`
 /// does not fit `--memory-limit`.
 #[test]

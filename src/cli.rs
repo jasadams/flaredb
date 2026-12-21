@@ -67,7 +67,9 @@ pub struct Cli {
     /// (under the data directory) whose memtables and block cache use this much,
     /// reserved once from the shared `--memory-limit` pool at startup; the rest of
     /// the keys stay on local disk. Startup refuses if the pool cannot cover it.
-    /// Default: 10% of `--memory-limit`, at least 64M. Each further upsert table
+    /// Default: 10% of `--memory-limit`, but at least what fjall's block cache needs
+    /// plus 32M for memtables (about 420M on 10 CPUs, 80M on 2), so a smaller pool
+    /// refuses to start unless a lower value is given. Each further upsert table
     /// also reserves its own memtable memory from the pool. Environment:
     /// `FLAREDB_UPSERT_KEY_MEMORY`.
     #[arg(long, env = "FLAREDB_UPSERT_KEY_MEMORY")]

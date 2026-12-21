@@ -1391,7 +1391,7 @@ mod key_store {
     /// superseded. Sealed 1=1, hot 1=2, stop, query, ingest again (the
     /// topic replays the discarded record), query.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "a stop hides a key whose sealed row a discarded hot row superseded; raised to the owner"]
+    #[ignore = "a stop hides a key whose sealed row a discarded hot row superseded; FLA-256"]
     async fn stop_then_ingest_again_after_a_hot_row_superseded_a_sealed_one() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("data");

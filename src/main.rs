@@ -131,7 +131,10 @@ async fn main() -> Result<()> {
     let upsert_key_bytes = match cli.upsert_key_memory.as_deref() {
         Some(value) => parse_memory_size(value)
             .with_context(|| format!("invalid --upsert-key-memory value: '{value}'"))?,
-        None => rust_olap::upsert::key_store::default_budget_bytes(memory_limit_bytes),
+        None => rust_olap::upsert::key_store::default_budget_bytes(
+            memory_limit_bytes,
+            rust_olap::upsert::key_store::available_cpus(),
+        ),
     };
     // The store directory is deleted and rebuilt from Iceberg at every start.
     let upsert_key_store = rust_olap::upsert::key_store::UpsertKeyStore::open(

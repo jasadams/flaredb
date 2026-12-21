@@ -61,11 +61,35 @@ const SHARDS_PER_CPU: usize = 4;
 const MEMTABLE_HEAP_NUMERATOR: u64 = 12;
 const MEMTABLE_HEAP_DENOMINATOR: u64 = 5;
 
-/// The default `--upsert-key-memory`: 10% of the memory limit, at least 64 MiB.
-/// `memory_limit` is zero when the process has no limit.
+/// Room for memtables the default budget leaves above the cache need.
+pub const DEFAULT_MEMTABLE_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
+
+/// CPUs this process sees (fjall's cache shard count follows it).
 #[must_use]
-pub fn default_budget_bytes(memory_limit: usize) -> usize {
-    (memory_limit / DEFAULT_BUDGET_DIVISOR).max(MIN_BUDGET_BYTES)
+pub fn available_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// What fjall's block cache needs to keep the largest filter block for `cpus`
+/// CPUs: 80% of one of `next_power_of_two(CPUs x 4)` shards must hold it.
+#[must_use]
+pub fn cache_need_bytes(cpus: usize) -> usize {
+    let shards = (cpus.max(1) * SHARDS_PER_CPU).next_power_of_two();
+    let keys_in_table = TABLE_TARGET_BYTES * 1000 / TABLE_MILLIBYTES_PER_KEY;
+    let filter_bytes = keys_in_table * FILTER_BITS_PER_KEY / 8;
+    let shard_bytes = filter_bytes * SHARD_FOR_BLOCK_NUMERATOR / SHARD_FOR_BLOCK_DENOMINATOR;
+    usize::try_from(shard_bytes * shards as u64).unwrap_or(usize::MAX)
+}
+
+/// The default `--upsert-key-memory`: 10% of the memory limit, but at least the
+/// cache need plus 32 MiB of memtables (and 64 MiB). `memory_limit` is zero when
+/// the process has no limit. A default the pool cannot cover is refused at
+/// startup like an explicit value; there is no smaller fallback.
+#[must_use]
+pub fn default_budget_bytes(memory_limit: usize, cpus: usize) -> usize {
+    (memory_limit / DEFAULT_BUDGET_DIVISOR)
+        .max(cache_need_bytes(cpus).saturating_add(DEFAULT_MEMTABLE_HEADROOM_BYTES))
+        .max(MIN_BUDGET_BYTES)
 }
 
 /// How the one reservation is divided between fjall's block cache and its
@@ -89,16 +113,18 @@ pub struct UpsertKeyBudget {
 impl UpsertKeyBudget {
     /// Split `total` bytes for a machine with `cpus` CPUs.
     ///
-    /// The cache gets what the largest filter block needs (80% of one shard must
-    /// hold it), capped at half the budget; the rest is memtables.
+    /// When the budget is at least the cache need plus 32 MiB the cache gets its
+    /// full need and memtables get the rest. Below that (an explicit flag only)
+    /// the cache is capped at half the budget.
     #[must_use]
     pub fn new(total: usize, cpus: usize) -> Self {
         let shards = (cpus.max(1) * SHARDS_PER_CPU).next_power_of_two();
-        let keys_in_table = TABLE_TARGET_BYTES * 1000 / TABLE_MILLIBYTES_PER_KEY;
-        let filter_bytes = keys_in_table * FILTER_BITS_PER_KEY / 8;
-        let shard_bytes = filter_bytes * SHARD_FOR_BLOCK_NUMERATOR / SHARD_FOR_BLOCK_DENOMINATOR;
-        let cache_need = usize::try_from(shard_bytes * shards as u64).unwrap_or(usize::MAX);
-        let cache = cache_need.min(total / 2);
+        let cache_need = cache_need_bytes(cpus);
+        let cache = if total >= cache_need.saturating_add(DEFAULT_MEMTABLE_HEADROOM_BYTES) {
+            cache_need
+        } else {
+            cache_need.min(total / 2)
+        };
         let memtable = total - cache;
         let max_memtable_size =
             memtable as u64 * MEMTABLE_HEAP_DENOMINATOR / MEMTABLE_HEAP_NUMERATOR;
@@ -187,8 +213,7 @@ impl UpsertKeyStore {
         if total_bytes == 0 {
             bail!("--upsert-key-memory must be greater than zero");
         }
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let budget = UpsertKeyBudget::new(total_bytes, cpus);
+        let budget = UpsertKeyBudget::new(total_bytes, available_cpus());
         let reservation = MemoryConsumer::new("upsert-key-store").register(pool);
         reservation.try_grow(total_bytes).map_err(|_| {
             anyhow!(
@@ -598,6 +623,19 @@ mod tests {
         assert_eq!(budget.cache + budget.memtable, budget.total);
         assert!(!budget.below_cache_need());
 
+        // The default at 10 CPUs: the full need and 32 MiB of memtables.
+        let default = UpsertKeyBudget::new(default_budget_bytes(0, 10), 10);
+        assert_eq!(default.cache, default.cache_need);
+        assert_eq!(default.memtable, DEFAULT_MEMTABLE_HEADROOM_BYTES);
+        assert!((415_000_000..425_000_000).contains(&default.total));
+        assert_eq!(default.max_memtable_size, default.memtable as u64 * 5 / 12);
+
+        // Just under need + 32 MiB (explicit flag): half and half.
+        let under =
+            UpsertKeyBudget::new(budget.cache_need + DEFAULT_MEMTABLE_HEADROOM_BYTES - 1, 10);
+        assert_eq!(under.cache, under.total / 2);
+        assert!(under.below_cache_need());
+
         // 64 MiB cannot hold it: the cache is capped at half the budget.
         let small = UpsertKeyBudget::new(MIN_BUDGET_BYTES, 10);
         assert_eq!(small.cache, MIN_BUDGET_BYTES / 2);
@@ -608,6 +646,10 @@ mod tests {
         let two = UpsertKeyBudget::new(1 << 30, 2);
         assert_eq!(two.shards, 8);
         assert!(two.cache_need < budget.cache_need / 7);
+        let two_default = UpsertKeyBudget::new(default_budget_bytes(0, 2), 2);
+        assert!((75_000_000..90_000_000).contains(&two_default.total));
+        assert_eq!(two_default.cache, two_default.cache_need);
+        assert_eq!(two_default.memtable, DEFAULT_MEMTABLE_HEADROOM_BYTES);
     }
 
     /// The first table is covered by the budget; the next one reserves its own
@@ -646,9 +688,28 @@ mod tests {
     }
 
     #[test]
-    fn default_budget_is_ten_percent_with_a_minimum() {
-        assert_eq!(default_budget_bytes(0), MIN_BUDGET_BYTES);
-        assert_eq!(default_budget_bytes(100 << 20), MIN_BUDGET_BYTES);
-        assert_eq!(default_budget_bytes(10 << 30), 1 << 30);
+    fn default_budget_is_ten_percent_or_the_cache_need_plus_headroom() {
+        let floor = cache_need_bytes(10) + DEFAULT_MEMTABLE_HEADROOM_BYTES;
+        assert_eq!(default_budget_bytes(0, 10), floor);
+        assert_eq!(default_budget_bytes(100 << 20, 10), floor);
+        assert_eq!(default_budget_bytes(10 << 30, 10), 1 << 30);
+        assert_eq!(default_budget_bytes(0, 1), MIN_BUDGET_BYTES);
+    }
+
+    /// The default is refused, naming the numbers, when the pool cannot cover it.
+    #[test]
+    fn a_default_the_pool_cannot_cover_is_refused() {
+        let default = default_budget_bytes(200 << 20, 10);
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(200 << 20),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let error = UpsertKeyStore::open(&dir.path().join("keys"), default, &pool)
+            .expect_err("the default exceeds a 200 MiB pool");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&default.to_string()) && message.contains("--memory-limit"),
+            "{message}"
+        );
     }
 }
