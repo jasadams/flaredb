@@ -392,6 +392,26 @@ fn probe_process(arm: &str, checkpoint: &str) {
         }
     };
     if cfg!(target_os = "linux") {
+        // glibc `malloc_info` (arena count, free bytes per arena), written by calling it inside
+        // this process through gdb, because a Rust test cannot call it without `unsafe`.
+        let xml = format!("/tmp/fla250-malloc-info-{pid}.xml");
+        let call = |expr: String| ["-ex".to_owned(), expr];
+        let mut args = vec!["-batch".to_owned(), "-p".to_owned(), pid.clone()];
+        args.extend(call(format!("set $f = (void*)fopen(\"{xml}\", \"w\")")));
+        args.extend(call("call (int)malloc_info(0, $f)".to_owned()));
+        args.extend(call("call (int)fclose($f)".to_owned()));
+        match std::process::Command::new("gdb").args(&args).output() {
+            Ok(out) if out.status.success() => {
+                let text = std::fs::read_to_string(&xml).unwrap_or_default();
+                dump("malloc_info", text, 400);
+                let _ = std::fs::remove_file(&xml);
+            }
+            Ok(out) => println!(
+                "probe tool=malloc_info gdb failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(error) => println!("probe tool=malloc_info gdb not runnable: {error}"),
+        }
         for file in ["/proc/self/smaps_rollup", "/proc/self/status"] {
             if let Ok(text) = std::fs::read_to_string(file) {
                 let keep: String = text
@@ -796,7 +816,10 @@ fn rustc_version() -> String {
 // ─── Directories ──────────────────────────────────────────────────────
 
 fn spike_base() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/fla250-spike")
+    std::env::var("FLA250_BASE").map_or_else(
+        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/fla250-spike"),
+        PathBuf::from,
+    )
 }
 
 fn fresh_dir(base: &Path, name: &str) -> PathBuf {
