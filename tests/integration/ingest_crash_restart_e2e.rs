@@ -1320,6 +1320,50 @@ mod key_store {
         assert_eq!(rig.rows().await, expected(&[(7, 3)]));
     }
 
+    /// A publication that is replayed (the segment is already in the catalog) still
+    /// leaves the row another partition invalidated since the capture invalid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replayed_publication_keeps_the_lost_row_invalid() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+        rig.append_to(0, &[7, 8], &[1, 1], 0);
+        let source = rig.segment_of(0);
+        let (meta, _) = rig.commit_partition(0).await;
+        rig.append_to(1, &[7], &[2], 0);
+        rig.publish_partition(0, meta.clone()).await;
+        assert_eq!(rig.rows().await, expected(&[(7, 2), (8, 1)]));
+
+        // The same publication again, as a retry after a later step failed.
+        let table_uuid = rig
+            .catalog
+            .read()
+            .unwrap()
+            .get_table(TABLE)
+            .unwrap()
+            .table_uuid()
+            .to_owned();
+        let publication = SealedPublication {
+            provider: &rig.provider,
+            catalog: &rig.catalog,
+            bitmaps: &rig.bitmaps,
+            manager: rig.manager.as_deref(),
+            segment: &source,
+            table_name: TABLE,
+            table_uuid: &table_uuid,
+        };
+        let keys = publication
+            .read_sealed_keys(&rig.sink, &meta)
+            .await
+            .expect("read sealed keys");
+        publication
+            .publish(meta, keys.as_deref())
+            .expect("the replayed publication");
+        assert_eq!(rig.rows().await, expected(&[(7, 2), (8, 1)]));
+        rig.append_to(1, &[7], &[3], 1);
+        assert_eq!(rig.rows().await, expected(&[(7, 3), (8, 1)]));
+    }
+
     /// The exact key count survives `max_entries` eviction and a seal: mutable
     /// entries are never evicted, so every key a seal re-points was counted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1387,8 +1431,8 @@ mod key_store {
         assert_eq!(manager.len(), 3, "the count follows the scan");
     }
 
-    /// FLA-251 audit: what a stop does to a key whose sealed row a discarded hot
-    /// row had superseded. Sealed 1=1, hot 1=2, stop, query, ingest again (the
+    /// What a stop does to a key whose sealed row a discarded hot row had
+    /// superseded. Sealed 1=1, hot 1=2, stop, query, ingest again (the
     /// topic replays the discarded record), query.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_then_ingest_again_after_a_hot_row_superseded_a_sealed_one() {
@@ -1398,7 +1442,7 @@ mod key_store {
         rig.append(&[1, 2], &[1, 2], 0);
         assert_eq!(rig.seal().await, 0);
         rig.append(&[1], &[10], 1);
-        eprintln!("FLA251 before stop: {:?}", rig.rows().await);
+        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
         // .stop: the unsealed rows are discarded.
         let discarded = rig.segment();
         rig.provider.clear_mutable(TABLE).unwrap();
@@ -1409,8 +1453,9 @@ mod key_store {
             .unwrap()
             .discard_mutables(std::slice::from_ref(&discarded))
             .unwrap();
-        let after_stop = rig.rows().await;
-        eprintln!("FLA251 after stop: {after_stop:?}");
+        // Known (the same on the base commit): the sealed row the discarded hot row
+        // superseded stays invalid, so key 1 is absent until the topic replays it.
+        assert_eq!(rig.rows().await, expected(&[(2, 2)]));
         // .ingest again: a new live segment resumes after the committed offset
         // and the topic replays the discarded record.
         let successor = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 1));
@@ -1418,9 +1463,7 @@ mod key_store {
         *rig.slot(0).lock().unwrap() = successor;
         rig.provider.publish_current(TABLE).unwrap();
         rig.append(&[1], &[10], 1);
-        let after_replay = rig.rows().await;
-        eprintln!("FLA251 after replay: {after_replay:?}");
-        assert_eq!(after_replay, expected(&[(1, 10), (2, 2)]));
+        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
     }
 
     /// A refused DROP rebuilds a table that is still registered: the old

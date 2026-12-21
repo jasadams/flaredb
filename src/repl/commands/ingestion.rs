@@ -265,12 +265,14 @@ pub async fn handle_stop(
     // The unsealed rows a stop discards (read once the tasks have ended, so a
     // successor or a partition added meanwhile is in the list): the key index
     // forgets their segments.
-    let discarded: Vec<Arc<MutableSegment>> = match active.mutable_segments.read() {
-        Ok(list) => list.clone(),
-        Err(error) => {
-            active.source.release_memory();
-            bail!("mutable segment list of '{table_name}' poisoned: {error}");
-        }
+    let (discarded, list_error) = match active.mutable_segments.read() {
+        Ok(list) => (list.clone(), None),
+        Err(error) => (
+            Vec::new(),
+            Some(anyhow::anyhow!(
+                "the mutable segment list of '{table_name}' is poisoned: {error}"
+            )),
+        ),
     };
 
     if let Err(stop_error) = stopped {
@@ -282,7 +284,8 @@ pub async fn handle_stop(
         // would release anyway, and the error names both failures. The table
         // can be ingested again.
         let cleared = clear_stopped_table(table_name, repl_state)
-            .and_then(|()| forget_discarded(table_name, repl_state, &discarded));
+            .and_then(|()| forget_discarded(table_name, repl_state, &discarded))
+            .and_then(|()| list_error.map_or(Ok(()), Err));
         active.source.release_memory();
         return Err(match cleared {
             Ok(()) => stop_error,
@@ -311,7 +314,9 @@ pub async fn handle_stop(
     {
         provider.clear_mutable(table_name)?;
     }
-    forget_discarded(table_name, repl_state, &discarded)?;
+    // The key index's cleanup comes last of the in-memory steps and does not stop
+    // the stop: a failure is reported after the table is marked stopped.
+    let forgotten = forget_discarded(table_name, repl_state, &discarded);
 
     repl_state
         .iceberg_sink
@@ -332,7 +337,12 @@ pub async fn handle_stop(
 
     println!("Ingestion stopped for '{table_name}'");
 
-    Ok(())
+    match list_error {
+        Some(error) => {
+            Err(error.context("the table is stopped, but its key index was not cleaned"))
+        }
+        None => forgotten.context("the table is stopped, but its key index was not cleaned"),
+    }
 }
 
 /// Tell an upsert table's key index that its unsealed mutable segments are gone:
