@@ -1273,6 +1273,9 @@ impl Stream for NestedLoopJoinStream {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         loop {
+            // FlareDB FLA-258: every step spends tokio's cooperative budget
+            // (apache/datafusion#28543), or a consumer never regains control.
+            std::task::ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
             match self.state {
                 // # NLJState transitions
                 // --> FetchingRight

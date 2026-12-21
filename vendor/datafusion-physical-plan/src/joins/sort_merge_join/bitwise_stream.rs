@@ -477,6 +477,8 @@ impl BitwiseSortMergeJoinStream {
     /// Fetch the next outer batch. Returns true if a batch was loaded.
     async fn next_outer_batch(&mut self) -> Result<bool> {
         loop {
+            // FlareDB FLA-258: spend tokio's cooperative budget (apache/datafusion#19358).
+            tokio::task::coop::consume_budget().await;
             // The child's execution time is its own, not join_time.
             self.stop_join_time();
             let item = self.outer.next().await;
@@ -513,6 +515,8 @@ impl BitwiseSortMergeJoinStream {
     /// Fetch the next inner batch. Returns true if a batch was loaded.
     async fn next_inner_batch(&mut self) -> Result<bool> {
         loop {
+            // FlareDB FLA-258: spend tokio's cooperative budget (apache/datafusion#19358).
+            tokio::task::coop::consume_budget().await;
             // The child's execution time is its own, not join_time.
             self.stop_join_time();
             let item = self.inner.next().await;
@@ -774,7 +778,8 @@ impl BitwiseSortMergeJoinStream {
                             outer_group_start,
                             outer_group_len,
                             matched_count,
-                        )?;
+                        )
+                        .await?;
                     }
                     Some(Err(e)) => return Err(e),
                     None => {
@@ -802,7 +807,8 @@ impl BitwiseSortMergeJoinStream {
                     outer_group_start,
                     outer_group_len,
                     matched_count,
-                )?;
+                )
+                .await?;
                 if matched_count == outer_group_len {
                     break 'outer;
                 }
@@ -1107,7 +1113,7 @@ impl BitwiseSortMergeJoinStream {
 /// OR-ing results into the matched bitset. Returns the updated matched count.
 /// Extracted as a free function so Rust can split borrows on the stream struct.
 #[expect(clippy::too_many_arguments)]
-fn eval_filter_for_inner_slice(
+async fn eval_filter_for_inner_slice(
     outer_is_left: bool,
     filter: &JoinFilter,
     outer_slice: &RecordBatch,
@@ -1127,6 +1133,8 @@ fn eval_filter_for_inner_slice(
         if matched_count == outer_group_len {
             break;
         }
+        // FlareDB FLA-258: spend tokio's cooperative budget (apache/datafusion#19358).
+        tokio::task::coop::consume_budget().await;
 
         let filter_result = evaluate_filter_for_inner_row(
             outer_is_left,

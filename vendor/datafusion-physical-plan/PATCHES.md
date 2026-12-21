@@ -1,0 +1,24 @@
+# FlareDB patches to datafusion-physical-plan
+
+Upstream: the crates.io release `datafusion-physical-plan` 55.1.0, without
+`benches/` (and their `[[bench]]` sections), `Cargo.lock` and `Cargo.toml.orig`.
+
+## Joins spend tokio's cooperative budget (FLA-258)
+
+Upstream issues: apache/datafusion#28543 and #19358.
+
+A join could run for the whole query without returning `Pending`, so a query
+timeout could not cancel it and, with every worker held, nothing else on the
+runtime (the timer, `/health`, other queries) could run.
+
+Changed files, budget calls only (`eval_filter_for_inner_slice` became `async`
+to hold one):
+
+- `src/joins/hash_join/stream.rs`
+- `src/joins/cross_join.rs`
+- `src/joins/nested_loop_join.rs`
+- `src/joins/sort_merge_join/materializing_stream.rs`
+- `src/joins/sort_merge_join/bitwise_stream.rs`
+
+Remove this directory and the `[patch.crates-io]` entry when upstream releases a
+fix. `tests/integration/join_cancel_e2e.rs` shows whether a release has it.

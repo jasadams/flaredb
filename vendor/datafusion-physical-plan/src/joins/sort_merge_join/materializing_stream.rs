@@ -1030,6 +1030,8 @@ impl MaterializingSortMergeJoinStream {
     /// the streamed input has no more rows.
     async fn load_next_streamed_batch(&mut self) -> Result<()> {
         loop {
+            // FlareDB FLA-258: spend tokio's cooperative budget (apache/datafusion#19358).
+            tokio::task::coop::consume_budget().await;
             // Loading a new streamed batch freezes the current one, which
             // materializes buffered columns — restore any spilled buffered
             // batches it needs first.
@@ -1224,6 +1226,8 @@ impl MaterializingSortMergeJoinStream {
     /// first row. Returns false when the buffered input is exhausted.
     async fn load_next_buffered_batch(&mut self) -> Result<bool> {
         loop {
+            // FlareDB FLA-258: spend tokio's cooperative budget (apache/datafusion#19358).
+            tokio::task::coop::consume_budget().await;
             // The child's execution time is its own, not join_time.
             self.stop_join_time();
             let item = self.buffered.next().await.transpose();
@@ -1332,6 +1336,8 @@ impl MaterializingSortMergeJoinStream {
         &mut self,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<()> {
+        // FlareDB FLA-258: spend tokio's cooperative budget (apache/datafusion#19358).
+        tokio::task::coop::consume_budget().await;
         self.restore_spilled_batches_for_freeze().await?;
         self.freeze_all()?;
 

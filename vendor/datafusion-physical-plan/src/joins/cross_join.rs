@@ -681,6 +681,9 @@ impl<T: BatchTransformer> CrossJoinStream<T> {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Result<RecordBatch>>> {
         loop {
+            // FlareDB FLA-258: every step spends tokio's cooperative budget
+            // (apache/datafusion#28543), or a consumer never regains control.
+            ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
             return match self.state {
                 CrossJoinStreamState::WaitBuildSide => {
                     handle_state!(ready!(self.collect_build_side(cx)))
