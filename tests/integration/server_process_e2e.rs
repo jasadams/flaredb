@@ -243,6 +243,13 @@ impl Server {
             } else {
                 ["--memory-limit", "2G"].as_slice()
             })
+            // The ingestion pool arithmetic below is exact; the upsert key store's
+            // reservation is small unless a test is about it.
+            .args(if extra.contains(&"--upsert-key-memory") {
+                [].as_slice()
+            } else {
+                ["--upsert-key-memory", "256K"].as_slice()
+            })
             .args(extra)
             .env_remove("FLAREDB_MAX_SEGMENT_BYTES")
             .env_remove("FLAREDB_MAX_ROWS_PER_SEGMENT")
@@ -346,6 +353,13 @@ impl Server {
                 [].as_slice()
             } else {
                 ["--memory-limit", "2G"].as_slice()
+            })
+            // The ingestion pool arithmetic below is exact; the upsert key store's
+            // reservation is small unless a test is about it.
+            .args(if extra.contains(&"--upsert-key-memory") {
+                [].as_slice()
+            } else {
+                ["--upsert-key-memory", "256K"].as_slice()
             })
             .args(extra)
             .env_remove("FLAREDB_MAX_SEGMENT_BYTES")
@@ -1990,4 +2004,26 @@ async fn stop_and_ingest_again_resume_at_the_committed_offsets() {
     let watermark = sink.committed_watermark("events").await.unwrap().unwrap();
     assert_eq!(watermark.offset(0), Some(26));
     assert_eq!(watermark.offset(1), Some(8));
+}
+
+/// Startup refuses, naming the budget and the pool, when `--upsert-key-memory`
+/// does not fit `--memory-limit`.
+#[test]
+fn startup_refuses_an_upsert_key_memory_the_pool_cannot_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["--memory-limit", "200M", "--upsert-key-memory", "300M"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the server binary");
+    assert!(!output.status.success(), "startup must refuse");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot reserve --upsert-key-memory")
+            && stderr.contains("314572800 bytes wanted")
+            && stderr.contains("209715200 bytes"),
+        "{stderr}"
+    );
 }
