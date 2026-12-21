@@ -1274,7 +1274,15 @@ fn preload_batches(count: usize) -> Vec<usize> {
 /// Update targets for the arms that update. Generated before the RSS sampler
 /// starts so the harness's own vectors are not attributed to the store.
 fn pregenerated_targets(count: usize) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
-    let rows_per_batch = batch_rows(count);
+    // `FLA250_UPDATE_BATCH_ROWS` shortens the update phases for profiling (default: the
+    // preload batch size); a per-row median needs far fewer rows than the full phase.
+    let rows_per_batch = std::env::var("FLA250_UPDATE_BATCH_ROWS").map_or_else(
+        |_| batch_rows(count),
+        |text| {
+            text.parse()
+                .expect("FLA250_UPDATE_BATCH_ROWS must be a row count")
+        },
+    );
     let mut rng = StdRng::seed_from_u64(0xF1A_250);
     let (uniform, _, _) = update_targets(count, rows_per_batch, false, &mut rng);
     let (recent, recent_rows, uniform_rows) = update_targets(count, rows_per_batch, true, &mut rng);

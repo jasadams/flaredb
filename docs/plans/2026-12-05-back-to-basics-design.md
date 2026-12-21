@@ -1558,26 +1558,78 @@ These are flagged, not resolved here.
    shards, `cores × 4` rounded up to a power of two (`quick_cache/src/options.rs:128`,
    `sync.rs:143`) — 64 shards on a 10-core machine, so a 168 MB cache is 64 shards of
    ~2.6 MB — and an item is admitted only if its weight is at most the shard's hot
-   allocation, 97% of the shard (`quick_cache/src/shard.rs:341,1019,1083`;
-   `options.rs:1`; not the "about 80%" in the Koral note, which I could not find).
+   allocation, which lsm-tree sets to 80% (`lsm-tree/src/cache.rs:85`, `.hot_allocation(0.8)`,
+   overriding quick_cache's 97% default at `quick_cache/src/options.rs:1`; the check is at
+   `quick_cache/src/shard.rs:341,1019,1083`). So a block heavier than 80% of one shard
+   (168 MB cache: 2.1 MB of a 2.6 MB shard; 16.8 MB cache: 210 KB of a 262 KB shard) is never
+   cached.
 
-   **Cause of each slowdown measured.** All three are CPU-bound, not waiting:
-   process CPU per row equals wall time per row (fixed small budget 226 vs 223 us; unpinned
-   79.2 vs 80.2 us; bulk-ingested unpinned insert 18.1 vs 18.1 us). That is not the
-   serial first-touch block loading with an idle CPU that Koral measured on a 6 GB store.
-   - *Fixed small budget (3.5 B/key):* 12–22× slower than the same fjall at 34 B/key. The
-     pinning experiment shows the mechanism available to it: when index and filter blocks are
-     not pinned they are read through the block cache on every lookup, and a 16.7 MB cache
-     (shards of ~260 KB on 64 shards) cannot keep them. That the small-budget store is slow
-     *for this reason* was not measured (no cache hit-rate counter was enabled); it is the
-     consistent explanation, not a proven one.
-   - *Unpinned blocks:* proven by the toggle: same budget, same cache, the only change is
-     pinning, and every operation is 4–23× slower (CPU = wall). Why the read-through-cache
-     path costs ~100 us per lookup (block size, copy, decompression) was not profiled.
-   - *Row-by-row rebuild versus bulk ingest (492 s vs 17.8 s at 100M):* bulk ingest writes
+   **Cause of each slowdown measured (perf, strace and heaptrack on Linux, 2026-12-21).**
+   Profiled at 1M keys on Linux in Docker (linux/arm64, `rust:1.98.0-trixie`, 10 CPUs, load
+   1–4) with a build that keeps symbols (`strip = true` in `[profile.release]` otherwise
+   leaves perf with bare addresses), update phase shortened to 50k rows with
+   `FLA250_UPDATE_BATCH_ROWS`:
+   - **Small budget (34.6 MB at 1M keys, 215–260 us per update-uniform row, CPU = wall).**
+     `perf record` of the update phase: **84.7% of samples in
+     `xxhash_rust::xxh3::hash_long_internal_loop`** (NEON loop), 9.8% in the kernel's
+     `__arch_copy_to_user` under `pread64`, under 1% in everything else (skiplist, quick_cache,
+     malloc). The call graph (dwarf unwinding) is `FjallArm::update` → `Tree::get` →
+     `Table::get` → `util::load_block` → `Block::from_file` → `xxh3_128_long_impl` (the
+     block checksum), i.e. each lookup reads a block from the table file and checksums all of
+     it. `strace -e pread64` over 4 s counted 13,709 reads, of which 7,439 were
+     **994,835 bytes** each (a ~1 MB block, the full-table filter block read in
+     `Table::get`, `lsm-tree/src/table/mod.rs:245-273`) and the rest 4.7 KB data blocks:
+     roughly one 1 MB block read and checksummed per lookup because it is not retained in the
+     block cache. The 1 MB read plus its xxh3 checksum is the ~215 us.
+   - **Unpinned blocks (4–23× slower):** same code path: a block that is not pinned is
+     read through `load_block` (`table/mod.rs:259-273`); with the cache unable to retain it
+     the read and checksum repeat on every lookup, as above.
+   - **At 10M keys on the 337 MB budget the same thing happens under `MALLOC_ARENA_MAX=2`:**
+     `strace` over 6 s of the update phase shows 26,081 `pread64` calls, 3,612 of them of
+     **1,532,790 bytes** (the 10M-key filter block), against 45 reads in total with default
+     arenas, where the update phase ran at 10.7 us/row rather than 107 us. So the 10–17×
+     arena-cap slowdown is the same cost (a 1.5 MB filter block re-read and checksummed on
+     lookup), appearing when the block is not retained in the cache.
+   - **Why the block is or is not retained is not explained.** It is not simply the cache
+     size: 1M keys with a 120, 160, 200 or 337 MB budget (all above the 34.6 MB that is
+     slow) ran at 4.1–6.8 us with default arenas and with `MALLOC_ARENA_MAX=2` and showed 0–20
+     reads in 3 s, so at 1M the arena cap does *not* reproduce the slowdown (two runs each at
+     337 MB, one at the others). lsm-tree builds its cache with `.hot_allocation(0.8)`
+     (`lsm-tree/src/cache.rs:85`), so a shard refuses blocks over 80% of its capacity
+     (`quick_cache/src/shard.rs:341,1019,1083`); with 64 shards a 16.8 MB cache cannot hold a
+     ~1 MB block, but the same arithmetic says a 60 MB cache should not either, and it did, so
+     the admission arithmetic is incomplete and is not offered as the cause. Whether
+     retention of the 1.5 MB block at 10M depends on which shard it hashes to and what else
+     lives there, on the order in which tables were created, or on something the arena cap
+     changes, was not determined. The arena-cap slowdown was seen in three of three Linux runs
+     at 10M and in none of four default-arena runs, but only at that size.
+   - **Linux versus macOS at 1M (215 us versus 48.6 us on the same small-budget arm).** Both
+     machines have 10 CPUs and so 64 cache shards. macOS was not profiled (the macOS binary
+     is stripped and was not rebuilt); the Linux profile shows the time is in the xxh3
+     checksum of a ~1 MB block (about 5 GB/s), so the likely difference is the speed of that
+     read and checksum in the Docker VM versus on the host; that was not measured.
+   - **Row-by-row rebuild versus bulk ingest (492 s vs 17.8 s at 100M):** bulk ingest writes
      table files directly (`lsm-tree/src/tree/ingest.rs`) and skips the per-row lookup, the
      journal, the memtable and the flush and compaction of memtable data that the row path
      does. How the 28× divides among those was not profiled.
+   None of the update-phase profiles show allocator time: `_int_malloc`, `malloc` and
+   `_int_free` together are about 0.2% of samples at 1M, so malloc consolidation and bin
+   walking are not the cause of the 10M arena-cap slowdown, which is the cache-retention cost
+   above.
+
+   **Live memory fjall does not account for (heaptrack on the 1M, 34.6 MB-budget arm, default
+   arenas).** Peak live heap 69.8 MB (RSS 117.6 MB with heaptrack). Grouped by allocation
+   stack at that peak: harness vectors 8.8 MB (the 1M key hashes 8.0 MB, update targets
+   0.8 MB); 12.3 MB in 5,057 blocks read from table files (`Block::from_file` →
+   `read_exact`: cache entries and in-flight loads of the ~1 MB filter block) out of
+   18.0 MB of `ByteView` buffer allocations; memtable entries 9.8 MB (`Memtable::insert`'s key
+   and value `Slice`s, 1,000,000 calls, from `Keyspace::insert`) plus 8.8 MB of skiplist nodes
+   (`crossbeam_skiplist insert_internal`, 100,000 live nodes at the peak); and **19.5 MB
+   (1,094,330 calls, 28% of the peak) in allocations whose stack heaptrack could not unwind
+   (leaf frame `0x0`)** and 4.8 MB more `ByteView::new` allocations not split further. That
+   is the first stack-level breakdown, at 1M keys and the small budget, with an unnamed
+   28%; it was not repeated at 10M or on the 337 MB budget, so it does not yet explain the
+   ~287 MB measured there.
 
    **Memtable versus block-cache split (observation).** At the 337 MB total, 10M keys: 25%
    memtable 4.16 us insert / 7.88 us update-uniform; 50% (the 10% arm) 4.55 / 19.0 us; 75%
