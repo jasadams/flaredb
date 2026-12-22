@@ -1530,7 +1530,7 @@ mod key_store {
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
         rig.append(&[1, 2, 3], &[1, 2, 3], 0);
         rig.pk
-            .reserve_table("second", &upsert_config())
+            .create_table_index("second", &upsert_config())
             .expect("second table");
         assert_eq!(store.keyspace_count(), 2);
         rig.pk.release_table("second").unwrap();
