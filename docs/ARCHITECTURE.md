@@ -430,6 +430,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
     but no write is stalled at this limit. fjall holds a writer only after its batch is applied,
     and only for the table it wrote: while that table has 4 sealed memtables, or (slowing at 20)
     30 level-0 runs. Until the flush workers catch up, memtables can exceed their share.
+  - The charge is measured at each write, table creation, drop and bulk load. Pinned blocks
+    from a flush that finishes after the last write are charged at the next one.
   - The startup rebuild reserves 16 B per committed row from the pool while it runs, and startup
     refuses, naming the numbers, if the pool cannot cover it.
   Validity bitmaps are counted in the pool by one consumer that grows as bitmaps are registered

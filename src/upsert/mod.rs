@@ -173,9 +173,8 @@ impl PkIndex {
         Ok(())
     }
 
-    /// Remove a table's manager and delete its keyspace, returning its
-    /// memtable memory to the pool. Nothing is registered under the name
-    /// afterwards.
+    /// Remove a table's manager and delete its keyspace. Nothing is registered
+    /// under the name afterwards.
     ///
     /// # Errors
     /// A lock is poisoned or the keyspace cannot be deleted.
@@ -218,7 +217,7 @@ impl PkIndex {
     ///
     /// # Errors
     /// The registry lock is poisoned or the table's keyspace cannot be created.
-    pub fn reserve_table(
+    pub fn create_table_index(
         &self,
         table_name: &str,
         upsert: &UpsertConfig,

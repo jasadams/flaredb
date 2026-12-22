@@ -76,7 +76,7 @@ pub struct PartitionUpsertManager {
 
 impl Drop for PartitionUpsertManager {
     /// A manager that goes away without a DROP (a failed rebuild, a refused
-    /// start) gives its keyspace and its memtable reservation back.
+    /// start) deletes its keyspace.
     fn drop(&mut self) {
         if let Err(error) = self.retire() {
             tracing::warn!("upsert key index cleanup failed: {error:#}");

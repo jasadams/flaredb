@@ -182,9 +182,9 @@ pub async fn handle_create(
     // An upsert table's key index (its keyspace) is created first, so a store
     // that cannot create it refuses the table before anything else is created; a
     // failed create removes it.
-    let reserved = match upsert_config.as_ref() {
+    let added = match upsert_config.as_ref() {
         Some(upsert) if pk_index.get(&table_name)?.is_none() => {
-            pk_index.reserve_table(&table_name, upsert)?;
+            pk_index.create_table_index(&table_name, upsert)?;
             true
         }
         _ => false,
@@ -201,7 +201,7 @@ pub async fn handle_create(
         )
         .await;
     if let Err(error) = created {
-        if reserved {
+        if added {
             pk_index.release_table(&table_name)?;
         }
         return Err(error);
@@ -407,7 +407,7 @@ mod drop_tests {
             max_entries: None,
         };
         let registries = rust_olap::file_load::LoadRegistries::temporary()?;
-        registries.pk_index.reserve_table("u", &upsert)?;
+        registries.pk_index.create_table_index("u", &upsert)?;
         sink.create_table(
             &catalog,
             "u",
@@ -475,7 +475,7 @@ mod drop_tests {
             comparison_column: None,
             max_entries: None,
         };
-        pk_index.reserve_table("first", &upsert)?;
+        pk_index.create_table_index("first", &upsert)?;
         pk_index.insert(
             "t",
             rust_olap::upsert::manager::PartitionUpsertManager::new(

@@ -170,8 +170,6 @@ pub struct MemoryUse {
     /// Heap of every memtable still alive: active, waiting to flush, and flushed
     /// but still kept by fjall (see `flush_if_near_limit`).
     pub memtables: u64,
-    /// Heap of the active memtables alone: what an early flush can move out.
-    pub active: u64,
     /// Bytes in the block cache.
     pub cache: u64,
     /// Filter and index blocks fjall keeps pinned outside the cache.
@@ -247,7 +245,7 @@ impl Accounting {
     }
 
     fn measure(&mut self, db: &Database) -> MemoryUse {
-        let active = self.observe().iter().sum();
+        self.observe();
         let accounted = self
             .memtables
             .values()
@@ -257,7 +255,6 @@ impl Accounting {
         let pinned = self.tables.iter_mut().map(Tracked::pinned_bytes).sum();
         MemoryUse {
             memtables: memtable_heap(accounted),
-            active,
             cache: db.cache_size(),
             pinned,
         }
@@ -442,7 +439,9 @@ impl UpsertKeyStore {
     /// used, then charge the pool with what the store holds.
     ///
     /// # Errors
-    /// fjall cannot flush or write. Nothing of the batch was written.
+    /// fjall cannot flush or write, in which case nothing of the batch was
+    /// written; or the store's accounting lock is poisoned, which can be found
+    /// after the write.
     pub fn commit(&self, batch: fjall::OwnedWriteBatch) -> Result<()> {
         self.accounting()?
             .flush_if_near_limit(self.budget.write_buffer as u64)?;
@@ -477,12 +476,6 @@ impl UpsertKeyStore {
         self.accounting
             .lock()
             .map_err(|e| anyhow!("upsert key store lock poisoned: {e}"))
-    }
-
-    /// The budget split this store was opened with.
-    #[must_use]
-    pub const fn budget(&self) -> &UpsertKeyBudget {
-        &self.budget
     }
 
     /// fjall's own write-buffer counter (active and sealed memtables). It does

@@ -201,8 +201,8 @@ pub fn publish_no_segments(
 /// returned in the failures; the other tables are unaffected.
 ///
 /// # Errors
-/// The catalog cannot be read, or the shared pool cannot cover an upsert table's
-/// key store memory (startup refuses).
+/// The catalog cannot be read, or the shared pool cannot cover the working
+/// memory of an upsert table's key rebuild (startup refuses).
 pub async fn recover_committed_tables(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -218,7 +218,7 @@ pub async fn recover_committed_tables(
     let mut failures = Vec::new();
     for name in names {
         if let Err(error) = recover_committed_table(data_dir, catalog, targets, &name).await {
-            // The pool cannot cover the upsert key store's memory for this table:
+            // The pool cannot cover the working memory to rebuild this table's keys:
             // startup refuses, naming the numbers, rather than serving without it.
             if error
                 .root_cause()
@@ -454,8 +454,8 @@ async fn rebuild_upsert_state(
     committed: Option<&CommittedSnapshot>,
     files: &[CommittedDataFile],
 ) -> Result<RebuiltUpsertState> {
-    // A table that is already registered (a refused DROP rebuilding it) gives its
-    // keyspace and memtable memory back first, so the rebuild does not hold two.
+    // A table that is already registered (a refused DROP rebuilding it) has its
+    // keyspace deleted first, so the rebuild does not hold two.
     targets.pk_index_registry.release_table(table)?;
     let (manager, validity) = match committed {
         Some(view) => {
