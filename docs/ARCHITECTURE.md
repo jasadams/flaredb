@@ -414,7 +414,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
     when the limit is at least the need plus 32 MiB. The rest is the memtables' share. A limit below
     the need logs one warning: results are correct but lookups of keys on disk are much slower.
   - **What is charged.** Every live memtable at 136/112 of fjall's accounted bytes (a flushed
-    memtable stays alive until the next rotation and is counted while it does), the filled part of
+    memtable is counted while fjall keeps it alive), the filled part of
     the cache, and the filter and index blocks fjall keeps pinned (re-read only for a table whose
     disk version changed). Pinned blocks are **on top of** the limit, because flushing cannot free
     them: up to about 2.5 bytes per key in freshly flushed (L0) tables, much less once compacted.
@@ -422,8 +422,14 @@ primary-key columns, optional comparison column). It is merge-on-write:
     counted.
   - **Early flush.** A table's memtable flushes at fjall's default 64 MiB. Before each write batch,
     when the active memtables reach half the share, the largest one of at least 2 MiB is flushed
-    (the other half is for the flushed copy); above 7/8 of the share the largest is flushed whatever
-    its size, so many small tables stay inside it. Writes continue while fjall's worker flushes.
+    (the other half is for the flushed copy, which fjall keeps until the next rotation of any
+    upsert table: a rotation runs version maintenance on every keyspace, so idle tables' copies do
+    not add up); above 7/8 of the share the largest is flushed whatever its size, so many small
+    tables stay inside it. Writes continue while fjall's worker flushes.
+  - **When flushing cannot keep up.** Rotated memtables waiting to flush are charged to the pool,
+    but no write is stalled at this limit. fjall holds a writer only after its batch is applied,
+    and only for the table it wrote: while that table has 4 sealed memtables, or (slowing at 20)
+    30 level-0 runs. Until the flush workers catch up, memtables can exceed their share.
   - The startup rebuild reserves 16 B per committed row from the pool while it runs, and startup
     refuses, naming the numbers, if the pool cannot cover it.
   Validity bitmaps are counted in the pool by one consumer that grows as bitmaps are registered

@@ -1694,12 +1694,13 @@ mod key_store {
     #[test]
     #[ignore = "FLA-260 measurement; release builds only"]
     fn measure_early_flushing() {
-        assert!(!cfg!(debug_assertions), "measure in a release build");
-        let limit = env_number("FLA260_LIMIT_BYTES", 64 << 20);
-        let idle = env_number("FLA260_IDLE_TABLES", 0);
         const BUSY: u64 = 4;
         const BATCH: u64 = 1_000;
         const ROUNDS: u64 = 1_000;
+        let release = std::hint::black_box(cfg!(not(debug_assertions)));
+        assert!(release, "measure in a release build");
+        let limit = env_number("FLA260_LIMIT_BYTES", 64 << 20);
+        let idle = env_number("FLA260_IDLE_TABLES", 0);
         let tmp = TempDir::new().unwrap();
         let store = unlimited_pool_store(&tmp.path().join("keys"), limit);
         let idle_tables: Vec<TableKeys> = (0..idle)
@@ -1713,7 +1714,7 @@ mod key_store {
             .collect();
         let baseline = rss_bytes();
         let done = std::sync::atomic::AtomicBool::new(false);
-        let (peak_rss, seconds, peak) = std::thread::scope(|scope| {
+        let (peak_rss, elapsed, peak) = std::thread::scope(|scope| {
             let sampler = scope.spawn(|| {
                 let mut peak = 0;
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1736,21 +1737,21 @@ mod key_store {
                     }
                 }
             }
-            let seconds = started.elapsed().as_secs_f64();
+            let elapsed = started.elapsed();
             done.store(true, std::sync::atomic::Ordering::Relaxed);
-            (sampler.join().unwrap(), seconds, peak)
+            (sampler.join().unwrap(), elapsed, peak)
         });
         let rows = ROUNDS * BUSY * BATCH;
         let tables: usize = busy.iter().map(|t| t.keyspace().table_count()).sum();
         let growth = peak_rss.saturating_sub(baseline);
         eprintln!(
-            "FLA260 limit {limit} idle {idle}: {rows} rows in {seconds:.2} s = {:.0} rows/s; \
+            "FLA260 limit {limit} idle {idle}: {rows} rows in {elapsed:.2?} = {} rows/s; \
              {tables} disk tables; peak charge {peak:?} = {}; peak RSS growth {growth} \
-             ({:.2} x limit, {:.2} x charge)",
-            rows as f64 / seconds,
+             ({}% of limit, {}% of charge)",
+            u128::from(rows) * 1_000_000_000 / elapsed.as_nanos(),
             peak.charged(),
-            growth as f64 / limit as f64,
-            growth as f64 / peak.charged() as f64,
+            growth * 100 / limit,
+            growth * 100 / peak.charged(),
         );
     }
 
@@ -1760,11 +1761,12 @@ mod key_store {
     #[test]
     #[ignore = "FLA-260 measurement; release builds only"]
     fn measure_charge_cost() {
-        assert!(!cfg!(debug_assertions), "measure in a release build");
+        const BATCHES: u64 = 2_000;
+        let release = std::hint::black_box(cfg!(not(debug_assertions)));
+        assert!(release, "measure in a release build");
         let count = env_number("FLA260_TABLES", 100);
         let rows = env_number("FLA260_BATCH", 1_000);
         let writers = env_number("FLA260_WRITERS", 1);
-        const BATCHES: u64 = 2_000;
         for charged in [false, true] {
             let tmp = TempDir::new().unwrap();
             // Far above what is written: nothing is flushed early.
@@ -1797,8 +1799,8 @@ mod key_store {
             });
             eprintln!(
                 "FLA260 tables {count} ({files} disk tables) batch {rows} writers {writers} \
-                 charged {charged}: {:.1} us per batch per writer",
-                started.elapsed().as_secs_f64() * 1e6 / BATCHES as f64
+                 charged {charged}: {:.1?} per batch per writer",
+                started.elapsed() / u32::try_from(BATCHES).unwrap()
             );
         }
     }

@@ -37,7 +37,8 @@ use datafusion::execution::memory_pool::{
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions};
 use lsm_tree::Memtable;
 
-/// Smallest `--upsert-key-memory`.
+/// The floor of the default limit, before its 60% cap. An explicit
+/// `--upsert-key-memory` may be smaller.
 pub const MIN_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Fraction of `--memory-limit` that is the default limit, as a divisor (10%).
@@ -93,8 +94,8 @@ pub fn cache_need_bytes(cpus: usize) -> usize {
 
 /// The default `--upsert-key-memory`.
 ///
-/// 10% of the memory limit, but at least the cache need plus 32 MiB of memtables (and 64 MiB), and never more than 60% of
-/// the memory limit (`StarRocks` `update_memory_limit_percent`).
+/// 10% of the memory limit, but at least the cache need plus 32 MiB of
+/// memtables (and 64 MiB), and never more than 60% of the memory limit (`StarRocks` `update_memory_limit_percent`).
 #[must_use]
 pub fn default_budget_bytes(memory_limit: usize, cpus: usize) -> usize {
     (memory_limit / DEFAULT_BUDGET_DIVISOR)
@@ -167,7 +168,7 @@ impl std::error::Error for PoolRefusal {}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryUse {
     /// Heap of every memtable still alive: active, waiting to flush, and flushed
-    /// but kept by fjall until the next rotation.
+    /// but still kept by fjall (see `flush_if_near_limit`).
     pub memtables: u64,
     /// Heap of the active memtables alone: what an early flush can move out.
     pub active: u64,
@@ -220,7 +221,7 @@ struct Accounting {
     tables: Vec<Tracked>,
     /// Every memtable seen that is still alive, by address. fjall's
     /// `write_buffer_size` drops a memtable once it is flushed, although fjall
-    /// keeps it until the next rotation.
+    /// still keeps it (see `flush_if_near_limit`).
     memtables: HashMap<usize, Weak<Memtable>>,
     /// The pool's charge for the store. It only grows and shrinks; it is never
     /// refused.
@@ -267,7 +268,9 @@ impl Accounting {
     /// From half the share, one of at least 2 MiB is rotated. Half is stricter
     /// than `RocksDB`'s `WriteBufferManager::ShouldFlush`, which flushes at half
     /// only once total use is also at the full buffer size: fjall keeps the
-    /// flushed copy until the next rotation, so the other half is its room. From
+    /// flushed copy until the next rotation of any upsert table (a rotation
+    /// runs version maintenance on every keyspace, so idle tables' copies do
+    /// not add up), and the other half is its room. From
     /// 7/8 of the share (`ShouldFlush`'s `mutable_limit_`) the largest is rotated
     /// whatever its size, as `RocksDB` and Cassandra have no floor, so many small
     /// tables cannot hold the store over its share.
@@ -847,6 +850,32 @@ mod tests {
         }
     }
 
+    /// Tables filled one after another: fjall frees an idle table's flushed
+    /// copy at the next rotation of any table, so the copies do not add up. The
+    /// limit depends on that.
+    #[test]
+    fn tables_written_one_after_another_leave_no_flushed_copies_behind() {
+        let limit = 8 * MIB;
+        let (_dir, pool, store) = limited(limit);
+        // Each table leaves a flushed copy of about 2 MiB: six would not fit.
+        let tables: Vec<TableKeys> = (0..6).map(|_| store.open_table().unwrap()).collect();
+        // An odd multiplier spreads the keys as hashing does, without repeats.
+        let key = |n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for table in &tables {
+            let mut memtables = std::collections::HashSet::new();
+            for chunk in 0..14 {
+                let mut batch = store.batch();
+                for n in chunk * 5_000..(chunk + 1) * 5_000 {
+                    batch.insert(table.keyspace(), encode_key(key(n)), n.to_le_bytes());
+                }
+                store.commit(batch).unwrap();
+                memtables.insert(table.keyspace().tree.active_memtable().id());
+            }
+            assert!(memtables.len() > 2, "flushed more than once");
+            within(&store, &pool, limit);
+        }
+    }
+
     #[test]
     fn a_dropped_table_stops_being_charged() {
         let (_dir, pool, store) = limited(64 * MIB);
@@ -857,10 +886,9 @@ mod tests {
         let before = store.charge().unwrap().charged();
         store.retire_table(dropped).unwrap();
         assert_eq!(store.keyspace_count(), 1);
-        // fjall frees the memtable at once or at the next rotation.
+        // fjall frees the memtable at once or at the next rotation of any table.
         kept.keyspace().rotate_memtable().unwrap();
         let after = store.charge().unwrap().charged();
-        eprintln!("charged before drop {before}, after {after}");
         assert!(after < before / 10, "{before} -> {after}");
         assert_eq!(pool.reserved() as u64, after);
     }
