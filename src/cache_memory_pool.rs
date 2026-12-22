@@ -68,7 +68,7 @@ pub(crate) struct DecodeReservation {
 impl DecodeReservation {
     pub(crate) fn new(pool: &Arc<dyn MemoryPool>) -> Self {
         let limit = match pool.memory_limit() {
-            MemoryLimit::Finite(limit) if limit != usize::MAX => Some(limit),
+            MemoryLimit::Finite(limit) => Some(limit),
             _ => None,
         };
         Self {

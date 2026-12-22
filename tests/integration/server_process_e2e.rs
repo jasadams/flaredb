@@ -304,8 +304,11 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
             .arg("--data-dir")
             .arg(data_dir)
-            .arg("--http")
-            .arg("127.0.0.1:0")
+            .args(if extra.contains(&"--http") {
+                [].as_slice()
+            } else {
+                ["--http", "127.0.0.1:0"].as_slice()
+            })
             .args(["--memory-limit", "2G"])
             .args(extra)
             .stdin(Stdio::null())
@@ -2049,4 +2052,160 @@ fn startup_refuses_an_upsert_key_memory_the_pool_cannot_cover() {
             && stderr.contains("209715200 bytes"),
         "{stderr}"
     );
+}
+
+/// FLA-257: with no arguments and no memory settings the binary sizes its own
+/// memory, logs the split and answers a query at its prompt.
+#[test]
+fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
+    let tmp = TempDir::new().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-olap"));
+    command
+        .current_dir(tmp.path())
+        .env_remove("RUST_LOG")
+        .env_remove("FLAREDB_DEFAULT_HTTP")
+        .env_remove("FLAREDB_MEMORY_LIMIT")
+        .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
+        .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
+        .env("NO_COLOR", "1");
+    let mut terminal = expectrl::Session::spawn(command).expect("run the server on a terminal");
+    terminal.set_expect_timeout(Some(Duration::from_secs(120)));
+
+    let startup = terminal.expect("sql> ").expect("a prompt");
+    let startup = String::from_utf8_lossy(startup.before()).into_owned();
+    let split = startup
+        .lines()
+        .find(|line| line.contains("Shared memory pool sized"))
+        .unwrap_or_else(|| panic!("no memory split was logged:\n{startup}"));
+    let field = |name: &str| -> usize {
+        split
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in: {split}"))
+    };
+    let limit = field("memory_limit_bytes");
+    assert_eq!(field("column_cache_bytes"), limit / 5);
+    assert_eq!(
+        field("upsert_key_bytes"),
+        rust_olap::upsert::key_store::default_budget_bytes(
+            limit,
+            rust_olap::upsert::key_store::available_cpus()
+        )
+    );
+
+    terminal.send_line("SELECT 41 + 1 AS answer;").unwrap();
+    let answer = terminal.expect("sql> ").expect("the next prompt");
+    let answer = String::from_utf8_lossy(answer.before()).into_owned();
+    assert!(answer.contains("| 42 "), "{answer}");
+    terminal.send_line(".quit").unwrap();
+    terminal.expect(expectrl::Eof).expect("the server exits");
+}
+
+/// FLA-257: the container's start: no arguments, no terminal, the listener from
+/// `FLAREDB_DEFAULT_HTTP`.
+#[tokio::test]
+async fn starting_with_no_arguments_and_no_terminal_serves_the_default_http() {
+    let tmp = TempDir::new().unwrap();
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
+        .current_dir(tmp.path())
+        .env("FLAREDB_DEFAULT_HTTP", format!("127.0.0.1:{port}"))
+        .env_remove("FLAREDB_MEMORY_LIMIT")
+        .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
+        .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run the server binary");
+    let mut server = Server {
+        child: Some(child),
+        terminal: None,
+        transcript: String::new(),
+        base: format!("http://127.0.0.1:{port}"),
+        log: PathBuf::new(),
+        client: reqwest::Client::new(),
+    };
+    let started = tokio::time::Instant::now();
+    let response = loop {
+        let request = server
+            .client
+            .post(format!("{}/query/sql", server.base))
+            .json(&serde_json::json!({ "sql": "SELECT 41 + 1 AS answer" }));
+        if let Ok(response) = request.send().await {
+            break response;
+        }
+        assert!(
+            server.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "the server exited early"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the server never answered"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["result_table"]["rows"][0][0], 42, "{body}");
+}
+
+/// FLA-257: a taken address stops the start and is named.
+#[test]
+fn a_taken_listener_address_stops_the_start() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    for (flag, name) in [("--http", "HTTP"), ("--flight", "Flight SQL")] {
+        let tmp = TempDir::new().unwrap();
+        let (status, log) = Server::exits(&tmp.path().join("data"), &[flag, &address]);
+        assert!(!status.success(), "{log}");
+        assert!(
+            log.contains(&format!("failed to bind {name} server to {address}")),
+            "{log}"
+        );
+    }
+}
+
+/// FLA-257: `docker stop` and Kubernetes send SIGTERM; the server shuts down
+/// as it does on Ctrl+C.
+#[tokio::test]
+async fn sigterm_shuts_the_server_down_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let mut server = Server::start(&tmp.path().join("data"), &[]).await;
+    let child = server.child.as_mut().unwrap();
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the server did not stop"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let log = server.log_text();
+    assert!(status.success(), "{status}: {log}");
+    assert!(log.contains("Shutting down..."), "{log}");
+}
+
+/// FLA-257: an empty Flight token stops the start instead of leaving a process
+/// with no Flight listener.
+#[test]
+fn an_empty_flight_token_stops_the_start() {
+    let tmp = TempDir::new().unwrap();
+    let (status, log) = Server::exits(
+        &tmp.path().join("data"),
+        &["--flight", "127.0.0.1:0", "--flight-token", ""],
+    );
+    assert!(!status.success(), "{log}");
+    assert!(log.contains("--flight-token must not be empty"), "{log}");
 }

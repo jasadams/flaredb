@@ -158,7 +158,7 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   at a time, so when it is slow (for example during a seal) the queue fills and librdkafka
   stops fetching by itself; messages wait in Kafka. Nothing checks or pauses at run time.
   A partition's Kafka client memory is not part of the ingestion reservation: it lives in
-  the headroom `--memory-limit` leaves outside the pool (75% of memory on Linux by default).
+  the headroom `--memory-limit` leaves outside the pool (75% of the machine's memory by default).
   What a partition's client typically holds at a given read-ahead is measured in
   `read_ahead.rs`: about 9 MiB for 4 MiB of 100 B values and 7-11 MiB for 4 MiB of gzip batches. Keys are
   not counted by librdkafka's byte limit (`rdkafka_op.c:848`, `rdkafka_queue.h:408`), so
@@ -359,8 +359,10 @@ primary-key columns, optional comparison column). It is merge-on-write:
   `--column-cache-size` (default `auto`, 20% of `--memory-limit`, as StarRocks sizes its data cache).
 - **Footer cache** (`src/parquet_metadata_cache.rs`): Parquet metadata, with object identity
   checks for S3 (a custom cache; the design replaces it with DataFusion's).
-- **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of detected
-  memory on Linux; elsewhere there is no limit unless `--memory-limit` is set) creates one
+- **Shared pool** (`src/cache_memory_pool.rs`): `--memory-limit` (default 75% of the machine's
+  memory, `src/system_memory.rs`: on Linux the smallest limit on the process's cgroup or any
+  ancestor when one is below physical memory, otherwise `/proc/meminfo`; on macOS
+  `sysctl hw.memsize`; other platforms, or a failed detection, require the flag) creates one
   DataFusion memory pool shared by query operators, the column cache and ingestion's
   segment reservations; a query reservation evicts idle cache entries before failing.
   Kafka client buffers are outside this pool (see the read-ahead bullet in section 7). The
@@ -420,6 +422,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
   producer task that is aborted on expiry or client disconnect); expiry is gRPC
   `DEADLINE_EXCEEDED` with `reader lifetime: deadline exceeded`. The REPL applies the same
   budget around one statement and prints `query timed out after {n}s`.
+- Both listeners are bound before either serves, in server and REPL mode; a taken address
+  stops the start. With neither flag, `FLAREDB_DEFAULT_HTTP` (set by the container image)
+  names the HTTP address. Server mode shuts down in order on SIGINT or SIGTERM.
 - Both run SQL only. Table creation, load, index and ingestion control are REPL commands or
   the `--load-tables` directory, not API calls.
 
