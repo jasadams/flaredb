@@ -137,7 +137,7 @@ async fn finalized(
         .query_async_with_execution(request, execution)
         .await
         .unwrap();
-    finalize_hll_columns(&raw, request).unwrap()
+    finalize_hll_columns(&raw, request, &tokio_util::sync::CancellationToken::new()).unwrap()
 }
 
 async fn verify_selective_cache(remote: bool, partial: bool) {

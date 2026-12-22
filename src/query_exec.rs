@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -653,6 +654,11 @@ impl SegmentQueryExec {
             return Ok(Box::pin(stream));
         }
 
+        // The blocking and rayon work below outlives an aborted query task, so it
+        // watches this token: dropping this future cancels it.
+        let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+
         // Split segments into three groups:
         // 1. Star-tree indexed → query via rayon (sub-ms each)
         // 2. Scan → batched into one DataFusion plan (if scan_ctx exists)
@@ -714,13 +720,19 @@ impl SegmentQueryExec {
         // Run them on the rayon pool for parallel CPU.
         if !star_tree_segments.is_empty() {
             let index_request = request.clone();
+            let index_cancel = cancel.clone();
             let star_results = tokio::task::spawn_blocking(move || {
                 let request = &index_request;
                 star_tree_segments
                     .par_iter()
                     .map(|segment| {
                         let _guard = handle.enter();
-                        (Arc::clone(segment), segment.query_prepared_index(request))
+                        let result = if index_cancel.is_cancelled() {
+                            Err(anyhow::anyhow!("query cancelled"))
+                        } else {
+                            segment.query_prepared_index(request)
+                        };
+                        (Arc::clone(segment), result)
                     })
                     .collect::<Vec<_>>()
             })
@@ -836,7 +848,7 @@ impl SegmentQueryExec {
                     batches.push(r.map_err(DataFusionError::Execution)?);
                 }
 
-                crate::segment_query::reaggregate(&batches, request)
+                crate::segment_query::reaggregate(&batches, request, &cancel)
                     .map_err(|e| DataFusionError::Execution(format!("reaggregate failed: {e}")))?
             };
             per_segment_batches.push(scan_batch);
@@ -853,6 +865,7 @@ impl SegmentQueryExec {
         // concat_batches in reaggregate succeeds without rejecting NULL partials.
         let batch_count = per_segment_batches.len();
         let cpu_request = self.request.clone();
+        let cpu_cancel = cancel.clone();
         let plan_schema = Arc::clone(&self.schema);
         let group_columns = self.request.group_by.len();
         let (final_batch, normalize_us, reagg_us, hll_us) =
@@ -897,16 +910,22 @@ impl SegmentQueryExec {
                 let normalize_us = t_normalize.elapsed().as_micros();
 
                 let t_reagg = std::time::Instant::now();
-                let merged_batch =
-                    crate::segment_query::reaggregate(&per_segment_batches, &cpu_request).map_err(
-                        |e| DataFusionError::Execution(format!("re-aggregation failed: {e}")),
-                    )?;
+                let merged_batch = crate::segment_query::reaggregate(
+                    &per_segment_batches,
+                    &cpu_request,
+                    &cpu_cancel,
+                )
+                .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
                 let reagg_us = t_reagg.elapsed().as_micros();
 
                 let t_hll = std::time::Instant::now();
                 let final_batch =
-                    crate::segment_query::finalize_hll_columns(&merged_batch, &cpu_request)
-                        .map_err(|e| {
+                    crate::segment_query::finalize_hll_columns(
+                        &merged_batch,
+                        &cpu_request,
+                        &cpu_cancel,
+                    )
+                    .map_err(|e| {
                             DataFusionError::Execution(format!("HLL finalization failed: {e}"))
                         })?;
                 let hll_us = t_hll.elapsed().as_micros();
@@ -2824,6 +2843,70 @@ mod tests {
         fn can_use_index(&self, _request: &AggregationRequest) -> bool {
             self.indexed
         }
+    }
+
+    /// Takes a while to answer and counts how often it is asked.
+    #[derive(Debug)]
+    struct SlowSegment {
+        batch: RecordBatch,
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Segment for SlowSegment {
+        fn query(&self, _request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(self.batch.clone())
+        }
+
+        fn can_use_index(&self, _request: &AggregationRequest) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_stream_stops_the_index_fan_out_between_segments() {
+        use futures::TryStreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Every rayon thread has seconds of segments to get through.
+        let segment_count = rayon::current_num_threads() * 200;
+        let queries = Arc::new(AtomicUsize::new(0));
+        let segments = (0..segment_count)
+            .map(|_| {
+                Arc::new(SlowSegment {
+                    batch: make_test_batch(&["US"], &[100]),
+                    queries: Arc::clone(&queries),
+                }) as Arc<dyn Segment>
+            })
+            .collect();
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            segments,
+            test_request(),
+            test_schema(),
+            None,
+        )
+        .await;
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("stream");
+
+        tokio::time::timeout(Duration::from_millis(200), stream.try_next())
+            .await
+            .expect_err("the query must still be running");
+        drop(stream);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let after_drop = queries.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(queries.load(Ordering::Relaxed), after_drop);
+        assert!(
+            after_drop < segment_count / 2,
+            "{after_drop} of {segment_count} segments queried after the drop"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

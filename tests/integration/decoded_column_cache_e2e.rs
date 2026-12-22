@@ -1245,7 +1245,12 @@ fn assert_interleaved_hll_oracle(merged: &RecordBatch, request: &AggregationRequ
         expected_sketch.serialize(),
         "merging file sketches must retain every input hash"
     );
-    let result = rust_olap::segment_query::finalize_hll_columns(merged, request).unwrap();
+    let result = rust_olap::segment_query::finalize_hll_columns(
+        merged,
+        request,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(
         batch_rows(&[result]),
         vec![vec![expected_sketch.count().to_string()]],
@@ -1342,7 +1347,12 @@ async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_
     for segment in &segments {
         outputs.push(segment.query_async(&request).await.unwrap());
     }
-    let merged = rust_olap::segment_query::reaggregate(&outputs, &request).unwrap();
+    let merged = rust_olap::segment_query::reaggregate(
+        &outputs,
+        &request,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(
         merged.column(0).data_type(),
         &DataType::Binary,

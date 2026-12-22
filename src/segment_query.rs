@@ -12,6 +12,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::prelude::*;
+use tokio_util::sync::CancellationToken;
 
 use crate::hll::HyperLogLog;
 use crate::star_tree::config::AggregationFunction;
@@ -620,7 +621,14 @@ pub(crate) fn hll_column_names(request: &AggregationRequest) -> Vec<&str> {
 /// - `Max` → maximum of all values
 ///
 /// For grouped aggregations, rows with matching GROUP BY keys are merged.
-pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Result<RecordBatch> {
+///
+/// This is CPU work on the caller's thread, where aborting the query's task does
+/// not reach it, so its row loops stop with an error once `cancel` is cancelled.
+pub fn reaggregate(
+    batches: &[RecordBatch],
+    request: &AggregationRequest,
+    cancel: &CancellationToken,
+) -> Result<RecordBatch> {
     // Filter out empty batches.
     let non_empty: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
 
@@ -644,7 +652,7 @@ pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Res
         }
         // A grouped result still runs through reaggregate_grouped: one
         // segment's batch can hold the same key more than once.
-        return reaggregate_grouped(batch, request);
+        return reaggregate_grouped(batch, request, cancel);
     }
 
     // Concatenate all non-empty batches.
@@ -656,8 +664,17 @@ pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Res
     if request.group_by.is_empty() {
         reaggregate_total(&concatenated, request)
     } else {
-        reaggregate_grouped(&concatenated, request)
+        reaggregate_grouped(&concatenated, request, cancel)
     }
+}
+
+/// Fail once `cancel` is cancelled, looking every 8192 items: often enough to
+/// stop within milliseconds, rare enough to cost nothing.
+fn check_cancelled(item: usize, cancel: &CancellationToken) -> Result<()> {
+    if item.is_multiple_of(8192) && cancel.is_cancelled() {
+        bail!("query cancelled");
+    }
+    Ok(())
 }
 
 /// The single row an ungrouped aggregate produces over zero rows, as in SQL:
@@ -711,6 +728,7 @@ pub(crate) fn empty_ungrouped_row(
 pub fn finalize_hll_columns(
     batch: &RecordBatch,
     request: &AggregationRequest,
+    cancel: &CancellationToken,
 ) -> Result<RecordBatch> {
     let num_gb = request.group_by.len();
     let has_hll = request
@@ -741,6 +759,7 @@ pub fn finalize_hll_columns(
                 .context("expected BinaryArray for HLL finalization")?;
             let mut cardinalities = Vec::with_capacity(bin_arr.len());
             for row in 0..bin_arr.len() {
+                check_cancelled(row, cancel)?;
                 let sketch = HyperLogLog::deserialize(bin_arr.value(row))
                     .context("failed to deserialize HLL sketch during finalization")?;
                 #[allow(clippy::cast_possible_wrap)]
@@ -1438,7 +1457,11 @@ impl GroupedMetricAccumulators {
 /// Group keys are compared in Arrow's row format, so every column keeps its
 /// real type (integers, dates, booleans, strings and NULLs included). Output
 /// groups are sorted by key.
-fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Result<RecordBatch> {
+fn reaggregate_grouped(
+    batch: &RecordBatch,
+    request: &AggregationRequest,
+    cancel: &CancellationToken,
+) -> Result<RecordBatch> {
     use datafusion::arrow::compute::take;
     use datafusion::arrow::row::{RowConverter, SortField};
 
@@ -1462,6 +1485,7 @@ fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Res
     let mut groups: std::collections::BTreeMap<datafusion::arrow::row::Row<'_>, Vec<usize>> =
         std::collections::BTreeMap::new();
     for row in 0..num_rows {
+        check_cancelled(row, cancel)?;
         groups.entry(rows.row(row)).or_default().push(row);
     }
 
@@ -1470,7 +1494,8 @@ fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Res
     let mut first_rows: Vec<u32> = Vec::with_capacity(out_rows);
     let mut accumulators = GroupedMetricAccumulators::new(num_metrics);
 
-    for row_indices in groups.values() {
+    for (group, row_indices) in groups.values().enumerate() {
+        check_cancelled(group, cancel)?;
         first_rows
             .push(u32::try_from(row_indices[0]).context("re-aggregation input exceeds u32 rows")?);
         accumulators.accumulate_group(batch, num_gb, &request.aggregates, row_indices)?;
@@ -1718,6 +1743,28 @@ pub fn filter_batches_by_bitmap(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cancelled_merge_stops_with_an_error() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let batches = [RecordBatch::try_from_iter([
+            (
+                "region",
+                Arc::new(StringArray::from(vec!["US", "EU"])) as ArrayRef,
+            ),
+            (
+                "revenue_SUM",
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            ),
+        ])
+        .expect("batch")];
+
+        let error = reaggregate(&batches, &grouped_request(), &cancel)
+            .expect_err("a cancelled merge must not return a result");
+
+        assert_eq!(error.to_string(), "query cancelled");
+    }
+
     use super::*;
 
     #[test]
@@ -1939,7 +1986,7 @@ mod tests {
         let b1 = make_metric_batch(&[100], &[5]);
         let b2 = make_metric_batch(&[250], &[10]);
 
-        let result = reaggregate(&[b1, b2], &total_request()).unwrap();
+        let result = reaggregate(&[b1, b2], &total_request(), &CancellationToken::new()).unwrap();
 
         assert_eq!(
             result.num_rows(),
@@ -1975,7 +2022,7 @@ mod tests {
         let b1 = make_grouped_batch(&["US", "UK"], &[100, 50], &[5, 3]);
         let b2 = make_grouped_batch(&["US", "DE"], &[200, 80], &[10, 4]);
 
-        let result = reaggregate(&[b1, b2], &grouped_request()).unwrap();
+        let result = reaggregate(&[b1, b2], &grouped_request(), &CancellationToken::new()).unwrap();
 
         assert_eq!(result.num_rows(), 3, "should have 3 distinct groups");
         assert_eq!(
@@ -2019,7 +2066,7 @@ mod tests {
     #[test]
     fn reaggregate_single_batch_returns_unchanged() {
         let batch = make_metric_batch(&[42], &[7]);
-        let result = reaggregate(&[batch], &total_request()).unwrap();
+        let result = reaggregate(&[batch], &total_request(), &CancellationToken::new()).unwrap();
 
         assert_eq!(result.num_rows(), 1, "single batch should return as-is");
         assert_eq!(result.num_columns(), 2, "column count should match");
@@ -2041,7 +2088,7 @@ mod tests {
 
     #[test]
     fn reaggregate_empty_batches_returns_empty_for_grouped_request() {
-        let result = reaggregate(&[], &grouped_request()).unwrap();
+        let result = reaggregate(&[], &grouped_request(), &CancellationToken::new()).unwrap();
         assert_eq!(result.num_rows(), 0, "no groups means zero rows");
         assert_eq!(
             result.num_columns(),
@@ -2055,7 +2102,8 @@ mod tests {
         // SQL: an ungrouped aggregate over zero rows is one row, COUNT 0 and
         // SUM NULL.
         for batches in [vec![], vec![make_metric_batch(&[], &[])]] {
-            let result = reaggregate(&batches, &total_request()).unwrap();
+            let result =
+                reaggregate(&batches, &total_request(), &CancellationToken::new()).unwrap();
             assert_eq!(result.num_rows(), 1);
             assert_eq!(result.num_columns(), 2);
             assert!(result.column(0).is_null(0), "SUM over no rows is NULL");
@@ -2091,12 +2139,17 @@ mod tests {
             .unwrap()
         };
         let strings: ArrayRef = Arc::new(StringArray::from(vec![Some(""), None, Some(""), None]));
-        let merged = reaggregate(&[batch(strings)], &request).unwrap();
+        let merged = reaggregate(&[batch(strings)], &request, &CancellationToken::new()).unwrap();
         assert_eq!(merged.num_rows(), 2, "'' and NULL are different groups");
         assert_eq!(merged.column(0).null_count(), 1);
 
         let ints: ArrayRef = Arc::new(Int64Array::from(vec![Some(7), Some(-3), Some(7), None]));
-        let merged = reaggregate(&[batch(Arc::clone(&ints)), batch(ints)], &request).unwrap();
+        let merged = reaggregate(
+            &[batch(Arc::clone(&ints)), batch(ints)],
+            &request,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         assert_eq!(merged.column(0).data_type(), &DataType::Int64);
         assert_eq!(merged.num_rows(), 3, "-3, 7 and NULL");
         let keys = merged

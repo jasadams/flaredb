@@ -436,7 +436,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
   names the HTTP address. Server mode shuts down in order on SIGINT or SIGTERM.
 - Aborting a query takes effect when its task next returns control. All three entry points
   share one tokio runtime with the queries, so an operator that loops without yielding would
-  also delay the timer and every other request.
+  also delay the timer and every other request. The segment
+  fan-out and merge run off the runtime, where an abort does not reach them; they stop on a
+  `CancellationToken` cancelled when the query's future is dropped.
 - Both run SQL only. Table creation, load, index and ingestion control are REPL commands or
   the `--load-tables` directory, not API calls.
 

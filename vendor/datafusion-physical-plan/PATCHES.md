@@ -20,5 +20,9 @@ to hold one):
 - `src/joins/sort_merge_join/materializing_stream.rs`
 - `src/joins/sort_merge_join/bitwise_stream.rs`
 
+Not patched, because no query entry point can reach them: the symmetric hash join
+(chosen only for unbounded inputs) and the piecewise merge join (off by default,
+and `SET` has no effect at the entry points).
+
 Remove this directory and the `[patch.crates-io]` entry when upstream releases a
 fix. `tests/integration/join_cancel_e2e.rs` shows whether a release has it.
