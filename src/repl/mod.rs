@@ -644,7 +644,13 @@ pub async fn drop_table_command(
         )
         .await?;
     }
-    if dropped.is_ok() {
+    // A DROP can fail after the table has left; nothing pending may outlive it.
+    if catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+        .get_table(table_name)
+        .is_none()
+    {
         repl_state.stop_recovery_pending.remove(table_name);
     }
     dropped
@@ -962,7 +968,9 @@ async fn rebuild_table_from_iceberg(
 }
 
 /// The process state a rebuild from Iceberg fills or invalidates.
-fn recovery_targets(repl_state: &ReplState) -> rust_olap::committed_recovery::RecoveryTargets<'_> {
+pub fn recovery_targets(
+    repl_state: &ReplState,
+) -> rust_olap::committed_recovery::RecoveryTargets<'_> {
     rust_olap::committed_recovery::RecoveryTargets {
         sink: &repl_state.iceberg_sink,
         bitmap_registry: &repl_state.bitmap_registry,
@@ -1088,6 +1096,10 @@ async fn handle_input(
         }
         let path = parts[0];
         let table_name = parts[1];
+        anyhow::ensure!(
+            !repl_state.stop_recovery_pending.contains(table_name),
+            "table '{table_name}' has not been rebuilt since its failed stop: run `.stop {table_name}` or `.ingest <topic> {table_name}` first"
+        );
         handle_load(
             catalog,
             data_dir,

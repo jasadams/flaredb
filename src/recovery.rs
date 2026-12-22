@@ -347,16 +347,7 @@ pub async fn recover_committed_tables(
     let failures = rust_olap::committed_recovery::recover_committed_tables(
         data_dir,
         catalog,
-        rust_olap::committed_recovery::RecoveryTargets {
-            sink: &repl_state.iceberg_sink,
-            bitmap_registry: &repl_state.bitmap_registry,
-            pk_index_registry: &repl_state.pk_index_registry,
-            parquet_metadata_cache: &repl_state.parquet_metadata_cache,
-            star_tree_cache: &repl_state.star_tree_cache,
-            inverted_cache: &repl_state.inverted_cache,
-            bloom_cache: &repl_state.bloom_cache,
-            range_cache: repl_state.range_cache.as_deref(),
-        },
+        crate::repl::recovery_targets(repl_state),
     )
     .await?;
     for failure in failures {

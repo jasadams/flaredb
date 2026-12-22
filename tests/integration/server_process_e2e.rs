@@ -636,7 +636,7 @@ async fn a_table_whose_committed_file_is_gone_is_unavailable_and_keeps_its_local
     assert_ne!(status, 200, "{body}");
     assert!(
         error.contains("table 'events' is unavailable")
-            && error.contains("could not be rebuilt from Iceberg at startup"),
+            && error.contains("could not be rebuilt from Iceberg"),
         "got: {error}"
     );
     assert!(
@@ -2362,6 +2362,39 @@ async fn a_failed_stop_with_an_unreachable_warehouse_is_recovered_without_a_rest
     assert!(!output.contains("Error: "), "{output}");
     wait_for_rows(&server, UPDATED_ROWS).await;
     assert!(health_error(&server, "events").await.is_none());
+    server.stop();
+}
+
+/// While the rebuild is pending, `.load` commits nothing, and a DROP that fails
+/// after removing the table leaves nothing pending behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_pending_its_rebuild_refuses_load_and_can_be_dropped() {
+    let broker = redpanda::Broker::start().await;
+    let (_tmp, dir, mut server) = server_with_unsealed_updates(&broker).await;
+    chmod(&["000"], &dir.join("warehouse"));
+    let output = server.repl(".stop events");
+    assert!(
+        output.contains("rebuilding 'events' from Iceberg failed"),
+        "{output}"
+    );
+    chmod(&["755"], &dir.join("warehouse"));
+    let csv = dir.join("more.csv");
+    std::fs::write(&csv, "id,v\n5,5\n").unwrap();
+    let output = server.repl(&format!(".load {} events", csv.display()));
+    assert!(
+        output.contains("has not been rebuilt since its failed stop"),
+        "{output}"
+    );
+    // The local delete fails, after the Iceberg table is gone.
+    chmod(&["a-w"], &tables(&dir));
+    let output = server.repl(".drop events");
+    assert!(output.contains("Error: "), "{output}");
+    let output = server.repl(".stop events");
+    assert!(
+        output.contains("no active ingestion for table 'events'"),
+        "{output}"
+    );
+    chmod(&["u+w"], &tables(&dir));
     server.stop();
 }
 

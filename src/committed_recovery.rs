@@ -156,11 +156,16 @@ fn with_no_segments(error: anyhow::Error, emptied: Result<()>) -> anyhow::Error 
 /// Put an upsert table back to its committed rows after a stop that failed.
 ///
 /// The discarded rows had superseded committed ones in the key index and the
-/// validity bitmaps, so both are rebuilt from Iceberg. Queries keep reading the
-/// published snapshot until the rebuild is done. The rebuilt segments and
-/// validity are installed and published under the provider's writer lock, with
-/// the mutable sources removed, so no publication can pair the rebuilt validity
-/// with the discarded rows. A failed rebuild publishes no rows.
+/// validity bitmaps, so both are rebuilt from Iceberg. The old key index is
+/// released first: it holds the discarded segments, whose memory the caller stops
+/// accounting whether or not the rebuild succeeds.
+///
+/// Queries keep reading the published snapshot until the rebuild is done. The
+/// rebuilt segments and validity are installed and published under the
+/// provider's writer lock, with the mutable sources removed, so no publication
+/// can pair the rebuilt validity with the discarded rows. A failed rebuild
+/// publishes nothing: the caller refuses the table's queries and then calls
+/// [`publish_no_segments`].
 ///
 /// # Errors
 /// The table's committed state cannot be rebuilt or published.
@@ -171,16 +176,23 @@ pub async fn recover_after_failed_stop(
     provider: &MutableTableProvider,
     table: &str,
 ) -> Result<()> {
-    match recover_table(data_dir, catalog, targets, table, Some(provider)).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let emptied = provider.with_publication(catalog, table, || {
-                provider.remove_mutable_sources_locked()?;
-                serve_no_segments(catalog, table)
-            });
-            Err(with_no_segments(error, emptied))
-        }
-    }
+    targets.pk_index_registry.release_table(table)?;
+    recover_table(data_dir, catalog, targets, table, Some(provider)).await
+}
+
+/// Publish a table that serves nothing: no mutable sources and no segments.
+///
+/// # Errors
+/// The table is missing or a lock is poisoned.
+pub fn publish_no_segments(
+    catalog: &Arc<RwLock<Catalog>>,
+    provider: &MutableTableProvider,
+    table: &str,
+) -> Result<()> {
+    provider.with_publication(catalog, table, || {
+        provider.remove_mutable_sources_locked()?;
+        serve_no_segments(catalog, table)
+    })
 }
 
 /// Rebuild every table's committed state from Iceberg.

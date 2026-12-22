@@ -343,10 +343,7 @@ impl MutableTableProvider {
     /// A lock is poisoned.
     pub fn clear_mutable(&self, table_name: &str) -> Result<()> {
         let _writer = self.publication_writer()?;
-        self.mutable_segments
-            .write()
-            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
-            .clear();
+        self.remove_mutable_sources_locked()?;
         self.publish_mutable_locked(table_name)
     }
 

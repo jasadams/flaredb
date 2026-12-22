@@ -279,7 +279,7 @@ pub async fn handle_stop(
         return Err(match cleared {
             Ok(()) => stop_error,
             Err(error) => anyhow::anyhow!(
-                "stopping '{table_name}' failed ({stop_error:#}) and clearing its rows failed ({error:#})"
+                "stopping '{table_name}' failed ({stop_error:#}) and finishing the stop failed ({error:#})"
             ),
         });
     }
@@ -427,7 +427,12 @@ async fn recover_stopped_table(
         repl_state
             .stop_recovery_pending
             .insert(table_name.to_owned());
-        crate::recovery::record_unavailable_table(repl_state, table_name, &error)?;
+        // Queries are refused before the empty table is published, so none reads
+        // it as a table with no rows.
+        let refused = crate::recovery::record_unavailable_table(repl_state, table_name, &error);
+        let emptied =
+            rust_olap::committed_recovery::publish_no_segments(catalog, &provider, table_name);
+        refused.and(emptied).with_context(|| format!("{error:#}"))?;
         return Err(error);
     }
     if repl_state.stop_recovery_pending.remove(table_name) {

@@ -1453,6 +1453,53 @@ mod key_store {
         });
     }
 
+    /// A failed stop releases the discarded rows even when the rebuild cannot
+    /// read Iceberg: their reservation is returned either way.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebuild_that_cannot_read_iceberg_releases_the_discarded_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = Rig::create(&dir, Kind::Upsert).await;
+        rig.append(&[1, 2], &[1, 2], 0);
+        assert_eq!(rig.seal().await, 0);
+        rig.append(&[1], &[10], 1);
+        let discarded = rig.segment();
+        let warehouse = dir.join("warehouse");
+        let access = |mode| {
+            std::fs::set_permissions(&warehouse, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        access(0o000);
+        let caches = RecoveryCaches::new();
+        let rebuilt = rust_olap::committed_recovery::recover_after_failed_stop(
+            &dir,
+            &rig.catalog,
+            rust_olap::committed_recovery::RecoveryTargets {
+                sink: rig.sink.as_ref(),
+                bitmap_registry: &rig.bitmaps,
+                pk_index_registry: &rig.pk,
+                parquet_metadata_cache: &caches.metadata,
+                star_tree_cache: &caches.star_tree,
+                inverted_cache: &caches.inverted,
+                bloom_cache: &caches.bloom,
+                range_cache: None,
+            },
+            &rig.provider,
+            TABLE,
+        )
+        .await;
+        access(0o755);
+        rebuilt.expect_err("Iceberg cannot be read");
+        rust_olap::committed_recovery::publish_no_segments(&rig.catalog, &rig.provider, TABLE)
+            .expect("publish the empty table");
+        assert_eq!(
+            Arc::strong_count(&discarded),
+            2,
+            "only the rig's slot and this test still hold the discarded rows"
+        );
+    }
+
     /// A refused DROP rebuilds a table that is still registered: the old
     /// manager's memory is given back first, so the rebuild does not need the
     /// pool to hold two tables' memtables.
