@@ -209,7 +209,7 @@ pub async fn read_source_batches_as(
     // A large file is scanned in parts. `collect` would interleave them, so
     // each part is collected on its own and they are joined in file order: an
     // upsert load resolves a repeated key by row order.
-    let batches = match df.collect_partitioned().await {
+    let batches: Vec<RecordBatch> = match df.collect_partitioned().await {
         Ok(parts) => parts.into_iter().flatten().collect(),
         Err(error) => {
             let error = anyhow::Error::from(error)
