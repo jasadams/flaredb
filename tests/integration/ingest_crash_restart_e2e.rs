@@ -1115,7 +1115,9 @@ mod key_store {
                     held.memtables + held.cache <= SMALL_BUDGET as u64,
                     "{held:?} against a {SMALL_BUDGET}-byte limit"
                 );
-                assert_eq!(pool.reserved() as u64, held.charged());
+                let charged = store.charged_bytes().expect("charge");
+                assert_eq!(charged as u64, held.charged());
+                assert!(pool.reserved() >= charged, "the charge is in the pool");
             }
         };
 
@@ -1432,13 +1434,13 @@ mod key_store {
         assert_charge_is_current(&rig, 1);
     }
 
-    /// The store holds `keyspaces` tables and the pool is charged with what it
+    /// The store holds `keyspaces` tables and its charge was left at what it
     /// holds. `rig.manager` is the manager from before a rebuild.
     fn assert_charge_is_current(rig: &Rig, keyspaces: usize) {
         let manager = rig.manager.as_ref().expect("upsert manager");
         let store = Arc::clone(manager.lock().unwrap().store());
         assert_eq!(store.keyspace_count(), keyspaces);
-        let charged = store.pool().reserved() as u64;
+        let charged = store.charged_bytes().expect("charge") as u64;
         assert_eq!(charged, store.charge().expect("measure").charged());
     }
 

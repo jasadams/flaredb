@@ -462,6 +462,14 @@ impl UpsertKeyStore {
         Ok(held)
     }
 
+    /// What the pool is charged for the store, as of the last measurement.
+    ///
+    /// # Errors
+    /// The store's lock is poisoned.
+    pub fn charged_bytes(&self) -> Result<usize> {
+        Ok(self.accounting()?.reservation.size())
+    }
+
     fn accounting(&self) -> Result<MutexGuard<'_, Accounting>> {
         self.accounting
             .lock()

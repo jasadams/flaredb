@@ -179,9 +179,9 @@ pub async fn handle_create(
         .transpose()
         .context("failed to parse upsert config JSON")?;
 
-    // An upsert table's key index (its keyspace and its memtable memory in the
-    // shared pool) is reserved first, so a pool that cannot cover it refuses the
-    // table before anything is created; a failed create gives it back.
+    // An upsert table's key index (its keyspace) is created first, so a store
+    // that cannot create it refuses the table before anything else is created; a
+    // failed create removes it.
     let reserved = match upsert_config.as_ref() {
         Some(upsert) if pk_index.get(&table_name)?.is_none() => {
             pk_index.reserve_table(&table_name, upsert)?;
@@ -468,8 +468,7 @@ mod drop_tests {
             roaring::RoaringBitmap::new(),
         )?;
         let pk_index = rust_olap::upsert::new_temporary_pk_index_registry()?;
-        // A first table holds the store's own memtable share; `t` is the second
-        // table and reserves its own memory from the pool.
+        // `first` stays: only the dropped table's keyspace may go.
         let upsert = UpsertConfig {
             mode: rust_olap::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
@@ -486,13 +485,6 @@ mod drop_tests {
         )?;
         let store = Arc::clone(pk_index.store());
         assert_eq!(store.keyspace_count(), 2);
-        let table_memory = store.budget().table_memtable_bytes();
-        let reserved_before = store.pool().reserved();
-        assert_eq!(
-            reserved_before,
-            store.budget().total + table_memory,
-            "the second table reserved its own memtable memory"
-        );
         let providers = new_table_provider_registry();
         let mutable_segments = Arc::new(RwLock::new(Vec::new()));
         let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
@@ -544,11 +536,6 @@ mod drop_tests {
             "the upsert key index must not outlive the table"
         );
         assert_eq!(store.keyspace_count(), 1, "the table's keyspace is deleted");
-        assert_eq!(
-            store.pool().reserved(),
-            reserved_before - table_memory,
-            "the table's memtable reservation is returned"
-        );
         assert!(
             get_table_provider(&providers, "t").is_none(),
             "the published provider and its snapshot cell must be released"
