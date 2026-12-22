@@ -350,25 +350,6 @@ impl MutableTableProvider {
         self.publish_mutable_locked(table_name)
     }
 
-    /// Remove every mutable source and rebuild the sealed set from the catalog,
-    /// as one snapshot: a reader goes from the old rows to the rebuilt table
-    /// with nothing in between.
-    ///
-    /// # Errors
-    /// The table or an immutable segment is missing, or a lock is poisoned.
-    pub fn clear_mutable_and_refresh(
-        &self,
-        catalog: &Arc<RwLock<Catalog>>,
-        table_name: &str,
-    ) -> Result<()> {
-        let _writer = self.publication_writer()?;
-        self.mutable_segments
-            .write()
-            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
-            .clear();
-        self.publish_from_catalog_locked(catalog, table_name)
-    }
-
     /// Publish the next snapshot from the catalog and the live mutable list.
     /// The caller holds the writer lock.
     pub(crate) fn publish_from_catalog_locked(
@@ -401,6 +382,16 @@ impl MutableTableProvider {
             metadata_cache: &self.parquet_metadata_cache,
             object_store: self.object_store_config.as_ref(),
         }
+    }
+
+    /// Remove every mutable source without publishing. The caller holds the
+    /// writer lock and publishes what replaces them.
+    pub(crate) fn remove_mutable_sources_locked(&self) -> Result<()> {
+        self.mutable_segments
+            .write()
+            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
+            .clear();
+        Ok(())
     }
 
     /// Run one catalog/validity change and publish the snapshot that reflects

@@ -131,21 +131,25 @@ pub async fn recover_committed_table(
     targets: RecoveryTargets<'_>,
     table: &str,
 ) -> Result<()> {
-    match recover_table(data_dir, catalog, targets, table).await {
+    match recover_table(data_dir, catalog, targets, table, None).await {
         Ok(()) => Ok(()),
-        Err(error) => {
-            // What this table's segments are is not known, so it serves none.
-            let replaced = catalog
-                .write()
-                .map_err(|poison| anyhow::anyhow!("catalog lock poisoned: {poison}"))
-                .and_then(|mut catalog| catalog.replace_segments(table, Vec::new()));
-            match replaced {
-                Ok(()) => Err(error),
-                Err(replace_error) => Err(anyhow::anyhow!(
-                    "{error:#}; serving no segments failed: {replace_error:#}"
-                )),
-            }
-        }
+        Err(error) => Err(with_no_segments(error, serve_no_segments(catalog, table))),
+    }
+}
+
+/// What a table's segments are is not known after a failed rebuild, so it serves
+/// none.
+fn serve_no_segments(catalog: &RwLock<Catalog>, table: &str) -> Result<()> {
+    catalog
+        .write()
+        .map_err(|poison| anyhow::anyhow!("catalog lock poisoned: {poison}"))?
+        .replace_segments(table, Vec::new())
+}
+
+fn with_no_segments(error: anyhow::Error, emptied: Result<()>) -> anyhow::Error {
+    match emptied {
+        Ok(()) => error,
+        Err(emptying) => anyhow::anyhow!("{error:#}; serving no segments failed: {emptying:#}"),
     }
 }
 
@@ -153,8 +157,10 @@ pub async fn recover_committed_table(
 ///
 /// The discarded rows had superseded committed ones in the key index and the
 /// validity bitmaps, so both are rebuilt from Iceberg. Queries keep reading the
-/// published snapshot until the rebuild is done, then see the committed rows in
-/// one swap. A failed rebuild publishes no rows.
+/// published snapshot until the rebuild is done. The rebuilt segments and
+/// validity are installed and published under the provider's writer lock, with
+/// the mutable sources removed, so no publication can pair the rebuilt validity
+/// with the discarded rows. A failed rebuild publishes no rows.
 ///
 /// # Errors
 /// The table's committed state cannot be rebuilt or published.
@@ -165,14 +171,15 @@ pub async fn recover_after_failed_stop(
     provider: &MutableTableProvider,
     table: &str,
 ) -> Result<()> {
-    let recovered = recover_committed_table(data_dir, catalog, targets, table).await;
-    let published = provider.clear_mutable_and_refresh(catalog, table);
-    match (recovered, published) {
-        (Ok(()), published) => published,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(publish)) => Err(anyhow::anyhow!(
-            "{error:#}; publishing the empty table failed: {publish:#}"
-        )),
+    match recover_table(data_dir, catalog, targets, table, Some(provider)).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let emptied = provider.with_publication(catalog, table, || {
+                provider.remove_mutable_sources_locked()?;
+                serve_no_segments(catalog, table)
+            });
+            Err(with_no_segments(error, emptied))
+        }
     }
 }
 
@@ -255,28 +262,40 @@ async fn recover_table(
     catalog: &Arc<RwLock<Catalog>>,
     targets: RecoveryTargets<'_>,
     table: &str,
+    provider: Option<&MutableTableProvider>,
 ) -> Result<()> {
     let committed = targets.sink.capture_committed_snapshot(table).await?;
     let files: &[CommittedDataFile] = committed.as_ref().map_or(&[], |view| &view.data_files);
     let inputs = table_inputs(catalog, table)?;
-    if let Some(upsert) = inputs.upsert.as_ref() {
-        install_upsert_state(targets, table, upsert, committed.as_ref(), files).await?;
+    let upsert = match inputs.upsert.as_ref() {
+        Some(upsert) => {
+            Some(rebuild_upsert_state(targets, table, upsert, committed.as_ref(), files).await?)
+        }
+        None => None,
+    };
+    let install = || install_committed_state(data_dir, catalog, targets, table, files, upsert);
+    match provider {
+        None => install(),
+        Some(provider) => provider.with_publication(catalog, table, || {
+            provider.remove_mutable_sources_locked()?;
+            install()
+        }),
     }
-    install_segments(data_dir, catalog, targets, table, files)
 }
 
 /// Install one catalog entry per committed data file, with the indexes its local
-/// record describes.
+/// record describes, and an upsert table's rebuilt validity and key index.
 ///
 /// The catalog stays write-locked from reading the records to installing them,
 /// so an index build cannot attach in between and be lost or have its file
 /// retired.
-fn install_segments(
+fn install_committed_state(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     targets: RecoveryTargets<'_>,
     table: &str,
     files: &[CommittedDataFile],
+    upsert: Option<RebuiltUpsertState>,
 ) -> Result<()> {
     let mut catalog = catalog
         .write()
@@ -322,7 +341,20 @@ fn install_segments(
         std::fs::create_dir_all(table_dir.join(&segment.id))?;
     }
 
-    catalog.replace_segments(table, segments)
+    let Some(upsert) = upsert else {
+        return catalog.replace_segments(table, segments);
+    };
+    // Publish the rebuilt table's validity as one generation: a reader never
+    // observes half a recovered table.
+    crate::bitmap_registry::register_bitmaps(targets.bitmap_registry, table, upsert.validity)?;
+    catalog.replace_segments(table, segments)?;
+    drop(catalog);
+    println!(
+        "Rebuilt PK index for '{table}': {} entries from {} segments",
+        upsert.manager.len(),
+        files.len(),
+    );
+    targets.pk_index_registry.insert(table, upsert.manager)
 }
 
 /// What the catalog holds for `table`, read under one short lock.
@@ -395,16 +427,21 @@ fn remove_uncommitted_segment_dirs(table_dir: &Path, files: &[CommittedDataFile]
     Ok(())
 }
 
+/// An upsert table's key index and validity, rebuilt and not yet installed.
+struct RebuiltUpsertState {
+    manager: PartitionUpsertManager,
+    validity: Vec<(String, roaring::RoaringBitmap)>,
+}
+
 /// Rebuild the primary-key index and the validity of every committed segment
-/// from the committed rows, in commit order, and publish them for queries and
-/// for the ingestion that follows.
-async fn install_upsert_state(
+/// from the committed rows, in commit order.
+async fn rebuild_upsert_state(
     targets: RecoveryTargets<'_>,
     table: &str,
     upsert: &UpsertConfig,
     committed: Option<&CommittedSnapshot>,
     files: &[CommittedDataFile],
-) -> Result<()> {
+) -> Result<RebuiltUpsertState> {
     // A table that is already registered (a refused DROP rebuilding it) gives its
     // keyspace and memtable memory back first, so the rebuild does not hold two.
     targets.pk_index_registry.release_table(table)?;
@@ -430,14 +467,5 @@ async fn install_upsert_state(
         validity.len() == files.len(),
         "committed validity must cover every committed segment"
     );
-    // Publish the rebuilt table's validity as one generation: a reader never
-    // observes half a recovered table.
-    crate::bitmap_registry::register_bitmaps(targets.bitmap_registry, table, validity)?;
-    println!(
-        "Rebuilt PK index for '{table}': {} entries from {} segments",
-        manager.len(),
-        files.len(),
-    );
-    targets.pk_index_registry.insert(table, manager)?;
-    Ok(())
+    Ok(RebuiltUpsertState { manager, validity })
 }
