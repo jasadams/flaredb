@@ -429,7 +429,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
   - **When flushing cannot keep up.** A write waits while the live memtables are over their
     share and some table has one still to be flushed (`RocksDB` `WriteBufferManager`
     `allow_stall`). fjall's workers end the wait; if one fails or panics, the waiting commit
-    returns an error. At most one warning every 10 s says writers are waiting. The limit is not
+    returns an error. At most one warning every 10 s says writers are waiting. Separately,
+    fjall holds a writer after its batch, for the table it wrote only, while that table has 4
+    sealed memtables or 30 level-0 runs (slowing it from 20). The limit is not
     exact: each writer already past the check adds its batch, and the flushed copies fjall
     keeps until the next rotation can hold memtables above their share. Measured at 64 MiB with
     32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block

@@ -507,7 +507,6 @@ impl UpsertKeyStore {
                 tracing::warn!(
                     memtable_bytes = held,
                     write_buffer_bytes = write_buffer,
-                    stalled_total_ms = self.stalled().as_millis(),
                     "upsert writes are waiting for key memtables to flush; --upsert-key-memory \
                      is too small for the write rate, or the disk is slow"
                 );
