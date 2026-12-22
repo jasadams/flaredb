@@ -398,6 +398,8 @@ mod drop_tests {
             comparison_column: None,
             max_entries: None,
         };
+        let registries = rust_olap::file_load::LoadRegistries::temporary()?;
+        registries.pk_index.reserve_table("u", &upsert)?;
         sink.create_table(
             &catalog,
             "u",
@@ -408,7 +410,6 @@ mod drop_tests {
             },
         )
         .await?;
-        let registries = rust_olap::file_load::LoadRegistries::temporary()?;
         for (name, content) in [("a.csv", "id\n1\n2\n3\n"), ("b.csv", "id\n2\n3\n4\n")] {
             let csv = root.path().join(name);
             std::fs::write(&csv, content)?;

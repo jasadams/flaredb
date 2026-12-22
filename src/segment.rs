@@ -206,15 +206,18 @@ pub async fn read_source_batches_as(
     let ctx = SessionContext::new();
     let df = read_source_file(&ctx, source_path, table).await?;
     let base_schema: SchemaRef = Arc::clone(df.schema().inner());
-    let batches = match df.collect().await {
-        Ok(batches) => batches,
+    // A large file is scanned in parts. `collect` would interleave them, so
+    // each part is collected on its own and they are joined in file order: an
+    // upsert load resolves a repeated key by row order.
+    let batches = match df.collect_partitioned().await {
+        Ok(parts) => parts.into_iter().flatten().collect(),
         Err(error) => {
             let error = anyhow::Error::from(error)
                 .context(format!("failed to read {}", source_path.display()));
             let is_csv = source_path.extension().is_some_and(|ext| ext == "csv");
             return Err(match table {
                 Some(table) if is_csv => {
-                    crate::load_source::explain_csv_error(&ctx, source_path, table, error).await
+                    crate::load_source::explain_csv_error(source_path, table, error).await
                 }
                 _ => error,
             });

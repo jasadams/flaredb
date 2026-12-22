@@ -1848,6 +1848,8 @@ async fn a_resumed_partition_shows_its_committed_offsets_before_any_new_record()
     .await;
     assert_eq!(source.stats(0).source_offset(), 41);
     assert_eq!(source.stats(0).durable_offset(), 41);
+    // A registered task is stopped only once its source is running.
+    runtime.start_source(&source.config).unwrap();
     source.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
 }

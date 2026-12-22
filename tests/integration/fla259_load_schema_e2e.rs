@@ -42,6 +42,12 @@ impl Fixture {
     }
 
     async fn create(&self, table: &str, fields: Vec<Field>, settings: TableSettings) {
+        if let Some(upsert) = &settings.upsert {
+            self.registries
+                .pk_index
+                .reserve_table(table, upsert)
+                .unwrap();
+        }
         self.sink
             .create_table(&self.catalog, table, &Schema::new(fields), settings)
             .await
@@ -299,4 +305,34 @@ async fn a_parquet_file_is_checked_against_its_values_not_its_nullability() {
     .unwrap();
     let file = t.parquet("required.parquet", &required);
     t.load("n", &file).await.unwrap();
+}
+
+/// A file large enough for the scan to be split into parts keeps its row order:
+/// an upsert load resolves a repeated key by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_large_file_is_read_in_file_order() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.csv");
+    let rows = 600_000_i64;
+    let mut content = String::from("id,pad\n");
+    for id in 0..rows {
+        writeln!(content, "{id},abcdefghijklmnopqrstuvwxyz").unwrap();
+    }
+    std::fs::write(&path, content).unwrap();
+
+    let (_, batches) = rust_olap::segment::read_source_batches(&path, None)
+        .await
+        .unwrap();
+
+    let ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            ids.unwrap().values().iter().copied()
+        })
+        .collect();
+    assert_eq!(ids.len(), usize::try_from(rows).unwrap());
+    assert!(ids.is_sorted(), "rows were reordered by the read");
 }

@@ -20,7 +20,7 @@ use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
 use datafusion::arrow::csv::reader::Format;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::util::display::FormatOptions;
-use datafusion::prelude::{CsvReadOptions, DataFrame, SessionContext};
+use datafusion::prelude::{CsvReadOptions, DataFrame, SessionConfig, SessionContext};
 use futures::StreamExt as _;
 
 /// The column names of a CSV file's header row, in file order.
@@ -115,24 +115,15 @@ pub async fn open_csv(
 /// reports a column by position only, so the file is read once more as text.
 ///
 /// Returns `error` with the file name when no single value can be singled out.
-pub async fn explain_csv_error(
-    ctx: &SessionContext,
-    path: &Path,
-    table: &Schema,
-    error: anyhow::Error,
-) -> anyhow::Error {
-    match find_unreadable_value(ctx, path, table).await {
+pub async fn explain_csv_error(path: &Path, table: &Schema, error: anyhow::Error) -> anyhow::Error {
+    match find_unreadable_value(path, table).await {
         Ok(Some(found)) => error.context(found),
         Ok(None) => error,
         Err(second) => error.context(format!("locating the bad value also failed: {second:#}")),
     }
 }
 
-async fn find_unreadable_value(
-    ctx: &SessionContext,
-    path: &Path,
-    table: &Schema,
-) -> Result<Option<String>> {
+async fn find_unreadable_value(path: &Path, table: &Schema) -> Result<Option<String>> {
     let text = Schema::new(
         csv_header(path)?
             .into_iter()
@@ -140,6 +131,8 @@ async fn find_unreadable_value(
             .collect::<Vec<_>>(),
     );
     let url = path.to_str().context("source path is not valid UTF-8")?;
+    // One partition, so rows arrive in file order and can be numbered.
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
     let mut stream = ctx
         .read_csv(url, CsvReadOptions::new().schema(&text))
         .await?
