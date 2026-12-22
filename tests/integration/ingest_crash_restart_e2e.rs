@@ -1028,7 +1028,10 @@ async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_win
 mod key_store {
     use super::*;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use rust_olap::upsert::key_store::{StoredLocation, TableKeys, UpsertKeyStore, encode_key};
+    use rust_olap::upsert::key_store::{
+        DEFAULT_MEMTABLE_HEADROOM_BYTES, StoredLocation, TableKeys, UpsertKeyStore, available_cpus,
+        cache_need_bytes, encode_key,
+    };
 
     /// A small limit: its memtables hold a few tens of thousands of keys, so
     /// most of the table's keys must live on disk.
@@ -1562,11 +1565,14 @@ mod key_store {
         let dir = tmp.path().join("data");
         let rig = Rig::create(&dir, Kind::Upsert).await;
         drop(rig);
-        // The `--upsert-key-memory` to measure at; the default's floor on 10 CPUs.
+        // The `--upsert-key-memory` to measure at; unset, the default's floor
+        // (the cache need plus the memtable headroom).
         let limit: usize = std::env::var("FLA251_KEY_MEMORY_BYTES")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(421_242_624);
+            .unwrap_or_else(|| {
+                cache_need_bytes(available_cpus()) + DEFAULT_MEMTABLE_HEADROOM_BYTES
+            });
         let store = UpsertKeyStore::open_temporary(limit).expect("temporary key store");
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
         let report = |phase: &str, rows: i64, elapsed: std::time::Duration| {
