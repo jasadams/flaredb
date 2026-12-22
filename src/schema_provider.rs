@@ -160,7 +160,7 @@ fn query_gate_refusal(registry: &RecoveryRegistry, name: &str) -> Option<String>
         QueryGate::Open => None,
         QueryGate::Recovering => Some(format!("table '{name}' is recovering; retry shortly")),
         QueryGate::Unavailable(cause) => Some(format!(
-            "table '{name}' is unavailable: it could not be rebuilt from Iceberg at startup: {cause}"
+            "table '{name}' is unavailable: it could not be rebuilt from Iceberg: {cause}"
         )),
         QueryGate::Unknown => Some(format!(
             "the recovery status of table '{name}' could not be read; retry shortly"
@@ -735,7 +735,7 @@ mod tests {
         );
     }
 
-    /// A table whose committed state could not be rebuilt at startup refuses its
+    /// A table whose committed state could not be rebuilt refuses its
     /// queries with the table and the cause; it never looks empty.
     #[tokio::test]
     async fn an_unavailable_table_refuses_queries_with_its_cause() {

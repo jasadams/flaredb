@@ -72,8 +72,8 @@ pub enum RecoveryStatus {
     /// The table's recovery failed. It is no longer gated (queries proceed and
     /// surface the underlying fault) but the failure is recorded for `/health`.
     Failed,
-    /// The table's committed state could not be rebuilt from Iceberg at startup,
-    /// so its data is not known. Queries against it are refused with the cause
+    /// The table's committed state could not be rebuilt from Iceberg (at startup,
+    /// or after a failed stop), so its data is not known. Queries against it are refused with the cause
     /// (see [`unavailable_cause_nonblocking`]) instead of answering from stale or
     /// empty state.
     Unavailable,

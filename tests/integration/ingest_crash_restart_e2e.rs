@@ -93,8 +93,6 @@ struct Rig {
     /// The live mutable segment of each partition, by partition number.
     segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
     manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
-    /// The provider's list of live mutable segments.
-    list: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
 }
 
 impl Rig {
@@ -228,7 +226,6 @@ impl Rig {
                 .map(|(partition, segment)| (partition, Mutex::new(segment)))
                 .collect(),
             manager,
-            list,
         }
     }
 
@@ -355,8 +352,20 @@ impl Rig {
 
     /// Every row a reader sees, as `id=v` sorted by id.
     async fn rows(&self) -> Vec<String> {
-        let batches = self
-            .ctx
+        self.rows_in(&self.ctx).await
+    }
+
+    /// [`Self::rows`] through the provider alone: planning reads no catalog, so it
+    /// answers while the catalog is locked.
+    async fn rows_from_snapshot(&self) -> Vec<String> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table(TABLE, Arc::clone(&self.provider) as _)
+            .expect("register the provider");
+        self.rows_in(&ctx).await
+    }
+
+    async fn rows_in(&self, ctx: &datafusion::prelude::SessionContext) -> Vec<String> {
+        let batches = ctx
             .sql("SELECT id, v FROM events ORDER BY id, v")
             .await
             .expect("plan")
@@ -1387,39 +1396,108 @@ mod key_store {
         assert_eq!(manager.len(), 3, "the count follows the scan");
     }
 
-    /// What a stop does to a key whose sealed row a discarded hot row had
-    /// superseded. Sealed 1=1, hot 1=2, stop, query, ingest again (the
-    /// topic replays the discarded record), query.
+    /// Another writer (an index build) publishing while a failed stop's rebuild
+    /// is installing never pairs the rebuilt validity with the discarded rows.
+    /// A held catalog read lock stops the rebuild at its install.
+    #[test]
+    fn a_publication_during_the_rebuild_after_a_failed_stop_shows_each_key_once() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let rig = runtime.block_on(async {
+            let rig = Rig::create(&dir, Kind::Upsert).await;
+            rig.append(&[1, 2], &[1, 2], 0);
+            assert_eq!(rig.seal().await, 0);
+            rig.append(&[1], &[10], 1);
+            rig
+        });
+        let caches = RecoveryCaches::new();
+        let (published, rows) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = rig.catalog.read().unwrap();
+            let rebuild = scope.spawn(|| {
+                runtime.block_on(rust_olap::committed_recovery::recover_after_failed_stop(
+                    &dir,
+                    &rig.catalog,
+                    rust_olap::committed_recovery::RecoveryTargets {
+                        sink: rig.sink.as_ref(),
+                        bitmap_registry: &rig.bitmaps,
+                        pk_index_registry: &rig.pk,
+                        parquet_metadata_cache: &caches.metadata,
+                        star_tree_cache: &caches.star_tree,
+                        inverted_cache: &caches.inverted,
+                        bloom_cache: &caches.bloom,
+                        range_cache: None,
+                    },
+                    &rig.provider,
+                    TABLE,
+                ))
+            });
+            // A queued writer refuses new readers: the rebuild has reached its install.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while rig.catalog.try_read().is_ok() {
+                assert!(std::time::Instant::now() < deadline, "no install");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            scope.spawn(|| {
+                rig.provider.publish_current(TABLE).expect("publish");
+                published
+                    .send(runtime.block_on(rig.rows_from_snapshot()))
+                    .expect("report rows");
+            });
+            let early = rows.recv_timeout(std::time::Duration::from_secs(2));
+            drop(reader);
+            rebuild.join().unwrap().expect("rebuild");
+            let seen = early.unwrap_or_else(|_| rows.recv().expect("rows"));
+            assert_eq!(seen, expected(&[(1, 1), (2, 2)]));
+        });
+    }
+
+    /// A failed stop releases the discarded rows even when the rebuild cannot
+    /// read Iceberg: their reservation is returned either way.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "a stop hides a key whose sealed row a discarded hot row superseded; FLA-256"]
-    async fn stop_then_ingest_again_after_a_hot_row_superseded_a_sealed_one() {
+    async fn a_rebuild_that_cannot_read_iceberg_releases_the_discarded_rows() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("data");
         let rig = Rig::create(&dir, Kind::Upsert).await;
         rig.append(&[1, 2], &[1, 2], 0);
         assert_eq!(rig.seal().await, 0);
         rig.append(&[1], &[10], 1);
-        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
-        // .stop: the unsealed rows are discarded.
         let discarded = rig.segment();
-        rig.provider.clear_mutable(TABLE).unwrap();
-        rig.manager
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .discard_mutables(std::slice::from_ref(&discarded))
-            .unwrap();
-        // The discarded hot row is gone, so key 1 is back to its sealed value.
-        assert_eq!(rig.rows().await, expected(&[(1, 1), (2, 2)]));
-        // .ingest again: a new live segment resumes after the committed offset
-        // and the topic replays the discarded record.
-        let successor = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 1));
-        rig.list.write().unwrap().push(Arc::clone(&successor));
-        *rig.slot(0).lock().unwrap() = successor;
-        rig.provider.publish_current(TABLE).unwrap();
-        rig.append(&[1], &[10], 1);
-        assert_eq!(rig.rows().await, expected(&[(1, 10), (2, 2)]));
+        let warehouse = dir.join("warehouse");
+        let access = |mode| {
+            std::fs::set_permissions(&warehouse, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        access(0o000);
+        let caches = RecoveryCaches::new();
+        let rebuilt = rust_olap::committed_recovery::recover_after_failed_stop(
+            &dir,
+            &rig.catalog,
+            rust_olap::committed_recovery::RecoveryTargets {
+                sink: rig.sink.as_ref(),
+                bitmap_registry: &rig.bitmaps,
+                pk_index_registry: &rig.pk,
+                parquet_metadata_cache: &caches.metadata,
+                star_tree_cache: &caches.star_tree,
+                inverted_cache: &caches.inverted,
+                bloom_cache: &caches.bloom,
+                range_cache: None,
+            },
+            &rig.provider,
+            TABLE,
+        )
+        .await;
+        access(0o755);
+        rebuilt.expect_err("Iceberg cannot be read");
+        rust_olap::committed_recovery::publish_no_segments(&rig.catalog, &rig.provider, TABLE)
+            .expect("publish the empty table");
+        assert_eq!(
+            Arc::strong_count(&discarded),
+            2,
+            "only the rig's slot and this test still hold the discarded rows"
+        );
     }
 
     /// A refused DROP rebuilds a table that is still registered: the old

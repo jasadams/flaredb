@@ -224,6 +224,13 @@ Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
   data file). Tables are marked `Recovering` until ingestion resumes (`src/health.rs`); a table
   whose committed state cannot be read is `Unavailable`: it serves no segments, queries are
   refused with the table and the cause, `/health` is degraded, and no ingestion starts.
+- **A failed stop** (`handle_stop`, `src/repl/commands/ingestion.rs`): a successful `.stop` seals
+  every admitted row. One that cannot (the warehouse cannot be written) discards the rows past
+  the last commit, which the topic replays. In an upsert table those rows had superseded committed
+  ones, so the table is rebuilt from Iceberg as at startup (`recover_after_failed_stop`); queries
+  keep the published snapshot until the committed rows replace it. A rebuild that fails (the
+  warehouse cannot be read, or the pool refuses its memory) leaves the table `Unavailable`, and
+  `.stop` or `.ingest` retries it once the cause is gone.
 - **Files.** `.load` and the REPL load CSV or Parquet through the one seal function
   (`seal_loaded` in `src/file_load.rs`). `.load <path> <table>` takes a file, a directory
   (every `.parquet` and `.csv` file directly in it, hidden files skipped, a leading `~` expanded) or a glob; `load_files` loads the files one

@@ -343,10 +343,7 @@ impl MutableTableProvider {
     /// A lock is poisoned.
     pub fn clear_mutable(&self, table_name: &str) -> Result<()> {
         let _writer = self.publication_writer()?;
-        self.mutable_segments
-            .write()
-            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
-            .clear();
+        self.remove_mutable_sources_locked()?;
         self.publish_mutable_locked(table_name)
     }
 
@@ -382,6 +379,16 @@ impl MutableTableProvider {
             metadata_cache: &self.parquet_metadata_cache,
             object_store: self.object_store_config.as_ref(),
         }
+    }
+
+    /// Remove every mutable source without publishing. The caller holds the
+    /// writer lock and publishes what replaces them.
+    pub(crate) fn remove_mutable_sources_locked(&self) -> Result<()> {
+        self.mutable_segments
+            .write()
+            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
+            .clear();
+        Ok(())
     }
 
     /// Run one catalog/validity change and publish the snapshot that reflects
