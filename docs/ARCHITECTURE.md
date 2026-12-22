@@ -430,7 +430,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   The same budget covers planning and the whole `DoGet` batch stream (forwarded from a
   producer task that is aborted on expiry or client disconnect); expiry is gRPC
   `DEADLINE_EXCEEDED` with `reader lifetime: deadline exceeded`. The REPL applies the same
-  budget around one statement and prints `query timed out after {n}s`.
+  budget around planning and running one statement (not printing its result) and prints
+  `query timed out after {n}s`.
 - Both listeners are bound before either serves, in server and REPL mode; a taken address
   stops the start. With neither flag, `FLAREDB_DEFAULT_HTTP` (set by the container image)
   names the HTTP address. Server mode shuts down in order on SIGINT or SIGTERM.

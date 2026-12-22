@@ -668,10 +668,13 @@ pub fn reaggregate(
     }
 }
 
-/// Fail once `cancel` is cancelled, looking every 8192 items: often enough to
-/// stop within milliseconds, rare enough to cost nothing.
+/// How many rows a merge loop works through between looks at its token: often
+/// enough to stop within milliseconds, rare enough to cost nothing.
+const CANCEL_CHECK_ROWS: usize = 8192;
+
+/// Fail if `item` is due a check and `cancel` is cancelled.
 fn check_cancelled(item: usize, cancel: &CancellationToken) -> Result<()> {
-    if item.is_multiple_of(8192) && cancel.is_cancelled() {
+    if item.is_multiple_of(CANCEL_CHECK_ROWS) && cancel.is_cancelled() {
         bail!("query cancelled");
     }
     Ok(())
@@ -1494,8 +1497,15 @@ fn reaggregate_grouped(
     let mut first_rows: Vec<u32> = Vec::with_capacity(out_rows);
     let mut accumulators = GroupedMetricAccumulators::new(num_metrics);
 
-    for (group, row_indices) in groups.values().enumerate() {
-        check_cancelled(group, cancel)?;
+    // Counted in rows, not groups: a group holds a row from every segment that
+    // has its key.
+    let mut unchecked_rows = 0;
+    for row_indices in groups.values() {
+        unchecked_rows += row_indices.len();
+        if unchecked_rows >= CANCEL_CHECK_ROWS {
+            check_cancelled(0, cancel)?;
+            unchecked_rows = 0;
+        }
         first_rows
             .push(u32::try_from(row_indices[0]).context("re-aggregation input exceeds u32 rows")?);
         accumulators.accumulate_group(batch, num_gb, &request.aggregates, row_indices)?;
@@ -1743,6 +1753,8 @@ pub fn filter_batches_by_bitmap(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_cancelled_merge_stops_with_an_error() {
         let cancel = CancellationToken::new();
@@ -1764,8 +1776,6 @@ mod tests {
 
         assert_eq!(error.to_string(), "query cancelled");
     }
-
-    use super::*;
 
     #[test]
     fn aggregation_request_construction() {

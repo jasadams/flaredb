@@ -823,34 +823,12 @@ impl SegmentQueryExec {
 
         // Use the cached scan context for batched parquet scanning.
         if batched_scan_count > 0 {
-            let scan_batch = if let Some(ref sc) = self.scan_ctx {
-                execute_scan_query(&sc.ctx, &sc.view_name, request)
-                    .await
-                    .map_err(|e| DataFusionError::Execution(format!("batched scan failed: {e}")))?
-            } else {
-                // Fallback: no cached context — scan each segment concurrently
-                // (same bounded-async pattern, S3 latency overlaps).
-                let fallback_segments: Vec<Arc<dyn Segment>> = self
-                    .segments
-                    .iter()
-                    .filter(|s| !s.can_use_index(request))
-                    .filter(|s| s.parquet_path().is_some())
-                    .map(Arc::clone)
-                    .collect();
-                let results = scan_segments_concurrently(
-                    fallback_segments,
-                    request,
-                    &ScanExecutionContext::from_task(&context),
-                )
-                .await;
-                let mut batches = Vec::new();
-                for r in results {
-                    batches.push(r.map_err(DataFusionError::Execution)?);
-                }
-
-                crate::segment_query::reaggregate(&batches, request, &cancel)
-                    .map_err(|e| DataFusionError::Execution(format!("reaggregate failed: {e}")))?
-            };
+            let scan = self.scan_ctx.as_ref().ok_or_else(|| {
+                DataFusionError::Internal("batched segments without a scan context".to_owned())
+            })?;
+            let scan_batch = execute_scan_query(&scan.ctx, &scan.view_name, request)
+                .await
+                .map_err(|e| DataFusionError::Execution(format!("batched scan failed: {e}")))?;
             per_segment_batches.push(scan_batch);
         }
 
@@ -926,8 +904,8 @@ impl SegmentQueryExec {
                         &cpu_cancel,
                     )
                     .map_err(|e| {
-                            DataFusionError::Execution(format!("HLL finalization failed: {e}"))
-                        })?;
+                        DataFusionError::Execution(format!("HLL finalization failed: {e}"))
+                    })?;
                 let hll_us = t_hll.elapsed().as_micros();
 
                 Ok((final_batch, normalize_us, reagg_us, hll_us))

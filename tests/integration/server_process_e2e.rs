@@ -2618,3 +2618,28 @@ async fn a_query_past_its_timeout_is_reported_on_time_and_stops_at_every_entry_p
         .expect(expectrl::Eof)
         .expect(".quit did not return after timed-out queries");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_that_takes_longer_to_print_than_the_timeout_has_not_timed_out() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mut server = Server::start_repl(&data_dir, &["--query-timeout-secs", "1"]).await;
+
+    // Ready at once; its table takes seconds to print.
+    server
+        .terminal
+        .as_mut()
+        .unwrap()
+        .send_line("SELECT * FROM generate_series(1, 200000);")
+        .expect("type into the terminal");
+    let mut printed = String::new();
+    while !printed.contains(" row(s) in ") && !printed.contains("query timed out") {
+        printed.push_str(&server.wait_for_prompt());
+    }
+
+    assert!(
+        !printed.contains("query timed out"),
+        "a finished query was reported as timed out"
+    );
+    assert!(printed.contains("200000 row(s) in "));
+}
