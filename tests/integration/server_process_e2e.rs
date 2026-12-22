@@ -2105,7 +2105,7 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
 /// FLA-257: the container's start: no arguments, no terminal, the listener from
 /// `FLAREDB_DEFAULT_HTTP`.
 #[tokio::test]
-async fn starting_with_no_arguments_and_no_terminal_serves_flaredb_http() {
+async fn starting_with_no_arguments_and_no_terminal_serves_the_default_http() {
     let tmp = TempDir::new().unwrap();
     let port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2195,4 +2195,17 @@ async fn sigterm_shuts_the_server_down_cleanly() {
     let log = server.log_text();
     assert!(status.success(), "{status}: {log}");
     assert!(log.contains("Shutting down..."), "{log}");
+}
+
+/// FLA-257: an empty Flight token stops the start instead of leaving a process
+/// with no Flight listener.
+#[test]
+fn an_empty_flight_token_stops_the_start() {
+    let tmp = TempDir::new().unwrap();
+    let (status, log) = Server::exits(
+        &tmp.path().join("data"),
+        &["--flight", "127.0.0.1:0", "--flight-token", ""],
+    );
+    assert!(!status.success(), "{log}");
+    assert!(log.contains("--flight-token must not be empty"), "{log}");
 }

@@ -361,6 +361,9 @@ async fn main() -> Result<()> {
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(error).context(cli::DEFAULT_HTTP_ENV),
     };
+    if cli.flight.is_some() && cli.flight_token.as_deref() == Some("") {
+        bail!("--flight-token must not be empty; omit the flag to disable authentication");
+    }
     // Both listeners are bound before anything is served, so a taken address
     // stops the process instead of leaving it running without a listener.
     let http_listener = bind_listener(
@@ -497,6 +500,9 @@ async fn main() -> Result<()> {
         println!("FlareDB server mode");
         println!("Data directory: {}", data_dir.display());
         println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
+        // Installed before anything is served or recovered, so a signal that
+        // arrives from here on ends in the orderly shutdown below.
+        let shutdown = shutdown_signal()?;
 
         if let Some(listener) = http_listener {
             let http_state = http_api::AppState {
@@ -541,9 +547,6 @@ async fn main() -> Result<()> {
         // process. The task marks each table `Ready` as its pipeline resumes
         // (`Failed` on a per-table error, without aborting the others), then
         // awaits Ctrl+C or SIGTERM and performs the orderly shutdown.
-        // Installed before recovery, so a signal that arrives during it is kept
-        // and ends in the orderly shutdown below.
-        let shutdown = shutdown_signal()?;
         let recovery_ctx = ctx.clone();
         let recovery_catalog = Arc::clone(&catalog_arc);
         let recovery_data_dir = data_dir.clone();
