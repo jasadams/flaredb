@@ -1427,6 +1427,19 @@ mod key_store {
             let seen = early.unwrap_or_else(|_| rows.recv().expect("rows"));
             assert_eq!(seen, expected(&[(1, 1), (2, 2)]));
         });
+        // One keyspace, the rebuilt one, and the pool charged with what the
+        // store holds now.
+        assert_charge_is_current(&rig, 1);
+    }
+
+    /// The store holds `keyspaces` tables and the pool is charged with what it
+    /// holds. `rig.manager` is the manager from before a rebuild.
+    fn assert_charge_is_current(rig: &Rig, keyspaces: usize) {
+        let manager = rig.manager.as_ref().expect("upsert manager");
+        let store = Arc::clone(manager.lock().unwrap().store());
+        assert_eq!(store.keyspace_count(), keyspaces);
+        let charged = store.pool().reserved() as u64;
+        assert_eq!(charged, store.charge().expect("measure").charged());
     }
 
     /// A failed stop releases the discarded rows even when the rebuild cannot
@@ -1474,6 +1487,7 @@ mod key_store {
             2,
             "only the rig's slot and this test still hold the discarded rows"
         );
+        assert_charge_is_current(&rig, 0);
     }
 
     /// An admission that fails before it publishes changes nothing: no rows are
