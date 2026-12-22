@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray};
-use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::csv::reader::Format;
+use datafusion::arrow::csv::{ReaderBuilder, WriterBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use datafusion::arrow::util::display::FormatOptions;
 use datafusion::prelude::{CsvReadOptions, DataFrame, SessionConfig, SessionContext};
 use futures::StreamExt as _;
 
@@ -138,37 +138,73 @@ async fn find_unreadable_value(path: &Path, table: &Schema) -> Result<Option<Str
         .await?
         .execute_stream()
         .await?;
-    let options = CastOptions {
-        safe: true,
-        format_options: FormatOptions::default(),
-    };
     let mut rows_before = 0_usize;
     while let Some(batch) = stream.next().await {
         let batch = batch?;
-        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        let schema = batch.schema();
+        let mut first: Option<(usize, &Field, &ArrayRef)> = None;
+        for (field, column) in schema.fields().iter().zip(batch.columns()) {
             let Ok(declared) = table.field_with_name(field.name()) else {
                 continue;
             };
-            let typed = cast_with_options(column, declared.data_type(), &options)?;
-            let bad = (0..column.len()).find(|&row| column.is_valid(row) && typed.is_null(row));
-            if let Some(row) = bad {
-                let values = column
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .context("a text column is not a string array")?;
-                return Ok(Some(format!(
-                    "{}: column '{}' is declared {}, but data row {} has '{}'",
-                    path.display(),
-                    field.name(),
-                    declared.data_type(),
-                    rows_before + row + 1,
-                    values.value(row),
-                )));
+            let row = first_refused_row(column, declared.data_type())?;
+            if let Some(row) = row
+                && first.is_none_or(|(earliest, ..)| row < earliest)
+            {
+                first = Some((row, declared, column));
             }
+        }
+        if let Some((row, declared, column)) = first {
+            let values = column
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .context("a text column is not a string array")?;
+            return Ok(Some(format!(
+                "{}: column '{}' is declared {}, but data row {} has '{}'",
+                path.display(),
+                declared.name(),
+                declared.data_type(),
+                rows_before + row + 1,
+                values.value(row),
+            )));
         }
         rows_before += batch.num_rows();
     }
     Ok(None)
+}
+
+/// The first of `values` the CSV reader refuses as `data_type`.
+fn first_refused_row(values: &ArrayRef, data_type: &DataType) -> Result<Option<usize>> {
+    if csv_reader_accepts(values, data_type)? {
+        return Ok(None);
+    }
+    // Halve the range that holds the first refusal until one row is left.
+    let (mut start, mut end) = (0, values.len());
+    while end - start > 1 {
+        let middle = start + (end - start) / 2;
+        if csv_reader_accepts(&values.slice(start, middle - start), data_type)? {
+            start = middle;
+        } else {
+            end = middle;
+        }
+    }
+    Ok(Some(start))
+}
+
+/// Whether the CSV reader reads every one of the text `values` as `data_type`.
+/// They are written back out as CSV so that the reader which failed the load is
+/// the one that judges them.
+fn csv_reader_accepts(values: &ArrayRef, data_type: &DataType) -> Result<bool> {
+    let column =
+        |data_type: DataType| Arc::new(Schema::new(vec![Field::new("value", data_type, true)]));
+    let batch = RecordBatch::try_new(column(DataType::Utf8), vec![Arc::clone(values)])?;
+    let mut bytes = Vec::new();
+    WriterBuilder::new()
+        .with_header(false)
+        .build(&mut bytes)
+        .write(&batch)?;
+    let mut reader = ReaderBuilder::new(column(data_type.clone())).build(bytes.as_slice())?;
+    Ok(reader.all(|read| read.is_ok()))
 }
 
 /// Reorder a file's batches to the table's columns and nullability.

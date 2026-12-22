@@ -160,7 +160,7 @@ impl TableSnapshot {
     /// # Errors
     /// A mutable segment holds more rows than a bitmap can address.
     pub fn row_counts(&self) -> anyhow::Result<RowCounts> {
-        let mut counts = RowCounts::sealed(&self.sealed_metadata, self.validity());
+        let mut counts = RowCounts::sealed(&self.sealed_metadata, self.validity())?;
         for view in self.mutable.iter() {
             let live = match view.validity() {
                 Some(bitmap) => {
@@ -238,18 +238,22 @@ impl RowCounts {
 
     /// The counts of sealed segments under one validity generation. A segment
     /// without a bitmap has every row live.
-    #[must_use]
-    pub fn sealed(segments: &[SegmentMetadata], validity: Option<&TableValidity>) -> Self {
+    ///
+    /// # Errors
+    /// A bitmap holds more rows than can be counted.
+    pub fn sealed(
+        segments: &[SegmentMetadata],
+        validity: Option<&TableValidity>,
+    ) -> anyhow::Result<Self> {
         let mut counts = Self::default();
         for segment in segments {
-            let live = validity
-                .and_then(|validity| validity.segment(&segment.id))
-                .map_or(segment.row_count, |bitmap| {
-                    usize::try_from(bitmap.len()).unwrap_or(usize::MAX)
-                });
+            let live = match validity.and_then(|validity| validity.segment(&segment.id)) {
+                Some(bitmap) => usize::try_from(bitmap.len()).context("live row count overflow")?,
+                None => segment.row_count,
+            };
             counts.add(segment.row_count, live);
         }
-        counts
+        Ok(counts)
     }
 }
 

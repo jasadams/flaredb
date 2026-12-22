@@ -234,6 +234,50 @@ async fn an_unreadable_value_names_the_file_column_and_value() {
     );
 }
 
+/// The culprit is found by the CSV reader's own rules, which refuse `yes` as a
+/// Boolean.
+#[tokio::test]
+async fn a_value_only_the_csv_reader_refuses_names_its_column() {
+    let t = Fixture::new().await;
+    t.create(
+        "t",
+        vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("active", DataType::Boolean, true),
+        ],
+        TableSettings::default(),
+    )
+    .await;
+    let bad = t.file("flags.csv", "id,active\n1,true\n2,yes\n");
+    let error = t.refused("t", &bad).await;
+    assert!(
+        error.contains("column 'active' is declared Boolean, but data row 2 has 'yes'"),
+        "{error}"
+    );
+}
+
+/// The CSV reader accepts `1e2` as a decimal, so it is not blamed for a bad
+/// value further on.
+#[tokio::test]
+async fn a_value_the_csv_reader_accepts_is_not_blamed() {
+    let t = Fixture::new().await;
+    t.create(
+        "t",
+        vec![
+            Field::new("price", DataType::Decimal128(10, 2), true),
+            Field::new("id", DataType::Int64, true),
+        ],
+        TableSettings::default(),
+    )
+    .await;
+    let bad = t.file("prices.csv", "price,id\n1e2,1\n2.50,two\n");
+    let error = t.refused("t", &bad).await;
+    assert!(
+        error.contains("column 'id' is declared Int64, but data row 2 has 'two'"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn a_repeated_header_name_and_a_type_csv_cannot_hold_are_refused() {
     let t = Fixture::new().await;
@@ -322,10 +366,50 @@ async fn a_large_file_is_read_in_file_order() {
     }
     std::fs::write(&path, content).unwrap();
 
-    let (_, batches) = rust_olap::segment::read_source_batches(&path, None)
+    assert_read_in_order(&path, rows).await;
+}
+
+/// The same for a Parquet file split between parts by its row groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_large_parquet_file_is_read_in_file_order() {
+    use datafusion::parquet::file::properties::WriterProperties;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("pad", DataType::Utf8, true),
+    ]));
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(20_000))
+        .set_dictionary_enabled(false)
+        .build();
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(properties)).unwrap();
+    let rows = 1_000_000_i64;
+    for start in (0..rows).step_by(20_000) {
+        let ids: Vec<i64> = (start..start + 20_000).collect();
+        let pad = vec!["abcdefghijklmnopqrstuvwxyz"; ids.len()];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(pad)),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+    }
+    writer.close().unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 20 * 1024 * 1024);
+
+    assert_read_in_order(&path, rows).await;
+}
+
+async fn assert_read_in_order(path: &Path, rows: i64) {
+    let (_, batches) = rust_olap::segment::read_source_batches(path, None)
         .await
         .unwrap();
-
     let ids: Vec<i64> = batches
         .iter()
         .flat_map(|batch| {

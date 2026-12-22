@@ -58,7 +58,7 @@ fn table_lines(
                 (snapshot.sealed_metadata().len(), snapshot.row_counts()?)
             } else {
                 let validity = table_validity(bitmaps, &name)?;
-                (sealed.len(), RowCounts::sealed(&sealed, validity.as_ref()))
+                (sealed.len(), RowCounts::sealed(&sealed, validity.as_ref())?)
             };
             let superseded = if rows.superseded == 0 {
                 String::new()
