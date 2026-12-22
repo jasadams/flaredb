@@ -3,38 +3,74 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
+use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
 use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::ingestion::mutable_table_provider::{TableProviderRegistry, get_table_provider};
 use rust_olap::table_settings::TableSettings;
+use rust_olap::table_snapshot::RowCounts;
 use rust_olap::upsert::UpsertConfig;
 
-pub fn handle_tables(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
-    let cat = catalog
-        .read()
-        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-    let mut names: Vec<&str> = cat.list_tables();
-    names.sort_unstable();
-    let table_info: Vec<(String, usize, usize)> = names
-        .iter()
-        .filter_map(|name| {
-            cat.get_table(name).map(|table| {
-                let segment_count = table.segments().len();
-                let total_rows: usize = table.segments().iter().map(|s| s.row_count).sum();
-                ((*name).to_owned(), segment_count, total_rows)
-            })
-        })
-        .collect();
-    drop(cat);
-
-    if table_info.is_empty() {
+pub fn handle_tables(
+    catalog: &Arc<RwLock<Catalog>>,
+    providers: &TableProviderRegistry,
+    bitmaps: &BitmapRegistry,
+) -> Result<()> {
+    let lines = table_lines(catalog, providers, bitmaps)?;
+    if lines.is_empty() {
         println!("No tables registered. Use .load <path> <table_name>");
-        return Ok(());
     }
-
-    for (name, segment_count, total_rows) in &table_info {
-        println!("  {name}  ({segment_count} segments, {total_rows} rows)");
+    for line in lines {
+        println!("{line}");
     }
-
     Ok(())
+}
+
+/// One `.tables` line per table, in name order. The row count is the rows a
+/// query sees; rows an upsert replaced that are still stored are named apart.
+///
+/// Counted from memory alone: the published snapshot of a table that has a live
+/// provider (one publication, so a seal in progress cannot mix two states),
+/// otherwise the catalog's segments and the validity bitmaps.
+fn table_lines(
+    catalog: &Arc<RwLock<Catalog>>,
+    providers: &TableProviderRegistry,
+    bitmaps: &BitmapRegistry,
+) -> Result<Vec<String>> {
+    // Owned copies, so the catalog lock is not held while snapshots are read.
+    let mut tables: Vec<_> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                cat.get_table(name)
+                    .map(|table| (name.to_owned(), table.segments().to_vec()))
+            })
+            .collect()
+    };
+    tables.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    tables
+        .into_iter()
+        .map(|(name, sealed)| {
+            let (segments, rows) = if let Some(provider) = get_table_provider(providers, &name) {
+                let snapshot = provider.snapshot()?;
+                (snapshot.sealed_metadata().len(), snapshot.row_counts()?)
+            } else {
+                let validity = table_validity(bitmaps, &name)?;
+                (sealed.len(), RowCounts::sealed(&sealed, validity.as_ref()))
+            };
+            let superseded = if rows.superseded == 0 {
+                String::new()
+            } else {
+                format!("; {} superseded rows still stored", rows.superseded)
+            };
+            Ok(format!(
+                "  {name}  ({segments} segments, {} rows{superseded})",
+                rows.live
+            ))
+        })
+        .collect()
 }
 
 pub fn handle_schema(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
@@ -179,13 +215,18 @@ fn parse_create_args(args: &str) -> Result<(String, String, Option<String>)> {
     let (schema_json, rest) =
         extract_single_quoted(rest).context("schema JSON must be wrapped in single quotes")?;
 
-    let upsert_json = if let Some(after_flag) = rest.strip_prefix("--upsert") {
-        let (json, _) = extract_single_quoted(after_flag.trim())
-            .context("upsert JSON must be wrapped in single quotes")?;
-        Some(json)
-    } else {
-        None
+    let (upsert_json, rest) = match rest.strip_prefix("--upsert") {
+        Some(after_flag) => {
+            let (json, rest) = extract_single_quoted(after_flag.trim())
+                .context("upsert JSON must be wrapped in single quotes")?;
+            (Some(json), rest)
+        }
+        None => (None, rest),
     };
+    anyhow::ensure!(
+        rest.is_empty(),
+        "unexpected text after the .create arguments: '{rest}'"
+    );
 
     Ok((table_name, schema_json, upsert_json))
 }
@@ -341,6 +382,48 @@ mod drop_tests {
         assert!(
             committed.is_none_or(|view| view.data_files.is_empty()),
             "a table created again under the name holds none of the dropped table's rows"
+        );
+        Ok(())
+    }
+
+    /// `.tables` counts what `COUNT(*)` returns, and names the replaced rows
+    /// that are still stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tables_count_leaves_out_superseded_rows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (catalog, sink) = fixture(root.path()).await?;
+        let upsert = UpsertConfig {
+            mode: rust_olap::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+            max_entries: None,
+        };
+        sink.create_table(
+            &catalog,
+            "u",
+            &schema(),
+            TableSettings {
+                upsert: Some(upsert),
+                ..TableSettings::default()
+            },
+        )
+        .await?;
+        let registries = rust_olap::file_load::LoadRegistries::temporary()?;
+        for (name, content) in [("a.csv", "id\n1\n2\n3\n"), ("b.csv", "id\n2\n3\n4\n")] {
+            let csv = root.path().join(name);
+            std::fs::write(&csv, content)?;
+            rust_olap::file_load::load_file(&catalog, root.path(), &csv, "u", &sink, &registries)
+                .await?;
+        }
+
+        let lines = table_lines(&catalog, &registries.providers, &registries.bitmaps)?;
+
+        assert_eq!(
+            lines,
+            [
+                "  t  (0 segments, 0 rows)",
+                "  u  (2 segments, 4 rows; 2 superseded rows still stored)",
+            ]
         );
         Ok(())
     }
@@ -880,5 +963,58 @@ mod drop_tests {
                 .await?
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+    use crate::repl::help::HELP;
+
+    /// The JSON the help shows after `label`.
+    fn example(label: &str) -> &'static str {
+        HELP.lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .unwrap_or_else(|| panic!("the help has no '{label}' line"))
+    }
+
+    #[test]
+    fn the_create_help_shows_upsert_and_its_examples_are_accepted() {
+        assert!(HELP.contains(".create <table> '<schema_json>' [--upsert '<upsert_json>']"));
+        let args = format!(
+            "t '{}' --upsert '{}'",
+            example("schema_json: "),
+            example("upsert_json: ")
+        );
+        let (_, schema, upsert) = parse_create_args(&args).expect("the help's own arguments");
+        let fields: Vec<FieldDef> = serde_json::from_str(&schema).expect("schema example");
+        let fields = fields
+            .iter()
+            .map(FieldDef::to_arrow_field)
+            .collect::<Result<Vec<_>>>()
+            .expect("type names");
+        let upsert: UpsertConfig =
+            serde_json::from_str(&upsert.expect("upsert json")).expect("upsert example");
+        upsert
+            .validate(&Arc::new(datafusion::arrow::datatypes::Schema::new(fields)))
+            .expect("a valid upsert config");
+        rust_olap::catalog::data_type_from_string("List(item:Utf8:true)")
+            .expect("the List form the help shows");
+    }
+
+    #[test]
+    fn the_help_offers_no_transform_subcommand_the_command_lacks() {
+        assert!(!HELP.contains(".transform <table> clear"));
+    }
+
+    #[test]
+    fn create_refuses_text_it_does_not_understand() {
+        for args in [
+            r#"t '[]' --upsrt '{"mode":"FULL"}'"#,
+            r#"t '[]' --upsert '{"mode":"FULL"}' extra"#,
+        ] {
+            let error = parse_create_args(args).expect_err(args);
+            assert!(error.to_string().contains("unexpected text"), "{error}");
+        }
     }
 }

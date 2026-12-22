@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod help;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1011,7 +1012,11 @@ async fn handle_input(
     }
 
     if input.eq_ignore_ascii_case(".tables") {
-        handle_tables(catalog)?;
+        handle_tables(
+            catalog,
+            &repl_state.table_provider_registry,
+            &repl_state.bitmap_registry,
+        )?;
         return Ok(false);
     }
 

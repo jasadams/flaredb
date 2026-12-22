@@ -23,7 +23,8 @@ use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
 use crate::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
 use crate::ingestion::mutable_table_provider::MutableTableProvider;
 use crate::ingestion::transform::TransformConfig;
-use crate::segment::read_source_batches;
+use crate::load_source::align_to_table;
+use crate::segment::read_source_batches_as;
 use crate::star_tree::StarTreeConfig;
 use crate::table_settings::TableSettings;
 use crate::upsert::key_store::StoredLocation;
@@ -70,6 +71,8 @@ struct LoadTarget<'a> {
 /// What `.load` reads from the table's configuration, owned so the catalog lock
 /// is not held across the read and the seal.
 struct TableIndexConfig {
+    /// The table's schema, or `None` when the load creates the table.
+    schema: Option<SchemaRef>,
     transforms: Option<Vec<TransformConfig>>,
     star_tree: Option<StarTreeConfig>,
     inverted_index_columns: Option<Vec<String>>,
@@ -86,6 +89,7 @@ fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
     let table = cat.get_table(table_name);
     let config = TableIndexConfig {
+        schema: table.map(|t| Arc::clone(t.schema())),
         transforms: table.and_then(|t| t.transform_configs().map(<[_]>::to_vec)),
         star_tree: table.and_then(|t| t.star_tree_config().cloned()),
         inverted_index_columns: table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
@@ -111,8 +115,9 @@ fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
 ///
 /// # Errors
 /// The file is missing, unreadable or empty, its schema does not match the
-/// table, the seal fails, or the catalog cannot be saved. A schema mismatch is
-/// found before the seal, so it leaves no Iceberg commit behind.
+/// table, a `NOT NULL` column has nulls, the seal fails, or the catalog cannot be
+/// saved. A schema mismatch or a null is found before the seal, so it leaves no
+/// Iceberg commit behind.
 pub async fn load_file(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -127,7 +132,12 @@ pub async fn load_file(
 
     let config = read_index_config(catalog, table_name)?;
 
-    let (schema, batches) = read_source_batches(source_path, config.transforms.as_deref()).await?;
+    let table_schema = config.schema.as_deref();
+    let (mut schema, mut batches) =
+        read_source_batches_as(source_path, table_schema, config.transforms.as_deref()).await?;
+    if let Some(table_schema) = table_schema {
+        (schema, batches) = align_to_table(table_schema, schema, batches, source_path)?;
+    }
 
     // Checked before the seal: the Iceberg commit cannot be taken back.
     catalog

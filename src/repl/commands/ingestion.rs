@@ -524,16 +524,40 @@ pub fn handle_status(repl_state: &ReplState) {
                     .map_or_else(String::new, |error| format!(" ({error})"))
             );
         }
-        println!("    rows: {total_rows}  errors: {total_errors}  flushes: {total_flushes}");
-        println!("    mutable segments: {seg_rows} rows ({seg_age_secs:.1}s old)");
+        println!("{}", run_counts(total_rows, total_errors, total_flushes));
+        println!("    in memory, not yet saved: {seg_rows} rows ({seg_age_secs:.1}s old)");
         for task in &tasks {
             println!(
-                "    source offset: {}  durable offset: {}",
-                task.stats().source_offset(),
-                task.stats().durable_offset()
+                "{}",
+                offsets_line(task.stats().source_offset(), task.stats().durable_offset())
             );
         }
     }
+}
+
+/// The counters of the running tasks. They are held in memory, so they start at
+/// zero whenever `.ingest` or a restart starts new tasks.
+fn run_counts(records: u64, rejected: u64, saved: u64) -> String {
+    format!(
+        "    since this start (.ingest or restart): records ingested: {records}, rejected: {rejected}, segments saved: {saved}"
+    )
+}
+
+/// Kafka positions, which carry over a stop or restart: the last offset read and
+/// the last one committed to Iceberg. `-1` is a partition with neither.
+fn offsets_line(read: i64, saved: i64) -> String {
+    let show = |offset: i64| {
+        if offset < 0 {
+            "none".to_owned()
+        } else {
+            offset.to_string()
+        }
+    };
+    format!(
+        "    Kafka offsets: last read {}, last saved {}",
+        show(read),
+        show(saved)
+    )
 }
 
 const DEFAULT_BROKERS: &str = "localhost:9092";
@@ -603,6 +627,22 @@ fn parse_ingest_args(args: &str) -> Result<IngestArgs<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_says_what_each_number_covers() {
+        assert_eq!(
+            run_counts(100, 2, 1),
+            "    since this start (.ingest or restart): records ingested: 100, rejected: 2, segments saved: 1"
+        );
+        assert_eq!(
+            offsets_line(1299, 999),
+            "    Kafka offsets: last read 1299, last saved 999"
+        );
+        assert_eq!(
+            offsets_line(-1, -1),
+            "    Kafka offsets: last read none, last saved none"
+        );
+    }
 
     #[test]
     fn ingest_parses_an_optional_read_ahead_with_the_memory_size_syntax() {

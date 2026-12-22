@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::parquet::basic::Encoding;
 use datafusion::parquet::file::metadata::SortingColumn;
 use datafusion::parquet::file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties};
@@ -150,24 +150,20 @@ pub(crate) fn resolve_sorting_columns(
     }])
 }
 
-/// Read a source file (CSV or Parquet) into a `DataFrame`.
-async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
+/// Read a source file (CSV or Parquet) into a `DataFrame`. A CSV file is read
+/// with the column types of `table`, when it is given.
+async fn read_source_file(
+    ctx: &SessionContext,
+    source_path: &Path,
+    table: Option<&Schema>,
+) -> Result<DataFrame> {
     let ext = source_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
 
-    let ctx = SessionContext::new();
     match ext {
-        "csv" => ctx
-            .read_csv(
-                source_path
-                    .to_str()
-                    .context("source path is not valid UTF-8")?,
-                CsvReadOptions::new(),
-            )
-            .await
-            .with_context(|| format!("failed to read CSV file: {}", source_path.display())),
+        "csv" => crate::load_source::open_csv(ctx, source_path, table).await,
         "parquet" => ctx
             .read_parquet(
                 source_path
@@ -194,12 +190,36 @@ pub async fn read_source_batches(
     source_path: &Path,
     transforms: Option<&[TransformConfig]>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let df = read_source_file(source_path).await?;
+    read_source_batches_as(source_path, None, transforms).await
+}
+
+/// [`read_source_batches`] for loading into an existing table: a CSV file's
+/// columns are read with the types `table` declares for them.
+///
+/// # Errors
+/// As [`read_source_batches`], and a value cannot be read as its declared type.
+pub async fn read_source_batches_as(
+    source_path: &Path,
+    table: Option<&Schema>,
+    transforms: Option<&[TransformConfig]>,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let ctx = SessionContext::new();
+    let df = read_source_file(&ctx, source_path, table).await?;
     let base_schema: SchemaRef = Arc::clone(df.schema().inner());
-    let batches = df
-        .collect()
-        .await
-        .with_context(|| format!("failed to read {}", source_path.display()))?;
+    let batches = match df.collect().await {
+        Ok(batches) => batches,
+        Err(error) => {
+            let error = anyhow::Error::from(error)
+                .context(format!("failed to read {}", source_path.display()));
+            let is_csv = source_path.extension().is_some_and(|ext| ext == "csv");
+            return Err(match table {
+                Some(table) if is_csv => {
+                    crate::load_source::explain_csv_error(&ctx, source_path, table, error).await
+                }
+                _ => error,
+            });
+        }
+    };
     match transforms.filter(|t| !t.is_empty()) {
         Some(transforms) => {
             let full_schema = Arc::new(compute_full_schema(&base_schema, transforms));

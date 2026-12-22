@@ -431,61 +431,7 @@ async fn main() -> Result<()> {
 
         println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
         println!("Data directory: {}", data_dir.display());
-        println!("Commands:");
-        println!(
-            "  .table <config.json>                         — create table from config (schema + ingestion + indexes)"
-        );
-        println!(
-            "  .load <path> <table_name>                    — load a CSV or Parquet file, a directory of them or a glob (a/*.parquet) into a table"
-        );
-        println!(
-            "                                                 one segment per file in byte-wise name order (hits_10 before hits_2); every file must match the table's schema;"
-        );
-        println!(
-            "                                                 ~ is your home directory; hidden files and subdirectories are skipped, and key=value/ partition directories are not read as columns;"
-        );
-        println!(
-            "                                                 an upsert table sees later files win for a repeated key"
-        );
-        println!(
-            "  .create <table> '<schema_json>'               — create an empty table from schema"
-        );
-        println!("  .tables                                      — list registered tables");
-        println!("  .schema <table_name>                         — show table schema");
-        println!(
-            "  .drop <table_name>                           — drop a table and delete its local state"
-        );
-        println!(
-            "  .index <table> set '<json>'                  — set star-tree index config on a table"
-        );
-        println!("  .index <table> drop                          — drop the star-tree index");
-        println!("  .index <table> status                        — show index build status");
-        println!("  .index <table> show                          — show current index config");
-        println!("  .index                                       — list tables with indexes");
-        println!(
-            "  .ingest <topic> <table> [--brokers host:port] [--read-ahead 4M|default] — start or resume streaming ingestion from Kafka"
-        );
-        println!(
-            "  .stop <table_name>                           — stop streaming ingestion and flush; its settings are kept"
-        );
-        println!(
-            "  .flush <table_name>                          — force-flush mutable segments to Parquet"
-        );
-        println!("  .transform <table> set '<json>'               — set transform configs");
-        println!("  .transform <table> show                      — show current transforms");
-        println!("  .transform <table> clear                     — clear transforms");
-        println!("  .inverted <table> set <col1,col2,...>         — set inverted index columns");
-        println!("  .inverted <table> show                       — show inverted index config");
-        println!("  .inverted <table> clear                      — clear inverted index config");
-        println!(
-            "  .bloom <table> set <col1,col2,...>            — enable Parquet bloom filters on columns"
-        );
-        println!("  .bloom <table> show                          — show bloom filter config");
-        println!("  .bloom <table> clear                         — clear bloom filter config");
-        println!("  .status                                      — show active ingestion tasks");
-        println!("  .quit                                        — exit");
-        println!("  <SQL>                                        — run a SQL query");
-        println!();
+        println!("{}", repl::help::HELP);
 
         repl_loop(
             &ctx,
