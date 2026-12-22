@@ -217,8 +217,7 @@ impl PkIndex {
     /// table that already has one keeps it.
     ///
     /// # Errors
-    /// The registry lock is poisoned, or the pool refuses the table's memtable
-    /// memory (the message names the numbers).
+    /// The registry lock is poisoned or the table's keyspace cannot be created.
     pub fn reserve_table(
         &self,
         table_name: &str,

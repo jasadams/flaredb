@@ -92,6 +92,8 @@ iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev 
 # FLA-251: the upsert primary-key map lives in fjall (pure Rust LSM store, version
 # measured by FLA-250).
 fjall = "=3.1.13"
+# fjall's own tree crate, named to hold weak references to its memtables.
+lsm-tree = "=3.1.10"
 # Pinned as a direct dependency (not just transitive) to force the unified TLS
 # backend to rustls — iceberg + iceberg-catalog-rest pull reqwest, and the
 # pure-Rust policy forbids the native-tls/OpenSSL path. Feature unification across

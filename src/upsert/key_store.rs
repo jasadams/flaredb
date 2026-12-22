@@ -15,26 +15,32 @@
 //!
 //! # Memory
 //!
-//! `--upsert-key-memory` is reserved once from the shared pool when the store
-//! opens, and split between fjall's block cache and its memtables
-//! ([`UpsertKeyBudget`]). Nothing else in the store is accounted: fjall's
-//! write-buffer cap is deprecated and never read, so only each keyspace's
-//! `max_memtable_size` bounds memtables.
+//! `--upsert-key-memory` is one limit shared by all upsert tables; nothing is
+//! reserved for a table that holds nothing. The pool is charged with what the
+//! store holds ([`MemoryUse`]), through one consumer that grows and shrinks.
+//! fjall's block cache has a fixed capacity ([`UpsertKeyBudget::cache`]); the
+//! rest of the limit is for memtables. fjall's own database-wide write-buffer
+//! cap is deprecated and never read, so before a write the store flushes early
+//! when the live memtables' share is nearly used (`flush_if_near_limit`).
+//! Pinned filter and index blocks are charged on top of the limit: flushing
+//! cannot free them.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use anyhow::{Context, Result, anyhow, bail};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
-use fjall::{Database, Keyspace, KeyspaceCreateOptions};
+use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions};
+use lsm_tree::Memtable;
 
 /// Smallest `--upsert-key-memory`.
 pub const MIN_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Fraction of `--memory-limit` that is the default budget, as a divisor (10%).
+/// Fraction of `--memory-limit` that is the default limit, as a divisor (10%).
 const DEFAULT_BUDGET_DIVISOR: usize = 10;
 
 /// fjall's target table size (`lsm-tree` leveled compaction): 64 MiB.
@@ -56,12 +62,16 @@ const SHARD_FOR_BLOCK_DENOMINATOR: u64 = 4;
 /// Cache shards per CPU (`quick_cache`: `CPUs x 4`, rounded up to a power of two).
 const SHARDS_PER_CPU: usize = 4;
 
-/// A memtable's heap is this many times its configured size once the flushed
-/// memtable held until the next rotation is counted (2 x 136 B / 112 B, FLA-250).
-const MEMTABLE_HEAP_NUMERATOR: u64 = 12;
-const MEMTABLE_HEAP_DENOMINATOR: u64 = 5;
+/// A memtable's heap per byte of its accounted size: 136 B against the 112 B
+/// per entry that `Memtable::size` counts (FLA-250).
+const MEMTABLE_HEAP_NUMERATOR: u64 = 136;
+const MEMTABLE_HEAP_DENOMINATOR: u64 = 112;
 
-/// Room for memtables the default budget leaves above the cache need.
+/// The smallest memtable flushed early at the first threshold (`StarRocks`
+/// `l0_min_mem_usage`).
+const MIN_EARLY_FLUSH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Room for memtables the default limit leaves above the cache need.
 pub const DEFAULT_MEMTABLE_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
 
 /// CPUs this process sees (fjall's cache shard count follows it).
@@ -82,67 +92,54 @@ pub fn cache_need_bytes(cpus: usize) -> usize {
 }
 
 /// The default `--upsert-key-memory`: 10% of the memory limit, but at least the
-/// cache need plus 32 MiB of memtables (and 64 MiB).
-///
-/// A default the pool cannot cover is refused at
-/// startup like an explicit value; there is no smaller fallback.
+/// cache need plus 32 MiB of memtables (and 64 MiB), and never more than 60% of
+/// the memory limit (`StarRocks` `update_memory_limit_percent`).
 #[must_use]
 pub fn default_budget_bytes(memory_limit: usize, cpus: usize) -> usize {
     (memory_limit / DEFAULT_BUDGET_DIVISOR)
         .max(cache_need_bytes(cpus).saturating_add(DEFAULT_MEMTABLE_HEADROOM_BYTES))
         .max(MIN_BUDGET_BYTES)
+        .min((memory_limit / 5).saturating_mul(3))
 }
 
-/// How the one reservation is divided between fjall's block cache and its
-/// memtables, derived from FLA-250's measured causes; nothing is tuned.
+/// How the shared limit is divided between fjall's block cache and memtables.
+/// Neither part is reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpsertKeyBudget {
-    /// The whole reservation.
+    /// The shared limit.
     pub total: usize,
-    /// fjall's block cache size.
+    /// fjall's block cache capacity.
     pub cache: usize,
     /// What the cache needs to keep the largest filter block, for this CPU count.
     pub cache_need: usize,
     /// Cache shards (`next_power_of_two(CPUs x 4)`).
     pub shards: usize,
     /// The memtable share (`total - cache`).
-    pub memtable: usize,
-    /// Every keyspace's `max_memtable_size`: one table's share divided by 2.4.
-    pub max_memtable_size: u64,
+    pub write_buffer: usize,
 }
 
 impl UpsertKeyBudget {
     /// Split `total` bytes for a machine with `cpus` CPUs.
     ///
-    /// When the budget is at least the cache need plus 32 MiB the cache gets its
-    /// full need and memtables get the rest. Below that (an explicit flag only)
-    /// the cache is capped at half the budget.
+    /// The cache and the memtables get half each (Flink's shared `RocksDB`
+    /// `write-buffer-ratio` is 0.5). When the limit is at least the cache need
+    /// plus 32 MiB the cache gets no less than its need.
     #[must_use]
     pub fn new(total: usize, cpus: usize) -> Self {
         let shards = (cpus.max(1) * SHARDS_PER_CPU).next_power_of_two();
         let cache_need = cache_need_bytes(cpus);
         let cache = if total >= cache_need.saturating_add(DEFAULT_MEMTABLE_HEADROOM_BYTES) {
-            cache_need
+            cache_need.max(total / 2)
         } else {
-            cache_need.min(total / 2)
+            total / 2
         };
-        let memtable = total - cache;
-        let max_memtable_size =
-            memtable as u64 * MEMTABLE_HEAP_DENOMINATOR / MEMTABLE_HEAP_NUMERATOR;
         Self {
             total,
             cache,
             cache_need,
             shards,
-            memtable,
-            max_memtable_size,
+            write_buffer: total - cache,
         }
-    }
-
-    /// The memory one table's memtables hold: `2.4 x max_memtable_size`.
-    #[must_use]
-    pub const fn table_memtable_bytes(&self) -> usize {
-        (self.max_memtable_size * MEMTABLE_HEAP_NUMERATOR / MEMTABLE_HEAP_DENOMINATOR) as usize
     }
 
     /// Whether the cache is below what keeps the largest filter block.
@@ -152,8 +149,8 @@ impl UpsertKeyBudget {
     }
 }
 
-/// The shared pool refused memory the key store needs after startup: a table's
-/// memtable memory or a rebuild's working memory. Startup treats it as fatal.
+/// The shared pool refused a startup rebuild's working memory. Startup treats
+/// it as fatal.
 #[derive(Debug)]
 pub struct PoolRefusal(String);
 
@@ -165,20 +162,144 @@ impl std::fmt::Display for PoolRefusal {
 
 impl std::error::Error for PoolRefusal {}
 
+/// What the store holds in memory, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// Heap of every memtable still alive: active, waiting to flush, and flushed
+    /// but kept by fjall until the next rotation.
+    pub memtables: u64,
+    /// Heap of the active memtables alone: what an early flush can move out.
+    pub active: u64,
+    /// Bytes in the block cache.
+    pub cache: u64,
+    /// Filter and index blocks fjall keeps pinned outside the cache.
+    pub pinned: u64,
+}
+
+impl MemoryUse {
+    /// What the pool is charged.
+    #[must_use]
+    pub const fn charged(&self) -> u64 {
+        self.memtables + self.cache + self.pinned
+    }
+}
+
+const fn memtable_heap(accounted: u64) -> u64 {
+    accounted * MEMTABLE_HEAP_NUMERATOR / MEMTABLE_HEAP_DENOMINATOR
+}
+
+/// One live table's keyspace, with its pinned bytes as of one disk version.
+struct Tracked {
+    keyspace: Keyspace,
+    /// The tree's version id the bytes were read at. Pinning is decided when a
+    /// disk table is opened, and every flush, merge, move, drop or bulk load
+    /// changes the id.
+    version: Option<u64>,
+    pinned: u64,
+}
+
+impl Tracked {
+    /// Pinned filter and index bytes, re-read only when the disk tables changed
+    /// (reading them walks every disk table).
+    fn pinned_bytes(&mut self) -> u64 {
+        // The id is read first: a change in between is read again next time.
+        let version = self.keyspace.tree.current_version().id();
+        if self.version != Some(version) {
+            let tree = &self.keyspace.tree;
+            self.pinned = (tree.pinned_filter_size() + tree.pinned_block_index_size()) as u64;
+            self.version = Some(version);
+        }
+        self.pinned
+    }
+}
+
+/// What the store tracks to measure and bound its memory.
+struct Accounting {
+    /// The live tables.
+    tables: Vec<Tracked>,
+    /// Every memtable seen that is still alive, by address. fjall's
+    /// `write_buffer_size` drops a memtable once it is flushed, although fjall
+    /// keeps it until the next rotation.
+    memtables: HashMap<usize, Weak<Memtable>>,
+    /// The pool's charge for the store. It only grows and shrinks; it is never
+    /// refused.
+    reservation: MemoryReservation,
+}
+
+impl Accounting {
+    /// Remember every table's active memtable, forget the freed ones, and
+    /// return each table's active heap.
+    fn observe(&mut self) -> Vec<u64> {
+        let active = self
+            .tables
+            .iter()
+            .map(|table| {
+                let memtable = table.keyspace.tree.active_memtable();
+                let weak = Arc::downgrade(&memtable);
+                self.memtables.insert(weak.as_ptr() as usize, weak);
+                memtable_heap(memtable.size())
+            })
+            .collect();
+        self.memtables.retain(|_, weak| weak.strong_count() > 0);
+        active
+    }
+
+    fn measure(&mut self, db: &Database) -> MemoryUse {
+        let active = self.observe().iter().sum();
+        let accounted = self
+            .memtables
+            .values()
+            .filter_map(Weak::upgrade)
+            .map(|memtable| memtable.size())
+            .sum();
+        let pinned = self.tables.iter_mut().map(Tracked::pinned_bytes).sum();
+        MemoryUse {
+            memtables: memtable_heap(accounted),
+            active,
+            cache: db.cache_size(),
+            pinned,
+        }
+    }
+
+    /// Rotate the largest active memtables while the write share is nearly used.
+    ///
+    /// From half the share, one of at least 2 MiB is rotated. Half is stricter
+    /// than `RocksDB`'s `WriteBufferManager::ShouldFlush`, which flushes at half
+    /// only once total use is also at the full buffer size: fjall keeps the
+    /// flushed copy until the next rotation, so the other half is its room. From
+    /// 7/8 of the share (`ShouldFlush`'s `mutable_limit_`) the largest is rotated
+    /// whatever its size, as `RocksDB` and Cassandra have no floor, so many small
+    /// tables cannot hold the store over its share.
+    fn flush_if_near_limit(&mut self, write_buffer: u64) -> Result<()> {
+        let active = self.observe();
+        let mut total: u64 = active.iter().sum();
+        let mut largest: Vec<(u64, usize)> = active.into_iter().zip(0..).collect();
+        largest.sort_unstable_by(|a, b| b.cmp(a));
+        for (bytes, table) in largest {
+            let above_half = total >= write_buffer / 2 && bytes >= MIN_EARLY_FLUSH_BYTES;
+            if bytes == 0 || !(above_half || total > write_buffer / 8 * 7) {
+                break;
+            }
+            // fjall swaps in an empty memtable and a worker flushes this one;
+            // writes go on.
+            self.tables[table]
+                .keyspace
+                .rotate_memtable()
+                .context("flush an upsert table's memtable early")?;
+            total -= bytes;
+        }
+        Ok(())
+    }
+}
+
 /// One process's key store.
 pub struct UpsertKeyStore {
     db: Database,
     dir: PathBuf,
     budget: UpsertKeyBudget,
     pool: Arc<dyn MemoryPool>,
-    /// The budget's memtable share covers the first table; later tables reserve
-    /// their own. `true` while no table holds it.
-    allowance_free: Mutex<bool>,
-    /// Reservations of keyspaces whose deletion failed: they still hold memory.
-    undeleted: Mutex<Vec<MemoryReservation>>,
+    accounting: Mutex<Accounting>,
     next_keyspace: AtomicU64,
-    /// Held for the store's life; dropping it returns the budget to the pool.
-    _reservation: MemoryReservation,
     /// The store directory's process lock, released after the database closes.
     _lock: std::fs::File,
     /// A temporary store's directory, removed after the database closes
@@ -204,27 +325,16 @@ fn pool_limit_text(pool: &Arc<dyn MemoryPool>) -> String {
 }
 
 impl UpsertKeyStore {
-    /// Delete `dir`, reserve `total_bytes` from `pool` and open an empty store.
+    /// Delete `dir` and open an empty store limited to `total_bytes`, charged
+    /// to `pool` as it is used.
     ///
     /// # Errors
-    /// The budget is zero, the pool cannot cover it (the message names the
-    /// budget, the pool's limit and what is already reserved), or the directory
-    /// cannot be recreated.
+    /// The limit is zero, or the directory cannot be recreated.
     pub fn open(dir: &Path, total_bytes: usize, pool: &Arc<dyn MemoryPool>) -> Result<Arc<Self>> {
         if total_bytes == 0 {
             bail!("--upsert-key-memory must be greater than zero");
         }
         let budget = UpsertKeyBudget::new(total_bytes, available_cpus());
-        let reservation = MemoryConsumer::new("upsert-key-store").register(pool);
-        reservation.try_grow(total_bytes).map_err(|_| {
-            anyhow!(
-                "cannot reserve --upsert-key-memory: {total_bytes} bytes wanted, the shared pool \
-                 (--memory-limit) is {} and {} bytes are already reserved; raise --memory-limit or \
-                 lower --upsert-key-memory",
-                pool_limit_text(pool),
-                pool.reserved()
-            )
-        })?;
         // One process owns the store directory: the lock is taken before the old
         // store is deleted, so a second process cannot delete a live one.
         let lock_path = dir.with_extension("lock");
@@ -270,10 +380,9 @@ impl UpsertKeyStore {
             .open()
             .with_context(|| format!("open the upsert key store '{}'", dir.display()))?;
         tracing::info!(
-            budget_bytes = budget.total,
-            cache_bytes = budget.cache,
-            memtable_bytes = budget.memtable,
-            max_memtable_size = budget.max_memtable_size,
+            limit_bytes = budget.total,
+            cache_capacity_bytes = budget.cache,
+            write_buffer_bytes = budget.write_buffer,
             "upsert key store opened ({} cache shards)",
             budget.shards
         );
@@ -282,10 +391,12 @@ impl UpsertKeyStore {
             dir: dir.to_path_buf(),
             budget,
             pool: Arc::clone(pool),
-            allowance_free: Mutex::new(true),
-            undeleted: Mutex::new(Vec::new()),
+            accounting: Mutex::new(Accounting {
+                tables: Vec::new(),
+                memtables: HashMap::new(),
+                reservation: MemoryConsumer::new("upsert-key-store").register(pool),
+            }),
             next_keyspace: AtomicU64::new(0),
-            _reservation: reservation,
             _lock: lock,
             temp: None,
         }))
@@ -311,7 +422,7 @@ impl UpsertKeyStore {
         Ok(Arc::new(store))
     }
 
-    /// The shared pool the store reserved from.
+    /// The shared pool the store is charged to.
     #[must_use]
     pub const fn pool(&self) -> &Arc<dyn MemoryPool> {
         &self.pool
@@ -323,20 +434,50 @@ impl UpsertKeyStore {
         self.db.batch()
     }
 
+    /// Commit a write batch: flush early first if the write share is nearly
+    /// used, then charge the pool with what the store holds.
+    ///
+    /// # Errors
+    /// fjall cannot flush or write. Nothing of the batch was written.
+    pub fn commit(&self, batch: fjall::OwnedWriteBatch) -> Result<()> {
+        self.accounting()?
+            .flush_if_near_limit(self.budget.write_buffer as u64)?;
+        batch.commit().context("commit an upsert key batch")?;
+        self.charge()?;
+        Ok(())
+    }
+
+    /// Measure what the store holds and set the pool's charge to it.
+    ///
+    /// # Errors
+    /// The store's lock is poisoned.
+    pub fn charge(&self) -> Result<MemoryUse> {
+        let mut accounting = self.accounting()?;
+        let held = accounting.measure(&self.db);
+        accounting
+            .reservation
+            .resize(usize::try_from(held.charged()).context("upsert key memory exceeds usize")?);
+        Ok(held)
+    }
+
+    fn accounting(&self) -> Result<MutexGuard<'_, Accounting>> {
+        self.accounting
+            .lock()
+            .map_err(|e| anyhow!("upsert key store lock poisoned: {e}"))
+    }
+
     /// The budget split this store was opened with.
     #[must_use]
     pub const fn budget(&self) -> &UpsertKeyBudget {
         &self.budget
     }
 
-    /// What fjall accounts for in memory right now: the write buffer (active and
-    /// sealed memtables, by fjall's own counter) and the block cache's size.
+    /// fjall's own write-buffer counter (active and sealed memtables). It does
+    /// not include a flushed memtable fjall still holds, and keeps what a
+    /// deleted keyspace held.
     #[must_use]
-    pub fn accounted_memory(&self) -> AccountedMemory {
-        AccountedMemory {
-            write_buffer: self.db.write_buffer_size(),
-            cache: self.db.cache_size(),
-        }
+    pub fn write_buffer_size(&self) -> u64 {
+        self.db.write_buffer_size()
     }
 
     /// How many keyspaces (upsert tables) the database holds.
@@ -353,56 +494,24 @@ impl UpsertKeyStore {
         Ok(self.db.disk_space()?)
     }
 
-    /// Create an upsert table's keyspace and reserve its memtable memory.
-    ///
-    /// The first table is covered by the budget's memtable share; each further
-    /// table reserves its own `2.4 x max_memtable_size` from the pool.
+    /// Create an upsert table's keyspace. It costs what it holds; its memtable
+    /// flushes at fjall's default size, or early near the shared limit.
     ///
     /// # Errors
-    /// The pool refuses the reservation (the message names the numbers) or the
-    /// keyspace cannot be created.
+    /// The keyspace cannot be created.
     pub fn open_table(&self) -> Result<TableKeys> {
-        let need = self.budget.table_memtable_bytes();
-        let reservation = MemoryConsumer::new("upsert-memtables").register(&self.pool);
-        let holds_allowance = {
-            let mut free = self
-                .allowance_free
-                .lock()
-                .map_err(|e| anyhow!("upsert key store lock poisoned: {e}"))?;
-            std::mem::replace(&mut *free, false)
-        };
-        if !holds_allowance && reservation.try_grow(need).is_err() {
-            return Err(anyhow::Error::new(PoolRefusal(format!(
-                "cannot reserve the memtable memory of another upsert table: {need} bytes wanted \
-                 (2.4 x the {}-byte max memtable size), the shared pool (--memory-limit) is {} and \
-                 {} bytes are already reserved",
-                self.budget.max_memtable_size,
-                pool_limit_text(&self.pool),
-                self.pool.reserved()
-            ))));
-        }
         let name = format!("t{}", self.next_keyspace.fetch_add(1, Ordering::Relaxed));
-        let max_memtable_size = self.budget.max_memtable_size;
         let keyspace = self
             .db
-            .keyspace(&name, || {
-                KeyspaceCreateOptions::default().max_memtable_size(max_memtable_size)
-            })
-            .map_err(|error| {
-                self.return_allowance(holds_allowance);
-                anyhow!("create the upsert keyspace '{name}': {error}")
-            })?;
-        Ok(TableKeys {
-            keyspace,
-            reservation,
-            holds_allowance,
-        })
-    }
-
-    fn return_allowance(&self, held: bool) {
-        if held && let Ok(mut free) = self.allowance_free.lock() {
-            *free = true;
-        }
+            .keyspace(&name, KeyspaceCreateOptions::default)
+            .with_context(|| format!("create the upsert keyspace '{name}'"))?;
+        self.accounting()?.tables.push(Tracked {
+            keyspace: keyspace.clone(),
+            version: None,
+            pinned: 0,
+        });
+        self.charge()?;
+        Ok(TableKeys { keyspace })
     }
 
     /// Reserve transient working memory from the shared pool, for a startup
@@ -424,66 +533,35 @@ impl UpsertKeyStore {
         Ok(reservation)
     }
 
-    /// Delete a table's keyspace and give its memtable memory back.
+    /// Delete a table's keyspace. Its memtables stay charged until fjall frees
+    /// them.
     ///
     /// # Errors
     /// The keyspace cannot be deleted.
     pub fn retire_table(&self, keys: TableKeys) -> Result<()> {
-        let TableKeys {
-            keyspace,
-            reservation,
-            holds_allowance,
-        } = keys;
-        let name = keyspace.name().to_string();
-        match self.db.delete_keyspace(keyspace) {
-            Ok(()) => {
-                reservation.free();
-                self.return_allowance(holds_allowance);
-                Ok(())
-            }
-            Err(error) => {
-                // The keyspace and its memtables are still there: its memory
-                // stays reserved (and its allowance taken) for the store's life.
-                self.undeleted
-                    .lock()
-                    .map_err(|e| anyhow!("upsert key store lock poisoned: {e}"))?
-                    .push(reservation);
-                Err(anyhow!("delete the upsert keyspace '{name}': {error}"))
-            }
-        }
+        let name = keys.keyspace.name().clone();
+        // Seen once more, so the charge follows its memtables until they go.
+        self.charge()?;
+        self.db
+            .delete_keyspace(keys.keyspace)
+            .with_context(|| format!("delete the upsert keyspace '{name}'"))?;
+        self.accounting()?
+            .tables
+            .retain(|table| *table.keyspace.name() != name);
+        self.charge()?;
+        Ok(())
     }
 }
 
-/// What fjall counts as in use (see [`UpsertKeyStore::accounted_memory`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccountedMemory {
-    /// Active plus sealed memtables, by fjall's per-entry accounting.
-    pub write_buffer: u64,
-    /// Bytes in the block cache.
-    pub cache: u64,
-}
-
-impl AccountedMemory {
-    /// The two together.
-    #[must_use]
-    pub const fn total(&self) -> u64 {
-        self.write_buffer + self.cache
-    }
-}
-
-/// One table's keyspace and the memtable memory reserved for it.
+/// One table's keyspace.
 pub struct TableKeys {
     keyspace: Keyspace,
-    reservation: MemoryReservation,
-    holds_allowance: bool,
 }
 
 impl std::fmt::Debug for TableKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TableKeys")
             .field("keyspace", self.keyspace.name())
-            .field("reserved_bytes", &self.reservation.size())
-            .field("holds_allowance", &self.holds_allowance)
             .finish()
     }
 }
@@ -493,12 +571,6 @@ impl TableKeys {
     #[must_use]
     pub const fn keyspace(&self) -> &Keyspace {
         &self.keyspace
-    }
-
-    /// Whether this table's memtable memory is the budget's own share.
-    #[must_use]
-    pub const fn holds_allowance(&self) -> bool {
-        self.holds_allowance
     }
 }
 
@@ -611,106 +683,209 @@ mod tests {
     }
 
     #[test]
-    fn budget_arithmetic_follows_the_named_causes() {
+    fn the_limit_is_split_between_the_cache_and_the_write_share() {
         // 10 CPUs: 64 shards; the 3.88M-key table's 4.85 MB filter needs 80% of a shard.
-        let budget = UpsertKeyBudget::new(1 << 30, 10);
-        assert_eq!(budget.shards, 64);
-        assert!(
-            (386_000_000..390_000_000).contains(&budget.cache_need),
-            "{}",
-            budget.cache_need
-        );
-        assert_eq!(budget.cache, budget.cache_need);
-        assert_eq!(budget.cache + budget.memtable, budget.total);
-        assert!(!budget.below_cache_need());
+        let need = cache_need_bytes(10);
+        assert!((386_000_000..390_000_000).contains(&need), "{need}");
 
-        // The default at 10 CPUs: the full need and 32 MiB of memtables.
-        let default = UpsertKeyBudget::new(default_budget_bytes(0, 10), 10);
-        assert_eq!(default.cache, default.cache_need);
-        assert_eq!(default.memtable, DEFAULT_MEMTABLE_HEADROOM_BYTES);
-        assert!((415_000_000..425_000_000).contains(&default.total));
-        assert_eq!(default.max_memtable_size, default.memtable as u64 * 5 / 12);
+        // The 4 GiB default: the cache need, and the rest for memtables.
+        let default = UpsertKeyBudget::new(default_budget_bytes(4 << 30, 10), 10);
+        assert_eq!((default.shards, default.cache), (64, need));
+        assert_eq!(default.cache + default.write_buffer, default.total);
 
-        // Just under need + 32 MiB (explicit flag): half and half.
-        let under =
-            UpsertKeyBudget::new(budget.cache_need + DEFAULT_MEMTABLE_HEADROOM_BYTES - 1, 10);
-        assert_eq!(under.cache, under.total / 2);
-        assert!(under.below_cache_need());
+        // A large limit is not mostly memtables.
+        let large = UpsertKeyBudget::new(default_budget_bytes(24 << 30, 10), 10);
+        assert_eq!(large.cache, large.total / 2);
+        assert!(!large.below_cache_need());
 
-        // 64 MiB cannot hold it: the cache is capped at half the budget.
-        let small = UpsertKeyBudget::new(MIN_BUDGET_BYTES, 10);
-        assert_eq!(small.cache, MIN_BUDGET_BYTES / 2);
+        // Below the need: half each.
+        let small = UpsertKeyBudget::new(default_budget_bytes(256 << 20, 10), 10);
+        assert_eq!(small.cache, small.total / 2);
         assert!(small.below_cache_need());
-        assert!(small.table_memtable_bytes() <= small.memtable);
-
-        // 2 CPUs: 8 shards, an eighth of the need.
-        let two = UpsertKeyBudget::new(1 << 30, 2);
-        assert_eq!(two.shards, 8);
-        assert!(two.cache_need < budget.cache_need / 7);
-        let two_default = UpsertKeyBudget::new(default_budget_bytes(0, 2), 2);
-        assert!((75_000_000..90_000_000).contains(&two_default.total));
-        assert_eq!(two_default.cache, two_default.cache_need);
-        assert_eq!(two_default.memtable, DEFAULT_MEMTABLE_HEADROOM_BYTES);
-    }
-
-    /// The first table is covered by the budget; the next one reserves its own
-    /// memtable memory, is refused when the pool cannot cover it, and gives it
-    /// back when it goes.
-    #[test]
-    fn a_second_table_reserves_its_own_memtables_and_can_be_refused() {
-        let budget = 4 << 20;
-        let need = UpsertKeyBudget::new(budget, 1).table_memtable_bytes();
-        let pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(budget + need - 1),
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let store = UpsertKeyStore::open(&dir.path().join("keys"), budget, &pool).unwrap();
-        assert_eq!(pool.reserved(), budget);
-        let first = store.open_table().unwrap();
-        assert!(first.holds_allowance());
-        assert_eq!(
-            pool.reserved(),
-            budget,
-            "the first table is inside the budget"
-        );
-        let error = store.open_table().expect_err("one byte short");
-        assert!(error.downcast_ref::<PoolRefusal>().is_some());
-        let message = format!("{error:#}");
-        assert!(message.contains(&need.to_string()) && message.contains("--memory-limit"));
-        assert_eq!(
-            store.keyspace_count(),
-            1,
-            "a refused table creates no keyspace"
-        );
-        store.retire_table(first).unwrap();
-        assert_eq!(store.keyspace_count(), 0);
-        let again = store.open_table().unwrap();
-        assert!(again.holds_allowance(), "the allowance is back");
     }
 
     #[test]
-    fn default_budget_is_ten_percent_or_the_cache_need_plus_headroom() {
+    fn the_default_is_ten_percent_or_the_cache_need_within_sixty_percent() {
         let floor = cache_need_bytes(10) + DEFAULT_MEMTABLE_HEADROOM_BYTES;
-        assert_eq!(default_budget_bytes(0, 10), floor);
-        assert_eq!(default_budget_bytes(100 << 20, 10), floor);
+        assert_eq!(default_budget_bytes(1 << 30, 10), floor);
         assert_eq!(default_budget_bytes(10 << 30, 10), 1 << 30);
-        assert_eq!(default_budget_bytes(0, 1), MIN_BUDGET_BYTES);
+        assert_eq!(default_budget_bytes(1 << 30, 1), 107_374_182);
+        assert_eq!(default_budget_bytes(200 << 20, 10), 120 << 20);
     }
 
-    /// The default is refused, naming the numbers, when the pool cannot cover it.
-    #[test]
-    fn a_default_the_pool_cannot_cover_is_refused() {
-        let default = default_budget_bytes(200 << 20, 10);
-        let pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(200 << 20),
-        );
+    const MIB: u64 = 1024 * 1024;
+
+    /// A store of `limit` bytes over a pool far larger than it.
+    fn limited(limit: u64) -> (tempfile::TempDir, Arc<dyn MemoryPool>, Arc<UpsertKeyStore>) {
         let dir = tempfile::tempdir().unwrap();
-        let error = UpsertKeyStore::open(&dir.path().join("keys"), default, &pool)
-            .expect_err("the default exceeds a 200 MiB pool");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(&default.to_string()) && message.contains("--memory-limit"),
-            "{message}"
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 30),
         );
+        let store = UpsertKeyStore::open(
+            &dir.path().join("keys"),
+            usize::try_from(limit).unwrap(),
+            &pool,
+        )
+        .unwrap();
+        (dir, pool, store)
+    }
+
+    fn write(store: &UpsertKeyStore, table: &TableKeys, keys: std::ops::Range<u64>) {
+        let mut batch = store.batch();
+        for key in keys {
+            batch.insert(table.keyspace(), encode_key(key), key.to_le_bytes());
+        }
+        store.commit(batch).unwrap();
+    }
+
+    /// Memtables and cache are inside the limit, fjall's own counter agrees,
+    /// and the pool is charged exactly what is held. Pinned blocks are on top.
+    fn within(store: &UpsertKeyStore, pool: &Arc<dyn MemoryPool>, limit: u64) -> MemoryUse {
+        let held = store.charge().unwrap();
+        assert!(
+            held.memtables + held.cache <= limit,
+            "{held:?} over {limit}"
+        );
+        assert!(store.write_buffer_size() <= limit, "{held:?}");
+        assert_eq!(pool.reserved() as u64, held.charged());
+        held
+    }
+
+    fn assert_reads(table: &TableKeys, keys: std::ops::Range<u64>) {
+        for key in keys {
+            let value = table.keyspace().get(encode_key(key)).unwrap();
+            assert_eq!(value.as_deref(), Some(&key.to_le_bytes()[..]), "key {key}");
+        }
+    }
+
+    #[test]
+    fn a_store_with_no_upsert_table_charges_nothing() {
+        let (_dir, pool, store) = limited(64 * MIB);
+        assert_eq!(store.charge().unwrap(), MemoryUse::default());
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn small_tables_cost_what_they_hold_beside_a_busy_one() {
+        let limit = 64 * MIB;
+        let (_dir, pool, store) = limited(limit);
+        let busy = store.open_table().unwrap();
+        let small: Vec<TableKeys> = (0..100).map(|_| store.open_table().unwrap()).collect();
+        assert!(within(&store, &pool, limit).charged() < MIB, "empty tables");
+        for table in &small {
+            write(&store, table, 0..1_000);
+        }
+        // 100,000 keys of about 100 heap bytes each.
+        let small_cost = within(&store, &pool, limit).charged();
+        assert!((8 * MIB..14 * MIB).contains(&small_cost), "{small_cost}");
+        for chunk in 0..100 {
+            write(&store, &busy, chunk * 5_000..(chunk + 1) * 5_000);
+            within(&store, &pool, limit);
+        }
+        assert!(busy.keyspace().table_count() > 0, "the busy table flushed");
+        assert!(
+            small
+                .iter()
+                .all(|table| table.keyspace().table_count() == 0),
+            "buffers under 2 MiB are left alone while the busy one can be flushed"
+        );
+        assert_reads(&busy, 0..500_000);
+        for table in &small {
+            assert_reads(table, 0..1_000);
+        }
+    }
+
+    #[test]
+    fn several_busy_tables_flush_early_and_stay_within_the_limit() {
+        let limit = 64 * MIB;
+        let (_dir, pool, store) = limited(limit);
+        let tables: Vec<TableKeys> = (0..4).map(|_| store.open_table().unwrap()).collect();
+        for chunk in 0..60 {
+            for table in &tables {
+                write(&store, table, chunk * 5_000..(chunk + 1) * 5_000);
+                within(&store, &pool, limit);
+            }
+        }
+        for table in &tables {
+            assert!(table.keyspace().table_count() > 0, "flushed early");
+            assert_reads(table, 0..300_000);
+            within(&store, &pool, limit);
+        }
+    }
+
+    /// No buffer reaches the 2 MiB floor, together they are far over the
+    /// write share: the 7/8 threshold flushes them anyway.
+    #[test]
+    fn many_tables_under_the_floor_stay_within_the_limit() {
+        let limit = 16 * MIB;
+        let (_dir, pool, store) = limited(limit);
+        let tables: Vec<TableKeys> = (0..40).map(|_| store.open_table().unwrap()).collect();
+        for chunk in 0..10 {
+            for table in &tables {
+                write(&store, table, chunk * 1_000..(chunk + 1) * 1_000);
+                within(&store, &pool, limit);
+            }
+        }
+        assert!(
+            tables
+                .iter()
+                .any(|table| table.keyspace().table_count() > 0),
+            "something was flushed"
+        );
+        for table in &tables {
+            assert_reads(table, 0..10_000);
+        }
+    }
+
+    #[test]
+    fn a_dropped_table_stops_being_charged() {
+        let (_dir, pool, store) = limited(64 * MIB);
+        let dropped = store.open_table().unwrap();
+        let kept = store.open_table().unwrap();
+        write(&store, &dropped, 0..20_000);
+        write(&store, &kept, 0..10);
+        let before = store.charge().unwrap().charged();
+        store.retire_table(dropped).unwrap();
+        assert_eq!(store.keyspace_count(), 1);
+        // fjall frees the memtable at once or at the next rotation.
+        kept.keyspace().rotate_memtable().unwrap();
+        let after = store.charge().unwrap().charged();
+        eprintln!("charged before drop {before}, after {after}");
+        assert!(after < before / 10, "{before} -> {after}");
+        assert_eq!(pool.reserved() as u64, after);
+    }
+
+    /// The charged pinned bytes follow the disk tables through a flush, a
+    /// compaction and a bulk load.
+    #[test]
+    fn pinned_blocks_are_charged_as_the_disk_tables_change() {
+        let (_dir, _pool, store) = limited(64 * MIB);
+        let walk = |table: &TableKeys| {
+            let tree = &table.keyspace().tree;
+            (tree.pinned_filter_size() + tree.pinned_block_index_size()) as u64
+        };
+        let table = store.open_table().unwrap();
+        write(&store, &table, 0..20_000);
+        assert_eq!(store.charge().unwrap().pinned, 0);
+        table.keyspace().rotate_memtable_and_wait().unwrap();
+        let flushed = store.charge().unwrap().pinned;
+        assert!(flushed > 0);
+        assert_eq!(flushed, walk(&table));
+        table.keyspace().major_compact().unwrap();
+        let compacted = store.charge().unwrap().pinned;
+        assert_ne!(compacted, flushed);
+        assert_eq!(compacted, walk(&table));
+
+        let loaded = store.open_table().unwrap();
+        store.charge().unwrap();
+        let mut ingestion = loaded.keyspace().start_ingestion().unwrap();
+        for key in 0..20_000_u64 {
+            ingestion.write(encode_key(key), key.to_le_bytes()).unwrap();
+        }
+        ingestion.finish().unwrap();
+        loaded.keyspace().major_compact().unwrap();
+        let both = store.charge().unwrap().pinned;
+        assert_eq!(both, walk(&table) + walk(&loaded));
+        assert!(both > compacted);
     }
 }

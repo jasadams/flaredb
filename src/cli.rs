@@ -67,16 +67,17 @@ pub struct Cli {
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
 
-    /// Memory for the upsert primary-key store (e.g. 512M, 2G). An upsert table's
-    /// map from each primary key to its latest row lives in an on-disk store
-    /// (under the data directory) whose memtables and block cache use this much,
-    /// reserved once from the shared `--memory-limit` pool at startup; the rest of
-    /// the keys stay on local disk. Startup refuses if the pool cannot cover it.
-    /// Default: 10% of `--memory-limit`, but at least what fjall's block cache needs
-    /// plus 32M for memtables (about 402M on 10 CPUs, 79M on 2), so a smaller pool
-    /// refuses to start unless a lower value is given. Each further upsert table
-    /// also reserves its own memtable memory from the pool. Environment:
-    /// `FLAREDB_UPSERT_KEY_MEMORY`.
+    /// Memory limit shared by all upsert tables' primary-key maps (e.g. 512M,
+    /// 2G). Each map lives in an on-disk store under the data directory; its
+    /// memtables and block cache grow with use up to this limit, and nothing is
+    /// reserved per table or at startup. A table's memtable is flushed early when
+    /// the limit is nearly reached. What is used counts in the shared
+    /// `--memory-limit` pool; filter and index blocks kept in memory (about a
+    /// few bytes per key at most) are on top of this limit. Default: 10% of
+    /// `--memory-limit`, but at least what fjall's block cache needs plus 32M
+    /// (about 402M on 10 CPUs, 79M on 2), and never more than 60% of
+    /// `--memory-limit`. An explicit value may not exceed `--memory-limit`.
+    /// Environment: `FLAREDB_UPSERT_KEY_MEMORY`.
     #[arg(long, env = "FLAREDB_UPSERT_KEY_MEMORY")]
     pub upsert_key_memory: Option<String>,
 
@@ -323,6 +324,27 @@ pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usi
         .with_context(|| format!("invalid --column-cache-size value: '{value}'"))?;
     if bytes > memory_limit {
         bail!("--column-cache-size must not exceed the shared --memory-limit");
+    }
+    Ok(bytes)
+}
+
+/// Resolve `--upsert-key-memory`, the limit all upsert tables share. An
+/// explicit limit may not exceed the shared memory limit.
+pub fn resolve_upsert_key_memory(
+    value: Option<&str>,
+    memory_limit: usize,
+    cpus: usize,
+) -> Result<usize> {
+    let Some(value) = value else {
+        return Ok(rust_olap::upsert::key_store::default_budget_bytes(
+            memory_limit,
+            cpus,
+        ));
+    };
+    let bytes = parse_memory_size(value)
+        .with_context(|| format!("invalid --upsert-key-memory value: '{value}'"))?;
+    if bytes > memory_limit {
+        bail!("--upsert-key-memory must not exceed the shared --memory-limit");
     }
     Ok(bytes)
 }

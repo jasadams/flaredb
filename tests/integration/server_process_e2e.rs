@@ -256,7 +256,7 @@ impl Server {
                 ["--memory-limit", "2G"].as_slice()
             })
             // The ingestion pool arithmetic below is exact; the upsert key store's
-            // reservation is small unless a test is about it.
+            // limit is small unless a test is about it.
             .args(if extra.contains(&"--upsert-key-memory") {
                 [].as_slice()
             } else {
@@ -370,7 +370,7 @@ impl Server {
                 ["--memory-limit", "2G"].as_slice()
             })
             // The ingestion pool arithmetic below is exact; the upsert key store's
-            // reservation is small unless a test is about it.
+            // limit is small unless a test is about it.
             .args(if extra.contains(&"--upsert-key-memory") {
                 [].as_slice()
             } else {
@@ -2021,33 +2021,33 @@ async fn stop_and_ingest_again_resume_at_the_committed_offsets() {
     assert_eq!(watermark.offset(1), Some(8));
 }
 
-/// With no `--upsert-key-memory`, a pool smaller than the default (the cache need
-/// plus 32 MiB) refuses to start, naming the numbers: no smaller fallback.
+/// FLA-260: nothing is reserved for upsert tables, so a memory limit far below
+/// the default key-store limit starts and answers a query. 192M is what a
+/// 256 MB container gets (75%).
 #[test]
-fn startup_refuses_a_default_upsert_key_memory_the_pool_cannot_cover() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
-        .arg("--data-dir")
-        .arg(dir.path())
-        .args(["--memory-limit", "40M"])
+fn a_small_memory_limit_starts_without_an_upsert_table_and_answers_a_query() {
+    let tmp = TempDir::new().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-olap"));
+    command
+        .current_dir(tmp.path())
+        .args(["--memory-limit", "192M"])
+        .env_remove("RUST_LOG")
+        .env_remove("FLAREDB_DEFAULT_HTTP")
         .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run the server binary");
-    assert!(!output.status.success(), "startup must refuse");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("cannot reserve --upsert-key-memory")
-            && stderr.contains("bytes wanted")
-            && stderr.contains("41943040 bytes"),
-        "{stderr}"
-    );
+        .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
+        .env("NO_COLOR", "1");
+    let mut terminal = expectrl::Session::spawn(command).expect("run the server on a terminal");
+    terminal.set_expect_timeout(Some(Duration::from_secs(120)));
+    terminal.expect("sql> ").expect("a prompt");
+    terminal.send_line("SELECT 41 + 1 AS answer;").unwrap();
+    let answer = terminal.expect("sql> ").expect("the next prompt");
+    let answer = String::from_utf8_lossy(answer.before()).into_owned();
+    assert!(answer.contains("| 42 "), "{answer}");
 }
 
-/// Startup refuses, naming the budget and the pool, when `--upsert-key-memory`
-/// does not fit `--memory-limit`.
+/// An explicit `--upsert-key-memory` above `--memory-limit` is refused.
 #[test]
-fn startup_refuses_an_upsert_key_memory_the_pool_cannot_cover() {
+fn startup_refuses_an_upsert_key_memory_above_the_memory_limit() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
         .arg("--data-dir")
@@ -2059,9 +2059,7 @@ fn startup_refuses_an_upsert_key_memory_the_pool_cannot_cover() {
     assert!(!output.status.success(), "startup must refuse");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cannot reserve --upsert-key-memory")
-            && stderr.contains("314572800 bytes wanted")
-            && stderr.contains("209715200 bytes"),
+        stderr.contains("--upsert-key-memory must not exceed"),
         "{stderr}"
     );
 }

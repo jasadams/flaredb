@@ -88,7 +88,7 @@ impl PartitionUpsertManager {
     /// An empty index with its own keyspace.
     ///
     /// # Errors
-    /// The pool refuses the table's memtable memory or the keyspace cannot be created.
+    /// The keyspace cannot be created.
     pub fn new(store: &Arc<UpsertKeyStore>, primary_key_columns: Vec<String>) -> Result<Self> {
         Ok(Self {
             primary_key_columns,
@@ -119,7 +119,7 @@ impl PartitionUpsertManager {
             .context("the upsert table's key index was dropped")
     }
 
-    /// The keyspace's handle and reservation, for tests and DROP checks.
+    /// The keyspace's handle, for tests and DROP checks.
     #[must_use]
     pub const fn table_keys(&self) -> Option<&TableKeys> {
         self.keys.as_ref()
@@ -131,8 +131,7 @@ impl PartitionUpsertManager {
         &self.store
     }
 
-    /// Delete the table's keyspace and give its memtable memory back. The
-    /// manager is unusable afterwards.
+    /// Delete the table's keyspace. The manager is unusable afterwards.
     ///
     /// # Errors
     /// The keyspace cannot be deleted.
@@ -230,7 +229,9 @@ impl PartitionUpsertManager {
         for (hash, location) in writes {
             batch.insert(&keyspace, encode_key(hash), location.encode());
         }
-        batch.commit().context("write the upsert key index")?;
+        self.store
+            .commit(batch)
+            .context("write the upsert key index")?;
         self.entries += added;
         Ok(())
     }
@@ -252,7 +253,9 @@ impl PartitionUpsertManager {
                 None => batch.remove(&keyspace, encode_key(hash)),
             }
         }
-        batch.commit().context("restore the upsert key index")?;
+        self.store
+            .commit(batch)
+            .context("restore the upsert key index")?;
         self.entries -= added;
         Ok(())
     }
@@ -431,7 +434,9 @@ impl PartitionUpsertManager {
             for key in pending.drain(..) {
                 batch.remove(&keyspace, key);
             }
-            batch.commit().context("remove from the upsert key index")?;
+            store
+                .commit(batch)
+                .context("remove from the upsert key index")?;
             *entries -= count;
             Ok(())
         };
@@ -592,8 +597,8 @@ impl PartitionUpsertManager {
             if count == 0 {
                 break;
             }
-            batch
-                .commit()
+            self.store
+                .commit(batch)
                 .context("write the sealed segment's key entries")?;
         }
         self.entries += added;
@@ -634,6 +639,7 @@ impl PartitionUpsertManager {
                 .context("compact the key index after the bulk load")?;
         }
         self.entries = count;
+        self.store.charge()?;
         Ok(())
     }
 

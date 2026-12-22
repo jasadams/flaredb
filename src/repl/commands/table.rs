@@ -453,58 +453,6 @@ mod drop_tests {
         Ok(())
     }
 
-    /// CREATE reserves an upsert table's key index first: a pool that cannot
-    /// cover another table's memtable memory refuses the table, naming the
-    /// numbers, and nothing is created in Iceberg, the catalog or the store.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn create_refuses_an_upsert_table_the_pool_cannot_cover() -> Result<()> {
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-        let root = tempfile::tempdir()?;
-        let (catalog, sink) = fixture(root.path()).await?;
-        let budget = 4 << 20;
-        let need =
-            rust_olap::upsert::key_store::UpsertKeyBudget::new(budget, 1).table_memtable_bytes();
-        // At 4 MiB the cache is capped at half the budget on any CPU count.
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget + need - 1));
-        let store = rust_olap::upsert::key_store::UpsertKeyStore::open(
-            &root.path().join("upsert-keys"),
-            budget,
-            &pool,
-        )?;
-        let pk_index = rust_olap::upsert::new_pk_index_registry(&store);
-        let args = |name: &str| {
-            format!(
-                r#"{name} '[{{"name":"id","type":"Int64","nullable":false}}]' --upsert '{{"mode":"FULL","primary_key_columns":["id"]}}'"#
-            )
-        };
-        handle_create(&catalog, &sink, &pk_index, &args("first")).await?;
-        assert_eq!(store.keyspace_count(), 1);
-
-        let error = handle_create(&catalog, &sink, &pk_index, &args("second"))
-            .await
-            .expect_err("the pool cannot cover a second table");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(&need.to_string()) && message.contains("--memory-limit"),
-            "{message}"
-        );
-        assert!(catalog.read().unwrap().get_table("second").is_none());
-        assert!(
-            !sink
-                .list_owned_tables()
-                .await?
-                .contains(&"second".to_owned()),
-            "nothing was created in Iceberg"
-        );
-        assert_eq!(
-            store.keyspace_count(),
-            1,
-            "no keyspace for the refused table"
-        );
-        assert_eq!(pool.reserved(), budget);
-        Ok(())
-    }
-
     /// Also fixed: DROP releases the table's validity bitmaps, upsert manager,
     /// published provider (snapshot cell) and mutable segment lists.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
