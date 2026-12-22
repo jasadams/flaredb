@@ -422,6 +422,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
   producer task that is aborted on expiry or client disconnect); expiry is gRPC
   `DEADLINE_EXCEEDED` with `reader lifetime: deadline exceeded`. The REPL applies the same
   budget around one statement and prints `query timed out after {n}s`.
+- Both listeners are bound before either serves, in server and REPL mode; a taken address
+  stops the start. With neither flag, `FLAREDB_DEFAULT_HTTP` (set by the container image)
+  names the HTTP address. Server mode shuts down in order on SIGINT or SIGTERM.
 - Both run SQL only. Table creation, load, index and ingestion control are REPL commands or
   the `--load-tables` directory, not API calls.
 

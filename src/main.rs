@@ -25,6 +25,7 @@ use rust_olap::health::{HealthRegistry, TaskHealthRegistry};
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use tokio::net::TcpListener;
 
 use cli::{Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit};
 use recovery::{recover_indexes, recover_ingestions};
@@ -355,28 +356,26 @@ async fn main() -> Result<()> {
     // recovery runs afterwards: in the server/no-REPL branch it runs in a
     // background task (serve-during-recovery), in the REPL branch it stays
     // synchronous but after the listener spawns.
-    let http_addr: Option<SocketAddr> = cli
-        .http
-        .as_ref()
-        .map(|addr_str| {
-            addr_str
-                .parse()
-                .with_context(|| format!("invalid HTTP listen address: {addr_str}"))
-        })
-        .transpose()?;
-
-    let flight_addr: Option<SocketAddr> = cli
-        .flight
-        .as_ref()
-        .map(|addr_str| {
-            addr_str
-                .parse()
-                .with_context(|| format!("invalid Flight SQL listen address: {addr_str}"))
-        })
-        .transpose()?;
+    let default_http = match std::env::var(cli::DEFAULT_HTTP_ENV) {
+        Ok(address) => Some(address),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context(cli::DEFAULT_HTTP_ENV),
+    };
+    // Both listeners are bound before anything is served, so a taken address
+    // stops the process instead of leaving it running without a listener.
+    let http_listener = bind_listener(
+        "HTTP",
+        cli::http_address(
+            cli.http.as_deref(),
+            cli.flight.as_deref(),
+            default_http.as_deref(),
+        ),
+    )
+    .await?;
+    let flight_listener = bind_listener("Flight SQL", cli.flight.as_deref()).await?;
 
     if std::io::stdin().is_terminal() {
-        if let Some(addr) = http_addr {
+        if let Some(listener) = http_listener {
             let http_state = http_api::AppState {
                 ctx: ctx.clone(),
                 catalog: Arc::clone(&catalog_arc),
@@ -388,19 +387,19 @@ async fn main() -> Result<()> {
                 metrics_handle: metrics_handle.clone(),
             };
             tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(addr, http_state).await {
+                if let Err(e) = http_api::start_http_server(listener, http_state).await {
                     eprintln!("HTTP server error: {e:#}");
                 }
             });
         }
 
-        if let Some(addr) = flight_addr {
+        if let Some(listener) = flight_listener {
             let flight_ctx = ctx.clone();
             let flight_token = cli.flight_token.clone();
             let query_timeout = Duration::from_secs(cli.query_timeout_secs);
             tokio::spawn(async move {
                 if let Err(e) = flight_sql::start_flight_sql_server(
-                    addr,
+                    listener,
                     flight_ctx,
                     flight_token,
                     query_timeout,
@@ -494,12 +493,12 @@ async fn main() -> Result<()> {
         )
         .await?;
         shutdown_repl_state(&mut repl_state).await;
-    } else if http_addr.is_some() || flight_addr.is_some() {
+    } else if http_listener.is_some() || flight_listener.is_some() {
         println!("FlareDB server mode");
         println!("Data directory: {}", data_dir.display());
         println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
 
-        if let Some(addr) = http_addr {
+        if let Some(listener) = http_listener {
             let http_state = http_api::AppState {
                 ctx: ctx.clone(),
                 catalog: Arc::clone(&catalog_arc),
@@ -511,19 +510,19 @@ async fn main() -> Result<()> {
                 metrics_handle: metrics_handle.clone(),
             };
             tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(addr, http_state).await {
+                if let Err(e) = http_api::start_http_server(listener, http_state).await {
                     eprintln!("HTTP server error: {e:#}");
                 }
             });
         }
 
-        if let Some(addr) = flight_addr {
+        if let Some(listener) = flight_listener {
             let flight_ctx = ctx.clone();
             let flight_token = cli.flight_token.clone();
             let query_timeout = Duration::from_secs(cli.query_timeout_secs);
             tokio::spawn(async move {
                 if let Err(e) = flight_sql::start_flight_sql_server(
-                    addr,
+                    listener,
                     flight_ctx,
                     flight_token,
                     query_timeout,
@@ -541,7 +540,10 @@ async fn main() -> Result<()> {
         // (and its spawned IngestionTasks) alive for the lifetime of the
         // process. The task marks each table `Ready` as its pipeline resumes
         // (`Failed` on a per-table error, without aborting the others), then
-        // awaits Ctrl+C and performs the orderly shutdown.
+        // awaits Ctrl+C or SIGTERM and performs the orderly shutdown.
+        // Installed before recovery, so a signal that arrives during it is kept
+        // and ends in the orderly shutdown below.
+        let shutdown = shutdown_signal()?;
         let recovery_ctx = ctx.clone();
         let recovery_catalog = Arc::clone(&catalog_arc);
         let recovery_data_dir = data_dir.clone();
@@ -555,9 +557,7 @@ async fn main() -> Result<()> {
                 &recovery_reg,
             );
 
-            if let Err(e) = tokio::signal::ctrl_c().await {
-                eprintln!("failed to listen for Ctrl+C: {e:#}");
-            }
+            shutdown.await;
             println!("Shutting down...");
             shutdown_repl_state(&mut repl_state).await;
         });
@@ -572,6 +572,45 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Bind a listener for `address`, when one was given.
+async fn bind_listener(name: &str, address: Option<&str>) -> Result<Option<TcpListener>> {
+    let Some(address) = address else {
+        return Ok(None);
+    };
+    let socket: SocketAddr = address
+        .parse()
+        .with_context(|| format!("invalid {name} listen address: {address}"))?;
+    let listener = TcpListener::bind(socket)
+        .await
+        .with_context(|| format!("failed to bind {name} server to {address}"))?;
+    Ok(Some(listener))
+}
+
+/// Resolves on the first Ctrl+C (SIGINT) or SIGTERM (`docker stop`, Kubernetes).
+/// The handlers are installed when this returns.
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt()).context("failed to listen for SIGINT")?;
+    let mut terminate = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    Ok(async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            eprintln!("failed to listen for Ctrl+C: {e:#}");
+        }
+    })
 }
 
 /// Build the S3/`MinIO` object-store config from the CLI, or `None` when S3 is

@@ -333,24 +333,6 @@ fn health_router(ctx: SessionContext, catalog: Arc<RwLock<Catalog>>) -> axum::Ro
     http_api::create_router(health_state(ctx, catalog))
 }
 
-#[tokio::test]
-async fn http_startup_reports_occupied_listener() {
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve HTTP address");
-    let address = occupied.local_addr().expect("occupied address");
-    let tmp = TempDir::new().expect("HTTP catalog directory");
-    let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
-    let state = health_state(SessionContext::new(), catalog);
-    let error = http_api::start_http_server(address, state)
-        .await
-        .expect_err("HTTP startup must reject an occupied listener");
-    let source = error
-        .downcast_ref::<std::io::Error>()
-        .expect("startup preserves the socket bind error");
-    assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
-    assert!(error.to_string().contains("failed to bind HTTP server"));
-    drop(occupied);
-}
-
 async fn request_health(router: axum::Router) -> serde_json::Value {
     let response = router
         .oneshot(

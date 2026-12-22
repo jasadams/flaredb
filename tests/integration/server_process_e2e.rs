@@ -304,8 +304,11 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
             .arg("--data-dir")
             .arg(data_dir)
-            .arg("--http")
-            .arg("127.0.0.1:0")
+            .args(if extra.contains(&"--http") {
+                [].as_slice()
+            } else {
+                ["--http", "127.0.0.1:0"].as_slice()
+            })
             .args(["--memory-limit", "2G"])
             .args(extra)
             .stdin(Stdio::null())
@@ -2060,7 +2063,7 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
     command
         .current_dir(tmp.path())
         .env_remove("RUST_LOG")
-        .env_remove("FLAREDB_HTTP")
+        .env_remove("FLAREDB_DEFAULT_HTTP")
         .env_remove("FLAREDB_MEMORY_LIMIT")
         .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
         .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
@@ -2100,7 +2103,7 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
 }
 
 /// FLA-257: the container's start: no arguments, no terminal, the listener from
-/// `FLAREDB_HTTP`.
+/// `FLAREDB_DEFAULT_HTTP`.
 #[tokio::test]
 async fn starting_with_no_arguments_and_no_terminal_serves_flaredb_http() {
     let tmp = TempDir::new().unwrap();
@@ -2110,7 +2113,7 @@ async fn starting_with_no_arguments_and_no_terminal_serves_flaredb_http() {
     };
     let child = Command::new(env!("CARGO_BIN_EXE_rust-olap"))
         .current_dir(tmp.path())
-        .env("FLAREDB_HTTP", format!("127.0.0.1:{port}"))
+        .env("FLAREDB_DEFAULT_HTTP", format!("127.0.0.1:{port}"))
         .env_remove("FLAREDB_MEMORY_LIMIT")
         .env_remove("FLAREDB_UPSERT_KEY_MEMORY")
         .env_remove("FLAREDB_COLUMN_CACHE_SIZE")
@@ -2148,4 +2151,48 @@ async fn starting_with_no_arguments_and_no_terminal_serves_flaredb_http() {
     };
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["result_table"]["rows"][0][0], 42, "{body}");
+}
+
+/// FLA-257: a taken address stops the start and is named.
+#[test]
+fn a_taken_listener_address_stops_the_start() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    for (flag, name) in [("--http", "HTTP"), ("--flight", "Flight SQL")] {
+        let tmp = TempDir::new().unwrap();
+        let (status, log) = Server::exits(&tmp.path().join("data"), &[flag, &address]);
+        assert!(!status.success(), "{log}");
+        assert!(
+            log.contains(&format!("failed to bind {name} server to {address}")),
+            "{log}"
+        );
+    }
+}
+
+/// FLA-257: `docker stop` and Kubernetes send SIGTERM; the server shuts down
+/// as it does on Ctrl+C.
+#[tokio::test]
+async fn sigterm_shuts_the_server_down_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let mut server = Server::start(&tmp.path().join("data"), &[]).await;
+    let child = server.child.as_mut().unwrap();
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the server did not stop"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let log = server.log_text();
+    assert!(status.success(), "{status}: {log}");
+    assert!(log.contains("Shutting down..."), "{log}");
 }

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::DataType;
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
 
 use rust_olap::catalog::Catalog;
 pub use rust_olap::health::{
@@ -721,11 +721,11 @@ pub fn create_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub async fn start_http_server(addr: SocketAddr, state: AppState) -> Result<()> {
+pub async fn start_http_server(listener: TcpListener, state: AppState) -> Result<()> {
     let router = create_router(state);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind HTTP server to {addr}"))?;
+    let addr = listener
+        .local_addr()
+        .context("HTTP listener has no address")?;
     println!("HTTP server listening on {addr}");
     axum::serve(listener, router)
         .await

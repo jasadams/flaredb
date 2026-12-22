@@ -8,7 +8,6 @@
 //! configured, clients must complete the handshake and attach the bearer
 //! token to every subsequent request.
 
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +28,9 @@ use futures::FutureExt;
 use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
 /// Arrow Flight SQL service backed by a `DataFusion` `SessionContext`.
@@ -506,7 +507,7 @@ impl FlightSqlService for FlareFlightSqlService {
 ///
 /// Blocks until the server shuts down (e.g. from a signal or error).
 pub async fn start_flight_sql_server(
-    addr: SocketAddr,
+    listener: TcpListener,
     ctx: SessionContext,
     auth_token: Option<String>,
     query_timeout: Duration,
@@ -517,6 +518,9 @@ pub async fn start_flight_sql_server(
         bail!("--flight-token must not be empty; omit the flag to disable authentication");
     }
 
+    let addr = listener
+        .local_addr()
+        .context("Flight SQL listener has no address")?;
     let auth_enabled = auth_token.is_some();
     let service = FlareFlightSqlService::new(ctx, auth_token, query_timeout);
     let svc = FlightServiceServer::new(service);
@@ -527,7 +531,7 @@ pub async fn start_flight_sql_server(
     }
     Server::builder()
         .add_service(svc)
-        .serve(addr)
+        .serve_with_incoming(TcpIncoming::from(listener).with_nodelay(Some(true)))
         .await
         .context("Flight SQL server error")?;
     Ok(())
@@ -539,6 +543,7 @@ mod tests {
     use arrow_flight::flight_service_client::FlightServiceClient;
     use arrow_flight::sql::client::FlightSqlServiceClient;
     use datafusion::arrow::array::{Array, Int64Array};
+    use std::net::SocketAddr;
 
     /// Helper: start a Flight SQL server on a random port and return
     /// the address it's listening on.

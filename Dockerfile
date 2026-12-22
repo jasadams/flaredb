@@ -62,9 +62,9 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
 # otherwise be the standard database fix.
 ENV MALLOC_ARENA_MAX=2
 
-# `docker run` with no arguments serves HTTP; `--http` overrides it. Arguments
-# given to `docker run` leave it in place.
-ENV FLAREDB_HTTP=0.0.0.0:8099
+# The HTTP address used when neither `--http` nor `--flight` is given, so
+# `docker run` with no arguments serves HTTP.
+ENV FLAREDB_DEFAULT_HTTP=0.0.0.0:8099
 
 EXPOSE 8099 8815
 

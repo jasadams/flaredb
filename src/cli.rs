@@ -15,9 +15,10 @@ pub struct Cli {
     pub data_dir: PathBuf,
 
     /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099).
-    /// Default: no HTTP listener. The container image sets it to 0.0.0.0:8099.
-    /// Environment: `FLAREDB_HTTP`.
-    #[arg(long, env = "FLAREDB_HTTP")]
+    /// Default: no HTTP listener, unless the environment variable
+    /// `FLAREDB_DEFAULT_HTTP` names the HTTP address used when neither --http nor
+    /// --flight is given (the container image sets it to 0.0.0.0:8099).
+    #[arg(long)]
     pub http: Option<String>,
 
     /// Start Arrow Flight SQL server on the given address (e.g. 0.0.0.0:8815)
@@ -177,6 +178,21 @@ pub struct Cli {
     pub iceberg_sink_namespace: String,
 }
 
+/// The environment variable naming the HTTP address used when neither `--http`
+/// nor `--flight` is given.
+pub const DEFAULT_HTTP_ENV: &str = "FLAREDB_DEFAULT_HTTP";
+
+/// The address the HTTP server listens on: `--http`, or `default_http` when no
+/// listener was asked for. A run with only `--flight` gets no HTTP listener, which
+/// has no authentication.
+pub fn http_address<'a>(
+    http: Option<&'a str>,
+    flight: Option<&str>,
+    default_http: Option<&'a str>,
+) -> Option<&'a str> {
+    http.or_else(|| default_http.filter(|_| flight.is_none()))
+}
+
 /// A rejected memory-size value, such as an invalid `--memory-limit` or
 /// `--*-cache-size` flag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -331,6 +347,18 @@ mod tests {
         assert_ne!(one_mib.settings(), default.settings());
         assert!(resolve(&["flaredb", "--kafka-read-ahead", "1K"]).is_err());
         assert!(resolve(&["flaredb", "--kafka-read-ahead", "nope"]).is_err());
+    }
+
+    #[test]
+    fn the_default_http_address_applies_only_without_listener_flags() {
+        assert_eq!(http_address(None, None, Some("image")), Some("image"));
+        assert_eq!(http_address(None, Some("flight"), Some("image")), None);
+        assert_eq!(http_address(Some("set"), None, Some("image")), Some("set"));
+        assert_eq!(
+            http_address(Some("set"), Some("flight"), Some("image")),
+            Some("set")
+        );
+        assert_eq!(http_address(None, None, None), None);
     }
 
     #[test]
