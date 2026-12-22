@@ -199,8 +199,18 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
     let raw = execute_scan_query_public(&ctx, "events", &request)
         .await
         .unwrap();
-    let merged = reaggregate(&[raw], &request).unwrap();
-    let result = rust_olap::segment_query::finalize_hll_columns(&merged, &request).unwrap();
+    let merged = reaggregate(
+        &[raw],
+        &request,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    let result = rust_olap::segment_query::finalize_hll_columns(
+        &merged,
+        &request,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(
         integer_result(&result, 0),
         30,

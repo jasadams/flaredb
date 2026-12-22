@@ -2024,8 +2024,6 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1265d58e5bce07d154e642a51ff43033b576a6ae40d50a29ac2b9f311004eb52"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -4967,6 +4965,7 @@ dependencies = [
  "crc32fast",
  "datafusion",
  "datafusion-datasource",
+ "datafusion-physical-plan",
  "expectrl",
  "fjall",
  "futures",
@@ -4998,6 +4997,7 @@ dependencies = [
  "testcontainers",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tonic",
  "tower",
  "tracing",

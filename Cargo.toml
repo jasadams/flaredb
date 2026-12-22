@@ -37,8 +37,11 @@ async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-datafusion = "55.1"
-datafusion-datasource = { version = "55.1", default-features = false }
+# Exact versions: [patch.crates-io] below only replaces datafusion-physical-plan
+# 55.1.0, and Cargo merely warns about a patch it no longer uses (FLA-258).
+datafusion = "=55.1.0"
+datafusion-physical-plan = "=55.1.0"
+datafusion-datasource = { version = "=55.1.0", default-features = false }
 parquet = { version = "59.2", features = ["crc"] }
 futures = "0.3"
 glob = "0.3"
@@ -61,6 +64,7 @@ sha2 = "0.10"
 subtle = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
+tokio-util = "0.7"
 tonic = "0.14"
 typetag = "0.2"
 tracing = "0.1"
@@ -121,3 +125,8 @@ missing_panics_doc = "allow"
 iceberg = { path = "vendor/iceberg-rust/crates/iceberg" }
 iceberg-datafusion = { path = "vendor/iceberg-rust/crates/integrations/datafusion" }
 iceberg-property-macro = { path = "vendor/iceberg-rust/crates/property-macro" }
+
+# FLA-258: joins spend tokio's cooperative budget, so queries stay cancellable.
+# See vendor/datafusion-physical-plan/PATCHES.md.
+[patch.crates-io]
+datafusion-physical-plan = { path = "vendor/datafusion-physical-plan" }
