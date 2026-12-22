@@ -297,11 +297,16 @@ fn install_committed_state(
     files: &[CommittedDataFile],
     upsert: Option<RebuiltUpsertState>,
 ) -> Result<()> {
+    // Directories are prepared before the lock: no index build touches the
+    // directory of a segment the catalog does not hold, or creates one.
+    let table_dir = data_dir.join("tables").join(table);
+    remove_uncommitted_segment_dirs(&table_dir, files)?;
+    for file in files {
+        std::fs::create_dir_all(table_dir.join(&file.segment_id))?;
+    }
     let mut catalog = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-
-    let table_dir = data_dir.join("tables").join(table);
     let mut segments = Vec::with_capacity(files.len());
     for file in files {
         let segment_dir = table_dir.join(&file.segment_id);
@@ -336,11 +341,6 @@ fn install_committed_state(
             indexes,
         });
     }
-    remove_uncommitted_segment_dirs(&table_dir, files)?;
-    for segment in &segments {
-        std::fs::create_dir_all(table_dir.join(&segment.id))?;
-    }
-
     let Some(upsert) = upsert else {
         return catalog.replace_segments(table, segments);
     };
