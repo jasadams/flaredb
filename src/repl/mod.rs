@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod help;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -502,6 +503,22 @@ fn split_pasted_input(input: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod load_args_tests {
+    use super::parse_load_args;
+
+    #[test]
+    fn a_path_may_hold_spaces_and_the_last_word_is_the_table() {
+        assert_eq!(
+            parse_load_args(" ~/Application Support/a b.csv  t "),
+            Some(("~/Application Support/a b.csv", "t"))
+        );
+        assert_eq!(parse_load_args(" a.csv t"), Some(("a.csv", "t")));
+        assert_eq!(parse_load_args(" a.csv"), None);
+        assert_eq!(parse_load_args(""), None);
+    }
+}
+
+#[cfg(test)]
 mod paste_tests {
     use super::split_pasted_input;
 
@@ -997,6 +1014,13 @@ fn refresh_captured_provider(
     Ok(())
 }
 
+/// `.load <path> <table_name>`: the table name is the last word, and everything
+/// before it is the path, which may hold spaces.
+fn parse_load_args(args: &str) -> Option<(&str, &str)> {
+    let (path, table_name) = args.trim().rsplit_once(char::is_whitespace)?;
+    Some((path.trim_end(), table_name))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_input(
     ctx: &SessionContext,
@@ -1011,7 +1035,12 @@ async fn handle_input(
     }
 
     if input.eq_ignore_ascii_case(".tables") {
-        handle_tables(catalog)?;
+        handle_tables(
+            catalog,
+            &repl_state.table_provider_registry,
+            &repl_state.bitmap_registry,
+            &repl_state.recovery,
+        )?;
         return Ok(false);
     }
 
@@ -1089,13 +1118,10 @@ async fn handle_input(
     }
 
     if let Some(rest) = input.strip_prefix(".load") {
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() != 2 {
+        let Some((path, table_name)) = parse_load_args(rest) else {
             println!("Usage: .load <path> <table_name>");
             return Ok(false);
-        }
-        let path = parts[0];
-        let table_name = parts[1];
+        };
         anyhow::ensure!(
             !repl_state.stop_recovery_pending.contains(table_name),
             "table '{table_name}' has not been rebuilt since its failed stop: run `.stop {table_name}` or `.ingest <topic> {table_name}` first"

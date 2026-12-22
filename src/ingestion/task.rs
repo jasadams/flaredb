@@ -831,6 +831,11 @@ impl IngestionTask {
         stats
             .durable_offset
             .store(committed_offset.unwrap_or(-1), Ordering::Relaxed);
+        // A resumed partition has read up to its commit, so `.status` carries
+        // both offsets across a stop or restart.
+        stats
+            .source_offset
+            .store(committed_offset.unwrap_or(-1), Ordering::Relaxed);
         let completed = Arc::new(AtomicBool::new(false));
         let abort = Arc::new(AtomicBool::new(false));
         let manual_flush_requested = Arc::new(AtomicU64::new(0));

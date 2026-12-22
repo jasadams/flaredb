@@ -1823,3 +1823,33 @@ async fn a_drop_succeeds_after_a_task_failed_to_persist() {
     let _ = source.tasks[0].shutdown().await;
     runtime.shutdown().await.unwrap();
 }
+
+/// FLA-259: a resumed partition shows the offsets it resumed from, so `.status`
+/// carries them across a stop or restart instead of starting at none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_partition_shows_its_committed_offsets_before_any_new_record() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    broker.create_topic("resumed", 1).await;
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table: "resumed",
+            topic: "resumed",
+            partitions: &[0],
+            upsert: false,
+            resume: Some(41),
+        },
+        |_, _| {},
+    )
+    .await;
+    assert_eq!(source.stats(0).source_offset(), 41);
+    assert_eq!(source.stats(0).durable_offset(), 41);
+    // A registered task is stopped only once its source is running.
+    runtime.start_source(&source.config).unwrap();
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+}

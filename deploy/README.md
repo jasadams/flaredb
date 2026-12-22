@@ -95,7 +95,10 @@ LIMIT 10;
 .status
 ```
 
-Shows rows ingested, errors, and flush count per table.
+Per table: records ingested, records rejected and segments saved since this start
+(`.ingest` or a restart begins at zero), the rows in memory not yet saved, and per
+partition the last Kafka offset read and the last one saved. The offsets carry over
+a stop or restart.
 
 ## Teardown
 

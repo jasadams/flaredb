@@ -155,6 +155,26 @@ impl TableSnapshot {
         self.validity.as_deref()
     }
 
+    /// The rows of this publication, sealed and in memory.
+    ///
+    /// # Errors
+    /// A mutable segment holds more rows than a bitmap can address.
+    pub fn row_counts(&self) -> anyhow::Result<RowCounts> {
+        let mut counts = RowCounts::sealed(&self.sealed_metadata, self.validity())?;
+        for view in self.mutable.iter() {
+            let live = match view.validity() {
+                Some(bitmap) => {
+                    let end =
+                        u32::try_from(view.visible_rows()).context("visible row count overflow")?;
+                    usize::try_from(bitmap.range_cardinality(0..end))?
+                }
+                None => view.visible_rows(),
+            };
+            counts.add(view.visible_rows(), live);
+        }
+        Ok(counts)
+    }
+
     /// The shared validity generation, for a publication that did not change it.
     #[must_use]
     pub(crate) fn validity_arc(&self) -> Option<Arc<TableValidity>> {
@@ -198,6 +218,42 @@ impl TableSnapshot {
             batches.extend(view.materialize(projection)?);
         }
         Ok(batches)
+    }
+}
+
+/// How many rows a table holds, counted from metadata and validity bitmaps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowCounts {
+    /// Rows a query sees.
+    pub live: usize,
+    /// Stored rows an upsert replaced.
+    pub superseded: usize,
+}
+
+impl RowCounts {
+    const fn add(&mut self, stored: usize, live: usize) {
+        self.live += live;
+        self.superseded += stored - live;
+    }
+
+    /// The counts of sealed segments under one validity generation. A segment
+    /// without a bitmap has every row live.
+    ///
+    /// # Errors
+    /// A bitmap holds more rows than can be counted.
+    pub fn sealed(
+        segments: &[SegmentMetadata],
+        validity: Option<&TableValidity>,
+    ) -> anyhow::Result<Self> {
+        let mut counts = Self::default();
+        for segment in segments {
+            let live = match validity.and_then(|validity| validity.segment(&segment.id)) {
+                Some(bitmap) => usize::try_from(bitmap.len()).context("live row count overflow")?,
+                None => segment.row_count,
+            };
+            counts.add(segment.row_count, live);
+        }
+        Ok(counts)
     }
 }
 
@@ -455,6 +511,33 @@ mod tests {
 
     fn batch(ids: &[i64]) -> RecordBatch {
         RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from(ids.to_vec()))]).unwrap()
+    }
+
+    #[test]
+    fn row_counts_include_unsealed_rows_and_leave_out_superseded_ones() {
+        let segment = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 0));
+        segment.append(batch(&[10, 20, 30]), 1).unwrap();
+        segment.invalidate_row(0).unwrap();
+        let view = MutableSegmentView::new(
+            Arc::clone(&segment),
+            3,
+            segment.validity_snapshot().unwrap(),
+        );
+        let snapshot = TableSnapshot::new(
+            None,
+            schema(),
+            Arc::from(Vec::new()),
+            Arc::from(Vec::new()),
+            Arc::from(vec![view]),
+            None,
+        );
+        assert_eq!(
+            snapshot.row_counts().unwrap(),
+            RowCounts {
+                live: 2,
+                superseded: 1
+            }
+        );
     }
 
     #[test]
