@@ -1190,9 +1190,10 @@ async fn handle_input(
     }
 
     let start = Instant::now();
-    // One budget for planning and execution, on the one session. The query runs in its own task (a CPU-bound operator can poll
-    // without an await point), so the budget is enforced by the REPL even while
-    // the query runs; on expiry the task is aborted and its stream dropped.
+    // One budget for planning and execution, on the one session. The query runs
+    // in its own task (a CPU-bound operator can poll without an await point), so
+    // the budget is enforced by the REPL even while the query runs; on expiry the
+    // task is aborted and its stream dropped.
     let session = ctx.clone();
     let sql = input.to_owned();
     let mut execution = rust_olap::bounded_query::QueryTask::new(tokio::spawn(async move {
