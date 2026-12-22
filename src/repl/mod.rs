@@ -173,8 +173,8 @@ pub struct StorageWiring {
     pub object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
     /// The sink every seal commits through.
     pub iceberg_sink: Arc<rust_olap::iceberg_sink::IcebergSink>,
-    /// The upsert primary-key store, opened with its memory reserved from the
-    /// shared pool.
+    /// The upsert primary-key store, which charges what it holds to the shared
+    /// pool.
     pub upsert_key_store: Arc<rust_olap::upsert::key_store::UpsertKeyStore>,
     /// The shared memory pool the upsert validity bitmaps are counted in.
     pub memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,

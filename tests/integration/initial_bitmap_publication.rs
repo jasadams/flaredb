@@ -359,7 +359,7 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
         bitmaps: Arc::clone(&registry),
         providers: Default::default(),
     };
-    registries.pk_index.reserve_table(
+    registries.pk_index.create_table_index(
         "events",
         &UpsertConfig {
             mode: UpsertMode::Full,

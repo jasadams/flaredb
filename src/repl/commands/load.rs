@@ -461,7 +461,7 @@ mod tests {
         let registries = LoadRegistries::temporary().expect("temporary key store");
         registries
             .pk_index
-            .reserve_table(
+            .create_table_index(
                 "keyed",
                 &rust_olap::upsert::UpsertConfig {
                     mode: rust_olap::upsert::UpsertMode::Full,

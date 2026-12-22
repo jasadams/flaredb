@@ -179,12 +179,12 @@ pub async fn handle_create(
         .transpose()
         .context("failed to parse upsert config JSON")?;
 
-    // An upsert table's key index (its keyspace and its memtable memory in the
-    // shared pool) is reserved first, so a pool that cannot cover it refuses the
-    // table before anything is created; a failed create gives it back.
-    let reserved = match upsert_config.as_ref() {
+    // An upsert table's key index (its keyspace) is created first, so a store
+    // that cannot create it refuses the table before anything else is created; a
+    // failed create removes it.
+    let added = match upsert_config.as_ref() {
         Some(upsert) if pk_index.get(&table_name)?.is_none() => {
-            pk_index.reserve_table(&table_name, upsert)?;
+            pk_index.create_table_index(&table_name, upsert)?;
             true
         }
         _ => false,
@@ -201,7 +201,7 @@ pub async fn handle_create(
         )
         .await;
     if let Err(error) = created {
-        if reserved {
+        if added {
             pk_index.release_table(&table_name)?;
         }
         return Err(error);
@@ -407,7 +407,7 @@ mod drop_tests {
             max_entries: None,
         };
         let registries = rust_olap::file_load::LoadRegistries::temporary()?;
-        registries.pk_index.reserve_table("u", &upsert)?;
+        registries.pk_index.create_table_index("u", &upsert)?;
         sink.create_table(
             &catalog,
             "u",
@@ -453,58 +453,6 @@ mod drop_tests {
         Ok(())
     }
 
-    /// CREATE reserves an upsert table's key index first: a pool that cannot
-    /// cover another table's memtable memory refuses the table, naming the
-    /// numbers, and nothing is created in Iceberg, the catalog or the store.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn create_refuses_an_upsert_table_the_pool_cannot_cover() -> Result<()> {
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-        let root = tempfile::tempdir()?;
-        let (catalog, sink) = fixture(root.path()).await?;
-        let budget = 4 << 20;
-        let need =
-            rust_olap::upsert::key_store::UpsertKeyBudget::new(budget, 1).table_memtable_bytes();
-        // At 4 MiB the cache is capped at half the budget on any CPU count.
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget + need - 1));
-        let store = rust_olap::upsert::key_store::UpsertKeyStore::open(
-            &root.path().join("upsert-keys"),
-            budget,
-            &pool,
-        )?;
-        let pk_index = rust_olap::upsert::new_pk_index_registry(&store);
-        let args = |name: &str| {
-            format!(
-                r#"{name} '[{{"name":"id","type":"Int64","nullable":false}}]' --upsert '{{"mode":"FULL","primary_key_columns":["id"]}}'"#
-            )
-        };
-        handle_create(&catalog, &sink, &pk_index, &args("first")).await?;
-        assert_eq!(store.keyspace_count(), 1);
-
-        let error = handle_create(&catalog, &sink, &pk_index, &args("second"))
-            .await
-            .expect_err("the pool cannot cover a second table");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(&need.to_string()) && message.contains("--memory-limit"),
-            "{message}"
-        );
-        assert!(catalog.read().unwrap().get_table("second").is_none());
-        assert!(
-            !sink
-                .list_owned_tables()
-                .await?
-                .contains(&"second".to_owned()),
-            "nothing was created in Iceberg"
-        );
-        assert_eq!(
-            store.keyspace_count(),
-            1,
-            "no keyspace for the refused table"
-        );
-        assert_eq!(pool.reserved(), budget);
-        Ok(())
-    }
-
     /// Also fixed: DROP releases the table's validity bitmaps, upsert manager,
     /// published provider (snapshot cell) and mutable segment lists.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -520,15 +468,14 @@ mod drop_tests {
             roaring::RoaringBitmap::new(),
         )?;
         let pk_index = rust_olap::upsert::new_temporary_pk_index_registry()?;
-        // A first table holds the store's own memtable share; `t` is the second
-        // table and reserves its own memory from the pool.
+        // `first` stays: only the dropped table's keyspace may go.
         let upsert = UpsertConfig {
             mode: rust_olap::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
             max_entries: None,
         };
-        pk_index.reserve_table("first", &upsert)?;
+        pk_index.create_table_index("first", &upsert)?;
         pk_index.insert(
             "t",
             rust_olap::upsert::manager::PartitionUpsertManager::new(
@@ -538,13 +485,6 @@ mod drop_tests {
         )?;
         let store = Arc::clone(pk_index.store());
         assert_eq!(store.keyspace_count(), 2);
-        let table_memory = store.budget().table_memtable_bytes();
-        let reserved_before = store.pool().reserved();
-        assert_eq!(
-            reserved_before,
-            store.budget().total + table_memory,
-            "the second table reserved its own memtable memory"
-        );
         let providers = new_table_provider_registry();
         let mutable_segments = Arc::new(RwLock::new(Vec::new()));
         let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
@@ -596,11 +536,6 @@ mod drop_tests {
             "the upsert key index must not outlive the table"
         );
         assert_eq!(store.keyspace_count(), 1, "the table's keyspace is deleted");
-        assert_eq!(
-            store.pool().reserved(),
-            reserved_before - table_memory,
-            "the table's memtable reservation is returned"
-        );
         assert!(
             get_table_provider(&providers, "t").is_none(),
             "the published provider and its snapshot cell must be released"

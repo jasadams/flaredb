@@ -1023,16 +1023,19 @@ async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_win
 // ─── FLA-251: the upsert primary-key map lives in fjall ────────────────────────
 //
 // The key store is a disposable cache under `--upsert-key-memory`: it is rebuilt
-// from Iceberg at every start, and its memory is reserved from the shared pool.
+// from Iceberg at every start, and what it holds is charged to the shared pool.
 
 mod key_store {
     use super::*;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use rust_olap::upsert::key_store::UpsertKeyStore;
+    use rust_olap::upsert::key_store::{
+        DEFAULT_MEMTABLE_HEADROOM_BYTES, StoredLocation, TableKeys, UpsertKeyStore, available_cpus,
+        cache_need_bytes, encode_key,
+    };
 
-    /// A small budget: its memtable holds a few thousand keys, so most of the
-    /// table's keys must live on disk.
-    const SMALL_BUDGET: usize = 2 << 20;
+    /// A small limit: its memtables hold a few tens of thousands of keys, so
+    /// most of the table's keys must live on disk.
+    const SMALL_BUDGET: usize = 16 << 20;
     const POOL_LIMIT: usize = 64 << 20;
 
     fn small_store(dir: &Path) -> (Arc<dyn MemoryPool>, Arc<UpsertKeyStore>) {
@@ -1083,7 +1086,7 @@ mod key_store {
             .collect()
     }
 
-    const KEYS: i64 = 60_000;
+    const KEYS: i64 = 100_000;
     const CHUNK: i64 = 5_000;
 
     /// A table with far more keys than its budget keeps ingesting correctly:
@@ -1108,15 +1111,16 @@ mod key_store {
                     pool.reserved() <= POOL_LIMIT,
                     "the pool is never over its limit"
                 );
-                // What fjall itself counts (memtables by its entry accounting,
-                // plus its block cache) stays inside the reserved budget.
-                let held = store.accounted_memory();
+                // Memtables and cache stay inside the limit; the pool is
+                // charged what is held.
+                let held = store.charge().expect("measure");
                 assert!(
-                    held.total() <= SMALL_BUDGET as u64,
-                    "fjall holds {} + {} bytes against a {SMALL_BUDGET}-byte budget",
-                    held.write_buffer,
-                    held.cache
+                    held.memtables + held.cache <= SMALL_BUDGET as u64,
+                    "{held:?} against a {SMALL_BUDGET}-byte limit"
                 );
+                let charged = store.charged_bytes().expect("charge");
+                assert_eq!(charged as u64, held.charged());
+                assert!(pool.reserved() >= charged, "the charge is in the pool");
             }
         };
 
@@ -1224,23 +1228,6 @@ mod key_store {
         assert_eq!(count(&restarted).await, 30_001);
     }
 
-    /// Startup refuses, naming the numbers, when the pool cannot cover the budget.
-    #[test]
-    fn opening_the_store_refuses_when_the_budget_does_not_fit_the_pool() {
-        let tmp = TempDir::new().unwrap();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let error = UpsertKeyStore::open(&tmp.path().join("keys"), 2 << 20, &pool)
-            .expect_err("a 2 MiB budget cannot fit a 1 MiB pool");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("--upsert-key-memory")
-                && message.contains("2097152")
-                && message.contains("1048576 bytes"),
-            "{message}"
-        );
-        assert_eq!(pool.reserved(), 0, "a refused budget reserves nothing");
-    }
-
     /// A recovered table whose rebuild memory the pool cannot cover refuses
     /// startup instead of being served without its key index.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1256,8 +1243,8 @@ mod key_store {
         drop(rig);
         drop(store);
 
-        // The budget fits; the 40,000 x 16-byte rebuild vector does not.
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(SMALL_BUDGET + 100_000));
+        // The 40,000 x 16-byte rebuild vector does not fit.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(300_000));
         let store = UpsertKeyStore::open(&dir.join("upsert-keys"), SMALL_BUDGET, &pool).unwrap();
         let sink = local_warehouse_sink(&dir).await;
         let catalog = Arc::new(RwLock::new(Catalog::new(&dir)));
@@ -1290,16 +1277,10 @@ mod key_store {
                 && message.contains("--memory-limit"),
             "{message}"
         );
-        // The failed table gave its keyspace and its share of the budget back, so
-        // an unrelated table still gets them.
         assert_eq!(
             store.keyspace_count(),
             0,
             "the failed rebuild left no keyspace"
-        );
-        assert!(
-            store.open_table().expect("another table").holds_allowance(),
-            "the failed table did not keep the budget's memtable share"
         );
     }
 
@@ -1451,6 +1432,19 @@ mod key_store {
             let seen = early.unwrap_or_else(|_| rows.recv().expect("rows"));
             assert_eq!(seen, expected(&[(1, 1), (2, 2)]));
         });
+        // One keyspace, the rebuilt one, and the pool charged with what the
+        // store holds now.
+        assert_charge_is_current(&rig, 1);
+    }
+
+    /// The store holds `keyspaces` tables and its charge was left at what it
+    /// holds. `rig.manager` is the manager from before a rebuild.
+    fn assert_charge_is_current(rig: &Rig, keyspaces: usize) {
+        let manager = rig.manager.as_ref().expect("upsert manager");
+        let store = Arc::clone(manager.lock().unwrap().store());
+        assert_eq!(store.keyspace_count(), keyspaces);
+        let charged = store.charged_bytes().expect("charge") as u64;
+        assert_eq!(charged, store.charge().expect("measure").charged());
     }
 
     /// A failed stop releases the discarded rows even when the rebuild cannot
@@ -1498,47 +1492,7 @@ mod key_store {
             2,
             "only the rig's slot and this test still hold the discarded rows"
         );
-    }
-
-    /// A refused DROP rebuilds a table that is still registered: the old
-    /// manager's memory is given back first, so the rebuild does not need the
-    /// pool to hold two tables' memtables.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rebuilding_a_registered_table_does_not_reserve_a_second_set_of_memtables() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("data");
-        drop(Rig::create(&dir, Kind::Upsert).await);
-        let (_pool, store) = small_store(&dir);
-        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
-        rig.append(&[1, 2, 3], &[1, 2, 3], 0);
-        assert_eq!(rig.seal().await, 0);
-        drop(rig);
-        drop(store);
-
-        // The pool holds the budget and no second table's memtables.
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(SMALL_BUDGET + 100_000));
-        let store = UpsertKeyStore::open(&dir.join("upsert-keys"), SMALL_BUDGET, &pool).unwrap();
-        let recovered = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
-        assert_eq!(store.keyspace_count(), 1);
-        let caches = RecoveryCaches::new();
-        rust_olap::committed_recovery::recover_committed_table(
-            &dir,
-            &recovered.catalog,
-            rust_olap::committed_recovery::RecoveryTargets {
-                sink: recovered.sink.as_ref(),
-                bitmap_registry: &recovered.bitmaps,
-                pk_index_registry: &recovered.pk,
-                parquet_metadata_cache: &caches.metadata,
-                star_tree_cache: &caches.star_tree,
-                inverted_cache: &caches.inverted,
-                bloom_cache: &caches.bloom,
-                range_cache: None,
-            },
-            TABLE,
-        )
-        .await
-        .expect("the rebuild of a registered table fits the pool");
-        assert_eq!(store.keyspace_count(), 1, "one keyspace after the rebuild");
+        assert_charge_is_current(&rig, 0);
     }
 
     /// An admission that fails before it publishes changes nothing: no rows are
@@ -1565,40 +1519,28 @@ mod key_store {
         assert_eq!(rig.rows().await, before, "the refused record added no row");
     }
 
-    /// DROP deletes the table's keyspace and its memtable reservation, and a
+    /// DROP deletes the table's keyspace and a
     /// table created again under the name starts empty.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_a_table_deletes_its_keyspace_and_returns_its_memory() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("data");
         drop(Rig::create(&dir, Kind::Upsert).await);
-        let (pool, store) = small_store(&dir);
+        let (_pool, store) = small_store(&dir);
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
         rig.append(&[1, 2, 3], &[1, 2, 3], 0);
-        let reserved = pool.reserved();
-        // A second table pays for its own memtables.
-        let second = rig
-            .pk
-            .reserve_table("second", &upsert_config())
+        rig.pk
+            .create_table_index("second", &upsert_config())
             .expect("second table");
         assert_eq!(store.keyspace_count(), 2);
-        assert!(
-            pool.reserved() > reserved,
-            "the second table reserved memory"
-        );
-        drop(second);
         rig.pk.release_table("second").unwrap();
         assert_eq!(store.keyspace_count(), 1);
-        assert_eq!(pool.reserved(), reserved, "its reservation came back");
         rig.pk.release_table(TABLE).unwrap();
         assert_eq!(
             store.keyspace_count(),
             0,
             "DROP removed the table's keyspace"
         );
-        // The first table's memtable memory is part of the store's own budget, not
-        // a separate reservation, so the store still holds exactly its budget.
-        assert_eq!(pool.reserved(), reserved);
     }
 
     /// FLA-251 measurement, release only: upsert ingest throughput through the
@@ -1623,7 +1565,16 @@ mod key_store {
         let dir = tmp.path().join("data");
         let rig = Rig::create(&dir, Kind::Upsert).await;
         drop(rig);
-        let rig = Rig::open(&dir, Kind::Upsert).await;
+        // The `--upsert-key-memory` to measure at; unset, the default's floor
+        // (the cache need plus the memtable headroom).
+        let limit: usize = std::env::var("FLA251_KEY_MEMORY_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| {
+                cache_need_bytes(available_cpus()) + DEFAULT_MEMTABLE_HEADROOM_BYTES
+            });
+        let store = UpsertKeyStore::open_temporary(limit).expect("temporary key store");
+        let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
         let report = |phase: &str, rows: i64, elapsed: std::time::Duration| {
             eprintln!(
                 "FLA251 {phase}: {rows} rows in {:.2} s = {:.0} rows/s, {:.2} us/row",
@@ -1674,6 +1625,246 @@ mod key_store {
         let started = std::time::Instant::now();
         let restarted = Rig::open(&dir, Kind::Upsert).await;
         report("startup-recovery (rebuild)", keys, started.elapsed());
+        eprintln!("FLA251 writers stalled {:?}", store.stalled());
         drop(restarted);
+    }
+
+    // FLA-260 measurements, release only.
+
+    fn env_number(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    fn rss_bytes() -> u64 {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("run ps");
+        let kib: u64 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("rss");
+        kib * 1024
+    }
+
+    fn unlimited_pool_store(dir: &Path, limit: u64) -> Arc<UpsertKeyStore> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 40));
+        UpsertKeyStore::open(dir, usize::try_from(limit).unwrap(), &pool).expect("open")
+    }
+
+    /// Commit `rows` keys from `first` to `table`, as ingestion does: look each
+    /// up, then write its location.
+    fn upsert_batch(
+        store: &UpsertKeyStore,
+        table: &TableKeys,
+        first: u64,
+        rows: u64,
+        charged: bool,
+    ) {
+        let mut batch = store.batch();
+        for key in first..first + rows {
+            table.keyspace().get(encode_key(key)).expect("read");
+            batch.insert(
+                table.keyspace(),
+                encode_key(key),
+                StoredLocation::Mutable {
+                    segment: 1,
+                    doc_id: 1,
+                }
+                .encode(),
+            );
+        }
+        if charged {
+            store.commit(batch).expect("commit");
+        } else {
+            batch.commit().expect("commit");
+        }
+    }
+
+    /// Rows per second and memory with four busy tables beside
+    /// `FLA260_IDLE_TABLES` idle ones under `FLA260_LIMIT_BYTES`. One process
+    /// per arm, so RSS is the arm's own.
+    ///
+    /// ```text
+    /// FLA260_LIMIT_BYTES=67108864 cargo test --release --test integration \
+    ///   ingest_crash_restart_e2e::key_store::measure_early_flushing -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "FLA-260 measurement; release builds only"]
+    fn measure_early_flushing() {
+        const BUSY: u64 = 4;
+        const BATCH: u64 = 1_000;
+        const ROUNDS: u64 = 1_000;
+        let release = std::hint::black_box(cfg!(not(debug_assertions)));
+        assert!(release, "measure in a release build");
+        let limit = env_number("FLA260_LIMIT_BYTES", 64 << 20);
+        let idle = env_number("FLA260_IDLE_TABLES", 0);
+        let tmp = TempDir::new().unwrap();
+        let store = unlimited_pool_store(&tmp.path().join("keys"), limit);
+        let idle_tables: Vec<TableKeys> = (0..idle)
+            .map(|_| store.open_table().expect("table"))
+            .collect();
+        for table in &idle_tables {
+            upsert_batch(&store, table, 0, 10, true);
+        }
+        let busy: Vec<TableKeys> = (0..BUSY)
+            .map(|_| store.open_table().expect("table"))
+            .collect();
+        let baseline = rss_bytes();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (peak_rss, elapsed, peak) = std::thread::scope(|scope| {
+            let sampler = scope.spawn(|| {
+                let mut peak = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    peak = peak.max(rss_bytes());
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                peak
+            });
+            let mut peak = rust_olap::upsert::key_store::MemoryUse::default();
+            let started = std::time::Instant::now();
+            for round in 0..ROUNDS {
+                for table in &busy {
+                    // New keys, then updates of the same range.
+                    upsert_batch(&store, table, (round / 2) * BATCH, BATCH, true);
+                }
+                if round % 20 == 19 {
+                    let held = store.charge().expect("measure");
+                    if held.charged() > peak.charged() {
+                        peak = held;
+                    }
+                }
+            }
+            let elapsed = started.elapsed();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (sampler.join().unwrap(), elapsed, peak)
+        });
+        let rows = ROUNDS * BUSY * BATCH;
+        let tables: usize = busy.iter().map(|t| t.keyspace().table_count()).sum();
+        let growth = peak_rss.saturating_sub(baseline);
+        eprintln!(
+            "FLA260 limit {limit} idle {idle}: {rows} rows in {elapsed:.2?} = {} rows/s; \
+             {tables} disk tables; peak charge {peak:?} = {}; peak RSS growth {growth} \
+             ({}% of limit, {}% of charge); writers stalled {:?}",
+            u128::from(rows) * 1_000_000_000 / elapsed.as_nanos(),
+            peak.charged(),
+            growth * 100 / limit,
+            growth * 100 / peak.charged(),
+            store.stalled(),
+        );
+    }
+
+    /// `FLA260_WRITERS` threads inserting into a table each, `FLA260_BATCH` keys
+    /// a commit, under `FLA260_LIMIT_BYTES`, sampling what the store holds
+    /// while they write.
+    #[test]
+    #[ignore = "FLA-260 measurement; release builds only"]
+    fn measure_concurrent_writers() {
+        let release = std::hint::black_box(cfg!(not(debug_assertions)));
+        assert!(release, "measure in a release build");
+        let limit = env_number("FLA260_LIMIT_BYTES", 64 << 20);
+        let writers = env_number("FLA260_WRITERS", 32);
+        let rows = env_number("FLA260_BATCH", 5_000);
+        let commits = env_number("FLA260_COMMITS", 60);
+        // Keys per table. Fewer than are written makes later commits updates,
+        // whose lookups fill the block cache.
+        let keys = env_number("FLA260_KEYS", rows * commits);
+        let tmp = TempDir::new().unwrap();
+        let store = unlimited_pool_store(&tmp.path().join("keys"), limit);
+        let tables: Vec<TableKeys> = (0..writers)
+            .map(|_| store.open_table().expect("table"))
+            .collect();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (peak, elapsed) = std::thread::scope(|scope| {
+            let sampler = scope.spawn(|| {
+                let mut peak = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let held = store.charge().expect("measure");
+                    peak.0 = peak.0.max(held.memtables);
+                    peak.1 = peak.1.max(held.memtables + held.cache);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                peak
+            });
+            let started = std::time::Instant::now();
+            let threads: Vec<_> = tables
+                .iter()
+                .map(|table| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        for commit in 0..commits {
+                            upsert_batch(store, table, commit * rows % keys, rows, true);
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().expect("writer");
+            }
+            let elapsed = started.elapsed();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (sampler.join().unwrap(), elapsed)
+        });
+        let total = writers * rows * commits;
+        eprintln!(
+            "FLA260 writers {writers} batch {rows} limit {limit}: {total} rows, {} rows/s, peak memtables {} and with cache {}, writers stalled {:?} of {elapsed:?} each",
+            u128::from(total) * 1_000_000_000 / elapsed.as_nanos(),
+            peak.0,
+            peak.1,
+            store.stalled() / u32::try_from(writers).unwrap(),
+        );
+    }
+
+    /// The cost of the charge per write batch: `store.commit` against the bare
+    /// batch commit, with `FLA260_TABLES` tables (six disk tables each),
+    /// `FLA260_BATCH` rows a batch and `FLA260_WRITERS` threads writing at once.
+    #[test]
+    #[ignore = "FLA-260 measurement; release builds only"]
+    fn measure_charge_cost() {
+        const BATCHES: u64 = 2_000;
+        let release = std::hint::black_box(cfg!(not(debug_assertions)));
+        assert!(release, "measure in a release build");
+        let count = env_number("FLA260_TABLES", 100);
+        let rows = env_number("FLA260_BATCH", 1_000);
+        let writers = env_number("FLA260_WRITERS", 1);
+        for charged in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            // Far above what is written: nothing is flushed early.
+            let store = unlimited_pool_store(&tmp.path().join("keys"), 8 << 30);
+            let tables: Vec<TableKeys> = (0..count)
+                .map(|_| store.open_table().expect("table"))
+                .collect();
+            for round in 0..6 {
+                for table in &tables {
+                    upsert_batch(&store, table, round * 2_000, 2_000, false);
+                    table.keyspace().rotate_memtable().expect("rotate");
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let files: usize = tables.iter().map(|t| t.keyspace().table_count()).sum();
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for writer in 0..writers {
+                    let (store, tables) = (&store, &tables);
+                    scope.spawn(move || {
+                        for batch in 0..BATCHES {
+                            // Each writer has its own tables (all share one when
+                            // there are fewer tables than writers).
+                            let table = &tables
+                                [usize::try_from((writer + batch * writers) % count).unwrap()];
+                            upsert_batch(store, table, batch % 12 * rows, rows, charged);
+                        }
+                    });
+                }
+            });
+            eprintln!(
+                "FLA260 tables {count} ({files} disk tables) batch {rows} writers {writers} \
+                 charged {charged}: {:.1?} per batch per writer",
+                started.elapsed() / u32::try_from(BATCHES).unwrap()
+            );
+        }
     }
 }

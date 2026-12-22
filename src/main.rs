@@ -27,7 +27,10 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use tokio::net::TcpListener;
 
-use cli::{Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit};
+use cli::{
+    Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit,
+    resolve_upsert_key_memory,
+};
 use recovery::{recover_indexes, recover_ingestions};
 use repl::{ReplState, repl_loop, spawn_task_monitor};
 
@@ -127,14 +130,11 @@ async fn main() -> Result<()> {
     let memory_pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
         memory_limit_bytes,
     ));
-    let upsert_key_bytes = match cli.upsert_key_memory.as_deref() {
-        Some(value) => parse_memory_size(value)
-            .with_context(|| format!("invalid --upsert-key-memory value: '{value}'"))?,
-        None => rust_olap::upsert::key_store::default_budget_bytes(
-            memory_limit_bytes,
-            rust_olap::upsert::key_store::available_cpus(),
-        ),
-    };
+    let upsert_key_bytes = resolve_upsert_key_memory(
+        cli.upsert_key_memory.as_deref(),
+        memory_limit_bytes,
+        rust_olap::upsert::key_store::available_cpus(),
+    )?;
     // The store directory is deleted and rebuilt from Iceberg at every start.
     let upsert_key_store = rust_olap::upsert::key_store::UpsertKeyStore::open(
         &data_dir.join("upsert-keys"),
@@ -151,7 +151,7 @@ async fn main() -> Result<()> {
         column_cache_bytes,
         upsert_key_bytes,
         memory_limit_from = memory_budget.source,
-        "Shared memory pool sized; the column cache and upsert key store are inside it"
+        "Shared memory pool sized; the column cache and upsert key store are used from it"
     );
 
     let parquet_metadata_cache =
@@ -211,7 +211,7 @@ async fn main() -> Result<()> {
 
     repl_state.ingestion_memory_pool = Some(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>);
     tracing::info!(
-        "Ingestion segment memory is reserved per table from the shared pool (partitions x 2 x max_segment_bytes for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); each partition's Kafka client buffers (its read-ahead and any compressed batch unpacked whole) are outside the pool in the --memory-limit headroom; the upsert primary-key store is reserved once from the pool (--upsert-key-memory) and each further upsert table reserves its own memtable memory, validity bitmaps are counted as they grow; segments kept alive by readers' snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar builders' working memory and the plain-text copy built for them are unaccounted"
+        "Ingestion segment memory is reserved per table from the shared pool (partitions x 2 x max_segment_bytes for the segment and its dictionary capture during a seal, plus sorted chunks for an unordered sort column); each partition's Kafka client buffers (its read-ahead and any compressed batch unpacked whole) are outside the pool in the --memory-limit headroom; what the upsert primary-key store holds (limited by --upsert-key-memory) and the validity bitmaps are counted as they grow; segments kept alive by readers' snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range sidecar builders' working memory and the plain-text copy built for them are unaccounted"
     );
 
     if column_cache_bytes > 0 {

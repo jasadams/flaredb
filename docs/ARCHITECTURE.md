@@ -398,22 +398,50 @@ primary-key columns, optional comparison column). It is merge-on-write:
   start; stopping or dropping it releases the reservation. There is no per-batch accounting.
   The Kafka client's own buffers are not counted here; they are covered by the headroom
   `--memory-limit` leaves.
-  The upsert key store takes its own reservation (below). Segments kept alive by readers'
+  The upsert key store is charged separately, as it is used (below). Segments kept alive by readers'
   snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range
   sidecar builders' own working memory and the plain-text copy built for them are not part of
   this reservation.
-- **Upsert key store** (`--upsert-key-memory`, default 10% of `--memory-limit` or the cache need plus 32 MiB, whichever is larger, at least 64 MiB; about 421 MB (402 MiB) on 10 CPUs, 82 MB (78 MiB) on 2):
-  reserved once from the pool at startup (startup refuses, naming the numbers, if the pool cannot
-  cover it; the default is refused the same way, with no smaller fallback). The cache gets what
-  fjall's largest filter block needs (80% of one of `next_power_of_two(CPUs x 4)` shards must hold
-  a 64 MiB table's filter) when the budget is at least that plus 32 MiB, and the rest is memtables;
-  below that (an explicit flag only) the cache is capped at half the budget.
-  `max_memtable_size` is the memtable share / 2.4 (a flushed
-  memtable stays alive until the next rotation and an entry costs 136 B against fjall's 112 B
-  count). The budget covers the first upsert table; each further table reserves its own
-  2.4 x `max_memtable_size` when it is created or recovered and gives it back on DROP. A budget
-  below the cache need logs one warning: results are correct but lookups of keys on disk are much
-  slower. The startup rebuild reserves 16 B per committed row from the pool while it runs.
+- **Upsert key store** (`--upsert-key-memory`): one limit shared by all upsert tables, charged to
+  the pool as it is used. Nothing is reserved at startup or per table. The default is 10% of
+  `--memory-limit`, or the cache need plus 32 MiB if larger (about 402 MiB on 10 CPUs, 78 MiB on 2),
+  at least 64 MiB and never more than 60% of `--memory-limit`; an explicit value above
+  `--memory-limit` is refused. The store's one pool consumer grows and shrinks with what it holds
+  and is never refused: it first reclaims idle decoded columns, so under query load the pool can be
+  over-committed by at most this limit and queries spill or fail until it fits.
+  - **Split.** fjall's one block cache, shared by all tables, has half the limit, or its need if
+    larger (80% of one of `next_power_of_two(CPUs x 4)` shards must hold a 64 MiB table's filter)
+    when the limit is at least the need plus 32 MiB. The rest is the memtables' share. A limit below
+    the need logs one warning: results are correct but lookups of keys on disk are much slower.
+  - **What is charged.** Every live memtable at 136/112 of fjall's accounted bytes (a flushed
+    memtable is counted while fjall keeps it alive), the filled part of
+    the cache, and the filter and index blocks fjall keeps pinned (re-read only for a table whose
+    disk version changed). Pinned blocks are **on top of** the limit, because flushing cannot free
+    them: up to about 2.5 bytes per key in freshly flushed (L0) tables, much less once compacted.
+    fjall's flush and compaction working memory and what the allocator keeps after freeing are not
+    counted.
+  - **Early flush.** A table's memtable flushes at fjall's default 64 MiB. Before each write batch,
+    when the active memtables reach half the share, the largest one of at least 2 MiB is flushed
+    (the other half is for the flushed copy, which fjall keeps until the next rotation of any
+    upsert table: a rotation runs version maintenance on every keyspace, so idle tables' copies do
+    not add up); above 7/8 of the share the largest is flushed whatever its size, so many small
+    tables stay inside it. Writes continue while fjall's worker flushes.
+  - **When flushing cannot keep up.** A write waits while the live memtables are over their
+    share and some table has one still to be flushed (`RocksDB` `WriteBufferManager`
+    `allow_stall`). fjall's workers end the wait; if one fails or panics, the waiting commit
+    returns an error. At most one warning every 10 s says writers are waiting. Separately,
+    fjall holds a writer after its batch, for the table it wrote only, while that table has 4
+    sealed memtables or 30 level-0 runs (slowing it from 20). The limit is not
+    exact: each writer already past the check adds its batch, and the flushed copies fjall
+    keeps until the next rotation can hold memtables above their share. Measured at 64 MiB with
+    32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block
+    cache at 81 to 88 MB; one and eight writers stay inside the limit. The server writes keys
+    from its one ingestion lane and from `.load`, so only a few write at once; while the lane
+    waits, no table ingests.
+  - The charge is measured at each write, table creation, drop and bulk load. Pinned blocks
+    from a flush that finishes after the last write are charged at the next one.
+  - The startup rebuild reserves 16 B per committed row from the pool while it runs, and startup
+    refuses, naming the numbers, if the pool cannot cover it.
   Validity bitmaps are counted in the pool by one consumer that grows as bitmaps are registered
   and is never refused.
 

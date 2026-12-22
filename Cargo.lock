@@ -4976,6 +4976,7 @@ dependencies = [
  "iceberg-storage-opendal",
  "imbl",
  "insta",
+ "lsm-tree",
  "lz4_flex 0.13.1",
  "metrics",
  "metrics-exporter-prometheus",

@@ -163,7 +163,7 @@ impl Rig {
         let pk_registry = rust_olap::upsert::new_temporary_pk_index_registry().unwrap();
         let manager = (kind == Kind::Upsert).then(|| {
             pk_registry
-                .reserve_table(TABLE, &upsert_config())
+                .create_table_index(TABLE, &upsert_config())
                 .expect("shared upsert manager")
         });
         let list = Arc::new(RwLock::new(vec![Arc::clone(&segment)]));

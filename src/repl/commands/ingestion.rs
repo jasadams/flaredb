@@ -359,7 +359,8 @@ fn forget_discarded(
     let mut manager = manager
         .lock()
         .map_err(|e| anyhow::anyhow!("upsert manager poisoned: {e}"))?;
-    manager.discard_mutables(discarded)?;
+    // Writing the key index can wait for memtables to flush.
+    rust_olap::blocking::in_place(|| manager.discard_mutables(discarded))?;
     drop(manager);
     Ok(())
 }

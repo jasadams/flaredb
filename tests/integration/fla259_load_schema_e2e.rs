@@ -45,7 +45,7 @@ impl Fixture {
         if let Some(upsert) = &settings.upsert {
             self.registries
                 .pk_index
-                .reserve_table(table, upsert)
+                .create_table_index(table, upsert)
                 .unwrap();
         }
         self.sink

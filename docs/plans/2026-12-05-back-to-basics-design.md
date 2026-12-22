@@ -1276,6 +1276,8 @@ These are flagged, not resolved here.
    - Memory: `--upsert-key-memory`, default 10% of `--memory-limit` with a 64 MiB minimum,
      reserved once from the shared pool at startup and split between memtable and block
      cache. Startup refuses with a clear error if it does not fit.
+     *Superseded by FLA-260:* the limit is shared by all upsert tables and charged as used,
+     with nothing reserved at startup; see `docs/ARCHITECTURE.md`, "Upsert key store".
    - The store is a disposable cache: no fsync, rebuilt from Iceberg at every startup with
      a bulk load. Reusing it across restarts was considered and set aside, because entries
      for mutable rows that Kafka replays would need extra bookkeeping; revisit only if
