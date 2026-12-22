@@ -71,7 +71,7 @@ pub struct Cli {
     /// 2G). Each map lives in an on-disk store under the data directory; its
     /// memtables and block cache grow with use up to this limit, and nothing is
     /// reserved per table or at startup. A table's memtable is flushed early when
-    /// the limit is nearly reached. What is used counts in the shared
+    /// the limit is nearly reached, and writes wait while flushing is behind. What is used counts in the shared
     /// `--memory-limit` pool; filter and index blocks kept in memory (up to
     /// about 2.5 bytes per key) are on top of this limit. Default: 10% of
     /// `--memory-limit`, but at least what fjall's block cache needs plus 32M

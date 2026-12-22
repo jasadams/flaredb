@@ -1625,6 +1625,7 @@ mod key_store {
         let started = std::time::Instant::now();
         let restarted = Rig::open(&dir, Kind::Upsert).await;
         report("startup-recovery (rebuild)", keys, started.elapsed());
+        eprintln!("FLA251 writers stalled {:?}", store.stalled());
         drop(restarted);
     }
 
@@ -1747,11 +1748,73 @@ mod key_store {
         eprintln!(
             "FLA260 limit {limit} idle {idle}: {rows} rows in {elapsed:.2?} = {} rows/s; \
              {tables} disk tables; peak charge {peak:?} = {}; peak RSS growth {growth} \
-             ({}% of limit, {}% of charge)",
+             ({}% of limit, {}% of charge); writers stalled {:?}",
             u128::from(rows) * 1_000_000_000 / elapsed.as_nanos(),
             peak.charged(),
             growth * 100 / limit,
             growth * 100 / peak.charged(),
+            store.stalled(),
+        );
+    }
+
+    /// `FLA260_WRITERS` threads inserting into a table each, `FLA260_BATCH` keys
+    /// a commit, under `FLA260_LIMIT_BYTES`, sampling what the store holds
+    /// while they write.
+    #[test]
+    #[ignore = "FLA-260 measurement; release builds only"]
+    fn measure_concurrent_writers() {
+        let release = std::hint::black_box(cfg!(not(debug_assertions)));
+        assert!(release, "measure in a release build");
+        let limit = env_number("FLA260_LIMIT_BYTES", 64 << 20);
+        let writers = env_number("FLA260_WRITERS", 32);
+        let rows = env_number("FLA260_BATCH", 5_000);
+        let commits = env_number("FLA260_COMMITS", 60);
+        // Keys per table. Fewer than are written makes later commits updates,
+        // whose lookups fill the block cache.
+        let keys = env_number("FLA260_KEYS", rows * commits);
+        let tmp = TempDir::new().unwrap();
+        let store = unlimited_pool_store(&tmp.path().join("keys"), limit);
+        let tables: Vec<TableKeys> = (0..writers)
+            .map(|_| store.open_table().expect("table"))
+            .collect();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (peak, elapsed) = std::thread::scope(|scope| {
+            let sampler = scope.spawn(|| {
+                let mut peak = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let held = store.charge().expect("measure");
+                    peak.0 = peak.0.max(held.memtables);
+                    peak.1 = peak.1.max(held.memtables + held.cache);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                peak
+            });
+            let started = std::time::Instant::now();
+            let threads: Vec<_> = tables
+                .iter()
+                .map(|table| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        for commit in 0..commits {
+                            upsert_batch(store, table, commit * rows % keys, rows, true);
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().expect("writer");
+            }
+            let elapsed = started.elapsed();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (sampler.join().unwrap(), elapsed)
+        });
+        let total = writers * rows * commits;
+        eprintln!(
+            "FLA260 writers {writers} batch {rows} limit {limit}: {total} rows, {} rows/s, peak memtables {} and with cache {}, writers stalled {:?} of {elapsed:?} each",
+            u128::from(total) * 1_000_000_000 / elapsed.as_nanos(),
+            peak.0,
+            peak.1,
+            store.stalled() / u32::try_from(writers).unwrap(),
         );
     }
 

@@ -21,7 +21,8 @@
 //! fjall's block cache has a fixed capacity ([`UpsertKeyBudget::cache`]); the
 //! rest of the limit is for memtables. fjall's own database-wide write-buffer
 //! cap is deprecated and never read, so before a write the store flushes early
-//! when the live memtables' share is nearly used (`flush_if_near_limit`).
+//! when the live memtables' share is nearly used (`flush_if_near_limit`), and
+//! holds writers while flushing is behind (`wait_for_room`).
 //! Pinned filter and index blocks are charged on top of the limit: flushing
 //! cannot free them.
 
@@ -29,12 +30,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
-use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions};
+use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use lsm_tree::Memtable;
 
 /// The floor of the default limit, before its 60% cap. An explicit
@@ -71,6 +73,12 @@ const MEMTABLE_HEAP_DENOMINATOR: u64 = 112;
 /// The smallest memtable flushed early at the first threshold (`StarRocks`
 /// `l0_min_mem_usage`).
 const MIN_EARLY_FLUSH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// How often a stalled writer looks again.
+const STALL_POLL: Duration = Duration::from_millis(5);
+
+/// The least time between two log lines about stalled writers.
+const STALL_LOG_EVERY: Duration = Duration::from_secs(10);
 
 /// Room for memtables the default limit leaves above the cache need.
 pub const DEFAULT_MEMTABLE_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
@@ -224,6 +232,8 @@ struct Accounting {
     /// The pool's charge for the store. It only grows and shrinks; it is never
     /// refused.
     reservation: MemoryReservation,
+    /// When stalled writers were last logged.
+    stall_logged: Option<Instant>,
 }
 
 impl Accounting {
@@ -244,17 +254,33 @@ impl Accounting {
         active
     }
 
+    /// Heap of every memtable seen that is still alive.
+    fn memtable_bytes(&self) -> u64 {
+        memtable_heap(
+            self.memtables
+                .values()
+                .filter_map(Weak::upgrade)
+                .map(|memtable| memtable.size())
+                .sum(),
+        )
+    }
+
+    /// Whether a writer has to wait before adding to the memtables: together
+    /// they are over their share, and a table has one still to be flushed. The
+    /// second condition ends the wait once fjall's workers have caught up,
+    /// although flushed copies it keeps may still be over the share.
+    fn must_stall(&self, write_buffer: u64) -> bool {
+        self.tables
+            .iter()
+            .any(|table| table.keyspace.tree.sealed_memtable_count() > 0)
+            && self.memtable_bytes() > write_buffer
+    }
+
     fn measure(&mut self, db: &Database) -> MemoryUse {
         self.observe();
-        let accounted = self
-            .memtables
-            .values()
-            .filter_map(Weak::upgrade)
-            .map(|memtable| memtable.size())
-            .sum();
         let pinned = self.tables.iter_mut().map(Tracked::pinned_bytes).sum();
         MemoryUse {
-            memtables: memtable_heap(accounted),
+            memtables: self.memtable_bytes(),
             cache: db.cache_size(),
             pinned,
         }
@@ -301,6 +327,8 @@ pub struct UpsertKeyStore {
     pool: Arc<dyn MemoryPool>,
     accounting: Mutex<Accounting>,
     next_keyspace: AtomicU64,
+    /// Nanoseconds writers have spent stalled, summed over writers.
+    stalled_nanos: AtomicU64,
     /// The store directory's process lock, released after the database closes.
     _lock: std::fs::File,
     /// A temporary store's directory, removed after the database closes
@@ -396,8 +424,10 @@ impl UpsertKeyStore {
                 tables: Vec::new(),
                 memtables: HashMap::new(),
                 reservation: MemoryConsumer::new("upsert-key-store").register(pool),
+                stall_logged: None,
             }),
             next_keyspace: AtomicU64::new(0),
+            stalled_nanos: AtomicU64::new(0),
             _lock: lock,
             temp: None,
         }))
@@ -436,18 +466,71 @@ impl UpsertKeyStore {
     }
 
     /// Commit a write batch: flush early first if the write share is nearly
-    /// used, then charge the pool with what the store holds.
+    /// used, wait while flushing is behind (`wait_for_room`), then charge the
+    /// pool with what the store holds.
     ///
     /// # Errors
-    /// fjall cannot flush or write, in which case nothing of the batch was
-    /// written; or the store's accounting lock is poisoned, which can be found
-    /// after the write.
+    /// fjall cannot flush or write, including after one of its workers failed,
+    /// in which case nothing of the batch was written; or the store's
+    /// accounting lock is poisoned, which can be found after the write.
     pub fn commit(&self, batch: fjall::OwnedWriteBatch) -> Result<()> {
-        self.accounting()?
-            .flush_if_near_limit(self.budget.write_buffer as u64)?;
+        self.wait_for_room()?;
         batch.commit().context("commit an upsert key batch")?;
         self.charge()?;
         Ok(())
+    }
+
+    /// Flush early if the write share is nearly used, and wait while the
+    /// memtables are over it with one still to be flushed (`RocksDB`
+    /// `WriteBufferManager`'s `allow_stall`). fjall's workers drain those; if
+    /// one fails or panics it poisons the database, which ends the wait with an
+    /// error. The accounting lock is not held while waiting. Writers already
+    /// past this check add their own batches on top.
+    fn wait_for_room(&self) -> Result<()> {
+        let write_buffer = self.budget.write_buffer as u64;
+        let mut stalled_since = None;
+        loop {
+            let mut accounting = self.accounting()?;
+            accounting.flush_if_near_limit(write_buffer)?;
+            if !accounting.must_stall(write_buffer) {
+                break;
+            }
+            let held = accounting.memtable_bytes();
+            let log = accounting
+                .stall_logged
+                .is_none_or(|at| at.elapsed() >= STALL_LOG_EVERY);
+            if log {
+                accounting.stall_logged = Some(Instant::now());
+            }
+            drop(accounting);
+            if log {
+                tracing::warn!(
+                    memtable_bytes = held,
+                    write_buffer_bytes = write_buffer,
+                    stalled_total_ms = self.stalled().as_millis(),
+                    "upsert writes are waiting for key memtables to flush; --upsert-key-memory \
+                     is too small for the write rate, or the disk is slow"
+                );
+            }
+            // Fails once a failed worker has poisoned the database: its
+            // memtable will never be flushed.
+            self.db
+                .persist(PersistMode::Buffer)
+                .context("upsert key memtables cannot be flushed")?;
+            stalled_since.get_or_insert_with(Instant::now);
+            std::thread::sleep(STALL_POLL);
+        }
+        if let Some(since) = stalled_since {
+            let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.stalled_nanos.fetch_add(nanos, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// How long writers have waited for memtables to flush, summed over writers.
+    #[must_use]
+    pub fn stalled(&self) -> Duration {
+        Duration::from_nanos(self.stalled_nanos.load(Ordering::Relaxed))
     }
 
     /// Measure what the store holds and set the pool's charge to it.
@@ -867,6 +950,155 @@ mod tests {
             assert!(memtables.len() > 2, "flushed more than once");
             within(&store, &pool, limit);
         }
+    }
+
+    /// Many writers at once while flushing is held back: the memtables waiting
+    /// to flush hold the writers, so the store exceeds its limit by no more
+    /// than the batches in flight.
+    #[test]
+    fn writers_at_once_stay_within_the_limit_and_their_batches_in_flight() {
+        const WRITERS: u64 = 16;
+        const KEYS: u64 = 2_000;
+        let limit = 8 * MIB;
+        let (_dir, _pool, store) = limited(limit);
+        let tables: Vec<TableKeys> = (0..WRITERS).map(|_| store.open_table().unwrap()).collect();
+        write(&store, &tables[0], 0..KEYS);
+        let batch_heap = store.charge().unwrap().memtables;
+        let keyspaces: Vec<Keyspace> = tables.iter().map(|t| t.keyspace().clone()).collect();
+        let held = std::thread::scope(|scope| {
+            let flush_locks: Vec<_> = keyspaces
+                .iter()
+                .map(|keyspace| keyspace.tree.get_flush_lock())
+                .collect();
+            for table in &tables {
+                let store = &store;
+                // Far more than the limit holds, if nothing made them wait.
+                scope.spawn(move || {
+                    for chunk in 1..7 {
+                        write(store, table, chunk * KEYS..(chunk + 1) * KEYS);
+                    }
+                });
+            }
+            // Nothing is flushed, so what is held only grows until the writers
+            // stop.
+            std::thread::sleep(Duration::from_millis(1_500));
+            let held = store.charge().unwrap();
+            drop(flush_locks);
+            held
+        });
+        let bound = limit + WRITERS * batch_heap;
+        assert!(
+            held.memtables + held.cache <= bound,
+            "{held:?} over {bound}"
+        );
+        assert!(store.stalled() > Duration::ZERO);
+        for table in &tables {
+            assert_reads(table, KEYS..7 * KEYS);
+        }
+    }
+
+    /// A writer of one table waiting on another table's memtable, which a held
+    /// flush lock keeps from being flushed.
+    struct Stalled {
+        /// Dropping it releases the flush lock. Declared first: the store's
+        /// close waits for the worker that lock holds up.
+        unlock: std::sync::mpsc::Sender<()>,
+        stuck: TableKeys,
+        stuck_keyspace: Keyspace,
+        outcome: std::sync::mpsc::Receiver<Result<()>>,
+        store: Arc<UpsertKeyStore>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn batch_of(
+        store: &UpsertKeyStore,
+        table: &TableKeys,
+        keys: std::ops::Range<u64>,
+    ) -> fjall::OwnedWriteBatch {
+        let mut batch = store.batch();
+        for key in keys {
+            batch.insert(table.keyspace(), encode_key(key), key.to_le_bytes());
+        }
+        batch
+    }
+
+    /// Set up the wait and check that it holds; `release` then ends it.
+    fn stalled(release: impl FnOnce(Stalled)) {
+        let (dir, _pool, store) = limited(8 * MIB);
+        let stuck = store.open_table().unwrap();
+        let waiting = store.open_table().unwrap();
+        let stuck_keyspace = stuck.keyspace().clone();
+        write(&store, &stuck, 0..25_000);
+        let lock_owner = stuck_keyspace.clone();
+        // Held on its own thread, so that `release` chooses when to let go.
+        let (unlock, held) = std::sync::mpsc::channel::<()>();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _flush_lock = lock_owner.tree.get_flush_lock();
+            locked.send(()).unwrap();
+            let _ = held.recv();
+        });
+        is_locked.recv().unwrap();
+        stuck_keyspace.rotate_memtable().unwrap();
+        write(&store, &waiting, 0..20_000);
+        let (finished, outcome) = std::sync::mpsc::channel();
+        let writer = Arc::clone(&store);
+        let writer_thread = std::thread::spawn(move || {
+            let batch = batch_of(&writer, &waiting, 20_000..21_000);
+            finished.send(writer.commit(batch)).unwrap();
+        });
+        assert!(
+            outcome.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the writer waits for the memtable that cannot be flushed"
+        );
+        release(Stalled {
+            unlock,
+            stuck,
+            stuck_keyspace,
+            outcome,
+            store,
+            _dir: dir,
+        });
+        writer_thread.join().unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_the_table_that_is_behind_ends_the_wait() {
+        stalled(|stalled| {
+            stalled.store.retire_table(stalled.stuck).unwrap();
+            stalled
+                .outcome
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the writer goes on once the table is gone")
+                .unwrap();
+        });
+    }
+
+    /// A flush that fails stops fjall's worker, which poisons the database: the
+    /// memtable will never be flushed, so the waiting commit fails.
+    #[test]
+    fn a_failed_flush_worker_ends_the_wait_with_an_error() {
+        stalled(|stalled| {
+            // A file where the table's disk tables go makes the flush fail.
+            let tables = stalled.stuck_keyspace.path().join("tables");
+            std::fs::remove_dir_all(&tables).unwrap();
+            std::fs::write(&tables, b"").unwrap();
+            drop(stalled.unlock);
+            let error = stalled
+                .outcome
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the wait ends")
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("cannot be flushed"),
+                "{error:#}"
+            );
+            assert!(
+                stalled.store.commit(stalled.store.batch()).is_err(),
+                "and every later commit fails too"
+            );
+        });
     }
 
     #[test]

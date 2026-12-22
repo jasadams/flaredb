@@ -426,10 +426,16 @@ primary-key columns, optional comparison column). It is merge-on-write:
     upsert table: a rotation runs version maintenance on every keyspace, so idle tables' copies do
     not add up); above 7/8 of the share the largest is flushed whatever its size, so many small
     tables stay inside it. Writes continue while fjall's worker flushes.
-  - **When flushing cannot keep up.** Rotated memtables waiting to flush are charged to the pool,
-    but no write is stalled at this limit. fjall holds a writer only after its batch is applied,
-    and only for the table it wrote: while that table has 4 sealed memtables, or (slowing at 20)
-    30 level-0 runs. Until the flush workers catch up, memtables can exceed their share.
+  - **When flushing cannot keep up.** A write waits while the live memtables are over their
+    share and some table has one still to be flushed (`RocksDB` `WriteBufferManager`
+    `allow_stall`). fjall's workers end the wait; if one fails or panics, the waiting commit
+    returns an error. At most one warning every 10 s says writers are waiting. The limit is not
+    exact: each writer already past the check adds its batch, and the flushed copies fjall
+    keeps until the next rotation can hold memtables above their share. Measured at 64 MiB with
+    32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block
+    cache at 81 to 88 MB; one and eight writers stay inside the limit. The server writes keys
+    from its one ingestion lane and from `.load`, so only a few write at once; while the lane
+    waits, no table ingests.
   - The charge is measured at each write, table creation, drop and bulk load. Pinned blocks
     from a flush that finishes after the last write are charged at the next one.
   - The startup rebuild reserves 16 B per committed row from the pool while it runs, and startup
