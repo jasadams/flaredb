@@ -120,7 +120,11 @@ pub async fn open_csv(
 pub async fn explain_csv_error(path: &Path, table: &Schema, error: anyhow::Error) -> anyhow::Error {
     match find_unreadable_value(path, table).await {
         Ok(Some(found)) => error.context(found),
-        Ok(None) | Err(_) => error,
+        Ok(None) => error,
+        Err(second) => {
+            tracing::warn!("could not locate the bad value: {second:#}");
+            error
+        }
     }
 }
 
