@@ -1039,6 +1039,7 @@ async fn handle_input(
             catalog,
             &repl_state.table_provider_registry,
             &repl_state.bitmap_registry,
+            &repl_state.recovery,
         )?;
         return Ok(false);
     }

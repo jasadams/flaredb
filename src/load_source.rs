@@ -15,13 +15,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::csv::reader::Format;
 use datafusion::arrow::csv::{ReaderBuilder, WriterBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::prelude::{CsvReadOptions, DataFrame, SessionConfig, SessionContext};
 use futures::StreamExt as _;
+
+use crate::iceberg_schema::cast_batch_to_schema;
 
 /// The column names of a CSV file's header row, in file order.
 ///
@@ -114,12 +115,12 @@ pub async fn open_csv(
 /// table declares, after the typed read failed with `error`. The CSV reader
 /// reports a column by position only, so the file is read once more as text.
 ///
-/// Returns `error` with the file name when no single value can be singled out.
+/// Returns `error` unchanged when no single value can be singled out, which
+/// includes a row the second read cannot parse either: `error` already says so.
 pub async fn explain_csv_error(path: &Path, table: &Schema, error: anyhow::Error) -> anyhow::Error {
     match find_unreadable_value(path, table).await {
         Ok(Some(found)) => error.context(found),
-        Ok(None) => error,
-        Err(second) => error.context(format!("locating the bad value also failed: {second:#}")),
+        Ok(None) | Err(_) => error,
     }
 }
 
@@ -209,90 +210,90 @@ fn csv_reader_accepts(values: &ArrayRef, data_type: &DataType) -> Result<bool> {
 
 /// Reorder a file's batches to the table's columns and nullability.
 ///
-/// A `NOT NULL` column with a null in the file is refused, naming every such
+/// A column the table also has takes the table's nullability unless the file has
+/// a null in it. A `NOT NULL` column with a null is refused, naming every such
 /// column. Parquet strings and binaries read as views are converted to the
-/// table's plain type. A file whose column names differ from the table's is
-/// returned unchanged, for the schema check to report.
+/// table's plain type. A file whose column names differ from the table's keeps
+/// its batches, for the schema check to report: the returned schema then differs
+/// from the table's only where the file really does.
 ///
 /// # Errors
 /// A `NOT NULL` column has nulls, or a batch cannot be rebuilt.
 pub fn align_to_table(
     table: &Schema,
-    schema: SchemaRef,
+    schema: &Schema,
     batches: Vec<RecordBatch>,
     path: &Path,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    if schema.fields().len() != table.fields().len() {
-        return Ok((schema, batches));
-    }
-    let Ok(order) = table
+    let nulls: Vec<usize> = schema
         .fields()
         .iter()
-        .map(|field| schema.index_of(field.name()))
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return Ok((schema, batches));
-    };
-
-    let refused: Vec<String> = table
-        .fields()
-        .iter()
-        .zip(&order)
-        .filter(|(field, _)| !field.is_nullable())
-        .filter_map(|(field, &index)| {
-            let nulls: usize = batches
+        .enumerate()
+        .map(|(index, file)| match table.field_with_name(file.name()) {
+            Ok(field) if !field.is_nullable() => batches
                 .iter()
                 .map(|batch| batch.column(index).logical_null_count())
-                .sum();
-            (nulls > 0).then(|| {
-                format!(
-                    "column '{}' is declared NOT NULL but {} has {nulls} empty or null value(s)",
-                    field.name(),
-                    path.display()
-                )
-            })
+                .sum(),
+            _ => 0,
         })
         .collect();
-    anyhow::ensure!(refused.is_empty(), "{}", refused.join("\n"));
-
-    let fields: Vec<Field> = table
+    // Each file column as it compares with the table column of the same name.
+    let fields: Vec<Field> = schema
         .fields()
         .iter()
-        .zip(&order)
-        .map(|(field, &index)| {
-            let data_type = match (schema.field(index).data_type(), field.data_type()) {
+        .zip(&nulls)
+        .map(|(file, &nulls)| {
+            let Ok(field) = table.field_with_name(file.name()) else {
+                return file.as_ref().clone();
+            };
+            let data_type = match (file.data_type(), field.data_type()) {
                 (DataType::Utf8View, plain @ (DataType::Utf8 | DataType::LargeUtf8))
                 | (DataType::BinaryView, plain @ (DataType::Binary | DataType::LargeBinary)) => {
                     plain.clone()
                 }
                 (file, _) => file.clone(),
             };
-            field.as_ref().clone().with_data_type(data_type)
+            field
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(field.is_nullable() || nulls > 0)
         })
         .collect();
-    let aligned = Arc::new(Schema::new(fields));
-    let batches = batches
-        .into_iter()
-        .map(|batch| {
-            let columns = order
-                .iter()
-                .zip(aligned.fields())
-                .map(|(&index, field)| {
-                    let column = batch.column(index);
-                    if column.data_type() == field.data_type() {
-                        Ok(Arc::clone(column))
-                    } else {
-                        cast(column, field.data_type())
-                    }
-                })
-                .collect::<Result<Vec<ArrayRef>, _>>()?;
-            RecordBatch::try_new_with_options(
-                Arc::clone(&aligned),
-                columns,
-                &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+
+    let order = table
+        .fields()
+        .iter()
+        .map(|field| schema.index_of(field.name()))
+        .collect::<Result<Vec<_>, _>>();
+    let order = match order {
+        Ok(order) if order.len() == fields.len() => order,
+        _ => return Ok((Arc::new(Schema::new(fields)), batches)),
+    };
+
+    let refused: Vec<String> = order
+        .iter()
+        .filter(|&&index| nulls[index] > 0)
+        .map(|&index| {
+            format!(
+                "column '{}' is declared NOT NULL but {} has {} empty or null value(s)",
+                fields[index].name(),
+                path.display(),
+                nulls[index]
             )
         })
-        .collect::<Result<Vec<_>, _>>()
+        .collect();
+    anyhow::ensure!(refused.is_empty(), "{}", refused.join("\n"));
+
+    let aligned = Arc::new(Schema::new(
+        order
+            .iter()
+            .map(|&index| fields[index].clone())
+            .collect::<Vec<_>>(),
+    ));
+    let batches = batches
+        .into_iter()
+        .map(|batch| cast_batch_to_schema(&batch.project(&order)?, &aligned))
+        .collect::<Result<Vec<_>>>()
         .with_context(|| format!("failed to match {} to the table", path.display()))?;
     Ok((aligned, batches))
 }

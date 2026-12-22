@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 
 use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
 use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::health::unavailable_cause_nonblocking;
 use rust_olap::ingestion::mutable_table_provider::{TableProviderRegistry, get_table_provider};
 use rust_olap::table_settings::TableSettings;
 use rust_olap::table_snapshot::RowCounts;
@@ -14,8 +15,9 @@ pub fn handle_tables(
     catalog: &Arc<RwLock<Catalog>>,
     providers: &TableProviderRegistry,
     bitmaps: &BitmapRegistry,
+    recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
-    let lines = table_lines(catalog, providers, bitmaps)?;
+    let lines = table_lines(catalog, providers, bitmaps, recovery)?;
     if lines.is_empty() {
         println!("No tables registered. Use .load <path> <table_name>");
     }
@@ -30,11 +32,14 @@ pub fn handle_tables(
 ///
 /// Counted from memory alone: the published snapshot of a table that has a live
 /// provider (one publication, so a seal in progress cannot mix two states),
-/// otherwise the catalog's segments and the validity bitmaps.
+/// otherwise the catalog's segments and the validity bitmaps. A table that
+/// could not be rebuilt has no rows in memory, so its line gives the cause
+/// instead of a count.
 fn table_lines(
     catalog: &Arc<RwLock<Catalog>>,
     providers: &TableProviderRegistry,
     bitmaps: &BitmapRegistry,
+    recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<Vec<String>> {
     // Owned copies, so the catalog lock is not held while snapshots are read.
     let mut tables: Vec<_> = {
@@ -53,6 +58,9 @@ fn table_lines(
     tables
         .into_iter()
         .map(|(name, sealed)| {
+            if let Some(cause) = unavailable_cause_nonblocking(recovery, &name) {
+                return Ok(format!("  {name}  (unavailable: {cause})"));
+            }
             let (segments, rows) = if let Some(provider) = get_table_provider(providers, &name) {
                 let snapshot = provider.snapshot()?;
                 (snapshot.sealed_metadata().len(), snapshot.row_counts()?)
@@ -417,7 +425,13 @@ mod drop_tests {
                 .await?;
         }
 
-        let lines = table_lines(&catalog, &registries.providers, &registries.bitmaps)?;
+        let recovery = rust_olap::health::RecoveryRegistry::default();
+        let lines = table_lines(
+            &catalog,
+            &registries.providers,
+            &registries.bitmaps,
+            &recovery,
+        )?;
 
         assert_eq!(
             lines,
@@ -426,6 +440,16 @@ mod drop_tests {
                 "  u  (2 segments, 4 rows; 2 superseded rows still stored)",
             ]
         );
+
+        // A table that could not be rebuilt is not shown as an empty one.
+        rust_olap::health::mark_unavailable(&recovery, "t", "a data file is missing")?;
+        let lines = table_lines(
+            &catalog,
+            &registries.providers,
+            &registries.bitmaps,
+            &recovery,
+        )?;
+        assert_eq!(lines[0], "  t  (unavailable: a data file is missing)");
         Ok(())
     }
 

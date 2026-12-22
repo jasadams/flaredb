@@ -220,6 +220,34 @@ async fn a_table_with_a_transform_loads_a_reordered_header() {
         error.contains("missing field 'id'") && !error.contains("missing field 'day'"),
         "{error}"
     );
+    assert!(
+        !error.contains("nullability mismatch for field 'at'"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_with_wrong_columns_is_not_reported_as_a_nullability_problem() {
+    let t = Fixture::new().await;
+    t.create("t", id_name(), TableSettings::default()).await;
+    let extra = t.file("extra.csv", "id,name,extra\n1,alice,x\n");
+    let error = t.refused("t", &extra).await;
+    assert!(error.contains("unexpected field 'extra'"), "{error}");
+    assert!(!error.contains("nullability mismatch"), "{error}");
+    assert!(!error.contains("type mismatch"), "{error}");
+}
+
+#[tokio::test]
+async fn a_short_row_is_reported_as_the_reader_saw_it() {
+    let t = Fixture::new().await;
+    t.create("t", id_name(), TableSettings::default()).await;
+    let short = t.file("short.csv", "name,id\nalice,1\nbob\n");
+    let error = t.refused("t", &short).await;
+    assert!(
+        error.starts_with("failed to read ") && error.contains("short.csv"),
+        "{error}"
+    );
+    assert!(!error.contains("locating the bad value"), "{error}");
 }
 
 #[tokio::test]

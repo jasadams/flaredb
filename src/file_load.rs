@@ -136,7 +136,7 @@ pub async fn load_file(
     let (mut schema, mut batches) =
         read_source_batches_as(source_path, table_schema, config.transforms.as_deref()).await?;
     if let Some(table_schema) = table_schema {
-        (schema, batches) = align_to_table(table_schema, schema, batches, source_path)?;
+        (schema, batches) = align_to_table(table_schema, &schema, batches, source_path)?;
     }
 
     // Checked before the seal: the Iceberg commit cannot be taken back.
