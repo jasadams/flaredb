@@ -25,7 +25,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::iceberg_startree::build::{IcebergStarTreeBuildJob, resolve_supported_snapshot};
+use crate::iceberg_startree::build::{
+    BuildResources, IcebergStarTreeBuildJob, resolve_supported_snapshot,
+};
 use crate::iceberg_startree::registry::IcebergStarTreeRegistry;
 use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -321,6 +323,7 @@ fn find_keyword_ci(haystack: &str, keyword: &str) -> Option<usize> {
 pub async fn execute_startree_ddl(
     ddl: &StarTreeDdl,
     registry: &Arc<IcebergStarTreeRegistry>,
+    resources: &BuildResources,
 ) -> Result<String> {
     match ddl {
         StarTreeDdl::Drop {
@@ -362,6 +365,7 @@ pub async fn execute_startree_ddl(
                 namespace: namespace.clone(),
                 table: table.clone(),
                 config: config.clone(),
+                resources: resources.clone(),
             };
             let registry = Arc::clone(registry);
             tokio::spawn(async move {

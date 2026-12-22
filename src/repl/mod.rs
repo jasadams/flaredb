@@ -185,6 +185,8 @@ pub struct ReplState {
     /// The session's shared memory pool: ingestion tables reserve their
     /// worst-case memory here once, when they start.
     pub ingestion_memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    /// The shared pool index builds are counted in.
+    memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     pub ingestion_runtime: Option<Arc<rust_olap::ingestion::task::IngestionRuntime>>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
     /// How often each ingestion source asks the brokers whether its topic or
@@ -261,6 +263,7 @@ impl ReplState {
             pk_index: Arc::clone(&self.pk_index_registry),
             bitmaps: Arc::clone(&self.bitmap_registry),
             providers: Arc::clone(&self.table_provider_registry),
+            memory_pool: Arc::clone(&self.memory_pool),
         }
     }
 
@@ -311,7 +314,9 @@ impl ReplState {
                 rust_olap::ingestion::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_provider_registry(Arc::clone(&table_provider_registry))
-                .with_object_store_config(object_store_config.clone()),
+                .with_object_store_config(object_store_config.clone())
+                .with_memory_pool(Arc::clone(&memory_pool)),
+            memory_pool,
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
             recovery: rust_olap::health::new_recovery_registry(),
@@ -1199,6 +1204,10 @@ async fn handle_input(
         let qualified = rust_olap::iceberg_startree::ddl::execute_startree_ddl(
             &ddl,
             &repl_state.iceberg_startree_registry,
+            &rust_olap::iceberg_startree::build::BuildResources {
+                data_dir: data_dir.to_path_buf(),
+                memory_pool: Arc::clone(&repl_state.memory_pool),
+            },
         )
         .await?;
         match ddl {

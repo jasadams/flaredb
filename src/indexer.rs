@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use anyhow::Context;
+use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
+use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
 use crate::index_state::{IndexState, SidecarKind};
 use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
+use crate::star_tree::memory::BuildMemory;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -85,6 +88,8 @@ pub struct BackgroundIndexer {
     /// building (see [`process_job`]); without it, a remote segment's index
     /// build fails fast rather than reading a missing local file.
     object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// The shared pool a rebuild's memory is counted in.
+    memory_pool: Arc<dyn MemoryPool>,
 }
 
 impl BackgroundIndexer {
@@ -112,7 +117,15 @@ impl BackgroundIndexer {
             completed: Arc::new(AtomicUsize::new(0)),
             total: Arc::new(AtomicUsize::new(0)),
             object_store_config: None,
+            memory_pool: Arc::new(UnboundedMemoryPool::default()),
         }
+    }
+
+    /// Count what index builds hold in this shared pool.
+    #[must_use]
+    pub fn with_memory_pool(mut self, memory_pool: Arc<dyn MemoryPool>) -> Self {
+        self.memory_pool = memory_pool;
+        self
     }
 
     /// Attach an S3 object storage config so index jobs for S3-backed segments
@@ -165,16 +178,9 @@ impl BackgroundIndexer {
         let completed = Arc::clone(&self.completed);
         let object_store_config = self.object_store_config.clone();
         let provider_registry = self.provider_registry.clone();
+        let memory_pool = Arc::clone(&self.memory_pool);
 
         let handle = tokio::spawn(async move {
-            let cleanup_directory = data_dir.clone();
-            let cleanup = tokio::task::spawn_blocking(move || {
-                cleanup_interrupted_index_builds(&cleanup_directory)
-            })
-            .await;
-            if !matches!(cleanup, Ok(Ok(()))) {
-                tracing::error!("could not clean interrupted index builds: {cleanup:?}");
-            }
             loop {
                 // Try to pop the next job.
                 let job = {
@@ -198,6 +204,7 @@ impl BackgroundIndexer {
                     object_store_config.as_deref(),
                     &job,
                     provider_registry.as_ref(),
+                    &memory_pool,
                 )
                 .await;
                 completed.fetch_add(1, Ordering::Relaxed);
@@ -364,36 +371,13 @@ fn action_matches(table: &crate::catalog::TableMetadata, action: &IndexAction) -
     }
 }
 
-/// Staging directory for index builds that are not yet visible to readers.
-pub(crate) const INDEX_BUILD_DIR: &str = ".index-builds";
-
-pub(crate) fn cleanup_interrupted_index_builds(data_dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(data_dir.join(INDEX_BUILD_DIR)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Temporary build files are never visible to readers.
-struct IndexStaging(PathBuf);
-
-impl Drop for IndexStaging {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!("index staging cleanup failed: {error}");
-        }
-    }
-}
-
 async fn process_job(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     job: &IndexJob,
     provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) {
     if let Err(error) = run_index_job(
         catalog,
@@ -401,6 +385,7 @@ async fn process_job(
         object_store_config,
         job,
         provider_registry,
+        memory_pool,
     )
     .await
     {
@@ -418,6 +403,7 @@ async fn run_index_job(
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     job: &IndexJob,
     provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> anyhow::Result<()> {
     if matches!(job.action, IndexAction::DeleteStarTree) {
         let catalog = Arc::clone(catalog);
@@ -448,24 +434,21 @@ async fn run_index_job(
         sidecar_kind(&job.action),
         &source.segment.indexes,
     )?;
-    let staging = IndexStaging(
-        data_dir
-            .join(INDEX_BUILD_DIR)
-            .join(uuid::Uuid::new_v4().to_string()),
-    );
-    tokio::fs::create_dir_all(&staging.0)
-        .await
-        .context("create index staging")?;
+    let staging = IndexStaging::new_in(&data_dir.join(INDEX_BUILD_DIR))?;
+    // The rebuild of a segment's index has to finish, so it is counted and
+    // never refused.
+    let memory = BuildMemory::counted(memory_pool);
     let batches = load_index_source_batches(&source, object_store_config, &job.action).await?;
     let build_job = job.clone();
     let build_table = source.table.clone();
     let (staging, index_size) = tokio::task::spawn_blocking(move || {
         let size = build_staged_index(
-            &staging.0,
+            staging.path(),
             &build_job.action,
             &build_table,
             batches,
             generation,
+            &memory,
         )?;
         Ok::<_, anyhow::Error>((staging, size))
     })
@@ -482,7 +465,7 @@ async fn run_index_job(
         attach_staged_index(
             &attach_catalog,
             &attach_directory,
-            &staging_owner.0,
+            staging_owner.path(),
             &attach_job,
             &source,
             IndexAttachOptions {
@@ -585,6 +568,7 @@ fn build_staged_index(
     table: &crate::catalog::TableMetadata,
     batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     generation: u64,
+    memory: &BuildMemory,
 ) -> anyhow::Result<Option<u64>> {
     match action {
         IndexAction::StarTree { config, .. } => {
@@ -595,6 +579,8 @@ fn build_staged_index(
                 config,
                 table.transform_configs(),
                 &filename,
+                directory,
+                memory,
             )
             .map(Some)
         }
@@ -1444,6 +1430,7 @@ mod tests {
             &source.table,
             batches,
             generation,
+            &BuildMemory::unbounded(),
         )
         .expect("build staged index");
         staging
@@ -1540,7 +1527,8 @@ mod tests {
             .get_table(&job.table_name)
             .expect("table")
             .clone();
-        assert!(build_staged_index(staging.path(), &action, &table, batches, 1).is_err());
+        let memory = BuildMemory::unbounded();
+        assert!(build_staged_index(staging.path(), &action, &table, batches, 1, &memory).is_err());
         assert!(
             !staging
                 .path()

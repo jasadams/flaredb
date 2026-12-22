@@ -277,7 +277,8 @@ async fn serve(
 }
 
 /// What `recover_indexes` does after the startup step: queue a star-tree and an
-/// inverted-index build for each segment of an indexed table that lacks one, and
+/// inverted-index build for each segment of an indexed table that lacks one (or
+/// whose star-tree was built under another configuration), and
 /// wait for them. Returns how many jobs ran.
 async fn index_recovery(
     catalog: &Arc<RwLock<Catalog>>,
@@ -295,7 +296,13 @@ async fn index_recovery(
             .iter()
             .flat_map(|segment| {
                 let mut jobs = Vec::new();
-                if segment.indexes.star_tree.is_none() {
+                let current = star.config_hash();
+                if segment
+                    .indexes
+                    .star_tree
+                    .as_ref()
+                    .is_none_or(|state| state.config_hash != current)
+                {
                     jobs.push(IndexJob {
                         table_name: table_name.to_owned(),
                         segment_id: segment.id.clone(),
@@ -1377,8 +1384,8 @@ async fn every_setting_is_rebuilt_from_iceberg_alone_and_the_index_is_used() {
     }
     let indexed = index_recovery(&restarted.catalog, &data_dir, "metrics").await;
     assert_eq!(
-        indexed, 0,
-        "the indexes the seals recorded survive the restart"
+        indexed, 2,
+        "both star-trees were built under the configuration before the change"
     );
     let (ctx, inverted_cache, _providers) = common::create_test_session_with_bitmaps(
         &restarted.catalog,

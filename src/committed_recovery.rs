@@ -241,7 +241,7 @@ pub async fn recover_committed_tables(
 /// recovery (a refused DROP restoring one table) must not sweep: it calls
 /// [`recover_committed_table`] directly.
 fn sweep_index_files(data_dir: &Path, catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
-    crate::indexer::cleanup_interrupted_index_builds(data_dir)
+    crate::index_staging::cleanup_interrupted_index_builds(data_dir)
         .with_context(|| format!("remove interrupted index builds in {}", data_dir.display()))?;
     let segments: Vec<(String, Vec<SegmentMetadata>)> = {
         let catalog = catalog

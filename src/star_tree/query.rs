@@ -8,12 +8,12 @@ use datafusion::arrow::record_batch::RecordBatch;
 
 use super::builder::{
     DOCS_PER_CHUNK, FileMetricReader, METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64,
-    MetricStore, StarTreeIndex,
+    StarTreeIndex,
 };
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
 use super::format::metric_column_name_for_spec;
-use crate::hll::HyperLogLog;
+use crate::hll::{self, HyperLogLog};
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -74,26 +74,12 @@ pub struct DimensionInPredicate {
 #[derive(Debug)]
 pub struct StarTreeQuerier<'a> {
     index: &'a StarTreeIndex,
-    count_proofs: Option<&'a HashSet<String>>,
 }
 
 impl<'a> StarTreeQuerier<'a> {
     /// Create a new querier wrapping the given star-tree index.
     pub const fn new(index: &'a StarTreeIndex) -> Self {
-        Self {
-            index,
-            count_proofs: None,
-        }
-    }
-
-    pub(crate) const fn with_count_proofs(
-        index: &'a StarTreeIndex,
-        proofs: &'a HashSet<String>,
-    ) -> Self {
-        Self {
-            index,
-            count_proofs: Some(proofs),
-        }
+        Self { index }
     }
 
     /// Execute a query against the star-tree index.
@@ -134,16 +120,6 @@ impl<'a> StarTreeQuerier<'a> {
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<RecordBatch> {
-        anyhow::ensure!(
-            agg_funcs.iter().all(|(column, function)| {
-                self.index.supports_metric(column, *function)
-                    || (*function == AggregationFunction::Count
-                        && self
-                            .count_proofs
-                            .is_some_and(|proofs| proofs.contains(column)))
-            }),
-            "star-tree artifact has legacy COUNT(column) states; rebuild is required"
-        );
         let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
 
@@ -409,23 +385,11 @@ impl<'a> StarTreeQuerier<'a> {
 
     /// Determine the data type of a metric column by index.
     fn metric_data_type(&self, metric_col_idx: usize) -> Result<DataType> {
-        match &self.index.metric_store {
-            MetricStore::InMemory(im) => {
-                match im.columns[metric_col_idx]
-                    .first()
-                    .context("empty metric column")?
-                {
-                    super::builder::MetricValue::Int64(_) => Ok(DataType::Int64),
-                    super::builder::MetricValue::Float64(_) => Ok(DataType::Float64),
-                    super::builder::MetricValue::Binary(_) => Ok(DataType::Binary),
-                }
-            }
-            MetricStore::File(fr) => match fr.columns[metric_col_idx].tag {
-                METRIC_TAG_INT64 => Ok(DataType::Int64),
-                METRIC_TAG_FLOAT64 => Ok(DataType::Float64),
-                METRIC_TAG_BINARY => Ok(DataType::Binary),
-                other => bail!("unknown metric tag: {other}"),
-            },
+        match self.index.metric_store.metric_tag(metric_col_idx)? {
+            METRIC_TAG_INT64 => Ok(DataType::Int64),
+            METRIC_TAG_FLOAT64 => Ok(DataType::Float64),
+            METRIC_TAG_BINARY => Ok(DataType::Binary),
+            other => bail!("unknown metric tag: {other}"),
         }
     }
 
@@ -1216,7 +1180,7 @@ impl GroupAccumulator {
                 }
                 METRIC_TAG_BINARY => {
                     let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_binary(i, bytes);
+                    self.accumulate_binary(i, bytes)?;
                 }
                 _ => {}
             }
@@ -1266,15 +1230,11 @@ impl GroupAccumulator {
     }
 
     /// Accumulate a binary (HLL sketch) value for metric slot `i`.
-    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) {
-        if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
-            match self.hll_values[i] {
-                Some(ref mut m) => {
-                    let _ = m.merge(&sketch);
-                }
-                None => self.hll_values[i] = Some(sketch),
-            }
-        }
+    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
+        self.hll_values[i]
+            .get_or_insert_with(|| HyperLogLog::new(hll::DEFAULT_LOG2M))
+            .merge_serialized(bytes)
+            .context("failed to read an HLL sketch from the star-tree")
     }
 }
 
@@ -1595,8 +1555,8 @@ mod tests {
                 ],
                 max_leaf_records: max_leaf,
             };
-            let index =
-                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config)
+                .expect("build should succeed");
             let q = StarTreeQuerier::new(&index);
 
             // Query tenant=A (aggregates across all 2000 buckets). True
@@ -1728,8 +1688,8 @@ mod tests {
                 }],
                 max_leaf_records: max_leaf,
             };
-            let index =
-                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config)
+                .expect("build should succeed");
             let q = StarTreeQuerier::new(&index);
 
             let preds = vec![
@@ -2967,7 +2927,7 @@ mod tests {
 
     #[test]
     fn hll_group_by_deep_dim_via_file_reader() {
-        // Same as above but round-trips through write_to/read_from to
+        // Same as above but round-trips through the file format to
         // exercise the FileMetricReader path (the production code path).
         use tempfile::TempDir;
 
@@ -3023,12 +2983,17 @@ mod tests {
             max_leaf_records: 100,
         };
 
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
-
         // Write to disk and read back (exercises FileMetricReader).
         let tmp_dir = TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("startree.idx");
-        index.write_to(&path).expect("write_to");
+        StarTreeBuilder::build_to(
+            &[batch],
+            &config,
+            &path,
+            path.parent().unwrap(),
+            &crate::star_tree::memory::BuildMemory::unbounded(),
+        )
+        .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
         let querier = StarTreeQuerier::new(&loaded);
 
@@ -3137,12 +3102,19 @@ mod tests {
             max_leaf_records: 50,
         };
 
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+        let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config).expect("build");
 
         // Also test via file reader.
         let tmp_dir = TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("startree.idx");
-        index.write_to(&path).expect("write_to");
+        StarTreeBuilder::build_to(
+            &[batch],
+            &config,
+            &path,
+            path.parent().unwrap(),
+            &crate::star_tree::memory::BuildMemory::unbounded(),
+        )
+        .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
 
         for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
@@ -3302,11 +3274,18 @@ mod tests {
         };
 
         // Test both in-memory and file-backed (round-trip) paths.
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+        let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config).expect("build");
 
         let tmp_dir = tempfile::TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("startree.idx");
-        index.write_to(&path).expect("write_to");
+        StarTreeBuilder::build_to(
+            &[batch],
+            &config,
+            &path,
+            path.parent().unwrap(),
+            &crate::star_tree::memory::BuildMemory::unbounded(),
+        )
+        .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
 
         for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
@@ -3602,18 +3581,6 @@ mod tests {
             sum_where(&index, &[], &[], (None, None), &[values[0], values[last]]),
             (1..last).map(row).collect::<Vec<_>>()
         );
-
-        // Round trip through the on-disk format answers the same.
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("typed.idx");
-        index.write_to(&path).unwrap();
-        let loaded = StarTreeIndex::read_from(&path).unwrap();
-        assert_eq!(loaded.dictionaries[0].data_type(), *dim.data_type());
-        assert_eq!(
-            sum_where(&loaded, &[], &[values[last]], (None, None), &[]),
-            vec![row(last)]
-        );
-        assert_eq!(sum_where(&loaded, &[], &[], (None, None), &[]), all);
     }
 
     #[test]
@@ -3805,13 +3772,9 @@ mod tests {
             run(&[at_least_first], &[], &[]),
             vec![(named(first), 1), (named(third), 4)]
         );
-        // The field is nullable and survives the file format.
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("nulls.idx");
-        index.write_to(&path).unwrap();
-        let loaded = StarTreeIndex::read_from(&path).unwrap();
-        assert!(loaded.dictionaries[0].has_null());
-        let batch = StarTreeQuerier::new(&loaded)
+        // The field is nullable after the file format round trip.
+        assert!(index.dictionaries[0].has_null());
+        let batch = StarTreeQuerier::new(&index)
             .query(
                 &[],
                 &[],

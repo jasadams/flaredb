@@ -316,14 +316,6 @@ pub struct AggregationRequest {
     pub exclusion_predicates: Vec<ExclusionPredicate>,
 }
 
-impl AggregationRequest {
-    pub(crate) fn has_column_count(&self) -> bool {
-        self.aggregates
-            .iter()
-            .any(|aggregate| aggregate.function == AggFunction::Count && aggregate.column != "*")
-    }
-}
-
 // ─── Metadata-only detection ────────────────────────────────────────────
 
 /// Detect an unfiltered, ungrouped `COUNT(*)` request.
@@ -407,15 +399,6 @@ pub trait Segment: Send + Sync {
         execution: crate::query_exec::ScanExecutionContext,
     ) -> Result<RecordBatch> {
         self.query_async_with_execution(&request, &execution).await
-    }
-
-    /// Exact, snapshot-bound raw-data proof that requested columns contain no NULLs.
-    /// This is transient query evidence and must never certify persisted index bytes.
-    fn count_column_proofs(
-        &self,
-        _request: &AggregationRequest,
-    ) -> std::collections::HashSet<String> {
-        std::collections::HashSet::new()
     }
 
     /// Whether this segment can fully answer the request from its index.
@@ -1647,10 +1630,8 @@ fn merge_hll_sketches(arr: &BinaryArray, indices: &[usize]) -> Result<Vec<u8>> {
         HyperLogLog::deserialize(first_bytes).context("failed to deserialize HLL sketch")?;
 
     for &i in &indices[1..] {
-        let bytes = arr.value(i);
-        let sketch = HyperLogLog::deserialize(bytes).context("failed to deserialize HLL sketch")?;
         merged
-            .merge(&sketch)
+            .merge_serialized(arr.value(i))
             .context("failed to merge HLL sketches")?;
     }
 

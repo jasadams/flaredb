@@ -119,7 +119,7 @@ and described in the catalog by a config hash so a config change triggers a rebu
 
 | Index | Code | File | Used for |
 |---|---|---|---|
-| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version 6 in `format.rs` (`VERSION`); an older file fails to load with an error naming both versions. |
+| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version 7 in `format.rs` (`VERSION`). The version is part of the config hash, so a file of an older format is not used: the segment is scanned until the index has been rebuilt from its data. |
 | Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
 | Range | `src/range_bitmap.rs` | `range_{column}.{generation}.idx` (one per column) | Bit-sliced index for range predicates. |
 | Bloom | `src/bloom_filter.rs` | inside the segment's Iceberg data file | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
@@ -137,7 +137,35 @@ going through byte-bounded LRU caches in `src/index_cache.rs`. `IndexFilter`
 (`src/index_catalog.rs`, `ManifestIndexCatalog`) answers "which artifact serves this data
 file and index kind"; today it is rebuilt per plan from the catalog and is the seam for the
 Iceberg-bound target in [`plans/2026-06-20-pinot-on-iceberg-target-architecture.md`](plans/2026-06-20-pinot-on-iceberg-target-architecture.md).
-Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`).
+Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`). A sketch has one serialized
+form, used by the index and by `DISTINCTCOUNTHLL`'s partial state: the non-zero registers
+(index and value) or all registers, whichever is smaller, as StarRocks' `HyperLogLog` does.
+
+### Building a star-tree
+
+The builder (`src/star_tree/builder.rs`) follows Apache Pinot's `OffHeapSingleTreeBuilder`: the
+tree's rows live in an append-only temporary file, not in memory.
+
+1. The segment's rows are dictionary-encoded and a row order by dimension is sorted; one row per
+   dimension combination is merged and appended to the file.
+2. A node's rows are one contiguous range of the file. The node reads its own range, and the range
+   only, splits it by the next dimension and, for the star child, sorts the range's row numbers by
+   the remaining dimensions and appends the merged rows.
+3. Each node gets an aggregated row, bottom-up, and the index file is written by reading the
+   temporary file once, one column chunk at a time.
+
+So a build holds, above the segment's own rows: the dictionaries, one `i32` per row and dimension
+plus a row order (during step 1), the range being split (never more than the first step's output),
+the tree's nodes, and fixed-size buffers. The temporary files are in `{data_dir}/.index-builds/`,
+removed when the build ends, successfully or not; startup removes what a killed server left.
+
+All of it is counted in the shared memory pool under the consumer `star-tree-build`
+(`src/star_tree/memory.rs`), charged as buffers are allocated and released when they are dropped;
+nothing is set aside. A seal, a `.load` and the background rebuild are never refused (the segment
+is already committed to Iceberg): a full pool is over-committed and queries spill or fail until it
+fits. That over-commit is at most the number of builds running at once (a sealing partition lane, each
+`.load`, and the one background rebuild) times the peak of one. `CREATE STARTREE INDEX` on a
+foreign table is refused with an error when the pool cannot cover its build.
 
 ## 7. Ingestion
 
@@ -314,7 +342,7 @@ local table directories Iceberg does not hold, and directories whose `indexes.js
 a different Iceberg UUID than the current table of that name; this finishes a DROP that crashed
 between those two steps. Startup also deletes the local `reader-retirement/` and
 `reader-pending-drops/` directories left by older writers, which nothing reads any more, and
-any `.index-builds/` staging directory a rebuild killed before its rename left behind.
+any `.index-builds/` directory an index build killed part-way left behind.
 
 File lifetime for readers is now Iceberg's own immutability: a committed data file is never
 rewritten or deleted, and an index rebuild writes a new generation under a new name recorded
@@ -399,9 +427,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
   The Kafka client's own buffers are not counted here; they are covered by the headroom
   `--memory-limit` leaves.
   The upsert key store is charged separately, as it is used (below). Segments kept alive by readers'
-  snapshots after a seal, the aggregation snapshot caches, and the star-tree/inverted/range
-  sidecar builders' own working memory and the plain-text copy built for them are not part of
-  this reservation.
+  snapshots after a seal, the aggregation snapshot caches, the inverted and range index
+  builders' working memory and the plain-text copy built for the indexes are not part of this
+  reservation. A star-tree build counts its own memory in the pool as it runs (section 6).
 - **Upsert key store** (`--upsert-key-memory`): one limit shared by all upsert tables, charged to
   the pool as it is used. Nothing is reserved at startup or per table. The default is 10% of
   `--memory-limit`, or the cache need plus 32 MiB if larger (about 402 MiB on 10 CPUs, 78 MiB on 2),

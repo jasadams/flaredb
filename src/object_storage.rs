@@ -233,6 +233,43 @@ pub async fn put_object_bytes(
     Ok(())
 }
 
+/// Upload a local file to the given key in parts, holding about two parts of it.
+pub async fn put_object_file(
+    config: &ObjectStorageConfig,
+    key: &str,
+    path: &std::path::Path,
+) -> Result<()> {
+    const PART_BYTES: usize = 8 * 1024 * 1024;
+    let store = build_object_store(config)?;
+    let upload = store
+        .put_multipart(&ObjPath::from(key))
+        .await
+        .with_context(|| format!("failed to start upload to S3 key '{key}'"))?;
+    let mut writer = object_store::WriteMultipart::new_with_chunk_size(upload, PART_BYTES);
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("open {}", path.display()))?;
+    let mut buffer = vec![0; PART_BYTES];
+    loop {
+        let read = tokio::io::AsyncReadExt::read(&mut file, &mut buffer)
+            .await
+            .with_context(|| format!("read {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .wait_for_capacity(1)
+            .await
+            .with_context(|| format!("failed to upload to S3 key '{key}'"))?;
+        writer.write(&buffer[..read]);
+    }
+    writer
+        .finish()
+        .await
+        .with_context(|| format!("failed to upload to S3 key '{key}'"))?;
+    Ok(())
+}
+
 /// Download an object's full byte contents from storage at the given key.
 ///
 /// Used by the foreign-Iceberg star-tree source to fetch a built index artifact

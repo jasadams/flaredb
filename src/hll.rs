@@ -257,39 +257,161 @@ impl HyperLogLog {
         raw_estimate as u64
     }
 
-    /// Serialize the sketch to a byte vector: `[log2m] ++ registers`.
+    /// Serialize the sketch in the compact form of `StarRocks`
+    /// (`HyperLogLog::serialize`, `be/src/types/hll.cpp`):
+    ///
+    /// ```text
+    /// sparse: [0][log2m][count: u32 LE][(register index: u16 LE, value: u8) x count]
+    /// full:   [1][log2m][2^log2m register bytes]
+    /// ```
+    ///
+    /// Whichever form is smaller is written; the first byte says which.
     pub fn serialize(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(1 + self.registers.len());
-        buf.push(self.log2m);
-        buf.extend_from_slice(&self.registers);
+        let count = self.registers.iter().filter(|&&value| value != 0).count();
+        let sparse_body = SPARSE_COUNT_BYTES + count * SPARSE_ENTRY_BYTES;
+        // Indexes are u16: a larger sketch is always written in full.
+        let sparse = sparse_body < self.registers.len() && self.log2m <= 16;
+        let mut buf = Vec::with_capacity(
+            HEADER_BYTES
+                + if sparse {
+                    sparse_body
+                } else {
+                    self.registers.len()
+                },
+        );
+        if sparse {
+            buf.extend_from_slice(&[FORM_SPARSE, self.log2m]);
+            #[allow(clippy::cast_possible_truncation)] // count < 2^16
+            buf.extend_from_slice(&(count as u32).to_le_bytes());
+            for (index, &value) in self.registers.iter().enumerate() {
+                if value != 0 {
+                    #[allow(clippy::cast_possible_truncation)] // log2m <= 16
+                    buf.extend_from_slice(&(index as u16).to_le_bytes());
+                    buf.push(value);
+                }
+            }
+        } else {
+            buf.extend_from_slice(&[FORM_FULL, self.log2m]);
+            buf.extend_from_slice(&self.registers);
+        }
         buf
     }
 
-    /// Return the serialized byte size without allocating.
-    ///
-    /// Equivalent to `self.serialize().len()` but zero-allocation.
-    pub const fn serialized_size(&self) -> usize {
-        1 + self.registers.len()
+    /// Bytes the registers hold in memory.
+    pub const fn memory_size(&self) -> usize {
+        self.registers.len()
+    }
+
+    /// Set every register to zero, keeping the precision.
+    pub fn clear(&mut self) {
+        self.registers.fill(0);
     }
 
     /// Deserialize a sketch from bytes produced by [`Self::serialize`].
+    ///
+    /// # Errors
+    /// The bytes are not a whole, valid serialized sketch.
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() {
-            bail!("cannot deserialize HLL sketch from empty bytes");
+        let log2m = Serialized::parse(bytes)?.log2m;
+        let mut sketch = Self::new(log2m);
+        sketch.merge_serialized(bytes)?;
+        Ok(sketch)
+    }
+
+    /// Merge a serialized sketch into this one without building it first.
+    ///
+    /// # Errors
+    /// The bytes are not a whole, valid serialized sketch of this precision.
+    /// Nothing is merged then.
+    pub fn merge_serialized(&mut self, bytes: &[u8]) -> Result<()> {
+        let serialized = Serialized::parse(bytes)?;
+        ensure!(
+            self.log2m == serialized.log2m,
+            "cannot merge HLL sketches with different log2m ({} vs {})",
+            self.log2m,
+            serialized.log2m
+        );
+        match serialized.registers {
+            Registers::Full(registers) => {
+                for (mine, &theirs) in self.registers.iter_mut().zip(registers) {
+                    *mine = (*mine).max(theirs);
+                }
+            }
+            Registers::Sparse(entries) => {
+                let size = self.registers.len();
+                let index = |entry: &[u8]| usize::from(u16::from_le_bytes([entry[0], entry[1]]));
+                let (entries, _) = entries.as_chunks::<SPARSE_ENTRY_BYTES>();
+                ensure!(
+                    entries.iter().all(|entry| index(entry) < size),
+                    "HLL sketch names a register outside its {size} registers"
+                );
+                for entry in entries {
+                    let mine = &mut self.registers[index(entry)];
+                    *mine = (*mine).max(entry[2]);
+                }
+            }
         }
-        let log2m = bytes[0];
+        Ok(())
+    }
+}
+
+/// First byte of a sketch that lists only its filled registers.
+const FORM_SPARSE: u8 = 0;
+/// First byte of a sketch that holds every register.
+const FORM_FULL: u8 = 1;
+/// The form byte and `log2m`.
+const HEADER_BYTES: usize = 2;
+const SPARSE_COUNT_BYTES: usize = 4;
+const SPARSE_ENTRY_BYTES: usize = 3;
+
+/// A validated view of a serialized sketch.
+struct Serialized<'a> {
+    log2m: u8,
+    registers: Registers<'a>,
+}
+
+enum Registers<'a> {
+    Sparse(&'a [u8]),
+    Full(&'a [u8]),
+}
+
+impl<'a> Serialized<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let [form, log2m, body @ ..] = bytes else {
+            bail!("HLL sketch is truncated: {} bytes", bytes.len());
+        };
+        let log2m = *log2m;
         if log2m > 30 {
             bail!("invalid HLL log2m value: {log2m} (must be <= 30)");
         }
-        let expected_len = 1 + (1usize << log2m);
-        if bytes.len() != expected_len {
-            bail!(
-                "HLL sketch byte length mismatch: expected {expected_len}, got {}",
-                bytes.len()
-            );
-        }
-        let registers = bytes[1..].to_vec();
-        Ok(Self { registers, log2m })
+        let registers = match *form {
+            FORM_SPARSE => {
+                let Some((count, entries)) = body.split_first_chunk::<SPARSE_COUNT_BYTES>() else {
+                    bail!("HLL sketch is truncated: {} bytes", bytes.len());
+                };
+                let count = u32::from_le_bytes(*count);
+                let expected = usize::try_from(count)
+                    .ok()
+                    .and_then(|count| count.checked_mul(SPARSE_ENTRY_BYTES));
+                ensure!(
+                    expected == Some(entries.len()),
+                    "HLL sketch byte length mismatch: {count} registers, {} entry bytes",
+                    entries.len()
+                );
+                Registers::Sparse(entries)
+            }
+            FORM_FULL => {
+                ensure!(
+                    body.len() == 1usize << log2m,
+                    "HLL sketch byte length mismatch: expected {} registers, got {}",
+                    1usize << log2m,
+                    body.len()
+                );
+                Registers::Full(body)
+            }
+            other => bail!("unknown HLL sketch form {other}"),
+        };
+        Ok(Self { log2m, registers })
     }
 }
 
@@ -520,58 +642,84 @@ mod tests {
 
     // ─── Serialize / Deserialize round-trip ──────────────────────────────
 
-    #[test]
-    fn serialize_deserialize_round_trip() {
-        let mut hll = HyperLogLog::new(8);
-        for i in 0..50 {
-            hll.insert_value(&format!("key_{i}"));
+    /// A sketch with exactly `filled` non-zero registers.
+    fn filled_sketch(filled: usize) -> HyperLogLog {
+        let mut sketch = HyperLogLog::new(8);
+        for index in 0..filled {
+            sketch.registers[index] = u8::try_from(index % 50 + 1).unwrap();
         }
-
-        let bytes = hll.serialize();
-        assert_eq!(
-            bytes.len(),
-            1 + 256,
-            "serialized bytes should be 1 (log2m) + 256 (registers)"
-        );
-        assert_eq!(bytes[0], 8, "first byte should be log2m=8");
-
-        let restored = HyperLogLog::deserialize(&bytes).expect("should deserialize");
-        assert_eq!(restored.log2m, hll.log2m);
-        assert_eq!(restored.registers, hll.registers);
-        assert_eq!(
-            restored.count(),
-            hll.count(),
-            "count should match after round-trip"
-        );
+        sketch
     }
 
     #[test]
-    fn deserialize_rejects_empty_bytes() {
-        let err = HyperLogLog::deserialize(&[]).expect_err("should reject empty bytes");
-        assert!(
-            err.to_string().contains("empty bytes"),
-            "error should mention empty bytes, got: {err}"
-        );
+    fn serialization_writes_whichever_form_is_smaller() {
+        // Sparse is 6 + 3n bytes and full is 258: n = 83 is 255, n = 84 is 258.
+        for (filled, form, length) in [
+            (0, FORM_SPARSE, 6),
+            (1, FORM_SPARSE, 9),
+            (83, FORM_SPARSE, 255),
+            (84, FORM_FULL, 258),
+            (85, FORM_FULL, 258),
+            (256, FORM_FULL, 258),
+        ] {
+            let sketch = filled_sketch(filled);
+            let bytes = sketch.serialize();
+            assert_eq!(
+                (bytes[0], bytes.len()),
+                (form, length),
+                "{filled} registers"
+            );
+            let restored = HyperLogLog::deserialize(&bytes).expect("should deserialize");
+            assert_eq!(restored.registers, sketch.registers, "{filled} registers");
+            assert_eq!(restored.count(), sketch.count(), "{filled} registers");
+        }
     }
 
     #[test]
-    fn deserialize_rejects_invalid_log2m() {
-        let err = HyperLogLog::deserialize(&[31]).expect_err("should reject log2m > 30");
-        assert!(
-            err.to_string().contains("invalid HLL log2m"),
-            "error should mention invalid log2m, got: {err}"
-        );
+    fn merging_serialized_sketches_equals_merging_their_registers() {
+        for (left, right) in [(1, 2), (40, 83), (83, 84), (200, 3), (0, 100)] {
+            let mut expected = filled_sketch(left);
+            let mut other = filled_sketch(right);
+            other.registers.reverse();
+            expected.merge(&other).unwrap();
+
+            let mut merged = filled_sketch(left);
+            merged.merge_serialized(&other.serialize()).unwrap();
+            assert_eq!(merged.registers, expected.registers, "{left} and {right}");
+        }
     }
 
     #[test]
-    fn deserialize_rejects_wrong_length() {
-        // log2m=4 needs 1 + 16 = 17 bytes, but we provide 10.
-        let err = HyperLogLog::deserialize(&[4, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-            .expect_err("should reject wrong length");
-        assert!(
-            err.to_string().contains("byte length mismatch"),
-            "error should mention length mismatch, got: {err}"
-        );
+    fn invalid_serialized_sketches_are_refused_and_merge_nothing() {
+        let sparse = filled_sketch(3).serialize();
+        let full = filled_sketch(100).serialize();
+        let mut index_outside = sparse.clone();
+        index_outside[HEADER_BYTES + SPARSE_COUNT_BYTES + 2 * SPARSE_ENTRY_BYTES + 1] = 1;
+        let mut other_precision = sparse.clone();
+        other_precision[1] = 7;
+        let cases: [(&[u8], &str); 8] = [
+            (&[], "truncated"),
+            (&sparse[..4], "truncated"),
+            (&sparse[..sparse.len() - 1], "length mismatch"),
+            (&full[..full.len() - 1], "length mismatch"),
+            (&index_outside, "outside its 256 registers"),
+            (&other_precision, "different log2m"),
+            (&[FORM_FULL, 31], "invalid HLL log2m"),
+            (&[9, 8], "unknown HLL sketch form"),
+        ];
+        for (bytes, message) in cases {
+            let mut sketch = filled_sketch(1);
+            let before = sketch.registers.clone();
+            let error = sketch
+                .merge_serialized(bytes)
+                .expect_err("should refuse the bytes");
+            assert!(
+                error.to_string().contains(message),
+                "{message}: got {error}"
+            );
+            assert_eq!(sketch.registers, before, "{message}: nothing is merged");
+        }
+        assert!(HyperLogLog::deserialize(&index_outside).is_err());
     }
 
     // ─── Merge tests ────────────────────────────────────────────────────

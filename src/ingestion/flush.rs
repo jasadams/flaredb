@@ -17,14 +17,17 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Int32Type, SchemaRef};
+use datafusion::execution::memory_pool::MemoryPool;
 
 use crate::catalog::SegmentMetadata;
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
+use crate::index_staging::INDEX_BUILD_DIR;
 use crate::index_state::{IndexRecord, IndexState, SegmentIndexes};
 use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
+use crate::star_tree::memory::BuildMemory;
 
 /// Rows gathered and converted per output chunk while sorting a seal.
 const SORT_CHUNK_ROWS: usize = 10_000;
@@ -67,6 +70,8 @@ pub struct SealInput<'a> {
     pub native_uuid: Option<&'a str>,
     /// Parquet write tuning (bloom, sorted and no-dictionary columns).
     pub write_config: SegmentWriteConfig<'a>,
+    /// The shared pool the star-tree build's memory is counted in.
+    pub memory_pool: &'a Arc<dyn MemoryPool>,
 }
 
 /// The id of the segment a streaming seal makes from `table`'s `partition`, up to
@@ -100,6 +105,7 @@ pub async fn seal_segment(
         watermark,
         native_uuid,
         write_config,
+        memory_pool,
     } = input;
 
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -170,7 +176,14 @@ pub async fn seal_segment(
         )
     })?;
     let built = if has_sidecars {
-        build_sidecars(converted, indexes, segment_dir.clone()).await?
+        build_sidecars(
+            converted,
+            indexes,
+            segment_dir.clone(),
+            data_dir.join(INDEX_BUILD_DIR),
+            BuildMemory::counted(memory_pool),
+        )
+        .await?
     } else {
         SegmentIndexes::default()
     };
@@ -203,6 +216,8 @@ async fn build_sidecars(
     merged: Vec<RecordBatch>,
     indexes: SealIndexConfig<'_>,
     segment_dir: PathBuf,
+    scratch: PathBuf,
+    memory: BuildMemory,
 ) -> Result<SegmentIndexes> {
     let star_tree = indexes.star_tree.cloned();
     let inverted = indexes
@@ -219,15 +234,12 @@ async fn build_sidecars(
         const GENERATION: u64 = 1;
         let star_tree = match &star_tree {
             Some(config) => {
-                let index = StarTreeBuilder::build(&merged, config)
-                    .context("failed to build star-tree index during seal")?;
                 let filename =
                     crate::index_state::SidecarKind::StarTree.file_name(None, GENERATION);
                 let tmp_path = segment_dir.join(format!("{filename}.tmp"));
                 let final_path = segment_dir.join(&filename);
-                index
-                    .write_to(&tmp_path)
-                    .context("failed to write star-tree index temp file")?;
+                StarTreeBuilder::build_to(&merged, config, &tmp_path, &scratch, &memory)
+                    .context("failed to build star-tree index during seal")?;
                 std::fs::File::open(&tmp_path)
                     .and_then(|file| file.sync_all())
                     .context("failed to fsync star-tree index temp file")?;
@@ -643,6 +655,7 @@ mod tests {
             watermark,
             native_uuid,
             write_config: SegmentWriteConfig::default(),
+            memory_pool: crate::test_utils::unbounded_pool(),
         }
     }
 
@@ -664,6 +677,38 @@ mod tests {
                 .is_empty()
         );
         assert!(!data.path().join("tables").exists());
+    }
+
+    /// The commit comes before the indexes, so a seal cannot be refused: a full
+    /// pool is over-committed and the segment still gets its star-tree.
+    #[tokio::test]
+    async fn seal_with_a_full_pool_still_builds_the_star_tree() {
+        let (_warehouse, sink) = file_catalog_sink("flaredb").await;
+        let data = tempfile::tempdir().unwrap();
+        let watermark = OffsetWatermark::new("events", vec![(0, 10)]);
+        crate::test_utils::ensure_iceberg_table(&sink, "events", &test_schema()).await;
+        let config: StarTreeConfig = serde_json::from_value(serde_json::json!({
+            "dimensions_split_order": ["name"],
+            "metric_aggregations": [{"column": "id", "functions": ["SUM"]}],
+        }))
+        .unwrap();
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(1));
+        let mut seal = input(
+            vec![make_batch(&[1, 2], &["alice", "bob"], &[9.5, 8.0])],
+            data.path(),
+            &watermark,
+            None,
+        );
+        seal.indexes.star_tree = Some(&config);
+        seal.memory_pool = &pool;
+
+        let sealed = seal_segment(&sink, seal).await.unwrap().unwrap();
+
+        let state = sealed.indexes.star_tree.expect("the star-tree was built");
+        let directory = data.path().join("tables/events").join(&sealed.id);
+        assert!(state.files_exist(&directory));
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

@@ -1,26 +1,29 @@
-use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
+#[cfg(test)]
+use datafusion::arrow::array::{ArrayRef, BinaryArray};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::compute::{
-    SortColumn, SortOptions, concat_batches, lexsort_to_indices, take,
-};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
+#[cfg(test)]
+use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use super::dictionary::{DimensionDictionary, EncodedDimensions, encode_dimensions};
+use super::dictionary::{DimensionDictionary, encode_dimension_ids};
+use super::records::{MetricKind, MetricValue, RecordLayout};
 use crate::hll::{self, HyperLogLog};
 
 /// Result of the sort-and-aggregate phase of star-tree construction.
 ///
 /// Contains the aggregated `RecordBatch` with one row per unique dimension
 /// combination, plus the dimension dictionaries used for encoding.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct AggregatedResult {
     /// The aggregated `RecordBatch`. Schema:
@@ -50,6 +53,7 @@ const fn output_data_type(func: AggregationFunction, source_type: &DataType) -> 
 }
 
 /// Construct the metric output column name: `{column}_{FUNCTION}`.
+#[cfg(test)]
 fn metric_column_name(column: &str, func: AggregationFunction) -> String {
     let func_name = match func {
         AggregationFunction::Sum => "SUM",
@@ -68,9 +72,6 @@ struct ResolvedMetric {
     /// for non-wildcard metrics; unused for `COUNT(*)`).
     source_col_idx: Option<usize>,
 
-    /// Logical validity includes NULL dictionary values and the Null array type.
-    count_nulls: Option<NullBuffer>,
-
     /// The aggregation function to apply.
     function: AggregationFunction,
 
@@ -78,6 +79,7 @@ struct ResolvedMetric {
     output_type: DataType,
 
     /// The output column name (e.g. `revenue_SUM`).
+    #[cfg(test)]
     output_name: String,
 }
 
@@ -292,105 +294,170 @@ fn extract_f64(array: &dyn Array, idx: usize) -> f64 {
     }
 }
 
-/// Sort and aggregate raw `RecordBatch`es according to the star-tree config.
-///
-/// This is Phase 1 of the star-tree construction algorithm:
-///
-/// 1. Dictionary-encodes all dimension columns using [`encode_dimensions`].
-/// 2. Concatenates all encoded batches into a single batch.
-/// 3. Sorts rows lexicographically by the dimension split order.
-/// 4. Iterates sorted rows, merging consecutive rows with identical dimension
-///    combinations by applying the configured aggregation functions.
-/// 5. Returns an [`AggregatedResult`] containing the aggregated batch and
-///    dimension dictionaries.
-///
-/// # Output schema
-///
-/// - For each dimension in split order: `Int32` column (dictionary-encoded ID)
-/// - For each `(column, function)` pair in `metric_aggregations`:
-///   - Column named `{column}_{FUNCTION}` (e.g. `revenue_SUM`, `*_COUNT`)
-///   - `COUNT` → `Int64`
-///   - `SUM` on int types → `Int64`, on float types → `Float64`
-///   - `MIN`/`MAX` → `Int64` for int types, `Float64` for float types
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - The input batches or dimensions are empty
-/// - A dimension column is not a `Utf8`/`StringArray`
-/// - A metric column (except `"*"`) does not exist in the schema
-/// - The concatenation or sorting operations fail
-pub fn sort_and_aggregate(
-    batches: &[RecordBatch],
-    config: &StarTreeConfig,
-) -> Result<AggregatedResult> {
-    if batches.is_empty() {
-        bail!("batches must not be empty");
-    }
-
-    // Step 1: Dictionary-encode dimension columns.
-    let EncodedDimensions {
-        dictionaries,
-        batches: encoded_batches,
-    } = encode_dimensions(batches, &config.dimensions_split_order)?;
-
-    // Step 2: Concatenate all encoded batches into a single batch.
-    let schema = encoded_batches[0].schema();
-    let concatenated = concat_batches(&schema, &encoded_batches)
-        .context("failed to concatenate encoded batches")?;
-
-    let num_rows = concatenated.num_rows();
-    if num_rows == 0 {
-        bail!("no rows to aggregate");
-    }
-
-    // Step 3: Sort by dimension columns (lexicographic, ascending, nulls last).
-    let sorted = sort_by_dimensions(&concatenated, &config.dimensions_split_order)?;
-
-    // Step 4: Resolve metric columns against the sorted batch schema.
-    let resolved_metrics =
-        resolve_metrics(&sorted, &batches[0].schema(), &config.metric_aggregations)?;
-
-    // Step 5: Aggregate consecutive rows with identical dimension values.
-    let output = aggregate_sorted_rows(&sorted, &config.dimensions_split_order, &resolved_metrics)?;
-
-    Ok(AggregatedResult {
-        batch: output,
-        dictionaries,
-    })
+/// Phase 1 of a star-tree build: the segment's rows in dimension order, ready
+/// to be merged. Only dictionary IDs and a sort order are built; the metric
+/// values stay where they are in the input batches.
+pub(super) struct SortedSegment<'a> {
+    batches: &'a [RecordBatch],
+    /// One dictionary per dimension column, in split order.
+    pub dictionaries: Vec<DimensionDictionary>,
+    metrics: Vec<ResolvedMetric>,
+    /// `ids[row * dimensions + dimension]`.
+    ids: Vec<i32>,
+    /// Row numbers in dimension order.
+    order: Vec<u32>,
+    /// The first row number of each batch.
+    batch_starts: Vec<usize>,
 }
 
-/// Sort a `RecordBatch` by the given dimension columns in ascending order
-/// (nulls last), returning a new reordered batch.
-fn sort_by_dimensions(batch: &RecordBatch, dimensions: &[String]) -> Result<RecordBatch> {
-    let sort_columns: Vec<SortColumn> = dimensions
-        .iter()
-        .map(|dim| {
-            let col_idx = batch
-                .schema()
-                .index_of(dim)
-                .with_context(|| format!("dimension '{dim}' not found in batch schema"))?;
-            Ok(SortColumn {
-                values: Arc::clone(batch.column(col_idx)),
-                options: Some(SortOptions {
-                    descending: false,
-                    nulls_first: false,
-                }),
-            })
+impl<'a> SortedSegment<'a> {
+    /// Encode the dimensions of `batches` and sort their rows by them.
+    ///
+    /// `charge` is told what the dictionaries will hold, and what the IDs and
+    /// the sort order take, before those are allocated.
+    ///
+    /// # Errors
+    ///
+    /// The batches or dimensions are empty, a column is missing or has an
+    /// unsupported or inconsistent type, or `charge` refuses.
+    pub(super) fn new(
+        batches: &'a [RecordBatch],
+        config: &StarTreeConfig,
+        charge: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Self> {
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let order_bytes = rows * std::mem::size_of::<u32>();
+        let (dictionaries, ids) = encode_dimension_ids(
+            batches,
+            &config.dimensions_split_order,
+            |dictionaries, id_bytes| {
+                let dictionary_bytes: usize = dictionaries
+                    .iter()
+                    .map(DimensionDictionary::estimated_byte_size)
+                    .sum();
+                charge(dictionary_bytes + id_bytes + order_bytes)
+            },
+        )?;
+        if rows == 0 {
+            bail!("no rows to aggregate");
+        }
+
+        let schema = batches[0].schema();
+        let metrics = resolve_metrics(&batches[0], &schema, &config.metric_aggregations)?;
+        for metric in &metrics {
+            if let Some(column) = metric.source_col_idx {
+                let field = schema.field(column);
+                for batch in batches {
+                    let same = batch.num_columns() > column
+                        && batch.schema().field(column).name() == field.name()
+                        && batch.column(column).data_type() == field.data_type();
+                    if !same {
+                        bail!("metric column '{}' differs between batches", field.name());
+                    }
+                }
+            }
+        }
+
+        let mut batch_starts = Vec::with_capacity(batches.len());
+        let mut start = 0;
+        for batch in batches {
+            batch_starts.push(start);
+            start += batch.num_rows();
+        }
+
+        let width = dictionaries.len();
+        let rows = u32::try_from(rows).context("too many rows for a star-tree build")?;
+        let mut order: Vec<u32> = (0..rows).collect();
+        // IDs are assigned in value order and the NULL ID is one past the last
+        // value, so this is ascending with NULLs last.
+        order.sort_unstable_by(|&a, &b| {
+            let key = |row: u32| &ids[row as usize * width..][..width];
+            key(a).cmp(key(b)).then(a.cmp(&b))
+        });
+
+        Ok(Self {
+            batches,
+            dictionaries,
+            metrics,
+            ids,
+            order,
+            batch_starts,
         })
-        .collect::<Result<Vec<_>>>()?;
+    }
 
-    let indices = lexsort_to_indices(&sort_columns, None).context("lexsort_to_indices failed")?;
+    /// Give up the rows and keep the dictionaries.
+    pub(super) fn dictionaries_only(self) -> Vec<DimensionDictionary> {
+        self.dictionaries
+    }
 
-    // Reorder every column according to the sort indices.
-    let sorted_columns: Vec<ArrayRef> = batch
-        .columns()
-        .iter()
-        .map(|col| take(col.as_ref(), &indices, None).context("take failed during sort reorder"))
-        .collect::<Result<Vec<_>>>()?;
+    /// The stored type of each metric.
+    pub(super) fn metric_kinds(&self) -> Vec<MetricKind> {
+        self.metrics
+            .iter()
+            .map(|metric| match metric.output_type {
+                DataType::Float64 => MetricKind::Float,
+                DataType::Binary => MetricKind::Sketch,
+                _ => MetricKind::Int,
+            })
+            .collect()
+    }
 
-    RecordBatch::try_new(batch.schema(), sorted_columns)
-        .context("failed to construct sorted RecordBatch")
+    /// Call `emit` with one record per unique dimension combination, in order.
+    pub(super) fn for_each_record(
+        &self,
+        layout: &RecordLayout,
+        mut emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let width = self.dictionaries.len();
+        let key = |row: u32| &self.ids[row as usize * width..][..width];
+        let count_nulls: Vec<Vec<Option<NullBuffer>>> = self
+            .metrics
+            .iter()
+            .map(|metric| match metric.source_col_idx {
+                Some(column) if metric.function == AggregationFunction::Count => self
+                    .batches
+                    .iter()
+                    .map(|batch| batch.column(column).logical_nulls())
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+
+        let mut record = Vec::new();
+        for group in self.order.chunk_by(|&a, &b| key(a) == key(b)) {
+            record.clear();
+            layout.encode_dimensions(&mut record, key(group[0]));
+            for (metric, nulls) in self.metrics.iter().zip(&count_nulls) {
+                let mut accumulator = MetricAccumulator::new(metric.function, &metric.output_type);
+                for &row in group {
+                    let row = row as usize;
+                    let batch = self.batch_starts.partition_point(|&start| start <= row) - 1;
+                    let source = metric
+                        .source_col_idx
+                        .map(|column| self.batches[batch].column(column).as_ref());
+                    accumulator.accumulate(
+                        source,
+                        row - self.batch_starts[batch],
+                        nulls.get(batch).and_then(Option::as_ref),
+                    )?;
+                }
+                match accumulator {
+                    MetricAccumulator::Int64 { value, .. } | MetricAccumulator::Count { value } => {
+                        RecordLayout::encode_metric(&mut record, MetricValue::Int(value))?;
+                    }
+                    MetricAccumulator::Float64 { value, .. } => {
+                        RecordLayout::encode_metric(&mut record, MetricValue::Float(value))?;
+                    }
+                    MetricAccumulator::Hll { sketch } => RecordLayout::encode_metric(
+                        &mut record,
+                        MetricValue::Sketch(&sketch.serialize()),
+                    )?,
+                }
+            }
+            emit(&record)?;
+        }
+        Ok(())
+    }
 }
 
 /// Resolve metric aggregations against the batch schemas, producing
@@ -402,7 +469,6 @@ fn resolve_metrics(
 ) -> Result<Vec<ResolvedMetric>> {
     let mut resolved = Vec::new();
     let encoded_schema = encoded.schema();
-    let mut count_nulls = HashMap::new();
 
     for metric in metric_aggregations {
         for &func in &metric.functions {
@@ -410,9 +476,9 @@ fn resolve_metrics(
                 // COUNT(*): no source column needed.
                 resolved.push(ResolvedMetric {
                     source_col_idx: None,
-                    count_nulls: None,
                     function: func,
                     output_type: DataType::Int64,
+                    #[cfg(test)]
                     output_name: metric_column_name(&metric.column, func),
                 });
             } else {
@@ -439,16 +505,9 @@ fn resolve_metrics(
 
                 resolved.push(ResolvedMetric {
                     source_col_idx: Some(col_idx),
-                    count_nulls: if func == AggregationFunction::Count {
-                        count_nulls
-                            .entry(col_idx)
-                            .or_insert_with(|| encoded.column(col_idx).logical_nulls())
-                            .clone()
-                    } else {
-                        None
-                    },
                     function: func,
                     output_type,
+                    #[cfg(test)]
                     output_name: metric_column_name(&metric.column, func),
                 });
             }
@@ -458,165 +517,62 @@ fn resolve_metrics(
     Ok(resolved)
 }
 
-/// Check whether two rows have identical dimension values.
-fn dimensions_match(
-    batch: &RecordBatch,
-    dimensions: &[String],
-    row_a: usize,
-    row_b: usize,
-) -> bool {
-    for dim in dimensions {
-        // We know dimensions are Int32 after encoding, so index_of is safe here.
-        let col_idx = batch
-            .schema()
-            .index_of(dim)
-            .expect("dimension column must exist in schema");
-        let col = batch
-            .column(col_idx)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("dimension column must be Int32 after encoding");
-
-        if col.is_null(row_a) != col.is_null(row_b) {
-            return false;
-        }
-        if !col.is_null(row_a) && col.value(row_a) != col.value(row_b) {
-            return false;
-        }
+/// The first phase's records as a batch: `Int32` dictionary IDs, then one
+/// `{column}_{FUNCTION}` column per aggregation.
+#[cfg(test)]
+pub fn sort_and_aggregate(
+    batches: &[RecordBatch],
+    config: &StarTreeConfig,
+) -> Result<AggregatedResult> {
+    if batches.is_empty() {
+        bail!("batches must not be empty");
     }
-    true
-}
+    let segment = SortedSegment::new(batches, config, |_| Ok(()))?;
+    let layout = RecordLayout {
+        dimensions: segment.dictionaries.len(),
+        metrics: segment.metric_kinds(),
+    };
 
-/// Aggregate the sorted batch by merging consecutive rows with identical
-/// dimension values, applying the configured metric aggregations.
-fn aggregate_sorted_rows(
-    sorted: &RecordBatch,
-    dimensions: &[String],
-    resolved_metrics: &[ResolvedMetric],
-) -> Result<RecordBatch> {
-    let num_rows = sorted.num_rows();
-
-    // Pre-compute dimension column indices.
-    let dim_col_indices: Vec<usize> = dimensions
-        .iter()
-        .map(|d| {
-            sorted
-                .schema()
-                .index_of(d)
-                .expect("dimension column must exist")
+    let mut dims: Vec<Vec<i32>> = vec![Vec::new(); layout.dimensions];
+    let mut ints: Vec<Vec<i64>> = vec![Vec::new(); layout.metrics.len()];
+    let mut floats: Vec<Vec<f64>> = vec![Vec::new(); layout.metrics.len()];
+    let mut sketches: Vec<Vec<Vec<u8>>> = vec![Vec::new(); layout.metrics.len()];
+    segment.for_each_record(&layout, |record| {
+        for (d, column) in dims.iter_mut().enumerate() {
+            column.push(RecordLayout::dimension(record, d));
+        }
+        layout.for_each_metric(record, |index, value| {
+            match value {
+                MetricValue::Int(value) => ints[index].push(value),
+                MetricValue::Float(value) => floats[index].push(value),
+                MetricValue::Sketch(bytes) => sketches[index].push(bytes.to_vec()),
+            }
+            Ok(())
         })
-        .collect();
+    })?;
 
-    // Builders for output columns: one Vec<i32> per dimension, one Vec per metric.
-    let mut dim_builders: Vec<Vec<i32>> = vec![Vec::new(); dimensions.len()];
-    let mut metric_builders: Vec<Vec<MetricOutputValue>> =
-        resolved_metrics.iter().map(|_| Vec::new()).collect();
-
-    // Pre-fetch source arrays for each resolved metric.
-    let metric_source_arrays: Vec<Option<&dyn Array>> = resolved_metrics
-        .iter()
-        .map(|rm| rm.source_col_idx.map(|idx| sorted.column(idx).as_ref()))
-        .collect();
-
-    let mut group_start = 0;
-    while group_start < num_rows {
-        // Find the end of the current group (exclusive).
-        let mut group_end = group_start + 1;
-        while group_end < num_rows && dimensions_match(sorted, dimensions, group_start, group_end) {
-            group_end += 1;
-        }
-
-        // Record dimension values from the first row of the group.
-        for (i, &col_idx) in dim_col_indices.iter().enumerate() {
-            let col = sorted
-                .column(col_idx)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("dimension column must be Int32");
-            dim_builders[i].push(col.value(group_start));
-        }
-
-        // Accumulate metrics across all rows in the group.
-        for (m_idx, rm) in resolved_metrics.iter().enumerate() {
-            let mut acc = MetricAccumulator::new(rm.function, &rm.output_type);
-            for row in group_start..group_end {
-                acc.accumulate(metric_source_arrays[m_idx], row, rm.count_nulls.as_ref())?;
-            }
-            metric_builders[m_idx].push(match acc {
-                MetricAccumulator::Int64 { value, .. } | MetricAccumulator::Count { value } => {
-                    MetricOutputValue::Int64(value)
-                }
-                MetricAccumulator::Float64 { value, .. } => MetricOutputValue::Float64(value),
-                MetricAccumulator::Hll { sketch } => MetricOutputValue::Binary(sketch.serialize()),
-            });
-        }
-
-        group_start = group_end;
+    let mut fields = Vec::new();
+    let mut columns: Vec<ArrayRef> = Vec::new();
+    for (name, values) in config.dimensions_split_order.iter().zip(dims) {
+        fields.push(Field::new(name, DataType::Int32, false));
+        columns.push(Arc::new(Int32Array::from(values)));
     }
-
-    // Build the output schema and arrays.
-    let mut fields: Vec<Field> = Vec::with_capacity(dimensions.len() + resolved_metrics.len());
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(dimensions.len() + resolved_metrics.len());
-
-    // Dimension columns.
-    for (i, dim) in dimensions.iter().enumerate() {
-        fields.push(Field::new(dim, DataType::Int32, false));
-        columns.push(Arc::new(Int32Array::from(std::mem::take(
-            &mut dim_builders[i],
-        ))));
+    for (index, metric) in segment.metrics.iter().enumerate() {
+        fields.push(Field::new(
+            &metric.output_name,
+            metric.output_type.clone(),
+            false,
+        ));
+        columns.push(match metric.output_type {
+            DataType::Float64 => Arc::new(Float64Array::from(floats[index].clone())),
+            DataType::Binary => Arc::new(BinaryArray::from_iter_values(&sketches[index])),
+            _ => Arc::new(Int64Array::from(ints[index].clone())),
+        });
     }
-
-    // Metric columns.
-    for (m_idx, rm) in resolved_metrics.iter().enumerate() {
-        fields.push(Field::new(&rm.output_name, rm.output_type.clone(), false));
-        let values = std::mem::take(&mut metric_builders[m_idx]);
-        let array: ArrayRef = match rm.output_type {
-            DataType::Int64 => {
-                let int_values: Vec<i64> = values
-                    .into_iter()
-                    .map(|v| match v {
-                        MetricOutputValue::Int64(val) => val,
-                        _ => unreachable!("type mismatch: expected Int64"),
-                    })
-                    .collect();
-                Arc::new(Int64Array::from(int_values))
-            }
-            DataType::Float64 => {
-                let float_values: Vec<f64> = values
-                    .into_iter()
-                    .map(|v| match v {
-                        MetricOutputValue::Float64(val) => val,
-                        _ => unreachable!("type mismatch: expected Float64"),
-                    })
-                    .collect();
-                Arc::new(Float64Array::from(float_values))
-            }
-            DataType::Binary => {
-                let binary_values: Vec<Vec<u8>> = values
-                    .into_iter()
-                    .map(|v| match v {
-                        MetricOutputValue::Binary(val) => val,
-                        _ => unreachable!("type mismatch: expected Binary"),
-                    })
-                    .collect();
-                let refs: Vec<&[u8]> = binary_values.iter().map(Vec::as_slice).collect();
-                Arc::new(BinaryArray::from(refs))
-            }
-            _ => unreachable!("output type must be Int64, Float64, or Binary"),
-        };
-        columns.push(array);
-    }
-
-    let output_schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(output_schema, columns)
-        .context("failed to construct aggregated RecordBatch")
-}
-
-/// Tagged union for metric output values during accumulation.
-enum MetricOutputValue {
-    Int64(i64),
-    Float64(f64),
-    Binary(Vec<u8>),
+    Ok(AggregatedResult {
+        batch: RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?,
+        dictionaries: segment.dictionaries,
+    })
 }
 
 #[cfg(test)]

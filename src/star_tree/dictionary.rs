@@ -8,9 +8,11 @@ use datafusion::arrow::array::{
     Int32Array, Int64Array, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    DataType, Date32Type, Date64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
 };
+#[cfg(test)]
+use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
 /// Sentinel value for the STAR (wildcard) node in the star-tree.
@@ -509,6 +511,7 @@ fn keys_to_array(data_type: &DataType, keys: &[Option<i64>]) -> Result<ArrayRef>
 /// Contains the dictionary for each dimension column and the re-encoded
 /// batches where dimension columns have been replaced by `Int32` columns of
 /// dictionary IDs.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct EncodedDimensions {
     /// One dictionary per dimension column, in the same order as the
@@ -736,6 +739,51 @@ fn encode_column(
     Ok(builder.finish())
 }
 
+/// Build the dimension dictionaries of `batches` and every row's dictionary
+/// IDs, row by row: `ids[row * dimension_columns.len() + dimension]`.
+///
+/// `charge` is told the size of the IDs before they are allocated.
+///
+/// # Errors
+///
+/// As [`build_dictionary`], and if either list is empty.
+pub(super) fn encode_dimension_ids(
+    batches: &[RecordBatch],
+    dimension_columns: &[String],
+    charge: impl FnOnce(&[DimensionDictionary], usize) -> Result<()>,
+) -> Result<(Vec<DimensionDictionary>, Vec<i32>)> {
+    if dimension_columns.is_empty() {
+        bail!("dimension_columns must not be empty");
+    }
+    if batches.is_empty() {
+        bail!("batches must not be empty");
+    }
+    let dictionaries: Vec<DimensionDictionary> = dimension_columns
+        .iter()
+        .map(|column| build_dictionary(batches, column))
+        .collect::<Result<_>>()?;
+
+    let width = dictionaries.len();
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let len = rows
+        .checked_mul(width)
+        .context("too many rows for a star-tree build")?;
+    charge(&dictionaries, len * std::mem::size_of::<i32>())?;
+
+    let mut ids = vec![0; len];
+    for (dimension, (column, dictionary)) in dimension_columns.iter().zip(&dictionaries).enumerate()
+    {
+        let mut row = 0;
+        for batch in batches {
+            for &id in encode_column(batch, column, dictionary)?.values() {
+                ids[row * width + dimension] = id;
+                row += 1;
+            }
+        }
+    }
+    Ok((dictionaries, ids))
+}
+
 /// Dictionary-encode dimension columns across multiple `RecordBatch`es.
 ///
 /// For each dimension column listed in `dimension_columns`:
@@ -753,6 +801,7 @@ fn encode_column(
 /// - A dimension column does not exist in a batch
 /// - A dimension column is not a supported dimension type (`Utf8`,
 ///   `Utf8View`, integer, `Date32`, `Date64` or `Boolean`)
+#[cfg(test)]
 pub fn encode_dimensions(
     batches: &[RecordBatch],
     dimension_columns: &[String],
@@ -786,6 +835,7 @@ pub fn encode_dimensions(
     })
 }
 
+#[cfg(test)]
 /// Encode a single `RecordBatch`, replacing dimension columns with their
 /// dictionary-encoded `Int32` counterparts.
 fn encode_batch(

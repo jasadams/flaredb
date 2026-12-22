@@ -1,20 +1,18 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array,
-};
-use datafusion::arrow::compute::{SortColumn, SortOptions, lexsort_to_indices};
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 
-use super::aggregate::{AggregatedResult, sort_and_aggregate};
+use super::aggregate::SortedSegment;
 use super::config::{AggregationFunction, StarTreeConfig};
 use super::dictionary::DimensionDictionary;
 use super::dictionary::STAR_VALUE;
-use super::format::{bits_for_cardinality, unpack_bits};
-use crate::hll::HyperLogLog;
+use super::format::{IndexParts, unpack_bits, write_index};
+use super::memory::{BuildMemory, Held};
+use super::records::{BUFFER_BYTES, Extent, RecordFile, RecordLayout, RowMerger};
+use crate::index_staging::IndexStaging;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -109,190 +107,6 @@ impl BitPackedColumn {
     }
 }
 
-/// Metric store: either in-memory (during build) or file-backed (after
-/// deserialization). Provides a uniform interface for reading metric
-/// values by column index and doc ID.
-pub enum MetricStore {
-    /// Used during build — holds raw column data in memory.
-    InMemory(InMemoryMetrics),
-    /// Used after `read_from` — lazy by-doc-ID reads from disk.
-    File(FileMetricReader),
-}
-
-impl std::fmt::Debug for MetricStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InMemory(m) => f
-                .debug_struct("MetricStore::InMemory")
-                .field("num_columns", &m.columns.len())
-                .finish(),
-            Self::File(r) => f
-                .debug_struct("MetricStore::File")
-                .field("num_columns", &r.columns.len())
-                .finish(),
-        }
-    }
-}
-
-impl MetricStore {
-    /// Read an i64 metric value.
-    pub fn read_i64(&self, col: usize, doc_id: usize) -> Result<i64> {
-        match self {
-            Self::InMemory(m) => {
-                let MetricValue::Int64(v) = m.columns[col][doc_id] else {
-                    bail!("type mismatch: expected Int64 at col {col} doc {doc_id}");
-                };
-                Ok(v)
-            }
-            Self::File(r) => r.read_i64(col, doc_id),
-        }
-    }
-
-    /// Read an f64 metric value.
-    pub fn read_f64(&self, col: usize, doc_id: usize) -> Result<f64> {
-        match self {
-            Self::InMemory(m) => {
-                let MetricValue::Float64(v) = m.columns[col][doc_id] else {
-                    bail!("type mismatch: expected Float64 at col {col} doc {doc_id}");
-                };
-                Ok(v)
-            }
-            Self::File(r) => r.read_f64(col, doc_id),
-        }
-    }
-
-    /// Read a binary metric value.
-    pub fn read_bytes(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
-        match self {
-            Self::InMemory(m) => {
-                let MetricValue::Binary(ref v) = m.columns[col][doc_id] else {
-                    bail!("type mismatch: expected Binary at col {col} doc {doc_id}");
-                };
-                Ok(v.clone())
-            }
-            Self::File(r) => r.read_bytes(col, doc_id),
-        }
-    }
-
-    /// Estimated in-memory byte size of the metric store.
-    pub fn estimated_byte_size(&self) -> usize {
-        match self {
-            Self::InMemory(m) => m.estimated_byte_size(),
-            Self::File(r) => r.estimated_byte_size(),
-        }
-    }
-
-    /// Fetch a decompressed chunk by column and chunk index. For the
-    /// `InMemory` variant, synthesizes a chunk from the in-memory data.
-    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
-        match self {
-            Self::File(r) => r.get_chunk(col, chunk_idx),
-            Self::InMemory(m) => m.get_chunk(col, chunk_idx),
-        }
-    }
-
-    /// Return the metric type tag for a column.
-    pub fn metric_tag(&self, col: usize) -> Result<u8> {
-        match self {
-            Self::File(r) => Ok(r.columns[col].tag),
-            Self::InMemory(m) => match m.columns[col].first().context("empty metric column")? {
-                MetricValue::Int64(_) => Ok(METRIC_TAG_INT64),
-                MetricValue::Float64(_) => Ok(METRIC_TAG_FLOAT64),
-                MetricValue::Binary(_) => Ok(METRIC_TAG_BINARY),
-            },
-        }
-    }
-}
-
-/// In-memory metric storage used during star-tree construction.
-#[derive(Debug)]
-pub struct InMemoryMetrics {
-    pub columns: Vec<Vec<MetricValue>>,
-}
-
-impl InMemoryMetrics {
-    fn estimated_byte_size(&self) -> usize {
-        self.columns
-            .iter()
-            .map(|col| {
-                col.iter()
-                    .map(|v| match v {
-                        MetricValue::Int64(_) | MetricValue::Float64(_) => 8,
-                        MetricValue::Binary(b) => 4 + b.len(),
-                    })
-                    .sum::<usize>()
-            })
-            .sum()
-    }
-
-    /// Synthesize a chunk from in-memory data for the given column and
-    /// chunk index. The format matches what `FileMetricReader` produces:
-    /// - Int64/Float64: raw LE bytes, 8 bytes per value
-    /// - Binary: indexed format with offset table (matching the on-disk v4
-    ///   Binary chunk format)
-    #[allow(clippy::cast_possible_truncation)]
-    fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
-        let col_data = &self.columns[col];
-        let start = chunk_idx * DOCS_PER_CHUNK;
-        let end = (start + DOCS_PER_CHUNK).min(col_data.len());
-        if start >= col_data.len() {
-            bail!(
-                "chunk index {chunk_idx} out of bounds for in-memory col {col} \
-                 ({} docs)",
-                col_data.len()
-            );
-        }
-        let chunk_slice = &col_data[start..end];
-
-        match chunk_slice.first().context("empty chunk slice")? {
-            MetricValue::Int64(_) => {
-                let mut buf = Vec::with_capacity(chunk_slice.len() * 8);
-                for v in chunk_slice {
-                    let MetricValue::Int64(val) = v else {
-                        bail!("type mismatch in Int64 chunk");
-                    };
-                    buf.extend_from_slice(&val.to_le_bytes());
-                }
-                Ok(buf.into())
-            }
-            MetricValue::Float64(_) => {
-                let mut buf = Vec::with_capacity(chunk_slice.len() * 8);
-                for v in chunk_slice {
-                    let MetricValue::Float64(val) = v else {
-                        bail!("type mismatch in Float64 chunk");
-                    };
-                    buf.extend_from_slice(&val.to_le_bytes());
-                }
-                Ok(buf.into())
-            }
-            MetricValue::Binary(_) => {
-                // Build indexed Binary chunk: offset table + values area.
-                let num_docs = chunk_slice.len();
-                // First pass: collect all binary values to compute offsets.
-                let mut values_area = Vec::new();
-                let mut offsets = Vec::with_capacity(num_docs);
-                for v in chunk_slice {
-                    let MetricValue::Binary(bytes) = v else {
-                        bail!("type mismatch in Binary chunk");
-                    };
-                    offsets.push(values_area.len() as u32);
-                    values_area.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    values_area.extend_from_slice(bytes);
-                }
-
-                // Build chunk: [num_docs u32][offsets][values_area]
-                let mut buf = Vec::with_capacity(4 + num_docs * 4 + values_area.len());
-                buf.extend_from_slice(&(num_docs as u32).to_le_bytes());
-                for &off in &offsets {
-                    buf.extend_from_slice(&off.to_le_bytes());
-                }
-                buf.extend_from_slice(&values_area);
-                Ok(buf.into())
-            }
-        }
-    }
-}
-
 /// File-backed lazy metric reader. Reads and decompresses individual
 /// chunks on demand, caching recently used chunks in a bounded LRU cache.
 #[derive(Debug)]
@@ -313,7 +127,7 @@ impl FileMetricReader {
     }
 
     /// Read an i64 value at the given column and doc ID.
-    fn read_i64(&self, col: usize, doc_id: usize) -> Result<i64> {
+    pub fn read_i64(&self, col: usize, doc_id: usize) -> Result<i64> {
         let chunk_data = self.ensure_chunk(col, doc_id)?;
         let meta = &self.columns[col];
         if meta.tag != METRIC_TAG_INT64 {
@@ -337,7 +151,7 @@ impl FileMetricReader {
     }
 
     /// Read an f64 value at the given column and doc ID.
-    fn read_f64(&self, col: usize, doc_id: usize) -> Result<f64> {
+    pub fn read_f64(&self, col: usize, doc_id: usize) -> Result<f64> {
         let chunk_data = self.ensure_chunk(col, doc_id)?;
         let meta = &self.columns[col];
         if meta.tag != METRIC_TAG_FLOAT64 {
@@ -363,7 +177,7 @@ impl FileMetricReader {
     /// Read a binary value at the given column and doc ID.
     ///
     /// Uses the per-doc offset table for O(1) access (no linear scan).
-    fn read_bytes(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
+    pub fn read_bytes(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
         let chunk_data = self.ensure_chunk(col, doc_id)?;
         let meta = &self.columns[col];
         if meta.tag != METRIC_TAG_BINARY {
@@ -447,7 +261,7 @@ impl FileMetricReader {
         Ok(decompressed)
     }
 
-    fn estimated_byte_size(&self) -> usize {
+    pub fn estimated_byte_size(&self) -> usize {
         // Chunk directory metadata + cache budget + Arc overhead per entry.
         let dir_bytes: usize = self
             .columns
@@ -459,6 +273,18 @@ impl FileMetricReader {
     }
 
     // ── Chunk-level batch-read methods ─────────────────────────────────
+
+    /// The metric type tag of a column.
+    ///
+    /// # Errors
+    ///
+    /// `col` is not a column of this index.
+    pub fn metric_tag(&self, col: usize) -> Result<u8> {
+        self.columns
+            .get(col)
+            .map(|column| column.tag)
+            .with_context(|| format!("no metric column {col}"))
+    }
 
     /// Fetch a decompressed chunk by column and chunk index. Returns an
     /// `Arc<[u8]>` — cheap to clone (refcount bump only).
@@ -647,17 +473,14 @@ pub struct StarTreeIndex {
     /// in the order they appear after the dimension columns.
     pub metric_specs: Vec<(String, AggregationFunction)>,
 
-    /// Legacy COUNT(column) states counted NULLs. Preserved across read/write.
-    pub(crate) legacy_count_columns: HashSet<String>,
-
     /// Bit-packed dimension data, always resident in memory.
     pub dim_columns: Vec<BitPackedColumn>,
 
     /// Number of documents in the index.
     pub num_docs: usize,
 
-    /// Metric data — in-memory during build, file-backed after read.
-    pub metric_store: MetricStore,
+    /// Metric data, read from the index file as needed.
+    pub metric_store: FileMetricReader,
 }
 
 impl std::fmt::Debug for StarTreeIndex {
@@ -666,7 +489,6 @@ impl std::fmt::Debug for StarTreeIndex {
             .field("nodes", &self.nodes.len())
             .field("dictionaries", &self.dictionaries.len())
             .field("metric_specs", &self.metric_specs)
-            .field("legacy_count_columns", &self.legacy_count_columns)
             .field("dim_columns", &self.dim_columns.len())
             .field("num_docs", &self.num_docs)
             .field("metric_store", &self.metric_store)
@@ -675,19 +497,12 @@ impl std::fmt::Debug for StarTreeIndex {
 }
 
 impl StarTreeIndex {
-    /// Whether this artifact certifies SQL semantics for the requested metric.
-    pub(crate) fn supports_metric(&self, column: &str, function: AggregationFunction) -> bool {
-        function != AggregationFunction::Count
-            || column == "*"
-            || !self.legacy_count_columns.contains(column)
-    }
-
     /// Estimate the in-memory byte size of this index.
     ///
     /// Used by the [`crate::index_cache::StarTreeIndexCache`] to track its
     /// byte budget. The estimate accounts for tree nodes, bit-packed
     /// dimension data, chunk directories, chunk cache budget, and
-    /// dictionaries. For `MetricStore::File`, the full metric data is NOT
+    /// dictionaries. The full metric data is NOT
     /// counted (it lives on disk).
     pub fn estimated_byte_size(&self) -> usize {
         let nodes_bytes = self.nodes.len() * std::mem::size_of::<StarTreeNode>();
@@ -702,827 +517,384 @@ impl StarTreeIndex {
             .map(DimensionDictionary::estimated_byte_size)
             .sum();
 
-        let capability_bytes: usize = self
-            .legacy_count_columns
-            .iter()
-            .map(|column| column.len() + std::mem::size_of::<String>())
-            .sum();
-        nodes_bytes + dim_bytes + metric_store_bytes + dict_bytes + capability_bytes
+        nodes_bytes + dim_bytes + metric_store_bytes + dict_bytes
     }
 }
 
 // ─── Builder ─────────────────────────────────────────────────────────────
 
-/// Builds a [`StarTreeIndex`] from raw `RecordBatch`es and a
-/// [`StarTreeConfig`].
+/// Builds a star-tree index from raw `RecordBatch`es and a [`StarTreeConfig`],
+/// holding only the part of the tree it is working on.
 ///
-/// Construction proceeds in three phases:
+/// Follows Apache Pinot's `OffHeapSingleTreeBuilder`: the tree's rows are
+/// appended to a temporary file and never changed.
 ///
-/// 1. **Sort and aggregate** — calls [`sort_and_aggregate`] to produce the
-///    initial aggregated batch (one row per unique dimension combination).
-/// 2. **Build tree structure** — recursively splits by dimension, creating
-///    star nodes where multiple children exist.
-/// 3. **Create aggregated docs** — bottom-up pass assigning a single
-///    pre-computed aggregate row to each node.
+/// 1. **Sort and aggregate** — one row per unique dimension combination, in
+///    dimension order.
+/// 2. **Build tree structure** — each node's rows are one contiguous range of
+///    the file. A node reads its own range, splits it by the next dimension
+///    and, where there are several children, sorts the range's row numbers by
+///    the remaining dimensions and streams the merged rows to the end of the
+///    file as the star node.
+/// 3. **Create aggregated docs** — bottom-up, one pre-computed row per node.
+///
+/// The index file is then written by reading the temporary file once.
 #[derive(Debug)]
-pub struct StarTreeBuilder {
-    config: StarTreeConfig,
-
-    /// The growing "document table": rows are appended as star nodes and
-    /// aggregated docs are created. Each inner `Vec` corresponds to one
-    /// column (dimensions first, then metrics).
-    dim_columns: Vec<Vec<i32>>,
-    metric_columns: Vec<Vec<MetricValue>>,
-
-    /// Number of dimension columns.
-    num_dimensions: usize,
-
-    /// The tree nodes built during Phase 2 & 3.
+pub struct StarTreeBuilder<'a> {
+    records: RecordFile,
+    layout: RecordLayout,
+    merger: RowMerger,
+    max_leaf_records: usize,
     nodes: Vec<StarTreeNode>,
-
-    /// Dictionaries from Phase 1.
-    dictionaries: Vec<DimensionDictionary>,
-
-    /// `(column_name, function)` pairs for each metric column.
-    metric_specs: Vec<(String, AggregationFunction)>,
+    /// Where each node's rows `[start_doc_id..end_doc_id)` are.
+    node_rows: Vec<Extent>,
+    /// Where each node's aggregated row is.
+    agg_rows: Vec<Extent>,
+    num_docs: i32,
+    nodes_held: Held,
+    memory: &'a BuildMemory,
 }
 
-/// Dimension + metric column buffers returned by aggregation helpers.
-type AggregatedColumns = (Vec<Vec<i32>>, Vec<Vec<MetricValue>>);
-
-/// Tagged value for metric columns. After the initial `sort_and_aggregate`,
-/// all integer metrics are widened to `Int64` and all float metrics to `Float64`.
-#[derive(Debug, Clone)]
-pub enum MetricValue {
-    Int64(i64),
-    Float64(f64),
-    Binary(Vec<u8>),
-}
-
-impl StarTreeBuilder {
-    /// Build a complete [`StarTreeIndex`] from raw data.
+impl<'a> StarTreeBuilder<'a> {
+    /// Build an index and read it back, in a private temporary directory.
     ///
-    /// This is the main entry point. It runs all three construction phases
-    /// and returns the finished index.
+    /// # Errors
+    ///
+    /// As [`Self::build_to`].
     pub fn build(batches: &[RecordBatch], config: &StarTreeConfig) -> Result<StarTreeIndex> {
+        let directory = tempfile::tempdir().context("create a directory to build in")?;
+        let path = directory.path().join("star-tree.idx");
+        StarTreeBuilder::build_to(
+            batches,
+            config,
+            &path,
+            directory.path(),
+            &BuildMemory::unbounded(),
+        )?;
+        // The reader holds the file open, so it outlives the directory.
+        StarTreeIndex::read_from(&path)
+    }
+
+    /// Build the index of `batches` into the file `output`.
+    ///
+    /// Temporary files go in a private directory under `scratch`, removed when
+    /// this returns. What the build holds in memory is counted in `memory`.
+    ///
+    /// # Errors
+    ///
+    /// The input cannot be indexed with `config`, a file operation fails, or
+    /// `memory` refuses.
+    pub fn build_to(
+        batches: &[RecordBatch],
+        config: &StarTreeConfig,
+        output: &Path,
+        scratch: &Path,
+        memory: &'a BuildMemory,
+    ) -> Result<()> {
         if batches.is_empty() {
             bail!("batches must not be empty");
         }
+        let staging = IndexStaging::new_in(scratch)?;
 
-        // Phase 1: Sort and aggregate raw records.
-        let AggregatedResult {
-            batch,
-            dictionaries,
-        } = sort_and_aggregate(batches, config)?;
-
-        let schema = batch.schema();
-        let num_dimensions = config.dimensions_split_order.len();
-
-        // Derive metric specs from the schema (columns after dimensions).
-        let metric_specs = derive_metric_specs(&schema, num_dimensions, config)?;
-
-        // Decompose the initial batch into column-oriented Vecs for efficient
-        // row-level access and appending.
-        let (dim_columns, metric_columns) = decompose_batch(&batch, num_dimensions)?;
-
-        let mut builder = Self {
-            config: config.clone(),
-            dim_columns,
-            metric_columns,
-            num_dimensions,
-            nodes: Vec::new(),
-            dictionaries,
-            metric_specs,
+        // Phase 1: sort and aggregate the raw records into the file.
+        let segment_held = memory.buffer();
+        let segment = SortedSegment::new(batches, config, |bytes| segment_held.set(bytes))?;
+        let layout = RecordLayout {
+            dimensions: segment.dictionaries.len(),
+            metrics: segment.metric_kinds(),
         };
-
-        let total_rows = batch.num_rows();
-
-        if total_rows > i32::MAX as usize {
-            bail!(
-                "aggregated batch has {total_rows} rows, exceeding i32::MAX ({}) — \
-                 star-tree node format cannot address this many documents",
-                i32::MAX
-            );
-        }
-
-        // Phase 2: Build tree structure.
-        // Create root node spanning all initial records.
-        let root = StarTreeNode {
-            dimension_id: -1,
-            dimension_value: -1,
-            start_doc_id: 0,
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            end_doc_id: total_rows as i32,
-            aggregated_doc_id: -1,
-            first_child_id: -1,
-            last_child_id: -1,
-        };
-        builder.nodes.push(root);
-
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let end = total_rows as i32;
-        builder.build_tree(0, 0, end, 0)?;
-
-        // Phase 3: Create aggregated docs (bottom-up).
-        builder.create_aggregated_docs(0)?;
-
-        // Build bit-packed dimension columns.
-        let dim_columns: Vec<BitPackedColumn> = (0..num_dimensions)
-            .map(|d| {
-                let cardinality = builder.dictionaries[d].cardinality();
-                let bit_width = bits_for_cardinality(cardinality);
-                let values = &builder.dim_columns[d];
-
-                let num_values = values.len();
-                let total_bits = num_values * bit_width as usize;
-                let num_bytes = total_bits.div_ceil(8);
-                let mut buf = vec![0u8; num_bytes];
-                #[allow(clippy::cast_possible_truncation)]
-                let star_encoded = cardinality as u32;
-
-                for (i, &val) in values.iter().enumerate() {
-                    #[allow(clippy::cast_sign_loss)]
-                    let encoded = if val < 0 { star_encoded } else { val as u32 };
-                    let bit_offset = i * bit_width as usize;
-                    super::format::pack_bits(&mut buf, bit_offset, encoded, bit_width);
-                }
-
-                BitPackedColumn {
-                    data: buf,
-                    bit_width,
-                    cardinality,
-                }
+        let metric_specs: Vec<(String, AggregationFunction)> = config
+            .metric_aggregations
+            .iter()
+            .flat_map(|metric| {
+                metric
+                    .functions
+                    .iter()
+                    .map(|&function| (metric.column.clone(), function))
             })
             .collect();
 
-        let num_docs = builder.dim_columns[0].len();
+        let records_held = memory.buffer();
+        // The write buffer, and the window rows are streamed back through.
+        records_held.set(3 * BUFFER_BYTES)?;
+        let mut builder = StarTreeBuilder {
+            records: RecordFile::create(&staging.path().join("records"))?,
+            merger: RowMerger::new(
+                layout.clone(),
+                metric_specs.iter().map(|&(_, function)| function).collect(),
+            ),
+            layout,
+            max_leaf_records: config.max_leaf_records,
+            nodes: Vec::new(),
+            node_rows: Vec::new(),
+            agg_rows: Vec::new(),
+            num_docs: 0,
+            nodes_held: memory.buffer(),
+            memory,
+        };
 
-        // Create in-memory metric store from the builder's metric columns.
-        let metric_store = MetricStore::InMemory(InMemoryMetrics {
-            columns: builder.metric_columns,
-        });
+        let mut root_rows = Extent::default();
+        segment.for_each_record(&builder.layout, |record| {
+            let (_, extent) = append(&mut builder.records, &mut builder.num_docs, record)?;
+            root_rows.end = extent.end;
+            Ok(())
+        })?;
+        let dictionaries = segment.dictionaries_only();
+        // Only the dictionaries are needed from here.
+        segment_held.set(
+            dictionaries
+                .iter()
+                .map(DimensionDictionary::estimated_byte_size)
+                .sum(),
+        )?;
 
-        Ok(StarTreeIndex {
-            nodes: builder.nodes,
-            dictionaries: builder.dictionaries,
-            metric_specs: builder.metric_specs,
-            legacy_count_columns: HashSet::new(),
-            dim_columns,
-            num_docs,
-            metric_store,
-        })
+        // Phase 2: build the tree.
+        let root_end = builder.num_docs;
+        builder.push_node(-1, -1, (0, root_end), root_rows)?;
+        builder.build_tree(0, 0)?;
+
+        // Phase 3: create aggregated docs, bottom-up.
+        builder.create_aggregated_docs(0)?;
+
+        write_index(
+            output,
+            staging.path(),
+            &IndexParts {
+                dictionaries: &dictionaries,
+                metric_specs: &metric_specs,
+                nodes: &builder.nodes,
+                num_docs: builder.num_docs,
+                layout: &builder.layout,
+            },
+            &mut builder.records,
+            memory,
+        )
     }
 
-    /// Phase 2: Recursively build the tree by splitting on dimensions.
-    #[allow(clippy::cast_sign_loss)]
-    fn build_tree(
+    fn push_node(
         &mut self,
-        node_idx: usize,
-        start_doc: i32,
-        end_doc: i32,
-        dimension_level: usize,
+        dimension_id: i32,
+        dimension_value: i32,
+        (start_doc_id, end_doc_id): (i32, i32),
+        rows: Extent,
     ) -> Result<()> {
-        if dimension_level >= self.num_dimensions {
+        self.nodes.push(StarTreeNode {
+            dimension_id,
+            dimension_value,
+            start_doc_id,
+            end_doc_id,
+            aggregated_doc_id: -1,
+            first_child_id: -1,
+            last_child_id: -1,
+        });
+        self.node_rows.push(rows);
+        self.agg_rows.push(Extent::default());
+        self.nodes_held.set(
+            self.nodes.capacity() * std::mem::size_of::<StarTreeNode>()
+                + (self.node_rows.capacity() + self.agg_rows.capacity())
+                    * std::mem::size_of::<Extent>(),
+        )
+    }
+
+    /// Phase 2: recursively split a node's rows by the dimension at `level`.
+    fn build_tree(&mut self, node: usize, level: usize) -> Result<()> {
+        if level >= self.layout.dimensions {
             return Ok(()); // Leaf level reached.
         }
-
-        // Group records by the current dimension value.
-        let groups = self.group_by_dimension(start_doc, end_doc, dimension_level);
-
-        if groups.is_empty() {
+        let rows = self.node_rows[node];
+        if rows.len()? == 0 {
             return Ok(());
         }
+        let first_child = self.nodes.len();
+        self.split_node(node, level)?;
+        let last_child = self.nodes.len();
+        self.nodes[node].first_child_id = node_id(first_child)?;
+        self.nodes[node].last_child_id = node_id(last_child)?;
 
-        // Create one child node per distinct dimension value.
-        let first_child_idx = self.nodes.len();
-
-        for &(dim_value, group_start, group_end) in &groups {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let child = StarTreeNode {
-                dimension_id: dimension_level as i32,
-                dimension_value: dim_value,
-                start_doc_id: group_start,
-                end_doc_id: group_end,
-                aggregated_doc_id: -1,
-                first_child_id: -1,
-                last_child_id: -1,
-            };
-            self.nodes.push(child);
-        }
-
-        // Create star node if there are multiple children.
-        if groups.len() > 1 {
-            let star_range = self.create_star_node(start_doc, end_doc, dimension_level)?;
-
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let star_child = StarTreeNode {
-                dimension_id: dimension_level as i32,
-                dimension_value: STAR_VALUE,
-                start_doc_id: star_range.0,
-                end_doc_id: star_range.1,
-                aggregated_doc_id: -1,
-                first_child_id: -1,
-                last_child_id: -1,
-            };
-            self.nodes.push(star_child);
-        }
-
-        let last_child_idx = self.nodes.len();
-
-        // Update parent node's child pointers.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        {
-            self.nodes[node_idx].first_child_id = first_child_idx as i32;
-            self.nodes[node_idx].last_child_id = last_child_idx as i32;
-        }
-
-        // Recurse into children that exceed max_leaf_records.
-        // We iterate by index because we need the node indices, and new nodes
-        // may be appended during recursion (for grandchildren/star nodes).
-        for child_idx in first_child_idx..last_child_idx {
-            let child_start = self.nodes[child_idx].start_doc_id;
-            let child_end = self.nodes[child_idx].end_doc_id;
-            let record_count = (child_end - child_start) as usize;
-
-            if record_count > self.config.max_leaf_records {
-                self.build_tree(child_idx, child_start, child_end, dimension_level + 1)?;
+        for child in first_child..last_child {
+            let records = self.nodes[child].end_doc_id - self.nodes[child].start_doc_id;
+            if usize::try_from(records)? > self.max_leaf_records {
+                self.build_tree(child, level + 1)?;
             }
         }
-
         Ok(())
     }
 
-    /// Group records in `[start_doc..end_doc)` by the value at the given
-    /// dimension level. Returns `(dim_value, group_start, group_end)` tuples.
-    ///
-    /// The records are already sorted by all dimensions, so groups are
-    /// contiguous.
-    #[allow(clippy::cast_sign_loss, clippy::needless_range_loop)]
-    fn group_by_dimension(
-        &self,
-        start_doc: i32,
-        end_doc: i32,
-        dimension_level: usize,
-    ) -> Vec<(i32, i32, i32)> {
-        let dim_col = &self.dim_columns[dimension_level];
-        let mut groups = Vec::new();
+    /// Add the children of `node`, and its star child if it has several. The
+    /// node's rows are in memory only for the length of this call.
+    fn split_node(&mut self, node: usize, level: usize) -> Result<()> {
+        let rows = self.node_rows[node];
+        let start_doc = self.nodes[node].start_doc_id;
+        let count = usize::try_from(self.nodes[node].end_doc_id - start_doc)?;
 
-        let start = start_doc as usize;
-        let end = end_doc as usize;
-
-        if start >= end {
-            return groups;
-        }
-
-        let mut group_start = start;
-        let mut current_value = dim_col[group_start];
-
-        for row in (start + 1)..end {
-            if dim_col[row] != current_value {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                {
-                    groups.push((current_value, group_start as i32, row as i32));
-                }
-                group_start = row;
-                current_value = dim_col[row];
-            }
-        }
-
-        // Push the last group.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        {
-            groups.push((current_value, group_start as i32, end as i32));
-        }
-
-        groups
-    }
-
-    /// Create a star node by copying records `[start_doc..end_doc)`, setting
-    /// the current dimension to `STAR_VALUE`, re-sorting by remaining
-    /// dimensions, re-aggregating identical rows, and appending to the
-    /// document table.
-    ///
-    /// Returns `(new_start_doc, new_end_doc)` for the appended star records.
-    #[allow(clippy::cast_sign_loss)]
-    fn create_star_node(
-        &mut self,
-        start_doc: i32,
-        end_doc: i32,
-        dimension_level: usize,
-    ) -> Result<(i32, i32)> {
-        let start = start_doc as usize;
-        let end = end_doc as usize;
-
-        // Copy the range of rows.
-        let num_rows = end - start;
-        let mut copied_dims: Vec<Vec<i32>> = self
-            .dim_columns
-            .iter()
-            .map(|col| col[start..end].to_vec())
-            .collect();
-        let mut copied_metrics: Vec<Vec<MetricValue>> = self
-            .metric_columns
-            .iter()
-            .map(|col| col[start..end].to_vec())
-            .collect();
-
-        // Set the current dimension to STAR_VALUE in all copied rows.
-        copied_dims[dimension_level].fill(STAR_VALUE);
-
-        // Sort by remaining dimensions (all dimensions after the current one).
-        // The current dimension is now all STAR_VALUE so it won't differentiate,
-        // but we sort by all dimensions for correctness.
-        let sort_indices = sort_rows_by_dimensions(&copied_dims, num_rows)?;
-        apply_sort_order_dims(&mut copied_dims, &sort_indices);
-        apply_sort_order_metrics(&mut copied_metrics, &sort_indices);
-
-        // Re-aggregate consecutive identical rows.
-        let (agg_dims, agg_metrics) = aggregate_consecutive_rows(
-            &copied_dims,
-            &copied_metrics,
-            &self.metric_specs,
-            self.num_dimensions,
+        let held = self.memory.buffer();
+        // The rows, where each starts, and the order they are merged in.
+        held.set(
+            rows.len()?
+                + (count + 1) * std::mem::size_of::<usize>()
+                + count * std::mem::size_of::<u32>(),
         )?;
-
-        // Append the aggregated rows to the document table.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let new_start = self.dim_columns[0].len() as i32;
-
-        for (d, agg_dim) in self.dim_columns.iter_mut().zip(&agg_dims) {
-            d.extend_from_slice(agg_dim);
+        let block = self.records.read(rows)?;
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut at = 0;
+        while at < block.len() {
+            offsets.push(at);
+            at += self
+                .layout
+                .row_length(&block[at..])
+                .context("star-tree row range is truncated")?;
         }
-        for (m, agg_met) in self.metric_columns.iter_mut().zip(&agg_metrics) {
-            m.extend_from_slice(agg_met);
-        }
+        offsets.push(at);
+        anyhow::ensure!(
+            offsets.len() == count + 1,
+            "star-tree node has {} rows, expected {count}",
+            offsets.len() - 1
+        );
+        let row = |index: usize| &block[offsets[index]..offsets[index + 1]];
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let new_end = self.dim_columns[0].len() as i32;
-
-        Ok((new_start, new_end))
-    }
-
-    /// Phase 3: Create aggregated documents for each node (bottom-up).
-    ///
-    /// Returns the `aggregated_doc_id` assigned to the given node.
-    #[allow(clippy::cast_sign_loss)]
-    fn create_aggregated_docs(&mut self, node_idx: usize) -> Result<i32> {
-        let first_child = self.nodes[node_idx].first_child_id;
-        let last_child = self.nodes[node_idx].last_child_id;
-
-        let is_leaf = first_child == -1;
-
-        if is_leaf {
-            // Leaf node: aggregate all records in [start_doc..end_doc).
-            let start = self.nodes[node_idx].start_doc_id;
-            let end = self.nodes[node_idx].end_doc_id;
-            let agg_doc_id = self.create_single_aggregate(start, end)?;
-            self.nodes[node_idx].aggregated_doc_id = agg_doc_id;
-            return Ok(agg_doc_id);
-        }
-
-        // Internal node: first recurse into all children.
-        let child_range = first_child as usize..last_child as usize;
-        let child_indices: Vec<usize> = child_range.collect();
-
-        for &child_idx in &child_indices {
-            self.create_aggregated_docs(child_idx)?;
-        }
-
-        // Find the star child (if any).
-        let star_child_idx = child_indices
-            .iter()
-            .copied()
-            .find(|&idx| self.nodes[idx].dimension_value == STAR_VALUE);
-
-        if let Some(star_idx) = star_child_idx {
-            // Use the star child's aggregated doc as this node's aggregated doc.
-            let agg_doc_id = self.nodes[star_idx].aggregated_doc_id;
-            self.nodes[node_idx].aggregated_doc_id = agg_doc_id;
-            Ok(agg_doc_id)
-        } else {
-            // No star child — aggregate all children's aggregated docs.
-            let child_agg_doc_ids: Vec<i32> = child_indices
-                .iter()
-                .map(|&idx| self.nodes[idx].aggregated_doc_id)
-                .collect();
-
-            let agg_doc_id = self.create_aggregate_from_docs(&child_agg_doc_ids)?;
-            self.nodes[node_idx].aggregated_doc_id = agg_doc_id;
-            Ok(agg_doc_id)
-        }
-    }
-
-    /// Aggregate all records in `[start_doc..end_doc)` into a single row
-    /// and append it to the document table. Returns the new doc ID.
-    #[allow(clippy::cast_sign_loss)]
-    fn create_single_aggregate(&mut self, start_doc: i32, end_doc: i32) -> Result<i32> {
-        let start = start_doc as usize;
-        let end = end_doc as usize;
-
-        if start >= end {
-            bail!("cannot aggregate empty range [{start_doc}..{end_doc})");
-        }
-
-        // Dimension values: use STAR_VALUE for dimensions that vary, or the
-        // single value if all rows agree. For the aggregated doc, we use the
-        // values from the first row (they represent the most-specific dimension
-        // combination at this node level).
-        let mut dim_values: Vec<i32> = Vec::with_capacity(self.num_dimensions);
-        for d in 0..self.num_dimensions {
-            dim_values.push(self.dim_columns[d][start]);
-        }
-
-        // Aggregate metrics across the range.
-        let mut metric_values: Vec<MetricValue> = Vec::with_capacity(self.metric_specs.len());
-
-        for (m_idx, (_col_name, func)) in self.metric_specs.iter().enumerate() {
-            let agg = aggregate_metric_range(&self.metric_columns[m_idx], start, end, *func)?;
-            metric_values.push(agg);
-        }
-
-        // Append the single aggregated row.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let new_doc_id = self.dim_columns[0].len() as i32;
-
-        for (d, &val) in self.dim_columns.iter_mut().zip(&dim_values) {
-            d.push(val);
-        }
-        for (m, val) in self.metric_columns.iter_mut().zip(metric_values) {
-            m.push(val);
-        }
-
-        Ok(new_doc_id)
-    }
-
-    /// Aggregate specific document IDs (not a contiguous range) into a single
-    /// row. Used to combine children's aggregated docs when there is no star
-    /// child.
-    #[allow(clippy::cast_sign_loss)]
-    fn create_aggregate_from_docs(&mut self, doc_ids: &[i32]) -> Result<i32> {
-        if doc_ids.is_empty() {
-            bail!("cannot aggregate empty doc list");
-        }
-
-        // Dimension values from the first doc.
-        let first = doc_ids[0] as usize;
-        let mut dim_values: Vec<i32> = Vec::with_capacity(self.num_dimensions);
-        for d in 0..self.num_dimensions {
-            dim_values.push(self.dim_columns[d][first]);
-        }
-
-        // Aggregate metrics across the listed docs.
-        let mut metric_values: Vec<MetricValue> = Vec::with_capacity(self.metric_specs.len());
-
-        for (m_idx, (_col_name, func)) in self.metric_specs.iter().enumerate() {
-            let agg = aggregate_metric_docs(&self.metric_columns[m_idx], doc_ids, *func)?;
-            metric_values.push(agg);
-        }
-
-        // Append.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let new_doc_id = self.dim_columns[0].len() as i32;
-
-        for (d, &val) in self.dim_columns.iter_mut().zip(&dim_values) {
-            d.push(val);
-        }
-        for (m, val) in self.metric_columns.iter_mut().zip(metric_values) {
-            m.push(val);
-        }
-
-        Ok(new_doc_id)
-    }
-}
-
-// ─── Helper functions ────────────────────────────────────────────────────
-
-/// Derive `(column_name, function)` pairs from the schema's metric columns.
-///
-/// Metric column names follow the `{column}_{FUNCTION}` convention from
-/// `sort_and_aggregate` (e.g. `revenue_SUM`, `*_COUNT`).
-fn derive_metric_specs(
-    schema: &SchemaRef,
-    num_dimensions: usize,
-    config: &StarTreeConfig,
-) -> Result<Vec<(String, AggregationFunction)>> {
-    let mut specs = Vec::new();
-
-    for metric_agg in &config.metric_aggregations {
-        for &func in &metric_agg.functions {
-            let func_str = match func {
-                AggregationFunction::Sum => "SUM",
-                AggregationFunction::Count => "COUNT",
-                AggregationFunction::Min => "MIN",
-                AggregationFunction::Max => "MAX",
-                AggregationFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
-            };
-            let expected_name = format!("{}_{func_str}", metric_agg.column);
-
-            // Verify this column exists in the schema.
-            let found = (num_dimensions..schema.fields().len())
-                .any(|i| schema.field(i).name() == &expected_name);
-            if !found {
-                bail!("expected metric column '{expected_name}' not found in aggregated schema");
+        // One child per distinct value: the rows are sorted, so groups are
+        // contiguous.
+        let mut group_start = 0;
+        let mut groups = 0;
+        while group_start < count {
+            let value = RecordLayout::dimension(row(group_start), level);
+            let mut group_end = group_start + 1;
+            while group_end < count && RecordLayout::dimension(row(group_end), level) == value {
+                group_end += 1;
             }
-
-            specs.push((metric_agg.column.clone(), func));
+            self.push_node(
+                node_id(level)?,
+                value,
+                (
+                    start_doc + node_id(group_start)?,
+                    start_doc + node_id(group_end)?,
+                ),
+                Extent {
+                    start: rows.start + offsets[group_start] as u64,
+                    end: rows.start + offsets[group_end] as u64,
+                },
+            )?;
+            groups += 1;
+            group_start = group_end;
         }
+        if groups < 2 {
+            return Ok(());
+        }
+
+        // The star child: this node's rows with the split dimension starred,
+        // sorted by the dimensions after it (the ones before are equal
+        // throughout the node) and merged.
+        let dimensions = self.layout.dimensions;
+        let compare = |a: u32, b: u32| {
+            let (a, b) = (row(a as usize), row(b as usize));
+            (level + 1..dimensions)
+                .map(|d| RecordLayout::dimension(a, d).cmp(&RecordLayout::dimension(b, d)))
+                .find(|ordering| ordering.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        };
+        let mut order: Vec<u32> = (0..u32::try_from(count)?).collect();
+        order.sort_unstable_by(|&a, &b| compare(a, b).then(a.cmp(&b)));
+
+        let first_doc = self.num_docs;
+        let mut star_rows = Extent {
+            start: self.records.end(),
+            end: self.records.end(),
+        };
+        let mut record = Vec::new();
+        let mut ids = vec![0; dimensions];
+        for group in order.chunk_by(|&a, &b| compare(a, b).is_eq()) {
+            self.merger.reset();
+            for &index in group {
+                self.merger.add(row(index as usize))?;
+            }
+            for (d, id) in ids.iter_mut().enumerate() {
+                *id = RecordLayout::dimension(row(group[0] as usize), d);
+            }
+            ids[level] = STAR_VALUE;
+            self.merger.encode(&mut record, &ids)?;
+            let (_, extent) = append(&mut self.records, &mut self.num_docs, &record)?;
+            star_rows.end = extent.end;
+        }
+        self.push_node(
+            node_id(level)?,
+            STAR_VALUE,
+            (first_doc, self.num_docs),
+            star_rows,
+        )
     }
 
-    Ok(specs)
-}
+    /// Phase 3: give each node, bottom-up, the row holding its aggregate.
+    fn create_aggregated_docs(&mut self, node: usize) -> Result<()> {
+        let first_child = self.nodes[node].first_child_id;
+        let mut ids = vec![0; self.layout.dimensions];
+        self.merger.reset();
 
-/// Column-oriented storage for dimensions (`Int32`) and metrics.
-type ColumnStore = (Vec<Vec<i32>>, Vec<Vec<MetricValue>>);
-
-/// Decompose a `RecordBatch` into column-oriented `Vec`s for efficient
-/// row-level access and mutation.
-fn decompose_batch(batch: &RecordBatch, num_dimensions: usize) -> Result<ColumnStore> {
-    let num_rows = batch.num_rows();
-    let num_metrics = batch.num_columns() - num_dimensions;
-
-    let mut dim_columns: Vec<Vec<i32>> = Vec::with_capacity(num_dimensions);
-    for d in 0..num_dimensions {
-        let col = batch
-            .column(d)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .with_context(|| {
-                format!(
-                    "dimension column {} should be Int32 after sort_and_aggregate",
-                    batch.schema().field(d).name()
-                )
+        if first_child == -1 {
+            // Leaf: aggregate its rows, keeping the first row's dimensions.
+            let rows = self.node_rows[node];
+            if rows.len()? == 0 {
+                bail!("cannot aggregate an empty star-tree node");
+            }
+            let merger = &mut self.merger;
+            let mut first = true;
+            self.records.for_each_row(&self.layout, rows, |row| {
+                if first {
+                    read_dimensions(row, &mut ids);
+                    first = false;
+                }
+                merger.add(row)
             })?;
-
-        let mut values = Vec::with_capacity(num_rows);
-        for i in 0..num_rows {
-            values.push(col.value(i));
-        }
-        dim_columns.push(values);
-    }
-
-    let schema = batch.schema();
-    let mut metric_columns: Vec<Vec<MetricValue>> = Vec::with_capacity(num_metrics);
-    for m in 0..num_metrics {
-        let col_idx = num_dimensions + m;
-        let field = schema.field(col_idx);
-        let array = batch.column(col_idx);
-
-        let mut values = Vec::with_capacity(num_rows);
-        match field.data_type() {
-            DataType::Int64 => {
-                let col = array
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .with_context(|| format!("metric column '{}' should be Int64", field.name()))?;
-                for i in 0..num_rows {
-                    values.push(MetricValue::Int64(col.value(i)));
-                }
+        } else {
+            let children =
+                usize::try_from(first_child)?..usize::try_from(self.nodes[node].last_child_id)?;
+            for child in children.clone() {
+                self.create_aggregated_docs(child)?;
             }
-            DataType::Float64 => {
-                let col = array
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .with_context(|| {
-                        format!("metric column '{}' should be Float64", field.name())
-                    })?;
-                for i in 0..num_rows {
-                    values.push(MetricValue::Float64(col.value(i)));
-                }
+            if let Some(star) = children
+                .clone()
+                .find(|&child| self.nodes[child].dimension_value == STAR_VALUE)
+            {
+                // The star child's row is this node's row.
+                self.nodes[node].aggregated_doc_id = self.nodes[star].aggregated_doc_id;
+                self.agg_rows[node] = self.agg_rows[star];
+                return Ok(());
             }
-            DataType::Binary => {
-                let col = array
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .with_context(|| {
-                        format!("metric column '{}' should be Binary", field.name())
-                    })?;
-                for i in 0..num_rows {
-                    values.push(MetricValue::Binary(col.value(i).to_vec()));
+            self.merger.reset();
+            for (index, child) in children.enumerate() {
+                let row = self.records.read(self.agg_rows[child])?;
+                if index == 0 {
+                    read_dimensions(&row, &mut ids);
                 }
-            }
-            other => {
-                bail!(
-                    "metric column '{}' has unexpected type {other} \
-                     (expected Int64, Float64, or Binary)",
-                    field.name()
-                );
+                self.merger.add(&row)?;
             }
         }
-        metric_columns.push(values);
-    }
 
-    Ok((dim_columns, metric_columns))
-}
-
-/// Sort rows by all dimension columns (ascending). Returns the sort indices.
-fn sort_rows_by_dimensions(dim_columns: &[Vec<i32>], num_rows: usize) -> Result<Vec<usize>> {
-    if num_rows <= 1 {
-        return Ok((0..num_rows).collect());
-    }
-
-    // Build Arrow arrays for lexsort.
-    let sort_columns: Vec<SortColumn> = dim_columns
-        .iter()
-        .map(|col| {
-            let array: ArrayRef = Arc::new(Int32Array::from(col.clone()));
-            SortColumn {
-                values: array,
-                options: Some(SortOptions {
-                    descending: false,
-                    nulls_first: false,
-                }),
-            }
-        })
-        .collect();
-
-    let indices = lexsort_to_indices(&sort_columns, None)
-        .context("lexsort_to_indices failed during star node creation")?;
-
-    let mut result = Vec::with_capacity(num_rows);
-    for i in 0..indices.len() {
-        result.push(indices.value(i) as usize);
-    }
-    Ok(result)
-}
-
-/// Apply a sort permutation to dimension columns (in-place).
-fn apply_sort_order_dims(dim_columns: &mut [Vec<i32>], indices: &[usize]) {
-    for col in dim_columns.iter_mut() {
-        let sorted: Vec<i32> = indices.iter().map(|&i| col[i]).collect();
-        *col = sorted;
+        let mut record = Vec::new();
+        self.merger.encode(&mut record, &ids)?;
+        let (doc, extent) = append(&mut self.records, &mut self.num_docs, &record)?;
+        self.nodes[node].aggregated_doc_id = doc;
+        self.agg_rows[node] = extent;
+        Ok(())
     }
 }
 
-/// Apply a sort permutation to metric columns (in-place).
-fn apply_sort_order_metrics(metric_columns: &mut [Vec<MetricValue>], indices: &[usize]) {
-    for col in metric_columns.iter_mut() {
-        let sorted: Vec<MetricValue> = indices.iter().map(|&i| col[i].clone()).collect();
-        *col = sorted;
+fn read_dimensions(row: &[u8], ids: &mut [i32]) {
+    for (dimension, id) in ids.iter_mut().enumerate() {
+        *id = RecordLayout::dimension(row, dimension);
     }
 }
 
-/// Aggregate consecutive rows with identical dimension values.
-///
-/// Returns new `(dim_columns, metric_columns)` with merged rows.
-fn aggregate_consecutive_rows(
-    dim_columns: &[Vec<i32>],
-    metric_columns: &[Vec<MetricValue>],
-    metric_specs: &[(String, AggregationFunction)],
-    num_dimensions: usize,
-) -> Result<AggregatedColumns> {
-    let num_rows = dim_columns[0].len();
-    let num_metrics = metric_columns.len();
-
-    let mut out_dims: Vec<Vec<i32>> = (0..num_dimensions).map(|_| Vec::new()).collect();
-    let mut out_metrics: Vec<Vec<MetricValue>> = (0..num_metrics).map(|_| Vec::new()).collect();
-
-    if num_rows == 0 {
-        return Ok((out_dims, out_metrics));
-    }
-
-    let mut group_start = 0;
-    while group_start < num_rows {
-        // Find end of group (consecutive rows with same dimension values).
-        let mut group_end = group_start + 1;
-        while group_end < num_rows && dims_equal(dim_columns, group_start, group_end) {
-            group_end += 1;
-        }
-
-        // Record dimension values from the first row.
-        for (d, out_dim) in out_dims.iter_mut().enumerate() {
-            out_dim.push(dim_columns[d][group_start]);
-        }
-
-        // Aggregate metrics across the group.
-        for (m_idx, (_col_name, func)) in metric_specs.iter().enumerate() {
-            let agg =
-                aggregate_metric_range(&metric_columns[m_idx], group_start, group_end, *func)?;
-            out_metrics[m_idx].push(agg);
-        }
-
-        group_start = group_end;
-    }
-
-    Ok((out_dims, out_metrics))
+fn node_id(index: usize) -> Result<i32> {
+    i32::try_from(index).context("star-tree exceeds i32::MAX nodes or documents")
 }
 
-/// Check if two rows have identical dimension values across all columns.
-fn dims_equal(dim_columns: &[Vec<i32>], row_a: usize, row_b: usize) -> bool {
-    dim_columns.iter().all(|col| col[row_a] == col[row_b])
-}
-
-/// Aggregate a contiguous range of metric values `[start..end)`.
-/// Accumulate metric values at given indices with the specified function.
-fn accumulate_metric_values(
-    values: &[MetricValue],
-    indices: impl Iterator<Item = usize>,
-    func: AggregationFunction,
-) -> Result<MetricValue> {
-    match values.first().context("empty metric values slice")? {
-        MetricValue::Int64(_) => {
-            let mut acc = match func {
-                AggregationFunction::Sum | AggregationFunction::Count => 0i64,
-                AggregationFunction::Min => i64::MAX,
-                AggregationFunction::Max => i64::MIN,
-                AggregationFunction::DistinctCountHll => {
-                    unreachable!("HLL metrics are always Binary")
-                }
-            };
-            for idx in indices {
-                let MetricValue::Int64(v) = values[idx] else {
-                    bail!("type mismatch: expected Int64 metric value at index {idx}");
-                };
-                match func {
-                    AggregationFunction::Sum | AggregationFunction::Count => acc += v,
-                    AggregationFunction::Min => {
-                        if v < acc {
-                            acc = v;
-                        }
-                    }
-                    AggregationFunction::Max => {
-                        if v > acc {
-                            acc = v;
-                        }
-                    }
-                    AggregationFunction::DistinctCountHll => {
-                        unreachable!("HLL metrics are always Binary")
-                    }
-                }
-            }
-            Ok(MetricValue::Int64(acc))
-        }
-        MetricValue::Float64(_) => {
-            let mut acc = match func {
-                AggregationFunction::Sum | AggregationFunction::Count => 0.0f64,
-                AggregationFunction::Min => f64::INFINITY,
-                AggregationFunction::Max => f64::NEG_INFINITY,
-                AggregationFunction::DistinctCountHll => {
-                    unreachable!("HLL metrics are always Binary")
-                }
-            };
-            for idx in indices {
-                let MetricValue::Float64(v) = values[idx] else {
-                    bail!("type mismatch: expected Float64 metric value at index {idx}");
-                };
-                match func {
-                    AggregationFunction::Sum | AggregationFunction::Count => acc += v,
-                    AggregationFunction::Min => {
-                        if v < acc {
-                            acc = v;
-                        }
-                    }
-                    AggregationFunction::Max => {
-                        if v > acc {
-                            acc = v;
-                        }
-                    }
-                    AggregationFunction::DistinctCountHll => {
-                        unreachable!("HLL metrics are always Binary")
-                    }
-                }
-            }
-            Ok(MetricValue::Float64(acc))
-        }
-        MetricValue::Binary(_) => {
-            // Binary metric values are HLL sketches — merge them.
-            let mut merged: Option<HyperLogLog> = None;
-            for idx in indices {
-                let MetricValue::Binary(ref bytes) = values[idx] else {
-                    bail!("type mismatch: expected Binary metric value at index {idx}");
-                };
-                let sketch = HyperLogLog::deserialize(bytes)
-                    .context("failed to deserialize HLL sketch during accumulation")?;
-                match &mut merged {
-                    None => merged = Some(sketch),
-                    Some(m) => m
-                        .merge(&sketch)
-                        .context("failed to merge HLL sketches during accumulation")?,
-                }
-            }
-            let result = merged.context("no values to merge for Binary metric")?;
-            Ok(MetricValue::Binary(result.serialize()))
-        }
-    }
-}
-
-/// Aggregate a contiguous range of metric values `[start..end)`.
-fn aggregate_metric_range(
-    values: &[MetricValue],
-    start: usize,
-    end: usize,
-    func: AggregationFunction,
-) -> Result<MetricValue> {
-    accumulate_metric_values(values, start..end, func)
-}
-
-/// Aggregate metric values at specific document IDs (non-contiguous).
-#[allow(clippy::cast_sign_loss)]
-fn aggregate_metric_docs(
-    values: &[MetricValue],
-    doc_ids: &[i32],
-    func: AggregationFunction,
-) -> Result<MetricValue> {
-    accumulate_metric_values(values, doc_ids.iter().map(|&id| id as usize), func)
+/// Append one row as the next document. Returns its ID and where it is.
+fn append(records: &mut RecordFile, num_docs: &mut i32, row: &[u8]) -> Result<(i32, Extent)> {
+    let doc = *num_docs;
+    *num_docs = num_docs
+        .checked_add(1)
+        .context("star-tree exceeds i32::MAX documents, which its node format cannot address")?;
+    Ok((doc, records.append(row)?))
 }
 
 #[cfg(test)]
@@ -1533,7 +905,10 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
 
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
     use super::*;
+    use crate::cache_memory_pool::SharedCacheMemoryPool;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     use crate::star_tree::dictionary::STAR_VALUE;
 
@@ -2273,5 +1648,84 @@ mod tests {
             root.aggregated_doc_id, star_node.aggregated_doc_id,
             "root's aggregated_doc_id should equal star child's"
         );
+    }
+
+    // ─── Memory is counted in the shared pool ─────────────────────────
+
+    fn wide_batch(rows: usize) -> RecordBatch {
+        let countries: Vec<String> = (0..rows).map(|i| format!("c{}", i % 7)).collect();
+        let cities: Vec<String> = (0..rows).map(|i| format!("city{i}")).collect();
+        let populations: Vec<i64> = (0..).take(rows).collect();
+        make_batch(
+            &countries.iter().map(String::as_str).collect::<Vec<_>>(),
+            &cities.iter().map(String::as_str).collect::<Vec<_>>(),
+            &populations,
+        )
+    }
+
+    fn entries(directory: &Path) -> usize {
+        std::fs::read_dir(directory)
+            .expect("read directory")
+            .count()
+    }
+
+    #[test]
+    fn build_is_counted_in_the_pool_and_gives_it_back() {
+        let shared = Arc::new(SharedCacheMemoryPool::new(1 << 30));
+        let pool: Arc<dyn MemoryPool> = Arc::clone(&shared) as _;
+        let directory = tempfile::tempdir().expect("tmp");
+        let scratch = directory.path().join("scratch");
+        let memory = BuildMemory::counted(&pool);
+
+        StarTreeBuilder::build_to(
+            &[wide_batch(5_000)],
+            &simple_config(),
+            &directory.path().join("st.idx"),
+            &scratch,
+            &memory,
+        )
+        .expect("build");
+
+        // At least a dictionary ID per row and dimension.
+        assert!(shared.peak_reserved_bytes() > 5_000 * 2 * 4);
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(entries(&scratch), 0, "temporary files are removed");
+    }
+
+    #[test]
+    fn a_full_pool_refuses_a_limited_build_and_not_a_counted_one() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let directory = tempfile::tempdir().expect("tmp");
+        let scratch = directory.path().join("scratch");
+        let output = directory.path().join("st.idx");
+        let batches = [wide_batch(5_000)];
+
+        let error = StarTreeBuilder::build_to(
+            &batches,
+            &simple_config(),
+            &output,
+            &scratch,
+            &BuildMemory::limited(&pool),
+        )
+        .expect_err("the pool cannot hold the build");
+        assert!(
+            format!("{error:#}").contains("not enough memory"),
+            "{error:#}"
+        );
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(entries(&scratch), 0, "a failed build leaves no files");
+
+        StarTreeBuilder::build_to(
+            &batches,
+            &simple_config(),
+            &output,
+            &scratch,
+            &BuildMemory::counted(&pool),
+        )
+        .expect("a counted build is never refused");
+        let index = StarTreeIndex::read_from(&output).expect("read");
+        let root = usize::try_from(index.nodes[0].aggregated_doc_id).expect("root doc");
+        assert_eq!(get_i64_metric(&index, root, 0), 12_497_500);
+        assert_eq!(pool.reserved(), 0);
     }
 }

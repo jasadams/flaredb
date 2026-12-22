@@ -217,7 +217,7 @@ async fn startree_refuses_deletion_vector_table() {
     )
     .expect("parse")
     .expect("is ddl");
-    let err = execute_startree_ddl(&ddl, &engine.registry)
+    let err = execute_startree_ddl(&ddl, &engine.registry, &crate::common::build_resources())
         .await
         .expect_err("deletion-vector table must be refused at DDL time");
     let msg = format!("{err:#}");
@@ -547,7 +547,7 @@ impl Engine {
 
     async fn create_startree(&self, ddl_sql: &str) {
         let ddl = parse_startree_ddl(ddl_sql).expect("parse").expect("ddl");
-        execute_startree_ddl(&ddl, &self.registry)
+        execute_startree_ddl(&ddl, &self.registry, &crate::common::build_resources())
             .await
             .expect("create startree");
     }

@@ -113,17 +113,13 @@ impl datafusion::physical_plan::Accumulator for DistinctCountHllAccumulator {
             if binary_array.is_null(row) {
                 continue;
             }
-            let bytes = binary_array.value(row);
-            let other = HyperLogLog::deserialize(bytes).map_err(|e| {
-                datafusion::common::DataFusionError::Internal(format!(
-                    "failed to deserialize HLL sketch: {e}"
-                ))
-            })?;
-            self.sketch.merge(&other).map_err(|e| {
-                datafusion::common::DataFusionError::Internal(format!(
-                    "failed to merge HLL sketch: {e}"
-                ))
-            })?;
+            self.sketch
+                .merge_serialized(binary_array.value(row))
+                .map_err(|e| {
+                    datafusion::common::DataFusionError::Internal(format!(
+                        "failed to merge HLL sketch: {e}"
+                    ))
+                })?;
         }
         Ok(())
     }
@@ -140,7 +136,7 @@ impl datafusion::physical_plan::Accumulator for DistinctCountHllAccumulator {
     }
 
     fn size(&self) -> usize {
-        std::mem::size_of_val(self) + self.sketch.serialized_size()
+        std::mem::size_of_val(self) + self.sketch.memory_size()
     }
 }
 
