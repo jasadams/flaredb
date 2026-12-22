@@ -205,16 +205,16 @@ impl PkIndex {
     ) -> Result<Arc<Mutex<manager::PartitionUpsertManager>>> {
         self.get(table_name)?.ok_or_else(|| {
             anyhow::anyhow!(
-                "upsert table '{table_name}' has no key index: it is reserved when the table is \
+                "upsert table '{table_name}' has no key index: it is made when the table is \
                  created or recovered"
             )
         })
     }
 
-    /// Reserve a new upsert table's key index: its keyspace and its memtable
-    /// memory. Done when the table is created (and, for a recovered table, at
-    /// startup), so a pool that cannot cover it refuses the table up front. A
-    /// table that already has one keeps it.
+    /// Create a new upsert table's key index: its keyspace. Done when the table
+    /// is created (and, for a recovered table, at startup). No memory is set
+    /// aside for it; the store charges what the table's keys occupy. A table
+    /// that already has one keeps it.
     ///
     /// # Errors
     /// The registry lock is poisoned or the table's keyspace cannot be created.
