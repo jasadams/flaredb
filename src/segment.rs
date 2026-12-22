@@ -203,12 +203,17 @@ pub async fn read_source_batches_as(
     table: Option<&Schema>,
     transforms: Option<&[TransformConfig]>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let ctx = SessionContext::new();
+    // A large file is scanned in parts, each a fixed range of it. Without work
+    // stealing each part keeps its own range, so joining the parts in order is
+    // the file's row order.
+    let ctx = SessionContext::new_with_config(SessionConfig::new().set_bool(
+        "datafusion.execution.enable_file_stream_work_stealing",
+        false,
+    ));
     let df = read_source_file(&ctx, source_path, table).await?;
     let base_schema: SchemaRef = Arc::clone(df.schema().inner());
-    // A large file is scanned in parts. `collect` would interleave them, so
-    // each part is collected on its own and they are joined in file order: an
-    // upsert load resolves a repeated key by row order.
+    // `collect` would interleave the parts, and an upsert load resolves a
+    // repeated key by row order.
     let batches: Vec<RecordBatch> = match df.collect_partitioned().await {
         Ok(parts) => parts.into_iter().flatten().collect(),
         Err(error) => {
