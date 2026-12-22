@@ -71,12 +71,13 @@ pub struct Cli {
     /// 2G). Each map lives in an on-disk store under the data directory; its
     /// memtables and block cache grow with use up to this limit, and nothing is
     /// reserved per table or at startup. A table's memtable is flushed early when
-    /// the limit is nearly reached, and writes wait while flushing is behind. What is used counts in the shared
-    /// `--memory-limit` pool; filter and index blocks kept in memory (up to
-    /// about 2.5 bytes per key) are on top of this limit. Default: 10% of
-    /// `--memory-limit`, but at least what fjall's block cache needs plus 32M
-    /// (about 402M on 10 CPUs, 79M on 2), and never more than 60% of
-    /// `--memory-limit`. An explicit value may not exceed `--memory-limit`.
+    /// the limit is nearly reached, and writes wait while flushing is behind.
+    /// What is used counts in the shared `--memory-limit` pool; filter and index
+    /// blocks kept in memory (up to about 2.5 bytes per key) are on top of this
+    /// limit. Default: 10% of `--memory-limit`, but at least what fjall's block
+    /// cache needs plus 32M (about 402M on 10 CPUs, 79M on 2), and never more
+    /// than 60% of `--memory-limit`. An explicit value may not exceed
+    /// `--memory-limit`.
     /// Environment: `FLAREDB_UPSERT_KEY_MEMORY`.
     #[arg(long, env = "FLAREDB_UPSERT_KEY_MEMORY")]
     pub upsert_key_memory: Option<String>,

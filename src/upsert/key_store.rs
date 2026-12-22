@@ -103,7 +103,8 @@ pub fn cache_need_bytes(cpus: usize) -> usize {
 /// The default `--upsert-key-memory`.
 ///
 /// 10% of the memory limit, but at least the cache need plus 32 MiB of
-/// memtables (and 64 MiB), and never more than 60% of the memory limit (`StarRocks` `update_memory_limit_percent`).
+/// memtables (and 64 MiB), and never more than 60% of the memory limit
+/// (`StarRocks` `update_memory_limit_percent`).
 #[must_use]
 pub fn default_budget_bytes(memory_limit: usize, cpus: usize) -> usize {
     (memory_limit / DEFAULT_BUDGET_DIVISOR)
