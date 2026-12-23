@@ -723,7 +723,23 @@ impl<'a> StarTreeQuerier<'a> {
             }
         }
 
-        // General path: inline aggregation with packed integer keys.
+        // General path: aggregate per group. Up to four group values pack into
+        // one integer; wider keys are compared value by value.
+        if resolved_group_by.len() <= 4 {
+            self.group_collected::<u128>(collected, ctx, resolved_group_by, resolved_metrics)
+        } else {
+            self.group_collected::<Box<[i32]>>(collected, ctx, resolved_group_by, resolved_metrics)
+        }
+    }
+
+    /// Merge the collected rows of each group, keyed by `K`.
+    fn group_collected<K: GroupKey>(
+        &self,
+        collected: &[CollectedItem],
+        ctx: &TraversalContext<'_>,
+        resolved_group_by: &[usize],
+        resolved_metrics: &[ResolvedMetric],
+    ) -> Result<RecordBatch> {
         // Inline aggregation: accumulate metrics directly per group.
         //
         // Chunk-sweep optimization: pre-aggregated items are grouped by
@@ -735,7 +751,7 @@ impl<'a> StarTreeQuerier<'a> {
             .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
             .collect::<Result<_>>()?;
 
-        let mut groups: Groups = HashMap::new();
+        let mut groups: HashMap<K, GroupAccumulator> = HashMap::new();
 
         // Separate pre-aggregated items from leaf ranges.
         let mut pre_agg_items: Vec<(i32, Vec<i32>)> = Vec::new();
@@ -782,7 +798,10 @@ impl<'a> StarTreeQuerier<'a> {
                         .collect::<Result<_>>()?;
                 }
 
-                let acc = group_of(&mut groups, group_key, resolved_metrics.len())?;
+                let key = K::of(group_key.iter().copied());
+                let acc = groups.entry(key).or_insert_with(|| {
+                    GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
+                });
                 let doc_in_chunk = doc % DOCS_PER_CHUNK;
                 acc.add_row_from_chunks(
                     doc_in_chunk,
@@ -817,7 +836,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// method groups the doc range by chunk index, fetches each metric
     /// column's chunk once, and reads values directly from the buffer.
     #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
-    fn process_leaf_range(
+    fn process_leaf_range<K: GroupKey>(
         &self,
         start: i32,
         end: i32,
@@ -826,7 +845,7 @@ impl<'a> StarTreeQuerier<'a> {
         ctx: &TraversalContext<'_>,
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
-        groups: &mut Groups,
+        groups: &mut HashMap<K, GroupAccumulator>,
     ) -> Result<()> {
         let remaining_preds: Vec<&ResolvedPredicate> = ctx
             .predicates
@@ -867,10 +886,6 @@ impl<'a> StarTreeQuerier<'a> {
             .iter()
             .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
             .collect::<Result<_>>()?;
-
-        // The group key of the row under way: the ancestors' values, then its
-        // own.
-        let mut key = key_prefix[..prefix_gb_count].to_vec();
 
         // Group docs by chunk index and sweep each chunk.
         let first_chunk = range_start / DOCS_PER_CHUNK;
@@ -916,12 +931,21 @@ impl<'a> StarTreeQuerier<'a> {
                     continue;
                 }
 
-                key.truncate(prefix_gb_count);
-                for &gb_pos in &remaining_gb_indices {
-                    let dim_idx = resolved_group_by[gb_pos];
-                    key.push(self.index.dim_columns[dim_idx].value(row));
-                }
-                let acc = group_of(groups, &key, resolved_metrics.len())?;
+                let group_values = key_prefix[..prefix_gb_count].iter().copied().chain(
+                    remaining_gb_indices.iter().map(|&gb_pos| {
+                        self.index.dim_columns[resolved_group_by[gb_pos]].value(row)
+                    }),
+                );
+
+                let acc = groups.entry(K::of(group_values)).or_insert_with(|| {
+                    let mut key = Vec::with_capacity(resolved_group_by.len());
+                    key.extend_from_slice(&key_prefix[..prefix_gb_count]);
+                    for &gb_pos in &remaining_gb_indices {
+                        let dim_idx = resolved_group_by[gb_pos];
+                        key.push(self.index.dim_columns[dim_idx].value(row));
+                    }
+                    GroupAccumulator::new(key, resolved_metrics.len())
+                });
 
                 let doc_in_chunk = row % DOCS_PER_CHUNK;
                 acc.add_row_from_chunks(
@@ -937,9 +961,9 @@ impl<'a> StarTreeQuerier<'a> {
 
     /// Build output `RecordBatch` from accumulated groups.
     #[allow(clippy::cast_sign_loss)]
-    fn build_output_from_accumulators(
+    fn build_output_from_accumulators<K>(
         &self,
-        groups: &Groups,
+        groups: &HashMap<K, GroupAccumulator>,
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
     ) -> Result<RecordBatch> {
@@ -947,8 +971,8 @@ impl<'a> StarTreeQuerier<'a> {
             return self.build_single_row_output(&[], resolved_group_by, resolved_metrics);
         }
 
-        let mut sorted_groups: Vec<(&Vec<i32>, &GroupAccumulator)> = groups.iter().collect();
-        sorted_groups.sort_by_key(|&(key, _)| key);
+        let mut sorted_groups: Vec<&GroupAccumulator> = groups.values().collect();
+        sorted_groups.sort_by(|a, b| a.dim_key.cmp(&b.dim_key));
 
         let mut fields: Vec<Field> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
@@ -962,7 +986,7 @@ impl<'a> StarTreeQuerier<'a> {
                 dict.data_type(),
                 dict.has_null(),
             ));
-            columns.push(dict.decode_array(sorted_groups.iter().map(|(key, _)| key[key_pos]))?);
+            columns.push(dict.decode_array(sorted_groups.iter().map(|acc| acc.dim_key[key_pos]))?);
         }
 
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
@@ -973,22 +997,22 @@ impl<'a> StarTreeQuerier<'a> {
                 DataType::Int64 => {
                     let values: Vec<Option<i64>> = sorted_groups
                         .iter()
-                        .map(|(_, acc)| acc.ints[m_idx])
+                        .map(|acc| acc.i64_values[m_idx])
                         .collect();
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
                     let values: Vec<Option<f64>> = sorted_groups
                         .iter()
-                        .map(|(_, acc)| acc.floats[m_idx])
+                        .map(|acc| acc.f64_values[m_idx])
                         .collect();
                     Arc::new(Float64Array::from(values))
                 }
                 DataType::Binary => {
                     let values: Vec<Vec<u8>> = sorted_groups
                         .iter()
-                        .map(|(_, acc)| {
-                            acc.sketches[m_idx].as_ref().map_or_else(
+                        .map(|acc| {
+                            acc.hll_values[m_idx].as_ref().map_or_else(
                                 || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
                                 HyperLogLog::serialize,
                             )
@@ -1102,38 +1126,51 @@ fn metric_field(name: String, metric: &ResolvedMetric) -> Field {
     Field::new(name, metric.data_type.clone(), nullable)
 }
 
-// ─── Inline accumulation ───────────────────────────────────────────────
+// ─── Group keys ─────────────────────────────────────────────────────────
 
-/// Accumulators keyed by each group's dictionary IDs, in split order.
-type Groups = HashMap<Vec<i32>, GroupAccumulator>;
-
-/// The accumulator of the group `key`, created on its first row.
-fn group_of<'a>(
-    groups: &'a mut Groups,
-    key: &[i32],
-    metrics: usize,
-) -> Result<&'a mut GroupAccumulator> {
-    // Looked up before it is inserted so that only a new group allocates.
-    if !groups.contains_key(key) {
-        groups.insert(key.to_vec(), GroupAccumulator::new(metrics));
-    }
-    groups
-        .get_mut(key)
-        .context("a group just inserted is missing")
+/// The map key of a group, made from its dictionary IDs. Two groups never have
+/// the same key.
+trait GroupKey: Eq + std::hash::Hash {
+    fn of(values: impl Iterator<Item = i32>) -> Self;
 }
 
+/// At most four IDs, 32 bits each.
+impl GroupKey for u128 {
+    #[inline]
+    fn of(values: impl Iterator<Item = i32>) -> Self {
+        let mut packed = 0;
+        let mut shift = 0;
+        for id in values {
+            packed |= Self::from(id.cast_unsigned()) << shift;
+            shift += 32;
+        }
+        packed
+    }
+}
+
+/// Any number of IDs.
+impl GroupKey for Box<[i32]> {
+    fn of(values: impl Iterator<Item = i32>) -> Self {
+        values.collect()
+    }
+}
+
+// ─── Inline accumulation ───────────────────────────────────────────────
+
 struct GroupAccumulator {
-    ints: Vec<Option<i64>>,
-    floats: Vec<Option<f64>>,
-    sketches: Vec<Option<HyperLogLog>>,
+    dim_key: Vec<i32>,
+    i64_values: Vec<Option<i64>>,
+    f64_values: Vec<Option<f64>>,
+    hll_values: Vec<Option<HyperLogLog>>,
 }
 
 impl GroupAccumulator {
-    fn new(num_metrics: usize) -> Self {
+    fn new(dim_key: Vec<i32>, num_metrics: usize) -> Self {
         Self {
-            ints: vec![None; num_metrics],
-            floats: vec![None; num_metrics],
-            sketches: vec![None; num_metrics],
+            dim_key,
+            i64_values: vec![None; num_metrics],
+            f64_values: vec![None; num_metrics],
+            hll_values: vec![None; num_metrics],
         }
     }
 
@@ -1151,11 +1188,11 @@ impl GroupAccumulator {
             match metric_tags[i] {
                 METRIC_TAG_INT64 => {
                     let v = FileMetricReader::read_i64_from_chunk(chunk, doc_in_chunk)?;
-                    fold(&mut self.ints[i], v, rm.function);
+                    fold(&mut self.i64_values[i], v, rm.function);
                 }
                 METRIC_TAG_FLOAT64 => {
                     let v = FileMetricReader::read_f64_from_chunk(chunk, doc_in_chunk)?;
-                    fold(&mut self.floats[i], v, rm.function);
+                    fold(&mut self.f64_values[i], v, rm.function);
                 }
                 METRIC_TAG_BINARY => {
                     let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
@@ -1169,7 +1206,7 @@ impl GroupAccumulator {
 
     /// Accumulate a binary (HLL sketch) value for metric slot `i`.
     fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
-        self.sketches[i]
+        self.hll_values[i]
             .get_or_insert_with(|| HyperLogLog::new(hll::DEFAULT_LOG2M))
             .merge_serialized(bytes)
             .context("failed to read an HLL sketch from the star-tree")
