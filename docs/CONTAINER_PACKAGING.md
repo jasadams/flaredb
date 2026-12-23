@@ -20,7 +20,12 @@ is that or smaller. On a larger one it prints `<jemalloc>: Unsupported system pa
 size` and the process does not start.
 
 - **arm64** is built for 64 KiB pages (`.cargo/config.toml`), so it runs on 4, 16
-  and 64 KiB kernels.
+  and 64 KiB kernels. The owner chose this on 2026-12-23 because it starts on
+  every arm64 kernel. Its measured cost on a 4 KiB kernel (1M rows, 8 concurrent
+  clients): about 270 MiB more resident memory when idle after heavy querying,
+  and 200 MiB more at peak, than a 4 KiB build, with no consistent speed
+  difference. Memory while loading was the same. The jemalloc figures in FLA-262
+  were measured with Debian's arm64 library, which is also a 64 KiB build.
 - **amd64** takes the build machine's page size, 4 KiB, which is the only page size
   x86-64 Linux uses.
 
