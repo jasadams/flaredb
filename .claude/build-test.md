@@ -172,6 +172,6 @@ affected behavioral tests after cleanup instead of relying on a lint pass alone.
 - Manual REPL testing: use the quit/restart pattern from docs/TESTING.md as sync barrier for background indexer
 
 ## Notes
-- Pure Rust policy: no C/C++ FFI (only approved exception: rdkafka)
+- Pure Rust policy: no C/C++ FFI (only approved exceptions: rdkafka, and jemalloc on Linux). Linux builds need a C compiler and `make` (and `cmake` for librdkafka)
 - unsafe code is forbidden at the compiler level
 - anyhow::Result for error handling, never Box<dyn Error> or .unwrap() in production paths

@@ -1537,7 +1537,8 @@ These are flagged, not resolved here.
    reduced free-but-resident memory by 13% (285 → 247 MB) and peak RSS growth by 4.5%
    (796 → 760 MB); fragmentation inside the arenas dominates. **The shipped image already
    sets `MALLOC_ARENA_MAX=2` (`Dockerfile`, the `ENV` after the `FROM scratch` stage), so the
-   `MALLOC_ARENA_MAX=2` column is the production-equivalent one.** In two runs of that
+   `MALLOC_ARENA_MAX=2` column is the production-equivalent one.** (True when measured;
+   FLA-262 has since removed the setting and the Linux binary uses jemalloc.) In two runs of that
    setting update-uniform took 113 and 183 us/row against 11.0 us with default arenas
    (CPU 114 and 186 us/row, so it is CPU time, not waiting), update-recent 18.0 and 19.2 against
    8.8 us, and insert was unchanged (4.4 and 4.6 against 4.5 us). The second run's memory:
