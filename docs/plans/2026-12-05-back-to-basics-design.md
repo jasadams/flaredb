@@ -1802,7 +1802,7 @@ These are flagged, not resolved here.
    in-flight block buffers are added from the measured totals; all of it from the shared
    pool. FLA-251 should not change journal, pinning, worker or allocator settings on the
    strength of this spike. Recorded measurements, not proposals: manual journal persist,
-   disabling pinning, one worker, a 2-arena cap (the image already sets it) and a
+   disabling pinning, one worker, a 2-arena cap (the image set it then; FLA-262 removed it) and a
    post-ingest compaction after bulk rebuild (2.1 s at 10M) each changed the numbers as
    tabled above. **Unexplained or not measured:** the retained-memtable cause measured at 1M but not re-measured at 10M; how the arena cap changes which cache
    shard the filter blocks land in (or the order of table ids), since the slowdown it
