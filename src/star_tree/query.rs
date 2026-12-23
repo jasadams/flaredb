@@ -686,8 +686,8 @@ impl<'a> StarTreeQuerier<'a> {
     }
 
     /// Process all collected items (pre-aggregated rows + leaf ranges) into
-    /// a final `RecordBatch`. Uses inline aggregation with packed integer
-    /// keys — no per-row heap allocation.
+    /// a final `RecordBatch`, aggregating inline. Up to four group columns make
+    /// a packed integer key with no allocation per row; more allocate the key.
     #[allow(clippy::cast_sign_loss)]
     fn aggregate_collected(
         &self,
