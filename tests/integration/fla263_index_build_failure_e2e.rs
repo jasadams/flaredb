@@ -196,27 +196,6 @@ fn block_table_dir(dir: &Path, table: &str) -> impl FnOnce() + use<> {
     }
 }
 
-async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
-    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
-    let mut rows = Vec::new();
-    for batch in &batches {
-        for row in 0..batch.num_rows() {
-            rows.push(
-                batch
-                    .columns()
-                    .iter()
-                    .map(|column| {
-                        datafusion::arrow::util::display::array_value_to_string(column, row)
-                            .unwrap()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-        }
-    }
-    rows
-}
-
 async fn path(ctx: &SessionContext, sql: &str) -> rust_olap::query_path::QueryPathInfo {
     let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await;
     extract_query_path(&plan.unwrap())
@@ -250,7 +229,7 @@ async fn a_load_whose_star_tree_fails_is_visible_at_once_and_indexed_later() {
     assert_eq!(node.sink.committed_data_files("t").await.unwrap().len(), 1);
     assert!(node.segments("t")[0].indexes.star_tree.is_none());
     let (ctx, _) = node.session(None);
-    assert_eq!(rows(&ctx, SUMS).await, ["a,4", "b,2"]);
+    assert_eq!(common::query_rows(&ctx, SUMS).await, ["a,4", "b,2"]);
     assert_eq!(path(&ctx, SUMS).await.indexed_segments, 0);
 
     // The cause stays: the indexer fails too, and waits without blocking
@@ -270,7 +249,7 @@ async fn a_load_whose_star_tree_fails_is_visible_at_once_and_indexed_later() {
 
     let (ctx, _) = node.session(None);
     assert_uses_index(&ctx, SUMS).await;
-    assert_eq!(rows(&ctx, SUMS).await, ["a,4", "b,6"]);
+    assert_eq!(common::query_rows(&ctx, SUMS).await, ["a,4", "b,6"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -292,8 +271,8 @@ async fn a_load_whose_inverted_and_range_indexes_fail_builds_both_later() {
     let count = "SELECT COUNT(*) FROM t WHERE name = 'a'";
     let filtered = "SELECT id FROM t WHERE seq > 1 ORDER BY id";
     let (ctx, _) = node.session(None);
-    assert_eq!(rows(&ctx, count).await, ["2"]);
-    assert_eq!(rows(&ctx, filtered).await, ["2", "3"]);
+    assert_eq!(common::query_rows(&ctx, count).await, ["2"]);
+    assert_eq!(common::query_rows(&ctx, filtered).await, ["2", "3"]);
 
     node.indexer.start();
     unblock();
@@ -303,8 +282,8 @@ async fn a_load_whose_inverted_and_range_indexes_fail_builds_both_later() {
     let range = Arc::new(RangeIndexCache::new(1 << 20));
     let (ctx, _) = node.session(Some(Arc::clone(&range)));
     assert_eq!(path(&ctx, count).await.path, QueryPath::InvertedCount);
-    assert_eq!(rows(&ctx, count).await, ["2"]);
-    assert_eq!(rows(&ctx, filtered).await, ["2", "3"]);
+    assert_eq!(common::query_rows(&ctx, count).await, ["2"]);
+    assert_eq!(common::query_rows(&ctx, filtered).await, ["2", "3"]);
     assert!(range.miss_count() > 0, "the rebuilt range index is read");
     node.indexer.shutdown().await;
 }
@@ -337,7 +316,7 @@ async fn an_index_that_builds_is_used_while_another_one_is_missing() {
         Arc::clone(&node.registries.bitmaps),
     );
     let filtered = "SELECT id FROM t WHERE name = 'a' ORDER BY id";
-    assert_eq!(rows(&ctx, filtered).await, ["1", "3"]);
+    assert_eq!(common::query_rows(&ctx, filtered).await, ["1", "3"]);
     assert!(inverted.miss_count() > 0, "the inverted index is read");
 }
 
@@ -409,8 +388,12 @@ async fn an_upsert_load_whose_index_fails_shows_each_key_once_as_a_restart_does(
     let expected = ["1,c,30", "2,y,7", "3,z,9"];
     let count = "SELECT COUNT(*) FROM t WHERE name = 'a'";
     let (ctx, _) = node.session(None);
-    assert_eq!(rows(&ctx, all).await, expected);
-    assert_eq!(rows(&ctx, count).await, ["0"], "the replaced row is gone");
+    assert_eq!(common::query_rows(&ctx, all).await, expected);
+    assert_eq!(
+        common::query_rows(&ctx, count).await,
+        ["0"],
+        "the replaced row is gone"
+    );
 
     // A restart before the index is built: rebuilt from Iceberg alone.
     unblock();
@@ -425,14 +408,14 @@ async fn an_upsert_load_whose_index_fails_shows_each_key_once_as_a_restart_does(
         Arc::clone(&node.sink),
         restarted.bitmaps,
     );
-    assert_eq!(rows(&after, all).await, expected);
+    assert_eq!(common::query_rows(&after, all).await, expected);
 
     node.indexer.start();
     node.wait_indexed("t", SidecarKind::Inverted).await;
     let (ctx, _) = node.session(None);
     assert_eq!(path(&ctx, count).await.path, QueryPath::InvertedCount);
-    assert_eq!(rows(&ctx, count).await, ["0"]);
-    assert_eq!(rows(&ctx, all).await, expected);
+    assert_eq!(common::query_rows(&ctx, count).await, ["0"]);
+    assert_eq!(common::query_rows(&ctx, all).await, expected);
     node.indexer.shutdown().await;
 }
 
@@ -575,4 +558,101 @@ async fn a_rebuild_from_a_local_file_builds_the_same_index_as_the_seal() {
         });
         assert_eq!(sealed, rebuilt, "{kind:?}");
     }
+}
+
+/// Iceberg stores a `Date64` as a date: the keys a `.load` publishes are the
+/// ones a read of its file gives, so two times on one day are one key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_load_decides_a_date64_key_as_a_restart_does() {
+    let node = Node::new().await;
+    let config = UpsertConfig {
+        primary_key_columns: vec!["day".to_owned()],
+        ..upsert()
+    };
+    node.registries
+        .pk_index
+        .create_table_index("t", &config)
+        .unwrap();
+    let schema = Schema::new(vec![
+        Field::new("day", DataType::Date64, true),
+        Field::new("name", DataType::Utf8, true),
+    ]);
+    node.sink
+        .create_table(
+            &node.catalog,
+            "t",
+            &schema,
+            TableSettings {
+                upsert: Some(config),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let csv = node.dir.parent().unwrap().join("t.csv");
+    std::fs::write(
+        &csv,
+        "day,name\n2024-01-01T10:00:00,a\n2024-01-01T12:00:00,b\n",
+    )
+    .unwrap();
+    load_file_reporting(
+        &node.catalog,
+        &node.dir,
+        &csv,
+        "t",
+        &node.sink,
+        &node.registries,
+    )
+    .await
+    .unwrap();
+
+    let names = "SELECT name FROM t";
+    let (ctx, _) = node.session(None);
+    assert_eq!(common::query_rows(&ctx, names).await, ["b"]);
+    let restarted =
+        common::recover_from_iceberg(&node.dir, &node.sink, &common::RecoveryCaches::new()).await;
+    let (after, _, _) = common::create_test_session_with_bitmaps(
+        &restarted.catalog,
+        &node.dir,
+        None,
+        None,
+        None,
+        Arc::clone(&node.sink),
+        restarted.bitmaps,
+    );
+    assert_eq!(common::query_rows(&after, names).await, ["b"]);
+}
+
+/// The cause that kept a segment's directory from being made can outlast a
+/// restart: the committed rows are still served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_serves_a_segment_that_has_no_directory() {
+    let node = Node::new().await;
+    node.create(
+        "t",
+        TableSettings {
+            inverted_columns: Some(vec!["name".to_owned()]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let unblock = block_table_dir(&node.dir, "t");
+    node.load("t", "1,a,1\n2,b,2\n").await.unwrap();
+
+    let restarted =
+        common::recover_from_iceberg(&node.dir, &node.sink, &common::RecoveryCaches::new()).await;
+    let (after, _, _) = common::create_test_session_with_bitmaps(
+        &restarted.catalog,
+        &node.dir,
+        None,
+        None,
+        None,
+        Arc::clone(&node.sink),
+        restarted.bitmaps,
+    );
+    assert_eq!(
+        common::query_rows(&after, "SELECT id FROM t ORDER BY id").await,
+        ["1", "2"]
+    );
+    unblock();
 }

@@ -1565,24 +1565,6 @@ async fn a_seal_builds_the_range_index_the_table_configures() {
 // FLA-263: a seal whose index cannot be built still publishes its rows
 // ---------------------------------------------------------------------------
 
-async fn query(ctx: &SessionContext, sql: &str) -> Vec<String> {
-    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
-    let mut rows = Vec::new();
-    for batch in &batches {
-        for row in 0..batch.num_rows() {
-            let columns: Vec<String> = batch
-                .columns()
-                .iter()
-                .map(|column| {
-                    datafusion::arrow::util::display::array_value_to_string(column, row).unwrap()
-                })
-                .collect();
-            rows.push(columns.join(","));
-        }
-    }
-    rows
-}
-
 /// A session over the table's sealed segments, as queries see it once nothing
 /// is buffered.
 fn sealed_session(warehouse: &Warehouse, source: &Source) -> SessionContext {
@@ -1684,7 +1666,10 @@ async fn seal_twice_with_blocked_indexes(
             Some(i64::try_from(sent).unwrap() - 1)
         );
         let sql = "SELECT city, population FROM t ORDER BY city";
-        assert_eq!(query(&live_session(&source), sql).await, expected);
+        assert_eq!(
+            common::query_rows(&live_session(&source), sql).await,
+            expected
+        );
     }
     for segment in warehouse
         .catalog
@@ -1753,7 +1738,7 @@ async fn a_seal_whose_indexes_fail_publishes_its_rows_and_ingestion_carries_on()
     assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
     assert_eq!(info.scan_segments, 0, "{info:?}");
     assert_eq!(info.indexed_segments, 2, "{info:?}");
-    assert_eq!(query(&ctx, sums).await, ["a,4", "b,2"]);
+    assert_eq!(common::query_rows(&ctx, sums).await, ["a,4", "b,2"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1787,9 +1772,9 @@ async fn an_upsert_seal_whose_indexes_fail_shows_each_key_once_with_its_latest_r
             .unwrap(),
     );
     assert_eq!(info.path, QueryPath::InvertedCount, "{info:?}");
-    assert_eq!(query(&ctx, count).await, ["1"]);
+    assert_eq!(common::query_rows(&ctx, count).await, ["1"]);
     let all = "SELECT city, population FROM upserted ORDER BY city";
-    assert_eq!(query(&ctx, all).await, ["a,3", "b,4", "c,5"]);
+    assert_eq!(common::query_rows(&ctx, all).await, ["a,3", "b,4", "c,5"]);
 }
 
 // ---------------------------------------------------------------------------

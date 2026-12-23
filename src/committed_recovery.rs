@@ -311,13 +311,11 @@ fn install_committed_state(
     files: &[CommittedDataFile],
     upsert: Option<RebuiltUpsertState>,
 ) -> Result<()> {
-    // Directories are prepared before the lock: no index build touches the
-    // directory of a segment the catalog does not hold, or creates one.
+    // Before the lock: no index build touches the directory of a segment the
+    // catalog does not hold. A committed segment may have none (its seal could
+    // not create it); the build of its first index does.
     let table_dir = data_dir.join("tables").join(table);
     remove_uncommitted_segment_dirs(&table_dir, files)?;
-    for file in files {
-        std::fs::create_dir_all(table_dir.join(&file.segment_id))?;
-    }
     let mut catalog = catalog
         .write()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;

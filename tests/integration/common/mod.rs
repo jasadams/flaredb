@@ -3543,3 +3543,22 @@ pub fn build_resources() -> rust_olap::iceberg_startree::build::BuildResources {
         memory_pool: Arc::clone(unbounded_pool()),
     }
 }
+
+/// The rows `sql` returns, each as its values joined by commas.
+pub async fn query_rows(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Vec<String> {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let columns: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    datafusion::arrow::util::display::array_value_to_string(column, row).unwrap()
+                })
+                .collect();
+            rows.push(columns.join(","));
+        }
+    }
+    rows
+}

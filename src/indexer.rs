@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -34,7 +34,7 @@ pub struct IndexJob {
 ///
 /// Each variant carries the data needed to execute that specific action,
 /// keeping the `IndexJob` struct clean and avoiding optional fields.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum IndexAction {
     /// Build or rebuild a star-tree index.
     StarTree {
@@ -230,9 +230,43 @@ impl IndexQueue {
         self.push(jobs.into_iter().map(QueuedJob::new).collect());
     }
 
-    fn push(&self, jobs: Vec<QueuedJob>) {
-        self.total.fetch_add(jobs.len(), Ordering::Relaxed);
-        self.jobs().extend(jobs);
+    /// Queue `incoming`, leaving out a job that is already queued: a seal and
+    /// the startup recovery can both find the same index missing.
+    fn push(&self, incoming: Vec<QueuedJob>) {
+        let mut jobs = self.jobs();
+        let fresh: Vec<QueuedJob> = {
+            let mut held: HashMap<(&str, &str), Vec<&IndexAction>> = HashMap::new();
+            for queued in jobs.iter() {
+                held.entry((&queued.job.table_name, &queued.job.segment_id))
+                    .or_default()
+                    .push(&queued.job.action);
+            }
+            incoming
+                .into_iter()
+                .filter(|new| {
+                    let segment = (new.job.table_name.as_str(), new.job.segment_id.as_str());
+                    !held
+                        .get(&segment)
+                        .is_some_and(|actions| actions.contains(&&new.job.action))
+                })
+                .collect()
+        };
+        self.total.fetch_add(fresh.len(), Ordering::Relaxed);
+        jobs.extend(fresh);
+    }
+
+    /// Put a failed job back, unless the same job was queued while it ran.
+    fn requeue(&self, failed: QueuedJob) {
+        let mut jobs = self.jobs();
+        if jobs.iter().any(|queued| {
+            queued.job.table_name == failed.job.table_name
+                && queued.job.segment_id == failed.job.segment_id
+                && queued.job.action == failed.job.action
+        }) {
+            self.total.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            jobs.push_back(failed);
+        }
     }
 
     /// Queue the indexes a just-published segment is missing after `failures`,
@@ -291,11 +325,14 @@ impl IndexQueue {
         Ok(())
     }
 
-    /// Take the first job that is due.
-    fn pop_due(&self) -> Option<QueuedJob> {
+    /// Take the first job that is due. While `draining` for a shutdown, a job
+    /// that has failed stays: retrying could keep the drain from ever ending.
+    fn pop_due(&self, draining: bool) -> Option<QueuedJob> {
         let mut jobs = self.jobs();
         let now = Instant::now();
-        let position = jobs.iter().position(|queued| queued.not_before <= now)?;
+        let position = jobs
+            .iter()
+            .position(|queued| queued.not_before <= now && !(draining && queued.failures > 0))?;
         jobs.remove(position)
     }
 
@@ -334,16 +371,33 @@ impl IndexQueue {
         error.map(|error| (count, error))
     }
 
-    /// Remove queued jobs that `remove` selects, adjusting the total so the
-    /// status stays consistent.
-    fn cancel(&self, remove: impl Fn(&IndexJob) -> bool) {
-        let removed = {
-            let mut jobs = self.jobs();
-            let before = jobs.len();
-            jobs.retain(|queued| !remove(&queued.job));
-            before - jobs.len()
+    /// Remove queued jobs that no longer apply to `catalog`, adjusting the
+    /// total so the status stays consistent.
+    fn retain_current(&self, catalog: &RwLock<Catalog>) {
+        let mut jobs = self.jobs();
+        let Ok(cat) = catalog.read() else {
+            return;
         };
-        self.total.fetch_sub(removed, Ordering::Relaxed);
+        // Each table's segment ids, collected once however many jobs it has.
+        let mut live: HashMap<String, HashSet<&str>> = HashMap::new();
+        let before = jobs.len();
+        jobs.retain(|queued| {
+            let job = &queued.job;
+            cat.get_table(&job.table_name).is_some_and(|table| {
+                action_matches(table, &job.action)
+                    && live
+                        .entry(job.table_name.clone())
+                        .or_insert_with(|| {
+                            table
+                                .segments()
+                                .iter()
+                                .map(|segment| segment.id.as_str())
+                                .collect()
+                        })
+                        .contains(job.segment_id.as_str())
+            })
+        });
+        self.total.fetch_sub(before - jobs.len(), Ordering::Relaxed);
     }
 }
 
@@ -449,8 +503,7 @@ impl BackgroundIndexer {
     ///
     /// The loop takes the first due job, processes one at a time, and sleeps
     /// briefly when none is due. It exits when the shutdown flag is set and no
-    /// job is due: jobs still waiting to be retried are discarded, and the next
-    /// start queues their segments again.
+    /// job that has not failed is due (see [`Self::shutdown`]).
     pub fn start(&mut self) {
         if self.handle.is_some() {
             return;
@@ -469,7 +522,7 @@ impl BackgroundIndexer {
 
         let handle = tokio::spawn(async move {
             loop {
-                let Some(mut queued) = queue.pop_due() else {
+                let Some(mut queued) = queue.pop_due(shutdown.load(Ordering::SeqCst)) else {
                     // No job is due — check if we should shut down.
                     if shutdown.load(Ordering::SeqCst) {
                         break;
@@ -503,7 +556,7 @@ impl BackgroundIndexer {
                     Err(error) if job_is_current(&catalog, &queued.job) => {
                         queued.failed(format!("{error:#}"));
                         log_failed_job(&queued);
-                        queue.jobs().push_back(queued);
+                        queue.requeue(queued);
                     }
                     Err(error) => {
                         tracing::info!(
@@ -522,8 +575,9 @@ impl BackgroundIndexer {
 
     /// Signal the background loop to stop and wait for it to finish.
     ///
-    /// The loop will drain remaining queued jobs before exiting, so all
-    /// pending work completes before this method returns.
+    /// The loop runs the queued jobs that have not failed before it exits. A
+    /// job that has failed is discarded; the next start queues its segment
+    /// again.
     pub async fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
 
@@ -570,7 +624,7 @@ impl BackgroundIndexer {
     /// fell due. Call after anything that drops a table or changes its
     /// configuration.
     pub fn cancel_stale_jobs(&self) {
-        self.queue.cancel(|job| !job_is_current(&self.catalog, job));
+        self.queue.retain_current(&self.catalog);
     }
 }
 
@@ -1260,6 +1314,37 @@ mod tests {
         let status = indexer.status();
         assert_eq!((status.pending, status.total), (1, 1));
         assert_eq!(indexer.pending_for_table("events"), 1);
+    }
+
+    // -- queue --
+
+    #[test]
+    fn a_job_is_queued_once() {
+        let tmp = tempfile::TempDir::new().expect("should create temp dir");
+        let indexer = create_test_indexer(tmp.path());
+        let job = test_job("events", "seg1", star_tree_build_action());
+
+        indexer.submit(vec![job.clone()]);
+        indexer.submit(vec![
+            job,
+            test_job("events", "seg1", IndexAction::DeleteStarTree),
+        ]);
+
+        let status = indexer.status();
+        assert_eq!((status.pending, status.total), (2, 2));
+    }
+
+    #[test]
+    fn a_shutdown_drain_leaves_a_failed_job() {
+        let queue = IndexQueue::default();
+        queue.submit(vec![test_job("events", "seg1", star_tree_build_action())]);
+        let mut failed = queue.pop_due(false).expect("a new job is due");
+        failed.failed("disk full".to_owned());
+        failed.not_before = Instant::now();
+        queue.requeue(failed);
+
+        assert!(queue.pop_due(true).is_none());
+        assert!(queue.pop_due(false).is_some());
     }
 
     // -- shutdown tests --

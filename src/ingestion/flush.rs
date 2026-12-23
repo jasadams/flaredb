@@ -240,8 +240,8 @@ pub async fn seal_segment(
     }))
 }
 
-/// One primary-key hash per row, over the key columns in the table schema's
-/// types (what reading the committed file back gives), one batch at a time.
+/// One primary-key hash per row, over the key columns as reading the committed
+/// file back gives them, one batch at a time.
 fn row_key_hashes(
     batches: &[RecordBatch],
     schema: &SchemaRef,
@@ -259,8 +259,16 @@ fn row_key_hashes(
             columns.push(datafusion::arrow::compute::cast(column, field.data_type())?);
             fields.push(field.clone());
         }
-        let keys = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .context("primary key columns")?;
+        let declared = Arc::new(Schema::new(fields));
+        let keys =
+            RecordBatch::try_new(Arc::clone(&declared), columns).context("primary key columns")?;
+        // Through the type the data file stores and back, so a key is hashed as
+        // a read of the file returns it (a `Date64` loses its time of day).
+        let stored = Arc::new(crate::iceberg_schema::normalize_scalar_types_for_iceberg(
+            &declared,
+        ));
+        let keys = crate::iceberg_schema::cast_batch_to_schema(&keys, &stored)?;
+        let keys = crate::iceberg_schema::cast_batch_to_schema(&keys, &declared)?;
         for row in 0..keys.num_rows() {
             hashes.push(crate::upsert::manager::hash_primary_key(
                 key_columns,
