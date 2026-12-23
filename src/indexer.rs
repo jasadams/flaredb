@@ -132,7 +132,8 @@ pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<I
 /// The inverted-index builds the table's segments are missing.
 #[must_use]
 pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    let Some(ref columns) = table.inverted_columns else {
+    // An empty column list asks for no index, as at seal.
+    let Some(columns) = table.inverted_columns.as_ref().filter(|c| !c.is_empty()) else {
         return Vec::new();
     };
     let config_hash = crate::catalog::compute_inverted_index_hash(columns);
@@ -160,7 +161,8 @@ pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> 
 /// The range-index builds the table's segments are missing.
 #[must_use]
 pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    let Some(ref columns) = table.range_columns else {
+    // An empty column list asks for no index, as at seal.
+    let Some(columns) = table.range_columns.as_ref().filter(|c| !c.is_empty()) else {
         return Vec::new();
     };
     let config_hash = crate::catalog::compute_range_index_hash(columns);
@@ -1459,6 +1461,24 @@ mod tests {
             let queue = submitted(&failures);
             assert_eq!(queue.pop_due(false).expect("due at once").failures, 0);
         }
+    }
+
+    #[test]
+    fn an_empty_column_list_queues_no_build() {
+        let (temp, catalog, _directory, _job) = staged_inverted_fixture();
+        catalog
+            .write()
+            .expect("catalog")
+            .apply_config("cities", |s| {
+                s.inverted_columns = Some(Vec::new());
+                s.range_columns = Some(Vec::new());
+            })
+            .expect("configure empty lists");
+        let queue = IndexQueue::default();
+        queue
+            .submit_unbuilt(&catalog, temp.path(), "cities", "seg1", &[])
+            .expect("queue");
+        assert_eq!(queue.pending_for_table("cities"), 0);
     }
 
     // -- shutdown tests --
