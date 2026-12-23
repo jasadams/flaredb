@@ -27,6 +27,7 @@ use datafusion::execution::memory_pool::MemoryPool;
 use crate::catalog::SegmentMetadata;
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
 use crate::index_staging::INDEX_BUILD_DIR;
+use crate::index_state::UnindexableData;
 use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind};
 use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
@@ -119,6 +120,9 @@ pub struct SealedSegment {
 pub struct IndexFailure {
     pub kind: SidecarKind,
     pub cause: String,
+    /// The data itself cannot be indexed ([`UnindexableData`]), so the build is
+    /// not tried again.
+    pub unindexable: bool,
 }
 
 /// The id of the segment a streaming seal makes from `table`'s `partition`, up to
@@ -314,6 +318,7 @@ async fn write_sidecars(
             .map(|&kind| IndexFailure {
                 kind,
                 cause: cause.clone(),
+                unindexable: false,
             })
             .collect();
         (SegmentIndexes::default(), failures)
@@ -379,6 +384,7 @@ async fn write_sidecars(
                     failures.push(IndexFailure {
                         kind,
                         cause: cause.clone(),
+                        unindexable: false,
                     });
                 }
             }
@@ -449,6 +455,7 @@ async fn build_sidecars(
                 failures.push(IndexFailure {
                     kind,
                     cause: format!("{error:#}"),
+                    unindexable: error.is::<UnindexableData>(),
                 });
             }
         };

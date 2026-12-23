@@ -19,6 +19,7 @@ use super::dictionary::{DimensionDictionary, encode_dimension_ids};
 use super::fold::fold;
 use super::records::{MetricKind, MetricValue, RecordLayout};
 use crate::hll::{self, HyperLogLog};
+use crate::index_state::UnindexableData;
 
 /// Result of the sort-and-aggregate phase of star-tree construction.
 ///
@@ -220,10 +221,10 @@ fn extract_i64(array: &dyn Array, idx: usize) -> Result<i64> {
                 .expect("UInt64Array")
                 .value(idx);
             i64::try_from(v).map_err(|_| {
-                anyhow::anyhow!(
+                anyhow::Error::new(UnindexableData(format!(
                     "UInt64 value {v} exceeds i64::MAX — a star-tree stores integer metrics as \
                      Int64, so this column cannot be indexed"
-                )
+                )))
             })?
         }
         other => bail!("extract_i64 called on unsupported type: {other}"),
@@ -402,7 +403,7 @@ impl<'a> SortedSegment<'a> {
                                 || "*".to_owned(),
                                 |column| self.batches[batch].schema().field(column).name().clone(),
                             );
-                            anyhow::anyhow!("star-tree metric column '{column}': {error}")
+                            error.context(format!("star-tree metric column '{column}'"))
                         })?;
                 }
                 match accumulator {

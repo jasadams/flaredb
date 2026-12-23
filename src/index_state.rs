@@ -245,6 +245,19 @@ pub fn recorded_sidecar(
         .map(|file| segment_dir.join(file))
 }
 
+/// An index build that failed because of the values in the data. The data file
+/// never changes, so building it again would fail the same way.
+#[derive(Debug)]
+pub struct UnindexableData(pub String);
+
+impl std::fmt::Display for UnindexableData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnindexableData {}
+
 /// The next unused generation for `kind` in `segment_dir`.
 ///
 /// The recorded high-water mark, the kind's current generation and any file left

@@ -4477,12 +4477,16 @@ async fn fla264_grouped_aggregates_on_an_upsert_table_succeed() {
 async fn fla264_a_subquery_that_computes_or_renames_a_column_is_not_served_by_the_index() {
     let (indexed, _a) = fla264_harness(Fla264Index::All, &[]).await;
     let (scan, _b) = fla264_harness(Fla264Index::None, &[]).await;
-    // Rows with distinct keys, so the upsert table holds what the plain one does.
+    // The second load replaces the row with `d = 1`; the plain table holds only
+    // the winners.
     let rows: &[Fla264Row] = &FLA264_FIRST[..3];
+    let replacement: &[Fla264Row] = &FLA264_SECOND[1..2];
+    let winners = [rows[0], replacement[0], rows[2]];
     let source = tempfile::TempDir::new().unwrap();
     let upsert = OptimizationTestHarness::builder()
         .table("t", "")
         .source_file(fla264_parquet(source.path(), rows))
+        .extra_segment(&fla264_csv(replacement))
         .upsert(rust_olap::upsert::UpsertConfig {
             mode: rust_olap::upsert::UpsertMode::Full,
             primary_key_columns: vec!["d".to_owned()],
@@ -4494,7 +4498,7 @@ async fn fla264_a_subquery_that_computes_or_renames_a_column_is_not_served_by_th
     let plain_source = tempfile::TempDir::new().unwrap();
     let plain = OptimizationTestHarness::builder()
         .table("t", "")
-        .source_file(fla264_parquet(plain_source.path(), rows))
+        .source_file(fla264_parquet(plain_source.path(), &winners))
         .build()
         .await;
 

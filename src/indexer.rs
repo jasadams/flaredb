@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
+use crate::index_state::UnindexableData;
 use crate::index_state::{IndexState, SidecarKind};
 use crate::ingestion::flush::IndexFailure;
 use crate::inverted_index;
@@ -224,6 +225,10 @@ struct QueuedJob {
     failures: u32,
     not_before: Instant,
     last_error: Option<String>,
+    failed_at: Option<Instant>,
+    /// Never due again: the data cannot be indexed. The job stays queued so the
+    /// table's status can say why, until its table or configuration goes.
+    unindexable: bool,
 }
 
 impl QueuedJob {
@@ -233,13 +238,18 @@ impl QueuedJob {
             failures: 0,
             not_before: Instant::now(),
             last_error: None,
+            failed_at: None,
+            unindexable: false,
         }
     }
 
     /// Count one failed attempt and set when the next one is due.
-    fn failed(&mut self, error: String) {
+    fn failed(&mut self, error: String, unindexable: bool) {
+        let now = Instant::now();
         self.failures = self.failures.saturating_add(1);
-        self.not_before = Instant::now() + retry_delay(self.failures);
+        self.not_before = now + retry_delay(self.failures);
+        self.failed_at = Some(now);
+        self.unindexable = unindexable;
         self.last_error = Some(error);
     }
 }
@@ -326,7 +336,7 @@ impl IndexQueue {
                 let kind = sidecar_kind(&job.action);
                 let mut queued = QueuedJob::new(job);
                 if let Some(failure) = failures.iter().find(|failure| failure.kind == kind) {
-                    queued.failed(failure.cause.clone());
+                    queued.failed(failure.cause.clone(), failure.unindexable);
                 }
                 queued
             })
@@ -356,9 +366,9 @@ impl IndexQueue {
     fn pop_due(&self, draining: bool) -> Option<QueuedJob> {
         let mut jobs = self.jobs();
         let now = Instant::now();
-        let position = jobs
-            .iter()
-            .position(|queued| queued.not_before <= now && !(draining && queued.failures > 0))?;
+        let position = jobs.iter().position(|queued| {
+            !queued.unindexable && queued.not_before <= now && !(draining && queued.failures > 0)
+        })?;
         jobs.remove(position)
     }
 
@@ -375,21 +385,29 @@ impl IndexQueue {
     /// the one that failed most recently.
     #[must_use]
     pub fn waiting_for_table(&self, table_name: &str) -> Option<(usize, String)> {
+        self.failed_for_table(table_name, false)
+    }
+
+    /// The table's jobs that are not tried again because the data cannot be
+    /// indexed, and the error of the one that failed most recently.
+    #[must_use]
+    pub fn unindexable_for_table(&self, table_name: &str) -> Option<(usize, String)> {
+        self.failed_for_table(table_name, true)
+    }
+
+    fn failed_for_table(&self, table_name: &str, unindexable: bool) -> Option<(usize, String)> {
         let jobs = self.jobs();
         let mut count = 0;
         let mut latest: Option<(Option<Instant>, &str)> = None;
-        for queued in jobs
-            .iter()
-            .filter(|queued| queued.job.table_name == table_name)
-        {
+        for queued in jobs.iter().filter(|queued| {
+            queued.job.table_name == table_name && queued.unindexable == unindexable
+        }) {
             let Some(error) = queued.last_error.as_deref() else {
                 continue;
             };
             count += 1;
-            // The last failure was one retry delay before the job falls due.
-            let failed_at = queued.not_before.checked_sub(retry_delay(queued.failures));
-            if latest.is_none_or(|(at, _)| failed_at >= at) {
-                latest = Some((failed_at, error));
+            if latest.is_none_or(|(at, _)| queued.failed_at >= at) {
+                latest = Some((queued.failed_at, error));
             }
         }
         let error = latest.map(|(_, error)| error.to_owned());
@@ -447,7 +465,8 @@ pub struct IndexerStatus {
 /// Jobs are submitted via [`submit`] and processed one at a time, the first due
 /// job first, by a single background loop. A job that fails is queued again with
 /// a growing delay ([`retry_delay`]) for as long as its table, segment and
-/// configuration are there; it holds nothing while it waits, and other jobs run
+/// configuration are there (one whose data cannot be indexed is kept but not
+/// run again, [`UnindexableData`]); it holds nothing while it waits, and other jobs run
 /// meanwhile. The loop is started lazily on the first call
 /// to [`start`] and runs until [`shutdown`] is called.
 #[derive(Debug)]
@@ -580,7 +599,8 @@ impl BackgroundIndexer {
                         completed.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(error) if job_is_current(&catalog, &queued.job) => {
-                        queued.failed(format!("{error:#}"));
+                        let unindexable = error.is::<UnindexableData>();
+                        queued.failed(format!("{error:#}"), unindexable);
                         log_failed_job(&queued);
                         queue.requeue(queued);
                     }
@@ -677,7 +697,13 @@ fn log_failed_job(queued: &QueuedJob) {
         ..
     } = &queued.job;
     let error = queued.last_error.as_deref().unwrap_or_default();
-    if queued.failures == 1 {
+    if queued.unindexable {
+        tracing::error!(
+            table = table_name,
+            segment = segment_id,
+            "index job failed and will not be retried: {error}"
+        );
+    } else if queued.failures == 1 {
         tracing::error!(
             table = table_name,
             segment = segment_id,
@@ -1365,12 +1391,30 @@ mod tests {
         let queue = IndexQueue::default();
         queue.submit(vec![test_job("events", "seg1", star_tree_build_action())]);
         let mut failed = queue.pop_due(false).expect("a new job is due");
-        failed.failed("disk full".to_owned());
+        failed.failed("disk full".to_owned(), false);
         failed.not_before = Instant::now();
         queue.requeue(failed);
 
         assert!(queue.pop_due(true).is_none());
         assert!(queue.pop_due(false).is_some());
+    }
+
+    #[test]
+    fn a_job_whose_data_cannot_be_indexed_is_kept_and_never_due() {
+        let queue = IndexQueue::default();
+        queue.submit(vec![test_job("events", "seg1", star_tree_build_action())]);
+        let mut failed = queue.pop_due(false).expect("a new job is due");
+        failed.failed("value too large".to_owned(), true);
+        failed.not_before = Instant::now();
+        queue.requeue(failed);
+
+        assert!(queue.pop_due(false).is_none());
+        assert_eq!(queue.pending_for_table("events"), 1);
+        assert!(queue.waiting_for_table("events").is_none());
+        assert_eq!(
+            queue.unindexable_for_table("events"),
+            Some((1, "value too large".to_owned()))
+        );
     }
 
     // -- shutdown tests --
