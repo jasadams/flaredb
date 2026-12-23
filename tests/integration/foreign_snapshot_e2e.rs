@@ -612,13 +612,19 @@ async fn upload_foreign_artifact(
     config: &StarTreeConfig,
     batches: &[RecordBatch],
 ) -> Arc<str> {
-    let index = StarTreeBuilder::build(batches, config).expect("build artifact index");
     let tmp = tempfile::Builder::new()
         .prefix("foreign-ready-")
         .suffix(".idx")
         .tempfile()
         .expect("temp artifact");
-    index.write_to(tmp.path()).expect("serialize artifact");
+    StarTreeBuilder::build_to(
+        batches,
+        config,
+        tmp.path(),
+        &std::env::temp_dir(),
+        &rust_olap::star_tree::memory::BuildMemory::unbounded(),
+    )
+    .expect("build artifact index");
     let bytes = std::fs::read(tmp.path()).expect("read artifact");
     rust_olap::object_storage::put_object_bytes(s3, key, bytes)
         .await

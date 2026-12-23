@@ -1,0 +1,8 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT country, SUM(duration_ms) FROM t GROUP BY country ORDER BY country"
+expression: text
+---
+SortExec: expr=[country@0 ASC NULLS LAST], preserve_partitioning=[false]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[country], aggregates=1

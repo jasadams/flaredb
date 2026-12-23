@@ -17,6 +17,16 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::parquet::arrow::ArrowWriter;
 
+/// A shared pool with no limit, for sealing outside a server.
+#[must_use]
+pub fn unbounded_pool() -> &'static Arc<dyn datafusion::execution::memory_pool::MemoryPool> {
+    static POOL: std::sync::LazyLock<Arc<dyn datafusion::execution::memory_pool::MemoryPool>> =
+        std::sync::LazyLock::new(|| {
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+        });
+    &POOL
+}
+
 /// Write a minimal valid Parquet file at the given path.
 ///
 /// Creates parent directories if they don't exist. The file contains a
@@ -215,6 +225,7 @@ pub async fn seal_with(
             watermark: &watermark,
             native_uuid: None,
             write_config: spec.write_config,
+            memory_pool: unbounded_pool(),
         },
     )
     .await
@@ -276,6 +287,7 @@ pub async fn seal_test_segment(
             indexes,
             native_uuid: None,
             write_config,
+            memory_pool: unbounded_pool(),
         },
     )
     .await
@@ -362,6 +374,9 @@ pub fn sealed_parquet_segment_with(
     use crate::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
+    let star_tree_hash = star_tree_config
+        .as_ref()
+        .map(crate::star_tree::StarTreeConfig::config_hash);
     crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
         segment_dir,
         schema,
@@ -379,6 +394,7 @@ pub fn sealed_parquet_segment_with(
         Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
         "",
         metadata.indexes.clone(),
+        star_tree_hash.as_deref(),
     )
 }
 

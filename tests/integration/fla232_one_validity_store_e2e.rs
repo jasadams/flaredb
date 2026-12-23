@@ -328,6 +328,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
             pk_index: Arc::clone(&server.pk),
             bitmaps: Arc::clone(&server.bitmaps),
             providers,
+            memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
         },
     )
     .await

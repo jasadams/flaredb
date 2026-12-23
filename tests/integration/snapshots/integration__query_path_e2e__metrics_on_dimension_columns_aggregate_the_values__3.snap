@@ -1,0 +1,8 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT level, COUNT(tag), DISTINCTCOUNTHLL(tag) FROM t GROUP BY level ORDER BY level"
+expression: text
+---
+SortExec: expr=[level@0 ASC NULLS LAST], preserve_partitioning=[false]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[level], aggregates=2

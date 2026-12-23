@@ -233,6 +233,18 @@ pub async fn put_object_bytes(
     Ok(())
 }
 
+/// Upload a local file to the given key without holding it in memory.
+pub async fn put_object_file(
+    config: &ObjectStorageConfig,
+    key: &str,
+    path: &std::path::Path,
+) -> Result<()> {
+    let store = build_object_store(config)?;
+    crate::iceberg_object_store::upload_file(store, ObjPath::from(key), path)
+        .await
+        .with_context(|| format!("failed to upload to S3 key '{key}'"))
+}
+
 /// Download an object's full byte contents from storage at the given key.
 ///
 /// Used by the foreign-Iceberg star-tree source to fetch a built index artifact

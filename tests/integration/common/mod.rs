@@ -856,6 +856,7 @@ pub async fn seal_test_segment(
             indexes,
             native_uuid: None,
             write_config,
+            memory_pool: unbounded_pool(),
         },
     )
     .await
@@ -930,6 +931,8 @@ pub async fn build_star_tree_for_sealed_segment(
         config,
         transforms,
         &filename,
+        segment_dir,
+        &rust_olap::star_tree::memory::BuildMemory::unbounded(),
     )
     .expect("star-tree build should succeed");
     // Record the generation exactly as the background indexer does, so catalog
@@ -1488,6 +1491,7 @@ pub async fn seal_with(
             watermark: &watermark,
             native_uuid: None,
             write_config: spec.write_config,
+            memory_pool: unbounded_pool(),
         },
     )
     .await
@@ -1560,6 +1564,7 @@ pub fn sealed_segment(
     use rust_olap::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
+    let star_tree_hash = star_tree_config.as_ref().map(StarTreeConfig::config_hash);
     Arc::new(
         rust_olap::parquet_segment::ParquetSegment::with_index_cache_and_location(
             data_dir.join("tables").join(table).join(&meta.id),
@@ -1578,6 +1583,7 @@ pub fn sealed_segment(
             Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
             table,
             meta.indexes.clone(),
+            star_tree_hash.as_deref(),
         ),
     )
 }
@@ -2576,11 +2582,8 @@ pub async fn fla189_harness(hot: &str, partial: bool) -> OptimizationTestHarness
 }
 
 // ---------------------------------------------------------------------------
-// Shared test data: FLA-191 clickstream-shaped fixture (legacy star-tree tests)
+// Shared test data: FLA-191 clickstream-shaped fixture (COUNT(column) NULL handling)
 // ---------------------------------------------------------------------------
-
-pub const FLA191_SEALED: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,,a\n";
-pub const FLA191_HOT: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,20,a\nUS,mobile,Chrome,/b,,b\n";
 
 /// Second segment for the multi-segment inverted-index test.
 pub const INVERTED_CSV2: &str = "\
@@ -2602,91 +2605,6 @@ pub fn fla191_fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/fla191")
         .join(name)
-}
-
-/// Install the genuine legacy star-tree index (the FLA-191 fixture whose
-/// precomputed COUNT(column) state is wrong) on segment 0 of table `t`,
-/// exactly like
-/// `fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed`:
-/// native COUNT over a legacy index must scan, other metrics stay
-/// accelerated. Shared with the plan baseline (FLA-194 round-2 finding 4).
-pub fn install_legacy_star_tree_index(h: &OptimizationTestHarness) {
-    let segment = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0].clone();
-    let state = segment
-        .indexes
-        .star_tree
-        .as_ref()
-        .expect("the harness built and recorded a star-tree");
-    let path = h
-        .tmp_dir
-        .path()
-        .join("data/tables/t")
-        .join(&segment.id)
-        .join(&state.files[0]);
-    std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
-}
-
-/// Install the mixed legacy pair on table `t`: segment 0's legacy index
-/// proves `duration_ms` non-NULL and segment 1's does not; neither may bless
-/// the other
-/// (`fla191_mixed_legacy_files_do_not_share_nonnull_proof`).
-pub fn install_mixed_legacy_indexes(h: &OptimizationTestHarness) {
-    let segments = h
-        .catalog
-        .read()
-        .unwrap()
-        .get_table("t")
-        .unwrap()
-        .segments()
-        .to_vec();
-    for (segment, fixture) in segments
-        .iter()
-        .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
-    {
-        let state = segment
-            .indexes
-            .star_tree
-            .as_ref()
-            .expect("the harness built and recorded a star-tree");
-        std::fs::copy(
-            fla191_fixture(fixture),
-            h.tmp_dir
-                .path()
-                .join("data/tables/t")
-                .join(&segment.id)
-                .join(&state.files[0]),
-        )
-        .unwrap();
-    }
-}
-
-/// The small two-row segment of the mixed legacy pair: its legacy index
-/// proves `duration_ms` non-NULL while the `FLA191_SEALED` segment's does
-/// not. The literal had been copied into three builder chains (FLA-194
-/// round-3 finding 1).
-pub const FLA191_MIXED_ROWS: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n";
-
-/// FLA-191 legacy fixture: the `FLA191_SEALED` segment plus the
-/// `FLA191_HOT` mutable segment with the FLA-191 star-tree config — the
-/// chain `install_legacy_star_tree_index` installs into. Had been copied
-/// into three builder chains (FLA-194 round-3 finding 1).
-pub async fn build_fla191_legacy_harness() -> OptimizationTestHarness {
-    let builder = OptimizationTestHarness::builder()
-        .table("t", FLA191_SEALED)
-        .star_tree_config(fla191_config())
-        .mutable_segment(FLA191_HOT);
-    builder.build().await
-}
-
-/// FLA-191 mixed legacy fixture: the two-row `FLA191_MIXED_ROWS` segment
-/// plus `FLA191_SEALED` as its second segment — the chain
-/// `install_mixed_legacy_indexes` installs into.
-pub async fn build_fla191_mixed_harness() -> OptimizationTestHarness {
-    let builder = OptimizationTestHarness::builder()
-        .table("t", FLA191_MIXED_ROWS)
-        .extra_segment(FLA191_SEALED)
-        .star_tree_config(fla191_config());
-    builder.build().await
 }
 
 /// The first batch of a FLA-191 fixture Parquet file. Shared so
@@ -3601,5 +3519,23 @@ mod counting_object_store_tests {
             store.classified_reads().is_empty(),
             "an object with no recorded layout must not be classified against a guess"
         );
+    }
+}
+
+/// A shared pool with no limit, for sealing and building outside a server.
+pub fn unbounded_pool() -> &'static Arc<dyn datafusion::execution::memory_pool::MemoryPool> {
+    static POOL: std::sync::LazyLock<Arc<dyn datafusion::execution::memory_pool::MemoryPool>> =
+        std::sync::LazyLock::new(|| {
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+        });
+    &POOL
+}
+
+/// What a foreign table's index build uses, for tests: a data directory under
+/// the system's temporary one and an unlimited pool.
+pub fn build_resources() -> rust_olap::iceberg_startree::build::BuildResources {
+    rust_olap::iceberg_startree::build::BuildResources {
+        data_dir: std::env::temp_dir().join("flaredb-test-index-builds"),
+        memory_pool: Arc::clone(unbounded_pool()),
     }
 }

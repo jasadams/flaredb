@@ -11,6 +11,7 @@
 //! with the star-tree, inverted and range indexes built at load and the bloom
 //! filters written into the data file. Nothing is left for the indexer to build.
 
+use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -42,6 +43,8 @@ pub struct LoadRegistries {
     /// The live table providers: a table that is being streamed into has one, and
     /// the load publishes through it.
     pub providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+    /// The shared pool a load's star-tree build is counted in.
+    pub memory_pool: Arc<dyn MemoryPool>,
 }
 
 impl LoadRegistries {
@@ -55,6 +58,7 @@ impl LoadRegistries {
             pk_index: crate::upsert::new_temporary_pk_index_registry()?,
             bitmaps: crate::bitmap_registry::new_bitmap_registry(),
             providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            memory_pool: Arc::new(UnboundedMemoryPool::default()),
         })
     }
 }
@@ -206,6 +210,7 @@ pub async fn load_file(
                 sorted_column: config.sorted_column.as_deref(),
                 no_dictionary_columns: config.no_dictionary_columns.as_deref(),
             },
+            memory_pool: &registries.memory_pool,
         },
     )
     .await;
@@ -598,6 +603,8 @@ pub struct LoadedSegment<'a> {
     pub native_uuid: Option<&'a str>,
     /// Parquet write tuning (bloom, sorted and no-dictionary columns).
     pub write_config: SegmentWriteConfig<'a>,
+    /// The shared pool the star-tree build is counted in.
+    pub memory_pool: &'a Arc<dyn MemoryPool>,
 }
 
 /// Seal `segment` through [`seal_segment`] as a segment with a ULID id and an
@@ -618,6 +625,7 @@ pub async fn seal_loaded(
         indexes,
         native_uuid,
         write_config,
+        memory_pool,
     } = segment;
     seal_segment(
         sink,
@@ -631,6 +639,7 @@ pub async fn seal_loaded(
             watermark: &OffsetWatermark::new(table_name, Vec::new()),
             native_uuid,
             write_config,
+            memory_pool,
         },
     )
     .await

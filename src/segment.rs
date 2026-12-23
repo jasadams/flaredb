@@ -21,6 +21,7 @@ use crate::catalog::BloomFilterColumnConfig;
 use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
+use crate::star_tree::memory::BuildMemory;
 
 /// Build `WriterProperties` with bloom filter settings for the given columns.
 ///
@@ -253,6 +254,8 @@ pub fn build_star_tree_from_batches(
     config: &StarTreeConfig,
     transforms: Option<&[TransformConfig]>,
     file_name: &str,
+    scratch: &Path,
+    memory: &BuildMemory,
 ) -> Result<u64> {
     if raw_batches.is_empty() {
         // Empty segment — nothing to index.
@@ -286,44 +289,19 @@ pub fn build_star_tree_from_batches(
         raw_batches
     };
 
-    // Build the star-tree index.
-    let index = StarTreeBuilder::build(&batches, config).with_context(|| {
+    StarTreeBuilder::build_file(
+        &batches,
+        config,
+        &segment_dir.join(file_name),
+        scratch,
+        memory,
+    )
+    .with_context(|| {
         format!(
             "failed to build star-tree index for segment: {}",
             segment_dir.display()
         )
-    })?;
-
-    // Write atomically: write to a temporary file, then rename to the final path.
-    let idx_path = segment_dir.join(file_name);
-    let tmp_path = segment_dir.join(format!("{file_name}.tmp"));
-
-    index
-        .write_to(&tmp_path)
-        .with_context(|| format!("failed to write star-tree index: {}", tmp_path.display()))?;
-
-    std::fs::File::open(&tmp_path)
-        .and_then(|f| f.sync_all())
-        .context("failed to fsync star-tree index temp file")?;
-
-    std::fs::rename(&tmp_path, &idx_path).with_context(|| {
-        format!(
-            "failed to rename temporary index {} → {}",
-            tmp_path.display(),
-            idx_path.display()
-        )
-    })?;
-
-    let size_bytes = std::fs::metadata(&idx_path)
-        .with_context(|| {
-            format!(
-                "failed to read metadata for star-tree index: {}",
-                idx_path.display()
-            )
-        })?
-        .len();
-
-    Ok(size_bytes)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +443,8 @@ mod tests {
             &config,
             None,
             &filename,
+            &segment_dir,
+            &BuildMemory::unbounded(),
         )
         .expect("build_star_tree_from_batches should succeed");
 
@@ -525,6 +505,8 @@ mod tests {
             &config,
             None,
             &filename,
+            &segment_dir,
+            &BuildMemory::unbounded(),
         )
         .expect("build_star_tree_from_batches should succeed");
 

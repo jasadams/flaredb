@@ -2761,12 +2761,16 @@ mod tests {
         let batches = df.collect().await.expect("should collect batches");
 
         let config = test_star_tree_config();
-        let index = StarTreeBuilder::build(&batches, &config).expect("build star-tree");
         let generation = 1;
         let filename = crate::index_state::SidecarKind::StarTree.file_name(None, generation);
-        index
-            .write_to(&seg_dir.join(&filename))
-            .expect("write star-tree index");
+        StarTreeBuilder::build_to(
+            &batches,
+            &config,
+            &seg_dir.join(&filename),
+            &seg_dir,
+            &crate::star_tree::memory::BuildMemory::unbounded(),
+        )
+        .expect("build star-tree index");
         let index_size = std::fs::metadata(seg_dir.join(&filename))
             .expect("star-tree metadata")
             .len();

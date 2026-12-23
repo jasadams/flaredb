@@ -25,6 +25,7 @@ pub mod iceberg_startree;
 pub mod index_cache;
 pub mod index_catalog;
 pub mod index_filter;
+pub mod index_staging;
 pub mod index_state;
 pub mod indexer;
 pub mod ingestion;

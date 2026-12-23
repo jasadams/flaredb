@@ -1,6 +1,5 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
@@ -31,18 +30,6 @@ type RemoteBloomColumns = Arc<
     >,
 >;
 
-#[derive(Debug, Default)]
-struct RawCountProofs {
-    columns: HashSet<String>,
-}
-
-#[derive(Debug, Default)]
-struct PreparedColumnCounts {
-    star_legacy: Option<HashSet<String>>,
-    star_generation: Option<crate::index_cache::IndexFileGeneration>,
-    raw: RawCountProofs,
-}
-
 // ─── ParquetSegment ─────────────────────────────────────────────────────
 
 /// A queryable segment backed by a Parquet file on disk, with an optional
@@ -71,8 +58,6 @@ pub struct ParquetSegment {
     /// Whether a star-tree index file exists on disk at construction time.
     /// Cached here to avoid a filesystem stat syscall on every query.
     has_star_tree_file: bool,
-    /// Prepared COUNT(column) capabilities, without retaining an index outside its LRU budget.
-    prepared_star_counts: Arc<RwLock<Option<PreparedColumnCounts>>>,
     /// Validity bitmap for upsert tables. Immutable: the writer publishes a new
     /// `Arc` for a batch, and a reader keeps the `Arc` it captured.
     valid_doc_ids: Option<Arc<RoaringBitmap>>,
@@ -185,14 +170,6 @@ impl DataLocation {
             Self::Local(PathBuf::from(parquet_location))
         }
     }
-
-    /// The file on local disk, if the data is local.
-    fn local_path(&self) -> Option<PathBuf> {
-        match self {
-            Self::Local(path) => Some(path.clone()),
-            Self::Remote => None,
-        }
-    }
 }
 
 impl ParquetSegment {
@@ -247,7 +224,6 @@ impl ParquetSegment {
             star_tree_config,
             indexes,
             has_star_tree_file: false,
-            prepared_star_counts: Arc::new(RwLock::new(None)),
             valid_doc_ids: valid_doc_ids.map(Arc::new),
             catalog_row_count,
             parquet_location,
@@ -334,7 +310,6 @@ impl ParquetSegment {
             star_tree_config,
             indexes,
             has_star_tree_file: false,
-            prepared_star_counts: Arc::new(RwLock::new(None)),
             valid_doc_ids,
             catalog_row_count,
             parquet_location,
@@ -418,6 +393,7 @@ impl ParquetSegment {
         catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
         table_name: &str,
         indexes: crate::index_state::SegmentIndexes,
+        star_tree_hash: Option<&str>,
     ) -> Self {
         let table: Arc<str> = Arc::from(table_name);
         let binding = match DataLocation::of(&self.parquet_location) {
@@ -432,11 +408,13 @@ impl ParquetSegment {
                 Arc::from(self.parquet_location.as_str()),
             ),
         };
-        self.has_star_tree_file = self.star_tree_config.is_some()
-            && indexes
-                .star_tree
-                .as_ref()
-                .is_some_and(|state| state.files_exist(&self.segment_dir));
+        // An index built under another configuration or file format is not
+        // used; the segment is scanned until it has been rebuilt.
+        self.has_star_tree_file = star_tree_hash.is_some_and(|hash| {
+            indexes.star_tree.as_ref().is_some_and(|state| {
+                state.config_hash == hash && state.files_exist(&self.segment_dir)
+            })
+        });
         self.indexes = self
             .indexes
             .with_catalog(catalog, binding.with_indexes(indexes));
@@ -473,143 +451,6 @@ impl ParquetSegment {
                 .is_none_or(|max| u64::from(max) + 1 != expected)
     }
 
-    /// Capture proofs from the immutable RAW schema/footer, never aggregate fields.
-    fn capture_raw_count_proofs(&self) -> Result<RawCountProofs> {
-        let location = DataLocation::of(&self.parquet_location);
-        if let Some(path) = location.local_path()
-            && !path.is_file()
-        {
-            return Ok(RawCountProofs::default());
-        }
-        let (schema, stats) = match location.local_path() {
-            Some(path) => {
-                let file = std::fs::File::open(&path).context("open raw count proof file")?;
-                let reader =
-                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
-                (
-                    Arc::clone(reader.schema()),
-                    SegmentIndexes::column_stats_for_declared(
-                        reader.metadata(),
-                        self.schema.as_ref(),
-                    ),
-                )
-            }
-            None => {
-                // A snapshot-bound remote raw schema can prove required fields;
-                // only already captured exact footer statistics can strengthen it.
-                (
-                    Arc::clone(&self.schema),
-                    self.lazy_column_stats.get().cloned().flatten(),
-                )
-            }
-        };
-        let columns = schema
-            .fields()
-            .iter()
-            .filter(|field| {
-                !field.is_nullable()
-                    || stats
-                        .as_ref()
-                        .and_then(|stats| stats.get(field.name()))
-                        .is_some_and(|stats| stats.null_count == Some(0))
-            })
-            .map(|field| field.name().clone())
-            .collect();
-        Ok(RawCountProofs { columns })
-    }
-
-    /// Resolve artifact capabilities off async workers before eligibility checks.
-    fn prepare_column_counts(&self, request: &AggregationRequest) -> Result<()> {
-        if !request.has_column_count() {
-            return Ok(());
-        }
-        let (index, star_generation) = if !self.has_star_tree_file
-            || !self.index_generation_matches()
-            || self.has_invalidated_rows()
-        {
-            (None, None)
-        } else {
-            let index = self.indexes.star_tree()?;
-            let generation = match index {
-                Some(_) => self.index_sidecar_generation()?,
-                None => None,
-            };
-            (index, generation)
-        };
-        let star_legacy = index
-            .as_ref()
-            .map(|index| index.legacy_count_columns.clone());
-        let legacy_requested = request.aggregates.iter().any(|aggregate| {
-            aggregate.function == crate::segment_query::AggFunction::Count
-                && star_legacy
-                    .as_ref()
-                    .is_some_and(|legacy| legacy.contains(&aggregate.column))
-        });
-        let mut raw = if legacy_requested {
-            self.capture_raw_count_proofs()?
-        } else {
-            RawCountProofs::default()
-        };
-        if !raw.columns.is_empty() {
-            // The star-tree changed between capture and use, so its count proof
-            // no longer describes the file that was read.
-            let star_matches = star_generation.as_ref().is_none_or(|expected| {
-                self.index_sidecar_generation()
-                    .is_ok_and(|actual| actual.as_ref() == Some(expected))
-            });
-            if !star_matches {
-                raw.columns.clear();
-            }
-        }
-        *self
-            .prepared_star_counts
-            .write()
-            .map_err(|error| anyhow::anyhow!("star-tree capability lock poisoned: {error}"))? =
-            Some(PreparedColumnCounts {
-                star_legacy,
-                star_generation,
-                raw,
-            });
-        Ok(())
-    }
-
-    fn prepared_count_proofs(&self) -> HashSet<String> {
-        match self.prepared_star_counts.read() {
-            Ok(prepared) => prepared
-                .as_ref()
-                .map_or_else(HashSet::new, |prepared| prepared.raw.columns.clone()),
-            Err(error) => {
-                tracing::error!("count proof lock poisoned: {error}");
-                HashSet::new()
-            }
-        }
-    }
-
-    async fn prepare_column_counts_async(&self, request: &AggregationRequest) -> Result<()> {
-        if request.has_column_count() {
-            let segment = self.clone();
-            let request = request.clone();
-            tokio::task::spawn_blocking(move || segment.prepare_column_counts(&request)).await??;
-        }
-        Ok(())
-    }
-
-    fn supports_prepared_star_counts(&self, request: &AggregationRequest) -> bool {
-        !request.has_column_count()
-            || self.prepared_star_counts.read().is_ok_and(|prepared| {
-                prepared.as_ref().is_some_and(|prepared| {
-                    prepared.star_legacy.as_ref().is_some_and(|legacy| {
-                        request.aggregates.iter().all(|aggregate| {
-                            aggregate.function != crate::segment_query::AggFunction::Count
-                                || aggregate.column == "*"
-                                || !legacy.contains(&aggregate.column)
-                                || prepared.raw.columns.contains(&aggregate.column)
-                        })
-                    })
-                })
-            })
-    }
-
     /// Whether a star-tree index is available for this segment.
     ///
     /// Uses `has_star_tree_file` (cached at construction time) to avoid a
@@ -644,15 +485,6 @@ impl ParquetSegment {
         })
     }
 
-    /// The recorded star-tree file's immutable generation, for the count-proof
-    /// recheck. It identifies the exact bytes a proof was captured from.
-    fn index_sidecar_generation(&self) -> Result<Option<crate::index_cache::IndexFileGeneration>> {
-        self.indexes
-            .star_tree_path()?
-            .map(|path| crate::index_cache::IndexFileGeneration::read(&path))
-            .transpose()
-    }
-
     fn validate_index_generation(&self) -> Result<()> {
         if !self.index_generation_matches() || self.has_invalidated_rows() {
             return Err(crate::segment_query::IndexSnapshotUnavailable.into());
@@ -667,39 +499,14 @@ impl ParquetSegment {
     /// tracing target. Enable with `RUST_LOG=query_profile=debug`.
     fn query_star_tree(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_load = std::time::Instant::now();
-        let (proofs, expected) = {
-            let prepared = self
-                .prepared_star_counts
-                .read()
-                .map_err(|error| anyhow::anyhow!("count proof lock poisoned: {error}"))?;
-            let selected = prepared.as_ref().map_or_else(
-                || (HashSet::new(), None),
-                |prepared| {
-                    (
-                        prepared.raw.columns.clone(),
-                        prepared.star_generation.clone(),
-                    )
-                },
-            );
-            drop(prepared);
-            selected
-        };
         self.validate_index_generation()?;
         let index = self.get_star_tree_index()?;
-        if !proofs.is_empty() && self.index_sidecar_generation()?.as_ref() != expected.as_ref() {
-            return Err(crate::segment_query::IndexSnapshotUnavailable.into());
-        }
-        if !crate::star_tree::serve::index_supports_request(&index, request, &proofs) {
-            return Err(crate::segment_query::IndexSnapshotUnavailable.into());
-        }
         let load_us = t_load.elapsed().as_micros();
 
         // Delegate to the shared serve path so the owned and foreign-Iceberg
         // segments answer with identical star-tree semantics (DRY).
         let t_query = std::time::Instant::now();
-        let result = crate::star_tree::serve::query_star_tree_index_with_count_proofs(
-            &index, request, &proofs,
-        );
+        let result = crate::star_tree::serve::query_star_tree_index(&index, request);
         tracing::debug!(
             target: "query_profile",
             segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(),
@@ -913,7 +720,6 @@ impl Segment for ParquetSegment {
         request: &AggregationRequest,
         execution: &crate::query_exec::ScanExecutionContext,
     ) -> Result<RecordBatch> {
-        self.prepare_column_counts_async(request).await?;
         if self.can_use_index(request) {
             self.query_async(request).await
         } else {
@@ -930,22 +736,19 @@ impl Segment for ParquetSegment {
         self: Arc<Self>,
         request: &AggregationRequest,
     ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
-        let request = request.clone();
-        tokio::task::spawn_blocking(move || {
-                self.prepare_column_counts(&request)?;
-            Ok(self.parquet_path().map(|_| {
-                Arc::new(
-                    crate::table_provider::SegmentTable::new(
-                        Arc::clone(&self.schema),
-                        vec![Arc::clone(&self)],
-                        Arc::clone(&self.metadata_cache),
-                    )
-                    .with_index_pushdown(!self.can_use_index(&request))
-                    .with_scan_policy(crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns),
-                ) as Arc<dyn datafusion::catalog::TableProvider>
-            }))
-        })
-        .await?
+        Ok(self.parquet_path().map(|_| {
+            Arc::new(
+                crate::table_provider::SegmentTable::new(
+                    Arc::clone(&self.schema),
+                    vec![Arc::clone(&self)],
+                    Arc::clone(&self.metadata_cache),
+                )
+                .with_index_pushdown(!self.can_use_index(request))
+                .with_scan_policy(
+                    crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns,
+                ),
+            ) as Arc<dyn datafusion::catalog::TableProvider>
+        }))
     }
 
     fn query_prepared_index(&self, request: &AggregationRequest) -> Result<RecordBatch> {
@@ -953,10 +756,6 @@ impl Segment for ParquetSegment {
             || Err(crate::segment_query::IndexSnapshotUnavailable.into()),
             |request| self.query_star_tree(&request),
         )
-    }
-
-    fn count_column_proofs(&self, _request: &AggregationRequest) -> HashSet<String> {
-        self.prepared_count_proofs()
     }
 
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
@@ -975,7 +774,6 @@ impl Segment for ParquetSegment {
     /// concurrently and overlap their S3 read latency. The index branches
     /// (star-tree) are CPU-bound and run inline.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        self.prepare_column_counts_async(request).await?;
         if let Some(st_request) = self.star_tree_request(request) {
             let segment = self.clone();
             let request = st_request.into_owned();
@@ -996,7 +794,6 @@ impl Segment for ParquetSegment {
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        self.prepare_column_counts(request)?;
         let seg_name = self
             .segment_dir
             .file_name()
@@ -1279,8 +1076,7 @@ impl ParquetSegment {
             return false;
         }
 
-        self.supports_prepared_star_counts(request)
-            && crate::star_tree::serve::can_serve_star_tree(config, request)
+        crate::star_tree::serve::can_serve_star_tree(config, request)
     }
 
     /// The request this segment should serve through the star-tree, if any
@@ -1339,7 +1135,7 @@ impl ParquetSegment {
             return None;
         }
         let stats = self.indexes.column_stats()?;
-        let dims: HashSet<&str> = config
+        let dims: std::collections::HashSet<&str> = config
             .dimensions_split_order
             .iter()
             .map(String::as_str)
@@ -3570,6 +3366,7 @@ mod tests {
             100 * 1024 * 1024,
         ));
 
+        let star_tree_hash = config.as_ref().map(StarTreeConfig::config_hash);
         // Create segment in lazy mode — star_tree_index should be None.
         let segment = ParquetSegment::with_index_cache_and_location(
             segment_dir,
@@ -3587,7 +3384,8 @@ mod tests {
         .with_index_catalog(
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
             "",
-            meta.indexes.clone(),
+            meta.indexes,
+            star_tree_hash.as_deref(),
         );
 
         let request = AggregationRequest {
@@ -3783,6 +3581,7 @@ mod tests {
         let max_bytes = std::cmp::max(size_a, size_b);
         let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(max_bytes));
 
+        let star_tree_hash = config_a.as_ref().map(StarTreeConfig::config_hash);
         // Create segment A in lazy mode with the shared cache.
         let segment_a = ParquetSegment::with_index_cache_and_location(
             seg_dir_a.clone(),
@@ -3801,6 +3600,7 @@ mod tests {
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
             "",
             meta_a.indexes.clone(),
+            star_tree_hash.as_deref(),
         );
 
         let request = AggregationRequest {
@@ -4432,6 +4232,7 @@ mod tests {
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
             "",
             meta.indexes.clone(),
+            None,
         )
         .with_index_columns(inverted_columns, bloom_columns);
         (segment, inverted_cache, bloom_cache)

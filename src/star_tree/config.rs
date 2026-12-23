@@ -85,11 +85,6 @@ impl StarTreeConfig {
         hasher.update(json.as_bytes());
         hasher.update(b":format_version:");
         hasher.update(super::format::VERSION.to_le_bytes());
-        if self.metric_aggregations.iter().any(|metric| {
-            metric.column != "*" && metric.functions.contains(&AggregationFunction::Count)
-        }) {
-            hasher.update(b":count_column_semantics:non_null_v1");
-        }
         let digest = hasher.finalize();
         // Format each byte as two lowercase hex chars.
         digest.iter().fold(String::with_capacity(64), |mut acc, b| {

@@ -8,12 +8,13 @@ use datafusion::arrow::record_batch::RecordBatch;
 
 use super::builder::{
     DOCS_PER_CHUNK, FileMetricReader, METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64,
-    MetricStore, StarTreeIndex,
+    StarTreeIndex,
 };
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
+use super::fold::fold;
 use super::format::metric_column_name_for_spec;
-use crate::hll::HyperLogLog;
+use crate::hll::{self, HyperLogLog};
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -74,26 +75,12 @@ pub struct DimensionInPredicate {
 #[derive(Debug)]
 pub struct StarTreeQuerier<'a> {
     index: &'a StarTreeIndex,
-    count_proofs: Option<&'a HashSet<String>>,
 }
 
 impl<'a> StarTreeQuerier<'a> {
     /// Create a new querier wrapping the given star-tree index.
     pub const fn new(index: &'a StarTreeIndex) -> Self {
-        Self {
-            index,
-            count_proofs: None,
-        }
-    }
-
-    pub(crate) const fn with_count_proofs(
-        index: &'a StarTreeIndex,
-        proofs: &'a HashSet<String>,
-    ) -> Self {
-        Self {
-            index,
-            count_proofs: Some(proofs),
-        }
+        Self { index }
     }
 
     /// Execute a query against the star-tree index.
@@ -134,16 +121,6 @@ impl<'a> StarTreeQuerier<'a> {
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<RecordBatch> {
-        anyhow::ensure!(
-            agg_funcs.iter().all(|(column, function)| {
-                self.index.supports_metric(column, *function)
-                    || (*function == AggregationFunction::Count
-                        && self
-                            .count_proofs
-                            .is_some_and(|proofs| proofs.contains(column)))
-            }),
-            "star-tree artifact has legacy COUNT(column) states; rebuild is required"
-        );
         let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
 
@@ -165,7 +142,12 @@ impl<'a> StarTreeQuerier<'a> {
             return self.empty_result(group_by, agg_funcs);
         };
 
-        let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
+        // The tree yields group values in split order, so group in that order
+        // and put the columns in the requested order afterwards.
+        let requested_group_by = self.resolve_group_by(group_by, num_dimensions)?;
+        let mut resolved_group_by = requested_group_by.clone();
+        resolved_group_by.sort_unstable();
+        resolved_group_by.dedup();
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
 
         // Phase 1: traverse tree, collecting pre-aggregated row IDs and
@@ -189,8 +171,18 @@ impl<'a> StarTreeQuerier<'a> {
 
         // Phase 2: process collected items into final output.
         let t0 = std::time::Instant::now();
-        let result =
+        let mut result =
             self.aggregate_collected(&collected, &ctx, &resolved_group_by, &resolved_metrics)?;
+        if requested_group_by != resolved_group_by {
+            let group_columns = requested_group_by.iter().map(|&dimension| {
+                resolved_group_by.partition_point(|&candidate| candidate < dimension)
+            });
+            let metric_columns = resolved_group_by.len()..result.num_columns();
+            let columns: Vec<usize> = group_columns.chain(metric_columns).collect();
+            result = result
+                .project(&columns)
+                .context("failed to order the group columns")?;
+        }
         let agg_us = t0.elapsed().as_micros();
 
         let total_collected: usize = collected
@@ -409,23 +401,11 @@ impl<'a> StarTreeQuerier<'a> {
 
     /// Determine the data type of a metric column by index.
     fn metric_data_type(&self, metric_col_idx: usize) -> Result<DataType> {
-        match &self.index.metric_store {
-            MetricStore::InMemory(im) => {
-                match im.columns[metric_col_idx]
-                    .first()
-                    .context("empty metric column")?
-                {
-                    super::builder::MetricValue::Int64(_) => Ok(DataType::Int64),
-                    super::builder::MetricValue::Float64(_) => Ok(DataType::Float64),
-                    super::builder::MetricValue::Binary(_) => Ok(DataType::Binary),
-                }
-            }
-            MetricStore::File(fr) => match fr.columns[metric_col_idx].tag {
-                METRIC_TAG_INT64 => Ok(DataType::Int64),
-                METRIC_TAG_FLOAT64 => Ok(DataType::Float64),
-                METRIC_TAG_BINARY => Ok(DataType::Binary),
-                other => bail!("unknown metric tag: {other}"),
-            },
+        match self.index.metric_store.metric_tag(metric_col_idx)? {
+            METRIC_TAG_INT64 => Ok(DataType::Int64),
+            METRIC_TAG_FLOAT64 => Ok(DataType::Float64),
+            METRIC_TAG_BINARY => Ok(DataType::Binary),
+            other => bail!("unknown metric tag: {other}"),
         }
     }
 
@@ -706,8 +686,8 @@ impl<'a> StarTreeQuerier<'a> {
     }
 
     /// Process all collected items (pre-aggregated rows + leaf ranges) into
-    /// a final `RecordBatch`. Uses inline aggregation with packed integer
-    /// keys — no per-row heap allocation.
+    /// a final `RecordBatch`, aggregating inline. Up to four group columns make
+    /// a packed integer key with no allocation per row; more allocate the key.
     #[allow(clippy::cast_sign_loss)]
     fn aggregate_collected(
         &self,
@@ -743,7 +723,23 @@ impl<'a> StarTreeQuerier<'a> {
             }
         }
 
-        // General path: inline aggregation with packed integer keys.
+        // General path: aggregate per group. Up to four group values pack into
+        // one integer; wider keys are compared value by value.
+        if resolved_group_by.len() <= 4 {
+            self.group_collected::<u128>(collected, ctx, resolved_group_by, resolved_metrics)
+        } else {
+            self.group_collected::<Box<[i32]>>(collected, ctx, resolved_group_by, resolved_metrics)
+        }
+    }
+
+    /// Merge the collected rows of each group, keyed by `K`.
+    fn group_collected<K: GroupKey>(
+        &self,
+        collected: &[CollectedItem],
+        ctx: &TraversalContext<'_>,
+        resolved_group_by: &[usize],
+        resolved_metrics: &[ResolvedMetric],
+    ) -> Result<RecordBatch> {
         // Inline aggregation: accumulate metrics directly per group.
         //
         // Chunk-sweep optimization: pre-aggregated items are grouped by
@@ -755,7 +751,7 @@ impl<'a> StarTreeQuerier<'a> {
             .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
             .collect::<Result<_>>()?;
 
-        let mut groups: HashMap<u128, GroupAccumulator> = HashMap::new();
+        let mut groups: HashMap<K, GroupAccumulator> = HashMap::new();
 
         // Separate pre-aggregated items from leaf ranges.
         let mut pre_agg_items: Vec<(i32, Vec<i32>)> = Vec::new();
@@ -802,8 +798,8 @@ impl<'a> StarTreeQuerier<'a> {
                         .collect::<Result<_>>()?;
                 }
 
-                let packed = pack_key(group_key);
-                let acc = groups.entry(packed).or_insert_with(|| {
+                let key = K::of(group_key.iter().copied());
+                let acc = groups.entry(key).or_insert_with(|| {
                     GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
                 });
                 let doc_in_chunk = doc % DOCS_PER_CHUNK;
@@ -840,7 +836,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// method groups the doc range by chunk index, fetches each metric
     /// column's chunk once, and reads values directly from the buffer.
     #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
-    fn process_leaf_range(
+    fn process_leaf_range<K: GroupKey>(
         &self,
         start: i32,
         end: i32,
@@ -849,7 +845,7 @@ impl<'a> StarTreeQuerier<'a> {
         ctx: &TraversalContext<'_>,
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
-        groups: &mut HashMap<u128, GroupAccumulator>,
+        groups: &mut HashMap<K, GroupAccumulator>,
     ) -> Result<()> {
         let remaining_preds: Vec<&ResolvedPredicate> = ctx
             .predicates
@@ -935,16 +931,13 @@ impl<'a> StarTreeQuerier<'a> {
                     continue;
                 }
 
-                // Build packed key inline.
-                let packed = pack_key_inline(
-                    &key_prefix[..prefix_gb_count],
-                    &remaining_gb_indices,
-                    resolved_group_by,
-                    row,
-                    &self.index.dim_columns,
+                let group_values = key_prefix[..prefix_gb_count].iter().copied().chain(
+                    remaining_gb_indices.iter().map(|&gb_pos| {
+                        self.index.dim_columns[resolved_group_by[gb_pos]].value(row)
+                    }),
                 );
 
-                let acc = groups.entry(packed).or_insert_with(|| {
+                let acc = groups.entry(K::of(group_values)).or_insert_with(|| {
                     let mut key = Vec::with_capacity(resolved_group_by.len());
                     key.extend_from_slice(&key_prefix[..prefix_gb_count]);
                     for &gb_pos in &remaining_gb_indices {
@@ -968,9 +961,9 @@ impl<'a> StarTreeQuerier<'a> {
 
     /// Build output `RecordBatch` from accumulated groups.
     #[allow(clippy::cast_sign_loss)]
-    fn build_output_from_accumulators(
+    fn build_output_from_accumulators<K>(
         &self,
-        groups: &HashMap<u128, GroupAccumulator>,
+        groups: &HashMap<K, GroupAccumulator>,
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
     ) -> Result<RecordBatch> {
@@ -998,18 +991,18 @@ impl<'a> StarTreeQuerier<'a> {
 
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
             let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
-            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
+            fields.push(metric_field(field_name, rm));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
-                    let values: Vec<i64> = sorted_groups
+                    let values: Vec<Option<i64>> = sorted_groups
                         .iter()
                         .map(|acc| acc.i64_values[m_idx])
                         .collect();
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
-                    let values: Vec<f64> = sorted_groups
+                    let values: Vec<Option<f64>> = sorted_groups
                         .iter()
                         .map(|acc| acc.f64_values[m_idx])
                         .collect();
@@ -1064,31 +1057,29 @@ impl<'a> StarTreeQuerier<'a> {
 
         for rm in resolved_metrics {
             let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
-            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
+            fields.push(metric_field(field_name, rm));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
-                    let values: Vec<i64> = rows
+                    let values: Vec<Option<i64>> = rows
                         .iter()
                         .map(|&(row_id, _)| {
                             self.index
                                 .metric_store
                                 .read_i64(rm.metric_col_idx, row_id as usize)
-                                .expect("read i64 metric")
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
-                    let values: Vec<f64> = rows
+                    let values: Vec<Option<f64>> = rows
                         .iter()
                         .map(|&(row_id, _)| {
                             self.index
                                 .metric_store
                                 .read_f64(rm.metric_col_idx, row_id as usize)
-                                .expect("read f64 metric")
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     Arc::new(Float64Array::from(values))
                 }
                 DataType::Binary => {
@@ -1126,71 +1117,60 @@ impl<'a> StarTreeQuerier<'a> {
     }
 }
 
-// ─── Key packing ────────────────────────────────────────────────────────
-
-/// Pack a slice of `i32` dimension values into a `u128` for `HashMap` key.
-/// Supports up to 4 dimensions (32 bits each). For >4 dims, the extra
-/// values are truncated — collisions are resolved by storing the full
-/// key in the accumulator.
-fn pack_key(values: &[i32]) -> u128 {
-    let mut packed: u128 = 0;
-    for (i, &v) in values.iter().take(4).enumerate() {
-        #[allow(clippy::cast_sign_loss)]
-        let bits = u128::from(v as u32);
-        packed |= bits << (i * 32);
-    }
-    packed
+/// The output field of a metric. SUM, MIN and MAX of no values are NULL.
+fn metric_field(name: String, metric: &ResolvedMetric) -> Field {
+    let nullable = matches!(
+        metric.function,
+        AggregationFunction::Sum | AggregationFunction::Min | AggregationFunction::Max
+    );
+    Field::new(name, metric.data_type.clone(), nullable)
 }
 
-/// Pack a key inline from a prefix and remaining dimension values read
-/// from `BitPackedColumn`s.
-fn pack_key_inline(
-    prefix: &[i32],
-    remaining_gb_indices: &[usize],
-    resolved_group_by: &[usize],
-    row: usize,
-    dim_columns: &[super::builder::BitPackedColumn],
-) -> u128 {
-    let mut packed: u128 = 0;
-    let mut slot = 0;
-    for &v in prefix {
-        if slot < 4 {
-            #[allow(clippy::cast_sign_loss)]
-            let bits = u128::from(v as u32);
-            packed |= bits << (slot * 32);
+// ─── Group keys ─────────────────────────────────────────────────────────
+
+/// The map key of a group, made from its dictionary IDs. Two groups never have
+/// the same key.
+trait GroupKey: Eq + std::hash::Hash {
+    fn of(values: impl Iterator<Item = i32>) -> Self;
+}
+
+/// At most four IDs, 32 bits each.
+impl GroupKey for u128 {
+    #[inline]
+    fn of(values: impl Iterator<Item = i32>) -> Self {
+        let mut packed = 0;
+        let mut shift = 0;
+        for id in values {
+            packed |= Self::from(id.cast_unsigned()) << shift;
+            shift += 32;
         }
-        slot += 1;
+        packed
     }
-    for &gb_pos in remaining_gb_indices {
-        if slot < 4 {
-            let dim_idx = resolved_group_by[gb_pos];
-            #[allow(clippy::cast_sign_loss)]
-            let bits = u128::from(dim_columns[dim_idx].value(row) as u32);
-            packed |= bits << (slot * 32);
-        }
-        slot += 1;
+}
+
+/// Any number of IDs.
+impl GroupKey for Box<[i32]> {
+    fn of(values: impl Iterator<Item = i32>) -> Self {
+        values.collect()
     }
-    packed
 }
 
 // ─── Inline accumulation ───────────────────────────────────────────────
 
 struct GroupAccumulator {
     dim_key: Vec<i32>,
-    i64_values: Vec<i64>,
-    f64_values: Vec<f64>,
+    i64_values: Vec<Option<i64>>,
+    f64_values: Vec<Option<f64>>,
     hll_values: Vec<Option<HyperLogLog>>,
-    initialized: bool,
 }
 
 impl GroupAccumulator {
     fn new(dim_key: Vec<i32>, num_metrics: usize) -> Self {
         Self {
             dim_key,
-            i64_values: vec![0; num_metrics],
-            f64_values: vec![0.0; num_metrics],
+            i64_values: vec![None; num_metrics],
+            f64_values: vec![None; num_metrics],
             hll_values: vec![None; num_metrics],
-            initialized: false,
         }
     }
 
@@ -1208,73 +1188,28 @@ impl GroupAccumulator {
             match metric_tags[i] {
                 METRIC_TAG_INT64 => {
                     let v = FileMetricReader::read_i64_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_i64(i, v, rm.function);
+                    fold(&mut self.i64_values[i], v, rm.function);
                 }
                 METRIC_TAG_FLOAT64 => {
                     let v = FileMetricReader::read_f64_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_f64(i, v, rm.function);
+                    fold(&mut self.f64_values[i], v, rm.function);
                 }
                 METRIC_TAG_BINARY => {
                     let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_binary(i, bytes);
+                    self.accumulate_binary(i, bytes)?;
                 }
                 _ => {}
             }
         }
-        self.initialized = true;
         Ok(())
     }
 
-    /// Accumulate an i64 value for metric slot `i`.
-    fn accumulate_i64(&mut self, i: usize, v: i64, function: AggregationFunction) {
-        if self.initialized {
-            match function {
-                AggregationFunction::Sum | AggregationFunction::Count => {
-                    self.i64_values[i] += v;
-                }
-                AggregationFunction::Min => {
-                    self.i64_values[i] = self.i64_values[i].min(v);
-                }
-                AggregationFunction::Max => {
-                    self.i64_values[i] = self.i64_values[i].max(v);
-                }
-                AggregationFunction::DistinctCountHll => {}
-            }
-        } else {
-            self.i64_values[i] = v;
-        }
-    }
-
-    /// Accumulate an f64 value for metric slot `i`.
-    fn accumulate_f64(&mut self, i: usize, v: f64, function: AggregationFunction) {
-        if self.initialized {
-            match function {
-                AggregationFunction::Sum | AggregationFunction::Count => {
-                    self.f64_values[i] += v;
-                }
-                AggregationFunction::Min => {
-                    self.f64_values[i] = self.f64_values[i].min(v);
-                }
-                AggregationFunction::Max => {
-                    self.f64_values[i] = self.f64_values[i].max(v);
-                }
-                AggregationFunction::DistinctCountHll => {}
-            }
-        } else {
-            self.f64_values[i] = v;
-        }
-    }
-
     /// Accumulate a binary (HLL sketch) value for metric slot `i`.
-    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) {
-        if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
-            match self.hll_values[i] {
-                Some(ref mut m) => {
-                    let _ = m.merge(&sketch);
-                }
-                None => self.hll_values[i] = Some(sketch),
-            }
-        }
+    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
+        self.hll_values[i]
+            .get_or_insert_with(|| HyperLogLog::new(hll::DEFAULT_LOG2M))
+            .merge_serialized(bytes)
+            .context("failed to read an HLL sketch from the star-tree")
     }
 }
 
@@ -1595,8 +1530,8 @@ mod tests {
                 ],
                 max_leaf_records: max_leaf,
             };
-            let index =
-                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config)
+                .expect("build should succeed");
             let q = StarTreeQuerier::new(&index);
 
             // Query tenant=A (aggregates across all 2000 buckets). True
@@ -1728,8 +1663,8 @@ mod tests {
                 }],
                 max_leaf_records: max_leaf,
             };
-            let index =
-                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config)
+                .expect("build should succeed");
             let q = StarTreeQuerier::new(&index);
 
             let preds = vec![
@@ -2967,7 +2902,7 @@ mod tests {
 
     #[test]
     fn hll_group_by_deep_dim_via_file_reader() {
-        // Same as above but round-trips through write_to/read_from to
+        // Same as above but round-trips through the file format to
         // exercise the FileMetricReader path (the production code path).
         use tempfile::TempDir;
 
@@ -3023,12 +2958,17 @@ mod tests {
             max_leaf_records: 100,
         };
 
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
-
         // Write to disk and read back (exercises FileMetricReader).
         let tmp_dir = TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("startree.idx");
-        index.write_to(&path).expect("write_to");
+        StarTreeBuilder::build_to(
+            &[batch],
+            &config,
+            &path,
+            path.parent().unwrap(),
+            &crate::star_tree::memory::BuildMemory::unbounded(),
+        )
+        .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
         let querier = StarTreeQuerier::new(&loaded);
 
@@ -3137,12 +3077,19 @@ mod tests {
             max_leaf_records: 50,
         };
 
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+        let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config).expect("build");
 
         // Also test via file reader.
         let tmp_dir = TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("startree.idx");
-        index.write_to(&path).expect("write_to");
+        StarTreeBuilder::build_to(
+            &[batch],
+            &config,
+            &path,
+            path.parent().unwrap(),
+            &crate::star_tree::memory::BuildMemory::unbounded(),
+        )
+        .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
 
         for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
@@ -3302,11 +3249,18 @@ mod tests {
         };
 
         // Test both in-memory and file-backed (round-trip) paths.
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+        let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config).expect("build");
 
         let tmp_dir = tempfile::TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("startree.idx");
-        index.write_to(&path).expect("write_to");
+        StarTreeBuilder::build_to(
+            &[batch],
+            &config,
+            &path,
+            path.parent().unwrap(),
+            &crate::star_tree::memory::BuildMemory::unbounded(),
+        )
+        .unwrap();
         let loaded = StarTreeIndex::read_from(&path).expect("read_from");
 
         for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
@@ -3602,18 +3556,6 @@ mod tests {
             sum_where(&index, &[], &[], (None, None), &[values[0], values[last]]),
             (1..last).map(row).collect::<Vec<_>>()
         );
-
-        // Round trip through the on-disk format answers the same.
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("typed.idx");
-        index.write_to(&path).unwrap();
-        let loaded = StarTreeIndex::read_from(&path).unwrap();
-        assert_eq!(loaded.dictionaries[0].data_type(), *dim.data_type());
-        assert_eq!(
-            sum_where(&loaded, &[], &[values[last]], (None, None), &[]),
-            vec![row(last)]
-        );
-        assert_eq!(sum_where(&loaded, &[], &[], (None, None), &[]), all);
     }
 
     #[test]
@@ -3805,13 +3747,9 @@ mod tests {
             run(&[at_least_first], &[], &[]),
             vec![(named(first), 1), (named(third), 4)]
         );
-        // The field is nullable and survives the file format.
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("nulls.idx");
-        index.write_to(&path).unwrap();
-        let loaded = StarTreeIndex::read_from(&path).unwrap();
-        assert!(loaded.dictionaries[0].has_null());
-        let batch = StarTreeQuerier::new(&loaded)
+        // The field is nullable after the file format round trip.
+        assert!(index.dictionaries[0].has_null());
+        let batch = StarTreeQuerier::new(&index)
             .query(
                 &[],
                 &[],

@@ -408,7 +408,7 @@ Done when: `cargo tree -p flaredb-engine` shows no `rdkafka`.
 | Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | **Answered 2026-12-06: shrunk, not dropped — see [the vendored patch after the reset](#the-vendored-patch-after-the-reset).** Lease admission, prepared admission, the retirement reference constructor and exact-id expiry lose their last caller in Phase 3; the footer and decoded-column cache seams, the upsert row selection and a one-line panic fix stay. The fork itself cannot go while FlareDB is on DataFusion 55: no released `iceberg-rust`/`iceberg-datafusion` accepts it. |
 | Is native Parquet bloom-on-read acceptable on S3 once footers are cached? | Decides whether custom plan-time bloom pruning stays | **Answered 2026-12-07: replace — native wins cold and on `IN`, and plan-time pruning's one advantage is a warm cache hit that costs 3× the bytes to build.** Measured by `tests/integration/fla198_bloom_measurement.rs` on 50 `memory://` segments (10,000 rows, 2,000-row groups, embedded bloom on a high-cardinality `event_id`, identical min/max sentinels in every segment so statistics can never prune and only a bloom filter can). Both arms run the real `SegmentTable` provider and differ in exactly two session fields (`ScanBloomPolicy`): plan-time pruning on with on-read off (today) versus plan-time off with on-read on (native). One counting `ObjectStore` on the session sees **every** read on both arms — plan-time footers, plan-time bloom loads and execution — because plan-time now resolves the store from the `RuntimeEnv` like execution does. Requests / bytes / segments opened for a present value, an absent value, and an `IN` of three: **cold** today 357 / 1,164,607 / 50, 350 / 1,111,420 / 50, 203 / 758,459 / 50; native 204 / 359,957 / 50, 200 / 320,840 / 50, 201 / 333,656 / 50. **Warm** today 4 / 51,285 / **3**, 0 / 0 / **0**, 50 / 640,907 / 50; native 53 / 244,077 / 50, 50 / 205,600 / 50, 51 / 218,416 / 50. Planning plus execution, cold: today 44.5 / 22.9 / 30.0 ms, native 16.4 / 15.7 / 17.1 ms; warm: today 6.5 / 3.0 / 28.4 ms, native 11.9 / 11.1 / 15.2 ms. Three facts decide it. (1) **The cold pass decides, and native wins it outright**: today's arm spends 250 bloom reads and 1,028,000 bytes per cold query because our loader issues one bounded read per (row group, column) — 5 per segment here — where DataFusion's opener coalesces a file's column bitsets into **one** read (50 reads, 205,600 bytes total). So the same bitsets cost today 5× the requests and 5× the bytes, and today is 1.5–2.7× slower cold (44.5 vs 16.4 ms, 22.9 vs 15.7 ms, 30.0 vs 17.1 ms). **Plan-time bloom pruning is therefore never free on first contact**: it must itself read each candidate object's footer and bitset before it can exclude the segment. That is also why its warm absent result is 0 requests — the bitsets are cached on the segment handle after the first query, so the cost is paid once rather than per query. `tests/integration/managed_point_filter_pushdown.rs` now asserts this directly: a bloom-negative candidate has zero row-data reads but does issue footer and Bloom probe reads. (2) **Our pruning cannot see `IN` at all**: `collect_equality_predicates` (`src/table_provider.rs:830`) matches only `Expr::BinaryExpr(Eq)`, so an `IN` of three never loads bloom and scans every segment — 640,907 bytes warm and 28.4 ms, against native's 218,416 bytes and 15.2 ms. That is the single largest gap in the table and it is a missing feature, not an inherent cost. (3) **Plan-time pruning's only win is a repeated equality**, where it is genuinely excellent: 3 of 50 segments, 4 requests, 51,285 bytes, and an absent equality prunes to zero reads because the whole decision happened at planning. Native cannot match that, because it must open every file to reach its bitsets — but it pays for that reach once at 205,600 bytes, whereas today's arm pays 1,028,000 for the same information. **Recommendation: replace, in the order Phase 1 already plans.** Native is cheaper cold on all three shapes, cheaper warm on `IN`, and never re-reads a footer (0 footer requests warm in both arms). **Deviation from this ticket's design line, stated plainly:** both arms read through FlareDB's own `CachedParquetFileReaderFactory` and `ParquetMetadataCache` (`src/parquet_metadata_cache.rs`, wired at `src/table_provider.rs:465-497`), not DataFusion's `RuntimeEnv` `FileMetadataCache`, because both arms now run the real `SegmentTable` provider. The bloom answer does not depend on which footer cache serves the footer: a bloom bitset lives outside `ParquetMetaData` and is fetched by a plain ranged read, so neither cache can hold it, and FLA-196 measured DataFusion's cache giving the same 0 warm footer reads. No fourth seam was added for that reason. The two blockers FLA-132 cited are no longer load-bearing: footers are cached, and the bloom bitsets that are not cached are still cheaper per query than our own loader's version of the same bytes. The one regression to design around is decoding the same cached segment repeatedly at 3 segments instead of 50: keep a cheap warm path for repeated point lookups (a decoded-column or bitset cache), or accept the regression, which is larger than a rounding difference and should be quoted as it measures: a warm repeated present-value lookup costs 53 requests / 244,077 bytes against today's 4 / 51,285 — **13× the requests and 4.8× the bytes** — and a warm absent lookup costs 50 requests / 205,600 bytes against today's **0 / 0**. Today's figures are only reachable after paying the 1 MB cold build, which is the trade: native pays per query, plan-time pruning pays once. Do the `IN` gap either way: it is worth 66% of warm bytes on that shape and is a few lines in `collect_equality_predicates`, independent of which bloom path survives. Caveats: `memory://` has no network latency, so these are request and byte counts plus in-process timings, not cold-S3 latency; warm request counts are byte-identical across runs, while cold moves about 2% because concurrent segments initialise their lazy bloom cells in a different order. |
 | Is `cube_index` enabled by any deployed configuration? | Safe to delete in Phase 1 | **Answered 2026-12-05: no.** No production code path passes a cube config, and the table configuration format has no cube field, so no deployment can enable it. |
-| Is star-tree partial state expressible as DataFusion partial-aggregate output for every supported function, including HLL? | Core of Phase 4 | **Answered 2026-12-06: yes for every function, with two small storage changes.** DataFusion 55.1's state layouts match the star-tree's stored types for `COUNT`, HLL and `Int64`/`Float64` metric columns, and a spike (`tests/integration/star_tree_partial_state_spike.rs`) proves it through `StarTreeQuerier`: `AggregateExec(Final)` over the union of star-tree state and `AggregateExec(Partial)` over a raw scan returns the same answer as a plain aggregate, grouped and ungrouped, with NULLs. Two gaps need storage work: `SUM`/`MIN`/`MAX` return their accumulator seed instead of NULL so an all-NULL group diverges, and `SUM` on unsigned / `MIN`/`MAX` on narrower or unsigned or `Float32` columns cannot supply DataFusion's state type as stored. Per-function mapping: [Partial-state mapping](#partial-state-mapping-fla-199). |
+| Is star-tree partial state expressible as DataFusion partial-aggregate output for every supported function, including HLL? | Core of Phase 4 | **Answered 2026-12-06: yes for every function, with two small storage changes.** DataFusion 55.1's state layouts match the star-tree's stored types for `COUNT`, HLL and `Int64`/`Float64` metric columns, and a spike (`tests/integration/star_tree_partial_state_spike.rs`) proves it through `StarTreeQuerier`: `AggregateExec(Final)` over the union of star-tree state and `AggregateExec(Partial)` over a raw scan returns the same answer as a plain aggregate, grouped and ungrouped, with NULLs. Two gaps need storage work: `SUM`/`MIN`/`MAX` return their accumulator seed instead of NULL so an all-NULL group diverges (closed by FLA-261), and `SUM` on unsigned / `MIN`/`MAX` on narrower or unsigned or `Float32` columns cannot supply DataFusion's state type as stored. Per-function mapping: [Partial-state mapping](#partial-state-mapping-fla-199). |
 
 ### Partial-state mapping (FLA-199)
 
@@ -420,24 +420,21 @@ value per metric.
 
 | Function | DataFusion 55.1 partial state | Star-tree stores today | Exact? |
 |---|---|---|---|
-| `SUM(int)` | Coerced: `Int8`/`Int16`/`Int32` ⇒ `Int64`, `UInt8`/`UInt16`/`UInt32` ⇒ **`UInt64`**, `Int64` ⇒ `Int64`; nullable; empty accumulator state is NULL | `Int64` widened sum, seeded `0` | `Int64` sources only; **unsigned sources cannot supply `UInt64` state**; all-NULL groups diverge |
-| `SUM(float)` | `Float64` (`Float32` is coerced up to it); nullable; empty state is NULL | `Float64` widened sum, seeded `0.0` | Yes for `Float64`/`Float32`; all-NULL groups diverge |
+| `SUM(int)` | Coerced: `Int8`/`Int16`/`Int32` ⇒ `Int64`, `UInt8`/`UInt16`/`UInt32` ⇒ **`UInt64`**, `Int64` ⇒ `Int64`; nullable; empty accumulator state is NULL | `Int64` widened sum, NULL until a value is seen | `Int64` sources only; **unsigned sources cannot supply `UInt64` state** |
+| `SUM(float)` | `Float64` (`Float32` is coerced up to it); nullable; empty state is NULL | `Float64` widened sum, NULL until a value is seen | Yes for `Float64`/`Float32` |
 | `COUNT(*)` | `Int64`, **non-nullable**, counts rows | `Int64` `*_COUNT`, counts rows | Yes |
 | `COUNT(column)` | `Int64`, **non-nullable**, counts non-NULL values | `Int64` non-NULL count (`NON_NULL_COUNT_TAG` = 5, FLA-191) | Yes |
-| `MIN`/`MAX(int)` | `Int64` for an `Int64` source; **keeps the source type** otherwise (`MIN(int32)` ⇒ `Int32`, `MIN(uint64)` ⇒ `UInt64`); nullable; empty state is NULL | `Int64` widened (every integer width), seeded `i64::MAX` / `i64::MIN` | Only for `Int64` sources; all-NULL groups diverge |
-| `MIN`/`MAX(float)` | `Float64` for a `Float64` source; **`Float32` for a `Float32` source**; nullable; empty state is NULL | `Float64` widened, seeded `+inf` / `-inf` | Only for `Float64` sources; all-NULL groups diverge |
+| `MIN`/`MAX(int)` | `Int64` for an `Int64` source; **keeps the source type** otherwise (`MIN(int32)` ⇒ `Int32`, `MIN(uint64)` ⇒ `UInt64`); nullable; empty state is NULL | `Int64` widened (every integer width), NULL until a value is seen | Only for `Int64` sources |
+| `MIN`/`MAX(float)` | `Float64` for a `Float64` source; **`Float32` for a `Float32` source**; nullable; empty state is NULL | `Float64` widened, NULL until a value is seen, ordered by IEEE 754 total order | Only for `Float64` sources |
 | `DISTINCT_COUNT_HLL` | `Binary` field `hll_sketch`, nullable, holding `HyperLogLog::serialize()` (`[log2m] ++ registers`) | `Binary`, the same `HyperLogLog::serialize()`, merged with `HyperLogLog::merge` | Yes, byte-identical; `log2m` must agree (`DEFAULT_LOG2M` = 8) |
 
-**Two storage changes, both small.** The state-type column above is measured, per
-source type, through DataFusion's own coercion and `state_fields` (see
-`source_type_state_types_vs_star_tree_storage` in the spike):
+**Two storage changes, both small; the first is done (FLA-261).** The state-type
+column above is measured, per source type, through DataFusion's own coercion and
+`state_fields` (see `source_type_state_types_vs_star_tree_storage` in the spike):
 
-1. `SUM`/`MIN`/`MAX` must be able to emit NULL for a node that saw no non-NULL
-   value. Their accumulators seed with `0`, `i64::MAX`/`i64::MIN` or `±inf`, and
-   the star-tree stores that seed, so a `Final` aggregate emits a non-NULL
-   sentinel where SQL says NULL: the seed as stored for integers, and
-   `f64::MAX`/`f64::MIN` for float `MIN`/`MAX`, because the groups accumulator
-   starts there. One "saw a non-NULL value" bit per metric per node fixes this.
+1. Done: `SUM`/`MIN`/`MAX` of a node that saw no non-NULL value is stored and
+   returned as NULL. Before, the accumulator seed was stored, so an all-NULL group
+   gave a non-NULL sentinel where SQL says NULL.
 2. A metric whose DataFusion state type differs from `Int64`/`Float64` cannot be
    supplied as stored. That covers **`SUM` on `UInt8`/`UInt16`/`UInt32`** (state
    `UInt64`, star-tree `Int64`), `SUM` on `UInt64`, and `MIN`/`MAX` on
@@ -451,17 +448,9 @@ option is to require `Int64`/`Float64` metric columns for index eligibility and
 reject narrower or unsigned ones when they are `MIN`/`MAX`/`SUM`, which keeps the
 storage change to item 1 only; either choice is recorded as open decision 6.
 
-One further difference the spike records rather than fixes: `StarTreeQuerier` declares
-every metric field non-nullable (`src/star_tree/query.rs`), while `SUM`, `MIN`, `MAX`
-and HLL state is nullable and only `COUNT` state is not. Measured, the consequence is
-milder than it looks: `AggregateExec(Final)` accepts a non-nullable input declaration
-and takes its output nullability from `state_fields`, and `UnionExec` accepts it too —
-it makes each union field nullable when *either* input declares it nullable, so a
-non-nullable star-tree input cannot make the union non-nullable on its own. What is
-rejected — by `RecordBatch` construction — is a real NULL under a non-nullable
-declaration. So the mismatch stays latent while the star-tree never emits NULL, and
-becomes a hard error exactly when the all-NULL fix above starts emitting one; that fix
-must therefore also make the field nullable.
+`StarTreeQuerier` declares `SUM`, `MIN` and `MAX` fields nullable and `COUNT` and
+HLL fields not: a NULL under a non-nullable declaration is rejected at
+`RecordBatch` construction.
 
 `AVG` is not a gap in this mapping, because it is not star-tree-expressible as one
 metric at all: DataFusion's `avg` state is two fields (`UInt64` count and `Float64`
@@ -477,8 +466,8 @@ with a plain `AggregateExec(Single)`, grouped and ungrouped, with NULLs present.
 
 Narrower tests pin the limits above so the table cannot drift from the code: an
 all-NULL group driven through both plans, the state type measured for every source
-width `Int8`–`UInt64` and `Float32`/`Float64` against the stored type, the exact
-seed values, and `avg`'s two-field state.
+width `Int8`–`UInt64` and `Float32`/`Float64` against the stored type, the NULL
+state of an all-NULL node, and `avg`'s two-field state.
 
 ### The vendored patch after the reset
 

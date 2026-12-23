@@ -846,12 +846,11 @@ mod tests {
         }
     }
 
-    /// Every metric the querier emits is declared non-nullable, while only
-    /// `COUNT` state is non-nullable in `DataFusion`.
-    ///
-    /// `SUM`, `MIN`, `MAX` and HLL state is nullable; `COUNT` state is not.
+    /// The querier declares `SUM`, `MIN` and `MAX` nullable, as `DataFusion`
+    /// declares their state, and `COUNT` and `HLL` not: it always has a count
+    /// and a sketch.
     #[test]
-    fn querier_metric_fields_are_non_nullable_but_sum_min_max_state_is_nullable() {
+    fn querier_metric_fields_are_nullable_for_sum_min_and_max() {
         let schema = table_schema();
         let tree = StarTree::from_rows(&covered_rows());
         let queried = StarTreeQuerier::new(&tree.index)
@@ -859,12 +858,13 @@ mod tests {
             .expect("the querier must serve the fixture");
 
         for (idx, func) in AggFn::ALL.iter().enumerate() {
-            assert!(
-                !queried.schema().field(idx).is_nullable(),
-                "{}: the querier marks metrics non-nullable",
+            let is_count = matches!(func, AggFn::CountAmount | AggFn::CountStar);
+            assert_eq!(
+                queried.schema().field(idx).is_nullable(),
+                !is_count && !matches!(func, AggFn::HllUsers),
+                "{}: querier nullability",
                 func.alias()
             );
-            let is_count = matches!(func, AggFn::CountAmount | AggFn::CountStar);
             assert_eq!(
                 single_state_field(*func, &schema).is_nullable(),
                 !is_count,
@@ -887,8 +887,7 @@ mod tests {
     /// - What *is* rejected is a batch that really contains a NULL in a column
     ///   declared non-nullable, at `RecordBatch` construction.
     ///
-    /// So the mismatch stays latent while the star-tree never emits NULL, and
-    /// becomes a hard error at the point the all-NULL fix starts emitting one.
+    /// So a star-tree that emits NULL has to declare the column nullable.
     #[tokio::test]
     async fn non_nullable_declarations_are_accepted_until_a_null_is_emitted() {
         let schema = table_schema();
@@ -980,12 +979,12 @@ mod tests {
         );
     }
 
-    /// The exact seed values the mapping table quotes for an all-`NULL` node.
+    /// The state the mapping table quotes for an all-`NULL` node.
     ///
     /// Read through the querier, so a change in the builder or the reader fails
     /// here and the table gets revisited.
     #[test]
-    fn seed_values_are_the_documented_ones() {
+    fn all_null_node_state_is_null() {
         let schema = table_schema();
         let all_null = vec![Row {
             region: "only",
@@ -996,8 +995,6 @@ mod tests {
         let tree = StarTree::from_rows(&all_null);
         let state = tree.state_batch(&schema, &[]);
 
-        // Compare bit patterns: these assert the exact stored seed, and float
-        // `==` is the very equality the seeds exploit.
         let expect = |func: AggFn| -> ScalarValue {
             let idx = AggFn::ALL
                 .iter()
@@ -1006,18 +1003,12 @@ mod tests {
             ScalarValue::try_from_array(state.column(idx), 0).expect("scalar")
         };
 
-        assert_eq!(expect(AggFn::SumAmount), ScalarValue::Int64(Some(0)));
-        assert_eq!(expect(AggFn::MinAmount), ScalarValue::Int64(Some(i64::MAX)));
-        assert_eq!(expect(AggFn::MaxAmount), ScalarValue::Int64(Some(i64::MIN)));
-        assert_eq!(expect(AggFn::SumScore), ScalarValue::Float64(Some(0.0)));
-        assert_eq!(
-            expect(AggFn::MinScore),
-            ScalarValue::Float64(Some(f64::INFINITY))
-        );
-        assert_eq!(
-            expect(AggFn::MaxScore),
-            ScalarValue::Float64(Some(f64::NEG_INFINITY))
-        );
+        for func in [AggFn::SumAmount, AggFn::MinAmount, AggFn::MaxAmount] {
+            assert_eq!(expect(func), ScalarValue::Int64(None), "{}", func.alias());
+        }
+        for func in [AggFn::SumScore, AggFn::MinScore, AggFn::MaxScore] {
+            assert_eq!(expect(func), ScalarValue::Float64(None), "{}", func.alias());
+        }
         // COUNT and HLL are already the right state: nothing was counted.
         assert_eq!(expect(AggFn::CountAmount), ScalarValue::Int64(Some(0)));
         assert_eq!(expect(AggFn::CountStar), ScalarValue::Int64(Some(1)));
@@ -1055,17 +1046,14 @@ mod limits {
 
     /// A group whose metric values are all `NULL`.
     ///
-    /// `DataFusion`'s partial state for `SUM`, `MIN` and `MAX` over an all-`NULL`
-    /// group is `SQL` `NULL`: the accumulator has seen no value. The star-tree
-    /// stores and returns its accumulator seed instead, so feeding it to a
-    /// final aggregate produces a value where `SQL` says `NULL`.
+    /// `DataFusion`'s partial state for `SUM`, `MIN` and `MAX` over such a group
+    /// is `SQL` `NULL`, and so is the star-tree's: fed to a final aggregate it
+    /// gives the plain aggregate's answer for every function.
     ///
     /// The test drives this through real `AggregateExec(Final)` and
-    /// `AggregateExec(Single)` plans, so it is a behaviour claim, not a
-    /// whitespace claim. It also pins the functions that *are* exact over an
-    /// all-`NULL` group (`COUNT`, `HLL`), which is why the mapping is per function.
+    /// `AggregateExec(Single)` plans, so it is a behaviour claim.
     #[tokio::test]
-    async fn all_null_group_star_tree_state_diverges_from_plain_aggregate() {
+    async fn all_null_group_star_tree_state_matches_plain_aggregate() {
         let schema = table_schema();
         // `allnull` has two rows whose every metric is NULL; `hasval` is a
         // control so the root has more than one child.
@@ -1101,41 +1089,13 @@ mod limits {
 
         assert_eq!(actual.num_rows(), 2, "two groups expected");
 
-        // Exact over an all-NULL group: COUNT(amount)=0, COUNT(*)=2, HLL=0.
         // Aggregates start after the leading group column.
-        for func in [AggFn::CountAmount, AggFn::CountStar, AggFn::HllUsers] {
+        for func in AggFn::ALL {
             let idx = column_index(func) + 1;
             assert_eq!(
                 actual.column(idx),
                 expected.column(idx),
-                "{} must already be exact over an all-NULL group",
-                func.alias()
-            );
-        }
-
-        // Divergent over an all-NULL group: the stored seed leaks out where the
-        // plain aggregate is NULL. `MIN`/`MAX` on floats are included: the
-        // final aggregate turns the `+inf`/`-inf` seed into a non-NULL
-        // sentinel (`f64::MAX`/`f64::MIN`), not `NULL`.
-        for func in [
-            AggFn::SumAmount,
-            AggFn::MinAmount,
-            AggFn::MaxAmount,
-            AggFn::SumScore,
-            AggFn::MinScore,
-            AggFn::MaxScore,
-        ] {
-            let idx = column_index(func) + 1;
-            let got = ScalarValue::try_from_array(actual.column(idx), 0).expect("scalar");
-            let want = ScalarValue::try_from_array(expected.column(idx), 0).expect("scalar");
-            assert!(
-                want.is_null(),
-                "{}: plain aggregate over an all-NULL group must be NULL, got {want:?}",
-                func.alias()
-            );
-            assert!(
-                !got.is_null(),
-                "{}: star-tree state currently returns a non-NULL sentinel",
+                "{} over an all-NULL group",
                 func.alias()
             );
         }

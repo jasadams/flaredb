@@ -41,6 +41,112 @@ async fn index_total_sum() {
     h.assert_uses_index("SELECT SUM(duration_ms) FROM t").await;
 }
 
+/// An index file of an older format is not used: the segment is scanned, with
+/// correct results, until the index has been rebuilt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_format_index_is_scanned_until_rebuilt() {
+    use rust_olap::index_state::SidecarKind;
+    use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+
+    let h = build_indexed_harness().await;
+    let sql = "SELECT country, SUM(duration_ms) FROM t GROUP BY country ORDER BY country";
+    h.assert_uses_index(sql).await;
+    let expected = fla189_rows(&h.execute_sql(sql).await);
+
+    // What an older server left: its format version in the file, and the hash
+    // that version gave the configuration in the record.
+    let (config, segment) = {
+        let catalog = h.catalog.read().unwrap();
+        let table = catalog.get_table("t").unwrap();
+        let found = (
+            table.star_tree_config().unwrap().clone(),
+            table.segments()[0].clone(),
+        );
+        drop(catalog);
+        found
+    };
+    let mut state = segment.indexes.star_tree.clone().unwrap();
+    let path = h
+        .tmp_dir
+        .path()
+        .join("data/tables/t")
+        .join(&segment.id)
+        .join(&state.files[0]);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[8..12].copy_from_slice(&6_u32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    state.config_hash = "built-by-an-older-format".to_owned();
+    h.catalog
+        .write()
+        .unwrap()
+        .set_segment_index("t", &segment.id, SidecarKind::StarTree, Some(state))
+        .unwrap();
+
+    h.assert_scan_fallback(sql).await;
+    assert_eq!(fla189_rows(&h.execute_sql(sql).await), expected);
+
+    let mut indexer = BackgroundIndexer::new(Arc::clone(&h.catalog), h.tmp_dir.path().join("data"));
+    indexer.start();
+    indexer.submit(vec![IndexJob {
+        table_name: "t".to_owned(),
+        segment_id: segment.id.clone(),
+        action: IndexAction::StarTree {
+            config_hash: config.config_hash(),
+            config,
+        },
+    }]);
+    indexer.shutdown().await;
+
+    h.assert_uses_index(sql).await;
+    assert_eq!(fla189_rows(&h.execute_sql(sql).await), expected);
+}
+
+/// The star-tree used to aggregate a dimension's dictionary IDs when a metric
+/// named that dimension's column.
+#[tokio::test]
+async fn metrics_on_dimension_columns_aggregate_the_values() {
+    let metric = |column: &str, functions: Vec<AggregationFunction>| MetricAggregation {
+        column: column.to_owned(),
+        functions,
+    };
+    let h = OptimizationTestHarness::builder()
+        .table("t", "level,tag\n-18,a\n-17,a\n-14,b\n-14,\n")
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec!["level".to_owned(), "tag".to_owned()],
+            metric_aggregations: vec![
+                metric(
+                    "level",
+                    vec![AggregationFunction::Sum, AggregationFunction::Max],
+                ),
+                metric(
+                    "tag",
+                    vec![
+                        AggregationFunction::Count,
+                        AggregationFunction::DistinctCountHll,
+                    ],
+                ),
+            ],
+            max_leaf_records: 1,
+        })
+        .build()
+        .await;
+
+    let sums = "SELECT tag, SUM(level), MAX(level) FROM t GROUP BY tag ORDER BY tag";
+    h.assert_uses_index(sums).await;
+    assert_eq!(
+        fla189_rows(&h.execute_sql(sums).await),
+        [["a", "-35", "-17"], ["b", "-14", "-14"], ["", "-14", "-14"]]
+    );
+
+    let counts = "SELECT level, COUNT(tag), DISTINCTCOUNTHLL(tag) FROM t \
+                  GROUP BY level ORDER BY level";
+    h.assert_uses_index(counts).await;
+    assert_eq!(
+        fla189_rows(&h.execute_sql(counts).await),
+        [["-18", "1", "1"], ["-17", "1", "1"], ["-14", "1", "1"]]
+    );
+}
+
 #[tokio::test]
 async fn index_count_star() {
     let h = build_indexed_harness().await;
@@ -2637,192 +2743,10 @@ fn fla191_star_count(
     )
 }
 
-fn fla191_request(column: &str) -> rust_olap::segment_query::AggregationRequest {
-    rust_olap::segment_query::AggregationRequest {
-        group_by: vec![],
-        aggregates: vec![rust_olap::segment_query::AggregateExpr {
-            column: column.to_owned(),
-            function: rust_olap::segment_query::AggFunction::Count,
-        }],
-        predicates: vec![],
-        range_predicates: vec![],
-        exclusion_predicates: vec![],
-        in_predicates: vec![],
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed() {
-    let h = build_fla191_legacy_harness().await;
-    install_legacy_star_tree_index(&h);
-    let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
-    h.assert_scan_fallback(sql).await;
-    assert_eq!(
-        fla189_rows(&h.execute_sql(sql).await),
-        vec![vec!["2", "4", "30"]]
-    );
-    let unaffected =
-        "SELECT COUNT(*),SUM(duration_ms),DISTINCTCOUNTHLL(session) FROM t WHERE country = 'US'";
-    h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
-    h.assert_partial_index(unaffected).await;
-    assert_eq!(
-        fla189_rows(&h.execute_sql(unaffected).await),
-        vec![vec!["4", "30", "2"]],
-        "legacy COUNT(*)/SUM/HLL remain accelerated and hot HLL merges"
-    );
-}
-
-// The public writer accepts in-memory metric stores. Materialize the actual old
-// reader's states without replacing its provenance or rebuilding any aggregates.
-fn fla191_materialize_legacy(
-    mut index: rust_olap::star_tree::builder::StarTreeIndex,
-) -> rust_olap::star_tree::builder::StarTreeIndex {
-    use rust_olap::star_tree::builder::{
-        InMemoryMetrics, METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64, MetricStore,
-        MetricValue,
-    };
-    let columns = (0..index.metric_specs.len())
-        .map(|column| {
-            let tag = index.metric_store.metric_tag(column).unwrap();
-            (0..index.num_docs)
-                .map(|row| match tag {
-                    METRIC_TAG_INT64 => {
-                        MetricValue::Int64(index.metric_store.read_i64(column, row).unwrap())
-                    }
-                    METRIC_TAG_FLOAT64 => {
-                        MetricValue::Float64(index.metric_store.read_f64(column, row).unwrap())
-                    }
-                    METRIC_TAG_BINARY => {
-                        MetricValue::Binary(index.metric_store.read_bytes(column, row).unwrap())
-                    }
-                    other => panic!("unexpected actual legacy metric type tag: {other}"),
-                })
-                .collect()
-        })
-        .collect();
-    index.metric_store = MetricStore::InMemory(InMemoryMetrics { columns });
-    index
-}
-
-#[test]
-fn fla191_legacy_round_trip_never_certifies_and_atomic_cache_replacement_reloads() {
-    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("star_tree.idx");
-    std::fs::copy(fla191_fixture("legacy-star-tree.idx"), &path).unwrap();
-    let cache = rust_olap::index_cache::StarTreeIndexCache::new(1024 * 1024);
-    let legacy = cache.get_or_load(&path).unwrap();
-    assert!(
-        fla191_star_count(&legacy, "duration_ms").is_err(),
-        "genuine old artifact contains wrong COUNT(column), must reject direct service"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[fla191_star_count(&legacy, "*").unwrap()]),
-        2
-    );
-    let rewritten = root.path().join("legacy-rewritten.idx");
-    fla191_materialize_legacy(StarTreeIndex::read_from(&path).unwrap())
-        .write_to(&rewritten)
-        .unwrap();
-    let reread = StarTreeIndex::read_from(&rewritten).unwrap();
-    assert!(
-        fla191_star_count(&reread, "duration_ms").is_err(),
-        "read-write cannot certify precomputed wrong states"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[fla191_star_count(&reread, "*").unwrap()]),
-        2
-    );
-    let corrected = StarTreeBuilder::build(&[fla191_raw_batch()], &fla191_config()).unwrap();
-    let replacement = root.path().join("replacement.idx");
-    corrected.write_to(&replacement).unwrap();
-    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    std::fs::File::open(&replacement)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(modified))
-        .unwrap();
-    std::fs::rename(&replacement, &path).unwrap();
-    let current = cache.get_or_load(&path).unwrap();
-    assert!(
-        !Arc::ptr_eq(&legacy, &current),
-        "same path and mtime replacement must refresh cached capability and states"
-    );
-    assert_eq!(cache.miss_count(), 2);
-    assert_eq!(
-        fla90_scalar_i64(&[fla191_star_count(&current, "duration_ms").unwrap()]),
-        1
-    );
-    assert!(
-        fla191_star_count(&legacy, "duration_ms").is_err(),
-        "old lazy Arc cannot acquire the replacement's certification"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[fla191_star_count(&legacy, "*").unwrap()]),
-        2
-    );
-}
-
-#[test]
-fn fla191_foreign_iceberg_segment_respects_artifact_count_capability() {
-    use rust_olap::iceberg_startree::segment::IcebergStarTreeSegment;
-    use rust_olap::segment_query::Segment;
-    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
-    let legacy = IcebergStarTreeSegment::new(
-        Arc::from("lake.bench.events"),
-        rust_olap::index_catalog::SnapshotId(17),
-        Arc::new(StarTreeIndex::read_from(&fla191_fixture("legacy-star-tree.idx")).unwrap()),
-        fla191_config(),
-    );
-    assert!(
-        !legacy.can_use_index(&fla191_request("duration_ms")),
-        "foreign admission cannot trust legacy COUNT(column)"
-    );
-    assert!(legacy.query(&fla191_request("duration_ms")).is_err());
-    assert!(legacy.can_use_index(&fla191_request("*")));
-    assert_eq!(
-        fla90_scalar_i64(&[legacy.query(&fla191_request("*")).unwrap()]),
-        2
-    );
-    let corrected = IcebergStarTreeSegment::new(
-        Arc::from("lake.bench.events"),
-        rust_olap::index_catalog::SnapshotId(17),
-        Arc::new(StarTreeBuilder::build(&[fla191_raw_batch()], &fla191_config()).unwrap()),
-        fla191_config(),
-    );
-    assert!(corrected.can_use_index(&fla191_request("duration_ms")));
-    assert_eq!(
-        fla90_scalar_i64(&[corrected.query(&fla191_request("duration_ms")).unwrap()]),
-        1
-    );
-}
-
-#[test]
-fn fla191_count_column_hash_change_does_not_invalidate_unaffected_configs() {
-    let mut config = fla191_config();
-    assert_ne!(
-        config.config_hash(),
-        "8bfd74eccf648eb0ab9f547db40bf6bd3b766f71752da6560bb86c73864dbcce",
-        "COUNT(column) semantics change should schedule a rebuild of this old config"
-    );
-    for metric in &mut config.metric_aggregations {
-        if metric.column != "*" {
-            metric
-                .functions
-                .retain(|function| *function != AggregationFunction::Count);
-        }
-    }
-    assert_eq!(
-        config.config_hash(),
-        "8b38ec9ded86e6b25cb01be178685fff245bc3ed3f5e7d6834ec222c34a66560",
-        "COUNT(*)/SUM/HLL-only config hashes must remain byte-for-byte compatible"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
     use datafusion::arrow::array::{Int64Array, StringArray};
-    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
+    use rust_olap::star_tree::builder::StarTreeBuilder;
     let source = fla191_raw_batch();
     let mut columns = source.columns().to_vec();
     columns[4] = Arc::new(Int64Array::from(vec![None::<i64>, None]));
@@ -2836,11 +2760,7 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
         .unwrap()
         .functions
         .push(AggregationFunction::Count);
-    let index = StarTreeBuilder::build(&[all_null.clone()], &config).unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("corrected.idx");
-    index.write_to(&path).unwrap();
-    let restored = StarTreeIndex::read_from(&path).unwrap();
+    let restored = StarTreeBuilder::build(std::slice::from_ref(&all_null), &config).unwrap();
     for (column, expected) in [("duration_ms", 0), ("session", 1), ("*", 2)] {
         assert_eq!(
             fla90_scalar_i64(&[fla191_star_count(&restored, column).unwrap()]),
@@ -2893,10 +2813,7 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
         oracle,
         vec![vec!["DE", "0", "1", "2"], vec!["US", "1", "1", "2"]]
     );
-    let index = StarTreeBuilder::build(&[grouped.clone()], &config).unwrap();
-    let path = root.path().join("corrected-grouped.idx");
-    index.write_to(&path).unwrap();
-    let index = StarTreeIndex::read_from(&path).unwrap();
+    let index = StarTreeBuilder::build(std::slice::from_ref(&grouped), &config).unwrap();
     let result = rust_olap::star_tree::query::StarTreeQuerier::new(&index)
         .query(
             &[rust_olap::star_tree::query::DimensionPredicate {
@@ -2923,127 +2840,10 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
-    use rust_olap::segment_query::Segment;
-    use rust_olap::star_tree::builder::StarTreeIndex;
-    for (raw_file, legacy_file, expected_index, expected_count) in [
-        (
-            "raw-nonnull-required-schema.parquet",
-            "legacy-nonnull",
-            true,
-            2,
-        ),
-        (
-            "raw-nonnull-nullable-schema.parquet",
-            "legacy-nonnull",
-            true,
-            2,
-        ),
-        (
-            "raw-nonnull-unknown-statistics.parquet",
-            "legacy-nonnull",
-            false,
-            2,
-        ),
-        ("raw.parquet", "legacy", false, 1),
-    ] {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::copy(fla191_fixture(raw_file), root.path().join("data.parquet")).unwrap();
-        // The fixture carries pre-FLA-242 artifact bytes; it lives under a
-        // generation name and the segment records that name.
-        let filename = "startree.1.idx";
-        let legacy = format!("{legacy_file}-star-tree.idx");
-        std::fs::copy(fla191_fixture(&legacy), root.path().join(filename)).unwrap();
-        let config = fla191_config();
-        let indexes = rust_olap::index_state::SegmentIndexes {
-            star_tree: Some(rust_olap::index_state::IndexState::built_now(
-                config.config_hash(),
-                None,
-                1,
-                vec![filename.to_owned()],
-            )),
-            ..Default::default()
-        };
-        let segment = Arc::new(
-            rust_olap::parquet_segment::ParquetSegment::new(
-                root.path().to_owned(),
-                root.path()
-                    .join("data.parquet")
-                    .to_string_lossy()
-                    .into_owned(),
-                fla191_read_raw(raw_file).schema(),
-                Some(config),
-                None,
-                2,
-            )
-            .with_index_catalog(
-                Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
-                "",
-                indexes,
-            ),
-        );
-        let request = fla191_request("duration_ms");
-        assert!(
-            !segment.can_use_index(&request),
-            "capability check must be conservative and perform no lazy IO before prepare"
-        );
-        Arc::clone(&segment)
-            .prepare_scan_provider(&request)
-            .await
-            .unwrap();
-        assert_eq!(
-            segment.can_use_index(&request),
-            expected_index,
-            "raw={raw_file}: schema-required or exact zero metadata permits this file only; unknown/positive must scan"
-        );
-        assert_eq!(
-            fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
-            expected_count
-        );
-        if expected_index {
-            let index = StarTreeIndex::read_from(&root.path().join(filename)).unwrap();
-            assert!(
-                fla191_star_count(&index, "duration_ms").is_err(),
-                "source proof must not mutate a legacy artifact's persistent certification"
-            );
-            let rewritten = root.path().join("rewritten.idx");
-            fla191_materialize_legacy(index)
-                .write_to(&rewritten)
-                .unwrap();
-            assert!(
-                fla191_star_count(
-                    &StarTreeIndex::read_from(&rewritten).unwrap(),
-                    "duration_ms"
-                )
-                .is_err()
-            );
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla191_mixed_legacy_files_do_not_share_nonnull_proof() {
-    let h = build_fla191_mixed_harness().await;
-    install_mixed_legacy_indexes(&h);
-    let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
-    let path = h.query_path(sql).await;
-    assert_eq!(path.path, QueryPath::SegmentQuery);
-    assert_eq!(
-        (path.indexed_segments, path.scan_segments),
-        (1, 1),
-        "one proven nonnull file cannot bless its nullable sibling: {path:?}"
-    );
-    assert_eq!(
-        fla189_rows(&h.execute_sql(sql).await),
-        vec![vec!["3", "4", "40"]]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
     use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int8Array, NullArray, StringArray};
     use datafusion::arrow::datatypes::{Field, Int8Type, Schema};
-    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
+    use rust_olap::star_tree::builder::StarTreeBuilder;
     let dictionary = DictionaryArray::<Int8Type>::try_new(
         Int8Array::from(vec![0_i8, 1_i8]),
         Arc::new(StringArray::from(vec![Some("a"), None])),
@@ -3074,7 +2874,6 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
         max_leaf_records: 1,
     };
     let mut evidence = Vec::new();
-    let root = tempfile::tempdir().unwrap();
     for (label, values, expected) in variants {
         let schema = Arc::new(Schema::new(vec![
             Field::new(
@@ -3109,10 +2908,7 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
                 .await
                 .unwrap(),
         );
-        let index = StarTreeBuilder::build(&[batch.clone()], &config).unwrap();
-        let path = root.path().join(format!("{label}.idx"));
-        index.write_to(&path).unwrap();
-        let index = StarTreeIndex::read_from(&path).unwrap();
+        let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config).unwrap();
         let star = fla189_rows(&[rust_olap::star_tree::query::StarTreeQuerier::new(&index)
             .query(
                 &[],
@@ -3856,4 +3652,247 @@ async fn upsert_validity_bitmap_applies_to_in_and_or_scans() {
         let expected = if sql.ends_with("'/a'") { "0" } else { "1" };
         assert_eq!(rows, vec![expected.to_owned()], "{sql}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// SUM, MIN and MAX of no values, of NaN and of signed zeros
+// ---------------------------------------------------------------------------
+
+/// `v` (Int64) and `f` (Float64) with SUM, MIN and MAX, split on `k` then `j`,
+/// one record per leaf so grouping on `j` is answered by star nodes.
+fn extremes_config() -> StarTreeConfig {
+    let metric = |column: &str, functions: Vec<AggregationFunction>| MetricAggregation {
+        column: column.to_owned(),
+        functions,
+    };
+    let sum_min_max = vec![
+        AggregationFunction::Sum,
+        AggregationFunction::Min,
+        AggregationFunction::Max,
+    ];
+    let mut v_functions = sum_min_max.clone();
+    v_functions.extend([
+        AggregationFunction::Count,
+        AggregationFunction::DistinctCountHll,
+    ]);
+    StarTreeConfig {
+        dimensions_split_order: vec!["k".to_owned(), "j".to_owned()],
+        metric_aggregations: vec![metric("v", v_functions), metric("f", sum_min_max)],
+        max_leaf_records: 1,
+    }
+}
+
+/// The same table twice, with the star-tree and without it.
+async fn with_and_without_index(
+    segments: &[&str],
+) -> (OptimizationTestHarness, OptimizationTestHarness) {
+    let builder = || {
+        let mut builder = OptimizationTestHarness::builder().table("t", segments[0]);
+        for segment in &segments[1..] {
+            builder = builder.extra_segment(segment);
+        }
+        builder
+    };
+    (
+        builder().star_tree_config(extremes_config()).build().await,
+        builder().build().await,
+    )
+}
+
+/// The rows of `sql`, without recording its plan: these tests ask the same
+/// few shapes of many groups.
+async fn unrecorded_rows(h: &OptimizationTestHarness, sql: &str) -> Vec<Vec<String>> {
+    let plan = h.plan_unrecorded(sql).await;
+    let batches = datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    fla189_rows(&batches)
+}
+
+/// `sql` must be answered from the star-tree with the rows the scan returns.
+async fn assert_index_matches_scan(
+    indexed: &OptimizationTestHarness,
+    scanned: &OptimizationTestHarness,
+    sql: &str,
+) -> Vec<Vec<String>> {
+    let info = extract_query_path(&indexed.plan_unrecorded(sql).await);
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{sql}: {info:?}");
+    assert_eq!(info.scan_segments, 0, "{sql}: {info:?}");
+    assert!(info.indexed_segments > 0, "{sql}: {info:?}");
+    let expected = unrecorded_rows(scanned, sql).await;
+    assert_eq!(unrecorded_rows(indexed, sql).await, expected, "{sql}");
+    expected
+}
+
+const NULLABLE_SELECT: &str = "SUM(v), MIN(v), MAX(v), SUM(f), MIN(f), MAX(f), COUNT(v)";
+
+#[tokio::test]
+async fn sum_min_max_of_only_nulls_are_null_from_the_star_tree() {
+    // k = 'b' and j = 'z' hold only NULLs; j = 'z' spans several k.
+    let (indexed, scanned) = with_and_without_index(&[
+        "k,j,v,f\na,x,1,1.5\na,y,3,2.5\nb,x,,\nb,y,,\nc,x,-5,4.0\nc,y,7,2.0\na,z,,\nc,z,,\n",
+    ])
+    .await;
+    let nulls_then_count = ["", "", "", "", "", "", "0"];
+    indexed
+        .assert_uses_index("SELECT j, SUM(v), MIN(f) FROM t GROUP BY j ORDER BY j")
+        .await;
+
+    for sql in [
+        format!("SELECT k, {NULLABLE_SELECT} FROM t GROUP BY k ORDER BY k"),
+        format!("SELECT j, {NULLABLE_SELECT} FROM t GROUP BY j ORDER BY j"),
+        format!("SELECT k, j, {NULLABLE_SELECT} FROM t GROUP BY k, j ORDER BY k, j"),
+        format!("SELECT {NULLABLE_SELECT} FROM t"),
+    ] {
+        assert_index_matches_scan(&indexed, &scanned, &sql).await;
+    }
+    for filter in ["k = 'b'", "j = 'z'"] {
+        let sql = format!("SELECT {NULLABLE_SELECT} FROM t WHERE {filter}");
+        let rows = assert_index_matches_scan(&indexed, &scanned, &sql).await;
+        assert_eq!(rows, [nulls_then_count], "{sql}");
+    }
+    assert_index_matches_scan(
+        &indexed,
+        &scanned,
+        "SELECT k, DISTINCTCOUNTHLL(v) FROM t GROUP BY k ORDER BY k",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sum_min_max_merge_null_and_valued_segments() {
+    // 'a' has values only in the first segment, 'b' only in the second, 'd' in
+    // neither.
+    let (indexed, scanned) = with_and_without_index(&[
+        "k,j,v,f\na,x,1,1.5\nb,x,,\nd,x,,\ne,x,2,0.5\n",
+        "k,j,v,f\na,x,,\nb,x,4,2.5\nd,x,,\n",
+    ])
+    .await;
+    let grouped = format!("SELECT k, {NULLABLE_SELECT} FROM t GROUP BY k ORDER BY k");
+    indexed.assert_uses_index(&grouped).await;
+    assert_index_matches_scan(&indexed, &scanned, &grouped).await;
+    for filter in ["k = 'a'", "k = 'b'", "k = 'd'"] {
+        let sql = format!("SELECT {NULLABLE_SELECT} FROM t WHERE {filter}");
+        assert_index_matches_scan(&indexed, &scanned, &sql).await;
+    }
+}
+
+/// A grouped scan of a float column holding NaN or both zeros depends on row
+/// order in this `DataFusion` version, so each group is compared with the scan
+/// of that group alone, which orders floats by IEEE 754 total order.
+async fn assert_floats_in_total_order(segments: &[&str], keys: &[&str]) {
+    const SELECT: &str = "SUM(f), MIN(f), MAX(f)";
+    let (indexed, scanned) = with_and_without_index(segments).await;
+    for (column, values) in [("k", keys), ("j", &["x", "y"][..])] {
+        let grouped =
+            format!("SELECT {column}, {SELECT} FROM t GROUP BY {column} ORDER BY {column}");
+        indexed.assert_uses_index(&grouped).await;
+        let grouped_rows = unrecorded_rows(&indexed, &grouped).await;
+        assert_eq!(grouped_rows.len(), values.len(), "{grouped}");
+        for (row, value) in grouped_rows.iter().zip(values) {
+            let sql = format!("SELECT {SELECT} FROM t WHERE {column} = '{value}'");
+            let expected = assert_index_matches_scan(&indexed, &scanned, &sql).await;
+            assert_eq!(row[1..], expected[0], "{grouped}: {value}");
+        }
+    }
+    assert_index_matches_scan(&indexed, &scanned, &format!("SELECT {SELECT} FROM t")).await;
+}
+
+#[tokio::test]
+async fn float_min_max_of_nan_and_signed_zeros_use_total_order() {
+    assert_floats_in_total_order(
+        &["k,j,v,f\n\
+           nan_first,x,1,NaN\nnan_first,y,1,1.0\nnan_first,y,1,2.0\n\
+           nan_last,x,1,1.0\nnan_last,x,1,2.0\nnan_last,y,1,NaN\n\
+           nan_mid,x,1,1.0\nnan_mid,x,1,NaN\nnan_mid,y,1,2.0\n\
+           nan_only,x,1,NaN\nnan_only,y,1,NaN\n\
+           zero_mp,x,1,-0.0\nzero_mp,y,1,0.0\n\
+           zero_pm,x,1,0.0\nzero_pm,y,1,-0.0\n"],
+        &[
+            "nan_first",
+            "nan_last",
+            "nan_mid",
+            "nan_only",
+            "zero_mp",
+            "zero_pm",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn float_min_max_merge_nan_and_signed_zeros_across_segments() {
+    assert_floats_in_total_order(
+        &[
+            "k,j,v,f\na,x,1,NaN\nb,x,1,1.0\nc,y,1,-0.0\nd,y,1,0.0\n",
+            "k,j,v,f\na,x,1,1.0\nb,x,1,NaN\nc,y,1,0.0\nd,y,1,-0.0\n",
+        ],
+        &["a", "b", "c", "d"],
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Group keys
+// ---------------------------------------------------------------------------
+
+/// The same table twice, split on `dimensions` in that order with `SUM(v)`, and
+/// without the star-tree.
+async fn split_on(
+    dimensions: &[&str],
+    csv: &str,
+) -> (OptimizationTestHarness, OptimizationTestHarness) {
+    let config = StarTreeConfig {
+        dimensions_split_order: dimensions.iter().map(|&name| name.to_owned()).collect(),
+        metric_aggregations: vec![MetricAggregation {
+            column: "v".to_owned(),
+            functions: vec![AggregationFunction::Sum],
+        }],
+        max_leaf_records: 1,
+    };
+    let indexed = OptimizationTestHarness::builder()
+        .table("t", csv)
+        .star_tree_config(config)
+        .build()
+        .await;
+    let scanned = OptimizationTestHarness::builder()
+        .table("t", csv)
+        .build()
+        .await;
+    (indexed, scanned)
+}
+
+#[tokio::test]
+async fn group_by_in_another_order_than_the_split_order() {
+    // `j` has more values than `k`, so a key read in the wrong order cannot
+    // even be decoded.
+    let (indexed, scanned) =
+        split_on(&["k", "j"], "k,j,v\na,x,1\nb,x,2\nb,y,4\na,z,8\nb,w,16\n").await;
+    indexed
+        .assert_uses_index("SELECT j, k, SUM(v) FROM t GROUP BY j, k ORDER BY j, k")
+        .await;
+    for sql in [
+        "SELECT j, k, SUM(v) FROM t GROUP BY j, k ORDER BY j, k",
+        "SELECT j, k, SUM(v) FROM t WHERE k = 'b' GROUP BY j, k ORDER BY j, k",
+        "SELECT j, k, SUM(v) FROM t WHERE j <> 'x' GROUP BY j, k ORDER BY j, k",
+    ] {
+        assert_index_matches_scan(&indexed, &scanned, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn group_by_five_dimensions_keeps_every_group_apart() {
+    let (indexed, scanned) = split_on(
+        &["a", "b", "c", "d", "e"],
+        "a,b,c,d,e,v\np,p,p,p,x,1\np,p,p,p,y,2\np,p,p,p,y,4\nq,p,p,p,x,8\n",
+    )
+    .await;
+    let sql = "SELECT a, b, c, d, e, SUM(v) FROM t GROUP BY a, b, c, d, e \
+               ORDER BY a, b, c, d, e";
+    indexed.assert_uses_index(sql).await;
+    assert_index_matches_scan(&indexed, &scanned, sql).await;
+    // The same groups, gathered from leaf rows under a filter.
+    let filtered = "SELECT a, b, c, d, e, SUM(v) FROM t WHERE e <> 'z' \
+                    GROUP BY a, b, c, d, e ORDER BY a, b, c, d, e";
+    assert_index_matches_scan(&indexed, &scanned, filtered).await;
 }

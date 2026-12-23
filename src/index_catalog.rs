@@ -463,12 +463,11 @@ impl ManifestIndexCatalog {
     /// Whether the table's config permits `kind` to resolve at all, BEFORE the
     /// sidecar-existence check.
     ///
-    /// Only the star-tree is config-gated here, mirroring exactly the
-    /// `star_tree_config.is_some()` check in `ParquetSegment::new`
-    /// (`has_star_tree_file = star_tree_config.is_some() && …exists()`). When the
-    /// table is unregistered (`empty()` fallback), the star-tree is permitted so
-    /// the eager accessor path — where star-tree-cache presence is the real
-    /// config gate — stays byte-identical.
+    /// Only the star-tree is config-gated here: it resolves only for a table
+    /// with a star-tree config, and `ParquetSegment::with_index_catalog` also
+    /// requires the recorded config hash to match. When the table is
+    /// unregistered (`empty()` fallback), the star-tree is permitted, and
+    /// star-tree-cache presence is the gate.
     ///
     /// Inverted/bloom/range are NOT config-gated: their resolution hinges solely
     /// on sidecar existence (matching the pre-seam accessors, which checked only

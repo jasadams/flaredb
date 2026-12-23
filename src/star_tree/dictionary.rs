@@ -8,8 +8,8 @@ use datafusion::arrow::array::{
     Int32Array, Int64Array, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    DataType, Date32Type, Date64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::arrow::record_batch::RecordBatch;
 
@@ -504,22 +504,6 @@ fn keys_to_array(data_type: &DataType, keys: &[Option<i64>]) -> Result<ArrayRef>
     })
 }
 
-/// Result of encoding dimension columns across one or more `RecordBatch`es.
-///
-/// Contains the dictionary for each dimension column and the re-encoded
-/// batches where dimension columns have been replaced by `Int32` columns of
-/// dictionary IDs.
-#[derive(Debug)]
-pub struct EncodedDimensions {
-    /// One dictionary per dimension column, in the same order as the
-    /// `dimension_columns` argument to [`encode_dimensions`].
-    pub dictionaries: Vec<DimensionDictionary>,
-
-    /// The input `RecordBatch`es with dimension columns replaced by `Int32`
-    /// encoded columns. Non-dimension columns are passed through unchanged.
-    pub batches: Vec<RecordBatch>,
-}
-
 /// Visit each row of a dimension column as an order-preserving key.
 ///
 /// `None` is a NULL. String columns are not handled here.
@@ -736,85 +720,49 @@ fn encode_column(
     Ok(builder.finish())
 }
 
-/// Dictionary-encode dimension columns across multiple `RecordBatch`es.
+/// Build the dimension dictionaries of `batches` and every row's dictionary
+/// IDs, row by row: `ids[row * dimension_columns.len() + dimension]`.
 ///
-/// For each dimension column listed in `dimension_columns`:
-/// 1. Collects all unique values across all input batches
-/// 2. Builds a [`DimensionDictionary`] with sorted integer IDs
-/// 3. Replaces the original column with an `Int32` column of encoded IDs
-///
-/// Non-dimension columns (metrics, timestamps, etc.) are passed through
-/// unchanged.
+/// `charge` is told the size of the IDs before they are allocated.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - `dimension_columns` is empty
-/// - A dimension column does not exist in a batch
-/// - A dimension column is not a supported dimension type (`Utf8`,
-///   `Utf8View`, integer, `Date32`, `Date64` or `Boolean`)
-pub fn encode_dimensions(
+/// As [`build_dictionary`], and if either list is empty.
+pub(super) fn encode_dimension_ids(
     batches: &[RecordBatch],
     dimension_columns: &[String],
-) -> Result<EncodedDimensions> {
+    charge: impl FnOnce(&[DimensionDictionary], usize) -> Result<()>,
+) -> Result<(Vec<DimensionDictionary>, Vec<i32>)> {
     if dimension_columns.is_empty() {
         bail!("dimension_columns must not be empty");
     }
     if batches.is_empty() {
         bail!("batches must not be empty");
     }
-
-    // Phase 1: Build dictionaries by collecting unique values across all batches.
     let dictionaries: Vec<DimensionDictionary> = dimension_columns
         .iter()
-        .map(|col| build_dictionary(batches, col))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|column| build_dictionary(batches, column))
+        .collect::<Result<_>>()?;
 
-    // Build a lookup from column name → dictionary for efficient access.
-    let dict_by_name: HashMap<&str, &DimensionDictionary> =
-        dictionaries.iter().map(|d| (d.column_name(), d)).collect();
+    let width = dictionaries.len();
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let len = rows
+        .checked_mul(width)
+        .context("too many rows for a star-tree build")?;
+    charge(&dictionaries, len * std::mem::size_of::<i32>())?;
 
-    // Phase 2: Re-encode each batch, replacing dimension columns with Int32.
-    let encoded_batches: Vec<RecordBatch> = batches
-        .iter()
-        .map(|batch| encode_batch(batch, &dict_by_name))
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(EncodedDimensions {
-        dictionaries,
-        batches: encoded_batches,
-    })
-}
-
-/// Encode a single `RecordBatch`, replacing dimension columns with their
-/// dictionary-encoded `Int32` counterparts.
-fn encode_batch(
-    batch: &RecordBatch,
-    dict_by_name: &HashMap<&str, &DimensionDictionary>,
-) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    let mut new_fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
-    let mut new_columns: Vec<Arc<dyn Array>> = Vec::with_capacity(schema.fields().len());
-
-    for (idx, field) in schema.fields().iter().enumerate() {
-        if let Some(dict) = dict_by_name.get(field.name().as_str()) {
-            // Replace this dimension column with Int32 encoded values.
-            let encoded = encode_column(batch, field.name(), dict)?;
-            new_fields.push(Field::new(
-                field.name(),
-                DataType::Int32,
-                field.is_nullable(),
-            ));
-            new_columns.push(Arc::new(encoded));
-        } else {
-            // Pass through non-dimension columns unchanged.
-            new_fields.push(field.as_ref().clone());
-            new_columns.push(Arc::clone(batch.column(idx)));
+    let mut ids = vec![0; len];
+    for (dimension, (column, dictionary)) in dimension_columns.iter().zip(&dictionaries).enumerate()
+    {
+        let mut row = 0;
+        for batch in batches {
+            for &id in encode_column(batch, column, dictionary)?.values() {
+                ids[row * width + dimension] = id;
+                row += 1;
+            }
         }
     }
-
-    let new_schema = Arc::new(Schema::new(new_fields));
-    RecordBatch::try_new(new_schema, new_columns).context("failed to build encoded RecordBatch")
+    Ok((dictionaries, ids))
 }
 
 #[cfg(test)]
@@ -949,7 +897,7 @@ mod tests {
         assert_eq!(STAR_VALUE, -1, "STAR_VALUE sentinel must be -1");
     }
 
-    // ─── encode_dimensions integration tests ──────────────────────────
+    // ─── encode_dimension_ids tests ──────────────────────────
 
     /// Helper: create a test schema with dimension and metric columns.
     fn test_schema() -> Arc<Schema> {
@@ -961,7 +909,15 @@ mod tests {
         ]))
     }
 
-    /// Helper: create a test RecordBatch.
+    fn encode(
+        batches: &[RecordBatch],
+        columns: &[&str],
+    ) -> Result<(Vec<DimensionDictionary>, Vec<i32>)> {
+        let columns: Vec<String> = columns.iter().map(|&name| name.to_owned()).collect();
+        encode_dimension_ids(batches, &columns, |_, _| Ok(()))
+    }
+
+    /// Helper: create a test `RecordBatch`.
     fn test_batch(
         countries: &[&str],
         cities: &[&str],
@@ -982,48 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_dimensions_replaces_string_columns_with_int32() {
-        let batch = test_batch(
-            &["US", "DE", "JP"],
-            &["NYC", "Berlin", "Tokyo"],
-            &[100.0, 200.0, 300.0],
-            &[10, 20, 30],
-        );
-
-        let result = encode_dimensions(&[batch], &["country".to_owned(), "city".to_owned()])
-            .expect("encoding should succeed");
-
-        assert_eq!(result.batches.len(), 1, "should produce one output batch");
-
-        let encoded_batch = &result.batches[0];
-
-        // Dimension columns should now be Int32.
-        assert_eq!(
-            encoded_batch.schema().field(0).data_type(),
-            &DataType::Int32,
-            "country column should be Int32"
-        );
-        assert_eq!(
-            encoded_batch.schema().field(1).data_type(),
-            &DataType::Int32,
-            "city column should be Int32"
-        );
-
-        // Metric columns should be unchanged.
-        assert_eq!(
-            encoded_batch.schema().field(2).data_type(),
-            &DataType::Float64,
-            "revenue column should still be Float64"
-        );
-        assert_eq!(
-            encoded_batch.schema().field(3).data_type(),
-            &DataType::Int64,
-            "impressions column should still be Int64"
-        );
-    }
-
-    #[test]
-    fn encode_dimensions_produces_correct_ids() {
+    fn ids_are_row_by_row_in_dimension_order() {
         let batch = test_batch(
             &["US", "DE", "JP", "DE"],
             &["NYC", "Berlin", "Tokyo", "Munich"],
@@ -1031,43 +946,26 @@ mod tests {
             &[10, 20, 30, 40],
         );
 
-        let result = encode_dimensions(&[batch], &["country".to_owned(), "city".to_owned()])
-            .expect("encoding should succeed");
+        let (dictionaries, ids) = encode(&[batch], &["country", "city"]).unwrap();
 
         // Country dictionary: DE=0, JP=1, US=2
-        let country_dict = &result.dictionaries[0];
+        let country_dict = &dictionaries[0];
         assert_eq!(country_dict.utf8_values().unwrap(), &["DE", "JP", "US"]);
 
         // City dictionary: Berlin=0, Munich=1, NYC=2, Tokyo=3
-        let city_dict = &result.dictionaries[1];
+        let city_dict = &dictionaries[1];
         assert_eq!(
             city_dict.utf8_values().unwrap(),
             &["Berlin", "Munich", "NYC", "Tokyo"]
         );
 
-        let encoded_batch = &result.batches[0];
-
-        // Check country column values: US=2, DE=0, JP=1, DE=0
-        let country_col = encoded_batch.column(0).as_primitive::<Int32Type>();
-        assert_eq!(country_col.value(0), 2, "US should encode to 2");
-        assert_eq!(country_col.value(1), 0, "DE should encode to 0");
-        assert_eq!(country_col.value(2), 1, "JP should encode to 1");
-        assert_eq!(
-            country_col.value(3),
-            0,
-            "DE should encode to 0 (second occurrence)"
-        );
-
-        // Check city column values: NYC=2, Berlin=0, Tokyo=3, Munich=1
-        let city_col = encoded_batch.column(1).as_primitive::<Int32Type>();
-        assert_eq!(city_col.value(0), 2, "NYC should encode to 2");
-        assert_eq!(city_col.value(1), 0, "Berlin should encode to 0");
-        assert_eq!(city_col.value(2), 3, "Tokyo should encode to 3");
-        assert_eq!(city_col.value(3), 1, "Munich should encode to 1");
+        // Row by row: (country, city). US=2 NYC=2, DE=0 Berlin=0, JP=1 Tokyo=3,
+        // DE=0 Munich=1.
+        assert_eq!(ids, [2, 2, 0, 0, 1, 3, 0, 1]);
     }
 
     #[test]
-    fn encode_dimensions_handles_multiple_batches() {
+    fn several_batches_share_one_dictionary() {
         let batch1 = test_batch(
             &["US", "DE"],
             &["NYC", "Berlin"],
@@ -1081,97 +979,29 @@ mod tests {
             &[30, 40],
         );
 
-        let result = encode_dimensions(
-            &[batch1, batch2],
-            &["country".to_owned(), "city".to_owned()],
-        )
-        .expect("encoding should succeed");
-
-        assert_eq!(result.batches.len(), 2, "should produce two output batches");
+        let (dictionaries, ids) = encode(&[batch1, batch2], &["country", "city"]).unwrap();
 
         // Dictionary should contain values from BOTH batches.
-        let country_dict = &result.dictionaries[0];
+        let country_dict = &dictionaries[0];
         assert_eq!(
             country_dict.utf8_values().unwrap(),
             &["DE", "JP", "US"],
             "country dict should merge values from both batches"
         );
 
-        let city_dict = &result.dictionaries[1];
+        let city_dict = &dictionaries[1];
         assert_eq!(
             city_dict.utf8_values().unwrap(),
             &["Berlin", "Munich", "NYC", "Tokyo"],
             "city dict should merge values from both batches"
         );
 
-        // Verify cross-batch encoding consistency:
-        // batch1 "DE" and batch2 "DE" should get the same ID.
-        let batch1_country = result.batches[0].column(0).as_primitive::<Int32Type>();
-        let batch2_country = result.batches[1].column(0).as_primitive::<Int32Type>();
-        assert_eq!(
-            batch1_country.value(1), // DE in batch1
-            batch2_country.value(1), // DE in batch2
-            "same value across batches must get the same ID"
-        );
+        // The rows of the second batch follow the first's, under the same IDs.
+        assert_eq!(ids, [2, 2, 0, 0, 1, 3, 0, 1]);
     }
 
     #[test]
-    fn encode_dimensions_preserves_metric_values() {
-        let batch = test_batch(
-            &["US", "DE"],
-            &["NYC", "Berlin"],
-            &[100.5, 200.75],
-            &[10, 20],
-        );
-
-        let result = encode_dimensions(&[batch], &["country".to_owned(), "city".to_owned()])
-            .expect("encoding should succeed");
-
-        let encoded_batch = &result.batches[0];
-
-        // Revenue (Float64) should be unchanged.
-        let revenue = encoded_batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("revenue should still be Float64Array");
-        assert!((revenue.value(0) - 100.5).abs() < f64::EPSILON);
-        assert!((revenue.value(1) - 200.75).abs() < f64::EPSILON);
-
-        // Impressions (Int64) should be unchanged.
-        let impressions = encoded_batch
-            .column(3)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("impressions should still be Int64Array");
-        assert_eq!(impressions.value(0), 10);
-        assert_eq!(impressions.value(1), 20);
-    }
-
-    #[test]
-    fn encode_dimensions_preserves_column_names() {
-        let batch = test_batch(&["US"], &["NYC"], &[100.0], &[10]);
-
-        let result =
-            encode_dimensions(&[batch], &["country".to_owned()]).expect("encoding should succeed");
-
-        let schema = result.batches[0].schema();
-        assert_eq!(
-            schema.field(0).name(),
-            "country",
-            "column name should be preserved"
-        );
-        assert_eq!(
-            schema.field(1).name(),
-            "city",
-            "non-encoded column name should be preserved"
-        );
-        assert_eq!(schema.field(2).name(), "revenue");
-        assert_eq!(schema.field(3).name(), "impressions");
-    }
-
-    #[test]
-    fn encode_dimensions_handles_nullable_values() {
+    fn null_has_its_own_id() {
         let schema = test_schema();
         let batch = RecordBatch::try_new(
             schema,
@@ -1184,31 +1014,25 @@ mod tests {
         )
         .expect("test batch should be valid");
 
-        let result = encode_dimensions(&[batch], &["country".to_owned(), "city".to_owned()])
-            .expect("encoding should succeed");
-
-        let encoded_batch = &result.batches[0];
+        let (dictionaries, ids) = encode(&[batch], &["country", "city"]).unwrap();
+        let country_ids: Vec<i32> = ids.iter().copied().step_by(2).collect();
+        let city_ids: Vec<i32> = ids.iter().copied().skip(1).step_by(2).collect();
 
         // NULL gets its own ID, one past the last value, and is never null in
-        // the encoded column (a null slot would read back as ID 0, the first
+        // the encoded IDs (a null slot would read back as ID 0, the first
         // value). The column is sorted US/DE => DE=0, US=1, NULL=2.
-        let country = &result.dictionaries[0];
+        let country = &dictionaries[0];
         assert!(country.has_null());
         assert_eq!(country.null_id(), Some(2));
         assert_eq!(country.cardinality(), 3);
-        let country_col = encoded_batch.column(0).as_primitive::<Int32Type>();
-        assert_eq!(country_col.null_count(), 0);
-        assert_eq!(country_col.values().to_vec(), vec![1, 2, 0]);
+        assert_eq!(country_ids, [1, 2, 0]);
 
-        let city = &result.dictionaries[1];
+        let city = &dictionaries[1];
         assert_eq!(city.null_id(), Some(2));
-        let city_col = encoded_batch.column(1).as_primitive::<Int32Type>();
-        assert_eq!(city_col.values().to_vec(), vec![1, 0, 2]);
+        assert_eq!(city_ids, [1, 0, 2]);
 
         // Decoding the NULL ID gives NULL, not a value.
-        let decoded = country
-            .decode_array(country_col.values().iter().copied())
-            .unwrap();
+        let decoded = country.decode_array(country_ids.iter().copied()).unwrap();
         assert_eq!(
             decoded.as_string::<i32>().iter().collect::<Vec<_>>(),
             vec![Some("US"), None, Some("DE")]
@@ -1223,10 +1047,10 @@ mod tests {
     }
 
     #[test]
-    fn encode_dimensions_rejects_empty_dimension_list() {
+    fn encoding_rejects_empty_dimension_list() {
         let batch = test_batch(&["US"], &["NYC"], &[100.0], &[10]);
 
-        let err = encode_dimensions(&[batch], &[]).expect_err("should reject empty dimension list");
+        let err = encode(&[batch], &[]).expect_err("should reject empty dimension list");
         assert!(
             err.to_string()
                 .contains("dimension_columns must not be empty"),
@@ -1235,9 +1059,8 @@ mod tests {
     }
 
     #[test]
-    fn encode_dimensions_rejects_empty_batches() {
-        let err = encode_dimensions(&[], &["country".to_owned()])
-            .expect_err("should reject empty batches");
+    fn encoding_rejects_empty_batches() {
+        let err = encode(&[], &["country"]).expect_err("should reject empty batches");
         assert!(
             err.to_string().contains("batches must not be empty"),
             "error should mention empty batches, got: {err}"
@@ -1245,11 +1068,10 @@ mod tests {
     }
 
     #[test]
-    fn encode_dimensions_rejects_missing_column() {
+    fn encoding_rejects_missing_column() {
         let batch = test_batch(&["US"], &["NYC"], &[100.0], &[10]);
 
-        let err = encode_dimensions(&[batch], &["nonexistent".to_owned()])
-            .expect_err("should reject missing column");
+        let err = encode(&[batch], &["nonexistent"]).expect_err("should reject missing column");
         assert!(
             err.to_string().contains("nonexistent"),
             "error should mention the missing column name, got: {err}"
@@ -1257,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_dimensions_full_round_trip() {
+    fn ids_decode_to_the_original_values() {
         let batch = test_batch(
             &["US", "DE", "JP", "US"],
             &["NYC", "Berlin", "Tokyo", "LA"],
@@ -1265,67 +1087,22 @@ mod tests {
             &[10, 20, 30, 40],
         );
 
-        let dims = vec!["country".to_owned(), "city".to_owned()];
-        let result = encode_dimensions(&[batch], &dims).expect("encoding should succeed");
+        let (dictionaries, ids) = encode(&[batch], &["country", "city"]).unwrap();
 
         // For every encoded value, decode it and verify it matches the original.
-        let original_countries = vec!["US", "DE", "JP", "US"];
-        let original_cities = vec!["NYC", "Berlin", "Tokyo", "LA"];
+        let original_countries = ["US", "DE", "JP", "US"];
+        let original_cities = ["NYC", "Berlin", "Tokyo", "LA"];
 
-        let country_dict = &result.dictionaries[0];
-        let city_dict = &result.dictionaries[1];
-        let encoded_batch = &result.batches[0];
-
-        let country_col = encoded_batch.column(0).as_primitive::<Int32Type>();
-        let city_col = encoded_batch.column(1).as_primitive::<Int32Type>();
-
-        for (i, expected_country) in original_countries.iter().enumerate() {
-            let encoded_id = country_col.value(i);
-            let decoded = country_dict.decode_text(encoded_id).expect("should decode");
+        for (row, pair) in ids.chunks(2).enumerate() {
             assert_eq!(
-                decoded, *expected_country,
-                "country round-trip failed at row {i}"
+                dictionaries[0].decode_text(pair[0]),
+                Some(original_countries[row])
+            );
+            assert_eq!(
+                dictionaries[1].decode_text(pair[1]),
+                Some(original_cities[row])
             );
         }
-
-        for (i, expected_city) in original_cities.iter().enumerate() {
-            let encoded_id = city_col.value(i);
-            let decoded = city_dict.decode_text(encoded_id).expect("should decode");
-            assert_eq!(decoded, *expected_city, "city round-trip failed at row {i}");
-        }
-    }
-
-    #[test]
-    fn encode_dimensions_only_encodes_specified_columns() {
-        let batch = test_batch(
-            &["US", "DE"],
-            &["NYC", "Berlin"],
-            &[100.0, 200.0],
-            &[10, 20],
-        );
-
-        // Only encode "country", leave "city" as Utf8.
-        let result =
-            encode_dimensions(&[batch], &["country".to_owned()]).expect("encoding should succeed");
-
-        let schema = result.batches[0].schema();
-        assert_eq!(
-            schema.field(0).data_type(),
-            &DataType::Int32,
-            "country should be encoded to Int32"
-        );
-        assert_eq!(
-            schema.field(1).data_type(),
-            &DataType::Utf8,
-            "city should remain Utf8 since it was not in dimension_columns"
-        );
-
-        assert_eq!(
-            result.dictionaries.len(),
-            1,
-            "should only have one dictionary for 'country'"
-        );
-        assert_eq!(result.dictionaries[0].column_name(), "country");
     }
 
     // ─── Typed (integer, date, boolean) dictionaries ─────────────────────
@@ -1343,12 +1120,11 @@ mod tests {
             true,
         )]));
         let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
-        let encoded = encode_dimensions(&[batch], &["dim".to_owned()]).unwrap();
-        let ids = encoded.batches[0]
-            .column(0)
-            .as_primitive::<Int32Type>()
-            .clone();
-        (encoded.dictionaries.into_iter().next().unwrap(), ids)
+        let (dictionaries, ids) = encode(&[batch], &["dim"]).unwrap();
+        (
+            dictionaries.into_iter().next().unwrap(),
+            Int32Array::from(ids),
+        )
     }
 
     fn ids_of(dict: &DimensionDictionary, values: &[&str]) -> Vec<Option<i32>> {
@@ -1654,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_dimensions_rejects_unsupported_and_mixed_types() {
+    fn encoding_rejects_unsupported_and_mixed_types() {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "dim",
             DataType::Float64,
@@ -1662,7 +1438,7 @@ mod tests {
         )]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(vec![1.0]))]).unwrap();
-        let error = encode_dimensions(&[batch], &["dim".to_owned()]).unwrap_err();
+        let error = encode(&[batch], &["dim"]).unwrap_err();
         assert!(error.to_string().contains("unsupported type"), "{error}");
 
         let a = RecordBatch::try_new(
@@ -1675,7 +1451,7 @@ mod tests {
             vec![Arc::new(Int64Array::from(vec![1]))],
         )
         .unwrap();
-        assert!(encode_dimensions(&[a, b], &["dim".to_owned()]).is_err());
+        assert!(encode(&[a, b], &["dim"]).is_err());
     }
 
     #[test]
@@ -1709,8 +1485,8 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let encoded = encode_dimensions(&batches, &["dim".to_owned()]).unwrap();
-        let dict = &encoded.dictionaries[0];
+        let (dictionaries, ids) = encode(&batches, &["dim"]).unwrap();
+        let dict = &dictionaries[0];
         assert_eq!(dict.len(), expected.len());
         assert!(dict.has_null());
         let decoded = dict
@@ -1722,13 +1498,14 @@ mod tests {
             "ascending, deduplicated"
         );
         // Every row of every batch encodes to its value's ID (or the NULL ID).
-        for (batch, encoded) in batches.iter().zip(&encoded.batches) {
-            let ids = encoded.column(0).as_primitive::<Int32Type>();
-            for (value, id) in batch.column(0).as_primitive::<Int64Type>().iter().zip(ids) {
-                match value {
-                    Some(v) => assert_eq!(dict.lookup(&v.to_string()).unwrap(), id),
-                    None => assert_eq!(dict.null_id(), id),
-                }
+        let values = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().iter());
+        assert_eq!(ids.len(), 300 * 50);
+        for (value, id) in values.zip(ids) {
+            match value {
+                Some(v) => assert_eq!(dict.lookup(&v.to_string()).unwrap(), Some(id)),
+                None => assert_eq!(dict.null_id(), Some(id)),
             }
         }
     }

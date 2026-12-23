@@ -32,6 +32,10 @@
 //! build-time layer of the three-layer gate (DDL-time, build-time, query-time).
 //! Append-only snapshots take the unchanged raw-streaming path.
 
+use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
+use crate::star_tree::memory::BuildMemory;
+use datafusion::execution::memory_pool::MemoryPool;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -330,19 +334,13 @@ pub fn artifact_url(store: &IndexStore, key: &str) -> String {
     format!("s3://{}/{}", store.config.bucket, key)
 }
 
-/// Serialize a built [`crate::star_tree::builder::StarTreeIndex`] to bytes,
-/// reusing the on-disk format writer through a temp file (the format only
-/// exposes a path-based writer today; an in-memory variant is a later cleanup).
-fn serialize_index(index: &crate::star_tree::builder::StarTreeIndex) -> Result<Vec<u8>> {
-    let tmp = tempfile::Builder::new()
-        .prefix("flaredb-iceberg-startree-")
-        .suffix(".idx")
-        .tempfile()
-        .context("failed to create temp file for star-tree serialization")?;
-    index
-        .write_to(tmp.path())
-        .context("failed to serialize star-tree index")?;
-    std::fs::read(tmp.path()).context("failed to read back serialized star-tree index")
+/// What a build of a foreign table's index uses of this server.
+#[derive(Debug, Clone)]
+pub struct BuildResources {
+    /// The data directory, for the build's temporary files.
+    pub data_dir: PathBuf,
+    /// The shared pool the build is counted in and can be refused by.
+    pub memory_pool: Arc<dyn MemoryPool>,
 }
 
 /// A self-contained build job for a foreign Iceberg star-tree.
@@ -355,6 +353,7 @@ pub struct IcebergStarTreeBuildJob {
     pub namespace: String,
     pub table: String,
     pub config: StarTreeConfig,
+    pub resources: BuildResources,
 }
 
 impl IcebergStarTreeBuildJob {
@@ -417,17 +416,21 @@ impl IcebergStarTreeBuildJob {
             bail!("Iceberg table '{qualified}' produced no rows to index");
         }
 
-        // 3. Build the star-tree off the async runtime (CPU-heavy).
+        // 3. Build the star-tree off the async runtime (CPU-heavy), into a
+        //    file under the data directory.
         let config = self.config.clone();
-        let index = tokio::task::spawn_blocking(move || StarTreeBuilder::build(&batches, &config))
-            .await
-            .context("star-tree build task panicked")?
-            .with_context(|| format!("star-tree build failed for '{qualified}'"))?;
+        let staging = IndexStaging::new_in(&self.resources.data_dir.join(INDEX_BUILD_DIR))?;
+        let memory = BuildMemory::limited(&self.resources.memory_pool);
+        let (staging, artifact) = tokio::task::spawn_blocking(move || {
+            let artifact = staging.path().join("star-tree.idx");
+            StarTreeBuilder::build_to(&batches, &config, &artifact, staging.path(), &memory)?;
+            Ok::<_, anyhow::Error>((staging, artifact))
+        })
+        .await
+        .context("star-tree build task panicked")?
+        .with_context(|| format!("star-tree build failed for '{qualified}'"))?;
 
-        // 4. Serialize + write to the SEPARATE index store.
-        let bytes = tokio::task::spawn_blocking(move || serialize_index(&index))
-            .await
-            .context("star-tree serialization task panicked")??;
+        // 4. Upload to the SEPARATE index store.
         let config_hash = self.config.config_hash();
         let build_id = uuid::Uuid::new_v4().to_string();
         let key = artifact_key(
@@ -439,9 +442,10 @@ impl IcebergStarTreeBuildJob {
             &config_hash,
             &build_id,
         );
-        crate::object_storage::put_object_bytes(&store.config, &key, bytes)
+        crate::object_storage::put_object_file(&store.config, &key, &artifact)
             .await
             .with_context(|| format!("failed to write star-tree artifact for '{qualified}'"))?;
+        drop(staging);
 
         // 5. Publish only if the config this build started under is still the
         //    registered one. A later CREATE/change invalidates this build; its

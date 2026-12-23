@@ -170,6 +170,8 @@ struct LoopContext {
     /// The Iceberg sink every seal commits through: the one durable copy of a
     /// sealed segment.
     iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
+    /// The shared pool a seal's star-tree build is counted in.
+    memory_pool: Arc<dyn MemoryPool>,
     /// The table's reservation slot, shared with every partition context. It
     /// keeps the reservation alive until the last running context drops, so a
     /// failed start cannot release memory while its tasks still run.
@@ -877,6 +879,7 @@ impl IngestionTask {
             health_registry,
             bitmap_registry,
             iceberg_sink,
+            memory_pool: Arc::clone(&runtime.memory_pool),
             _reservation: reservation,
         };
 
@@ -1957,6 +1960,7 @@ impl IngestionTask {
                     watermark,
                     native_uuid: Some(&ctx.native_uuid),
                     write_config,
+                    memory_pool: &ctx.memory_pool,
                 },
             )
             .await
