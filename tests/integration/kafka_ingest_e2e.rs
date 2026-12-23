@@ -177,7 +177,6 @@ async fn register(
         mode: UpsertMode::Full,
         primary_key_columns: vec!["city".to_owned()],
         comparison_column: None,
-        max_entries: None,
     });
     if warehouse
         .catalog
@@ -1750,7 +1749,6 @@ async fn an_upsert_seal_whose_indexes_fail_shows_each_key_once_with_its_latest_r
                 mode: UpsertMode::Full,
                 primary_key_columns: vec!["city".to_owned()],
                 comparison_column: None,
-                max_entries: None,
             }),
             inverted_columns: Some(vec!["city".to_owned()]),
             ..Default::default()

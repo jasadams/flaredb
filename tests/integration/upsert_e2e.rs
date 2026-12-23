@@ -148,7 +148,6 @@ fn dual_purpose_upsert_config() -> UpsertConfig {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
-        max_entries: None,
     }
 }
 
@@ -598,7 +597,6 @@ async fn bitmap_registry_invalidation_across_segments() {
                     mode: UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ..Default::default()
             },
@@ -894,7 +892,6 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
                     mode: UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ..Default::default()
             },

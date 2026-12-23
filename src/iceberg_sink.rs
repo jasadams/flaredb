@@ -1794,7 +1794,6 @@ mod tests {
             mode: crate::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
-            max_entries: None,
         }
     }
 

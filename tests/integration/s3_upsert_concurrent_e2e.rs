@@ -403,7 +403,6 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
                     mode: UpsertMode::Full,
                     primary_key_columns: vec!["user_id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ..Default::default()
             },
@@ -761,7 +760,6 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
                     mode: UpsertMode::Full,
                     primary_key_columns: vec!["user_id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ..Default::default()
             },
@@ -850,7 +848,6 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
                     mode: UpsertMode::Full,
                     primary_key_columns: vec!["user_id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ..Default::default()
             },

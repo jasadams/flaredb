@@ -79,7 +79,6 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
                 mode: UpsertMode::Full,
                 primary_key_columns: vec!["id".into()],
                 comparison_column: None,
-                max_entries: None,
             }),
             ..Default::default()
         },
@@ -347,7 +346,6 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
                 mode: UpsertMode::Full,
                 primary_key_columns: vec!["id".into()],
                 comparison_column: None,
-                max_entries: None,
             }),
             ..Default::default()
         },
@@ -367,7 +365,6 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
             mode: UpsertMode::Full,
             primary_key_columns: vec!["id".into()],
             comparison_column: None,
-            max_entries: None,
         },
     )?;
     let load = |value: i64| {

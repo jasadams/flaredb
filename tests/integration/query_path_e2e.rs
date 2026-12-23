@@ -4432,7 +4432,6 @@ async fn fla264_grouped_aggregates_on_an_upsert_table_succeed() {
         mode: rust_olap::upsert::UpsertMode::Full,
         primary_key_columns: vec!["d".to_owned()],
         comparison_column: None,
-        max_entries: None,
     };
     let rows: &[Fla264Row] = &FLA264_FIRST[..3];
     let h = OptimizationTestHarness::builder()
@@ -4491,7 +4490,6 @@ async fn fla264_a_subquery_that_computes_or_renames_a_column_is_not_served_by_th
             mode: rust_olap::upsert::UpsertMode::Full,
             primary_key_columns: vec!["d".to_owned()],
             comparison_column: None,
-            max_entries: None,
         })
         .build()
         .await;

@@ -281,7 +281,6 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
                 mode: rust_olap::upsert::UpsertMode::Full,
                 primary_key_columns: vec!["id".to_owned()],
                 comparison_column: None,
-                max_entries: None,
             }),
             ..Default::default()
         },
@@ -342,7 +341,6 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
                     mode: rust_olap::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ..Default::default()
             },

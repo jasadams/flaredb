@@ -24,6 +24,7 @@ pub enum UpsertMode {
 /// previous records rather than appending. The merge happens at ingestion time
 /// (merge-on-write), keeping the query path clean.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpsertConfig {
     pub mode: UpsertMode,
 
@@ -37,13 +38,6 @@ pub struct UpsertConfig {
     /// wins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_column: Option<String>,
-
-    /// Optional cap on the number of entries in the PK index. When the index
-    /// exceeds this limit after a flush, entries for the oldest segments are
-    /// evicted (LRU-style by segment creation order). When `None`, no cap is
-    /// applied (backward compatible — index grows without bound).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_entries: Option<usize>,
 }
 
 impl UpsertConfig {
@@ -58,10 +52,6 @@ impl UpsertConfig {
     pub fn validate(&self, schema: &SchemaRef) -> Result<()> {
         if self.primary_key_columns.is_empty() {
             bail!("upsert config must specify at least one primary key column");
-        }
-
-        if matches!(self.max_entries, Some(0)) {
-            bail!("max_entries must be greater than 0 if set");
         }
 
         for pk_col in &self.primary_key_columns {
@@ -288,7 +278,6 @@ mod tests {
             mode: UpsertMode::Full,
             primary_key_columns: vec!["tenant_id".to_owned(), "canonical_id".to_owned()],
             comparison_column: None,
-            max_entries: None,
         }
     }
 
@@ -305,7 +294,6 @@ mod tests {
             mode: UpsertMode::Full,
             primary_key_columns: vec!["tenant_id".to_owned()],
             comparison_column: None,
-            max_entries: None,
         };
         config.validate(&schema).expect("should pass");
     }
@@ -317,7 +305,6 @@ mod tests {
             mode: UpsertMode::Full,
             primary_key_columns: vec![],
             comparison_column: None,
-            max_entries: None,
         };
         let err = config.validate(&schema).unwrap_err().to_string();
         assert!(
@@ -333,7 +320,6 @@ mod tests {
             mode: UpsertMode::Full,
             primary_key_columns: vec!["nonexistent".to_owned()],
             comparison_column: None,
-            max_entries: None,
         };
         let err = config.validate(&schema).unwrap_err().to_string();
         assert!(err.contains("'nonexistent' does not exist"), "got: {err}");
@@ -347,7 +333,6 @@ mod tests {
                 mode: UpsertMode::Full,
                 primary_key_columns: vec!["tenant_id".to_owned()],
                 comparison_column: Some(column.to_owned()),
-                max_entries: None,
             };
             let err = config.validate(&schema).unwrap_err().to_string();
             assert!(
@@ -371,7 +356,6 @@ mod tests {
             mode: UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
-            max_entries: None,
         };
         let json = serde_json::to_string(&config).expect("should serialize");
         let restored: UpsertConfig = serde_json::from_str(&json).expect("should deserialize");
@@ -390,69 +374,5 @@ mod tests {
         let config = full_config();
         let json = serde_json::to_string(&config).expect("should serialize");
         assert!(json.contains("\"FULL\""), "mode should serialize as FULL");
-    }
-
-    #[test]
-    fn serde_max_entries_round_trip() {
-        let config = UpsertConfig {
-            mode: UpsertMode::Full,
-            primary_key_columns: vec!["id".to_owned()],
-            comparison_column: None,
-            max_entries: Some(500_000),
-        };
-        let json = serde_json::to_string(&config).expect("should serialize");
-        let restored: UpsertConfig = serde_json::from_str(&json).expect("should deserialize");
-        assert_eq!(config, restored);
-        assert_eq!(restored.max_entries, Some(500_000));
-
-        // max_entries should appear in the JSON.
-        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse");
-        assert!(
-            value.as_object().unwrap().contains_key("max_entries"),
-            "max_entries should be present when Some"
-        );
-    }
-
-    #[test]
-    fn serde_max_entries_omitted_when_none() {
-        let config = UpsertConfig {
-            mode: UpsertMode::Full,
-            primary_key_columns: vec!["id".to_owned()],
-            comparison_column: None,
-            max_entries: None,
-        };
-        let json = serde_json::to_string(&config).expect("should serialize");
-        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse");
-        assert!(
-            !value.as_object().unwrap().contains_key("max_entries"),
-            "max_entries should be omitted when None"
-        );
-    }
-
-    #[test]
-    fn serde_max_entries_defaults_when_absent() {
-        // Simulate legacy JSON without max_entries field.
-        let json = r#"{"mode":"FULL","primary_key_columns":["id"]}"#;
-        let config: UpsertConfig = serde_json::from_str(json).expect("should deserialize");
-        assert_eq!(
-            config.max_entries, None,
-            "max_entries should default to None when absent from JSON"
-        );
-    }
-
-    #[test]
-    fn zero_max_entries_rejected() {
-        let schema = test_schema();
-        let config = UpsertConfig {
-            mode: UpsertMode::Full,
-            primary_key_columns: vec!["tenant_id".to_owned()],
-            comparison_column: None,
-            max_entries: Some(0),
-        };
-        let err = config.validate(&schema).unwrap_err().to_string();
-        assert!(
-            err.contains("max_entries must be greater than 0"),
-            "got: {err}"
-        );
     }
 }

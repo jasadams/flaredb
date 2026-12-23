@@ -915,9 +915,9 @@ worse for the reasons below.
   a re-created table can reuse the name. (5) Crash argument: the buffer is
   memory-only; after a crash the startup PK rebuild plus Kafka replay from the
   committed watermark recompute the same invalidations (last-writer-wins), so
-  the same positions are regenerated *except* when eviction discarded the prior
-  location (section 4). The delete commit must therefore be idempotent per
-  replacing row/segment, and startup reconciliation is the safety net.
+  the same positions are regenerated. The delete commit must therefore be
+  idempotent per replacing row/segment, and startup reconciliation is the safety
+  net.
 - **Same-partition assumption (pre-existing).** This design assumes a primary key
   always arrives on one Kafka partition, as upsert already does:
   `apply_staged_segment_index` overwrites the shared table-wide index, and the
@@ -1001,14 +1001,9 @@ primary-key index**, and it is not simpler today:
 
 **The failure model is not "validity is correct, deletes may lag".** Because
 validity is rebuilt at startup from all committed rows while deletes are written
-only on the admission path, three populations can diverge permanently — FlareDB
+only on the admission path, two populations can diverge permanently — FlareDB
 continues to hide a row that other engines still see:
 
-- **Evicted key locations.** `enforce_max_entries`/`evict_if_over_cap`
-  (`upsert/manager.rs:183-260`) removes the oldest segments' PK entries. A later
-  update of an evicted key finds no previous location, so no delete is produced;
-  the validity bitmap still hides the old row. This is a silent, permanent
-  divergence and the main reason a startup reconciliation is needed.
 - **Existing upsert tables.** Their committed history has no delete files and
   nothing backfills them. Enabling delete writing only fixes new admissions;
   a one-time backfill (rebuilt validity vs committed rows) is required before
@@ -1052,8 +1047,8 @@ admission-order deletes are complete:
 
 Without reconciliation, keeping validity authoritative is correct for FlareDB
 only. It cannot be described as a best-effort external projection under principle
-9, because the divergence is silent and permanent after eviction, backfill is
-missing, and `.load` is structurally outside the admission path. This is the
+9, because the divergence is silent and permanent: backfill is missing, and
+`.load` is structurally outside the admission path. This is the
 central correctness trade-off of the recommendation.
 
 **Cost at scale.** Each physical row can be replaced at most once, so the

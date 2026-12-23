@@ -1160,7 +1160,6 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
-        max_entries: None,
     };
     let sink = Arc::new(flaredb_sink(&stack).await);
     let catalog = Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(
