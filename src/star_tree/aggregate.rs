@@ -221,7 +221,8 @@ fn extract_i64(array: &dyn Array, idx: usize) -> Result<i64> {
                 .value(idx);
             i64::try_from(v).map_err(|_| {
                 anyhow::anyhow!(
-                    "UInt64 value {v} exceeds i64::MAX — cannot aggregate without data loss"
+                    "UInt64 value {v} exceeds i64::MAX — a star-tree stores integer metrics as \
+                     Int64, so this column cannot be indexed"
                 )
             })?
         }
@@ -390,11 +391,19 @@ impl<'a> SortedSegment<'a> {
                     let source = metric
                         .source_col_idx
                         .map(|column| self.batches[batch].column(column).as_ref());
-                    accumulator.accumulate(
-                        source,
-                        row - self.batch_starts[batch],
-                        nulls.get(batch).and_then(Option::as_ref),
-                    )?;
+                    accumulator
+                        .accumulate(
+                            source,
+                            row - self.batch_starts[batch],
+                            nulls.get(batch).and_then(Option::as_ref),
+                        )
+                        .map_err(|error| {
+                            let column = metric.source_col_idx.map_or_else(
+                                || "*".to_owned(),
+                                |column| self.batches[batch].schema().field(column).name().clone(),
+                            );
+                            anyhow::anyhow!("star-tree metric column '{column}': {error}")
+                        })?;
                 }
                 match accumulator {
                     MetricAccumulator::Int64 { value, .. } => {

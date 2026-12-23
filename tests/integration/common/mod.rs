@@ -326,6 +326,7 @@ impl OptimizationTestHarness {
     pub fn builder() -> HarnessBuilder {
         HarnessBuilder {
             upsert_mutable: false,
+            upsert: None,
             csv_content: String::new(),
             table_name: "t".to_owned(),
             star_tree_config: None,
@@ -522,6 +523,8 @@ impl OptimizationTestHarness {
 
 pub struct HarnessBuilder {
     pub upsert_mutable: bool,
+    /// The table's upsert configuration.
+    pub upsert: Option<rust_olap::upsert::UpsertConfig>,
     pub csv_content: String,
     pub table_name: String,
     pub star_tree_config: Option<StarTreeConfig>,
@@ -552,6 +555,11 @@ impl HarnessBuilder {
     pub fn table(mut self, name: &str, csv: &str) -> Self {
         name.clone_into(&mut self.table_name);
         csv.clone_into(&mut self.csv_content);
+        self
+    }
+
+    pub fn upsert(mut self, config: rust_olap::upsert::UpsertConfig) -> Self {
+        self.upsert = Some(config);
         self
     }
 
@@ -649,6 +657,7 @@ impl HarnessBuilder {
                 &base_schema,
                 rust_olap::table_settings::TableSettings {
                     star_tree: self.star_tree_config.clone(),
+                    upsert: self.upsert.clone(),
                     inverted_columns: self.inverted_index_columns.clone(),
                     bloom_columns: bloom_cfgs.clone(),
                     range_columns: self.range_index_columns.clone(),
@@ -660,13 +669,21 @@ impl HarnessBuilder {
             .expect("create table");
         }
 
+        let registries =
+            rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store");
+        if let Some(upsert) = &self.upsert {
+            registries
+                .pk_index
+                .create_table_index(&self.table_name, upsert)
+                .expect("create the upsert key index");
+        }
         load_file(
             &catalog,
             &data_dir,
             &csv_path,
             &self.table_name,
             &sink,
-            &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
+            &registries,
         )
         .await
         .expect("load the first segment");
@@ -683,7 +700,7 @@ impl HarnessBuilder {
                 &extra_path,
                 &self.table_name,
                 &sink,
-                &rust_olap::file_load::LoadRegistries::temporary().expect("temporary key store"),
+                &registries,
             )
             .await
             .expect("load an extra segment");
@@ -748,7 +765,7 @@ impl HarnessBuilder {
             ))
         });
 
-        let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+        let bitmaps = Arc::clone(&registries.bitmaps);
         let (ctx, inverted_cache, table_providers) = create_test_session_with_bitmaps(
             &catalog,
             &data_dir,

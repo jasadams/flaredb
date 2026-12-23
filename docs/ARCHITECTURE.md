@@ -87,7 +87,10 @@ and DataFusion's normal planning, joins, sort and aggregation.
 aggregates, `GROUP BY` columns and equality, range, `IN` and exclusion predicates (a short `IN` reaches the rule as an `OR` of equalities on one column and is read back as an `IN`; every predicate on one dimension is combined into one constraint before the tree is walked), and looks up the
 table's config. If the star-tree covers every aggregate, group column and predicate, it
 replaces the `Aggregate` with a `SegmentQueryNode` carrying a string-typed
-`AggregationRequest` (`src/segment_query.rs`). Without a star-tree config, tables get four
+`AggregationRequest` (`src/segment_query.rs`). An aggregate argument is a bare column, except
+that `SUM` also accepts the widening cast its own type coercion adds (`Int8` to `Int32` to
+`Int64`, `UInt8` to `UInt32` to `UInt64`, `Float32` to `Float64`); any other cast is left to
+DataFusion. The node keeps the replaced aggregate's schema. Without a star-tree config, tables get four
 narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
 bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. Foreign Iceberg tables
 resolve a star-tree config from the Iceberg registry instead (section 8).
@@ -100,8 +103,13 @@ resolve a star-tree config from the Iceberg registry instead (section 8).
 - segments whose star-tree covers the request answer from the index (on a rayon pool);
   the rest are scanned through a separate scan context built from the segment's
   `scan_provider()`;
+- every partial result, whichever path produced it, is first given the node's column names
+  and types (`conform_partial`; a distinct count stays a sketch until the end). A star-tree
+  stores integers as `Int64` and floats as `Float64`, so its values are converted here, and a
+  `SUM` over unsigned values is read back as `UInt64` bit for bit (every addition wraps, as
+  DataFusion's does);
 - `reaggregate` (`src/segment_query.rs`) merges the per-segment partial results by hand,
-  including HLL sketches, instead of DataFusion's final aggregate.
+  in those types and including HLL sketches, instead of DataFusion's final aggregate.
 
 This is the second route through the engine and the largest piece of special-case code.
 [Phase 4](plans/2026-12-05-back-to-basics-design.md#phase-4-one-query-path) replaces it with a
@@ -121,7 +129,7 @@ and described in the catalog by a config hash so a config change triggers a rebu
 
 | Index | Code | File | Used for |
 |---|---|---|---|
-| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`; `max_leaf_records` defaults to 10,000. Binary format version 7 in `format.rs` (`VERSION`). The version is part of the config hash, so a file of an older format is not used: the segment is scanned until the index has been rebuilt from its data. |
+| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`, over every integer and float type; integer values are stored as `Int64`, so a segment holding a `UInt64` metric value above `i64::MAX` cannot be indexed (the build fails, naming the column; [Building a star-tree](#building-a-star-tree) says what a failed build does); `max_leaf_records` defaults to 10,000. Binary format version 7 in `format.rs` (`VERSION`). The version is part of the config hash, so a file of an older format is not used: the segment is scanned until the index has been rebuilt from its data. |
 | Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
 | Range | `src/range_bitmap.rs` | `range_{column}.{generation}.idx` (one per column) | Bit-sliced index for range predicates. |
 | Bloom | `src/bloom_filter.rs` | inside the segment's Iceberg data file | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |

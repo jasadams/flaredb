@@ -1,0 +1,9 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT name, SUM(CAST(c_f64 AS BIGINT)) FROM t GROUP BY name"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[name@0 as name], aggr=[sum(t.c_f64)]
+  RepartitionExec: partitioning=Hash([name@0], 4), input_partitions=2
+    AggregateExec: mode=Partial, gby=[name@0 as name], aggr=[sum(t.c_f64)]
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[name, c_f64], file_type=parquet

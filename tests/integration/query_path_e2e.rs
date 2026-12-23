@@ -12,6 +12,7 @@ use crate::http_api;
 use std::sync::{Arc, RwLock};
 
 use crate::common;
+use datafusion::arrow::datatypes::{DataType as ArrowType, Field as ArrowField};
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -3895,4 +3896,538 @@ async fn group_by_five_dimensions_keeps_every_group_apart() {
     let filtered = "SELECT a, b, c, d, e, SUM(v) FROM t WHERE e <> 'z' \
                     GROUP BY a, b, c, d, e ORDER BY a, b, c, d, e";
     assert_index_matches_scan(&indexed, &scanned, filtered).await;
+}
+
+// ---------------------------------------------------------------------------
+// FLA-264: every metric type uses the index, and a query has the same column
+// names, types and values with and without it
+// ---------------------------------------------------------------------------
+
+/// The metric columns: every integer and float type a star-tree accepts.
+const FLA264_METRICS: [(&str, ArrowType); 10] = [
+    ("c_i8", ArrowType::Int8),
+    ("c_i16", ArrowType::Int16),
+    ("c_i32", ArrowType::Int32),
+    ("c_i64", ArrowType::Int64),
+    ("c_u8", ArrowType::UInt8),
+    ("c_u16", ArrowType::UInt16),
+    ("c_u32", ArrowType::UInt32),
+    ("c_u64", ArrowType::UInt64),
+    ("c_f32", ArrowType::Float32),
+    ("c_f64", ArrowType::Float64),
+];
+
+/// `(name, d, signed, unsigned, float)`: every signed column holds `signed`,
+/// every unsigned one `unsigned` and every float one `float`.
+type Fla264Row = (&'static str, i64, Option<i64>, Option<u64>, Option<f64>);
+
+/// Negatives, NULLs, a group that is all NULL (`c`) and sums that the
+/// column's own type cannot hold (`a`: 100 + 100 in `Int8`, 200 + 200 in
+/// `UInt8`).
+const FLA264_FIRST: &[Fla264Row] = &[
+    ("a", 0, Some(100), Some(200), Some(1.5)),
+    ("a", 1, Some(100), Some(200), Some(-2.25)),
+    ("a", 2, Some(-3), Some(3), Some(3.5)),
+    ("a", 0, None, None, None),
+    ("b", 1, Some(-100), Some(100), Some(-0.5)),
+    ("b", 2, Some(-7), Some(7), Some(8.0)),
+    ("c", 0, None, None, None),
+    ("c", 1, None, None, None),
+];
+const FLA264_SECOND: &[Fla264Row] = &[
+    ("a", 0, Some(50), Some(50), Some(0.25)),
+    ("b", 1, Some(-120), Some(240), Some(-9.0)),
+    ("c", 2, None, None, None),
+];
+const FLA264_HOT: &[Fla264Row] = &[
+    ("a", 1, Some(127), Some(255), Some(16.0)),
+    ("b", 2, Some(-128), Some(0), None),
+    ("c", 0, None, None, None),
+    ("d", 0, Some(5), Some(5), Some(5.0)),
+];
+
+fn fla264_schema() -> Arc<datafusion::arrow::datatypes::Schema> {
+    let mut fields = vec![
+        // The type a loaded string column has in the table.
+        ArrowField::new("name", ArrowType::Utf8View, true),
+        ArrowField::new("d", ArrowType::Int64, true),
+    ];
+    for (column, data_type) in FLA264_METRICS {
+        fields.push(ArrowField::new(column, data_type, true));
+    }
+    Arc::new(datafusion::arrow::datatypes::Schema::new(fields))
+}
+
+fn fla264_batch(rows: &[Fla264Row]) -> datafusion::arrow::record_batch::RecordBatch {
+    use datafusion::arrow::array::{
+        ArrayRef, Float64Array, Int64Array, StringViewArray, UInt64Array,
+    };
+    let signed: ArrayRef = Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.2)));
+    let unsigned: ArrayRef = Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.3)));
+    let float: ArrayRef = Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.4)));
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringViewArray::from_iter_values(rows.iter().map(|r| r.0))),
+        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+    ];
+    for (_, data_type) in FLA264_METRICS {
+        let source = if data_type.is_unsigned_integer() {
+            &unsigned
+        } else if data_type.is_floating() {
+            &float
+        } else {
+            &signed
+        };
+        columns.push(datafusion::arrow::compute::cast(source, &data_type).unwrap());
+    }
+    datafusion::arrow::record_batch::RecordBatch::try_new(fla264_schema(), columns).unwrap()
+}
+
+fn fla264_csv(rows: &[Fla264Row]) -> String {
+    let batch = fla264_batch(rows);
+    let mut out = Vec::new();
+    datafusion::arrow::csv::Writer::new(&mut out)
+        .write(&batch)
+        .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn fla264_parquet(dir: &std::path::Path, rows: &[Fla264Row]) -> std::path::PathBuf {
+    let path = dir.join("fla264.parquet");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer =
+        datafusion::parquet::arrow::ArrowWriter::try_new(file, fla264_schema(), None).unwrap();
+    writer.write(&fla264_batch(rows)).unwrap();
+    writer.close().unwrap();
+    path
+}
+
+fn fla264_config() -> StarTreeConfig {
+    let mut metric_aggregations: Vec<MetricAggregation> = FLA264_METRICS
+        .iter()
+        .map(|(column, _)| {
+            let mut functions = vec![
+                AggregationFunction::Sum,
+                AggregationFunction::Min,
+                AggregationFunction::Max,
+                AggregationFunction::Count,
+            ];
+            if *column == "c_i32" {
+                functions.push(AggregationFunction::DistinctCountHll);
+            }
+            MetricAggregation {
+                column: (*column).to_owned(),
+                functions,
+            }
+        })
+        .collect();
+    metric_aggregations.push(MetricAggregation {
+        column: "*".to_owned(),
+        functions: vec![AggregationFunction::Count],
+    });
+    StarTreeConfig {
+        dimensions_split_order: vec!["name".to_owned(), "d".to_owned()],
+        metric_aggregations,
+        max_leaf_records: 1,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fla264Index {
+    /// No star-tree: the reference every other table is compared with.
+    None,
+    /// Both sealed segments have the index.
+    All,
+    /// Only the first sealed segment has it.
+    FirstOnly,
+}
+
+/// Two sealed segments, plus in-memory rows when `hot` is not empty. The files
+/// the harness loads must outlive the build, so the directory comes back too.
+async fn fla264_harness(
+    index: Fla264Index,
+    hot: &[Fla264Row],
+) -> (OptimizationTestHarness, tempfile::TempDir) {
+    let source = tempfile::TempDir::new().unwrap();
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", "")
+        .source_file(fla264_parquet(source.path(), FLA264_FIRST))
+        .extra_segment(&fla264_csv(FLA264_SECOND));
+    if index != Fla264Index::None {
+        builder = builder.star_tree_config(fla264_config());
+    }
+    if index == Fla264Index::FirstOnly {
+        builder = builder.skip_index_on_second_segment();
+    }
+    if !hot.is_empty() {
+        builder = builder.mutable_segment_batch(fla264_batch(hot));
+    }
+    (builder.build().await, source)
+}
+
+/// What a client sees of a result: column names, types, and the rows.
+type Fla264Shape = (Vec<(String, ArrowType)>, Vec<String>);
+
+fn fla264_shape(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Fla264Shape {
+    let columns = batches
+        .first()
+        .expect("a result with a schema")
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), field.data_type().clone()))
+        .collect();
+    (columns, sorted_rows_and_types(batches).1)
+}
+
+/// Every function of every metric column, unaliased.
+fn fla264_all_aggregates() -> String {
+    FLA264_METRICS
+        .iter()
+        .flat_map(|(column, _)| {
+            ["SUM", "MIN", "MAX", "COUNT"].map(|function| format!("{function}({column})"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn fla264_queries() -> Vec<String> {
+    let all = fla264_all_aggregates();
+    vec![
+        format!("SELECT name, {all} FROM t GROUP BY name"),
+        format!("SELECT {all} FROM t"),
+        format!("SELECT {all} FROM t WHERE name = 'c'"),
+        "SELECT name, DISTINCTCOUNTHLL(c_i32) FROM t GROUP BY name".to_owned(),
+        "SELECT DISTINCTCOUNTHLL(c_i32) FROM t".to_owned(),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_every_metric_type_uses_the_index_with_the_scan_names_and_types() {
+    let (indexed, _a) = fla264_harness(Fla264Index::All, &[]).await;
+    let (scan, _b) = fla264_harness(Fla264Index::None, &[]).await;
+    for sql in fla264_queries() {
+        indexed.assert_uses_index(&sql).await;
+        assert_eq!(
+            fla264_outcome(&indexed, &sql).await,
+            fla264_outcome(&scan, &sql).await,
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_a_partly_indexed_table_has_the_scan_names_and_types() {
+    for hot in [&[][..], FLA264_HOT] {
+        let (partial, _a) = fla264_harness(Fla264Index::FirstOnly, hot).await;
+        let (scan, _b) = fla264_harness(Fla264Index::None, hot).await;
+        for sql in fla264_queries() {
+            partial.assert_partial_index(&sql).await;
+            assert_eq!(
+                fla264_outcome(&partial, &sql).await,
+                fla264_outcome(&scan, &sql).await,
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_in_memory_rows_merge_with_indexed_segments() {
+    let (indexed, _a) = fla264_harness(Fla264Index::All, FLA264_HOT).await;
+    let (scan, _b) = fla264_harness(Fla264Index::None, FLA264_HOT).await;
+    for sql in fla264_queries() {
+        indexed.assert_partial_index(&sql).await;
+        assert_eq!(
+            fla264_outcome(&indexed, &sql).await,
+            fla264_outcome(&scan, &sql).await,
+            "{sql}"
+        );
+    }
+}
+
+/// The answer or the error of `sql`, as a client would get it.
+async fn fla264_outcome(h: &OptimizationTestHarness, sql: &str) -> Result<Fla264Shape, String> {
+    match h.ctx.sql(sql).await.unwrap().collect().await {
+        Ok(batches) => Ok(fla264_shape(&batches)),
+        // Which bad value a failing cast names depends on the scan order.
+        Err(error) if error.to_string().contains("Cast error") => Err("cast error".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_a_cast_that_can_change_values_is_not_served_by_the_index() {
+    let (indexed, _a) = fla264_harness(Fla264Index::All, &[]).await;
+    let (scan, _b) = fla264_harness(Fla264Index::None, &[]).await;
+    for sql in [
+        // Narrows: `UInt8` cannot hold 200 as a `TINYINT`.
+        "SELECT SUM(CAST(c_u8 AS TINYINT)) FROM t",
+        // Truncates each value before adding.
+        "SELECT name, SUM(CAST(c_f64 AS BIGINT)) FROM t GROUP BY name",
+        "SELECT SUM(CAST(c_i32 AS SMALLINT)) FROM t",
+        "SELECT SUM(CAST(c_i64 AS DOUBLE)) FROM t",
+        "SELECT MIN(CAST(c_i32 AS BIGINT)) FROM t",
+        "SELECT COUNT(TRY_CAST(c_u8 AS TINYINT)) FROM t",
+    ] {
+        indexed.assert_bypasses_optimizer(sql).await;
+        assert_eq!(
+            fla264_outcome(&indexed, sql).await,
+            fla264_outcome(&scan, sql).await,
+            "{sql}"
+        );
+    }
+    // The cast DataFusion adds itself, written out, is the same expression.
+    indexed
+        .assert_uses_index("SELECT SUM(CAST(c_i32 AS BIGINT)) FROM t")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_http_returns_the_same_columns_with_and_without_the_index() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    async fn post(h: &OptimizationTestHarness, sql: &str) -> serde_json::Value {
+        let state = http_api::AppState {
+            ctx: h.ctx.clone(),
+            catalog: Arc::clone(&h.catalog),
+            start_time: std::time::Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            task_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            recovery: rust_olap::health::new_recovery_registry(),
+            query_timeout: std::time::Duration::from_secs(30),
+            metrics_handle: None,
+        };
+        let response = http_api::create_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/query/sql")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "sql": sql }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{sql}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["result_table"].take()
+    }
+
+    let (indexed, _a) = fla264_harness(Fla264Index::All, &[]).await;
+    let (partial, _b) = fla264_harness(Fla264Index::FirstOnly, &[]).await;
+    let (scan, _c) = fla264_harness(Fla264Index::None, &[]).await;
+    let all = fla264_all_aggregates();
+    for sql in [
+        format!("SELECT name, {all} FROM t GROUP BY name ORDER BY name"),
+        format!("SELECT {all} FROM t"),
+    ] {
+        indexed.assert_uses_index(&sql).await;
+        partial.assert_partial_index(&sql).await;
+        let expected = post(&scan, &sql).await;
+        assert_eq!(post(&indexed, &sql).await, expected, "{sql}");
+        assert_eq!(post(&partial, &sql).await, expected, "{sql}");
+    }
+}
+
+/// A segment holding `UInt64` values past `i64::MAX` cannot be indexed, and
+/// sums pass it both inside one segment and only across segments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_uint64_sums_past_i64_max() {
+    const HALF: u64 = 6_000_000_000_000_000_000;
+    let row = |name: &str, d: i64, value: u64| format!("{name},{d},{value}\n");
+    let header = "name,d,v\n";
+    // `a` passes i64::MAX inside the first segment, `b` only across the two.
+    let first = format!(
+        "{header}{}{}{}",
+        row("a", 0, HALF),
+        row("a", 1, HALF),
+        row("b", 0, HALF)
+    );
+    let second = format!("{header}{}{}", row("b", 1, HALF), row("a", 0, 1));
+    let huge = format!("{header}{}", row("b", 0, u64::MAX - 1));
+    let config = StarTreeConfig {
+        dimensions_split_order: vec!["name".to_owned(), "d".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "v".to_owned(),
+            functions: vec![
+                AggregationFunction::Sum,
+                AggregationFunction::Min,
+                AggregationFunction::Max,
+            ],
+        }],
+        max_leaf_records: 1,
+    };
+    let source = tempfile::TempDir::new().unwrap();
+    let parquet = |csv: &str| {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", ArrowType::Utf8, true),
+            Field::new("d", ArrowType::Int64, true),
+            Field::new("v", ArrowType::UInt64, true),
+        ]));
+        let batches: Vec<_> = datafusion::arrow::csv::ReaderBuilder::new(Arc::clone(&schema))
+            .with_header(true)
+            .build(std::io::Cursor::new(csv))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let path = source.path().join("u.parquet");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer =
+            datafusion::parquet::arrow::ArrowWriter::try_new(file, schema, None).unwrap();
+        for batch in &batches {
+            writer.write(batch).unwrap();
+        }
+        writer.close().unwrap();
+        path
+    };
+
+    let sql = "SELECT name, SUM(v), MIN(v), MAX(v) FROM t GROUP BY name";
+    let total = "SELECT SUM(v), MIN(v), MAX(v) FROM t";
+    for (hot, indexed_only) in [(None, true), (Some(huge.as_str()), false)] {
+        let build = |star_tree: Option<StarTreeConfig>| {
+            let mut builder = OptimizationTestHarness::builder()
+                .table("t", "")
+                .source_file(parquet(&first))
+                .extra_segment(&second);
+            if let Some(config) = star_tree {
+                builder = builder.star_tree_config(config);
+            }
+            if let Some(csv) = hot {
+                builder = builder.mutable_segment(csv);
+            }
+            builder.build()
+        };
+        let indexed = build(Some(config.clone())).await;
+        let scan = build(None).await;
+        for sql in [sql, total] {
+            if indexed_only {
+                indexed.assert_uses_index(sql).await;
+            } else {
+                indexed.assert_partial_index(sql).await;
+            }
+            assert_eq!(
+                fla264_outcome(&indexed, sql).await,
+                fla264_outcome(&scan, sql).await,
+                "{sql}"
+            );
+        }
+    }
+}
+
+/// The background build reads the segment back from its data file, where
+/// Iceberg keeps `UInt64` as `Decimal128(20, 0)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_a_background_build_indexes_a_uint64_metric() {
+    use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+
+    let (h, _a) = fla264_harness(Fla264Index::FirstOnly, &[]).await;
+    let config = fla264_config();
+    let unindexed = h.catalog.read().unwrap().get_table("t").unwrap().segments()[1]
+        .id
+        .clone();
+    let mut indexer = BackgroundIndexer::new(Arc::clone(&h.catalog), h.tmp_dir.path().join("data"));
+    indexer.start();
+    indexer.submit(vec![IndexJob {
+        table_name: "t".to_owned(),
+        segment_id: unindexed,
+        action: IndexAction::StarTree {
+            config_hash: config.config_hash(),
+            config,
+        },
+    }]);
+    indexer.shutdown().await;
+
+    h.assert_uses_index("SELECT name, SUM(c_u64) FROM t GROUP BY name")
+        .await;
+}
+
+/// Grouped queries on a table whose star-tree is configured but not built yet,
+/// as during a background build: every segment is scanned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_grouped_aggregates_before_the_index_is_built_succeed() {
+    use rust_olap::index_state::SidecarKind;
+
+    let (unbuilt, _a) = fla264_harness(Fla264Index::All, &[]).await;
+    let (scan, _b) = fla264_harness(Fla264Index::None, &[]).await;
+    let segments: Vec<String> = unbuilt
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("t")
+        .unwrap()
+        .segments()
+        .iter()
+        .map(|segment| segment.id.clone())
+        .collect();
+    for segment in segments {
+        unbuilt
+            .catalog
+            .write()
+            .unwrap()
+            .set_segment_index("t", &segment, SidecarKind::StarTree, None)
+            .unwrap();
+    }
+    unbuilt
+        .assert_scan_fallback("SELECT name, MIN(c_i32) FROM t GROUP BY name")
+        .await;
+    for (column, _) in FLA264_METRICS {
+        let sql = format!("SELECT name, MIN({column}), MAX({column}) FROM t GROUP BY name");
+        assert_eq!(
+            fla264_outcome(&unbuilt, &sql).await,
+            fla264_outcome(&scan, &sql).await,
+            "{sql}"
+        );
+    }
+}
+
+/// An upsert table without a star-tree answers every aggregate through the
+/// segment path, so that superseded rows are not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_grouped_aggregates_on_an_upsert_table_succeed() {
+    let source = tempfile::TempDir::new().unwrap();
+    let upsert = rust_olap::upsert::UpsertConfig {
+        mode: rust_olap::upsert::UpsertMode::Full,
+        primary_key_columns: vec!["d".to_owned()],
+        comparison_column: None,
+        max_entries: None,
+    };
+    let rows: &[Fla264Row] = &FLA264_FIRST[..3];
+    let h = OptimizationTestHarness::builder()
+        .table("t", "")
+        .source_file(fla264_parquet(source.path(), rows))
+        .upsert(upsert)
+        .build()
+        .await;
+    let (scan, _b) = {
+        let source = tempfile::TempDir::new().unwrap();
+        let h = OptimizationTestHarness::builder()
+            .table("t", "")
+            .source_file(fla264_parquet(source.path(), rows))
+            .build()
+            .await;
+        (h, source)
+    };
+    // MIN and MAX on their own first: a SUM in the same query changes which
+    // plan DataFusion builds for the whole aggregate.
+    let mut queries: Vec<String> = FLA264_METRICS
+        .iter()
+        .flat_map(|(column, _)| {
+            [
+                format!("SELECT name, MIN({column}), MAX({column}) FROM t GROUP BY name"),
+                format!("SELECT name, SUM({column}) FROM t GROUP BY name"),
+            ]
+        })
+        .collect();
+    queries.push("SELECT d, MIN(name), MAX(name) FROM t GROUP BY d".to_owned());
+    for sql in queries {
+        assert_eq!(
+            fla264_outcome(&h, &sql).await,
+            fla264_outcome(&scan, &sql).await,
+            "{sql}"
+        );
+    }
 }

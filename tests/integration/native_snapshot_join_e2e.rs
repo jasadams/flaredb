@@ -397,14 +397,29 @@ async fn a_fully_qualified_native_reference_still_rewrites() {
         .collect()
         .await
         .expect("bare collect");
+    // Without their headers: a column is named after the reference the query
+    // used, as it is without the index.
     let render = |batches: &[RecordBatch]| {
-        datafusion::arrow::util::pretty::pretty_format_batches(batches)
-            .expect("pretty")
-            .to_string()
+        let columns = batches[0].columns();
+        (0..batches[0].num_rows())
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|column| {
+                        datafusion::arrow::util::display::array_value_to_string(column, row)
+                            .expect("render")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         render(&qualified_rows),
         render(&bare_rows),
         "the 3-part native reference returns the same aggregate"
+    );
+    assert_eq!(
+        qualified_rows[0].schema().field(1).name(),
+        "sum(datafusion.public.events.duration_ms)"
     );
 }

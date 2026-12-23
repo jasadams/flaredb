@@ -1,0 +1,9 @@
+---
+source: tests/integration/common/mod.rs
+description: SELECT COUNT(TRY_CAST(c_u8 AS TINYINT)) FROM t
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[count(t.c_u8)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[count(t.c_u8)]
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[c_u8], file_type=parquet

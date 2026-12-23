@@ -1,0 +1,9 @@
+---
+source: tests/integration/common/mod.rs
+description: SELECT SUM(CAST(c_i32 AS SMALLINT)) FROM t
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.c_i32)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.c_i32)]
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[c_i32], file_type=parquet
