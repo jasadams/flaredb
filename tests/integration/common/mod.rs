@@ -857,11 +857,13 @@ pub async fn seal_test_segment(
             native_uuid: None,
             write_config,
             memory_pool: unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("seal_loaded should succeed")
-    .expect("the source file has rows");
+    .expect("the source file has rows")
+    .metadata;
     (schema, metadata)
 }
 
@@ -1492,11 +1494,13 @@ pub async fn seal_with(
             native_uuid: None,
             write_config: spec.write_config,
             memory_pool: unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("seal_segment should succeed")
     .expect("non-empty batches yield a segment")
+    .metadata
 }
 
 /// [`seal_with`] with no sidecar indexes and default write options.
@@ -3538,4 +3542,23 @@ pub fn build_resources() -> rust_olap::iceberg_startree::build::BuildResources {
         data_dir: std::env::temp_dir().join("flaredb-test-index-builds"),
         memory_pool: Arc::clone(unbounded_pool()),
     }
+}
+
+/// The rows `sql` returns, each as its values joined by commas.
+pub async fn query_rows(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Vec<String> {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let columns: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    datafusion::arrow::util::display::array_value_to_string(column, row).unwrap()
+                })
+                .collect();
+            rows.push(columns.join(","));
+        }
+    }
+    rows
 }

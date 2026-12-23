@@ -1098,45 +1098,45 @@ impl IcebergSink {
             .set_snapshot_properties(props)
             .apply(tx.clone())
             .context("failed to build fast-append action")?;
-        if let Err(error) = applied.commit(self.catalog.as_ref()).await {
-            // Delete this attempt's data file(s) only when the catalog certainly
-            // applied nothing: `CatalogCommitConflicts` (the REST catalog's 409,
-            // a FileCatalog requirement conflict) and `TableNotFound` (the REST
-            // 404, a missing FileCatalog pointer). Every other kind may arrive
-            // AFTER the pointer swap — a REST `update_table` that already
-            // returned 200 can still fail while building the returned `Table`
-            // (`PreconditionFailed` from encryption metadata, `DataInvalid` from
-            // table properties) — so deleting then would remove a committed
-            // file. `ErrorKind` is non-exhaustive, so anything not named here
-            // keeps the file. The delete itself is best effort: a failure is
-            // logged and the commit error is still returned.
-            let certainly_not_committed = matches!(
-                error.kind(),
-                iceberg::ErrorKind::CatalogCommitConflicts | iceberg::ErrorKind::TableNotFound
-            );
-            if certainly_not_committed {
-                for file in &committed_files {
-                    if let Err(delete) = tbl.file_io().delete(&file.url).await {
-                        tracing::warn!(
-                            table = %table,
-                            file = %file.url,
-                            error = %delete,
-                            "failed to delete the data file of a refused commit",
-                        );
+        // The commit returns the table as it committed it, so nothing that can
+        // fail over the network follows a successful commit: the rows are saved
+        // and the caller has to publish them.
+        let committed = match applied.commit(self.catalog.as_ref()).await {
+            Ok(committed) => committed,
+            Err(error) => {
+                // Delete this attempt's data file(s) only when the catalog certainly
+                // applied nothing: `CatalogCommitConflicts` (the REST catalog's 409,
+                // a FileCatalog requirement conflict) and `TableNotFound` (the REST
+                // 404, a missing FileCatalog pointer). Every other kind may arrive
+                // AFTER the pointer swap — a REST `update_table` that already
+                // returned 200 can still fail while building the returned `Table`
+                // (`PreconditionFailed` from encryption metadata, `DataInvalid` from
+                // table properties) — so deleting then would remove a committed
+                // file. `ErrorKind` is non-exhaustive, so anything not named here
+                // keeps the file. The delete itself is best effort: a failure is
+                // logged and the commit error is still returned.
+                let certainly_not_committed = matches!(
+                    error.kind(),
+                    iceberg::ErrorKind::CatalogCommitConflicts | iceberg::ErrorKind::TableNotFound
+                );
+                if certainly_not_committed {
+                    for file in &committed_files {
+                        if let Err(delete) = tbl.file_io().delete(&file.url).await {
+                            tracing::warn!(
+                                table = %table,
+                                file = %file.url,
+                                error = %delete,
+                                "failed to delete the data file of a refused commit",
+                            );
+                        }
                     }
                 }
+                return Err(error)
+                    .with_context(|| format!("failed to commit Iceberg snapshot for '{table}'"));
             }
-            return Err(error)
-                .with_context(|| format!("failed to commit Iceberg snapshot for '{table}'"));
-        }
+        };
 
-        // Reload to surface the committed snapshot id.
-        let reloaded = self
-            .catalog
-            .load_table(&self.table_ident(table))
-            .await
-            .context("failed to reload owned table after commit")?;
-        let snapshot_id = reloaded
+        let snapshot_id = committed
             .metadata()
             .current_snapshot_id()
             .context("owned table has no snapshot after its commit")?;
@@ -2212,13 +2212,9 @@ mod tests {
         );
     }
 
-    /// Commit one segment into a file catalog whose next `update_table` fails
-    /// with `kind`, and return the number of `.parquet` files it left in the
-    /// warehouse.
-    async fn commit_with_fault(kind: iceberg::ErrorKind) -> (tempfile::TempDir, usize) {
-        use datafusion::arrow::array::Int64Array;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-
+    /// A file catalog with the `flaredb` namespace, for a test to wrap in a
+    /// faulted one.
+    async fn fault_free_file_catalog() -> (tempfile::TempDir, Arc<dyn Catalog>) {
         let directory = tempfile::tempdir().expect("catalog directory");
         let warehouse = directory.path().join("warehouse");
         std::fs::create_dir_all(&warehouse).expect("create warehouse");
@@ -2244,6 +2240,18 @@ mod tests {
                 .await
                 .expect("create the namespace");
         }
+        (directory, catalog)
+    }
+
+    /// Commit one segment into a file catalog whose next `update_table` fails
+    /// with `kind`, and return the number of `.parquet` files it left in the
+    /// warehouse.
+    async fn commit_with_fault(kind: iceberg::ErrorKind) -> (tempfile::TempDir, usize) {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let (directory, catalog) = fault_free_file_catalog().await;
+        let warehouse = directory.path().join("warehouse");
         let fault = crate::test_utils::CommitFaultCatalog::new(Arc::clone(&catalog));
         let sink = IcebergSink::with_catalog(Arc::clone(&fault) as Arc<dyn Catalog>, "flaredb");
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -2290,6 +2298,53 @@ mod tests {
             0
         };
         (directory, files)
+    }
+
+    /// FLA-263: once the commit has succeeded the seal does not fail, even with
+    /// a catalog that can no longer be read.
+    #[tokio::test]
+    async fn a_seal_succeeds_when_the_catalog_cannot_be_read_after_its_commit() {
+        let (directory, inner) = fault_free_file_catalog().await;
+        let fault = crate::test_utils::CommitFaultCatalog::new(inner);
+        let sink = IcebergSink::with_catalog(Arc::clone(&fault) as Arc<dyn Catalog>, "flaredb");
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+        create_events_table(&sink, &schema).await;
+        fault.fail_loads_after_next_update();
+        let data = directory.path().join("data");
+
+        let sealed = crate::test_utils::seal_plain(
+            &sink,
+            &data,
+            "events",
+            Arc::clone(&schema),
+            vec![
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                        1, 2,
+                    ]))],
+                )
+                .expect("batch"),
+            ],
+            0,
+            10,
+        )
+        .await;
+
+        fault.restore_loads();
+        let files = sink
+            .committed_data_files("events")
+            .await
+            .expect("committed files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].url, sealed.parquet_location);
+        assert_eq!(files[0].record_count, 2);
     }
 
     /// FLA-252: dropping a table, recreating it under the same name and sealing

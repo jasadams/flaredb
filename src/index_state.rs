@@ -252,7 +252,7 @@ pub fn recorded_sidecar(
 /// already consumed (even one whose files were removed by a startup sweep).
 ///
 /// # Errors
-/// The segment directory cannot be listed.
+/// The segment directory exists and cannot be listed.
 pub fn next_generation(
     segment_dir: &Path,
     kind: SidecarKind,
@@ -262,9 +262,16 @@ pub fn next_generation(
     if let Some(state) = indexes.get(kind) {
         highest = highest.max(state.generation);
     }
-    for entry in std::fs::read_dir(segment_dir)
-        .with_context(|| format!("list segment sidecars in {}", segment_dir.display()))?
-    {
+    let entries = match std::fs::read_dir(segment_dir) {
+        Ok(entries) => entries,
+        // A seal could not create it: no file of any generation is there.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(highest + 1),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("list segment sidecars in {}", segment_dir.display()));
+        }
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {

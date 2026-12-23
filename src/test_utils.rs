@@ -226,11 +226,13 @@ pub async fn seal_with(
             native_uuid: None,
             write_config: spec.write_config,
             memory_pool: unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("seal_segment should succeed")
     .expect("non-empty batches yield a segment")
+    .metadata
 }
 
 /// [`seal_with`] with no sidecar indexes and default write options.
@@ -288,11 +290,13 @@ pub async fn seal_test_segment(
             native_uuid: None,
             write_config,
             memory_pool: unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("seal_loaded should succeed")
-    .expect("the source file has rows");
+    .expect("the source file has rows")
+    .metadata;
     (schema, metadata)
 }
 
@@ -399,7 +403,8 @@ pub fn sealed_parquet_segment_with(
 }
 
 /// An Iceberg catalog that delegates every call to `inner` except
-/// `update_table`, which can be made to fail once with a chosen error kind.
+/// `update_table`, which can be made to fail once with a chosen error kind, and
+/// `load_table`, which can be made to fail from a successful update on.
 ///
 /// Lets a seal test choose whether its commit outcome is certain (the catalog
 /// refused) or uncertain (iceberg-rust's catch-all), which decides whether the
@@ -408,6 +413,8 @@ pub fn sealed_parquet_segment_with(
 pub struct CommitFaultCatalog {
     inner: Arc<dyn iceberg::Catalog>,
     fail_update: std::sync::Mutex<Option<iceberg::ErrorKind>>,
+    fail_loads_after_update: std::sync::atomic::AtomicBool,
+    fail_loads: std::sync::atomic::AtomicBool,
 }
 
 impl CommitFaultCatalog {
@@ -416,7 +423,21 @@ impl CommitFaultCatalog {
         Arc::new(Self {
             inner,
             fail_update: std::sync::Mutex::new(None),
+            fail_loads_after_update: std::sync::atomic::AtomicBool::new(false),
+            fail_loads: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Fail every `load_table` once the next `update_table` has succeeded.
+    pub fn fail_loads_after_next_update(&self) {
+        self.fail_loads_after_update
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Let `load_table` work again.
+    pub fn restore_loads(&self) {
+        self.fail_loads
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fail the next `update_table` with `kind`.
@@ -476,6 +497,12 @@ impl iceberg::Catalog for CommitFaultCatalog {
         &self,
         table: &iceberg::TableIdent,
     ) -> iceberg::Result<iceberg::table::Table> {
+        if self.fail_loads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "table load refused after the commit, for test",
+            ));
+        }
         self.inner.load_table(table).await
     }
     async fn drop_table(&self, table: &iceberg::TableIdent) -> iceberg::Result<()> {
@@ -511,6 +538,14 @@ impl iceberg::Catalog for CommitFaultCatalog {
                 "commit refused for a seal orphan-cleanup test",
             ));
         }
-        self.inner.update_table(commit).await
+        let updated = self.inner.update_table(commit).await?;
+        if self
+            .fail_loads_after_update
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.fail_loads
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(updated)
     }
 }

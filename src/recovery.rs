@@ -7,104 +7,17 @@ use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::OffsetWatermark;
-use rust_olap::indexer::{IndexAction, IndexJob};
+use rust_olap::indexer::IndexJob;
+pub use rust_olap::indexer::{
+    TableIndexInfo, collect_inverted_index_jobs, collect_range_index_jobs, collect_star_tree_jobs,
+};
 use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
-use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::table_provider::SegmentTable;
 use rust_olap::upsert::manager::PartitionUpsertManager;
 
 use crate::repl::{ActiveIngestion, ReplState};
-
-pub struct TableIndexInfo {
-    pub name: String,
-    pub star_tree_config: Option<StarTreeConfig>,
-    pub inverted_columns: Option<Vec<String>>,
-    pub range_columns: Option<Vec<String>>,
-    pub segments: Vec<rust_olap::catalog::SegmentMetadata>,
-}
-
-pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    let Some(ref config) = table.star_tree_config else {
-        return Vec::new();
-    };
-    let config_hash = config.config_hash();
-    let mut jobs = Vec::new();
-    for seg in &table.segments {
-        let seg_dir = table_dir.join(&seg.id);
-        let needs_build = match seg.indexes.star_tree.as_ref() {
-            None => true,
-            Some(existing) if existing.config_hash != config_hash => true,
-            Some(existing) => !existing.files_exist(&seg_dir),
-        };
-        if needs_build {
-            jobs.push(IndexJob {
-                table_name: table.name.clone(),
-                segment_id: seg.id.clone(),
-                action: IndexAction::StarTree {
-                    config: config.clone(),
-                    config_hash: config_hash.clone(),
-                },
-            });
-        }
-    }
-    jobs
-}
-
-pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    let Some(ref columns) = table.inverted_columns else {
-        return Vec::new();
-    };
-    let config_hash = rust_olap::catalog::compute_inverted_index_hash(columns);
-    let mut jobs = Vec::new();
-    for seg in &table.segments {
-        let seg_dir = table_dir.join(&seg.id);
-        let needs_build = match seg.indexes.inverted.as_ref() {
-            None => true,
-            Some(existing) if existing.config_hash != config_hash => true,
-            Some(existing) => !existing.files_exist(&seg_dir),
-        };
-        if needs_build {
-            jobs.push(IndexJob {
-                table_name: table.name.clone(),
-                segment_id: seg.id.clone(),
-                action: IndexAction::InvertedIndex {
-                    columns: columns.clone(),
-                    config_hash: config_hash.clone(),
-                },
-            });
-        }
-    }
-    jobs
-}
-
-pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
-    let Some(ref columns) = table.range_columns else {
-        return Vec::new();
-    };
-    let config_hash = rust_olap::catalog::compute_range_index_hash(columns);
-    table
-        .segments
-        .iter()
-        .filter(|seg| {
-            let seg_dir = table_dir.join(&seg.id);
-            match seg.indexes.range.as_ref() {
-                None => true,
-                Some(existing) if existing.config_hash != config_hash => true,
-                Some(existing) => !existing.files_exist(&seg_dir),
-            }
-        })
-        .map(|seg| IndexJob {
-            table_name: table.name.clone(),
-            segment_id: seg.id.clone(),
-            action: IndexAction::RangeIndex {
-                columns: columns.clone(),
-                config_hash: config_hash.clone(),
-            },
-        })
-        .collect()
-}
 
 pub fn recover_indexes(
     catalog: &Arc<RwLock<Catalog>>,
@@ -132,13 +45,7 @@ pub fn recover_indexes(
                 if !has_any_index {
                     return None;
                 }
-                Some(TableIndexInfo {
-                    name: name.to_owned(),
-                    star_tree_config: table.star_tree_config().cloned(),
-                    inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
-                    range_columns: table.range_index_columns().map(<[String]>::to_vec),
-                    segments: table.segments().to_vec(),
-                })
+                Some(TableIndexInfo::new(name, table, table.segments().to_vec()))
             })
             .collect()
     };
@@ -775,8 +682,11 @@ fn ensure_runtime(
             .context("writer ingestion memory pool missing")?
             .clone();
         repl_state.ingestion_runtime = Some(Arc::new(
-            rust_olap::ingestion::task::IngestionRuntime::new(memory_pool)
-                .with_kafka_read_ahead(repl_state.kafka_read_ahead_bytes),
+            rust_olap::ingestion::task::IngestionRuntime::new(
+                memory_pool,
+                repl_state.indexer.queue(),
+            )
+            .with_kafka_read_ahead(repl_state.kafka_read_ahead_bytes),
         ));
     }
     repl_state

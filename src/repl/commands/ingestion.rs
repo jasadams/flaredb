@@ -436,6 +436,10 @@ async fn recover_stopped_table(
         refused.and(emptied).with_context(|| format!("{error:#}"))?;
         return Err(error);
     }
+    repl_state
+        .indexer
+        .queue()
+        .submit_missing(catalog, data_dir, table_name)?;
     if repl_state.stop_recovery_pending.remove(table_name) {
         rust_olap::health::mark(
             &repl_state.recovery,

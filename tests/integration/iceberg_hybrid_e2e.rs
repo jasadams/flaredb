@@ -167,11 +167,13 @@ async fn seal_single_copy(
             native_uuid: None,
             write_config: SegmentWriteConfig::default(),
             memory_pool: crate::common::unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("single-copy seal should succeed")
     .expect("non-empty batch returns Some")
+    .metadata
 }
 
 /// Seal the committed segment into a **throwaway** `data_dir` (so its local

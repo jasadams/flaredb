@@ -10,19 +10,24 @@
 //! and range sidecars from the same in-memory batch into the segment directory
 //! `{data_dir}/tables/{table_name}/{segment_id}/`. The directory is created only
 //! after the commit succeeded, and no `data.parquet` is ever written there.
+//!
+//! Once the commit has succeeded the rows are saved, so nothing after it fails
+//! the seal: an index that cannot be built or recorded is reported in
+//! [`SealedSegment::index_failures`], the segment is published without it, and
+//! the background indexer builds it later.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Int32Type, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Int32Type, Schema, SchemaRef};
 use datafusion::execution::memory_pool::MemoryPool;
 
 use crate::catalog::SegmentMetadata;
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
 use crate::index_staging::INDEX_BUILD_DIR;
-use crate::index_state::{IndexRecord, IndexState, SegmentIndexes};
+use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind};
 use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
 use crate::star_tree::StarTreeConfig;
@@ -44,6 +49,21 @@ pub struct SealIndexConfig<'a> {
     pub inverted_index_columns: Option<&'a [String]>,
     /// Int64 columns with a range index.
     pub range_index_columns: Option<&'a [String]>,
+}
+
+impl SealIndexConfig<'_> {
+    /// The sidecar kinds this configuration asks for.
+    fn configured_kinds(&self) -> Vec<SidecarKind> {
+        let has = |columns: Option<&[String]>| columns.is_some_and(|columns| !columns.is_empty());
+        [
+            (SidecarKind::StarTree, self.star_tree.is_some()),
+            (SidecarKind::Inverted, has(self.inverted_index_columns)),
+            (SidecarKind::Range, has(self.range_index_columns)),
+        ]
+        .into_iter()
+        .filter_map(|(kind, wanted)| wanted.then_some(kind))
+        .collect()
+    }
 }
 
 /// Everything [`seal_segment`] needs besides the sink.
@@ -72,6 +92,33 @@ pub struct SealInput<'a> {
     pub write_config: SegmentWriteConfig<'a>,
     /// The shared pool the star-tree build's memory is counted in.
     pub memory_pool: &'a Arc<dyn MemoryPool>,
+    /// The primary-key columns whose hashes the caller wants back, in the order
+    /// of the committed rows (see [`SealedSegment::key_hashes`]).
+    ///
+    /// Only a caller whose segment id is never replayed may ask (`.load`, a
+    /// ULID). A streaming seal reads the keys back from the committed file
+    /// instead: a replayed segment id returns a file committed earlier, whose
+    /// rows may not be this capture's.
+    pub key_columns: Option<&'a [String]>,
+}
+
+/// What one seal made.
+#[derive(Debug)]
+pub struct SealedSegment {
+    /// The committed segment, with the indexes that were built and recorded.
+    pub metadata: SegmentMetadata,
+    /// The configured indexes it does not have, and why.
+    pub index_failures: Vec<IndexFailure>,
+    /// One key hash per row of the committed file, in file order, when
+    /// [`SealInput::key_columns`] asked for them.
+    pub key_hashes: Option<Vec<u64>>,
+}
+
+/// An index a seal could not build or record.
+#[derive(Debug, Clone)]
+pub struct IndexFailure {
+    pub kind: SidecarKind,
+    pub cause: String,
 }
 
 /// The id of the segment a streaming seal makes from `table`'s `partition`, up to
@@ -89,12 +136,12 @@ pub fn streaming_segment_id(table_name: &str, partition: i32, latest_offset: i64
 /// sidecars are rebuilt from the batch either way, each written atomically.
 ///
 /// # Errors
-/// The commit fails, the commit produced other than one data file, or a sidecar
-/// cannot be built or written. Nothing is registered by this function.
+/// The keys asked for cannot be hashed, the commit fails, or the commit
+/// produced other than one data file. Nothing is registered by this function.
 pub async fn seal_segment(
     sink: &IcebergSink,
     input: SealInput<'_>,
-) -> Result<Option<SegmentMetadata>> {
+) -> Result<Option<SealedSegment>> {
     let SealInput {
         batches,
         table_name,
@@ -106,6 +153,7 @@ pub async fn seal_segment(
         native_uuid,
         write_config,
         memory_pool,
+        key_columns,
     } = input;
 
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -115,13 +163,6 @@ pub async fn seal_segment(
 
     // The Iceberg writer casts each dictionary-encoded batch to the table schema
     // as it writes it, one batch at a time.
-    let has_sidecars = indexes.star_tree.is_some()
-        || indexes
-            .inverted_index_columns
-            .is_some_and(|columns| !columns.is_empty())
-        || indexes
-            .range_index_columns
-            .is_some_and(|columns| !columns.is_empty());
     // An unordered sort column needs a sorted copy. Sort the dictionary-encoded
     // data and take/convert one output chunk at a time; the merged dictionary
     // and converted chunks never triple with an extra merged/sorted copy.
@@ -134,6 +175,15 @@ pub async fn seal_segment(
         // The sorted chunks replace the capture for the commit; release it.
         batches.clear();
     }
+    // Taken from exactly the rows about to be written, after any sort. Only the
+    // hashes are held: no buffer of the batches stays alive for them.
+    let key_hashes = key_columns
+        .map(|columns| {
+            crate::blocking::in_place(|| {
+                row_key_hashes(prepared.as_deref().unwrap_or(&batches), &schema, columns)
+            })
+        })
+        .transpose()?;
 
     let commit = SegmentCommit {
         table: table_name,
@@ -151,74 +201,229 @@ pub async fn seal_segment(
         .await
         .with_context(|| format!("Iceberg commit failed for segment '{segment_id}'"))?;
 
-    // Only a table with sidecar indexes needs the table-schema copy. Convert an
-    // ordered capture here, one batch at a time; an unordered one already has
-    // its sorted table-schema chunks.
-    let converted = if has_sidecars {
-        // Only sidecars need plain strings. Convert one batch at a time and drop
-        // each dictionary batch as its copy is built.
-        let source = prepared.unwrap_or(batches);
-        let mut converted = Vec::with_capacity(source.len());
-        for batch in source {
-            converted.push(crate::ingestion::mutable_segment::cast_to_table_schema(
-                &batch, &schema,
+    let target = SidecarTarget {
+        data_dir,
+        table_name,
+        segment_id: &segment_id,
+        parquet_location: &data_file.url,
+        row_count,
+        native_uuid,
+    };
+    let (built, index_failures) = write_sidecars(
+        prepared.unwrap_or(batches),
+        &schema,
+        indexes,
+        &target,
+        memory_pool,
+    )
+    .await;
+    for failure in &index_failures {
+        tracing::error!(
+            table = table_name,
+            segment = segment_id,
+            index = ?failure.kind,
+            "index not built; the segment is published without it: {}",
+            failure.cause
+        );
+    }
+
+    Ok(Some(SealedSegment {
+        metadata: SegmentMetadata {
+            id: segment_id,
+            row_count,
+            size_bytes: data_file.size_bytes,
+            parquet_location: data_file.url,
+            indexes: built,
+        },
+        index_failures,
+        key_hashes,
+    }))
+}
+
+/// One primary-key hash per row, over the key columns as reading the committed
+/// file back gives them, one batch at a time.
+fn row_key_hashes(
+    batches: &[RecordBatch],
+    schema: &SchemaRef,
+    key_columns: &[String],
+) -> Result<Vec<u64>> {
+    let mut hashes = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+    for batch in batches {
+        let mut fields = Vec::with_capacity(key_columns.len());
+        let mut columns = Vec::with_capacity(key_columns.len());
+        for name in key_columns {
+            let field = schema.field_with_name(name)?;
+            let column = batch
+                .column_by_name(name)
+                .with_context(|| format!("primary key column '{name}' not in the rows"))?;
+            columns.push(datafusion::arrow::compute::cast(column, field.data_type())?);
+            fields.push(field.clone());
+        }
+        let declared = Arc::new(Schema::new(fields));
+        let keys =
+            RecordBatch::try_new(Arc::clone(&declared), columns).context("primary key columns")?;
+        // Through the type the data file stores and back, so a key is hashed as
+        // a read of the file returns it (a `Date64` loses its time of day).
+        let stored = Arc::new(crate::iceberg_schema::normalize_scalar_types_for_iceberg(
+            &declared,
+        ));
+        let keys = crate::iceberg_schema::cast_batch_to_schema(&keys, &stored)?;
+        let keys = crate::iceberg_schema::cast_batch_to_schema(&keys, &declared)?;
+        for row in 0..keys.num_rows() {
+            hashes.push(crate::upsert::manager::hash_primary_key(
+                key_columns,
+                &keys,
+                row,
             )?);
         }
-        converted
-    } else {
-        Vec::new()
+    }
+    Ok(hashes)
+}
+
+/// Where a committed segment's sidecars go and what they describe.
+struct SidecarTarget<'a> {
+    data_dir: &'a Path,
+    table_name: &'a str,
+    segment_id: &'a str,
+    parquet_location: &'a str,
+    row_count: usize,
+    native_uuid: Option<&'a str>,
+}
+
+/// Build the configured sidecars of a committed segment and record them. The
+/// rows are saved by now, so this cannot fail: what could not be built or
+/// recorded is returned as failures, and the rest is returned as built.
+///
+/// The index files are each synced and renamed into place, the record that names
+/// them is written after them, and the directory links are synced last. A
+/// process that dies (or a sync that fails) before all of that is on disk leaves
+/// a segment with no record, or with a record naming files that are not there;
+/// startup trusts neither and rebuilds the indexes (`committed_recovery`).
+async fn write_sidecars(
+    batches: Vec<RecordBatch>,
+    schema: &SchemaRef,
+    indexes: SealIndexConfig<'_>,
+    target: &SidecarTarget<'_>,
+    memory_pool: &Arc<dyn MemoryPool>,
+) -> (SegmentIndexes, Vec<IndexFailure>) {
+    let kinds = indexes.configured_kinds();
+    let failed = |error: anyhow::Error| {
+        let cause = format!("{error:#}");
+        let failures = kinds
+            .iter()
+            .map(|&kind| IndexFailure {
+                kind,
+                cause: cause.clone(),
+            })
+            .collect();
+        (SegmentIndexes::default(), failures)
     };
-    let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
-    std::fs::create_dir_all(&segment_dir).with_context(|| {
+    let table_dir = target.data_dir.join("tables").join(target.table_name);
+    let segment_dir = table_dir.join(target.segment_id);
+    if let Err(error) = std::fs::create_dir_all(&segment_dir).with_context(|| {
         format!(
             "failed to create segment directory: {}",
             segment_dir.display()
         )
-    })?;
-    let built = if has_sidecars {
-        build_sidecars(
-            converted,
-            indexes,
-            segment_dir.clone(),
-            data_dir.join(INDEX_BUILD_DIR),
-            BuildMemory::counted(memory_pool),
-        )
-        .await?
+    }) {
+        // With no index configured the directory holds nothing yet; the
+        // background indexer creates it if an index is added.
+        tracing::warn!("{error:#}");
+        return failed(error);
+    }
+
+    let mut outcome = if kinds.is_empty() {
+        (SegmentIndexes::default(), Vec::new())
     } else {
-        SegmentIndexes::default()
+        // Only sidecars need plain strings. Convert one batch at a time and
+        // drop each dictionary batch as its copy is built.
+        let converted = batches
+            .into_iter()
+            .map(|batch| crate::ingestion::mutable_segment::cast_to_table_schema(&batch, schema))
+            .collect::<Result<Vec<_>>>();
+        let built = match converted {
+            Ok(converted) => {
+                build_sidecars(
+                    converted,
+                    indexes,
+                    segment_dir.clone(),
+                    target.data_dir.join(INDEX_BUILD_DIR),
+                    BuildMemory::counted(memory_pool),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match built {
+            Ok(outcome) => outcome,
+            Err(error) => return failed(error),
+        }
     };
+    let (built, failures) = &mut outcome;
     // The record names the committed file the indexes were built over, so a
     // restart can tell they still describe it. A segment with no index has
     // nothing to record.
-    if built != SegmentIndexes::default() {
-        IndexRecord {
+    if *built != SegmentIndexes::default() {
+        let record = IndexRecord {
             version: crate::index_state::INDEX_RECORD_VERSION,
-            parquet_location: data_file.url.clone(),
-            row_count,
-            table_uuid: native_uuid.map(str::to_owned),
+            parquet_location: target.parquet_location.to_owned(),
+            row_count: target.row_count,
+            table_uuid: target.native_uuid.map(str::to_owned),
             indexes: built.clone(),
+        };
+        if let Err(error) = record.write(&segment_dir) {
+            let cause = format!("{error:#}");
+            for kind in kinds.iter().copied() {
+                if let Some(state) = built.get(kind) {
+                    remove_sidecar_files(&segment_dir, &state.files);
+                    failures.push(IndexFailure {
+                        kind,
+                        cause: cause.clone(),
+                    });
+                }
+            }
+            remove_sidecar_files(&segment_dir, &[INDEXES_FILENAME.to_owned()]);
+            *built = SegmentIndexes::default();
         }
-        .write(&segment_dir)?;
     }
+    for directory in [&segment_dir, &table_dir, &target.data_dir.join("tables")] {
+        if let Err(error) = crate::durable_file::sync_directory(directory) {
+            tracing::warn!(
+                "failed to sync {}: {error}; startup rebuilds any index that does not survive",
+                directory.display()
+            );
+        }
+    }
+    outcome
+}
 
-    Ok(Some(SegmentMetadata {
-        id: segment_id,
-        row_count,
-        size_bytes: data_file.size_bytes,
-        parquet_location: data_file.url,
-        indexes: built,
-    }))
+/// Remove files of an index that was not recorded, with their temporaries. What
+/// cannot be removed is swept at startup.
+fn remove_sidecar_files(segment_dir: &Path, files: &[String]) {
+    for file in files {
+        for path in [
+            segment_dir.join(file),
+            segment_dir.join(format!("{file}.tmp")),
+        ] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!("failed to remove {}: {error}", path.display()),
+            }
+        }
+    }
 }
 
 /// Build the star-tree, inverted and range sidecars from the in-memory batch on
-/// a blocking thread (they are CPU-bound and must not starve the runtime).
+/// a blocking thread (they are CPU-bound and must not starve the runtime). Each
+/// kind is built on its own: one that fails leaves the others.
 async fn build_sidecars(
     merged: Vec<RecordBatch>,
     indexes: SealIndexConfig<'_>,
     segment_dir: PathBuf,
     scratch: PathBuf,
     memory: BuildMemory,
-) -> Result<SegmentIndexes> {
+) -> Result<(SegmentIndexes, Vec<IndexFailure>)> {
     let star_tree = indexes.star_tree.cloned();
     let inverted = indexes
         .inverted_index_columns
@@ -229,68 +434,77 @@ async fn build_sidecars(
         .filter(|columns| !columns.is_empty())
         .map(<[String]>::to_vec);
 
-    tokio::task::spawn_blocking(move || -> Result<SegmentIndexes> {
+    tokio::task::spawn_blocking(move || {
         // A seal creates a fresh segment directory: its first generation is 1.
         const GENERATION: u64 = 1;
-        let star_tree = match &star_tree {
-            Some(config) => {
-                let filename =
-                    crate::index_state::SidecarKind::StarTree.file_name(None, GENERATION);
-                let size = StarTreeBuilder::build_file(
-                    &merged,
-                    config,
-                    &segment_dir.join(&filename),
-                    &scratch,
-                    &memory,
-                )
-                .context("failed to build star-tree index during seal")?;
-                Some(IndexState::built_now(
+        let mut indexes = SegmentIndexes::default();
+        let mut failures = Vec::new();
+        // `set` raises each kind's high-water mark to the generation the seal
+        // published, so a later delete and rebuild never reuses a name.
+        let mut keep = |kind: SidecarKind, files: &[String], built: Result<IndexState>| match built
+        {
+            Ok(state) => indexes.set(kind, Some(state)),
+            Err(error) => {
+                remove_sidecar_files(&segment_dir, files);
+                failures.push(IndexFailure {
+                    kind,
+                    cause: format!("{error:#}"),
+                });
+            }
+        };
+        if let Some(config) = &star_tree {
+            let filename = SidecarKind::StarTree.file_name(None, GENERATION);
+            let built = StarTreeBuilder::build_file(
+                &merged,
+                config,
+                &segment_dir.join(&filename),
+                &scratch,
+                &memory,
+            )
+            .context("failed to build star-tree index")
+            .map(|size| {
+                IndexState::built_now(
                     config.config_hash(),
                     Some(size),
                     GENERATION,
-                    vec![filename],
-                ))
-            }
-            None => None,
-        };
-        let inverted_state = match &inverted {
-            Some(columns) => {
-                let filename =
-                    crate::index_state::SidecarKind::Inverted.file_name(None, GENERATION);
-                inverted_index::build_and_write(&segment_dir, &merged, columns, &filename)
-                    .context("inverted index build failed during seal")?;
-                Some(IndexState::built_now(
-                    crate::catalog::compute_inverted_index_hash(columns),
-                    None,
-                    GENERATION,
-                    vec![filename],
-                ))
-            }
-            None => None,
-        };
-        let range_state = match &range {
-            Some(columns) => {
+                    vec![filename.clone()],
+                )
+            });
+            keep(SidecarKind::StarTree, &[filename], built);
+        }
+        if let Some(columns) = &inverted {
+            let filename = SidecarKind::Inverted.file_name(None, GENERATION);
+            let built = inverted_index::build_and_write(&segment_dir, &merged, columns, &filename)
+                .context("failed to build inverted index")
+                .map(|()| {
+                    IndexState::built_now(
+                        crate::catalog::compute_inverted_index_hash(columns),
+                        None,
+                        GENERATION,
+                        vec![filename.clone()],
+                    )
+                });
+            keep(SidecarKind::Inverted, &[filename], built);
+        }
+        if let Some(columns) = &range {
+            let files = SidecarKind::Range.file_names(columns, GENERATION);
+            let built =
                 build_range_indexes_from_batches(&merged, &segment_dir, columns, GENERATION)
-                    .context("range index build failed during seal")?;
-                Some(IndexState::built_now(
-                    crate::catalog::compute_range_index_hash(columns),
-                    None,
-                    GENERATION,
-                    crate::index_state::SidecarKind::Range.file_names(columns, GENERATION),
-                ))
-            }
-            None => None,
-        };
-        // `set` raises each kind's high-water mark to the generation the seal
-        // published, so a later delete and rebuild never reuses a name.
-        let mut indexes = SegmentIndexes::default();
-        indexes.set(crate::index_state::SidecarKind::StarTree, star_tree);
-        indexes.set(crate::index_state::SidecarKind::Inverted, inverted_state);
-        indexes.set(crate::index_state::SidecarKind::Range, range_state);
-        Ok(indexes)
+                    .context("failed to build range index")
+                    .map(|()| {
+                        IndexState::built_now(
+                            crate::catalog::compute_range_index_hash(columns),
+                            None,
+                            GENERATION,
+                            files.clone(),
+                        )
+                    });
+            keep(SidecarKind::Range, &files, built);
+        }
+        (indexes, failures)
     })
     .await
-    .context("sidecar index build task panicked")?
+    .context("sidecar index build task panicked")
 }
 
 /// Merge one column across the batches.
@@ -642,6 +856,7 @@ mod tests {
             native_uuid,
             write_config: SegmentWriteConfig::default(),
             memory_pool: crate::test_utils::unbounded_pool(),
+            key_columns: None,
         }
     }
 
@@ -689,7 +904,7 @@ mod tests {
         seal.indexes.star_tree = Some(&config);
         seal.memory_pool = &pool;
 
-        let sealed = seal_segment(&sink, seal).await.unwrap().unwrap();
+        let sealed = seal_segment(&sink, seal).await.unwrap().unwrap().metadata;
 
         let state = sealed.indexes.star_tree.expect("the star-tree was built");
         let directory = data.path().join("tables/events").join(&sealed.id);

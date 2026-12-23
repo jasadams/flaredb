@@ -1,8 +1,9 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 use crate::catalog::Catalog;
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
 use crate::index_state::{IndexState, SidecarKind};
+use crate::ingestion::flush::IndexFailure;
 use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::memory::BuildMemory;
@@ -32,7 +34,7 @@ pub struct IndexJob {
 ///
 /// Each variant carries the data needed to execute that specific action,
 /// keeping the `IndexJob` struct clean and avoiding optional fields.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexAction {
     /// Build or rebuild a star-tree index.
     StarTree {
@@ -53,6 +55,378 @@ pub enum IndexAction {
     },
 }
 
+/// A table's index settings and segments, as needed to decide which indexes are
+/// missing.
+#[derive(Debug)]
+pub struct TableIndexInfo {
+    pub name: String,
+    pub star_tree_config: Option<StarTreeConfig>,
+    pub inverted_columns: Option<Vec<String>>,
+    pub range_columns: Option<Vec<String>>,
+    pub segments: Vec<crate::catalog::SegmentMetadata>,
+}
+
+impl TableIndexInfo {
+    #[must_use]
+    pub fn new(
+        name: &str,
+        table: &crate::catalog::TableMetadata,
+        segments: Vec<crate::catalog::SegmentMetadata>,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            star_tree_config: table.star_tree_config().cloned(),
+            inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+            range_columns: table.range_index_columns().map(<[String]>::to_vec),
+            segments,
+        }
+    }
+}
+
+/// Whether a segment's `state` does not serve the index of `config_hash`.
+fn needs_build(state: Option<&IndexState>, config_hash: &str, segment_dir: &Path) -> bool {
+    state.is_none_or(|state| state.config_hash != config_hash || !state.files_exist(segment_dir))
+}
+
+/// The star-tree builds the table's segments are missing.
+#[must_use]
+pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
+    let Some(ref config) = table.star_tree_config else {
+        return Vec::new();
+    };
+    let config_hash = config.config_hash();
+    table
+        .segments
+        .iter()
+        .filter(|seg| {
+            needs_build(
+                seg.indexes.star_tree.as_ref(),
+                &config_hash,
+                &table_dir.join(&seg.id),
+            )
+        })
+        .map(|seg| IndexJob {
+            table_name: table.name.clone(),
+            segment_id: seg.id.clone(),
+            action: IndexAction::StarTree {
+                config: config.clone(),
+                config_hash: config_hash.clone(),
+            },
+        })
+        .collect()
+}
+
+/// The inverted-index builds the table's segments are missing.
+#[must_use]
+pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
+    let Some(ref columns) = table.inverted_columns else {
+        return Vec::new();
+    };
+    let config_hash = crate::catalog::compute_inverted_index_hash(columns);
+    table
+        .segments
+        .iter()
+        .filter(|seg| {
+            needs_build(
+                seg.indexes.inverted.as_ref(),
+                &config_hash,
+                &table_dir.join(&seg.id),
+            )
+        })
+        .map(|seg| IndexJob {
+            table_name: table.name.clone(),
+            segment_id: seg.id.clone(),
+            action: IndexAction::InvertedIndex {
+                columns: columns.clone(),
+                config_hash: config_hash.clone(),
+            },
+        })
+        .collect()
+}
+
+/// The range-index builds the table's segments are missing.
+#[must_use]
+pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
+    let Some(ref columns) = table.range_columns else {
+        return Vec::new();
+    };
+    let config_hash = crate::catalog::compute_range_index_hash(columns);
+    table
+        .segments
+        .iter()
+        .filter(|seg| {
+            needs_build(
+                seg.indexes.range.as_ref(),
+                &config_hash,
+                &table_dir.join(&seg.id),
+            )
+        })
+        .map(|seg| IndexJob {
+            table_name: table.name.clone(),
+            segment_id: seg.id.clone(),
+            action: IndexAction::RangeIndex {
+                columns: columns.clone(),
+                config_hash: config_hash.clone(),
+            },
+        })
+        .collect()
+}
+
+/// The builds missing from the segments of `table_name` that `wanted` selects,
+/// by the table's configuration as it is now. A dropped table has none.
+fn missing_jobs(
+    catalog: &RwLock<Catalog>,
+    data_dir: &Path,
+    table_name: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> anyhow::Result<Vec<IndexJob>> {
+    let info = {
+        let cat = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        let Some(table) = cat.get_table(table_name) else {
+            return Ok(Vec::new());
+        };
+        let segments = table
+            .segments()
+            .iter()
+            .filter(|segment| wanted(&segment.id))
+            .cloned()
+            .collect();
+        let info = TableIndexInfo::new(table_name, table, segments);
+        drop(cat);
+        info
+    };
+    let table_dir = data_dir.join("tables").join(table_name);
+    Ok([
+        collect_star_tree_jobs(&info, &table_dir),
+        collect_inverted_index_jobs(&info, &table_dir),
+        collect_range_index_jobs(&info, &table_dir),
+    ]
+    .concat())
+}
+
+/// The longest a failed job waits before it is tried again.
+const MAX_RETRY_DELAY: Duration = Duration::from_mins(5);
+
+/// How long a job waits after its `failures`th failure: one second, doubling up
+/// to five minutes (`ClickHouse`'s policy for failed mutations,
+/// `PartMutationBackoffPolicy`, with a base of one second).
+fn retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(31);
+    Duration::from_secs(1_u64 << doublings).min(MAX_RETRY_DELAY)
+}
+
+/// A job in the queue, with what its earlier attempts left.
+#[derive(Debug)]
+struct QueuedJob {
+    job: IndexJob,
+    failures: u32,
+    not_before: Instant,
+    last_error: Option<String>,
+}
+
+impl QueuedJob {
+    fn new(job: IndexJob) -> Self {
+        Self {
+            job,
+            failures: 0,
+            not_before: Instant::now(),
+            last_error: None,
+        }
+    }
+
+    /// Count one failed attempt and set when the next one is due.
+    fn failed(&mut self, error: String) {
+        self.failures = self.failures.saturating_add(1);
+        self.not_before = Instant::now() + retry_delay(self.failures);
+        self.last_error = Some(error);
+    }
+}
+
+/// The indexer's job queue. A handle: clones share the queue, so what commits
+/// segments can queue the indexes it could not build.
+#[derive(Debug, Clone, Default)]
+pub struct IndexQueue {
+    pending: Arc<Mutex<VecDeque<QueuedJob>>>,
+    total: Arc<AtomicUsize>,
+}
+
+impl IndexQueue {
+    fn jobs(&self) -> std::sync::MutexGuard<'_, VecDeque<QueuedJob>> {
+        self.pending
+            .lock()
+            .expect("indexer pending queue lock poisoned")
+    }
+
+    /// Add jobs to the queue and update the total counter.
+    pub fn submit(&self, jobs: Vec<IndexJob>) {
+        self.push(jobs.into_iter().map(QueuedJob::new).collect());
+    }
+
+    /// Queue `incoming`, leaving out a job that is already queued: a seal and
+    /// the startup recovery can both find the same index missing.
+    fn push(&self, incoming: Vec<QueuedJob>) {
+        let mut jobs = self.jobs();
+        let fresh: Vec<QueuedJob> = {
+            let mut held: HashMap<(&str, &str), Vec<&IndexAction>> = HashMap::new();
+            for queued in jobs.iter() {
+                held.entry((&queued.job.table_name, &queued.job.segment_id))
+                    .or_default()
+                    .push(&queued.job.action);
+            }
+            incoming
+                .into_iter()
+                .filter(|new| {
+                    let segment = (new.job.table_name.as_str(), new.job.segment_id.as_str());
+                    !held
+                        .get(&segment)
+                        .is_some_and(|actions| actions.contains(&&new.job.action))
+                })
+                .collect()
+        };
+        self.total.fetch_add(fresh.len(), Ordering::Relaxed);
+        jobs.extend(fresh);
+    }
+
+    /// Put a failed job back, unless the same job was queued while it ran.
+    fn requeue(&self, failed: QueuedJob) {
+        let mut jobs = self.jobs();
+        if jobs.iter().any(|queued| {
+            queued.job.table_name == failed.job.table_name
+                && queued.job.segment_id == failed.job.segment_id
+                && queued.job.action == failed.job.action
+        }) {
+            self.total.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            jobs.push_back(failed);
+        }
+    }
+
+    /// Queue the indexes a just-published segment is missing after `failures`,
+    /// built from the table's configuration as it is now. A job for an index the
+    /// seal failed to build counts that as its first attempt.
+    ///
+    /// # Errors
+    /// The catalog lock is poisoned.
+    pub fn submit_unbuilt(
+        &self,
+        catalog: &RwLock<Catalog>,
+        data_dir: &Path,
+        table_name: &str,
+        segment_id: &str,
+        failures: &[IndexFailure],
+    ) -> anyhow::Result<()> {
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let jobs = missing_jobs(catalog, data_dir, table_name, |id| id == segment_id)?
+            .into_iter()
+            .map(|job| {
+                let kind = sidecar_kind(&job.action);
+                let mut queued = QueuedJob::new(job);
+                if let Some(failure) = failures.iter().find(|failure| failure.kind == kind) {
+                    queued.failed(failure.cause.clone());
+                }
+                queued
+            })
+            .collect();
+        self.push(jobs);
+        Ok(())
+    }
+
+    /// Queue every index the table's segments are missing. For a table whose
+    /// segments were just rebuilt from Iceberg, any of which may never have had
+    /// a job queued.
+    ///
+    /// # Errors
+    /// The catalog lock is poisoned.
+    pub fn submit_missing(
+        &self,
+        catalog: &RwLock<Catalog>,
+        data_dir: &Path,
+        table_name: &str,
+    ) -> anyhow::Result<()> {
+        self.submit(missing_jobs(catalog, data_dir, table_name, |_| true)?);
+        Ok(())
+    }
+
+    /// Take the first job that is due. While `draining` for a shutdown, a job
+    /// that has failed stays: retrying could keep the drain from ever ending.
+    fn pop_due(&self, draining: bool) -> Option<QueuedJob> {
+        let mut jobs = self.jobs();
+        let now = Instant::now();
+        let position = jobs
+            .iter()
+            .position(|queued| queued.not_before <= now && !(draining && queued.failures > 0))?;
+        jobs.remove(position)
+    }
+
+    /// Jobs queued for a table, waiting ones included.
+    #[must_use]
+    pub fn pending_for_table(&self, table_name: &str) -> usize {
+        self.jobs()
+            .iter()
+            .filter(|queued| queued.job.table_name == table_name)
+            .count()
+    }
+
+    /// The table's jobs that failed and wait to be tried again, and the error of
+    /// the one that failed most recently.
+    #[must_use]
+    pub fn waiting_for_table(&self, table_name: &str) -> Option<(usize, String)> {
+        let jobs = self.jobs();
+        let mut count = 0;
+        let mut latest: Option<(Option<Instant>, &str)> = None;
+        for queued in jobs
+            .iter()
+            .filter(|queued| queued.job.table_name == table_name)
+        {
+            let Some(error) = queued.last_error.as_deref() else {
+                continue;
+            };
+            count += 1;
+            // The last failure was one retry delay before the job falls due.
+            let failed_at = queued.not_before.checked_sub(retry_delay(queued.failures));
+            if latest.is_none_or(|(at, _)| failed_at >= at) {
+                latest = Some((failed_at, error));
+            }
+        }
+        let error = latest.map(|(_, error)| error.to_owned());
+        drop(jobs);
+        error.map(|error| (count, error))
+    }
+
+    /// Remove queued jobs that no longer apply to `catalog`, adjusting the
+    /// total so the status stays consistent.
+    fn retain_current(&self, catalog: &RwLock<Catalog>) {
+        let mut jobs = self.jobs();
+        let Ok(cat) = catalog.read() else {
+            return;
+        };
+        // Each table's segment ids, collected once however many jobs it has.
+        let mut live: HashMap<String, HashSet<&str>> = HashMap::new();
+        let before = jobs.len();
+        jobs.retain(|queued| {
+            let job = &queued.job;
+            cat.get_table(&job.table_name).is_some_and(|table| {
+                action_matches(table, &job.action)
+                    && live
+                        .entry(job.table_name.clone())
+                        .or_insert_with(|| {
+                            table
+                                .segments()
+                                .iter()
+                                .map(|segment| segment.id.as_str())
+                                .collect()
+                        })
+                        .contains(job.segment_id.as_str())
+            })
+        });
+        self.total.fetch_sub(before - jobs.len(), Ordering::Relaxed);
+    }
+}
+
 /// Snapshot of the indexer's progress.
 #[derive(Debug)]
 pub struct IndexerStatus {
@@ -70,19 +444,21 @@ pub struct IndexerStatus {
 
 /// Runs star-tree index build/rebuild/delete jobs in a background tokio task.
 ///
-/// Jobs are submitted via [`submit`] and processed sequentially in FIFO order
-/// by a single background loop. The loop is started lazily on the first call
+/// Jobs are submitted via [`submit`] and processed one at a time, the first due
+/// job first, by a single background loop. A job that fails is queued again with
+/// a growing delay ([`retry_delay`]) for as long as its table, segment and
+/// configuration are there; it holds nothing while it waits, and other jobs run
+/// meanwhile. The loop is started lazily on the first call
 /// to [`start`] and runs until [`shutdown`] is called.
 #[derive(Debug)]
 pub struct BackgroundIndexer {
     catalog: Arc<RwLock<Catalog>>,
     provider_registry: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
     data_dir: PathBuf,
-    pending: Arc<Mutex<VecDeque<IndexJob>>>,
+    queue: IndexQueue,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     completed: Arc<AtomicUsize>,
-    total: Arc<AtomicUsize>,
     /// S3 object storage config. When set, index jobs whose segment Parquet
     /// lives in object storage fetch it to the local read-through cache before
     /// building (see [`process_job`]); without it, a remote segment's index
@@ -111,11 +487,10 @@ impl BackgroundIndexer {
             catalog,
             provider_registry: None,
             data_dir,
-            pending: Arc::new(Mutex::new(VecDeque::new())),
+            queue: IndexQueue::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
             completed: Arc::new(AtomicUsize::new(0)),
-            total: Arc::new(AtomicUsize::new(0)),
             object_store_config: None,
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
         }
@@ -141,29 +516,20 @@ impl BackgroundIndexer {
 
     /// Add jobs to the processing queue and update the total counter.
     pub fn submit(&self, jobs: Vec<IndexJob>) {
-        let count = jobs.len();
-        if count == 0 {
-            return;
-        }
+        self.queue.submit(jobs);
+    }
 
-        {
-            let mut queue = self
-                .pending
-                .lock()
-                .expect("indexer pending queue lock poisoned");
-            for job in jobs {
-                queue.push_back(job);
-            }
-        }
-        self.total.fetch_add(count, Ordering::Relaxed);
+    /// A handle on this indexer's queue.
+    #[must_use]
+    pub fn queue(&self) -> IndexQueue {
+        self.queue.clone()
     }
 
     /// Spawn the background processing loop if it is not already running.
     ///
-    /// The loop polls the pending queue, processes one job at a time, and
-    /// sleeps briefly when the queue is empty. It exits when the shutdown
-    /// flag is set and the queue is drained (or immediately if the flag is
-    /// set while sleeping).
+    /// The loop takes the first due job, processes one at a time, and sleeps
+    /// briefly when none is due. It exits when the shutdown flag is set and no
+    /// job that has not failed is due (see [`Self::shutdown`]).
     pub fn start(&mut self) {
         if self.handle.is_some() {
             return;
@@ -173,7 +539,7 @@ impl BackgroundIndexer {
 
         let catalog = Arc::clone(&self.catalog);
         let data_dir = self.data_dir.clone();
-        let pending = Arc::clone(&self.pending);
+        let queue = self.queue.clone();
         let shutdown = Arc::clone(&self.shutdown);
         let completed = Arc::clone(&self.completed);
         let object_store_config = self.object_store_config.clone();
@@ -182,14 +548,8 @@ impl BackgroundIndexer {
 
         let handle = tokio::spawn(async move {
             loop {
-                // Try to pop the next job.
-                let job = {
-                    let mut queue = pending.lock().expect("indexer pending queue lock poisoned");
-                    queue.pop_front()
-                };
-
-                let Some(job) = job else {
-                    // No jobs available — check if we should shut down.
+                let Some(mut queued) = queue.pop_due(shutdown.load(Ordering::SeqCst)) else {
+                    // No job is due — check if we should shut down.
                     if shutdown.load(Ordering::SeqCst) {
                         break;
                     }
@@ -198,16 +558,41 @@ impl BackgroundIndexer {
                     continue;
                 };
 
-                process_job(
+                let result = run_index_job(
                     &catalog,
                     &data_dir,
                     object_store_config.as_deref(),
-                    &job,
+                    &queued.job,
                     provider_registry.as_ref(),
                     &memory_pool,
                 )
                 .await;
-                completed.fetch_add(1, Ordering::Relaxed);
+                match result {
+                    Ok(()) => {
+                        if queued.failures > 0 {
+                            tracing::info!(
+                                table = queued.job.table_name,
+                                segment = queued.job.segment_id,
+                                failures = queued.failures,
+                                "index job succeeded after failing"
+                            );
+                        }
+                        completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) if job_is_current(&catalog, &queued.job) => {
+                        queued.failed(format!("{error:#}"));
+                        log_failed_job(&queued);
+                        queue.requeue(queued);
+                    }
+                    Err(error) => {
+                        tracing::info!(
+                            table = queued.job.table_name,
+                            segment = queued.job.segment_id,
+                            "dropped a failed index job that no longer applies: {error:#}"
+                        );
+                        completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         });
 
@@ -216,8 +601,9 @@ impl BackgroundIndexer {
 
     /// Signal the background loop to stop and wait for it to finish.
     ///
-    /// The loop will drain remaining queued jobs before exiting, so all
-    /// pending work completes before this method returns.
+    /// The loop runs the queued jobs that have not failed before it exits. A
+    /// job that has failed is discarded; the next start queues its segment
+    /// again.
     pub async fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
 
@@ -242,13 +628,9 @@ impl BackgroundIndexer {
 
     /// Return a snapshot of the indexer's current progress.
     pub fn status(&self) -> IndexerStatus {
-        let pending = self
-            .pending
-            .lock()
-            .expect("indexer pending queue lock poisoned")
-            .len();
+        let pending = self.queue.jobs().len();
         let completed = self.completed.load(Ordering::Relaxed);
-        let total = self.total.load(Ordering::Relaxed);
+        let total = self.queue.total.load(Ordering::Relaxed);
 
         IndexerStatus {
             pending,
@@ -259,38 +641,55 @@ impl BackgroundIndexer {
 
     /// Count pending jobs for a specific table in the queue.
     pub fn pending_for_table(&self, table_name: &str) -> usize {
-        let queue = self
-            .pending
-            .lock()
-            .expect("indexer pending queue lock poisoned");
-        queue
-            .iter()
-            .filter(|job| job.table_name == table_name)
-            .count()
+        self.queue.pending_for_table(table_name)
     }
 
-    /// Remove all pending jobs for a specific table from the queue.
-    ///
-    /// Jobs that are currently being processed are not affected. The total
-    /// counter is adjusted downward to reflect the cancelled jobs so that
-    /// the status remains consistent.
-    pub fn cancel_jobs_for_table(&self, table_name: &str) {
-        let removed = {
-            let mut queue = self
-                .pending
-                .lock()
-                .expect("indexer pending queue lock poisoned");
+    /// Remove queued jobs that no longer apply: the table or segment is gone,
+    /// or the index configuration they were queued for has changed. A job
+    /// waiting to be retried would otherwise stay, with its error, until it
+    /// fell due. Call after anything that drops a table or changes its
+    /// configuration.
+    pub fn cancel_stale_jobs(&self) {
+        self.queue.retain_current(&self.catalog);
+    }
+}
 
-            let before = queue.len();
-            queue.retain(|job| job.table_name != table_name);
-            before - queue.len()
-        };
+/// Whether the job's table, segment and configuration are all still there.
+fn job_is_current(catalog: &RwLock<Catalog>, job: &IndexJob) -> bool {
+    let Ok(cat) = catalog.read() else {
+        return false;
+    };
+    cat.get_table(&job.table_name).is_some_and(|table| {
+        action_matches(table, &job.action)
+            && table
+                .segments()
+                .iter()
+                .any(|segment| segment.id == job.segment_id)
+    })
+}
 
-        if removed > 0 {
-            // Decrease the total counter so `total == completed + pending +
-            // in_progress` remains consistent.
-            self.total.fetch_sub(removed, Ordering::Relaxed);
-        }
+/// A job's first failure is an error; repeats are logged at debug level, so a
+/// cause that stays does not flood the log. `.index <table> status` shows it.
+fn log_failed_job(queued: &QueuedJob) {
+    let IndexJob {
+        table_name,
+        segment_id,
+        ..
+    } = &queued.job;
+    let error = queued.last_error.as_deref().unwrap_or_default();
+    if queued.failures == 1 {
+        tracing::error!(
+            table = table_name,
+            segment = segment_id,
+            "index job failed and will be retried: {error}"
+        );
+    } else {
+        tracing::debug!(
+            table = table_name,
+            segment = segment_id,
+            failures = queued.failures,
+            "index job failed again: {error}"
+        );
     }
 }
 
@@ -298,10 +697,6 @@ impl BackgroundIndexer {
 // Job processing
 // ---------------------------------------------------------------------------
 
-/// Process a single index job, logging errors rather than propagating them.
-///
-/// Index builds are best-effort: a failure for one segment should not prevent
-/// other segments from being indexed. Errors are logged to stderr.
 /// A build reads exactly the immutable data file the catalog holds for the job.
 struct IndexSource {
     table: crate::catalog::TableMetadata,
@@ -368,32 +763,6 @@ fn action_matches(table: &crate::catalog::TableMetadata, action: &IndexAction) -
             table.range_index_columns() == Some(columns.as_slice())
                 && crate::catalog::compute_range_index_hash(columns) == *config_hash
         }
-    }
-}
-
-async fn process_job(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-    job: &IndexJob,
-    provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
-    memory_pool: &Arc<dyn MemoryPool>,
-) {
-    if let Err(error) = run_index_job(
-        catalog,
-        data_dir,
-        object_store_config,
-        job,
-        provider_registry,
-        memory_pool,
-    )
-    .await
-    {
-        tracing::error!(
-            table = job.table_name,
-            segment = job.segment_id,
-            "index job failed: {error:#}"
-        );
     }
 }
 
@@ -539,27 +908,30 @@ async fn load_index_source_batches(
     action: &IndexAction,
 ) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
     if matches!(action, IndexAction::DeleteStarTree) {
-        Ok(Vec::new())
-    } else if let Some(path) = source.segment.local_parquet_path() {
+        return Ok(Vec::new());
+    }
+    let batches = if let Some(path) = source.segment.local_parquet_path() {
         tokio::task::spawn_blocking(move || {
             read_segment_batches_from_path(&path).map(|(_, batches)| batches)
         })
         .await
-        .context("index data read panicked")?
+        .context("index data read panicked")??
     } else {
         let config =
             object_store_config.context("remote index job requires object storage config")?;
-        let (_, batches) = crate::object_storage::read_record_batches(
-            config,
-            &source.segment.parquet_location,
-            None,
-        )
-        .await?;
+        crate::object_storage::read_record_batches(config, &source.segment.parquet_location, None)
+            .await?
+            .1
+    };
+    // Iceberg stores some types wider than the table declares them. An index
+    // records the types it was built from, so build from the table's. Each
+    // original is released as its copy is made.
+    crate::blocking::in_place(|| {
         batches
-            .iter()
-            .map(|batch| crate::iceberg_schema::cast_batch_to_schema(batch, source.table.schema()))
-            .collect::<anyhow::Result<Vec<_>>>()
-    }
+            .into_iter()
+            .map(|batch| crate::iceberg_schema::cast_batch_to_schema(&batch, source.table.schema()))
+            .collect()
+    })
 }
 
 fn build_staged_index(
@@ -780,6 +1152,10 @@ fn attach_staged_index(
         // Consume the generation durably before any file gets its new name: a
         // crash after the rename must not make the next build reuse it, even if
         // the startup sweep later removes the unrecorded file.
+        // A seal that could not create the segment's directory left none. It is
+        // created only here, under the catalog lock, so no DROP is undone.
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("create segment directory {}", directory.display()))?;
         cat.advance_segment_index_generation(&job.table_name, &job.segment_id, kind, generation)?;
         let promoted = promote_index_files(directory, staging, &filenames)?;
         if let Err(error) = cat.set_segment_index(&job.table_name, &job.segment_id, kind, state) {
@@ -927,72 +1303,74 @@ mod tests {
         assert_eq!(status.total, 3, "total should accumulate across submits");
     }
 
-    // -- cancel_jobs_for_table tests --
+    // -- cancel_stale_jobs --
 
     #[test]
-    fn cancel_removes_jobs_for_target_table_only() {
+    fn stale_jobs_are_removed_and_current_ones_kept() {
         let tmp = tempfile::TempDir::new().expect("should create temp dir");
         let indexer = create_test_indexer(tmp.path());
+        {
+            let mut cat = indexer.catalog.write().expect("write lock");
+            cat.create_table(
+                "events",
+                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            )
+            .expect("create table");
+            cat.add_segment(
+                "events",
+                crate::catalog::SegmentMetadata {
+                    id: "seg1".to_owned(),
+                    row_count: 1,
+                    size_bytes: 1,
+                    parquet_location: "data.parquet".to_owned(),
+                    indexes: crate::index_state::SegmentIndexes::default(),
+                },
+            )
+            .expect("add segment");
+        }
 
         indexer.submit(vec![
-            test_job("orders", "seg1", star_tree_build_action()),
-            test_job("events", "seg2", star_tree_build_action()),
-            test_job("orders", "seg3", star_tree_build_action()),
-            test_job("events", "seg4", IndexAction::DeleteStarTree),
-            test_job("orders", "seg5", IndexAction::DeleteStarTree),
+            test_job("events", "seg1", IndexAction::DeleteStarTree),
+            test_job("events", "gone", IndexAction::DeleteStarTree),
+            test_job("dropped", "seg1", IndexAction::DeleteStarTree),
+            test_job("events", "seg1", star_tree_build_action()),
+        ]);
+        indexer.cancel_stale_jobs();
+
+        let status = indexer.status();
+        assert_eq!((status.pending, status.total), (1, 1));
+        assert_eq!(indexer.pending_for_table("events"), 1);
+    }
+
+    // -- queue --
+
+    #[test]
+    fn a_job_is_queued_once() {
+        let tmp = tempfile::TempDir::new().expect("should create temp dir");
+        let indexer = create_test_indexer(tmp.path());
+        let job = test_job("events", "seg1", star_tree_build_action());
+
+        indexer.submit(vec![job.clone()]);
+        indexer.submit(vec![
+            job,
+            test_job("events", "seg1", IndexAction::DeleteStarTree),
         ]);
 
-        indexer.cancel_jobs_for_table("orders");
-
         let status = indexer.status();
-        assert_eq!(
-            status.pending, 2,
-            "should have 2 pending jobs after cancelling 3 'orders' jobs"
-        );
-        assert_eq!(
-            status.total, 2,
-            "total should be adjusted down by cancelled count"
-        );
-
-        // Verify the remaining jobs are all for 'events'.
-        let queue = indexer.pending.lock().expect("lock pending");
-        for job in queue.iter() {
-            assert_eq!(
-                job.table_name, "events",
-                "only 'events' jobs should remain in queue"
-            );
-        }
+        assert_eq!((status.pending, status.total), (2, 2));
     }
 
     #[test]
-    fn cancel_nonexistent_table_is_no_op() {
-        let tmp = tempfile::TempDir::new().expect("should create temp dir");
-        let indexer = create_test_indexer(tmp.path());
+    fn a_shutdown_drain_leaves_a_failed_job() {
+        let queue = IndexQueue::default();
+        queue.submit(vec![test_job("events", "seg1", star_tree_build_action())]);
+        let mut failed = queue.pop_due(false).expect("a new job is due");
+        failed.failed("disk full".to_owned());
+        failed.not_before = Instant::now();
+        queue.requeue(failed);
 
-        indexer.submit(vec![test_job("events", "seg1", star_tree_build_action())]);
-        indexer.cancel_jobs_for_table("nonexistent");
-
-        let status = indexer.status();
-        assert_eq!(
-            status.pending, 1,
-            "pending should not change when cancelling nonexistent table"
-        );
-        assert_eq!(
-            status.total, 1,
-            "total should not change when cancelling nonexistent table"
-        );
-    }
-
-    #[test]
-    fn cancel_on_empty_queue_is_no_op() {
-        let tmp = tempfile::TempDir::new().expect("should create temp dir");
-        let indexer = create_test_indexer(tmp.path());
-
-        indexer.cancel_jobs_for_table("events");
-
-        let status = indexer.status();
-        assert_eq!(status.pending, 0, "pending should remain 0");
-        assert_eq!(status.total, 0, "total should remain 0");
+        assert!(queue.pop_due(true).is_none());
+        assert!(queue.pop_due(false).is_some());
     }
 
     // -- shutdown tests --

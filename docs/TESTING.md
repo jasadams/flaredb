@@ -187,7 +187,7 @@ SELECT country, SUM(duration_ms) FROM clickstream GROUP BY country;
 EOF
 ```
 
-Phase 2's `.index status` should show `Progress: 100%` and the query log should show `star-tree index`, not `parquet scan`.
+Phase 2's `.index status` should show every segment indexed (`(100%)`) with `Index builds: 0 pending`, and the query log should show `star-tree index`, not `parquet scan`.
 
 **Do NOT use sleep as a synchronization mechanism.** Do NOT explain away "the index wasn't built yet" as expected behavior. If a test needs the index to exist, use the quit/restart pattern to guarantee it.
 

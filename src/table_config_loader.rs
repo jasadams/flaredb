@@ -445,9 +445,15 @@ mod tests {
             dir.path().to_path_buf(),
         );
 
-        handle_inverted(&catalog, &sink, "cities set city,country")
-            .await
-            .unwrap();
+        handle_inverted(
+            &catalog,
+            &sink,
+            dir.path(),
+            "cities set city,country",
+            &indexer,
+        )
+        .await
+        .unwrap();
         handle_bloom(&catalog, &sink, "cities set country")
             .await
             .unwrap();
@@ -502,7 +508,7 @@ mod tests {
         drop(rebuilt);
 
         // Clearing is a change too.
-        handle_inverted(&restored, &sink, "cities clear")
+        handle_inverted(&restored, &sink, dir.path(), "cities clear", &indexer)
             .await
             .unwrap();
         handle_bloom(&restored, &sink, "cities clear")

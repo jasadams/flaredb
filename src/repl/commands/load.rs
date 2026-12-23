@@ -6,6 +6,8 @@ use anyhow::Result;
 use rust_olap::catalog::Catalog;
 use rust_olap::file_load::{LoadRegistries, load_files};
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::index_state::SidecarKind;
+use rust_olap::ingestion::flush::IndexFailure;
 
 /// `.load <path> <table_name>`: a file, a directory or a glob. Prints each file as
 /// it is loaded and the total.
@@ -34,11 +36,28 @@ pub async fn handle_load(
                 loaded.path.display(),
                 loaded.rows
             );
+            for failure in loaded.index_failures {
+                println!("{}", unbuilt_index_message(loaded.path, failure));
+            }
         },
     )
     .await?;
     println!("Loaded {row_count} rows in {files} file(s) into '{table_name}' from {path}");
     Ok(())
+}
+
+/// The line `.load` prints for an index it could not build.
+fn unbuilt_index_message(path: &Path, failure: &IndexFailure) -> String {
+    let kind = match failure.kind {
+        SidecarKind::StarTree => "star-tree",
+        SidecarKind::Inverted => "inverted",
+        SidecarKind::Range => "range",
+    };
+    format!(
+        "{}: the rows are loaded, but the {kind} index was not built (it will be built in the background): {}",
+        path.display(),
+        failure.cause
+    )
 }
 
 #[cfg(test)]
@@ -107,6 +126,19 @@ mod tests {
         collect_star_tree_jobs(&info, &dir).len()
             + collect_inverted_index_jobs(&info, &dir).len()
             + crate::recovery::collect_range_index_jobs(&info, &dir).len()
+    }
+
+    #[test]
+    fn an_index_that_was_not_built_is_reported_with_its_cause() {
+        let failure = IndexFailure {
+            kind: SidecarKind::StarTree,
+            cause: "disk full".to_owned(),
+        };
+        assert_eq!(
+            unbuilt_index_message(Path::new("events.csv"), &failure),
+            "events.csv: the rows are loaded, but the star-tree index was not built \
+             (it will be built in the background): disk full"
+        );
     }
 
     #[tokio::test]

@@ -125,11 +125,28 @@ and described in the catalog by a config hash so a config change triggers a rebu
 | Bloom | `src/bloom_filter.rs` | inside the segment's Iceberg data file | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
 
 Where they are built:
-- At seal, inline from the in-memory batch (`src/ingestion/flush.rs`: star-tree, inverted,
-  range; bloom filters via the Parquet writer properties in `src/segment.rs`).
-- Later, by `BackgroundIndexer` (`src/indexer.rs`) when an index is added or its config
-  changes on an existing table (`.index <table> set ...`), and for tables loaded with `.load`.
+- At seal (streaming and `.load`), inline from the in-memory batch (`src/ingestion/flush.rs`:
+  star-tree, inverted, range; bloom filters via the Parquet writer properties in
+  `src/segment.rs`).
+- Later, by `BackgroundIndexer` (`src/indexer.rs`) when a seal could not build an index, and when
+  an index is added or its config changes on an existing table (`.index <table> set ...`,
+  `.inverted <table> set ...`). No command sets range columns on an existing table.
 - At startup `src/recovery.rs` rebuilds missing or stale indexes.
+
+A rebuild reads the segment's data file, casts it to the table's schema (Iceberg stores some
+types wider) and runs the same builders as the seal.
+
+**An index that cannot be built never holds back data.** Once the Iceberg commit succeeds the
+segment is published, with whichever indexes were built (each kind is built on its own; a
+record is written only for files that are complete and synced). Queries scan the segment for a
+missing kind. The failure is logged with its cause and the job goes to the indexer's queue
+(`IndexQueue`), which retries it with a delay that doubles from 1 s to at most 5 minutes, as
+ClickHouse postpones a failed mutation. The first failure is logged as an error and repeats at
+debug level; a waiting job holds only its queue entry. After each REPL command, jobs whose segment,
+table or index config the command removed or changed are dropped, waiting ones included. `.index <table> status` shows per kind how many segments are indexed, the
+pending builds, and how many wait to retry with the latest cause. The queue is in memory:
+shutdown discards waiting jobs, and startup finds every segment without a recorded index (or
+whose recorded files are missing) and queues it again.
 
 Where they are read: `SegmentIndexes` (`src/segment_indexes.rs`) is the per-segment handle,
 going through byte-bounded LRU caches in `src/index_cache.rs`. `IndexFilter`
@@ -193,11 +210,7 @@ The temporary files are much larger than the index they produce, because every r
 written to them uncompressed. Peak disk use while building, index included: about 500 MB for the
 262,145-row segment above (117 MB index; 235 MB for the same rows within one day, 55 MB index) and
 1.8 GB for a 1,000,000-row `.load` (441 MB index). A full disk fails the build, and its temporary
-files are removed. In a seal or a `.load` the rows are already committed to Iceberg but are not
-published, so queries do not see them until a restart, which recovers the segment and queues its
-index: a seal is retried three times and then stops that table's ingestion; `.load` reports the
-error (running it again would load the rows twice). A failed background rebuild leaves the segment
-scanned, and the next start queues it again.
+files are removed. The segment is then published without the star-tree and retried as above.
 
 ## 7. Ingestion
 
@@ -266,7 +279,9 @@ scanned, and the next start queues it again.
   `{table}__p{partition}__o{latest_offset}`, so a replay after a crash finds the segment
   already committed and returns its data file without a second commit. The seal result is
   then recorded in the in-memory catalog and the primary-key index and validity are updated
-  (`finalize_committed_segment` in `task.rs`).
+  (`finalize_committed_segment` in `task.rs`). A commit that fails is retried and then stops the
+  table's ingestion, and nothing is published; an index that cannot be built does neither
+  (section 6).
 - **Recovery** (`src/committed_recovery.rs`, `src/recovery.rs`; tests in
   `tests/integration/fla231_restart_from_iceberg_e2e.rs`, `tests/integration/ingest_crash_restart_e2e.rs` and
   `tests/integration/server_process_e2e.rs`): one path.
@@ -290,11 +305,15 @@ scanned, and the next start queues it again.
   every admitted row. One that cannot (the warehouse cannot be written) discards the rows past
   the last commit, which the topic replays. In an upsert table those rows had superseded committed
   ones, so the table is rebuilt from Iceberg as at startup (`recover_after_failed_stop`); queries
-  keep the published snapshot until the committed rows replace it. A rebuild that fails (the
+  keep the published snapshot until the committed rows replace it, and a rebuild queues any index
+  a segment is missing, as does a refused DROP that puts a table back. A rebuild that fails (the
   warehouse cannot be read, or the pool refuses its memory) leaves the table `Unavailable`, and
   `.stop` or `.ingest` retries it once the cause is gone.
 - **Files.** `.load` and the REPL load CSV or Parquet through the one seal function
-  (`seal_loaded` in `src/file_load.rs`). `.load <path> <table>` takes a file, a directory
+  (`seal_loaded` in `src/file_load.rs`). A `.load` whose index cannot be built succeeds and
+  prints which index was not built and why. For an upsert table it publishes from the key hashes
+  the seal took of exactly the rows it committed, in file order; it does not read the file back
+  (a streaming seal does, because a replayed segment id returns a file committed earlier). `.load <path> <table>` takes a file, a directory
   (every `.parquet` and `.csv` file directly in it, hidden files skipped, a leading `~` expanded) or a glob; `load_files` loads the files one
   at a time in byte-wise name order (`hits_10` before `hits_2`), each its own segment and Iceberg commit, so memory is one file's. A
   file that fails stops the load with its name and the count already loaded. On an upsert table

@@ -133,8 +133,9 @@ def main():
         step(f".index {args.table} set '{cfg}'")
         while True:
             status = step(f".index {args.table} status")
-            m = re.search(r"(\d+) total, (\d+) indexed, (\d+) pending", status)
-            if m and m.group(1) == m.group(2) and m.group(3) == "0":
+            m = re.search(r"Star-tree: (\d+) segments total, (\d+) indexed", status)
+            pending = re.search(r"Index builds: (\d+) pending", status)
+            if m and pending and m.group(1) == m.group(2) and pending.group(1) == "0":
                 break
             if time.time() - t1 > args.index_timeout:
                 raise SystemExit("index build did not finish in time")

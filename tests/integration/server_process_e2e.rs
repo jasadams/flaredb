@@ -2227,6 +2227,16 @@ fn an_empty_flight_token_stops_the_start() {
 /// An upsert table `events (id, v)` ingesting `valued`, with 1=1, 2=2 and 3=3
 /// committed, and a server on which 1=10, 2=20 and 4=4 are in memory only.
 async fn server_with_unsealed_updates(broker: &redpanda::Broker) -> (TempDir, PathBuf, Server) {
+    server_with_unsealed_updates_of(broker, None, |_| {}).await
+}
+
+/// As [`server_with_unsealed_updates`], with inverted columns configured and the
+/// data directory prepared before the server starts.
+async fn server_with_unsealed_updates_of(
+    broker: &redpanda::Broker,
+    inverted_columns: Option<Vec<String>>,
+    prepare: impl FnOnce(&Path),
+) -> (TempDir, PathBuf, Server) {
     broker.create_topic("valued", 1).await;
     let producer = broker.producer();
     for row in [(1, 1), (2, 2), (3, 3)] {
@@ -2257,6 +2267,7 @@ async fn server_with_unsealed_updates(broker: &redpanda::Broker) -> (TempDir, Pa
                     max_entries: None,
                 }),
                 ingestion: Some(ingestion),
+                inverted_columns,
                 ..Default::default()
             },
         )
@@ -2274,6 +2285,7 @@ async fn server_with_unsealed_updates(broker: &redpanda::Broker) -> (TempDir, Pa
         .commit_batch("events", "valued", 0, 2, committed)
         .await;
     let (tmp, dir) = warehouse.close();
+    prepare(&dir);
     let server = Server::start_repl(&dir, &[]).await;
     for row in [(1, 10), (2, 20), (4, 4)] {
         produce_valued(&producer, row).await;
@@ -2363,6 +2375,41 @@ async fn a_failed_stop_with_an_unreachable_warehouse_is_recovered_without_a_rest
     server.stop();
 }
 
+/// FLA-263: the rebuild after a failed stop queues the indexes its segments are
+/// missing, so they are built without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_rebuilt_after_a_failed_stop_builds_its_missing_indexes() {
+    let broker = redpanda::Broker::start().await;
+    // A segment directory that cannot be written: the startup build fails.
+    let (_tmp, dir, mut server) =
+        server_with_unsealed_updates_of(&broker, Some(vec!["v".to_owned()]), |dir| {
+            std::fs::create_dir_all(tables(dir).join("events")).unwrap();
+            chmod(&["a-w"], &tables(dir).join("events"));
+        })
+        .await;
+    chmod(&["000"], &dir.join("warehouse"));
+    let output = server.repl(".stop events");
+    assert!(
+        output.contains("rebuilding 'events' from Iceberg failed"),
+        "{output}"
+    );
+    chmod(&["755"], &dir.join("warehouse"));
+    let output = server.repl(".ingest valued events");
+    assert!(output.contains("available again"), "{output}");
+    let status = server.repl(".index events status");
+    assert!(status.contains("0 indexed"), "{status}");
+
+    chmod(&["u+w"], &tables(&dir).join("events"));
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while !server.repl(".index events status").contains("1 indexed") {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never indexed\n{}", server.log_text()));
+    server.stop();
+}
+
 /// While the rebuild is pending, `.load` commits nothing, and a DROP that fails
 /// after removing the table leaves nothing pending behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2384,6 +2431,7 @@ async fn a_table_pending_its_rebuild_refuses_load_and_can_be_dropped() {
         "{output}"
     );
     // The local delete fails, after the Iceberg table is gone.
+    std::fs::create_dir_all(tables(&dir).join("events")).unwrap();
     chmod(&["a-w"], &tables(&dir));
     let output = server.repl(".drop events");
     assert!(output.contains("Error: "), "{output}");

@@ -9,7 +9,8 @@
 //! The file is read into memory (transforms applied) and sealed by
 //! [`seal_segment`], the one seal every segment goes through: one Iceberg commit,
 //! with the star-tree, inverted and range indexes built at load and the bloom
-//! filters written into the data file. Nothing is left for the indexer to build.
+//! filters written into the data file. Only an index that could not be built is
+//! left for the background indexer; the rows are loaded either way.
 
 use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use std::path::{Path, PathBuf};
@@ -19,9 +20,12 @@ use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 
-use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata, TableMetadata};
 use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
-use crate::ingestion::flush::{SealIndexConfig, SealInput, seal_segment};
+use crate::indexer::IndexQueue;
+use crate::ingestion::flush::{
+    IndexFailure, SealIndexConfig, SealInput, SealedSegment, seal_segment,
+};
 use crate::ingestion::mutable_table_provider::MutableTableProvider;
 use crate::ingestion::transform::TransformConfig;
 use crate::load_source::align_to_table;
@@ -45,6 +49,8 @@ pub struct LoadRegistries {
     pub providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
     /// The shared pool a load's star-tree build is counted in.
     pub memory_pool: Arc<dyn MemoryPool>,
+    /// Where an index a load could not build is queued.
+    pub index_queue: IndexQueue,
 }
 
 impl LoadRegistries {
@@ -59,6 +65,7 @@ impl LoadRegistries {
             bitmaps: crate::bitmap_registry::new_bitmap_registry(),
             providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
+            index_queue: IndexQueue::default(),
         })
     }
 }
@@ -110,6 +117,9 @@ fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
 /// creating the table from the file's schema when it does not exist. Returns the
 /// number of rows loaded.
 ///
+/// An index that cannot be built does not fail the load: see
+/// [`load_file_reporting`].
+///
 /// Loading into an upsert table behaves like a streaming seal: the loaded rows
 /// enter the primary-key index, a validity bitmap is registered for the segment
 /// and the rows they overwrite (in earlier segments, the mutable tier, or earlier
@@ -119,8 +129,8 @@ fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
 ///
 /// # Errors
 /// The file is missing, unreadable or empty, its schema does not match the
-/// table, a `NOT NULL` column has nulls, the seal fails, or the catalog cannot be
-/// saved. A schema mismatch or a null is found before the seal, so it leaves no
+/// table, a `NOT NULL` column has nulls, the Iceberg commit fails, or the
+/// segment cannot be published. A schema mismatch or a null is found before the seal, so it leaves no
 /// Iceberg commit behind.
 pub async fn load_file(
     catalog: &Arc<RwLock<Catalog>>,
@@ -130,6 +140,24 @@ pub async fn load_file(
     sink: &IcebergSink,
     registries: &LoadRegistries,
 ) -> Result<usize> {
+    load_file_reporting(catalog, data_dir, source_path, table_name, sink, registries)
+        .await
+        .map(|(rows, _)| rows)
+}
+
+/// [`load_file`], also returning the indexes that were not built. Each is queued
+/// for the background indexer.
+///
+/// # Errors
+/// As [`load_file`].
+pub async fn load_file_reporting(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    source_path: &Path,
+    table_name: &str,
+    sink: &IcebergSink,
+    registries: &LoadRegistries,
+) -> Result<(usize, Vec<IndexFailure>)> {
     if !source_path.exists() {
         bail!("File not found: {}", source_path.display());
     }
@@ -166,31 +194,7 @@ pub async fn load_file(
         source_path.display()
     );
 
-    // A new table is created first, in Iceberg and in memory: the seal needs
-    // its native generation, which the sink fences after a drop of an earlier
-    // table of the same name. A seal that fails leaves the empty table.
-    let exists = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.get_table(table_name).is_some()
-    };
-    if !exists {
-        sink.create_table(catalog, table_name, &schema, TableSettings::default())
-            .await?;
-    }
-    let (previous, native_uuid) = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let previous = cat
-            .get_table(table_name)
-            .cloned()
-            .with_context(|| format!("table '{table_name}' vanished during load"))?;
-        drop(cat);
-        let uuid = previous.table_uuid().to_owned();
-        (previous, uuid)
-    };
+    let (previous, native_uuid) = target_table(catalog, table_name, &schema, sink).await?;
 
     let sealed = seal_loaded(
         sink,
@@ -211,11 +215,14 @@ pub async fn load_file(
                 no_dictionary_columns: config.no_dictionary_columns.as_deref(),
             },
             memory_pool: &registries.memory_pool,
+            key_columns: previous
+                .upsert_config()
+                .map(|upsert| upsert.primary_key_columns.as_slice()),
         },
     )
     .await;
-    let segment = match sealed {
-        Ok(Some(segment)) => segment,
+    let sealed = match sealed {
+        Ok(Some(sealed)) => sealed,
         failed => {
             return Err(match failed {
                 Err(error) => error,
@@ -223,7 +230,13 @@ pub async fn load_file(
             });
         }
     };
+    let SealedSegment {
+        metadata: segment,
+        index_failures,
+        key_hashes,
+    } = sealed;
     let row_count = segment.row_count;
+    let segment_id = segment.id.clone();
 
     let target = LoadTarget {
         catalog,
@@ -232,9 +245,48 @@ pub async fn load_file(
         native_uuid: &native_uuid,
         provider: provider.as_deref(),
     };
-    publish_loaded(&target, sink, previous, segment).await?;
+    publish_loaded(&target, &previous, segment, key_hashes)?;
+    // Queued only now: a job exists only for a segment the catalog holds.
+    registries.index_queue.submit_unbuilt(
+        catalog,
+        data_dir,
+        table_name,
+        &segment_id,
+        &index_failures,
+    )?;
 
-    Ok(row_count)
+    Ok((row_count, index_failures))
+}
+
+/// The table a load seals into, and its Iceberg generation.
+///
+/// A new table is created first, in Iceberg and in memory: the seal needs its
+/// native generation, which the sink fences after a drop of an earlier table of
+/// the same name. A seal that fails leaves the empty table.
+async fn target_table(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    schema: &SchemaRef,
+    sink: &IcebergSink,
+) -> Result<(TableMetadata, String)> {
+    let exists = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name).is_some()
+    };
+    if !exists {
+        sink.create_table(catalog, table_name, schema, TableSettings::default())
+            .await?;
+    }
+    let previous = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+        .get_table(table_name)
+        .cloned()
+        .with_context(|| format!("table '{table_name}' vanished during load"))?;
+    let uuid = previous.table_uuid().to_owned();
+    Ok((previous, uuid))
 }
 
 /// The files a `.load` path names, in name order (byte-wise: `hits_10` sorts
@@ -352,6 +404,8 @@ pub struct LoadedFile<'a> {
     pub path: &'a Path,
     /// The rows it added.
     pub rows: usize,
+    /// The indexes its segment does not have, and why.
+    pub index_failures: &'a [IndexFailure],
 }
 
 /// Load every file `path` names into `table_name`, in name order. Returns the
@@ -381,10 +435,11 @@ pub async fn load_files(
     let total = files.len();
     let mut rows_total = 0_usize;
     for (index, file) in files.iter().enumerate() {
-        let loaded = load_file(catalog, data_dir, file, table_name, sink, registries).await;
+        let loaded =
+            load_file_reporting(catalog, data_dir, file, table_name, sink, registries).await;
         // A file the user named keeps `load_file`'s own error; a directory's or a
         // glob's error names the file, even when it matched only one.
-        let rows = if named_file {
+        let (rows, index_failures) = if named_file {
             loaded?
         } else {
             loaded.with_context(|| {
@@ -400,34 +455,31 @@ pub async fn load_files(
             total,
             path: file,
             rows,
+            index_failures: &index_failures,
         });
     }
     Ok(rows_total)
 }
 
 /// Publish the sealed segment: through the upsert registries for an upsert table,
-/// else as plain catalog membership.
-async fn publish_loaded(
+/// else as plain catalog membership. `key_hashes` are the upsert keys of the
+/// committed rows, from the seal: nothing is read back after the commit.
+fn publish_loaded(
     target: &LoadTarget<'_>,
-    sink: &IcebergSink,
-    previous: crate::catalog::TableMetadata,
+    previous: &crate::catalog::TableMetadata,
     segment: SegmentMetadata,
+    key_hashes: Option<Vec<u64>>,
 ) -> Result<()> {
     let table_name = target.table_name;
-    if let Some(upsert) = previous.upsert_config().cloned() {
-        let view = sink
-            .capture_committed_snapshot(table_name)
-            .await?
-            .context("committed table missing after load")?;
-        let file = view
-            .data_files
-            .iter()
-            .find(|file| file.segment_id == segment.id)
-            .context("loaded segment missing from the committed generation")?;
-        let pk_batches = view
-            .read_pk_batches(file, &upsert.primary_key_columns)
-            .await?;
-        crate::blocking::in_place(|| publish_loaded_upsert(target, &upsert, segment, &pk_batches))?;
+    if let Some(upsert) = previous.upsert_config() {
+        let key_hashes = key_hashes.context("the seal of an upsert table returned no keys")?;
+        anyhow::ensure!(
+            key_hashes.len() == segment.row_count,
+            "{} keys for a segment of {} rows",
+            key_hashes.len(),
+            segment.row_count
+        );
+        crate::blocking::in_place(|| publish_loaded_upsert(target, upsert, segment, &key_hashes))?;
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
@@ -452,22 +504,15 @@ async fn publish_loaded(
 /// The last row of each key in the loaded file (earlier ones are invalid at
 /// birth) and the segment's initial validity.
 fn loaded_winners(
-    manager: &crate::upsert::manager::PartitionUpsertManager,
-    pk_batches: &[RecordBatch],
+    key_hashes: &[u64],
 ) -> Result<(std::collections::HashMap<u64, u32>, roaring::RoaringBitmap)> {
     let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     let mut initial = roaring::RoaringBitmap::new();
-    let mut doc_id = 0_u32;
-    for batch in pk_batches {
-        for row in 0..batch.num_rows() {
-            let hash = manager.hash_primary_key(batch, row)?;
-            initial.insert(doc_id);
-            if let Some(earlier) = winners.insert(hash, doc_id) {
-                initial.remove(earlier);
-            }
-            doc_id = doc_id
-                .checked_add(1)
-                .context("loaded segment row count exceeds u32::MAX")?;
+    for (row, &hash) in key_hashes.iter().enumerate() {
+        let doc_id = u32::try_from(row).context("loaded segment row count exceeds u32::MAX")?;
+        initial.insert(doc_id);
+        if let Some(earlier) = winners.insert(hash, doc_id) {
+            initial.remove(earlier);
         }
     }
     Ok((winners, initial))
@@ -482,7 +527,7 @@ fn publish_loaded_upsert(
     target: &LoadTarget<'_>,
     upsert: &UpsertConfig,
     segment: SegmentMetadata,
-    pk_batches: &[RecordBatch],
+    key_hashes: &[u64],
 ) -> Result<()> {
     let LoadTarget {
         catalog,
@@ -498,7 +543,7 @@ fn publish_loaded_upsert(
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
         let segment_id = segment.id.clone();
-        let (winners, initial) = loaded_winners(&manager, pk_batches)?;
+        let (winners, initial) = loaded_winners(key_hashes)?;
         // Collect every prior immutable row the loaded rows supersede before
         // anything is published. They are applied in the same catalog+registry
         // critical section as the new segment, so a reader can never observe the
@@ -605,6 +650,8 @@ pub struct LoadedSegment<'a> {
     pub write_config: SegmentWriteConfig<'a>,
     /// The shared pool the star-tree build is counted in.
     pub memory_pool: &'a Arc<dyn MemoryPool>,
+    /// As [`SealInput::key_columns`]; a loaded segment's id is never replayed.
+    pub key_columns: Option<&'a [String]>,
 }
 
 /// Seal `segment` through [`seal_segment`] as a segment with a ULID id and an
@@ -616,7 +663,7 @@ pub struct LoadedSegment<'a> {
 pub async fn seal_loaded(
     sink: &IcebergSink,
     segment: LoadedSegment<'_>,
-) -> Result<Option<SegmentMetadata>> {
+) -> Result<Option<SealedSegment>> {
     let LoadedSegment {
         batches,
         table_name,
@@ -626,6 +673,7 @@ pub async fn seal_loaded(
         native_uuid,
         write_config,
         memory_pool,
+        key_columns,
     } = segment;
     seal_segment(
         sink,
@@ -640,6 +688,7 @@ pub async fn seal_loaded(
             native_uuid,
             write_config,
             memory_pool,
+            key_columns,
         },
     )
     .await

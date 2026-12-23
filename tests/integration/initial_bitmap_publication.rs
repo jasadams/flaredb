@@ -359,6 +359,7 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
         bitmaps: Arc::clone(&registry),
         providers: Default::default(),
         memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
+        index_queue: rust_olap::indexer::IndexQueue::default(),
     };
     registries.pk_index.create_table_index(
         "events",

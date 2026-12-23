@@ -329,6 +329,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
             bitmaps: Arc::clone(&server.bitmaps),
             providers,
             memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
+            index_queue: rust_olap::indexer::IndexQueue::default(),
         },
     )
     .await

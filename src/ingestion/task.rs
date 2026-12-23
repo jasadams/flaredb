@@ -52,6 +52,7 @@ use super::reservation::IngestMemoryReservation;
 use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
+use crate::indexer::IndexQueue;
 use crate::upsert::manager::PartitionUpsertManager;
 
 /// Maximum number of attempts for `seal_segment()` (initial + retries).
@@ -172,6 +173,8 @@ struct LoopContext {
     iceberg_sink: std::sync::Arc<crate::iceberg_sink::IcebergSink>,
     /// The shared pool a seal's star-tree build is counted in.
     memory_pool: Arc<dyn MemoryPool>,
+    /// Where an index a seal could not build is queued.
+    index_queue: IndexQueue,
     /// The table's reservation slot, shared with every partition context. It
     /// keeps the reservation alive until the last running context drops, so a
     /// failed start cannot release memory while its tasks still run.
@@ -314,6 +317,8 @@ pub struct IngestionRuntime {
     /// ingestion segment memory here once, when it starts. Kafka client buffers
     /// are outside the pool, covered by the headroom `--memory-limit` leaves.
     memory_pool: Arc<dyn MemoryPool>,
+    /// Where an index a seal could not build is queued.
+    index_queue: IndexQueue,
     /// Node default per-partition Kafka read-ahead. A table's explicit setting
     /// overrides it; both are resolved when a consumer is built.
     kafka_read_ahead_bytes: usize,
@@ -347,11 +352,15 @@ impl std::fmt::Debug for IngestionRuntime {
 
 impl IngestionRuntime {
     /// Create the node-wide runtime over the session's shared memory pool.
-    pub fn new(memory_pool: Arc<dyn MemoryPool>) -> Self {
+    ///
+    /// Indexes a seal could not build are queued on `index_queue`, which the
+    /// background indexer consumes.
+    pub fn new(memory_pool: Arc<dyn MemoryPool>, index_queue: IndexQueue) -> Self {
         let pending = Vec::new();
         let (incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             memory_pool,
+            index_queue,
             kafka_read_ahead_bytes: super::read_ahead::DEFAULT_KAFKA_READ_AHEAD_BYTES,
             pending: Mutex::new(pending),
             handle: Mutex::new(None),
@@ -880,6 +889,7 @@ impl IngestionTask {
             bitmap_registry,
             iceberg_sink,
             memory_pool: Arc::clone(&runtime.memory_pool),
+            index_queue: runtime.index_queue.clone(),
             _reservation: reservation,
         };
 
@@ -1753,10 +1763,19 @@ impl IngestionTask {
         metrics::histogram!("flaredb_flush_duration_seconds", "table" => ctx.config.table_name.clone())
             .record(flush_elapsed);
 
-        let segment_meta = Self::record_flush_outcome(ctx, segment_meta)?;
+        let sealed = Self::record_flush_outcome(ctx, segment_meta)?;
 
-        if let Some(meta) = segment_meta {
-            Self::finalize_committed_segment(ctx, meta, latest_offset, &segment).await?;
+        if let Some(sealed) = sealed {
+            let segment_id = sealed.metadata.id.clone();
+            Self::finalize_committed_segment(ctx, sealed.metadata, latest_offset, &segment).await?;
+            // Queued only now: a job exists only for a segment the catalog holds.
+            ctx.index_queue.submit_unbuilt(
+                &ctx.catalog,
+                &ctx.data_dir,
+                &ctx.config.table_name,
+                &segment_id,
+                &sealed.index_failures,
+            )?;
         }
 
         Self::record_segment_count_gauge(ctx);
@@ -1765,8 +1784,8 @@ impl IngestionTask {
 
     fn record_flush_outcome(
         ctx: &LoopContext,
-        result: Result<Option<crate::catalog::SegmentMetadata>>,
-    ) -> Result<Option<crate::catalog::SegmentMetadata>> {
+        result: Result<Option<super::flush::SealedSegment>>,
+    ) -> Result<Option<super::flush::SealedSegment>> {
         match result {
             Ok(meta) => {
                 metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => "success")
@@ -1860,13 +1879,6 @@ impl IngestionTask {
         meta: &crate::catalog::SegmentMetadata,
         segment: &Arc<MutableSegment>,
     ) -> Result<Option<Vec<RecordBatch>>> {
-        // Persist local directory links before the catalog/checkpoint can name
-        // the sealed files. This storage barrier runs outside publication.
-        let table_dir = ctx.data_dir.join("tables").join(&ctx.config.table_name);
-        let segment_dir = table_dir.join(&meta.id);
-        std::fs::File::open(&segment_dir)?.sync_all()?;
-        std::fs::File::open(&table_dir)?.sync_all()?;
-        std::fs::File::open(ctx.data_dir.join("tables"))?.sync_all()?;
         Self::sealed_publication(ctx, segment)
             .read_sealed_keys(&ctx.iceberg_sink, meta)
             .await
@@ -1936,7 +1948,7 @@ impl IngestionTask {
         watermark: &crate::iceberg_sink::OffsetWatermark,
         write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
         latest_offset: i64,
-    ) -> Result<Option<crate::catalog::SegmentMetadata>> {
+    ) -> Result<Option<super::flush::SealedSegment>> {
         let table_name = ctx.config.table_name.as_str();
         let mut last_error = None;
 
@@ -1961,6 +1973,7 @@ impl IngestionTask {
                     native_uuid: Some(&ctx.native_uuid),
                     write_config,
                     memory_pool: &ctx.memory_pool,
+                    key_columns: None,
                 },
             )
             .await
