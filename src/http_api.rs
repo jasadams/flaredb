@@ -13,7 +13,7 @@ use datafusion::arrow::array::{
     self, Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, RecordBatch, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -82,20 +82,15 @@ impl fmt::Display for QueryError {
     }
 }
 
-pub fn record_batches_to_response(batches: &[RecordBatch]) -> QueryResponse {
-    let (column_names, column_data_types) = batches.first().map_or_else(
-        || (Vec::new(), Vec::new()),
-        |first| {
-            let schema = first.schema();
-            let names = schema.fields().iter().map(|f| f.name().clone()).collect();
-            let types = schema
-                .fields()
-                .iter()
-                .map(|f| format!("{}", f.data_type()))
-                .collect();
-            (names, types)
-        },
-    );
+pub fn record_batches_to_response(schema: &Schema, batches: &[RecordBatch]) -> QueryResponse {
+    // The columns come from the plan, not from the rows: a result without rows
+    // may have no batch to read them from.
+    let column_names = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let column_data_types = schema
+        .fields()
+        .iter()
+        .map(|f| format!("{}", f.data_type()))
+        .collect();
 
     let mut rows = Vec::new();
     for batch in batches {
@@ -682,7 +677,7 @@ async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse,
         .map_err(QueryError::Planning)?
     {
         rust_olap::bounded_query::EntryQuery::NoopStatement => {
-            return Ok(record_batches_to_response(&[]));
+            return Ok(record_batches_to_response(&Schema::empty(), &[]));
         }
         rust_olap::bounded_query::EntryQuery::Query(df) => df,
     };
@@ -697,6 +692,7 @@ async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse,
 
     let t_execute = Instant::now();
     let task_ctx = ctx.task_ctx();
+    let schema = physical_plan.schema();
     let batches = datafusion::physical_plan::collect(physical_plan, task_ctx)
         .await
         .map_err(QueryError::Execution)?;
@@ -710,7 +706,7 @@ async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse,
         "query phases",
     );
 
-    Ok(record_batches_to_response(&batches))
+    Ok(record_batches_to_response(&schema, &batches))
 }
 
 pub fn create_router(state: AppState) -> Router {
@@ -739,7 +735,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use datafusion::arrow::array::{BooleanArray, Float64Array, Int64Array, NullArray};
-    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::datatypes::Field;
     use tower::ServiceExt;
 
     /// Create a minimal `AppState` with an empty catalog for tests that only
@@ -788,7 +784,7 @@ mod tests {
     #[test]
     fn arrow_to_json_conversion() {
         let batch = build_test_batch();
-        let response = record_batches_to_response(&[batch]);
+        let response = record_batches_to_response(&batch.schema(), &[batch]);
         let table = &response.result_table;
 
         assert_eq!(
@@ -880,12 +876,14 @@ mod tests {
 
     #[test]
     fn arrow_to_json_empty_batches() {
-        let response = record_batches_to_response(&[]);
+        let schema = build_test_batch().schema();
+        let response = record_batches_to_response(&schema, &[]);
         let table = &response.result_table;
 
-        assert!(
-            table.data_schema.column_names.is_empty(),
-            "empty batches should produce no column names"
+        assert_eq!(
+            table.data_schema.column_names,
+            vec!["id", "score", "name", "active", "empty"],
+            "a result without rows still names its columns"
         );
         assert!(
             table.rows.is_empty(),

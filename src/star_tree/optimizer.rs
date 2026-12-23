@@ -3,9 +3,12 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{DFSchema, DataFusionError, ExprSchema as _, Result, ScalarValue};
 use datafusion::logical_expr::expr::AggregateFunction as AggFuncExpr;
-use datafusion::logical_expr::{Aggregate, Expr, Extension, LogicalPlan, Operator, TableScan};
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::{
+    Aggregate, AggregateUDF, Cast, Expr, Extension, LogicalPlan, Operator, TableScan,
+};
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 
@@ -54,12 +57,13 @@ struct ExtractedAgg {
 /// `DataFusion` aggregate expression.
 ///
 /// Returns `None` if the expression is not a simple aggregate we can
-/// handle (e.g. DISTINCT, filters, or unsupported functions).
-fn extract_agg_info(expr: &Expr) -> Option<ExtractedAgg> {
+/// handle (e.g. DISTINCT, filters, or unsupported functions). `input` is the
+/// schema the expression is evaluated against.
+fn extract_agg_info(expr: &Expr, input: &DFSchema) -> Option<ExtractedAgg> {
     let Expr::AggregateFunction(AggFuncExpr { func, params }) = expr else {
         // Could be an Alias wrapping an AggregateFunction.
         if let Expr::Alias(alias) = expr {
-            return extract_agg_info(&alias.expr);
+            return extract_agg_info(&alias.expr, input);
         }
         return None;
     };
@@ -74,6 +78,9 @@ fn extract_agg_info(expr: &Expr) -> Option<ExtractedAgg> {
     // Extract the column name from the arguments.
     let column = match params.args.as_slice() {
         [Expr::Column(col)] => col.name.clone(),
+        [Expr::Cast(cast)] if agg_fn == AggregationFunction::Sum => {
+            sum_coercion_column(func, cast, input)?
+        }
         // COUNT(*) appears in several forms depending on how DataFusion
         // represents it: Literal(1), Wildcard, or empty args list.
         [Expr::Literal(ScalarValue::Int64(Some(1)), _)] if agg_fn == AggregationFunction::Count => {
@@ -89,6 +96,19 @@ fn extract_agg_info(expr: &Expr) -> Option<ExtractedAgg> {
         column,
         function: agg_fn,
     })
+}
+
+/// The column under a `SUM` argument's cast, if the cast is the one `SUM`'s own
+/// type coercion adds (to `Int64`, `UInt64` or `Float64` from a narrower type
+/// of the same kind). Each widens, so the sum of the column is the sum the
+/// query asked for. Any other cast can change values.
+fn sum_coercion_column(sum: &Arc<AggregateUDF>, cast: &Cast, input: &DFSchema) -> Option<String> {
+    let Expr::Column(column) = cast.expr.as_ref() else {
+        return None;
+    };
+    let source = Arc::clone(input.field_from_column(column).ok()?);
+    let coerced = fields_with_udf(std::slice::from_ref(&source), sum.as_ref()).ok()?;
+    (coerced.first()?.data_type() == cast.field.data_type()).then(|| column.name.clone())
 }
 
 /// Extract column names from GROUP BY expressions.
@@ -772,6 +792,11 @@ fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::Ta
 ///   - `Filter → TableScan`
 ///   - `Projection → TableScan` (filter pushed into scan)
 ///   - `Projection → Filter → TableScan`
+///
+/// The rewrite names the table's own columns, so a `Projection` is stepped
+/// through only if every column it outputs is the input column of that name.
+/// One that computes or renames a column (a subquery's `abs(x) AS x`) is left
+/// to `DataFusion`.
 fn extract_table_scan(plan: &LogicalPlan) -> Option<(&TableScan, ExtractedPredicates)> {
     extract_table_scan_inner(plan, false)
 }
@@ -794,8 +819,21 @@ fn extract_table_scan_inner(
             let (scan, _) = extract_table_scan_inner(filter.input.as_ref(), true)?;
             Some((scan, preds))
         }
-        LogicalPlan::Projection(proj) => extract_table_scan_inner(proj.input.as_ref(), have_filter),
+        LogicalPlan::Projection(proj) if proj.expr.iter().all(passes_column_through) => {
+            extract_table_scan_inner(proj.input.as_ref(), have_filter)
+        }
         _ => None,
+    }
+}
+
+/// Whether a projection expression outputs an input column under its own name.
+fn passes_column_through(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Alias(alias) => {
+            matches!(alias.expr.as_ref(), Expr::Column(column) if column.name == alias.name)
+        }
+        _ => false,
     }
 }
 
@@ -1090,7 +1128,7 @@ impl StarTreeOptimizer {
         let agg_funcs: Vec<ExtractedAgg> = aggregate
             .aggr_expr
             .iter()
-            .filter_map(extract_agg_info)
+            .filter_map(|expr| extract_agg_info(expr, aggregate.input.schema()))
             .collect();
         if agg_funcs.len() != aggregate.aggr_expr.len() {
             return Ok(None);
@@ -1645,7 +1683,7 @@ mod tests {
     #[test]
     fn extract_agg_info_sum_column() {
         let expr = sum(col("revenue"));
-        let result = extract_agg_info(&expr);
+        let result = extract_agg_info(&expr, &DFSchema::empty());
         assert_eq!(
             result,
             Some(ExtractedAgg {
@@ -1658,7 +1696,7 @@ mod tests {
     #[test]
     fn extract_agg_info_count_star() {
         let expr = count(Expr::Literal(ScalarValue::Int64(Some(1)), None));
-        let result = extract_agg_info(&expr);
+        let result = extract_agg_info(&expr, &DFSchema::empty());
         assert_eq!(
             result,
             Some(ExtractedAgg {
@@ -1671,7 +1709,7 @@ mod tests {
     #[test]
     fn extract_agg_info_min_column() {
         let expr = min(col("population"));
-        let result = extract_agg_info(&expr);
+        let result = extract_agg_info(&expr, &DFSchema::empty());
         assert_eq!(
             result,
             Some(ExtractedAgg {
@@ -1684,7 +1722,7 @@ mod tests {
     #[test]
     fn extract_agg_info_max_column() {
         let expr = max(col("population"));
-        let result = extract_agg_info(&expr);
+        let result = extract_agg_info(&expr, &DFSchema::empty());
         assert_eq!(
             result,
             Some(ExtractedAgg {

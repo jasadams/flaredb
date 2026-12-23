@@ -278,6 +278,11 @@ fn index_status_lines(
             "  Waiting to retry: {waiting}, last error: {error}"
         ));
     }
+    if let Some((unindexable, error)) = indexer.queue().unindexable_for_table(table_name) {
+        lines.push(format!(
+            "  Not retried: {unindexable}, the data cannot be indexed: {error}"
+        ));
+    }
     Ok(lines)
 }
 
@@ -406,5 +411,80 @@ mod tests {
             lines[3].starts_with("  Waiting to retry: 1, last error: "),
             "{lines:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_build_the_data_cannot_satisfy_is_not_retried_from_a_seal_or_the_indexer() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let csv = dir.path().join("events.csv");
+        std::fs::write(&csv, format!("name,v\na,{}\n", u64::MAX)).unwrap();
+        let sink = IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
+            .await
+            .unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let schema = Schema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("v", DataType::UInt64, true),
+        ]);
+        let config: StarTreeConfig = serde_json::from_str(
+            r#"{"dimensions_split_order":["name"],"metric_aggregations":[{"column":"v","functions":["SUM"]}]}"#,
+        )
+        .unwrap();
+        let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
+        let registries = LoadRegistries {
+            index_queue: indexer.queue(),
+            ..LoadRegistries::temporary().unwrap()
+        };
+        let not_retried = |lines: &[String]| {
+            assert_eq!(lines[3], "  Index builds: 1 pending", "{lines:?}");
+            assert_eq!(lines.len(), 5, "{lines:?}");
+            assert!(
+                lines[4].starts_with("  Not retried: 1, the data cannot be indexed: ")
+                    && lines[4].contains("metric column 'v'")
+                    && lines[4].contains("exceeds i64::MAX"),
+                "{lines:?}"
+            );
+        };
+
+        // The seal's own build fails.
+        sink.create_table(
+            &catalog,
+            "events",
+            &schema,
+            TableSettings {
+                star_tree: Some(config.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        load_file_reporting(&catalog, &data_dir, &csv, "events", &sink, &registries)
+            .await
+            .unwrap();
+        not_retried(&index_status_lines(&catalog, "events", &indexer).unwrap());
+
+        // The background build of a segment sealed before the index existed.
+        sink.create_table(&catalog, "later", &schema, TableSettings::default())
+            .await
+            .unwrap();
+        load_file_reporting(&catalog, &data_dir, &csv, "later", &sink, &registries)
+            .await
+            .unwrap();
+        let json = serde_json::to_string(&config).unwrap();
+        handle_index_set(&catalog, &sink, "later", &json, &indexer)
+            .await
+            .unwrap();
+        indexer.start();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while indexer.queue().unindexable_for_table("later").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the build fails");
+        indexer.shutdown().await;
+        not_retried(&index_status_lines(&catalog, "later", &indexer).unwrap());
     }
 }

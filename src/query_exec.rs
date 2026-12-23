@@ -403,6 +403,19 @@ impl UserDefinedLogicalNodeCore for SegmentQueryNode {
 
 type AdmittedScans = Vec<(Arc<dyn Segment>, Arc<SnapshotScanTable>)>;
 
+/// The result as a stream. A result without rows emits no batch, as
+/// `DataFusion`'s own aggregate does, so a caller sees the same thing whether
+/// or not an index answered.
+fn result_stream(batch: RecordBatch, schema: &SchemaRef) -> Result<SendableRecordBatchStream> {
+    let batches = if batch.num_rows() == 0 {
+        Vec::new()
+    } else {
+        vec![batch]
+    };
+    let stream = MemoryStream::try_new(batches, Arc::clone(schema), None)?;
+    Ok(Box::pin(stream))
+}
+
 /// Physical execution plan that calls `segment.query()` on each segment
 /// and re-aggregates the results into a single output batch.
 ///
@@ -650,8 +663,7 @@ impl SegmentQueryExec {
             } else {
                 RecordBatch::new_empty(Arc::clone(&self.schema))
             };
-            let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
-            return Ok(Box::pin(stream));
+            return result_stream(empty, &self.schema);
         }
 
         // The blocking and rayon work below outlives an aborted query task, so it
@@ -834,56 +846,27 @@ impl SegmentQueryExec {
 
         let rows_scanned: usize = per_segment_batches.iter().map(RecordBatch::num_rows).sum();
 
-        // Normalize schemas: star-tree and scan paths produce identical
-        // columns in the same order but with different field names
-        // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
-        // string types (Utf8 vs Utf8View). Align all batches to the first
-        // non-empty names/types (group columns to the plan's declared types;
-        // a cast that fails is an error), merging original field nullability, so
-        // concat_batches in reaggregate succeeds without rejecting NULL partials.
+        // The star-tree and the scans name and type their partial results in
+        // their own ways. Each part takes this node's schema (the replaced
+        // aggregate's) before the merge, so parts merge in the declared types
+        // and the result has the declared names and types.
         let batch_count = per_segment_batches.len();
         let cpu_request = self.request.clone();
         let cpu_cancel = cancel.clone();
-        let plan_schema = Arc::clone(&self.schema);
-        let group_columns = self.request.group_by.len();
+        let output_schema = Arc::clone(&self.schema);
         let (final_batch, normalize_us, reagg_us, hll_us) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let t_normalize = std::time::Instant::now();
-                if let Some(canonical_schema) =
-                    Self::partial_state_schema(&per_segment_batches, &plan_schema, group_columns)
-                {
-                    for batch in &mut per_segment_batches {
-                        if batch.schema() != canonical_schema
-                            && batch.num_columns() == canonical_schema.fields().len()
-                        {
-                            let columns = batch
-                                .columns()
-                                .iter()
-                                .enumerate()
-                                .map(|(i, col)| {
-                                    let target_type = canonical_schema.field(i).data_type();
-                                    if col.data_type() == target_type {
-                                        Ok(Arc::clone(col))
-                                    } else {
-                                        datafusion::arrow::compute::cast(col.as_ref(), target_type)
-                                            .map_err(|e| {
-                                                DataFusionError::Execution(format!(
-                                                    "cannot align column {} ({} to {target_type}): {e}",
-                                                    canonical_schema.field(i).name(),
-                                                    col.data_type()
-                                                ))
-                                            })
-                                    }
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns)
-                                .map_err(|e| {
+                let partial_schema =
+                    crate::segment_query::partial_schema(&output_schema, &cpu_request);
+                for batch in &mut per_segment_batches {
+                    *batch =
+                        crate::segment_query::conform_partial(batch, &partial_schema, &cpu_request)
+                            .map_err(|e| {
                                 DataFusionError::Execution(format!(
-                                    "schema normalization failed: {e}"
+                                    "schema normalization failed: {e:#}"
                                 ))
                             })?;
-                        }
-                    }
                 }
                 let normalize_us = t_normalize.elapsed().as_micros();
 
@@ -897,16 +880,18 @@ impl SegmentQueryExec {
                 let reagg_us = t_reagg.elapsed().as_micros();
 
                 let t_hll = std::time::Instant::now();
-                let final_batch =
-                    crate::segment_query::finalize_hll_columns(
-                        &merged_batch,
-                        &cpu_request,
-                        &cpu_cancel,
-                    )
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!("HLL finalization failed: {e}"))
-                    })?;
+                let final_batch = crate::segment_query::finalize_hll_columns(
+                    &merged_batch,
+                    &cpu_request,
+                    &cpu_cancel,
+                )
+                .map_err(|e| DataFusionError::Execution(format!("HLL finalization failed: {e}")))?;
                 let hll_us = t_hll.elapsed().as_micros();
+
+                let final_batch =
+                    RecordBatch::try_new(output_schema, final_batch.columns().to_vec()).map_err(
+                        |e| DataFusionError::Execution(format!("result schema mismatch: {e}")),
+                    )?;
 
                 Ok((final_batch, normalize_us, reagg_us, hll_us))
             })
@@ -956,8 +941,7 @@ impl SegmentQueryExec {
             })?;
         }
 
-        let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
-        Ok(Box::pin(stream))
+        result_stream(final_batch, &self.schema)
     }
 
     async fn prune_segments(
@@ -1100,44 +1084,6 @@ impl SegmentQueryExec {
             ctx,
             view_name: "_batched_scan".to_owned(),
         })
-    }
-
-    /// Indexed states can be nonnullable while another worker's legal SUM,
-    /// MIN or MAX partial is NULL. Preserve that original input nullability.
-    fn partial_state_schema(
-        batches: &[RecordBatch],
-        plan_schema: &SchemaRef,
-        group_columns: usize,
-    ) -> Option<SchemaRef> {
-        let first = batches.iter().find(|batch| batch.num_rows() > 0)?.schema();
-        let fields: Vec<_> = first
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                // A group column has the type the plan declares for it (the
-                // table's own string type); the rest align to the first batch.
-                let field = if index < group_columns && index < plan_schema.fields().len() {
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(plan_schema.field(index).data_type().clone())
-                } else {
-                    field.as_ref().clone()
-                };
-                let nullable = batches.iter().any(|batch| {
-                    batch.num_columns() == first.fields().len()
-                        && batch.schema().field(index).is_nullable()
-                });
-                Arc::new(field.with_nullable(nullable))
-            })
-            .collect();
-        Some(Arc::new(
-            datafusion::arrow::datatypes::Schema::new_with_metadata(
-                fields,
-                first.metadata().clone(),
-            ),
-        ))
     }
 
     /// Whether this exec will take the metadata-only `COUNT(*)` short-circuit.
@@ -2713,11 +2659,9 @@ mod tests {
             .await
             .expect("collect should succeed");
 
-        assert_eq!(batches.len(), 1, "should produce one output batch");
-        assert_eq!(
-            batches[0].num_rows(),
-            0,
-            "empty segments should produce zero rows"
+        assert!(
+            batches.is_empty(),
+            "a grouped query over no rows emits no batch, as DataFusion's aggregate does"
         );
     }
 

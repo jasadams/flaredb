@@ -53,8 +53,13 @@ fn unbuilt_index_message(path: &Path, failure: &IndexFailure) -> String {
         SidecarKind::Inverted => "inverted",
         SidecarKind::Range => "range",
     };
+    let next = if failure.unindexable {
+        "it cannot be built from this data"
+    } else {
+        "it will be built in the background"
+    };
     format!(
-        "{}: the rows are loaded, but the {kind} index was not built (it will be built in the background): {}",
+        "{}: the rows are loaded, but the {kind} index was not built ({next}): {}",
         path.display(),
         failure.cause
     )
@@ -133,6 +138,8 @@ mod tests {
         let failure = IndexFailure {
             kind: SidecarKind::StarTree,
             cause: "disk full".to_owned(),
+            unindexable: false,
+            config_hash: String::new(),
         };
         assert_eq!(
             unbuilt_index_message(Path::new("events.csv"), &failure),

@@ -1,0 +1,7 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT SUM(c_i8), MIN(c_i8), MAX(c_i8), COUNT(c_i8), SUM(c_i16), MIN(c_i16), MAX(c_i16), COUNT(c_i16), SUM(c_i32), MIN(c_i32), MAX(c_i32), COUNT(c_i32), SUM(c_i64), MIN(c_i64), MAX(c_i64), COUNT(c_i64), SUM(c_u8), MIN(c_u8), MAX(c_u8), COUNT(c_u8), SUM(c_u16), MIN(c_u16), MAX(c_u16), COUNT(c_u16), SUM(c_u32), MIN(c_u32), MAX(c_u32), COUNT(c_u32), SUM(c_u64), MIN(c_u64), MAX(c_u64), COUNT(c_u64), SUM(c_f32), MIN(c_f32), MAX(c_f32), COUNT(c_f32), SUM(c_f64), MIN(c_f64), MAX(c_f64), COUNT(c_f64) FROM t"
+expression: text
+---
+CooperativeExec
+  SegmentQueryExec: segments=2, group_by=[], aggregates=40

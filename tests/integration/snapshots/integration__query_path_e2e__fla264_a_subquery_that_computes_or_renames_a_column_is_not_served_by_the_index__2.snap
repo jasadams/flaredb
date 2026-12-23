@@ -1,0 +1,9 @@
+---
+source: tests/integration/common/mod.rs
+description: SELECT SUM(c_i32) FROM (SELECT d AS c_i32 FROM t)
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(c_i32)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(c_i32)]
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[d@1 as c_i32], file_type=parquet

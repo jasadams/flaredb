@@ -1,0 +1,7 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT name, SUM(c_u64) FROM t GROUP BY name"
+expression: text
+---
+CooperativeExec
+  SegmentQueryExec: segments=2, group_by=[name], aggregates=1

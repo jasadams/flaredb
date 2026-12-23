@@ -6,10 +6,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, BinaryArray, DictionaryArray,
-    Float64Array, Int32Array, Int64Array, PrimitiveArray, StringArray,
+    Int32Array, Int64Array, PrimitiveArray, StringArray, UInt32Array, UInt64Array,
 };
+use datafusion::arrow::compute::{CastOptions, cast_with_options, take};
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
+use datafusion::arrow::downcast_primitive_array;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::prelude::*;
 use tokio_util::sync::CancellationToken;
@@ -592,6 +595,106 @@ pub(crate) fn hll_column_names(request: &AggregationRequest) -> Vec<&str> {
         .collect()
 }
 
+// ─── Partial-result schema ─────────────────────────────────────────────
+
+/// The schema partial results are merged in: the output schema, except that a
+/// distinct count is still its sketch, and every column is nullable (a part
+/// that saw no value has a NULL SUM, MIN or MAX).
+pub(crate) fn partial_schema(output: &SchemaRef, request: &AggregationRequest) -> SchemaRef {
+    let group_columns = request.group_by.len();
+    let fields: Vec<Field> = output
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let is_sketch = index
+                .checked_sub(group_columns)
+                .and_then(|metric| request.aggregates.get(metric))
+                .is_some_and(|agg| agg.function == AggFunction::DistinctCountHll);
+            let data_type = if is_sketch {
+                DataType::Binary
+            } else {
+                field.data_type().clone()
+            };
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(true)
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, output.metadata().clone()))
+}
+
+/// Give one part's result the names and types of `schema`. A column that
+/// already has its type is shared, not copied.
+///
+/// A star-tree stores every integer as `Int64` and every float as `Float64`,
+/// so a conversion can only be a narrowing one for a `MIN` or `MAX`, whose
+/// value came from the column itself: an integer fits, a `Float32` widened to
+/// `Float64` narrows back exactly, and a `UInt64` above `i64::MAX` never enters
+/// an index (the build refuses it). A `SUM` is declared `Int64`, `UInt64` or
+/// `Float64`, so it is never narrowed. A failed cast is therefore a bug, and is
+/// reported rather than read as NULL.
+pub(crate) fn conform_partial(
+    batch: &RecordBatch,
+    schema: &SchemaRef,
+    request: &AggregationRequest,
+) -> Result<RecordBatch> {
+    if batch.num_rows() == 0 {
+        return Ok(RecordBatch::new_empty(Arc::clone(schema)));
+    }
+    anyhow::ensure!(
+        batch.num_columns() == schema.fields().len(),
+        "partial result has {} columns, expected {}",
+        batch.num_columns(),
+        schema.fields().len()
+    );
+    let group_columns = request.group_by.len();
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .enumerate()
+        .map(|(index, (column, field))| {
+            let target = field.data_type();
+            if column.data_type() == target {
+                return Ok(Arc::clone(column));
+            }
+            let is_sum = index
+                .checked_sub(group_columns)
+                .and_then(|metric| request.aggregates.get(metric))
+                .is_some_and(|agg| agg.function == AggFunction::Sum);
+            // A sum of unsigned values accumulated in `Int64` wraps exactly as
+            // one in `UInt64` does, so its bits are the answer.
+            if is_sum
+                && target == &DataType::UInt64
+                && let Some(signed) = column.as_any().downcast_ref::<Int64Array>()
+            {
+                let (_, values, nulls) = signed.clone().into_parts();
+                let unsigned = UInt64Array::new(values.into_inner().into(), nulls);
+                return Ok(Arc::new(unsigned) as ArrayRef);
+            }
+            cast_with_options(
+                column,
+                target,
+                &CastOptions {
+                    safe: false,
+                    ..CastOptions::default()
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "cannot convert column {} from {} to {target}",
+                    field.name(),
+                    column.data_type()
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(Arc::clone(schema), columns).context("failed to conform a partial result")
+}
+
 // ─── Re-aggregation ────────────────────────────────────────────────────
 
 /// Re-aggregate pre-aggregated batches from multiple segments into a single
@@ -632,7 +735,7 @@ pub fn reaggregate(
             if batch.num_rows() <= 1 {
                 return Ok(batch.clone());
             }
-            return reaggregate_total(batch, request);
+            return reaggregate_total(batch, request, cancel);
         }
         // A grouped result still runs through reaggregate_grouped: one
         // segment's batch can hold the same key more than once.
@@ -646,7 +749,7 @@ pub fn reaggregate(
             .context("failed to concatenate batches for re-aggregation")?;
 
     if request.group_by.is_empty() {
-        reaggregate_total(&concatenated, request)
+        reaggregate_total(&concatenated, request, cancel)
     } else {
         reaggregate_grouped(&concatenated, request, cancel)
     }
@@ -1296,147 +1399,20 @@ pub(crate) fn build_reaggregate_schema(request: &AggregationRequest) -> SchemaRe
 }
 
 /// Re-aggregate a concatenated batch with no GROUP BY into a single row.
-fn reaggregate_total(batch: &RecordBatch, request: &AggregationRequest) -> Result<RecordBatch> {
-    let num_gb = request.group_by.len();
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(request.aggregates.len());
-    let mut fields: Vec<Field> = Vec::with_capacity(request.aggregates.len());
-
-    for (m_idx, agg) in request.aggregates.iter().enumerate() {
-        let col_idx = num_gb + m_idx;
-        let col = batch.column(col_idx);
-        let merged = merge_metric_column(col.as_ref(), agg.function)?;
-        fields.push(Field::new(
-            batch.schema().field(col_idx).name(),
-            merged.data_type().clone(),
-            true,
-        ));
-        columns.push(merged);
-    }
-
-    let schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(schema, columns).context("failed to build reaggregate_total result")
-}
-
-/// Accumulated metric values for grouped re-aggregation.
-struct GroupedMetricAccumulators {
-    int_accumulators: Vec<Vec<Option<i64>>>,
-    float_accumulators: Vec<Vec<Option<f64>>>,
-    binary_accumulators: Vec<Vec<Vec<u8>>>,
-    is_hll_metric: Vec<bool>,
-}
-
-impl GroupedMetricAccumulators {
-    fn new(num_metrics: usize) -> Self {
-        Self {
-            int_accumulators: vec![Vec::new(); num_metrics],
-            float_accumulators: vec![Vec::new(); num_metrics],
-            binary_accumulators: vec![Vec::new(); num_metrics],
-            is_hll_metric: vec![false; num_metrics],
-        }
-    }
-
-    /// Accumulate metric values for one group's row indices.
-    fn accumulate_group(
-        &mut self,
-        batch: &RecordBatch,
-        num_gb: usize,
-        aggregates: &[AggregateExpr],
-        row_indices: &[usize],
-    ) -> Result<()> {
-        for (m_idx, agg) in aggregates.iter().enumerate() {
-            let col_idx = num_gb + m_idx;
-            let col = batch.column(col_idx);
-            let dt = col.data_type();
-
-            match dt {
-                DataType::Int64 if agg.function != AggFunction::DistinctCountHll => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .context("expected Int64Array for metric column")?;
-                    let merged = merge_values(arr, row_indices.iter().copied(), agg.function);
-                    self.int_accumulators[m_idx].push(merged);
-                }
-                DataType::Float64 => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .context("expected Float64Array for metric column")?;
-                    let merged = merge_values(arr, row_indices.iter().copied(), agg.function);
-                    self.float_accumulators[m_idx].push(merged);
-                }
-                DataType::Binary if agg.function == AggFunction::DistinctCountHll => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .context("expected BinaryArray for DistinctCountHll metric")?;
-                    let merged_sketch = merge_hll_sketches(arr, row_indices)?;
-                    self.binary_accumulators[m_idx].push(merged_sketch);
-                    self.is_hll_metric[m_idx] = true;
-                }
-                _ if agg.function == AggFunction::DistinctCountHll => {
-                    bail!("expected Binary column for DistinctCountHll metric, got {dt}");
-                }
-                other => {
-                    bail!("unexpected metric type in re-aggregation: {other}");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Build the output metric columns and schema fields.
-    ///
-    /// HLL metrics are output as `Binary` (serialized sketches) so that
-    /// downstream re-aggregation can merge them. The final conversion
-    /// to `Int64` cardinality happens in `finalize_hll_columns`.
-    fn into_columns_and_fields(
-        self,
-        batch: &RecordBatch,
-        num_gb: usize,
-        num_metrics: usize,
-    ) -> Result<(Vec<ArrayRef>, Vec<Field>)> {
-        let batch_schema = batch.schema();
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(num_metrics);
-        let mut fields: Vec<Field> = Vec::with_capacity(num_metrics);
-
-        for (m_idx, &is_hll) in self.is_hll_metric.iter().enumerate().take(num_metrics) {
-            let source_field = batch_schema.field(num_gb + m_idx);
-            if is_hll {
-                fields.push(Field::new(
-                    source_field.name(),
-                    DataType::Binary,
-                    source_field.is_nullable(),
-                ));
-                let refs: Vec<&[u8]> = self.binary_accumulators[m_idx]
-                    .iter()
-                    .map(Vec::as_slice)
-                    .collect();
-                columns.push(Arc::new(BinaryArray::from(refs)));
-            } else {
-                let col_idx = num_gb + m_idx;
-                let dt = batch.column(col_idx).data_type();
-                fields.push(source_field.clone());
-                match dt {
-                    DataType::Int64 => {
-                        columns.push(Arc::new(Int64Array::from(
-                            self.int_accumulators[m_idx].clone(),
-                        )));
-                    }
-                    DataType::Float64 => {
-                        columns.push(Arc::new(Float64Array::from(
-                            self.float_accumulators[m_idx].clone(),
-                        )));
-                    }
-                    other => {
-                        bail!("unexpected metric type building output: {other}");
-                    }
-                }
-            }
-        }
-
-        Ok((columns, fields))
-    }
+fn reaggregate_total(
+    batch: &RecordBatch,
+    request: &AggregationRequest,
+    cancel: &CancellationToken,
+) -> Result<RecordBatch> {
+    let all_rows = [(0..batch.num_rows()).collect()];
+    let columns = request
+        .aggregates
+        .iter()
+        .zip(batch.columns())
+        .map(|(agg, column)| merge_column(column, agg.function, &all_rows, cancel))
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(batch.schema(), columns)
+        .context("failed to build reaggregate_total result")
 }
 
 /// Re-aggregate a concatenated batch, merging rows with matching GROUP BY keys.
@@ -1449,9 +1425,6 @@ fn reaggregate_grouped(
     request: &AggregationRequest,
     cancel: &CancellationToken,
 ) -> Result<RecordBatch> {
-    use datafusion::arrow::compute::take;
-    use datafusion::arrow::row::{RowConverter, SortField};
-
     let num_gb = request.group_by.len();
     let num_rows = batch.num_rows();
 
@@ -1476,91 +1449,106 @@ fn reaggregate_grouped(
         groups.entry(rows.row(row)).or_default().push(row);
     }
 
-    let out_rows = groups.len();
-    let num_metrics = request.aggregates.len();
-    let mut first_rows: Vec<u32> = Vec::with_capacity(out_rows);
-    let mut accumulators = GroupedMetricAccumulators::new(num_metrics);
-
-    // Counted in rows, not groups: a group holds a row from every segment that
-    // has its key.
-    let mut unchecked_rows = 0;
-    for row_indices in groups.values() {
-        unchecked_rows += row_indices.len();
-        if unchecked_rows >= CANCEL_CHECK_ROWS {
-            check_cancelled(0, cancel)?;
-            unchecked_rows = 0;
-        }
-        first_rows
-            .push(u32::try_from(row_indices[0]).context("re-aggregation input exceeds u32 rows")?);
-        accumulators.accumulate_group(batch, num_gb, &request.aggregates, row_indices)?;
-    }
+    let groups: Vec<Vec<usize>> = groups.into_values().collect();
+    let first_rows: Vec<u32> = groups
+        .iter()
+        .map(|rows| u32::try_from(rows[0]).context("re-aggregation input exceeds u32 rows"))
+        .collect::<Result<_>>()?;
 
     // Output group-by columns: the first row of each group, in the input type.
-    let first_rows = datafusion::arrow::array::UInt32Array::from(first_rows);
-    let mut all_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + num_metrics);
+    let first_rows = UInt32Array::from(first_rows);
+    let mut all_columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
     for array in &gb_arrays {
         all_columns
             .push(take(array.as_ref(), &first_rows, None).context("failed to take group keys")?);
     }
 
-    let (metric_columns, metric_fields) =
-        accumulators.into_columns_and_fields(batch, num_gb, num_metrics)?;
-    all_columns.extend(metric_columns);
-
-    let batch_schema = batch.schema();
-    let mut out_fields: Vec<Field> = Vec::with_capacity(num_gb + num_metrics);
-    for (i, array) in gb_arrays.iter().enumerate() {
-        let source = batch_schema.field(i);
-        out_fields.push(Field::new(
-            source.name(),
-            array.data_type().clone(),
-            source.is_nullable(),
-        ));
+    for (m_idx, agg) in request.aggregates.iter().enumerate() {
+        let column = batch.column(num_gb + m_idx);
+        all_columns.push(merge_column(column, agg.function, &groups, cancel)?);
     }
-    out_fields.extend(metric_fields);
 
-    let out_schema = Arc::new(Schema::new(out_fields));
-    RecordBatch::try_new(out_schema, all_columns)
+    RecordBatch::try_new(batch.schema(), all_columns)
         .context("failed to build reaggregate_grouped result")
 }
 
-/// Merge an entire metric column into a single scalar by applying the
-/// aggregate function across all values.
-fn merge_metric_column(col: &dyn Array, func: AggFunction) -> Result<ArrayRef> {
-    match col.data_type() {
-        DataType::Int64 => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .context("expected Int64Array for metric column")?;
-            Ok(Arc::new(Int64Array::from(vec![merge_values(
-                arr,
-                0..arr.len(),
-                func,
-            )])))
+/// Merge one metric column, giving one value for each group of row indices.
+fn merge_column(
+    column: &ArrayRef,
+    func: AggFunction,
+    groups: &[Vec<usize>],
+    cancel: &CancellationToken,
+) -> Result<ArrayRef> {
+    // Counted in rows, not groups: a group holds a row from every segment that
+    // has its key.
+    let mut unchecked_rows = 0;
+    let groups = groups.iter().map(|rows| {
+        unchecked_rows += rows.len();
+        if unchecked_rows >= CANCEL_CHECK_ROWS {
+            check_cancelled(0, cancel)?;
+            unchecked_rows = 0;
         }
-        DataType::Float64 => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .context("expected Float64Array for metric column")?;
-            Ok(Arc::new(Float64Array::from(vec![merge_values(
-                arr,
-                0..arr.len(),
-                func,
-            )])))
-        }
-        DataType::Binary if func == AggFunction::DistinctCountHll => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .context("expected BinaryArray for DistinctCountHll metric column")?;
-            let indices: Vec<usize> = (0..arr.len()).collect();
-            let merged = merge_hll_sketches(arr, &indices)?;
-            Ok(Arc::new(BinaryArray::from(vec![merged.as_slice()])))
-        }
-        other => bail!("unexpected metric type in re-aggregation: {other}"),
+        Ok::<_, anyhow::Error>(rows.as_slice())
+    });
+    if func == AggFunction::DistinctCountHll {
+        let sketches = column
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .context("expected BinaryArray for DistinctCountHll metric")?;
+        let merged = groups
+            .map(|rows| merge_hll_sketches(sketches, rows?))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Arc::new(BinaryArray::from_iter_values(merged)));
     }
+    let array: &dyn Array = column.as_ref();
+    downcast_primitive_array! {
+        array => merge_primitive(array, groups, func),
+        // MIN and MAX of the other types (strings among them): the row that
+        // sorts first or last.
+        data_type => {
+            anyhow::ensure!(
+                matches!(func, AggFunction::Min | AggFunction::Max),
+                "unexpected metric type in re-aggregation: {data_type}"
+            );
+            let converter = RowConverter::new(vec![SortField::new(data_type.clone())])
+                .context("unsupported metric type in re-aggregation")?;
+            let keys = converter
+                .convert_columns(std::slice::from_ref(column))
+                .context("failed to order metric values")?;
+            let chosen = groups
+                .map(|rows| {
+                    let values = rows?.iter().copied().filter(|&row| column.is_valid(row));
+                    let row = if func == AggFunction::Min {
+                        values.min_by_key(|&row| keys.row(row))
+                    } else {
+                        values.max_by_key(|&row| keys.row(row))
+                    };
+                    row.map(|row| {
+                        u32::try_from(row).context("re-aggregation input exceeds u32 rows")
+                    })
+                    .transpose()
+                })
+                .collect::<Result<UInt32Array>>()?;
+            take(column.as_ref(), &chosen, None).context("failed to take metric values")
+        }
+    }
+}
+
+/// [`merge_column`] of a column of numbers, dates or times.
+fn merge_primitive<'a, T: ArrowPrimitiveType>(
+    array: &PrimitiveArray<T>,
+    groups: impl Iterator<Item = Result<&'a [usize]>>,
+    func: AggFunction,
+) -> Result<ArrayRef> {
+    let merged = groups
+        .map(|rows| Ok(merge_values(array, rows?.iter().copied(), func)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(
+        merged
+            .into_iter()
+            .collect::<PrimitiveArray<T>>()
+            .with_data_type(array.data_type().clone()),
+    ))
 }
 
 /// Merge the selected values of a metric column. NULLs are skipped, and a SUM,

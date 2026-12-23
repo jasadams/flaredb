@@ -1,0 +1,9 @@
+---
+source: tests/integration/common/mod.rs
+description: SELECT SUM(CAST(c_i64 AS DOUBLE)) FROM t
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.c_i64)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.c_i64)]
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[c_i64], file_type=parquet
