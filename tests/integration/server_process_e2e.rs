@@ -840,7 +840,8 @@ async fn produce_ids(broker: &redpanda::Broker, topic: &str, partition: i32, ids
 
 async fn wait_for_keys(server: &Server, table: &str, expected: &[&str]) {
     let sql = format!("SELECT id FROM {table} ORDER BY id");
-    tokio::time::timeout(Duration::from_secs(90), async {
+    let mut last = None;
+    let matched = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let (status, body) = server.sql(&sql).await;
             if status == 200 {
@@ -859,16 +860,19 @@ async fn wait_for_keys(server: &Server, table: &str, expected: &[&str]) {
                     return;
                 }
             }
+            last = Some((status, body));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| {
+    .is_ok();
+    if !matched {
         panic!(
-            "'{table}' never showed keys {expected:?}\n{}",
+            "'{table}' never showed keys {expected:?}; last answer: {last:?}\n/health: {}\n{}",
+            server.health().await,
             server.log_text()
-        )
-    });
+        );
+    }
 }
 
 /// A table whose topic does not exist at start-up is created, reports that it
