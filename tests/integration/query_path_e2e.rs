@@ -4068,7 +4068,8 @@ async fn fla264_harness(
 type Fla264Shape = (Vec<(String, ArrowType)>, Vec<String>);
 
 fn fla264_shape(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Fla264Shape {
-    // As the HTTP API does, take the columns from the first batch.
+    // A result without rows has no batch, so its columns are compared over
+    // HTTP, which takes them from the plan.
     let columns = batches.first().map_or_else(Vec::new, |batch| {
         batch
             .schema()
@@ -4466,6 +4467,54 @@ async fn fla264_grouped_aggregates_on_an_upsert_table_succeed() {
             fla264_outcome(&h, &sql).await,
             fla264_outcome(&scan, &sql).await,
             "{sql}"
+        );
+    }
+}
+
+/// The index is read by column name, so a subquery that puts something else
+/// under a metric's or dimension's name must be answered by `DataFusion`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla264_a_subquery_that_computes_or_renames_a_column_is_not_served_by_the_index() {
+    let (indexed, _a) = fla264_harness(Fla264Index::All, &[]).await;
+    let (scan, _b) = fla264_harness(Fla264Index::None, &[]).await;
+    // Rows with distinct keys, so the upsert table holds what the plain one does.
+    let rows: &[Fla264Row] = &FLA264_FIRST[..3];
+    let source = tempfile::TempDir::new().unwrap();
+    let upsert = OptimizationTestHarness::builder()
+        .table("t", "")
+        .source_file(fla264_parquet(source.path(), rows))
+        .upsert(rust_olap::upsert::UpsertConfig {
+            mode: rust_olap::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["d".to_owned()],
+            comparison_column: None,
+            max_entries: None,
+        })
+        .build()
+        .await;
+    let plain_source = tempfile::TempDir::new().unwrap();
+    let plain = OptimizationTestHarness::builder()
+        .table("t", "")
+        .source_file(fla264_parquet(plain_source.path(), rows))
+        .build()
+        .await;
+
+    for sql in [
+        "SELECT name, SUM(c_i32) FROM (SELECT name, abs(c_i32) AS c_i32 FROM t) GROUP BY name",
+        "SELECT SUM(c_i32) FROM (SELECT d AS c_i32 FROM t)",
+        "SELECT SUM(c_i64), MIN(c_i64), MAX(c_i64) FROM (SELECT c_i64 * 2 AS c_i64 FROM t)",
+        "SELECT name, SUM(c_i32) FROM (SELECT CAST(d AS VARCHAR) AS name, c_i32 FROM t) \
+         GROUP BY name",
+    ] {
+        indexed.assert_bypasses_optimizer(sql).await;
+        assert_eq!(
+            fla264_outcome(&indexed, sql).await,
+            fla264_outcome(&scan, sql).await,
+            "{sql}"
+        );
+        assert_eq!(
+            fla264_outcome(&upsert, sql).await,
+            fla264_outcome(&plain, sql).await,
+            "upsert: {sql}"
         );
     }
 }

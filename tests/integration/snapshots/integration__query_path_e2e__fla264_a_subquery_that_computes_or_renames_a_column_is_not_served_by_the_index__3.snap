@@ -1,0 +1,9 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT SUM(c_i64), MIN(c_i64), MAX(c_i64) FROM (SELECT c_i64 * 2 AS c_i64 FROM t)"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(c_i64), min(c_i64), max(c_i64)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(c_i64), min(c_i64), max(c_i64)]
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[c_i64@5 * 2 as c_i64], file_type=parquet

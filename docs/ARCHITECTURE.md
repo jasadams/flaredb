@@ -90,7 +90,9 @@ replaces the `Aggregate` with a `SegmentQueryNode` carrying a string-typed
 `AggregationRequest` (`src/segment_query.rs`). An aggregate argument is a bare column, except
 that `SUM` also accepts the widening cast its own type coercion adds (`Int8` to `Int32` to
 `Int64`, `UInt8` to `UInt32` to `UInt64`, `Float32` to `Float64`); any other cast is left to
-DataFusion. The node keeps the replaced aggregate's schema. Without a star-tree config, tables get four
+DataFusion. A subquery between the aggregate and the scan may only pass columns through under
+their own names; one that computes or renames a column is also left to DataFusion. The node keeps
+the replaced aggregate's schema. Without a star-tree config, tables get four
 narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
 bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. Foreign Iceberg tables
 resolve a star-tree config from the Iceberg registry instead (section 8).

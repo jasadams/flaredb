@@ -1,0 +1,9 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT name, SUM(c_i32) FROM (SELECT name, abs(c_i32) AS c_i32 FROM t) GROUP BY name"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[name@0 as name], aggr=[sum(c_i32)]
+  RepartitionExec: partitioning=Hash([name@0], 4), input_partitions=2
+    AggregateExec: mode=Partial, gby=[name@0 as name], aggr=[sum(c_i32)]
+      DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[name, abs(c_i32@4) as c_i32], file_type=parquet

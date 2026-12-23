@@ -792,6 +792,11 @@ fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::Ta
 ///   - `Filter → TableScan`
 ///   - `Projection → TableScan` (filter pushed into scan)
 ///   - `Projection → Filter → TableScan`
+///
+/// The rewrite names the table's own columns, so a `Projection` is stepped
+/// through only if every column it outputs is the input column of that name.
+/// One that computes or renames a column (a subquery's `abs(x) AS x`) is left
+/// to `DataFusion`.
 fn extract_table_scan(plan: &LogicalPlan) -> Option<(&TableScan, ExtractedPredicates)> {
     extract_table_scan_inner(plan, false)
 }
@@ -814,8 +819,21 @@ fn extract_table_scan_inner(
             let (scan, _) = extract_table_scan_inner(filter.input.as_ref(), true)?;
             Some((scan, preds))
         }
-        LogicalPlan::Projection(proj) => extract_table_scan_inner(proj.input.as_ref(), have_filter),
+        LogicalPlan::Projection(proj) if proj.expr.iter().all(passes_column_through) => {
+            extract_table_scan_inner(proj.input.as_ref(), have_filter)
+        }
         _ => None,
+    }
+}
+
+/// Whether a projection expression outputs an input column under its own name.
+fn passes_column_through(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Alias(alias) => {
+            matches!(alias.expr.as_ref(), Expr::Column(column) if column.name == alias.name)
+        }
+        _ => false,
     }
 }
 
