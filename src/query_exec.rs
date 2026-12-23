@@ -403,6 +403,19 @@ impl UserDefinedLogicalNodeCore for SegmentQueryNode {
 
 type AdmittedScans = Vec<(Arc<dyn Segment>, Arc<SnapshotScanTable>)>;
 
+/// The result as a stream. A result without rows emits no batch, as
+/// `DataFusion`'s own aggregate does, so a caller sees the same thing whether
+/// or not an index answered.
+fn result_stream(batch: RecordBatch, schema: &SchemaRef) -> Result<SendableRecordBatchStream> {
+    let batches = if batch.num_rows() == 0 {
+        Vec::new()
+    } else {
+        vec![batch]
+    };
+    let stream = MemoryStream::try_new(batches, Arc::clone(schema), None)?;
+    Ok(Box::pin(stream))
+}
+
 /// Physical execution plan that calls `segment.query()` on each segment
 /// and re-aggregates the results into a single output batch.
 ///
@@ -650,8 +663,7 @@ impl SegmentQueryExec {
             } else {
                 RecordBatch::new_empty(Arc::clone(&self.schema))
             };
-            let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
-            return Ok(Box::pin(stream));
+            return result_stream(empty, &self.schema);
         }
 
         // The blocking and rayon work below outlives an aborted query task, so it
@@ -929,8 +941,7 @@ impl SegmentQueryExec {
             })?;
         }
 
-        let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
-        Ok(Box::pin(stream))
+        result_stream(final_batch, &self.schema)
     }
 
     async fn prune_segments(
@@ -2648,11 +2659,9 @@ mod tests {
             .await
             .expect("collect should succeed");
 
-        assert_eq!(batches.len(), 1, "should produce one output batch");
-        assert_eq!(
-            batches[0].num_rows(),
-            0,
-            "empty segments should produce zero rows"
+        assert!(
+            batches.is_empty(),
+            "a grouped query over no rows emits no batch, as DataFusion's aggregate does"
         );
     }
 

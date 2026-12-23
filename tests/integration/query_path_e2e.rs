@@ -4068,14 +4068,15 @@ async fn fla264_harness(
 type Fla264Shape = (Vec<(String, ArrowType)>, Vec<String>);
 
 fn fla264_shape(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Fla264Shape {
-    let columns = batches
-        .first()
-        .expect("a result with a schema")
-        .schema()
-        .fields()
-        .iter()
-        .map(|field| (field.name().clone(), field.data_type().clone()))
-        .collect();
+    // As the HTTP API does, take the columns from the first batch.
+    let columns = batches.first().map_or_else(Vec::new, |batch| {
+        batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), field.data_type().clone()))
+            .collect()
+    });
     (columns, sorted_rows_and_types(batches).1)
 }
 
@@ -4092,19 +4093,47 @@ fn fla264_all_aggregates() -> String {
 
 fn fla264_queries() -> Vec<String> {
     let all = fla264_all_aggregates();
-    vec![
+    let mut queries = vec![
         format!("SELECT name, {all} FROM t GROUP BY name"),
         format!("SELECT {all} FROM t"),
         format!("SELECT {all} FROM t WHERE name = 'c'"),
         "SELECT name, DISTINCTCOUNTHLL(c_i32) FROM t GROUP BY name".to_owned(),
         "SELECT DISTINCTCOUNTHLL(c_i32) FROM t".to_owned(),
+    ];
+    // No matching rows, though each value occurs: only reading the segments
+    // can tell.
+    queries.extend(fla264_filtered("name = 'b' AND d = 0"));
+    queries
+}
+
+/// Grouped and ungrouped, every aggregate and the distinct count, over `filter`.
+fn fla264_filtered(filter: &str) -> [String; 4] {
+    let all = fla264_all_aggregates();
+    [
+        format!("SELECT name, {all} FROM t WHERE {filter} GROUP BY name"),
+        format!("SELECT {all} FROM t WHERE {filter}"),
+        format!("SELECT name, DISTINCTCOUNTHLL(c_i32) FROM t WHERE {filter} GROUP BY name"),
+        format!("SELECT DISTINCTCOUNTHLL(c_i32) FROM t WHERE {filter}"),
     ]
+}
+
+/// A value no row has prunes every segment before one is read, so there is no
+/// index or scan to assert, only the answer.
+async fn fla264_assert_pruned_answers(h: &OptimizationTestHarness, scan: &OptimizationTestHarness) {
+    for sql in fla264_filtered("name = 'missing'") {
+        assert_eq!(
+            fla264_outcome(h, &sql).await,
+            fla264_outcome(scan, &sql).await,
+            "{sql}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla264_every_metric_type_uses_the_index_with_the_scan_names_and_types() {
     let (indexed, _a) = fla264_harness(Fla264Index::All, &[]).await;
     let (scan, _b) = fla264_harness(Fla264Index::None, &[]).await;
+    fla264_assert_pruned_answers(&indexed, &scan).await;
     for sql in fla264_queries() {
         indexed.assert_uses_index(&sql).await;
         assert_eq!(
@@ -4120,6 +4149,7 @@ async fn fla264_a_partly_indexed_table_has_the_scan_names_and_types() {
     for hot in [&[][..], FLA264_HOT] {
         let (partial, _a) = fla264_harness(Fla264Index::FirstOnly, hot).await;
         let (scan, _b) = fla264_harness(Fla264Index::None, hot).await;
+        fla264_assert_pruned_answers(&partial, &scan).await;
         for sql in fla264_queries() {
             partial.assert_partial_index(&sql).await;
             assert_eq!(
@@ -4135,6 +4165,7 @@ async fn fla264_a_partly_indexed_table_has_the_scan_names_and_types() {
 async fn fla264_in_memory_rows_merge_with_indexed_segments() {
     let (indexed, _a) = fla264_harness(Fla264Index::All, FLA264_HOT).await;
     let (scan, _b) = fla264_harness(Fla264Index::None, FLA264_HOT).await;
+    fla264_assert_pruned_answers(&indexed, &scan).await;
     for sql in fla264_queries() {
         indexed.assert_partial_index(&sql).await;
         assert_eq!(
@@ -4230,6 +4261,13 @@ async fn fla264_http_returns_the_same_columns_with_and_without_the_index() {
         assert_eq!(post(&indexed, &sql).await, expected, "{sql}");
         assert_eq!(post(&partial, &sql).await, expected, "{sql}");
     }
+    // No matching rows: the columns are still named.
+    let sql = format!("SELECT name, {all} FROM t WHERE name = 'b' AND d = 0 GROUP BY name");
+    let expected = post(&scan, &sql).await;
+    assert_eq!(expected["rows"], serde_json::json!([]), "{sql}");
+    assert_eq!(expected["data_schema"]["column_names"][0], "name", "{sql}");
+    assert_eq!(post(&indexed, &sql).await, expected, "{sql}");
+    assert_eq!(post(&partial, &sql).await, expected, "{sql}");
 }
 
 /// A segment holding `UInt64` values past `i64::MAX` cannot be indexed, and

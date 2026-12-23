@@ -1,7 +1,7 @@
 ---
 source: tests/integration/common/mod.rs
-description: "SELECT name, DISTINCTCOUNTHLL(c_i32) FROM t GROUP BY name"
+description: "SELECT DISTINCTCOUNTHLL(c_i32) FROM t WHERE name = 'b' AND d = 0"
 expression: text
 ---
 CooperativeExec
-  SegmentQueryExec: segments=3, group_by=[name], aggregates=1
+  SegmentQueryExec: segments=2, group_by=[], aggregates=1
