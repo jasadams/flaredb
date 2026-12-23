@@ -172,7 +172,7 @@ the difference being freed pages the allocator keeps. A 1,000,000-row `.load` ad
 process memory. Not counted
 are the rows themselves where a build has to read them first: a background rebuild loads the
 segment, and a foreign `CREATE STARTREE INDEX` loads the whole table before its build starts.
-The dictionaries are charged once built, the rest before it is allocated. A foreign build the pool
+The dictionaries are charged once built; the rest before it is allocated where its size is known, otherwise as it grows. A foreign build the pool
 cannot cover is refused, but the statement has already returned: it builds in the background, so
 the refusal is an error in the server log, queries keep scanning, and running the statement again
 retries.
