@@ -1512,7 +1512,7 @@ async fn a_key_committed_on_two_partitions_has_one_winner_in_commit_order() {
         )
         .await;
     warehouse
-        .commit_from_topic("events", "history", 0, 26, &[20])
+        .commit_from_topic("events", "history", 0, 25, &[20])
         .await;
     warehouse
         .commit_from_topic("events", "history", 1, 7, &[20])
@@ -1526,7 +1526,7 @@ async fn a_key_committed_on_two_partitions_has_one_winner_in_commit_order() {
         ["20"],
         "the provider exposes exactly one physical winner per key"
     );
-    // Resume points are 27 and 8: a record produced now is the next one read.
+    // Resume points are 26 and 8: a record produced now is the next one read.
     produce_ids(&broker, "history", 1, &[300]).await;
     wait_for_keys(&server, "events", &["20", "300"]).await;
     server.stop();
