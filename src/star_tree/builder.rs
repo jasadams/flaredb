@@ -126,8 +126,8 @@ impl FileMetricReader {
         }
     }
 
-    /// Read an i64 value at the given column and doc ID.
-    pub fn read_i64(&self, col: usize, doc_id: usize) -> Result<i64> {
+    /// Read an i64 value at the given column and doc ID, `None` if NULL.
+    pub fn read_i64(&self, col: usize, doc_id: usize) -> Result<Option<i64>> {
         let chunk_data = self.ensure_chunk(col, doc_id)?;
         let meta = &self.columns[col];
         if meta.tag != METRIC_TAG_INT64 {
@@ -136,22 +136,11 @@ impl FileMetricReader {
                 meta.tag
             );
         }
-        let offset_in_chunk = (doc_id % DOCS_PER_CHUNK) * 8;
-        if offset_in_chunk + 8 > chunk_data.len() {
-            bail!(
-                "Int64 read out of bounds: doc {doc_id}, chunk offset {offset_in_chunk}, \
-                 chunk len {}",
-                chunk_data.len()
-            );
-        }
-        let bytes: [u8; 8] = chunk_data[offset_in_chunk..offset_in_chunk + 8]
-            .try_into()
-            .context("Int64 slice should be 8 bytes")?;
-        Ok(i64::from_le_bytes(bytes))
+        Self::read_i64_from_chunk(&chunk_data, doc_id % DOCS_PER_CHUNK)
     }
 
-    /// Read an f64 value at the given column and doc ID.
-    pub fn read_f64(&self, col: usize, doc_id: usize) -> Result<f64> {
+    /// Read an f64 value at the given column and doc ID, `None` if NULL.
+    pub fn read_f64(&self, col: usize, doc_id: usize) -> Result<Option<f64>> {
         let chunk_data = self.ensure_chunk(col, doc_id)?;
         let meta = &self.columns[col];
         if meta.tag != METRIC_TAG_FLOAT64 {
@@ -160,18 +149,7 @@ impl FileMetricReader {
                 meta.tag
             );
         }
-        let offset_in_chunk = (doc_id % DOCS_PER_CHUNK) * 8;
-        if offset_in_chunk + 8 > chunk_data.len() {
-            bail!(
-                "Float64 read out of bounds: doc {doc_id}, chunk offset {offset_in_chunk}, \
-                 chunk len {}",
-                chunk_data.len()
-            );
-        }
-        let bytes: [u8; 8] = chunk_data[offset_in_chunk..offset_in_chunk + 8]
-            .try_into()
-            .context("Float64 slice should be 8 bytes")?;
-        Ok(f64::from_le_bytes(bytes))
+        Self::read_f64_from_chunk(&chunk_data, doc_id % DOCS_PER_CHUNK)
     }
 
     /// Read a binary value at the given column and doc ID.
@@ -292,38 +270,51 @@ impl FileMetricReader {
         self.ensure_chunk_by_idx(col, chunk_idx)
     }
 
-    /// Read an i64 value directly from a decompressed chunk buffer.
-    /// `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
-    pub fn read_i64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<i64> {
-        let offset = doc_in_chunk * 8;
-        if offset + 8 > chunk.len() {
-            bail!(
-                "Int64 read out of bounds: doc_in_chunk {doc_in_chunk}, \
-                 chunk len {}",
-                chunk.len()
-            );
-        }
-        let bytes: [u8; 8] = chunk[offset..offset + 8]
-            .try_into()
-            .context("Int64 slice should be 8 bytes")?;
-        Ok(i64::from_le_bytes(bytes))
+    /// Read an i64 value directly from a decompressed chunk buffer, `None`
+    /// if NULL. `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
+    pub fn read_i64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<Option<i64>> {
+        Ok(Self::read_number_from_chunk(chunk, doc_in_chunk)?.map(i64::from_le_bytes))
     }
 
-    /// Read an f64 value directly from a decompressed chunk buffer.
-    /// `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
-    pub fn read_f64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<f64> {
-        let offset = doc_in_chunk * 8;
-        if offset + 8 > chunk.len() {
-            bail!(
-                "Float64 read out of bounds: doc_in_chunk {doc_in_chunk}, \
-                 chunk len {}",
-                chunk.len()
-            );
+    /// Read an f64 value directly from a decompressed chunk buffer, `None`
+    /// if NULL. `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
+    pub fn read_f64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<Option<f64>> {
+        Ok(Self::read_number_from_chunk(chunk, doc_in_chunk)?.map(f64::from_le_bytes))
+    }
+
+    /// The eight bytes of a value in a numeric chunk, or `None` if the chunk's
+    /// validity bitmap says it is NULL.
+    ///
+    /// Numeric chunk layout:
+    /// ```text
+    /// [u32 num_docs_in_chunk]
+    /// [8 bytes] x num_docs_in_chunk
+    /// [validity bitmap, only if a value is NULL]
+    /// ```
+    fn read_number_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<Option<[u8; 8]>> {
+        let (header, body) = chunk
+            .split_first_chunk::<4>()
+            .context("numeric chunk too short for header")?;
+        let num_docs = u32::from_le_bytes(*header) as usize;
+        if doc_in_chunk >= num_docs {
+            bail!("doc_in_chunk {doc_in_chunk} >= num_docs_in_chunk {num_docs}");
         }
-        let bytes: [u8; 8] = chunk[offset..offset + 8]
-            .try_into()
-            .context("Float64 slice should be 8 bytes")?;
-        Ok(f64::from_le_bytes(bytes))
+        let (values, validity) = body
+            .split_at_checked(num_docs * 8)
+            .context("numeric chunk truncated")?;
+        if !validity.is_empty() {
+            let byte = validity
+                .get(doc_in_chunk / 8)
+                .context("numeric chunk validity bitmap truncated")?;
+            if byte & (1 << (doc_in_chunk % 8)) == 0 {
+                return Ok(None);
+            }
+        }
+        values[doc_in_chunk * 8..]
+            .first_chunk::<8>()
+            .copied()
+            .map(Some)
+            .context("numeric chunk truncated")
     }
 
     /// Read a binary value directly from a decompressed chunk buffer using
@@ -1023,6 +1014,7 @@ mod tests {
             .metric_store
             .read_i64(col_offset, row)
             .expect("should read i64 metric")
+            .expect("metric is not NULL")
     }
 
     // ─── Acceptance test: cities with country/city dimensions ─────────
@@ -1378,7 +1370,8 @@ mod tests {
         let rev_sum = index
             .metric_store
             .read_f64(0, agg_row)
-            .expect("read revenue_SUM");
+            .expect("read revenue_SUM")
+            .expect("metric is not NULL");
         assert!(
             (rev_sum - 600.0).abs() < f64::EPSILON,
             "root revenue_SUM should be 600.0, got {rev_sum}"
@@ -1388,7 +1381,8 @@ mod tests {
         let rev_min = index
             .metric_store
             .read_f64(1, agg_row)
-            .expect("read revenue_MIN");
+            .expect("read revenue_MIN")
+            .expect("metric is not NULL");
         assert!(
             (rev_min - 100.0).abs() < f64::EPSILON,
             "root revenue_MIN should be 100.0, got {rev_min}"
@@ -1398,7 +1392,8 @@ mod tests {
         let rev_max = index
             .metric_store
             .read_f64(2, agg_row)
-            .expect("read revenue_MAX");
+            .expect("read revenue_MAX")
+            .expect("metric is not NULL");
         assert!(
             (rev_max - 300.0).abs() < f64::EPSILON,
             "root revenue_MAX should be 300.0, got {rev_max}"
@@ -1409,7 +1404,8 @@ mod tests {
         let rev_count = index
             .metric_store
             .read_i64(3, agg_row)
-            .expect("read revenue_COUNT");
+            .expect("read revenue_COUNT")
+            .expect("metric is not NULL");
         assert_eq!(
             rev_count, 3,
             "root revenue_COUNT should be 3, got {rev_count}"
@@ -1419,7 +1415,8 @@ mod tests {
         let star_count = index
             .metric_store
             .read_i64(4, agg_row)
-            .expect("read *_COUNT");
+            .expect("read *_COUNT")
+            .expect("metric is not NULL");
         assert_eq!(star_count, 3, "root *_COUNT should be 3, got {star_count}");
     }
 
@@ -1551,7 +1548,11 @@ mod tests {
             .map(|r| {
                 (
                     index.dim_columns[1].value(r),
-                    index.metric_store.read_i64(0, r).expect("read pop"),
+                    index
+                        .metric_store
+                        .read_i64(0, r)
+                        .expect("read pop")
+                        .expect("pop is not NULL"),
                 )
             })
             .collect();

@@ -137,6 +137,18 @@ going through byte-bounded LRU caches in `src/index_cache.rs`. `IndexFilter`
 (`src/index_catalog.rs`, `ManifestIndexCatalog`) answers "which artifact serves this data
 file and index kind"; today it is rebuilt per plan from the catalog and is the seam for the
 Iceberg-bound target in [`plans/2026-06-20-pinot-on-iceberg-target-architecture.md`](plans/2026-06-20-pinot-on-iceberg-target-architecture.md).
+`SUM`, `MIN` and `MAX` of no non-NULL value are NULL: each value carries whether it has seen one,
+through the build, the index file (a validity bitmap in a numeric chunk that has a NULL), the
+querier and the merge across segments, which all combine values with one function
+(`src/star_tree/fold.rs`). That function orders floats by IEEE 754 total order (NaN above
+infinity, -0.0 below 0.0), as a scan without `GROUP BY` does. A grouped scan in DataFusion 55.1
+does not: its grouped float `MIN`/`MAX` depends on row order when a group holds NaN or both zeros
+([apache/datafusion#24432](https://github.com/apache/datafusion/issues/24432)), so until the
+upgrade to DataFusion 56, which fixes it
+([apache/datafusion#24433](https://github.com/apache/datafusion/pull/24433)), a grouped scan of
+such a column, including an unindexed segment merged with indexed ones, can differ from the
+star-tree.
+
 Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`). A sketch has one serialized
 form, used by the index and by `DISTINCTCOUNTHLL`'s partial state: the non-zero registers
 (index and value) or all registers, whichever is smaller, as StarRocks' `HyperLogLog` does.

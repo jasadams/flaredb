@@ -16,6 +16,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 
 use super::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use super::dictionary::{DimensionDictionary, encode_dimension_ids};
+use super::fold::fold;
 use super::records::{MetricKind, MetricValue, RecordLayout};
 use crate::hll::{self, HyperLogLog};
 
@@ -88,12 +89,12 @@ struct ResolvedMetric {
 enum MetricAccumulator {
     /// SUM/MIN/MAX on integer-typed source columns, outputting `Int64`.
     Int64 {
-        value: i64,
+        value: Option<i64>,
         function: AggregationFunction,
     },
     /// SUM/MIN/MAX on float-typed source columns, outputting `Float64`.
     Float64 {
-        value: f64,
+        value: Option<f64>,
         function: AggregationFunction,
     },
     /// COUNT — always `Int64`, counts rows.
@@ -111,25 +112,11 @@ impl MetricAccumulator {
             },
             _ => match output_type {
                 DataType::Float64 => Self::Float64 {
-                    value: match function {
-                        AggregationFunction::Sum => 0.0,
-                        AggregationFunction::Min => f64::INFINITY,
-                        AggregationFunction::Max => f64::NEG_INFINITY,
-                        AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
-                            unreachable!()
-                        }
-                    },
+                    value: None,
                     function,
                 },
                 _ => Self::Int64 {
-                    value: match function {
-                        AggregationFunction::Sum => 0,
-                        AggregationFunction::Min => i64::MAX,
-                        AggregationFunction::Max => i64::MIN,
-                        AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
-                            unreachable!()
-                        }
-                    },
+                    value: None,
                     function,
                 },
             },
@@ -162,46 +149,14 @@ impl MetricAccumulator {
                 if arr.is_null(row_idx) {
                     return Ok(());
                 }
-                let raw = extract_i64(arr, row_idx)?;
-                match function {
-                    AggregationFunction::Sum => *value += raw,
-                    AggregationFunction::Min => {
-                        if raw < *value {
-                            *value = raw;
-                        }
-                    }
-                    AggregationFunction::Max => {
-                        if raw > *value {
-                            *value = raw;
-                        }
-                    }
-                    AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
-                        unreachable!()
-                    }
-                }
+                fold(value, Some(extract_i64(arr, row_idx)?), *function);
             }
             Self::Float64 { value, function } => {
                 let arr = source_array.expect("non-COUNT metric must have a source array");
                 if arr.is_null(row_idx) {
                     return Ok(());
                 }
-                let raw = extract_f64(arr, row_idx);
-                match function {
-                    AggregationFunction::Sum => *value += raw,
-                    AggregationFunction::Min => {
-                        if raw < *value {
-                            *value = raw;
-                        }
-                    }
-                    AggregationFunction::Max => {
-                        if raw > *value {
-                            *value = raw;
-                        }
-                    }
-                    AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
-                        unreachable!()
-                    }
-                }
+                fold(value, Some(extract_f64(arr, row_idx)), *function);
             }
         }
         Ok(())
@@ -442,8 +397,11 @@ impl<'a> SortedSegment<'a> {
                     )?;
                 }
                 match accumulator {
-                    MetricAccumulator::Int64 { value, .. } | MetricAccumulator::Count { value } => {
+                    MetricAccumulator::Int64 { value, .. } => {
                         RecordLayout::encode_metric(&mut record, MetricValue::Int(value))?;
+                    }
+                    MetricAccumulator::Count { value } => {
+                        RecordLayout::encode_metric(&mut record, MetricValue::Int(Some(value)))?;
                     }
                     MetricAccumulator::Float64 { value, .. } => {
                         RecordLayout::encode_metric(&mut record, MetricValue::Float(value))?;
@@ -534,8 +492,8 @@ pub fn sort_and_aggregate(
     };
 
     let mut dims: Vec<Vec<i32>> = vec![Vec::new(); layout.dimensions];
-    let mut ints: Vec<Vec<i64>> = vec![Vec::new(); layout.metrics.len()];
-    let mut floats: Vec<Vec<f64>> = vec![Vec::new(); layout.metrics.len()];
+    let mut ints: Vec<Vec<Option<i64>>> = vec![Vec::new(); layout.metrics.len()];
+    let mut floats: Vec<Vec<Option<f64>>> = vec![Vec::new(); layout.metrics.len()];
     let mut sketches: Vec<Vec<Vec<u8>>> = vec![Vec::new(); layout.metrics.len()];
     segment.for_each_record(&layout, |record| {
         for (d, column) in dims.iter_mut().enumerate() {
@@ -561,7 +519,7 @@ pub fn sort_and_aggregate(
         fields.push(Field::new(
             &metric.output_name,
             metric.output_type.clone(),
-            false,
+            true,
         ));
         columns.push(match metric.output_type {
             DataType::Float64 => Arc::new(Float64Array::from(floats[index].clone())),

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt as _;
@@ -34,8 +33,12 @@ const MAGIC: u64 = 0x5354_4152_5452_4545;
 /// - Metric specs. COUNT(column) states exclude NULLs.
 /// - Tree section: 28-byte fixed-size node array (structure only, no data).
 /// - Dimension columns: bit-packed dictionary IDs at minimum width.
-/// - Metric columns: per-column chunked LZ4-compressed forward indexes.
-///   Distinct-count values are `HyperLogLog` sketches in their compact
+/// - Metric columns: per-column chunked LZ4-compressed forward indexes. A
+///   chunk starts with its document count (u32). A numeric chunk then holds
+///   eight bytes per document and, only if one of them is NULL, a validity
+///   bitmap (one bit per document, least significant first, 0 = NULL). A
+///   number is NULL when no row it was taken of had a value; its bytes are
+///   zero. Distinct-count values are `HyperLogLog` sketches in their compact
 ///   serialized form (see [`crate::hll`]).
 ///
 /// A file of another version is rejected with an error naming both, and is
@@ -282,43 +285,72 @@ struct MetricWriter {
     part_len: u32,
     /// Sketch chunks only: where each value of the chunk starts.
     offsets: Vec<u32>,
+    /// Numeric chunks only: which values of the chunk are not NULL.
+    validity: Vec<u8>,
+    documents: usize,
+    nulls: usize,
     values: Vec<u8>,
 }
 
 impl MetricWriter {
     fn push(&mut self, value: MetricValue<'_>) -> Result<()> {
         match value {
-            MetricValue::Int(value) => self.values.extend_from_slice(&value.to_le_bytes()),
-            MetricValue::Float(value) => self.values.extend_from_slice(&value.to_le_bytes()),
+            MetricValue::Int(value) => {
+                self.push_validity(value.is_some());
+                self.values
+                    .extend_from_slice(&value.unwrap_or(0).to_le_bytes());
+            }
+            MetricValue::Float(value) => {
+                self.push_validity(value.is_some());
+                self.values
+                    .extend_from_slice(&value.unwrap_or(0.0).to_le_bytes());
+            }
             MetricValue::Sketch(_) => {
                 self.offsets.push(u32::try_from(self.values.len())?);
                 RecordLayout::encode_metric(&mut self.values, value)?;
             }
         }
+        self.documents += 1;
         Ok(())
+    }
+
+    fn push_validity(&mut self, valid: bool) {
+        if self.documents.is_multiple_of(8) {
+            self.validity.push(0);
+        }
+        if let Some(byte) = self.validity.last_mut() {
+            *byte |= u8::from(valid) << (self.documents % 8);
+        }
+        self.nulls += usize::from(!valid);
     }
 
     /// Compress and write the values gathered since the last chunk.
     ///
-    /// A numeric chunk is its values. A binary chunk has a per-document offset
-    /// table for O(1) access:
+    /// A numeric chunk is:
+    /// ```text
+    /// [u32 num_docs_in_chunk]
+    /// [8 bytes] x num_docs_in_chunk
+    /// [validity bitmap, only if a value is NULL]
+    /// ```
+    /// A binary chunk has a per-document offset table for O(1) access:
     /// ```text
     /// [u32 num_docs_in_chunk]
     /// [u32 offset_0] [u32 offset_1] ... [u32 offset_{n-1}]
     /// [values area: len-prefixed binary values]
     /// ```
     fn finish_chunk(&mut self) -> Result<()> {
-        let raw = if self.kind == MetricKind::Sketch {
-            let mut raw = Vec::with_capacity(4 + self.offsets.len() * 4 + self.values.len());
-            raw.extend_from_slice(&u32::try_from(self.offsets.len())?.to_le_bytes());
-            for offset in &self.offsets {
-                raw.extend_from_slice(&offset.to_le_bytes());
-            }
-            raw.extend_from_slice(&self.values);
-            Cow::Owned(raw)
-        } else {
-            Cow::Borrowed(self.values.as_slice())
-        };
+        let documents = u32::try_from(self.documents)?;
+        let mut raw = Vec::with_capacity(
+            4 + self.offsets.len() * 4 + self.values.len() + self.validity.len(),
+        );
+        raw.extend_from_slice(&documents.to_le_bytes());
+        for offset in &self.offsets {
+            raw.extend_from_slice(&offset.to_le_bytes());
+        }
+        raw.extend_from_slice(&self.values);
+        if self.nulls > 0 {
+            raw.extend_from_slice(&self.validity);
+        }
         let compressed = lz4_flex::compress(&raw);
         let entry = ChunkEntry {
             compressed_offset: self.part_len,
@@ -334,7 +366,10 @@ impl MetricWriter {
             .context("failed to write compressed metric chunk")?;
         self.directory.push(entry);
         self.offsets.clear();
+        self.validity.clear();
         self.values.clear();
+        self.documents = 0;
+        self.nulls = 0;
         Ok(())
     }
 
@@ -342,6 +377,7 @@ impl MetricWriter {
         self.part.capacity()
             + self.directory.capacity() * std::mem::size_of::<ChunkEntry>()
             + self.offsets.capacity() * std::mem::size_of::<u32>()
+            + self.validity.capacity()
             // The buffer, the chunk assembled from it and its compressed form.
             + 3 * self.values.capacity()
     }
@@ -402,6 +438,9 @@ pub(super) fn write_index(
             directory: Vec::new(),
             part_len: 0,
             offsets: Vec::new(),
+            validity: Vec::new(),
+            documents: 0,
+            nulls: 0,
             values: Vec::new(),
         });
     }
@@ -923,8 +962,14 @@ mod tests {
 
         // The root aggregates all three rows.
         let root = usize::try_from(restored.nodes[0].aggregated_doc_id).expect("root doc");
-        let float = |m| restored.metric_store.read_f64(m, root).expect("read f64");
-        let int = |m| restored.metric_store.read_i64(m, root).expect("read i64");
+        let float = |m| {
+            let value = restored.metric_store.read_f64(m, root).expect("read f64");
+            value.expect("not NULL")
+        };
+        let int = |m| {
+            let value = restored.metric_store.read_i64(m, root).expect("read i64");
+            value.expect("not NULL")
+        };
         assert!((float(0) - 600.0).abs() < f64::EPSILON, "SUM");
         assert!((float(1) - 100.0).abs() < f64::EPSILON, "MIN");
         assert!((float(2) - 300.0).abs() < f64::EPSILON, "MAX");
@@ -1006,7 +1051,8 @@ mod tests {
         let root_pop = restored
             .metric_store
             .read_i64(0, root.aggregated_doc_id as usize)
-            .expect("read root population");
+            .expect("read root population")
+            .expect("population is not NULL");
         assert_eq!(
             root_pop, 31_200_000,
             "root aggregated population should be 31,200,000 after round-trip, got {root_pop}"

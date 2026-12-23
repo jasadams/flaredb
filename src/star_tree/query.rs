@@ -12,6 +12,7 @@ use super::builder::{
 };
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
+use super::fold::fold;
 use super::format::metric_column_name_for_spec;
 use crate::hll::{self, HyperLogLog};
 
@@ -962,18 +963,18 @@ impl<'a> StarTreeQuerier<'a> {
 
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
             let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
-            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
+            fields.push(metric_field(field_name, rm));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
-                    let values: Vec<i64> = sorted_groups
+                    let values: Vec<Option<i64>> = sorted_groups
                         .iter()
                         .map(|acc| acc.i64_values[m_idx])
                         .collect();
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
-                    let values: Vec<f64> = sorted_groups
+                    let values: Vec<Option<f64>> = sorted_groups
                         .iter()
                         .map(|acc| acc.f64_values[m_idx])
                         .collect();
@@ -1028,31 +1029,29 @@ impl<'a> StarTreeQuerier<'a> {
 
         for rm in resolved_metrics {
             let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
-            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
+            fields.push(metric_field(field_name, rm));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
-                    let values: Vec<i64> = rows
+                    let values: Vec<Option<i64>> = rows
                         .iter()
                         .map(|&(row_id, _)| {
                             self.index
                                 .metric_store
                                 .read_i64(rm.metric_col_idx, row_id as usize)
-                                .expect("read i64 metric")
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
-                    let values: Vec<f64> = rows
+                    let values: Vec<Option<f64>> = rows
                         .iter()
                         .map(|&(row_id, _)| {
                             self.index
                                 .metric_store
                                 .read_f64(rm.metric_col_idx, row_id as usize)
-                                .expect("read f64 metric")
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     Arc::new(Float64Array::from(values))
                 }
                 DataType::Binary => {
@@ -1088,6 +1087,15 @@ impl<'a> StarTreeQuerier<'a> {
     ) -> Result<RecordBatch> {
         self.build_output_from_rows(rows, resolved_group_by, resolved_metrics)
     }
+}
+
+/// The output field of a metric. SUM, MIN and MAX of no values are NULL.
+fn metric_field(name: String, metric: &ResolvedMetric) -> Field {
+    let nullable = matches!(
+        metric.function,
+        AggregationFunction::Sum | AggregationFunction::Min | AggregationFunction::Max
+    );
+    Field::new(name, metric.data_type.clone(), nullable)
 }
 
 // ─── Key packing ────────────────────────────────────────────────────────
@@ -1141,20 +1149,18 @@ fn pack_key_inline(
 
 struct GroupAccumulator {
     dim_key: Vec<i32>,
-    i64_values: Vec<i64>,
-    f64_values: Vec<f64>,
+    i64_values: Vec<Option<i64>>,
+    f64_values: Vec<Option<f64>>,
     hll_values: Vec<Option<HyperLogLog>>,
-    initialized: bool,
 }
 
 impl GroupAccumulator {
     fn new(dim_key: Vec<i32>, num_metrics: usize) -> Self {
         Self {
             dim_key,
-            i64_values: vec![0; num_metrics],
-            f64_values: vec![0.0; num_metrics],
+            i64_values: vec![None; num_metrics],
+            f64_values: vec![None; num_metrics],
             hll_values: vec![None; num_metrics],
-            initialized: false,
         }
     }
 
@@ -1172,11 +1178,11 @@ impl GroupAccumulator {
             match metric_tags[i] {
                 METRIC_TAG_INT64 => {
                     let v = FileMetricReader::read_i64_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_i64(i, v, rm.function);
+                    fold(&mut self.i64_values[i], v, rm.function);
                 }
                 METRIC_TAG_FLOAT64 => {
                     let v = FileMetricReader::read_f64_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_f64(i, v, rm.function);
+                    fold(&mut self.f64_values[i], v, rm.function);
                 }
                 METRIC_TAG_BINARY => {
                     let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
@@ -1185,48 +1191,7 @@ impl GroupAccumulator {
                 _ => {}
             }
         }
-        self.initialized = true;
         Ok(())
-    }
-
-    /// Accumulate an i64 value for metric slot `i`.
-    fn accumulate_i64(&mut self, i: usize, v: i64, function: AggregationFunction) {
-        if self.initialized {
-            match function {
-                AggregationFunction::Sum | AggregationFunction::Count => {
-                    self.i64_values[i] += v;
-                }
-                AggregationFunction::Min => {
-                    self.i64_values[i] = self.i64_values[i].min(v);
-                }
-                AggregationFunction::Max => {
-                    self.i64_values[i] = self.i64_values[i].max(v);
-                }
-                AggregationFunction::DistinctCountHll => {}
-            }
-        } else {
-            self.i64_values[i] = v;
-        }
-    }
-
-    /// Accumulate an f64 value for metric slot `i`.
-    fn accumulate_f64(&mut self, i: usize, v: f64, function: AggregationFunction) {
-        if self.initialized {
-            match function {
-                AggregationFunction::Sum | AggregationFunction::Count => {
-                    self.f64_values[i] += v;
-                }
-                AggregationFunction::Min => {
-                    self.f64_values[i] = self.f64_values[i].min(v);
-                }
-                AggregationFunction::Max => {
-                    self.f64_values[i] = self.f64_values[i].max(v);
-                }
-                AggregationFunction::DistinctCountHll => {}
-            }
-        } else {
-            self.f64_values[i] = v;
-        }
     }
 
     /// Accumulate a binary (HLL sketch) value for metric slot `i`.

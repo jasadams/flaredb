@@ -3653,3 +3653,181 @@ async fn upsert_validity_bitmap_applies_to_in_and_or_scans() {
         assert_eq!(rows, vec![expected.to_owned()], "{sql}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// SUM, MIN and MAX of no values, of NaN and of signed zeros
+// ---------------------------------------------------------------------------
+
+/// `v` (Int64) and `f` (Float64) with SUM, MIN and MAX, split on `k` then `j`,
+/// one record per leaf so grouping on `j` is answered by star nodes.
+fn extremes_config() -> StarTreeConfig {
+    let metric = |column: &str, functions: Vec<AggregationFunction>| MetricAggregation {
+        column: column.to_owned(),
+        functions,
+    };
+    let sum_min_max = vec![
+        AggregationFunction::Sum,
+        AggregationFunction::Min,
+        AggregationFunction::Max,
+    ];
+    let mut v_functions = sum_min_max.clone();
+    v_functions.extend([
+        AggregationFunction::Count,
+        AggregationFunction::DistinctCountHll,
+    ]);
+    StarTreeConfig {
+        dimensions_split_order: vec!["k".to_owned(), "j".to_owned()],
+        metric_aggregations: vec![metric("v", v_functions), metric("f", sum_min_max)],
+        max_leaf_records: 1,
+    }
+}
+
+/// The same table twice, with the star-tree and without it.
+async fn with_and_without_index(
+    segments: &[&str],
+) -> (OptimizationTestHarness, OptimizationTestHarness) {
+    let builder = || {
+        let mut builder = OptimizationTestHarness::builder().table("t", segments[0]);
+        for segment in &segments[1..] {
+            builder = builder.extra_segment(segment);
+        }
+        builder
+    };
+    (
+        builder().star_tree_config(extremes_config()).build().await,
+        builder().build().await,
+    )
+}
+
+/// The rows of `sql`, without recording its plan: these tests ask the same
+/// few shapes of many groups.
+async fn unrecorded_rows(h: &OptimizationTestHarness, sql: &str) -> Vec<Vec<String>> {
+    let plan = h.plan_unrecorded(sql).await;
+    let batches = datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    fla189_rows(&batches)
+}
+
+/// `sql` must be answered from the star-tree with the rows the scan returns.
+async fn assert_index_matches_scan(
+    indexed: &OptimizationTestHarness,
+    scanned: &OptimizationTestHarness,
+    sql: &str,
+) -> Vec<Vec<String>> {
+    let info = extract_query_path(&indexed.plan_unrecorded(sql).await);
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{sql}: {info:?}");
+    assert_eq!(info.scan_segments, 0, "{sql}: {info:?}");
+    assert!(info.indexed_segments > 0, "{sql}: {info:?}");
+    let expected = unrecorded_rows(scanned, sql).await;
+    assert_eq!(unrecorded_rows(indexed, sql).await, expected, "{sql}");
+    expected
+}
+
+const NULLABLE_SELECT: &str = "SUM(v), MIN(v), MAX(v), SUM(f), MIN(f), MAX(f), COUNT(v)";
+
+#[tokio::test]
+async fn sum_min_max_of_only_nulls_are_null_from_the_star_tree() {
+    // k = 'b' and j = 'z' hold only NULLs; j = 'z' spans several k.
+    let (indexed, scanned) = with_and_without_index(&[
+        "k,j,v,f\na,x,1,1.5\na,y,3,2.5\nb,x,,\nb,y,,\nc,x,-5,4.0\nc,y,7,2.0\na,z,,\nc,z,,\n",
+    ])
+    .await;
+    let nulls_then_count = ["", "", "", "", "", "", "0"];
+    indexed
+        .assert_uses_index("SELECT j, SUM(v), MIN(f) FROM t GROUP BY j ORDER BY j")
+        .await;
+
+    for sql in [
+        format!("SELECT k, {NULLABLE_SELECT} FROM t GROUP BY k ORDER BY k"),
+        format!("SELECT j, {NULLABLE_SELECT} FROM t GROUP BY j ORDER BY j"),
+        format!("SELECT k, j, {NULLABLE_SELECT} FROM t GROUP BY k, j ORDER BY k, j"),
+        format!("SELECT {NULLABLE_SELECT} FROM t"),
+    ] {
+        assert_index_matches_scan(&indexed, &scanned, &sql).await;
+    }
+    for filter in ["k = 'b'", "j = 'z'"] {
+        let sql = format!("SELECT {NULLABLE_SELECT} FROM t WHERE {filter}");
+        let rows = assert_index_matches_scan(&indexed, &scanned, &sql).await;
+        assert_eq!(rows, [nulls_then_count], "{sql}");
+    }
+    assert_index_matches_scan(
+        &indexed,
+        &scanned,
+        "SELECT k, DISTINCTCOUNTHLL(v) FROM t GROUP BY k ORDER BY k",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sum_min_max_merge_null_and_valued_segments() {
+    // 'a' has values only in the first segment, 'b' only in the second, 'd' in
+    // neither.
+    let (indexed, scanned) = with_and_without_index(&[
+        "k,j,v,f\na,x,1,1.5\nb,x,,\nd,x,,\ne,x,2,0.5\n",
+        "k,j,v,f\na,x,,\nb,x,4,2.5\nd,x,,\n",
+    ])
+    .await;
+    let grouped = format!("SELECT k, {NULLABLE_SELECT} FROM t GROUP BY k ORDER BY k");
+    indexed.assert_uses_index(&grouped).await;
+    assert_index_matches_scan(&indexed, &scanned, &grouped).await;
+    for filter in ["k = 'a'", "k = 'b'", "k = 'd'"] {
+        let sql = format!("SELECT {NULLABLE_SELECT} FROM t WHERE {filter}");
+        assert_index_matches_scan(&indexed, &scanned, &sql).await;
+    }
+}
+
+/// A grouped scan of a float column holding NaN or both zeros depends on row
+/// order in this `DataFusion` version, so each group is compared with the scan
+/// of that group alone, which orders floats by IEEE 754 total order.
+async fn assert_floats_in_total_order(segments: &[&str], keys: &[&str]) {
+    const SELECT: &str = "SUM(f), MIN(f), MAX(f)";
+    let (indexed, scanned) = with_and_without_index(segments).await;
+    for (column, values) in [("k", keys), ("j", &["x", "y"][..])] {
+        let grouped =
+            format!("SELECT {column}, {SELECT} FROM t GROUP BY {column} ORDER BY {column}");
+        indexed.assert_uses_index(&grouped).await;
+        let grouped_rows = unrecorded_rows(&indexed, &grouped).await;
+        assert_eq!(grouped_rows.len(), values.len(), "{grouped}");
+        for (row, value) in grouped_rows.iter().zip(values) {
+            let sql = format!("SELECT {SELECT} FROM t WHERE {column} = '{value}'");
+            let expected = assert_index_matches_scan(&indexed, &scanned, &sql).await;
+            assert_eq!(row[1..], expected[0], "{grouped}: {value}");
+        }
+    }
+    assert_index_matches_scan(&indexed, &scanned, &format!("SELECT {SELECT} FROM t")).await;
+}
+
+#[tokio::test]
+async fn float_min_max_of_nan_and_signed_zeros_use_total_order() {
+    assert_floats_in_total_order(
+        &["k,j,v,f\n\
+           nan_first,x,1,NaN\nnan_first,y,1,1.0\nnan_first,y,1,2.0\n\
+           nan_last,x,1,1.0\nnan_last,x,1,2.0\nnan_last,y,1,NaN\n\
+           nan_mid,x,1,1.0\nnan_mid,x,1,NaN\nnan_mid,y,1,2.0\n\
+           nan_only,x,1,NaN\nnan_only,y,1,NaN\n\
+           zero_mp,x,1,-0.0\nzero_mp,y,1,0.0\n\
+           zero_pm,x,1,0.0\nzero_pm,y,1,-0.0\n"],
+        &[
+            "nan_first",
+            "nan_last",
+            "nan_mid",
+            "nan_only",
+            "zero_mp",
+            "zero_pm",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn float_min_max_merge_nan_and_signed_zeros_across_segments() {
+    assert_floats_in_total_order(
+        &[
+            "k,j,v,f\na,x,1,NaN\nb,x,1,1.0\nc,y,1,-0.0\nd,y,1,0.0\n",
+            "k,j,v,f\na,x,1,1.0\nb,x,1,NaN\nc,y,1,0.0\nd,y,1,-0.0\n",
+        ],
+        &["a", "b", "c", "d"],
+    )
+    .await;
+}

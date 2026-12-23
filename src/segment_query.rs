@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, DictionaryArray, Float64Array, Int32Array, Int64Array,
-    StringArray,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, BinaryArray, DictionaryArray, Float64Array,
+    Int32Array, Int64Array, PrimitiveArray, StringArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hll::HyperLogLog;
 use crate::star_tree::config::AggregationFunction;
+use crate::star_tree::fold::{Number, fold};
 use crate::udaf::distinctcounthll_udaf;
 
 /// Requests already contain resolved storage field names, not SQL identifiers.
@@ -1318,8 +1319,8 @@ fn reaggregate_total(batch: &RecordBatch, request: &AggregationRequest) -> Resul
 
 /// Accumulated metric values for grouped re-aggregation.
 struct GroupedMetricAccumulators {
-    int_accumulators: Vec<Vec<i64>>,
-    float_accumulators: Vec<Vec<f64>>,
+    int_accumulators: Vec<Vec<Option<i64>>>,
+    float_accumulators: Vec<Vec<Option<f64>>>,
     binary_accumulators: Vec<Vec<Vec<u8>>>,
     is_hll_metric: Vec<bool>,
 }
@@ -1353,7 +1354,7 @@ impl GroupedMetricAccumulators {
                         .as_any()
                         .downcast_ref::<Int64Array>()
                         .context("expected Int64Array for metric column")?;
-                    let merged = merge_i64_values(arr, row_indices, agg.function);
+                    let merged = merge_values(arr, row_indices.iter().copied(), agg.function);
                     self.int_accumulators[m_idx].push(merged);
                 }
                 DataType::Float64 => {
@@ -1361,7 +1362,7 @@ impl GroupedMetricAccumulators {
                         .as_any()
                         .downcast_ref::<Float64Array>()
                         .context("expected Float64Array for metric column")?;
-                    let merged = merge_f64_values(arr, row_indices, agg.function);
+                    let merged = merge_values(arr, row_indices.iter().copied(), agg.function);
                     self.float_accumulators[m_idx].push(merged);
                 }
                 DataType::Binary if agg.function == AggFunction::DistinctCountHll => {
@@ -1532,9 +1533,10 @@ fn merge_metric_column(col: &dyn Array, func: AggFunction) -> Result<ArrayRef> {
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .context("expected Int64Array for metric column")?;
-            let indices: Vec<usize> = (0..arr.len()).collect();
-            Ok(Arc::new(Int64Array::from(vec![merge_i64_values(
-                arr, &indices, func,
+            Ok(Arc::new(Int64Array::from(vec![merge_values(
+                arr,
+                0..arr.len(),
+                func,
             )])))
         }
         DataType::Float64 => {
@@ -1542,9 +1544,10 @@ fn merge_metric_column(col: &dyn Array, func: AggFunction) -> Result<ArrayRef> {
                 .as_any()
                 .downcast_ref::<Float64Array>()
                 .context("expected Float64Array for metric column")?;
-            let indices: Vec<usize> = (0..arr.len()).collect();
-            Ok(Arc::new(Float64Array::from(vec![merge_f64_values(
-                arr, &indices, func,
+            Ok(Arc::new(Float64Array::from(vec![merge_values(
+                arr,
+                0..arr.len(),
+                func,
             )])))
         }
         DataType::Binary if func == AggFunction::DistinctCountHll => {
@@ -1560,58 +1563,21 @@ fn merge_metric_column(col: &dyn Array, func: AggFunction) -> Result<ArrayRef> {
     }
 }
 
-/// Merge selected i64 values from an array using the given aggregate function.
-fn merge_i64_values(arr: &Int64Array, indices: &[usize], func: AggFunction) -> i64 {
-    let mut acc = match func {
-        AggFunction::Sum | AggFunction::Count => 0i64,
-        AggFunction::Min => i64::MAX,
-        AggFunction::Max => i64::MIN,
-        AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
-    };
-    for &i in indices {
-        let v = arr.value(i);
-        match func {
-            AggFunction::Sum | AggFunction::Count => acc += v,
-            AggFunction::Min => {
-                if v < acc {
-                    acc = v;
-                }
-            }
-            AggFunction::Max => {
-                if v > acc {
-                    acc = v;
-                }
-            }
-            AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
-        }
-    }
-    acc
-}
-
-/// Merge selected f64 values from an array using the given aggregate function.
-fn merge_f64_values(arr: &Float64Array, indices: &[usize], func: AggFunction) -> f64 {
-    let mut acc = match func {
-        AggFunction::Sum | AggFunction::Count => 0.0f64,
-        AggFunction::Min => f64::INFINITY,
-        AggFunction::Max => f64::NEG_INFINITY,
-        AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
-    };
-    for &i in indices {
-        let v = arr.value(i);
-        match func {
-            AggFunction::Sum | AggFunction::Count => acc += v,
-            AggFunction::Min => {
-                if v < acc {
-                    acc = v;
-                }
-            }
-            AggFunction::Max => {
-                if v > acc {
-                    acc = v;
-                }
-            }
-            AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
-        }
+/// Merge the selected values of a metric column. NULLs are skipped, and a SUM,
+/// MIN or MAX is NULL if every selected value is. A COUNT starts at zero.
+fn merge_values<T>(
+    arr: &PrimitiveArray<T>,
+    indices: impl IntoIterator<Item = usize>,
+    func: AggFunction,
+) -> Option<T::Native>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Number,
+{
+    let mut acc = (func == AggFunction::Count).then_some(<T::Native as Number>::ZERO);
+    for i in indices {
+        let value = arr.is_valid(i).then(|| arr.value(i));
+        fold(&mut acc, value, func.into());
     }
     acc
 }

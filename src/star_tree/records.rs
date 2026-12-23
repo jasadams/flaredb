@@ -5,8 +5,11 @@
 //!
 //! ```text
 //! [dimension dictionary ID: i32 LE] x dimensions
-//! per metric: i64 LE | f64 LE | [length: u32 LE][bytes]
+//! per metric: [0 = NULL, 1: u8][i64 LE | f64 LE] | [length: u32 LE][bytes]
 //! ```
+//!
+//! A number is NULL when no row it was taken of had a value; its eight bytes
+//! are then zero.
 //!
 //! Rows vary in size (`serializeStarTreeRecord`). No position is kept per row:
 //! a node's rows are one contiguous byte range, and where each row starts is
@@ -20,6 +23,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use super::config::AggregationFunction;
+use super::fold::fold;
 use crate::hll::{self, HyperLogLog};
 
 /// Bytes buffered before they are written, and read at a time when streaming.
@@ -33,11 +37,14 @@ pub(super) enum MetricKind {
     Sketch,
 }
 
-/// One metric value, borrowed from a row.
+/// Bytes of a number in a row: its NULL flag and its value.
+const NUMBER_BYTES: usize = 9;
+
+/// One metric value, borrowed from a row. A number is `None` when NULL.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum MetricValue<'a> {
-    Int(i64),
-    Float(f64),
+    Int(Option<i64>),
+    Float(Option<f64>),
     Sketch(&'a [u8]),
 }
 
@@ -58,8 +65,14 @@ impl RecordLayout {
 
     pub(super) fn encode_metric(row: &mut Vec<u8>, value: MetricValue<'_>) -> Result<()> {
         match value {
-            MetricValue::Int(value) => row.extend_from_slice(&value.to_le_bytes()),
-            MetricValue::Float(value) => row.extend_from_slice(&value.to_le_bytes()),
+            MetricValue::Int(value) => {
+                row.push(u8::from(value.is_some()));
+                row.extend_from_slice(&value.unwrap_or(0).to_le_bytes());
+            }
+            MetricValue::Float(value) => {
+                row.push(u8::from(value.is_some()));
+                row.extend_from_slice(&value.unwrap_or(0.0).to_le_bytes());
+            }
             MetricValue::Sketch(bytes) => {
                 let length = u32::try_from(bytes.len()).context("sketch exceeds u32::MAX")?;
                 row.extend_from_slice(&length.to_le_bytes());
@@ -75,7 +88,7 @@ impl RecordLayout {
         let mut at = self.dimensions * 4;
         for kind in &self.metrics {
             at += match kind {
-                MetricKind::Int | MetricKind::Float => 8,
+                MetricKind::Int | MetricKind::Float => NUMBER_BYTES,
                 MetricKind::Sketch => {
                     let length = bytes.get(at..)?.first_chunk::<4>()?;
                     4 + u32::from_le_bytes(*length) as usize
@@ -103,14 +116,15 @@ impl RecordLayout {
         for (index, kind) in self.metrics.iter().enumerate() {
             let value = match kind {
                 MetricKind::Int | MetricKind::Float => {
-                    let (bytes, tail) = rest
-                        .split_first_chunk::<8>()
+                    let (number, tail) = rest
+                        .split_first_chunk::<NUMBER_BYTES>()
                         .context("star-tree row is truncated")?;
                     rest = tail;
+                    let [valid, bytes @ ..] = *number;
                     if *kind == MetricKind::Int {
-                        MetricValue::Int(i64::from_le_bytes(*bytes))
+                        MetricValue::Int((valid != 0).then(|| i64::from_le_bytes(bytes)))
                     } else {
-                        MetricValue::Float(f64::from_le_bytes(*bytes))
+                        MetricValue::Float((valid != 0).then(|| f64::from_le_bytes(bytes)))
                     }
                 }
                 MetricKind::Sketch => {
@@ -133,31 +147,17 @@ impl RecordLayout {
 /// The running aggregate of one metric.
 #[derive(Debug)]
 enum Aggregate {
-    Int(i64, AggregationFunction),
-    Float(f64, AggregationFunction),
+    Int(Option<i64>),
+    Float(Option<f64>),
     Sketch(HyperLogLog),
 }
 
 impl Aggregate {
-    fn new(kind: MetricKind, function: AggregationFunction) -> Self {
+    fn new(kind: MetricKind) -> Self {
         match kind {
             MetricKind::Sketch => Self::Sketch(HyperLogLog::new(hll::DEFAULT_LOG2M)),
-            MetricKind::Int => Self::Int(
-                match function {
-                    AggregationFunction::Min => i64::MAX,
-                    AggregationFunction::Max => i64::MIN,
-                    _ => 0,
-                },
-                function,
-            ),
-            MetricKind::Float => Self::Float(
-                match function {
-                    AggregationFunction::Min => f64::INFINITY,
-                    AggregationFunction::Max => f64::NEG_INFINITY,
-                    _ => 0.0,
-                },
-                function,
-            ),
+            MetricKind::Int => Self::Int(None),
+            MetricKind::Float => Self::Float(None),
         }
     }
 }
@@ -172,57 +172,35 @@ pub(super) struct RowMerger {
 
 impl RowMerger {
     pub(super) fn new(layout: RecordLayout, functions: Vec<AggregationFunction>) -> Self {
-        let mut merger = Self {
+        let states = layout.metrics.iter().copied().map(Aggregate::new).collect();
+        Self {
             layout,
             functions,
-            states: Vec::new(),
-        };
-        merger.reset();
-        merger
+            states,
+        }
     }
 
     pub(super) fn reset(&mut self) {
-        if self.states.is_empty() {
-            self.states = self
-                .layout
-                .metrics
-                .iter()
-                .zip(&self.functions)
-                .map(|(&kind, &function)| Aggregate::new(kind, function))
-                .collect();
-            return;
-        }
-        for (state, &function) in self.states.iter_mut().zip(&self.functions) {
+        for state in &mut self.states {
             match state {
                 Aggregate::Sketch(sketch) => sketch.clear(),
-                Aggregate::Int(..) => *state = Aggregate::new(MetricKind::Int, function),
-                Aggregate::Float(..) => *state = Aggregate::new(MetricKind::Float, function),
+                Aggregate::Int(total) => *total = None,
+                Aggregate::Float(total) => *total = None,
             }
         }
     }
 
     pub(super) fn add(&mut self, row: &[u8]) -> Result<()> {
         let states = &mut self.states;
+        let functions = &self.functions;
         self.layout.for_each_metric(row, |index, value| {
             match (&mut states[index], value) {
-                (Aggregate::Int(total, function), MetricValue::Int(value)) => match function {
-                    AggregationFunction::Min => *total = (*total).min(value),
-                    AggregationFunction::Max => *total = (*total).max(value),
-                    _ => *total += value,
-                },
-                (Aggregate::Float(total, function), MetricValue::Float(value)) => match function {
-                    AggregationFunction::Min => {
-                        if value < *total {
-                            *total = value;
-                        }
-                    }
-                    AggregationFunction::Max => {
-                        if value > *total {
-                            *total = value;
-                        }
-                    }
-                    _ => *total += value,
-                },
+                (Aggregate::Int(total), MetricValue::Int(value)) => {
+                    fold(total, value, functions[index]);
+                }
+                (Aggregate::Float(total), MetricValue::Float(value)) => {
+                    fold(total, value, functions[index]);
+                }
                 (Aggregate::Sketch(sketch), MetricValue::Sketch(bytes)) => {
                     sketch.merge_serialized(bytes)?;
                 }
@@ -238,10 +216,10 @@ impl RowMerger {
         self.layout.encode_dimensions(row, dimensions);
         for state in &self.states {
             match state {
-                Aggregate::Int(value, _) => {
+                Aggregate::Int(value) => {
                     RecordLayout::encode_metric(row, MetricValue::Int(*value))?;
                 }
-                Aggregate::Float(value, _) => {
+                Aggregate::Float(value) => {
                     RecordLayout::encode_metric(row, MetricValue::Float(*value))?;
                 }
                 Aggregate::Sketch(sketch) => {
