@@ -41,7 +41,7 @@ Standards for writing performant, maintainable, idiomatic Rust in this codebase.
 
 ## Dependencies
 
-- **Pure Rust only**: No C/C++ FFI, no `-sys` crates, no JNI. If a dependency pulls in non-Rust code, find an alternative or ask the user.
+- **Pure Rust only**: No C/C++ FFI, no `-sys` crates, no JNI. If a dependency pulls in non-Rust code, find an alternative or ask the user. The approved exceptions are listed in `CLAUDE.md`.
 - **Minimize dependency count**: Prefer standard library when it's close enough. Don't add a crate for something achievable in 10 lines.
 - **Pin major versions**: Use `"53"` not `"*"` in Cargo.toml.
 

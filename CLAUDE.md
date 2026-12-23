@@ -49,7 +49,9 @@ Design principle: support local-only storage first, add object storage backend l
 ## Pure Rust policy
 This project is **pure Rust** — no C/C++ FFI, no JNI, no bindings to non-Rust libraries. All dependencies must be native Rust crates. If a task requires adding a dependency that uses FFI or non-Rust code (e.g., C libraries via `-sys` crates), **stop and ask the user before proceeding**.
 
-**Approved exception**: `rdkafka` (wraps librdkafka via C FFI) — approved because the pure-Rust Kafka clients (`rskafka`, `samsa`) are too immature for production use. This is the only approved FFI dependency.
+**Approved exceptions** (the only approved FFI dependencies):
+- `rdkafka` (wraps librdkafka via C FFI) — approved because the pure-Rust Kafka clients (`rskafka`, `samsa`) are too immature for production use.
+- `tikv-jemallocator` (builds jemalloc), Linux only — approved 2026-12-23 (FLA-262). glibc's allocator either keeps freed memory until ingest memory climbs, or, capped to two arenas, gave slower concurrent queries. macOS keeps the system allocator.
 
 ## Index usage is a first-class test requirement
 

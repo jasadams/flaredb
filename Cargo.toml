@@ -100,6 +100,12 @@ lsm-tree = "=3.1.10"
 # the dependency tree resolves all reqwest users onto rustls-tls.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
+# FLA-262: jemalloc, the second approved FFI dependency, on Linux only. The
+# unprefixed feature makes the binary's `malloc` family jemalloc's, so C code
+# (librdkafka, libc) uses it too. Default options.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
+
 [dev-dependencies]
 crc32fast = "1"
 tower = { version = "0.5", features = ["util"] }

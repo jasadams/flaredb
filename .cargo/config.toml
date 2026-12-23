@@ -12,3 +12,11 @@
 # Remove this workaround once rdkafka-sys ships a fix upstream.
 [env]
 C_INCLUDE_PATH = { value = ".cargo/stub-includes", relative = true }
+
+# FLA-262: jemalloc fixes its page size when it is built, taking the build
+# machine's by default, and does not start on a kernel with larger pages
+# ("<jemalloc>: Unsupported system page size"). arm64 kernels use 4, 16 or
+# 64 KiB pages, so without this an image built on a 4 KiB machine cannot run on
+# a 16 KiB or 64 KiB one. 2^16 = 64 KiB runs on all three, as ClickHouse and
+# StarRocks build it. The variable applies to the arm64 Linux target only.
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"

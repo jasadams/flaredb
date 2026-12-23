@@ -840,7 +840,8 @@ async fn produce_ids(broker: &redpanda::Broker, topic: &str, partition: i32, ids
 
 async fn wait_for_keys(server: &Server, table: &str, expected: &[&str]) {
     let sql = format!("SELECT id FROM {table} ORDER BY id");
-    tokio::time::timeout(Duration::from_secs(90), async {
+    let mut last = None;
+    let matched = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let (status, body) = server.sql(&sql).await;
             if status == 200 {
@@ -859,16 +860,19 @@ async fn wait_for_keys(server: &Server, table: &str, expected: &[&str]) {
                     return;
                 }
             }
+            last = Some((status, body));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| {
+    .is_ok();
+    if !matched {
         panic!(
-            "'{table}' never showed keys {expected:?}\n{}",
+            "'{table}' never showed keys {expected:?}; last answer: {last:?}\n/health: {}\n{}",
+            server.health().await,
             server.log_text()
-        )
-    });
+        );
+    }
 }
 
 /// A table whose topic does not exist at start-up is created, reports that it
@@ -1508,7 +1512,7 @@ async fn a_key_committed_on_two_partitions_has_one_winner_in_commit_order() {
         )
         .await;
     warehouse
-        .commit_from_topic("events", "history", 0, 26, &[20])
+        .commit_from_topic("events", "history", 0, 25, &[20])
         .await;
     warehouse
         .commit_from_topic("events", "history", 1, 7, &[20])
@@ -1522,7 +1526,7 @@ async fn a_key_committed_on_two_partitions_has_one_winner_in_commit_order() {
         ["20"],
         "the provider exposes exactly one physical winner per key"
     );
-    // Resume points are 27 and 8: a record produced now is the next one read.
+    // Resume points are 26 and 8: a record produced now is the next one read.
     produce_ids(&broker, "history", 1, &[300]).await;
     wait_for_keys(&server, "events", &["20", "300"]).await;
     server.stop();

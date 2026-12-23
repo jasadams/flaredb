@@ -8,6 +8,29 @@ existing native dependencies and storage/execution/coordination behavior remain
 unchanged. Native builds or emulated native builds are required; this collector
 is not a cross-linker.
 
+## Allocator and page size
+
+On Linux the executable allocates through jemalloc (`tikv-jemallocator`, linked
+statically, default options), for Rust and C code alike; the image adds no library
+for it and sets no allocator variable. `MALLOC_CONF` in the environment reaches
+jemalloc.
+
+jemalloc fixes its page size when it is built and runs on kernels whose page size
+is that or smaller. On a larger one it prints `<jemalloc>: Unsupported system page
+size` and the process does not start.
+
+- **arm64** is built for 64 KiB pages (`.cargo/config.toml`), so it runs on 4, 16
+  and 64 KiB kernels. The owner chose this on 2026-12-23 because it starts on
+  every arm64 kernel. Its measured cost on a 4 KiB kernel (1M rows, 8 concurrent
+  clients): about 270 MiB more resident memory when idle after heavy querying,
+  and 200 MiB more at peak, than a 4 KiB build, with no consistent speed
+  difference. Memory while loading was the same. The jemalloc figures in FLA-262
+  were measured with Debian's arm64 library, which is also a 64 KiB build.
+- **amd64** takes the build machine's page size, 4 KiB, which is the only page size
+  x86-64 Linux uses.
+
+## Packaging
+
 `scripts/package-runtime.py` runs in that same builder after the locked release
 build. It reads the executable's ELF interpreter with `readelf` and resolves the
 transitive shared-library closure with the native `ldd`. Every collected ELF
@@ -35,8 +58,8 @@ identity with mode **0750**; `/tmp` is root-owned with mode **1777** and is the
 configured home/temp directory. Bind mounts replace image permissions, so prepare
 mounted data/config directories for UID/GID 10001 (including deployments moving
 from the former Debian system user's IDs). Read-only configuration mounts are
-supported. Entrypoint `/usr/local/bin/flaredb`, ports 8099/8815, `IMAGE_TAG`, and
-`MALLOC_ARENA_MAX=2` retain their existing behavior.
+supported. Entrypoint `/usr/local/bin/flaredb`, ports 8099/8815 and `IMAGE_TAG`
+retain their existing behavior.
 
 The image sets `FLAREDB_DEFAULT_HTTP=0.0.0.0:8099`, the HTTP address used when
 neither `--http` nor `--flight` is given. So `docker run <image>` needs no

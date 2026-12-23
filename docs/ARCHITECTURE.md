@@ -29,8 +29,10 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   `Cargo.toml` (`vendor/iceberg-rust/PATCHES.md`).
 - `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators with the joins patched to
   yield (`vendor/datafusion-physical-plan/PATCHES.md`), so `datafusion` is pinned to 55.1.0.
-- Dependencies that matter: `datafusion` 55.1, `parquet`/`arrow`, `rdkafka` (the one approved
-  FFI dependency), `roaring`, `object_store`, `iceberg` and `iceberg-catalog-rest`.
+- Dependencies that matter: `datafusion` 55.1, `parquet`/`arrow`, `rdkafka`, `roaring`,
+  `object_store`, `iceberg` and `iceberg-catalog-rest`. The approved FFI dependencies are
+  `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`main.rs`) allocates
+  through jemalloc with its default options, C code included. macOS uses the system allocator.
 
 ## 3. The query session
 
