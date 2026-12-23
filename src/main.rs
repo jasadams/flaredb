@@ -932,6 +932,18 @@ mod tests {
             };
         }
         let waiting = |state: &ReplState| state.indexer.pending_for_table("t");
+        // A job the indexer is running is out of the queue until it is put back.
+        macro_rules! eventually {
+            ($condition:expr) => {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !$condition {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the job returns to the queue")
+            };
+        }
 
         run!(create);
         block();
@@ -948,7 +960,7 @@ mod tests {
             r#".index t set '{"dimensions_split_order":["name"],"metric_aggregations":[{"column":"id","functions":["SUM"]}]}'"#
         );
         run!(".index t drop");
-        assert!(state.indexer.queue().waiting_for_table("t").is_some());
+        eventually!(state.indexer.queue().waiting_for_table("t").is_some());
 
         run!(".inverted t clear");
         assert_eq!(waiting(&state), 0);
@@ -957,7 +969,7 @@ mod tests {
         // Setting them again queues the segment the table already has.
         assert_eq!(waiting(&state), 1);
         run!(&load);
-        assert_eq!(waiting(&state), 2);
+        eventually!(waiting(&state) == 2);
         std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
         run!(".drop t");
         run!(create);
