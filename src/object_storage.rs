@@ -21,8 +21,7 @@ use anyhow::{Context, Result};
 use object_store::aws::AmazonS3Builder;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
-use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
-use tokio::io::AsyncReadExt as _;
+use object_store::{ObjectStore, ObjectStoreExt};
 
 // ─── Config ─────────────────────────────────────────────────────────────────
 
@@ -234,54 +233,16 @@ pub async fn put_object_bytes(
     Ok(())
 }
 
-/// Upload a local file to the given key in parts, holding one part of it.
+/// Upload a local file to the given key without holding it in memory.
 pub async fn put_object_file(
     config: &ObjectStorageConfig,
     key: &str,
     path: &std::path::Path,
 ) -> Result<()> {
     let store = build_object_store(config)?;
-    upload_file_in_parts(store.as_ref(), &ObjPath::from(key), path)
+    crate::iceberg_object_store::upload_file(store, ObjPath::from(key), path)
         .await
         .with_context(|| format!("failed to upload to S3 key '{key}'"))
-}
-
-/// Parts already in the bucket are billed and are invisible in a listing, so a
-/// failed multipart upload is aborted.
-async fn upload_file_in_parts(
-    store: &dyn ObjectStore,
-    key: &ObjPath,
-    path: &std::path::Path,
-) -> Result<()> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("open {}", path.display()))?;
-    let mut upload = store.put_multipart(key).await?;
-    let Err(error) = send_parts(upload.as_mut(), &mut file).await else {
-        return Ok(());
-    };
-    match upload.abort().await {
-        Ok(()) => Err(error),
-        Err(abort) => Err(error.context(format!("aborting the upload also failed: {abort}"))),
-    }
-}
-
-async fn send_parts(upload: &mut dyn MultipartUpload, file: &mut tokio::fs::File) -> Result<()> {
-    const PART_BYTES: u64 = 8 * 1024 * 1024;
-    loop {
-        let mut part = Vec::new();
-        (&mut *file)
-            .take(PART_BYTES)
-            .read_to_end(&mut part)
-            .await
-            .context("read the file being uploaded")?;
-        if part.is_empty() {
-            break;
-        }
-        upload.put_part(part.into()).await?;
-    }
-    upload.complete().await?;
-    Ok(())
 }
 
 /// Download an object's full byte contents from storage at the given key.
@@ -499,123 +460,6 @@ pub fn bucket_from_s3_url(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Fails one part of every multipart upload and records the abort.
-    #[derive(Debug, Default)]
-    struct FailingParts {
-        inner: InMemory,
-        parts: Arc<std::sync::atomic::AtomicUsize>,
-        aborted: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    #[derive(Debug)]
-    struct FailingUpload {
-        parts: Arc<std::sync::atomic::AtomicUsize>,
-        aborted: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    #[async_trait::async_trait]
-    impl MultipartUpload for FailingUpload {
-        fn put_part(&mut self, _: object_store::PutPayload) -> object_store::UploadPart {
-            let part = self.parts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async move {
-                if part == 1 {
-                    return Err(object_store::Error::Generic {
-                        store: "failing",
-                        source: "part refused".into(),
-                    });
-                }
-                Ok(())
-            })
-        }
-
-        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
-            panic!("a failed upload must not be completed")
-        }
-
-        async fn abort(&mut self) -> object_store::Result<()> {
-            self.aborted
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    impl std::fmt::Display for FailingParts {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("FailingParts")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for FailingParts {
-        async fn put_multipart_opts(
-            &self,
-            _: &ObjPath,
-            _: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            Ok(Box::new(FailingUpload {
-                parts: Arc::clone(&self.parts),
-                aborted: Arc::clone(&self.aborted),
-            }))
-        }
-        async fn put_opts(
-            &self,
-            path: &ObjPath,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            self.inner.put_opts(path, payload, opts).await
-        }
-        async fn get_opts(
-            &self,
-            path: &ObjPath,
-            opts: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
-            self.inner.get_opts(path, opts).await
-        }
-        fn delete_stream(
-            &self,
-            paths: futures::stream::BoxStream<'static, object_store::Result<ObjPath>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjPath>> {
-            self.inner.delete_stream(paths)
-        }
-        fn list(
-            &self,
-            prefix: Option<&ObjPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
-            self.inner.list(prefix)
-        }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjPath>,
-        ) -> object_store::Result<object_store::ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy_opts(
-            &self,
-            from: &ObjPath,
-            to: &ObjPath,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, opts).await
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failed_part_aborts_the_upload() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("big");
-        std::fs::write(&file, vec![7_u8; 9 * 1024 * 1024]).unwrap();
-        let store = FailingParts::default();
-
-        let error = upload_file_in_parts(&store, &ObjPath::from("k"), &file)
-            .await
-            .unwrap_err();
-
-        assert!(format!("{error:#}").contains("part refused"), "{error:#}");
-        assert!(store.aborted.load(std::sync::atomic::Ordering::SeqCst));
-    }
 
     #[test]
     fn segment_url_format() {

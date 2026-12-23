@@ -169,8 +169,13 @@ the peak of one, and at most three run: one seal (the node has one persistence l
 it runs one command at a time). The pool's peak for one build is 21 MB for a 262,145-row segment
 with 4.8 million tree rows, equal to the live heap it adds; process memory rose by about 50 MB,
 the difference being freed pages the allocator keeps. A 1,000,000-row `.load` adds about 140 MB of
-process memory. `CREATE STARTREE INDEX` on a
-foreign table is refused with an error when the pool cannot cover its build.
+process memory. Not counted
+are the rows themselves where a build has to read them first: a background rebuild loads the
+segment, and a foreign `CREATE STARTREE INDEX` loads the whole table before its build starts.
+The dictionaries are charged once built, the rest before it is allocated. A foreign build the pool
+cannot cover is refused, but the statement has already returned: it builds in the background, so
+the refusal is an error in the server log, queries keep scanning, and running the statement again
+retries.
 
 The temporary files are much larger than the index they produce, because every row of the tree is
 written to them uncompressed. Peak disk use while building, index included: about 500 MB for the

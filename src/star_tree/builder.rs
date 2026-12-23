@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -558,6 +558,9 @@ pub struct StarTreeBuilder<'a> {
 impl<'a> StarTreeBuilder<'a> {
     /// Build an index and read it back, in a private temporary directory.
     ///
+    /// For tests and tools: it builds in the system temporary directory and
+    /// counts no memory. The server uses [`Self::build_file`] or [`Self::build_to`].
+    ///
     /// # Errors
     ///
     /// As [`Self::build_to`].
@@ -573,6 +576,55 @@ impl<'a> StarTreeBuilder<'a> {
         )?;
         // The reader holds the file open, so it outlives the directory.
         StarTreeIndex::read_from(&path)
+    }
+
+    /// [`Self::build_to`] published at `path` in one step: the index is built
+    /// beside it, synced and renamed into place. Returns the file's size. A
+    /// failure leaves no file behind.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build_to`], and if the file cannot be synced or renamed.
+    pub fn build_file(
+        batches: &[RecordBatch],
+        config: &StarTreeConfig,
+        path: &Path,
+        scratch: &Path,
+        memory: &'a BuildMemory,
+    ) -> Result<u64> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".tmp");
+        let temporary = PathBuf::from(name);
+        let published =
+            Self::build_to(batches, config, &temporary, scratch, memory).and_then(|()| {
+                let file =
+                    std::fs::File::open(&temporary).context("open the built star-tree index")?;
+                file.sync_all()
+                    .context("failed to fsync star-tree index temp file")?;
+                let size = file
+                    .metadata()
+                    .context("size of the star-tree index")?
+                    .len();
+                std::fs::rename(&temporary, path).with_context(|| {
+                    format!(
+                        "failed to rename star-tree index: {} -> {}",
+                        temporary.display(),
+                        path.display()
+                    )
+                })?;
+                Ok(size)
+            });
+        if published.is_err()
+            && let Err(error) = std::fs::remove_file(&temporary)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %temporary.display(),
+                %error,
+                "could not remove a failed star-tree build's file; startup removes it"
+            );
+        }
+        published
     }
 
     /// Build the index of `batches` into the file `output`.
@@ -1690,6 +1742,26 @@ mod tests {
         assert!(shared.peak_reserved_bytes() > 5_000 * 2 * 4);
         assert_eq!(pool.reserved(), 0);
         assert_eq!(entries(&scratch), 0, "temporary files are removed");
+    }
+
+    #[test]
+    fn a_build_that_cannot_be_published_leaves_no_file() {
+        let directory = tempfile::tempdir().expect("tmp");
+        let output = directory.path().join("st.idx");
+        // A directory in the way makes the last step, the rename, fail.
+        std::fs::create_dir(&output).expect("create");
+
+        let error = StarTreeBuilder::build_file(
+            &[wide_batch(100)],
+            &simple_config(),
+            &output,
+            &directory.path().join("scratch"),
+            &BuildMemory::unbounded(),
+        )
+        .expect_err("cannot rename over a directory");
+
+        assert!(format!("{error:#}").contains("rename"), "{error:#}");
+        assert!(!directory.path().join("st.idx.tmp").exists());
     }
 
     #[test]

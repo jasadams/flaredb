@@ -101,6 +101,52 @@ async fn an_old_format_index_is_scanned_until_rebuilt() {
     assert_eq!(fla189_rows(&h.execute_sql(sql).await), expected);
 }
 
+/// The star-tree used to aggregate a dimension's dictionary IDs when a metric
+/// named that dimension's column.
+#[tokio::test]
+async fn metrics_on_dimension_columns_aggregate_the_values() {
+    let metric = |column: &str, functions: Vec<AggregationFunction>| MetricAggregation {
+        column: column.to_owned(),
+        functions,
+    };
+    let h = OptimizationTestHarness::builder()
+        .table("t", "level,tag\n-18,a\n-17,a\n-14,b\n-14,\n")
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec!["level".to_owned(), "tag".to_owned()],
+            metric_aggregations: vec![
+                metric(
+                    "level",
+                    vec![AggregationFunction::Sum, AggregationFunction::Max],
+                ),
+                metric(
+                    "tag",
+                    vec![
+                        AggregationFunction::Count,
+                        AggregationFunction::DistinctCountHll,
+                    ],
+                ),
+            ],
+            max_leaf_records: 1,
+        })
+        .build()
+        .await;
+
+    let sums = "SELECT tag, SUM(level), MAX(level) FROM t GROUP BY tag ORDER BY tag";
+    h.assert_uses_index(sums).await;
+    assert_eq!(
+        fla189_rows(&h.execute_sql(sums).await),
+        [["a", "-35", "-17"], ["b", "-14", "-14"], ["", "-14", "-14"]]
+    );
+
+    let counts = "SELECT level, COUNT(tag), DISTINCTCOUNTHLL(tag) FROM t \
+                  GROUP BY level ORDER BY level";
+    h.assert_uses_index(counts).await;
+    assert_eq!(
+        fla189_rows(&h.execute_sql(counts).await),
+        [["-18", "1", "1"], ["-17", "1", "1"], ["-14", "1", "1"]]
+    );
+}
+
 #[tokio::test]
 async fn index_count_star() {
     let h = build_indexed_harness().await;

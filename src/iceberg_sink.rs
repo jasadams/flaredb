@@ -131,7 +131,7 @@ pub struct CommittedUpsertState {
 
 impl CommittedSnapshot {
     /// The loaded Iceberg table this capture resolved. A cold reader pins its
-    /// scan (and any raw-count proof) to this same table generation.
+    /// scan to this same table generation.
     #[must_use]
     pub const fn table(&self) -> &Table {
         &self.table

@@ -383,11 +383,132 @@ async fn restart_rebuilds_remote_segments_from_iceberg_and_queries_correctly() {
     assert_eq!(group_by_country(&ctx2, "profiles").await, profiles_group_1);
 }
 
+/// The `events` table's sealed segments plus the hot rows of `source`.
+fn provider_over_hot_rows(
+    schema: &SchemaRef,
+    source: &Arc<rust_olap::ingestion::mutable_segment::MutableSegment>,
+    catalog: &Arc<RwLock<Catalog>>,
+    config: &Arc<ObjectStorageConfig>,
+) -> Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider> {
+    let cache = Arc::new(ParquetMetadataCache::new(0));
+    let empty = Arc::new(rust_olap::table_provider::SegmentTable::new(
+        Arc::clone(schema),
+        Vec::new(),
+        Arc::clone(&cache),
+    ));
+    let provider = Arc::new(
+        rust_olap::ingestion::mutable_table_provider::MutableTableProvider::new(
+            Arc::clone(schema),
+            empty,
+            Arc::new(RwLock::new(vec![Arc::clone(source)])),
+            cache,
+        )
+        .unwrap()
+        .with_object_store_config(Some(Arc::clone(config))),
+    );
+    provider.refresh_from_catalog(catalog, "events").unwrap();
+    provider
+}
+
+#[tokio::test]
+async fn managed_remote_count_of_a_column_uses_the_index_and_skips_nulls() {
+    use rust_olap::ingestion::mutable_segment::MutableSegment;
+    use rust_olap::query_path::{QueryPath, extract_query_path};
+    use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+    let tmp = TempDir::new().unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::new(tmp.path())));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("country", DataType::Utf8, false),
+        Field::new("duration_ms", DataType::Int64, true),
+    ]));
+    let batch = |durations: Vec<Option<i64>>| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["US"; durations.len()])),
+                Arc::new(Int64Array::from(durations)),
+            ],
+        )
+        .unwrap()
+    };
+    let config = in_memory_s3_config("managed-nullable-count");
+    let index = StarTreeConfig {
+        dimensions_split_order: vec!["country".into()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".into(),
+                functions: vec![AggregationFunction::Count, AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".into(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 1,
+    };
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.create_table("events", Arc::clone(&schema)).unwrap();
+        cat.apply_config("events", |s| s.star_tree = Some(index.clone()))
+            .unwrap();
+    }
+    let sink = common::s3_warehouse_sink(tmp.path(), &config, "warehouse").await;
+    let metadata = common::seal_with(
+        &sink,
+        common::SealSpec::new(
+            tmp.path(),
+            "events",
+            Arc::clone(&schema),
+            vec![batch(vec![Some(10), None])],
+            0,
+            1,
+        )
+        .indexes(rust_olap::ingestion::flush::SealIndexConfig {
+            star_tree: Some(&index),
+            ..Default::default()
+        }),
+    )
+    .await;
+    catalog
+        .write()
+        .unwrap()
+        .add_segment("events", metadata)
+        .unwrap();
+    let bitmaps = bitmap_registry::new_bitmap_registry();
+    let ctx = build_session(&catalog, tmp.path(), &bitmaps, &config);
+    let source = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 2));
+    source.append(batch(vec![Some(20), None]), 3).unwrap();
+    let provider = provider_over_hot_rows(&schema, &source, &catalog, &config);
+    ctx.register_table("public.events", provider).unwrap();
+    let plan = ctx
+        .sql("SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM events WHERE country = 'US'")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let path = extract_query_path(&plan);
+    assert_eq!(path.path, QueryPath::SegmentQuery);
+    assert_eq!(path.indexed_segments, 1, "{path:?}");
+    let results = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .unwrap();
+    let row = results.iter().find(|batch| batch.num_rows() > 0).unwrap();
+    let values: Vec<i64> = (0..3)
+        .map(|column| {
+            row.column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0)
+        })
+        .collect();
+    assert_eq!(values, [2, 4, 30]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
-    use rust_olap::ingestion::{
-        mutable_segment::MutableSegment, mutable_table_provider::MutableTableProvider,
-    };
+    use rust_olap::ingestion::mutable_segment::MutableSegment;
     use rust_olap::query_path::{QueryPath, extract_query_path};
     use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     let tmp = TempDir::new().unwrap();
@@ -442,23 +563,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     let ctx = build_session(&catalog, tmp.path(), &bitmaps, &config);
     let source = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 8));
     source.append(s3_events_batch(8, 4), 11).unwrap();
-    let cache = Arc::new(ParquetMetadataCache::new(0));
-    let empty = Arc::new(rust_olap::table_provider::SegmentTable::new(
-        Arc::clone(&schema),
-        Vec::new(),
-        Arc::clone(&cache),
-    ));
-    let provider = Arc::new(
-        MutableTableProvider::new(
-            Arc::clone(&schema),
-            empty,
-            Arc::new(RwLock::new(vec![Arc::clone(&source)])),
-            cache,
-        )
-        .unwrap()
-        .with_object_store_config(Some(Arc::clone(&config))),
-    );
-    provider.refresh_from_catalog(&catalog, "events").unwrap();
+    let provider = provider_over_hot_rows(&schema, &source, &catalog, &config);
     ctx.register_table(
         "public.events",
         Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,

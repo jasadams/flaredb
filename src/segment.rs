@@ -289,39 +289,19 @@ pub fn build_star_tree_from_batches(
         raw_batches
     };
 
-    // Write atomically: write to a temporary file, then rename to the final path.
-    let idx_path = segment_dir.join(file_name);
-    let tmp_path = segment_dir.join(format!("{file_name}.tmp"));
-
-    StarTreeBuilder::build_to(&batches, config, &tmp_path, scratch, memory).with_context(|| {
+    StarTreeBuilder::build_file(
+        &batches,
+        config,
+        &segment_dir.join(file_name),
+        scratch,
+        memory,
+    )
+    .with_context(|| {
         format!(
             "failed to build star-tree index for segment: {}",
             segment_dir.display()
         )
-    })?;
-
-    std::fs::File::open(&tmp_path)
-        .and_then(|f| f.sync_all())
-        .context("failed to fsync star-tree index temp file")?;
-
-    std::fs::rename(&tmp_path, &idx_path).with_context(|| {
-        format!(
-            "failed to rename temporary index {} → {}",
-            tmp_path.display(),
-            idx_path.display()
-        )
-    })?;
-
-    let size_bytes = std::fs::metadata(&idx_path)
-        .with_context(|| {
-            format!(
-                "failed to read metadata for star-tree index: {}",
-                idx_path.display()
-            )
-        })?
-        .len();
-
-    Ok(size_bytes)
+    })
 }
 
 // ---------------------------------------------------------------------------

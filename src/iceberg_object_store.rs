@@ -26,6 +26,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
@@ -38,6 +39,7 @@ use iceberg::{Error, ErrorKind, Result};
 use object_store::path::Path as ObjPath;
 use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt as _;
 use tokio::task::JoinSet;
 
 use crate::object_storage::{ObjectStorageConfig, build_object_store};
@@ -411,6 +413,48 @@ impl ObjectStoreFileWrite {
         );
         unexpected(message, source)
     }
+}
+
+/// Upload the local file at `path` to `key` through [`ObjectStoreFileWrite`],
+/// so it is never held in memory whole and a failure leaves no upload open.
+pub(crate) async fn upload_file(
+    store: Arc<dyn ObjectStore>,
+    key: ObjPath,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("open {}", path.display()))?;
+    let mut writer = ObjectStoreFileWrite {
+        store,
+        location: key.to_string(),
+        key,
+        buffer: BytesMut::new(),
+        state: UploadState::Buffering,
+    };
+    loop {
+        let mut chunk = Vec::new();
+        let read = (&mut file)
+            .take(WRITER_MULTIPART_THRESHOLD as u64)
+            .read_to_end(&mut chunk)
+            .await;
+        match read {
+            Ok(0) => break,
+            Ok(_) => writer.write(chunk.into()).await?,
+            Err(source) => {
+                let source = object_store::Error::Generic {
+                    store: "local file",
+                    source: Box::new(source),
+                };
+                return Err(writer
+                    .fail("read the file uploaded to", source)
+                    .await
+                    .into());
+            }
+        }
+    }
+    writer.close().await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -1008,6 +1052,28 @@ mod tests {
     ) {
         assert!(!storage.exists(path).await.unwrap(), "no object at {path}");
         assert_eq!(faulty.open_uploads(), 0, "no multipart upload left open");
+    }
+
+    #[tokio::test]
+    async fn a_failed_part_of_a_file_upload_aborts_it() {
+        let (storage, faults) = faulty_storage();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("big");
+        std::fs::write(&path, vec![7_u8; WRITER_MULTIPART_THRESHOLD + 1]).unwrap();
+        faults
+            .fail_part
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = upload_file(Arc::clone(&storage.store), ObjPath::from("big"), &path)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("injected part failure"),
+            "{error:#}"
+        );
+        assert_eq!(faults.open_uploads(), 0, "the upload is aborted");
+        assert!(keys_in(&storage.store).await.is_empty());
     }
 
     #[tokio::test]

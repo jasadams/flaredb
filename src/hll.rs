@@ -195,6 +195,7 @@ impl HyperLogLog {
     /// # Errors
     ///
     /// Returns an error if the two sketches have different `log2m` values.
+    #[cfg(test)]
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(
             self.log2m == other.log2m,

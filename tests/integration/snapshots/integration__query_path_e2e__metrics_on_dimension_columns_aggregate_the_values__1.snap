@@ -1,0 +1,8 @@
+---
+source: tests/integration/common/mod.rs
+description: "SELECT tag, SUM(level), MAX(level) FROM t GROUP BY tag ORDER BY tag"
+expression: text
+---
+SortExec: expr=[tag@0 ASC NULLS LAST], preserve_partitioning=[false]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[tag], aggregates=2

@@ -236,28 +236,14 @@ async fn build_sidecars(
             Some(config) => {
                 let filename =
                     crate::index_state::SidecarKind::StarTree.file_name(None, GENERATION);
-                let tmp_path = segment_dir.join(format!("{filename}.tmp"));
-                let final_path = segment_dir.join(&filename);
-                StarTreeBuilder::build_to(&merged, config, &tmp_path, &scratch, &memory)
-                    .context("failed to build star-tree index during seal")?;
-                std::fs::File::open(&tmp_path)
-                    .and_then(|file| file.sync_all())
-                    .context("failed to fsync star-tree index temp file")?;
-                std::fs::rename(&tmp_path, &final_path).with_context(|| {
-                    format!(
-                        "failed to rename star-tree index: {} -> {}",
-                        tmp_path.display(),
-                        final_path.display()
-                    )
-                })?;
-                let size = std::fs::metadata(&final_path)
-                    .with_context(|| {
-                        format!(
-                            "failed to read metadata for star-tree index: {}",
-                            final_path.display()
-                        )
-                    })?
-                    .len();
+                let size = StarTreeBuilder::build_file(
+                    &merged,
+                    config,
+                    &segment_dir.join(&filename),
+                    &scratch,
+                    &memory,
+                )
+                .context("failed to build star-tree index during seal")?;
                 Some(IndexState::built_now(
                     config.config_hash(),
                     Some(size),
