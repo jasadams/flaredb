@@ -1862,10 +1862,10 @@ These are flagged, not resolved here.
    (a) scheduling: implement now, before FLA-251, or after it (recommended: after, so
    the seal/validity change is made once);
    (b) whether to accept delete-only **reconciliation snapshots** (and a one-time
-   backfill for existing tables) to close the eviction, backfill and `.load`
+   backfill for existing tables) to close the backfill and `.load`
    divergences in section 4, or to accept a named staleness bound by folding them into
    the next seal. Without one of these, FlareDB hides rows that other engines see
-   forever after eviction or a pre-existing table;
+   forever for a pre-existing table;
    (c) external maintenance: the document elsewhere suggests another engine's
    `rewrite_position_delete_files`/`expire_snapshots`/`rewrite_data_files` under
    principle 9, but today's recovery rejects rewritten/expired/foreign snapshots

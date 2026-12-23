@@ -210,6 +210,7 @@ impl SealedPublication<'_> {
         // fallible index step happens here, before catalog membership.
         let mut born_invalid: Option<roaring::RoaringBitmap> = None;
         let staged_index = if let Some(ref mgr) = publication_manager {
+            // Manager precedes catalog, matching admission.
             let mut staged = mgr
                 .stage_segment_index(
                     &new_segment_id,
