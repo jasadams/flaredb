@@ -2384,6 +2384,7 @@ async fn a_table_pending_its_rebuild_refuses_load_and_can_be_dropped() {
         "{output}"
     );
     // The local delete fails, after the Iceberg table is gone.
+    std::fs::create_dir_all(tables(&dir).join("events")).unwrap();
     chmod(&["a-w"], &tables(&dir));
     let output = server.repl(".drop events");
     assert!(output.contains("Error: "), "{output}");

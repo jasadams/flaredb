@@ -34,7 +34,7 @@ pub struct IndexJob {
 ///
 /// Each variant carries the data needed to execute that specific action,
 /// keeping the `IndexJob` struct clean and avoiding optional fields.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexAction {
     /// Build or rebuild a star-tree index.
     StarTree {
