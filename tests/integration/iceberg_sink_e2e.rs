@@ -286,6 +286,7 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
             native_uuid: None,
             write_config: SegmentWriteConfig::default(),
             memory_pool: crate::common::unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
@@ -293,7 +294,7 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
     .expect("non-empty batch returns Some");
 
     // The single copy lives in the Iceberg warehouse, NOT in `tables/…`.
-    let loc = meta.parquet_location;
+    let loc = meta.metadata.parquet_location;
     assert!(
         loc.contains(&format!("/{WAREHOUSE_PREFIX}/")) && !loc.contains("/tables/"),
         "single copy must live in the Iceberg warehouse, not tables/…: {loc}"

@@ -264,6 +264,7 @@ impl ReplState {
             bitmaps: Arc::clone(&self.bitmap_registry),
             providers: Arc::clone(&self.table_provider_registry),
             memory_pool: Arc::clone(&self.memory_pool),
+            index_queue: self.indexer.queue(),
         }
     }
 

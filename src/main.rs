@@ -2423,11 +2423,13 @@ mod tests {
                     memory_pool: &(Arc::new(
                         datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
                     ) as Arc<dyn MemoryPool>),
+                    key_columns: None,
                 },
             )
             .await
             .expect("seal")
             .expect("rows were sealed")
+            .metadata
         };
 
         // The data file and the table's metadata files are objects in the store.

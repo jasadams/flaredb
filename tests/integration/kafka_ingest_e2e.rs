@@ -25,11 +25,18 @@ use rust_olap::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
 use rust_olap::catalog::Catalog;
 use rust_olap::health::HealthRegistry;
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::index_state::SidecarKind;
+use rust_olap::indexer::{BackgroundIndexer, IndexQueue};
 use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+use rust_olap::ingestion::mutable_table_provider::{
+    MutableTableProvider, new_table_provider_registry,
+};
 use rust_olap::ingestion::task::{IngestionRuntime, IngestionTask};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+use rust_olap::query_path::{QueryPath, extract_query_path};
+use rust_olap::star_tree::StarTreeConfig;
+use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
 use rust_olap::table_provider::SegmentTable;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::PartitionUpsertManager;
@@ -59,8 +66,14 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 }
 
 fn runtime(cap: usize) -> Arc<IngestionRuntime> {
+    runtime_queueing_to(cap, IndexQueue::default())
+}
+
+/// A runtime whose seals hand the indexes they could not build to `queue`.
+fn runtime_queueing_to(cap: usize, queue: IndexQueue) -> Arc<IngestionRuntime> {
     Arc::new(IngestionRuntime::new(
-        Arc::new(GreedyMemoryPool::new(cap)) as Arc<dyn MemoryPool>
+        Arc::new(GreedyMemoryPool::new(cap)) as Arc<dyn MemoryPool>,
+        queue,
     ))
 }
 
@@ -100,6 +113,7 @@ impl Warehouse {
 /// task per partition.
 struct Source {
     provider: Arc<MutableTableProvider>,
+    bitmaps: BitmapRegistry,
     segments: Vec<Arc<MutableSegment>>,
     tasks: Vec<IngestionTask>,
     health: HealthRegistry,
@@ -263,6 +277,7 @@ async fn register(
     tune(spec.partitions[0], &mut config);
     Source {
         provider,
+        bitmaps,
         segments,
         tasks,
         health,
@@ -1068,7 +1083,8 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
         usize::MAX / 2,
     ));
     let measure_runtime = Arc::new(IngestionRuntime::new(
-        Arc::clone(&measure) as Arc<dyn MemoryPool>
+        Arc::clone(&measure) as Arc<dyn MemoryPool>,
+        IndexQueue::default(),
     ));
     let mut figure_reservation = measure_runtime.reserve_table(&sized).unwrap();
     figure_reservation.grow(1).unwrap();
@@ -1079,7 +1095,8 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
         limit,
     ));
     let runtime = Arc::new(IngestionRuntime::new(
-        Arc::clone(&pool) as Arc<dyn MemoryPool>
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        IndexQueue::default(),
     ));
     let source = register(
         &runtime,
@@ -1542,6 +1559,237 @@ async fn a_seal_builds_the_range_index_the_table_configures() {
     assert!(index.exists(), "seal must build {}", index.display());
     source.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// FLA-263: a seal whose index cannot be built still publishes its rows
+// ---------------------------------------------------------------------------
+
+async fn query(ctx: &SessionContext, sql: &str) -> Vec<String> {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let columns: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    datafusion::arrow::util::display::array_value_to_string(column, row).unwrap()
+                })
+                .collect();
+            rows.push(columns.join(","));
+        }
+    }
+    rows
+}
+
+/// A session over the table's sealed segments, as queries see it once nothing
+/// is buffered.
+fn sealed_session(warehouse: &Warehouse, source: &Source) -> SessionContext {
+    common::create_test_session_with_bitmaps(
+        &warehouse.catalog,
+        &warehouse.dir,
+        None,
+        None,
+        None,
+        Arc::clone(&warehouse.sink),
+        Arc::clone(&source.bitmaps),
+    )
+    .0
+}
+
+fn live_session(source: &Source) -> SessionContext {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&source.provider) as _)
+        .unwrap();
+    ctx
+}
+
+async fn wait_indexed(warehouse: &Warehouse, table: &str, kind: SidecarKind) {
+    wait_until("the background indexer builds the missing index", || {
+        warehouse
+            .catalog
+            .read()
+            .unwrap()
+            .get_table(table)
+            .unwrap()
+            .segments()
+            .iter()
+            .all(|segment| segment.indexes.get(kind).is_some())
+    })
+    .await;
+}
+
+/// Seal twice while no index can be built, check the rows and that ingestion
+/// carries on, then remove the cause and wait for the indexes.
+async fn seal_twice_with_blocked_indexes(
+    table: &str,
+    settings: TableSettings,
+    kinds: &[SidecarKind],
+    batches: [&[(&str, i64)]; 2],
+    expected: [&[&str]; 2],
+) -> (Warehouse, Source) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let broker = redpanda::Broker::start().await;
+    let warehouse = Warehouse::new().await;
+    let registry = new_table_provider_registry();
+    let mut indexer = BackgroundIndexer::new(Arc::clone(&warehouse.catalog), warehouse.dir.clone())
+        .with_provider_registry(Arc::clone(&registry));
+    let runtime = runtime_queueing_to(8 * 1024 * 1024, indexer.queue());
+    broker.create_topic(table, 1).await;
+    let upsert = settings.upsert.is_some();
+    warehouse
+        .sink
+        .create_table(&warehouse.catalog, table, &schema(), settings)
+        .await
+        .unwrap();
+
+    let table_dir = warehouse.dir.join("tables").join(table);
+    std::fs::create_dir_all(&table_dir).unwrap();
+    let _restore = Writable(table_dir.clone());
+    std::fs::set_permissions(&table_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let source = register(
+        &runtime,
+        &warehouse,
+        broker.brokers(),
+        &Spec {
+            table,
+            topic: table,
+            partitions: &[0],
+            upsert,
+            resume: None,
+        },
+        |_, _| {},
+    )
+    .await;
+    registry
+        .write()
+        .unwrap()
+        .insert(table.to_owned(), Arc::clone(&source.provider));
+    runtime.start_source(&source.config).unwrap();
+
+    let producer = broker.producer();
+    let mut sent = 0;
+    for (batch, expected) in batches.into_iter().zip(expected) {
+        for (city, population) in batch {
+            redpanda::send(&producer, table, 0, &record(city, *population)).await;
+            sent += 1;
+        }
+        wait_until("the records", || source.stats(0).rows_ingested() == sent).await;
+        source.tasks[0].flush().await.unwrap();
+        assert_eq!(
+            warehouse.committed(table, 0).await,
+            Some(i64::try_from(sent).unwrap() - 1)
+        );
+        let sql = "SELECT city, population FROM t ORDER BY city";
+        assert_eq!(query(&live_session(&source), sql).await, expected);
+    }
+    for segment in warehouse
+        .catalog
+        .read()
+        .unwrap()
+        .get_table(table)
+        .unwrap()
+        .segments()
+    {
+        for kind in kinds {
+            assert!(segment.indexes.get(*kind).is_none(), "{kind:?}");
+        }
+    }
+    assert_eq!(indexer.pending_for_table(table), 2 * kinds.len());
+
+    indexer.start();
+    std::fs::set_permissions(&table_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for kind in kinds {
+        wait_indexed(&warehouse, table, *kind).await;
+    }
+    indexer.shutdown().await;
+    source.tasks[0].shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    drop(broker);
+    (warehouse, source)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seal_whose_indexes_fail_publishes_its_rows_and_ingestion_carries_on() {
+    let star_tree = StarTreeConfig {
+        dimensions_split_order: vec!["city".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "population".to_owned(),
+            functions: vec![AggregationFunction::Sum],
+        }],
+        max_leaf_records: 1,
+    };
+    let (warehouse, source) = seal_twice_with_blocked_indexes(
+        "unindexed",
+        TableSettings {
+            star_tree: Some(star_tree),
+            inverted_columns: Some(vec!["city".to_owned()]),
+            range_columns: Some(vec!["population".to_owned()]),
+            ..Default::default()
+        },
+        &[
+            SidecarKind::StarTree,
+            SidecarKind::Inverted,
+            SidecarKind::Range,
+        ],
+        [&[("a", 1), ("b", 2)], &[("a", 3)]],
+        [&["a,1", "b,2"], &["a,1", "a,3", "b,2"]],
+    )
+    .await;
+
+    let ctx = sealed_session(&warehouse, &source);
+    let sums = "SELECT city, SUM(population) FROM unindexed GROUP BY city ORDER BY city";
+    let info = extract_query_path(
+        &ctx.sql(sums)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert_eq!(info.scan_segments, 0, "{info:?}");
+    assert_eq!(info.indexed_segments, 2, "{info:?}");
+    assert_eq!(query(&ctx, sums).await, ["a,4", "b,2"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_seal_whose_indexes_fail_shows_each_key_once_with_its_latest_row() {
+    let (warehouse, source) = seal_twice_with_blocked_indexes(
+        "upserted",
+        TableSettings {
+            upsert: Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["city".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+            inverted_columns: Some(vec!["city".to_owned()]),
+            ..Default::default()
+        },
+        &[SidecarKind::Inverted],
+        [&[("a", 1), ("b", 2), ("a", 3)], &[("b", 4), ("c", 5)]],
+        [&["a,3", "b,2"], &["a,3", "b,4", "c,5"]],
+    )
+    .await;
+
+    let ctx = sealed_session(&warehouse, &source);
+    let count = "SELECT COUNT(*) FROM upserted WHERE city = 'b'";
+    let info = extract_query_path(
+        &ctx.sql(count)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(info.path, QueryPath::InvertedCount, "{info:?}");
+    assert_eq!(query(&ctx, count).await, ["1"]);
+    let all = "SELECT city, population FROM upserted ORDER BY city";
+    assert_eq!(query(&ctx, all).await, ["a,3", "b,4", "c,5"]);
 }
 
 // ---------------------------------------------------------------------------

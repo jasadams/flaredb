@@ -857,11 +857,13 @@ pub async fn seal_test_segment(
             native_uuid: None,
             write_config,
             memory_pool: unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("seal_loaded should succeed")
-    .expect("the source file has rows");
+    .expect("the source file has rows")
+    .metadata;
     (schema, metadata)
 }
 
@@ -1492,11 +1494,13 @@ pub async fn seal_with(
             native_uuid: None,
             write_config: spec.write_config,
             memory_pool: unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("seal_segment should succeed")
     .expect("non-empty batches yield a segment")
+    .metadata
 }
 
 /// [`seal_with`] with no sidecar indexes and default write options.

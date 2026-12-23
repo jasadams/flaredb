@@ -88,11 +88,13 @@ async fn seal(
             native_uuid: Some(native_uuid),
             write_config: SegmentWriteConfig::default(),
             memory_pool: crate::common::unbounded_pool(),
+            key_columns: None,
         },
     )
     .await
     .expect("seal the events segment")
     .expect("a non-empty batch yields a segment")
+    .metadata
 }
 
 /// The `id` column of a one-column query, in result order.

@@ -22,7 +22,9 @@ use crate::iceberg_sink::{CommittedDataFile, CommittedSnapshot, IcebergSink};
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
-use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexRecordState, SegmentIndexes};
+use crate::index_state::{
+    INDEXES_FILENAME, IndexRecord, IndexRecordState, SegmentIndexes, SidecarKind,
+};
 use crate::ingestion::mutable_table_provider::MutableTableProvider;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
@@ -327,7 +329,22 @@ fn install_committed_state(
                 if record.parquet_location == file.url
                     && u64::try_from(record.row_count)? == file.record_count =>
             {
-                record.indexes
+                // A record can outlive a file that never reached the disk:
+                // such an index is not there, and is rebuilt.
+                let mut indexes = record.indexes;
+                for kind in [
+                    SidecarKind::StarTree,
+                    SidecarKind::Inverted,
+                    SidecarKind::Range,
+                ] {
+                    if indexes
+                        .get(kind)
+                        .is_some_and(|state| !state.files_exist(&segment_dir))
+                    {
+                        indexes.set(kind, None);
+                    }
+                }
+                indexes
             }
             IndexRecordState::Legacy(_) => {
                 // A record from an older server names no generation. The
