@@ -604,68 +604,6 @@ async fn background_indexer_rebuilds_with_new_config() {
 }
 
 // ---------------------------------------------------------------------------
-// Cancel jobs for table
-// ---------------------------------------------------------------------------
-
-/// Cancel pending jobs for a specific table. Verify that only that table's
-/// jobs are removed and other tables' jobs are unaffected.
-#[tokio::test]
-async fn cancel_jobs_removes_only_target_table() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().join("data");
-
-    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
-    let indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
-
-    let config = cities_config();
-    let hash = config.config_hash();
-
-    indexer.submit(vec![
-        IndexJob {
-            table_name: "orders".to_owned(),
-            segment_id: "seg1".to_owned(),
-            action: IndexAction::StarTree {
-                config: config.clone(),
-                config_hash: hash.clone(),
-            },
-        },
-        IndexJob {
-            table_name: "events".to_owned(),
-            segment_id: "seg2".to_owned(),
-            action: IndexAction::StarTree {
-                config: config.clone(),
-                config_hash: hash.clone(),
-            },
-        },
-        IndexJob {
-            table_name: "orders".to_owned(),
-            segment_id: "seg3".to_owned(),
-            action: IndexAction::StarTree {
-                config: config.clone(),
-                config_hash: hash.clone(),
-            },
-        },
-    ]);
-
-    assert_eq!(indexer.status().pending, 3);
-
-    indexer.cancel_jobs_for_table("orders");
-
-    let status = indexer.status();
-    assert_eq!(status.pending, 1, "only the events job should remain");
-    assert_eq!(
-        indexer.pending_for_table("events"),
-        1,
-        "events job should still be pending"
-    );
-    assert_eq!(
-        indexer.pending_for_table("orders"),
-        0,
-        "orders jobs should be cancelled"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Config hash — change detection
 // ---------------------------------------------------------------------------
 

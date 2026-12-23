@@ -88,10 +88,6 @@ pub async fn handle_index_set(
 
     let is_rebuild = existing_hash.is_some();
 
-    if is_rebuild {
-        indexer.cancel_jobs(table_name, SidecarKind::StarTree);
-    }
-
     sink.update_table_config(catalog, table_name, |settings| {
         settings.star_tree = Some(config.clone());
     })
@@ -187,8 +183,6 @@ async fn handle_index_drop(
             action: IndexAction::DeleteStarTree,
         })
         .collect();
-
-    indexer.cancel_jobs(table_name, SidecarKind::StarTree);
 
     let job_count = jobs.len();
     indexer.submit(jobs);
@@ -412,55 +406,5 @@ mod tests {
             lines[3].starts_with("  Waiting to retry: 1, last error: "),
             "{lines:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn dropping_the_star_tree_leaves_the_queued_builds_of_other_indexes() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let sink = IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
-            .await
-            .unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
-        let schema = Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("name", DataType::Utf8, true),
-        ]);
-        let star_tree = StarTreeConfig {
-            dimensions_split_order: vec!["name".to_owned()],
-            metric_aggregations: vec![rust_olap::star_tree::config::MetricAggregation {
-                column: "id".to_owned(),
-                functions: vec![rust_olap::star_tree::config::AggregationFunction::Sum],
-            }],
-            max_leaf_records: 1,
-        };
-        sink.create_table(
-            &catalog,
-            "events",
-            &schema,
-            TableSettings {
-                star_tree: Some(star_tree),
-                inverted_columns: Some(vec!["name".to_owned()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
-        indexer.submit(vec![IndexJob {
-            table_name: "events".to_owned(),
-            segment_id: "segment".to_owned(),
-            action: IndexAction::InvertedIndex {
-                columns: vec!["name".to_owned()],
-                config_hash: "hash".to_owned(),
-            },
-        }]);
-
-        handle_index_drop(&catalog, &sink, &data_dir, "events", &indexer)
-            .await
-            .unwrap();
-
-        assert_eq!(indexer.pending_for_table("events"), 1);
     }
 }

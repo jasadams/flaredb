@@ -141,8 +141,8 @@ record is written only for files that are complete and synced). Queries scan the
 missing kind. The failure is logged with its cause and the job goes to the indexer's queue
 (`IndexQueue`), which retries it with a delay that doubles from 1 s to at most 5 minutes, as
 ClickHouse postpones a failed mutation. The first failure is logged as an error and repeats at
-debug level; a waiting job holds only its queue entry. A job whose segment, table or config has
-gone is dropped. `.index <table> status` shows per kind how many segments are indexed, the
+debug level; a waiting job holds only its queue entry. After each REPL command, jobs whose segment,
+table or index config the command removed or changed are dropped, waiting ones included. `.index <table> status` shows per kind how many segments are indexed, the
 pending builds, and how many wait to retry with the latest cause. The queue is in memory:
 shutdown discards waiting jobs, and startup finds every segment without a recorded index (or
 whose recorded files are missing) and queues it again.

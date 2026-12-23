@@ -178,7 +178,11 @@ pub async fn seal_segment(
     // Taken from exactly the rows about to be written, after any sort. Only the
     // hashes are held: no buffer of the batches stays alive for them.
     let key_hashes = key_columns
-        .map(|columns| row_key_hashes(prepared.as_deref().unwrap_or(&batches), &schema, columns))
+        .map(|columns| {
+            crate::blocking::in_place(|| {
+                row_key_hashes(prepared.as_deref().unwrap_or(&batches), &schema, columns)
+            })
+        })
         .transpose()?;
 
     let commit = SegmentCommit {

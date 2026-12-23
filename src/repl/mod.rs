@@ -1027,8 +1027,24 @@ fn parse_load_args(args: &str) -> Option<(&str, &str)> {
     Some((path.trim_end(), table_name))
 }
 
+/// Run one command or statement.
+pub async fn handle_input(
+    ctx: &SessionContext,
+    input: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    query_timeout: std::time::Duration,
+) -> Result<bool> {
+    let outcome = run_input(ctx, input, data_dir, catalog, repl_state, query_timeout).await;
+    // A command can drop a table or change its index configuration, including
+    // one that then fails.
+    repl_state.indexer.cancel_stale_jobs();
+    outcome
+}
+
 #[allow(clippy::too_many_lines)]
-async fn handle_input(
+async fn run_input(
     ctx: &SessionContext,
     input: &str,
     data_dir: &Path,

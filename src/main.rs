@@ -901,6 +901,69 @@ mod tests {
         state
     }
 
+    /// FLA-263: a failed index job waits to be retried. It goes when its table
+    /// or configuration does, and only then.
+    #[tokio::test]
+    async fn waiting_index_jobs_go_with_the_table_or_config_they_were_for() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        let ctx = SessionContext::new();
+        let create = r#".create t '[{"name":"id","type":"Int64","nullable":true},{"name":"name","type":"Utf8","nullable":true}]'"#;
+        let load = format!(".load {} t", csv.display());
+        // A plain file where the table's directory goes: no index can be written.
+        std::fs::create_dir_all(data_dir.join("tables")).expect("tables dir");
+        let block = || std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        macro_rules! run {
+            ($command:expr) => {
+                crate::repl::handle_input(
+                    &ctx,
+                    $command,
+                    &data_dir,
+                    &catalog,
+                    &mut state,
+                    Duration::from_secs(30),
+                )
+                .await
+                .expect("command")
+            };
+        }
+        let waiting = |state: &ReplState| state.indexer.pending_for_table("t");
+
+        run!(create);
+        block();
+        run!(".inverted t set name");
+        run!(&load);
+        assert_eq!(waiting(&state), 1);
+
+        // The same columns again queue nothing, so the job is still wanted.
+        run!(".inverted t set name");
+        assert_eq!(waiting(&state), 1);
+
+        // Another index coming and going leaves it.
+        run!(
+            r#".index t set '{"dimensions_split_order":["name"],"metric_aggregations":[{"column":"id","functions":["SUM"]}]}'"#
+        );
+        run!(".index t drop");
+        assert!(state.indexer.queue().waiting_for_table("t").is_some());
+
+        run!(".inverted t clear");
+        assert_eq!(waiting(&state), 0);
+
+        run!(".inverted t set name");
+        run!(&load);
+        assert_eq!(waiting(&state), 1);
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+        run!(".drop t");
+        run!(create);
+        assert_eq!(waiting(&state), 0);
+        assert!(state.indexer.queue().waiting_for_table("t").is_none());
+        state.indexer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn handle_load_rejects_incompatible_schema() {
         let tmp = TempDir::new().expect("should create temp dir");

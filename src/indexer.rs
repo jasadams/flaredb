@@ -564,19 +564,13 @@ impl BackgroundIndexer {
         self.queue.pending_for_table(table_name)
     }
 
-    /// Remove all pending jobs for a specific table from the queue.
-    ///
-    /// Jobs that are currently being processed are not affected. The total
-    /// counter is adjusted downward to reflect the cancelled jobs so that
-    /// the status remains consistent.
-    pub fn cancel_jobs_for_table(&self, table_name: &str) {
-        self.queue.cancel(|job| job.table_name == table_name);
-    }
-
-    /// As [`Self::cancel_jobs_for_table`], for one kind of index only.
-    pub fn cancel_jobs(&self, table_name: &str, kind: SidecarKind) {
-        self.queue
-            .cancel(|job| job.table_name == table_name && sidecar_kind(&job.action) == kind);
+    /// Remove queued jobs that no longer apply: the table or segment is gone,
+    /// or the index configuration they were queued for has changed. A job
+    /// waiting to be retried would otherwise stay, with its error, until it
+    /// fell due. Call after anything that drops a table or changes its
+    /// configuration.
+    pub fn cancel_stale_jobs(&self) {
+        self.queue.cancel(|job| !job_is_current(&self.catalog, job));
     }
 }
 
@@ -850,11 +844,14 @@ async fn load_index_source_batches(
             .1
     };
     // Iceberg stores some types wider than the table declares them. An index
-    // records the types it was built from, so build from the table's.
-    batches
-        .iter()
-        .map(|batch| crate::iceberg_schema::cast_batch_to_schema(batch, source.table.schema()))
-        .collect()
+    // records the types it was built from, so build from the table's. Each
+    // original is released as its copy is made.
+    crate::blocking::in_place(|| {
+        batches
+            .into_iter()
+            .map(|batch| crate::iceberg_schema::cast_batch_to_schema(&batch, source.table.schema()))
+            .collect()
+    })
 }
 
 fn build_staged_index(
@@ -1226,72 +1223,43 @@ mod tests {
         assert_eq!(status.total, 3, "total should accumulate across submits");
     }
 
-    // -- cancel_jobs_for_table tests --
+    // -- cancel_stale_jobs --
 
     #[test]
-    fn cancel_removes_jobs_for_target_table_only() {
+    fn stale_jobs_are_removed_and_current_ones_kept() {
         let tmp = tempfile::TempDir::new().expect("should create temp dir");
         let indexer = create_test_indexer(tmp.path());
+        {
+            let mut cat = indexer.catalog.write().expect("write lock");
+            cat.create_table(
+                "events",
+                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            )
+            .expect("create table");
+            cat.add_segment(
+                "events",
+                crate::catalog::SegmentMetadata {
+                    id: "seg1".to_owned(),
+                    row_count: 1,
+                    size_bytes: 1,
+                    parquet_location: "data.parquet".to_owned(),
+                    indexes: crate::index_state::SegmentIndexes::default(),
+                },
+            )
+            .expect("add segment");
+        }
 
         indexer.submit(vec![
-            test_job("orders", "seg1", star_tree_build_action()),
-            test_job("events", "seg2", star_tree_build_action()),
-            test_job("orders", "seg3", star_tree_build_action()),
-            test_job("events", "seg4", IndexAction::DeleteStarTree),
-            test_job("orders", "seg5", IndexAction::DeleteStarTree),
+            test_job("events", "seg1", IndexAction::DeleteStarTree),
+            test_job("events", "gone", IndexAction::DeleteStarTree),
+            test_job("dropped", "seg1", IndexAction::DeleteStarTree),
+            test_job("events", "seg1", star_tree_build_action()),
         ]);
-
-        indexer.cancel_jobs_for_table("orders");
-
-        let status = indexer.status();
-        assert_eq!(
-            status.pending, 2,
-            "should have 2 pending jobs after cancelling 3 'orders' jobs"
-        );
-        assert_eq!(
-            status.total, 2,
-            "total should be adjusted down by cancelled count"
-        );
-
-        // Verify the remaining jobs are all for 'events'.
-        let queue = indexer.queue.jobs();
-        for queued in queue.iter() {
-            assert_eq!(
-                queued.job.table_name, "events",
-                "only 'events' jobs should remain in queue"
-            );
-        }
-    }
-
-    #[test]
-    fn cancel_nonexistent_table_is_no_op() {
-        let tmp = tempfile::TempDir::new().expect("should create temp dir");
-        let indexer = create_test_indexer(tmp.path());
-
-        indexer.submit(vec![test_job("events", "seg1", star_tree_build_action())]);
-        indexer.cancel_jobs_for_table("nonexistent");
+        indexer.cancel_stale_jobs();
 
         let status = indexer.status();
-        assert_eq!(
-            status.pending, 1,
-            "pending should not change when cancelling nonexistent table"
-        );
-        assert_eq!(
-            status.total, 1,
-            "total should not change when cancelling nonexistent table"
-        );
-    }
-
-    #[test]
-    fn cancel_on_empty_queue_is_no_op() {
-        let tmp = tempfile::TempDir::new().expect("should create temp dir");
-        let indexer = create_test_indexer(tmp.path());
-
-        indexer.cancel_jobs_for_table("events");
-
-        let status = indexer.status();
-        assert_eq!(status.pending, 0, "pending should remain 0");
-        assert_eq!(status.total, 0, "total should remain 0");
+        assert_eq!((status.pending, status.total), (1, 1));
+        assert_eq!(indexer.pending_for_table("events"), 1);
     }
 
     // -- shutdown tests --
