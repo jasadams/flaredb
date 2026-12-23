@@ -117,6 +117,7 @@ fn local_segment(
         Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
         "",
         indexes,
+        None,
     )
 }
 
@@ -643,6 +644,7 @@ async fn inverted_index_row_group_pruning() {
             Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
             "",
             indexes.clone(),
+            None,
         ),
     )];
     let segment_table = SegmentTable::new(
@@ -778,6 +780,7 @@ async fn inverted_index_row_group_pruning_s3() {
         Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
         "",
         indexes.clone(),
+        None,
     );
 
     // Sanity: the segment must report the s3 URL so build_group_scan_config sees
@@ -1808,6 +1811,7 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
         Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
         "",
         record.indexes,
+        None,
     );
 
     (schema, Arc::new(segment))
@@ -1908,6 +1912,7 @@ async fn build_s3_segment_tenant_inverted_only(
         Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
         "",
         record.indexes,
+        None,
     );
 
     (schema, Arc::new(segment))

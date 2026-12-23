@@ -374,6 +374,9 @@ pub fn sealed_parquet_segment_with(
     use crate::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
+    let star_tree_hash = star_tree_config
+        .as_ref()
+        .map(crate::star_tree::StarTreeConfig::config_hash);
     crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
         segment_dir,
         schema,
@@ -391,6 +394,7 @@ pub fn sealed_parquet_segment_with(
         Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
         "",
         metadata.indexes.clone(),
+        star_tree_hash.as_deref(),
     )
 }
 

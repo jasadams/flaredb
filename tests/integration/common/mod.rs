@@ -1564,6 +1564,7 @@ pub fn sealed_segment(
     use rust_olap::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
+    let star_tree_hash = star_tree_config.as_ref().map(StarTreeConfig::config_hash);
     Arc::new(
         rust_olap::parquet_segment::ParquetSegment::with_index_cache_and_location(
             data_dir.join("tables").join(table).join(&meta.id),
@@ -1582,6 +1583,7 @@ pub fn sealed_segment(
             Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
             table,
             meta.indexes.clone(),
+            star_tree_hash.as_deref(),
         ),
     )
 }

@@ -2196,6 +2196,11 @@ impl SegmentQueryPlanner {
             }
         });
 
+        // The configuration is the table's, so one hash serves every segment.
+        let star_tree_hash = index_inputs
+            .star_tree_config
+            .map(crate::star_tree::config::StarTreeConfig::config_hash);
+
         // Populate cache misses. Using an explicit loop (rather than
         // or_insert_with inside Iterator::map) lets us propagate errors — in
         // particular, the early-failure when a segment has a remote
@@ -2218,7 +2223,13 @@ impl SegmentQueryPlanner {
                 segment_id = %seg.id,
                 "segment cache miss — creating lazy-loaded segment"
             );
-            let ps = self.create_cached_segment(table_name, seg, table_schema, index_inputs)?;
+            let ps = self.create_cached_segment(
+                table_name,
+                seg,
+                table_schema,
+                index_inputs,
+                star_tree_hash.as_deref(),
+            )?;
             cache.insert(key, Arc::new(ps));
         }
 
@@ -2243,6 +2254,7 @@ impl SegmentQueryPlanner {
         seg: &crate::catalog::SegmentMetadata,
         table_schema: &SchemaRef,
         index_inputs: &TableIndexInputs<'_>,
+        star_tree_hash: Option<&str>,
     ) -> Result<ParquetSegment> {
         let TableIndexInputs {
             star_tree_config,
@@ -2293,7 +2305,12 @@ impl SegmentQueryPlanner {
         let ps = ps.with_index_columns(inverted_columns.cloned(), bloom_columns.cloned());
         // Route index artifact resolution through the shared index catalog
         // seam (FLA Phase 1).
-        let ps = ps.with_index_catalog(Arc::clone(index_catalog), table_name, seg.indexes.clone());
+        let ps = ps.with_index_catalog(
+            Arc::clone(index_catalog),
+            table_name,
+            seg.indexes.clone(),
+            star_tree_hash,
+        );
         Ok(ps)
     }
 }
@@ -3819,6 +3836,7 @@ mod tests {
                     Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
                     "",
                     indexes.clone(),
+                    None,
                 ),
             )
         };

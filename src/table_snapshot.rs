@@ -410,6 +410,7 @@ impl CatalogCapture {
                     Arc::clone(&self.index_catalog),
                     &self.table_name,
                     segment.indexes.clone(),
+                    None,
                 );
                 Arc::new(ps)
             })

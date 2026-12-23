@@ -393,6 +393,7 @@ impl ParquetSegment {
         catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
         table_name: &str,
         indexes: crate::index_state::SegmentIndexes,
+        star_tree_hash: Option<&str>,
     ) -> Self {
         let table: Arc<str> = Arc::from(table_name);
         let binding = match DataLocation::of(&self.parquet_location) {
@@ -409,9 +410,9 @@ impl ParquetSegment {
         };
         // An index built under another configuration or file format is not
         // used; the segment is scanned until it has been rebuilt.
-        self.has_star_tree_file = self.star_tree_config.as_ref().is_some_and(|config| {
+        self.has_star_tree_file = star_tree_hash.is_some_and(|hash| {
             indexes.star_tree.as_ref().is_some_and(|state| {
-                state.config_hash == config.config_hash() && state.files_exist(&self.segment_dir)
+                state.config_hash == hash && state.files_exist(&self.segment_dir)
             })
         });
         self.indexes = self
@@ -3365,6 +3366,7 @@ mod tests {
             100 * 1024 * 1024,
         ));
 
+        let star_tree_hash = config.as_ref().map(StarTreeConfig::config_hash);
         // Create segment in lazy mode — star_tree_index should be None.
         let segment = ParquetSegment::with_index_cache_and_location(
             segment_dir,
@@ -3382,7 +3384,8 @@ mod tests {
         .with_index_catalog(
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
             "",
-            meta.indexes.clone(),
+            meta.indexes,
+            star_tree_hash.as_deref(),
         );
 
         let request = AggregationRequest {
@@ -3578,6 +3581,7 @@ mod tests {
         let max_bytes = std::cmp::max(size_a, size_b);
         let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(max_bytes));
 
+        let star_tree_hash = config_a.as_ref().map(StarTreeConfig::config_hash);
         // Create segment A in lazy mode with the shared cache.
         let segment_a = ParquetSegment::with_index_cache_and_location(
             seg_dir_a.clone(),
@@ -3596,6 +3600,7 @@ mod tests {
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
             "",
             meta_a.indexes.clone(),
+            star_tree_hash.as_deref(),
         );
 
         let request = AggregationRequest {
@@ -4227,6 +4232,7 @@ mod tests {
             Arc::new(crate::index_catalog::ManifestIndexCatalog::empty()),
             "",
             meta.indexes.clone(),
+            None,
         )
         .with_index_columns(inverted_columns, bloom_columns);
         (segment, inverted_cache, bloom_cache)

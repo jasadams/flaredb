@@ -163,11 +163,24 @@ All of it is counted in the shared memory pool under the consumer `star-tree-bui
 (`src/star_tree/memory.rs`), charged as buffers are allocated and released when they are dropped;
 nothing is set aside. A seal, a `.load` and the background rebuild are never refused (the segment
 is already committed to Iceberg): a full pool is over-committed and queries spill or fail until it
-fits. That over-commit is at most the number of builds running at once (a sealing partition lane, each
-`.load`, and the one background rebuild) times the peak of one. Measured as process memory above
-the same work without a star-tree, one build peaks at about 50 MB for a 262,145-row segment
-(4.8 million tree rows) and about 140 MB for a 1,000,000-row `.load`. `CREATE STARTREE INDEX` on a
+fits. That over-commit is at most the number of builds running at once times
+the peak of one, and at most three run: one seal (the node has one persistence lane,
+`src/ingestion/task.rs`), one background rebuild, and one `.load` (only the REPL issues it, and
+it runs one command at a time). The pool's peak for one build is 21 MB for a 262,145-row segment
+with 4.8 million tree rows, equal to the live heap it adds; process memory rose by about 50 MB,
+the difference being freed pages the allocator keeps. A 1,000,000-row `.load` adds about 140 MB of
+process memory. `CREATE STARTREE INDEX` on a
 foreign table is refused with an error when the pool cannot cover its build.
+
+The temporary files are much larger than the index they produce, because every row of the tree is
+written to them uncompressed. Peak disk use while building, index included: about 500 MB for the
+262,145-row segment above (117 MB index; 235 MB for the same rows within one day, 55 MB index) and
+1.8 GB for a 1,000,000-row `.load` (441 MB index). A full disk fails the build, and its temporary
+files are removed. In a seal or a `.load` the rows are already committed to Iceberg but are not
+published, so queries do not see them until a restart, which recovers the segment and queues its
+index: a seal is retried three times and then stops that table's ingestion; `.load` reports the
+error (running it again would load the rows twice). A failed background rebuild leaves the segment
+scanned, and the next start queues it again.
 
 ## 7. Ingestion
 

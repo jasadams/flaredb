@@ -312,6 +312,7 @@ fn sealed_segment(
     let metadata = sealed_metadata(catalog, id);
     let location = metadata.parquet_location.clone();
     let size = std::fs::metadata(&location).unwrap().len();
+    let star_tree_hash = star_tree.as_ref().map(StarTreeConfig::config_hash);
     ParquetSegment::with_index_cache_and_location(
         root.join("tables/events").join(id),
         schema,
@@ -329,6 +330,7 @@ fn sealed_segment(
         Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
         "events",
         metadata.indexes,
+        star_tree_hash.as_deref(),
     )
 }
 
@@ -525,6 +527,7 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
             Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
             "",
             indexes,
+            None,
         ),
     );
     let store = InMemory::new();
@@ -783,6 +786,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     parts.object_store = Some(config.clone());
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     let schema = catalog_schema(&catalog);
+    let star_tree_hash = index.config_hash();
     let segment = Arc::new(
         ParquetSegment::with_index_cache_and_location(
             directory,
@@ -802,6 +806,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
             Arc::new(rust_olap::index_catalog::ManifestIndexCatalog::empty()),
             "events",
             sealed_metadata(&catalog, &id).indexes,
+            Some(&star_tree_hash),
         ),
     );
     ctx.register_table(
