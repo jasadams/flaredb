@@ -1665,7 +1665,7 @@ async fn seal_twice_with_blocked_indexes(
             warehouse.committed(table, 0).await,
             Some(i64::try_from(sent).unwrap() - 1)
         );
-        let sql = "SELECT city, population FROM t ORDER BY city";
+        let sql = "SELECT city, population FROM t ORDER BY city, population";
         assert_eq!(
             common::query_rows(&live_session(&source), sql).await,
             expected
