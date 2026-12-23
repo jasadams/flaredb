@@ -164,7 +164,9 @@ All of it is counted in the shared memory pool under the consumer `star-tree-bui
 nothing is set aside. A seal, a `.load` and the background rebuild are never refused (the segment
 is already committed to Iceberg): a full pool is over-committed and queries spill or fail until it
 fits. That over-commit is at most the number of builds running at once (a sealing partition lane, each
-`.load`, and the one background rebuild) times the peak of one. `CREATE STARTREE INDEX` on a
+`.load`, and the one background rebuild) times the peak of one. Measured as process memory above
+the same work without a star-tree, one build peaks at about 50 MB for a 262,145-row segment
+(4.8 million tree rows) and about 140 MB for a 1,000,000-row `.load`. `CREATE STARTREE INDEX` on a
 foreign table is refused with an error when the pool cannot cover its build.
 
 ## 7. Ingestion
