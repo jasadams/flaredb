@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, BinaryArray, DictionaryArray, Float64Array,
-    Int32Array, Int64Array, PrimitiveArray, StringArray,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, BinaryArray, DictionaryArray,
+    Float64Array, Int32Array, Int64Array, PrimitiveArray, StringArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hll::HyperLogLog;
 use crate::star_tree::config::AggregationFunction;
-use crate::star_tree::fold::{Number, fold};
+use crate::star_tree::fold::fold;
 use crate::udaf::distinctcounthll_udaf;
 
 /// Requests already contain resolved storage field names, not SQL identifiers.
@@ -1572,9 +1572,8 @@ fn merge_values<T>(
 ) -> Option<T::Native>
 where
     T: ArrowPrimitiveType,
-    T::Native: Number,
 {
-    let mut acc = (func == AggFunction::Count).then_some(<T::Native as Number>::ZERO);
+    let mut acc = (func == AggFunction::Count).then_some(<T::Native as ArrowNativeTypeOp>::ZERO);
     for i in indices {
         let value = arr.is_valid(i).then(|| arr.value(i));
         fold(&mut acc, value, func.into());

@@ -3831,3 +3831,68 @@ async fn float_min_max_merge_nan_and_signed_zeros_across_segments() {
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Group keys
+// ---------------------------------------------------------------------------
+
+/// The same table twice, split on `dimensions` in that order with `SUM(v)`, and
+/// without the star-tree.
+async fn split_on(
+    dimensions: &[&str],
+    csv: &str,
+) -> (OptimizationTestHarness, OptimizationTestHarness) {
+    let config = StarTreeConfig {
+        dimensions_split_order: dimensions.iter().map(|&name| name.to_owned()).collect(),
+        metric_aggregations: vec![MetricAggregation {
+            column: "v".to_owned(),
+            functions: vec![AggregationFunction::Sum],
+        }],
+        max_leaf_records: 1,
+    };
+    let indexed = OptimizationTestHarness::builder()
+        .table("t", csv)
+        .star_tree_config(config)
+        .build()
+        .await;
+    let scanned = OptimizationTestHarness::builder()
+        .table("t", csv)
+        .build()
+        .await;
+    (indexed, scanned)
+}
+
+#[tokio::test]
+async fn group_by_in_another_order_than_the_split_order() {
+    // `j` has more values than `k`, so a key read in the wrong order cannot
+    // even be decoded.
+    let (indexed, scanned) =
+        split_on(&["k", "j"], "k,j,v\na,x,1\nb,x,2\nb,y,4\na,z,8\nb,w,16\n").await;
+    indexed
+        .assert_uses_index("SELECT j, k, SUM(v) FROM t GROUP BY j, k ORDER BY j, k")
+        .await;
+    for sql in [
+        "SELECT j, k, SUM(v) FROM t GROUP BY j, k ORDER BY j, k",
+        "SELECT j, k, SUM(v) FROM t WHERE k = 'b' GROUP BY j, k ORDER BY j, k",
+        "SELECT j, k, SUM(v) FROM t WHERE j <> 'x' GROUP BY j, k ORDER BY j, k",
+    ] {
+        assert_index_matches_scan(&indexed, &scanned, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn group_by_five_dimensions_keeps_every_group_apart() {
+    let (indexed, scanned) = split_on(
+        &["a", "b", "c", "d", "e"],
+        "a,b,c,d,e,v\np,p,p,p,x,1\np,p,p,p,y,2\np,p,p,p,y,4\nq,p,p,p,x,8\n",
+    )
+    .await;
+    let sql = "SELECT a, b, c, d, e, SUM(v) FROM t GROUP BY a, b, c, d, e \
+               ORDER BY a, b, c, d, e";
+    indexed.assert_uses_index(sql).await;
+    assert_index_matches_scan(&indexed, &scanned, sql).await;
+    // The same groups, gathered from leaf rows under a filter.
+    let filtered = "SELECT a, b, c, d, e, SUM(v) FROM t WHERE e <> 'z' \
+                    GROUP BY a, b, c, d, e ORDER BY a, b, c, d, e";
+    assert_index_matches_scan(&indexed, &scanned, filtered).await;
+}
