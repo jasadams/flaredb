@@ -147,8 +147,8 @@ async fn register_table_config(
 /// Stage every file before startup recovery sizes and starts the shared pool.
 ///
 /// # Errors
-/// A file that cannot be read or parsed is skipped and the others are still
-/// applied; the error then names each such file.
+/// The directory cannot be read, or one or more files cannot be read, parsed or
+/// applied. Every other file is still applied, and the error names each failure.
 pub async fn load_table_configs(
     tables_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -186,99 +186,96 @@ pub async fn load_table_configs(
         return Ok(());
     }
 
-    let mut parsed = Vec::with_capacity(configs.len());
-    let mut failures = Vec::new();
-    for config_path in configs {
-        match read_table_config(&config_path) {
-            Ok(mut config) => {
-                if let Some(brokers) = broker_override
-                    && let Some(ref mut ingestion) = config.ingestion_config
-                {
-                    brokers.clone_into(&mut ingestion.brokers);
-                }
-                parsed.push((config_path, config));
-            }
-            Err(error) => failures.push(format!("{error:#}")),
-        }
-    }
-
-    let applied = apply_config_files(&parsed, catalog, sink, pk_index, unreadable).await;
-    if failures.is_empty() {
-        return applied;
-    }
-    if let Err(error) = applied {
-        failures.push(format!("{error:#}"));
-    }
-    bail!("table config files not loaded: {}", failures.join("; "))
-}
-
-fn read_table_config(config_path: &Path) -> Result<TableConfig> {
-    let contents = std::fs::read_to_string(config_path)
-        .with_context(|| format!("failed to read config: {}", config_path.display()))?;
-    serde_json::from_str(&contents)
-        .with_context(|| format!("failed to parse config: {}", config_path.display()))
-}
-
-/// Create the tables the parsed files describe, or sync an existing table's
-/// index settings.
-async fn apply_config_files(
-    configs: &[(PathBuf, TableConfig)],
-    catalog: &Arc<RwLock<Catalog>>,
-    sink: &IcebergSink,
-    pk_index: &PkIndexRegistry,
-    unreadable: &std::collections::HashSet<String>,
-) -> Result<()> {
     let mut loaded = 0;
     let mut skipped = 0;
-
-    for (config_path, config) in configs {
-        let table_name = &config.table_name;
-
-        if unreadable.contains(table_name) {
-            eprintln!(
-                "Table '{table_name}' is in Iceberg but its definition cannot be read, \
-                 so its config file {} is skipped",
-                config_path.display()
-            );
-            skipped += 1;
-            continue;
+    let mut failures = Vec::new();
+    for config_path in &configs {
+        match load_table_config_file(
+            config_path,
+            catalog,
+            broker_override,
+            sink,
+            pk_index,
+            unreadable,
+        )
+        .await
+        {
+            Ok(FileOutcome::Created) => loaded += 1,
+            Ok(FileOutcome::Skipped) => skipped += 1,
+            Err(error) => failures.push(format!(
+                "{:#}",
+                error.context(format!("config file {}", config_path.display()))
+            )),
         }
-
-        let exists = {
-            let cat = catalog
-                .read()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            cat.get_table(table_name).is_some()
-        };
-
-        if exists {
-            let updated = sync_index_config_from_file(catalog, config, sink)
-                .await
-                .with_context(|| {
-                    format!("failed to sync index config for existing table '{table_name}'")
-                })?;
-            if updated {
-                println!("Table '{table_name}' already exists, index config updated");
-            } else {
-                println!("Table '{table_name}' already exists, config unchanged");
-            }
-            skipped += 1;
-            continue;
-        }
-
-        register_table_config(config, catalog, sink, pk_index)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to apply table config from {}",
-                    config_path.display()
-                )
-            })?;
-        loaded += 1;
     }
 
     println!("Table configs: {loaded} loaded, {skipped} already existed");
+    if !failures.is_empty() {
+        bail!("table config files not loaded: {}", failures.join("; "));
+    }
     Ok(())
+}
+
+enum FileOutcome {
+    Created,
+    Skipped,
+}
+
+/// Create the table one config file describes, or sync an existing table's index
+/// settings.
+async fn load_table_config_file(
+    config_path: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    broker_override: Option<&str>,
+    sink: &IcebergSink,
+    pk_index: &PkIndexRegistry,
+    unreadable: &std::collections::HashSet<String>,
+) -> Result<FileOutcome> {
+    let contents = std::fs::read_to_string(config_path).context("failed to read")?;
+    let mut config: TableConfig = serde_json::from_str(&contents).context("failed to parse")?;
+
+    if let Some(brokers) = broker_override
+        && let Some(ref mut ingestion) = config.ingestion_config
+    {
+        brokers.clone_into(&mut ingestion.brokers);
+    }
+
+    let table_name = &config.table_name;
+
+    if unreadable.contains(table_name) {
+        eprintln!(
+            "Table '{table_name}' is in Iceberg but its definition cannot be read, \
+             so its config file {} is skipped",
+            config_path.display()
+        );
+        return Ok(FileOutcome::Skipped);
+    }
+
+    let exists = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name).is_some()
+    };
+
+    if exists {
+        let updated = sync_index_config_from_file(catalog, &config, sink)
+            .await
+            .with_context(|| {
+                format!("failed to sync index config for existing table '{table_name}'")
+            })?;
+        if updated {
+            println!("Table '{table_name}' already exists, index config updated");
+        } else {
+            println!("Table '{table_name}' already exists, config unchanged");
+        }
+        return Ok(FileOutcome::Skipped);
+    }
+
+    register_table_config(&config, catalog, sink, pk_index)
+        .await
+        .with_context(|| format!("failed to create table '{table_name}'"))?;
+    Ok(FileOutcome::Created)
 }
 
 /// Make an existing table's inverted, bloom and star-tree settings those of its
@@ -825,9 +822,10 @@ mod tests {
         );
     }
 
-    /// A file that cannot be parsed is reported by name and the rest still load.
+    /// A file that cannot be parsed or applied is reported by name and the rest
+    /// still load.
     #[tokio::test]
-    async fn an_unparsable_config_file_is_named_and_the_others_still_load() {
+    async fn a_bad_config_file_is_named_and_the_others_still_load() {
         let dir = tempfile::tempdir().unwrap();
         let sink = sink(dir.path()).await;
         let configs = tempfile::tempdir().unwrap();
@@ -836,7 +834,8 @@ mod tests {
                 "a",
                 r#"{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}"#,
             ),
-            ("b", r#"{"mode":"FULL","primary_key_columns":["id"]}"#),
+            ("b", r#"{"mode":"FULL","primary_key_columns":["missing"]}"#),
+            ("c", r#"{"mode":"FULL","primary_key_columns":["id"]}"#),
         ] {
             std::fs::write(
                 configs.path().join(format!("{name}.json")),
@@ -862,7 +861,9 @@ mod tests {
         let error = format!("{error:#}");
         assert!(error.contains("a.json"), "{error}");
         assert!(error.contains("unknown field `max_entries`"), "{error}");
-        assert_eq!(catalog.read().unwrap().list_tables(), ["b"]);
+        assert!(error.contains("b.json"), "{error}");
+        assert!(error.contains("'missing' does not exist"), "{error}");
+        assert_eq!(catalog.read().unwrap().list_tables(), ["c"]);
     }
 
     /// A table created before `max_entries` was removed still carries it in its
