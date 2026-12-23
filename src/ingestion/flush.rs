@@ -53,16 +53,32 @@ pub struct SealIndexConfig<'a> {
 }
 
 impl SealIndexConfig<'_> {
-    /// The sidecar kinds this configuration asks for.
-    fn configured_kinds(&self) -> Vec<SidecarKind> {
-        let has = |columns: Option<&[String]>| columns.is_some_and(|columns| !columns.is_empty());
+    /// The sidecar kinds this configuration asks for, each with the hash of
+    /// its part of the configuration.
+    fn configured(&self) -> Vec<(SidecarKind, String)> {
+        let columns = |columns: Option<&'_ [String]>| {
+            columns
+                .filter(|columns| !columns.is_empty())
+                .map(<[_]>::to_vec)
+        };
         [
-            (SidecarKind::StarTree, self.star_tree.is_some()),
-            (SidecarKind::Inverted, has(self.inverted_index_columns)),
-            (SidecarKind::Range, has(self.range_index_columns)),
+            (
+                SidecarKind::StarTree,
+                self.star_tree.map(StarTreeConfig::config_hash),
+            ),
+            (
+                SidecarKind::Inverted,
+                columns(self.inverted_index_columns)
+                    .map(|c| crate::catalog::compute_inverted_index_hash(&c)),
+            ),
+            (
+                SidecarKind::Range,
+                columns(self.range_index_columns)
+                    .map(|c| crate::catalog::compute_range_index_hash(&c)),
+            ),
         ]
         .into_iter()
-        .filter_map(|(kind, wanted)| wanted.then_some(kind))
+        .filter_map(|(kind, hash)| hash.map(|hash| (kind, hash)))
         .collect()
     }
 }
@@ -123,6 +139,9 @@ pub struct IndexFailure {
     /// The data itself cannot be indexed ([`UnindexableData`]), so the build is
     /// not tried again.
     pub unindexable: bool,
+    /// The hash of the index configuration the seal built with, which may no
+    /// longer be the table's.
+    pub config_hash: String,
 }
 
 /// The id of the segment a streaming seal makes from `table`'s `partition`, up to
@@ -310,15 +329,16 @@ async fn write_sidecars(
     target: &SidecarTarget<'_>,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> (SegmentIndexes, Vec<IndexFailure>) {
-    let kinds = indexes.configured_kinds();
+    let kinds = indexes.configured();
     let failed = |error: anyhow::Error| {
         let cause = format!("{error:#}");
         let failures = kinds
             .iter()
-            .map(|&kind| IndexFailure {
-                kind,
+            .map(|(kind, config_hash)| IndexFailure {
+                kind: *kind,
                 cause: cause.clone(),
                 unindexable: false,
+                config_hash: config_hash.clone(),
             })
             .collect();
         (SegmentIndexes::default(), failures)
@@ -378,13 +398,15 @@ async fn write_sidecars(
         };
         if let Err(error) = record.write(&segment_dir) {
             let cause = format!("{error:#}");
-            for kind in kinds.iter().copied() {
+            for (kind, _) in &kinds {
+                let kind = *kind;
                 if let Some(state) = built.get(kind) {
                     remove_sidecar_files(&segment_dir, &state.files);
                     failures.push(IndexFailure {
                         kind,
                         cause: cause.clone(),
                         unindexable: false,
+                        config_hash: state.config_hash.clone(),
                     });
                 }
             }
@@ -447,8 +469,10 @@ async fn build_sidecars(
         let mut failures = Vec::new();
         // `set` raises each kind's high-water mark to the generation the seal
         // published, so a later delete and rebuild never reuses a name.
-        let mut keep = |kind: SidecarKind, files: &[String], built: Result<IndexState>| match built
-        {
+        let mut keep = |kind: SidecarKind,
+                        config_hash: String,
+                        files: &[String],
+                        built: Result<IndexState>| match built {
             Ok(state) => indexes.set(kind, Some(state)),
             Err(error) => {
                 remove_sidecar_files(&segment_dir, files);
@@ -456,6 +480,7 @@ async fn build_sidecars(
                     kind,
                     cause: format!("{error:#}"),
                     unindexable: error.is::<UnindexableData>(),
+                    config_hash,
                 });
             }
         };
@@ -477,7 +502,12 @@ async fn build_sidecars(
                     vec![filename.clone()],
                 )
             });
-            keep(SidecarKind::StarTree, &[filename], built);
+            keep(
+                SidecarKind::StarTree,
+                config.config_hash(),
+                &[filename],
+                built,
+            );
         }
         if let Some(columns) = &inverted {
             let filename = SidecarKind::Inverted.file_name(None, GENERATION);
@@ -491,7 +521,12 @@ async fn build_sidecars(
                         vec![filename.clone()],
                     )
                 });
-            keep(SidecarKind::Inverted, &[filename], built);
+            keep(
+                SidecarKind::Inverted,
+                crate::catalog::compute_inverted_index_hash(columns),
+                &[filename],
+                built,
+            );
         }
         if let Some(columns) = &range {
             let files = SidecarKind::Range.file_names(columns, GENERATION);
@@ -506,7 +541,12 @@ async fn build_sidecars(
                             files.clone(),
                         )
                     });
-            keep(SidecarKind::Range, &files, built);
+            keep(
+                SidecarKind::Range,
+                crate::catalog::compute_range_index_hash(columns),
+                &files,
+                built,
+            );
         }
         (indexes, failures)
     })

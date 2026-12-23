@@ -139,6 +139,7 @@ mod tests {
             kind: SidecarKind::StarTree,
             cause: "disk full".to_owned(),
             unindexable: false,
+            config_hash: String::new(),
         };
         assert_eq!(
             unbuilt_index_message(Path::new("events.csv"), &failure),

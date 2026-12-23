@@ -56,6 +56,18 @@ pub enum IndexAction {
     },
 }
 
+impl IndexAction {
+    /// The hash of the configuration a build is for.
+    fn config_hash(&self) -> Option<&str> {
+        match self {
+            Self::StarTree { config_hash, .. }
+            | Self::InvertedIndex { config_hash, .. }
+            | Self::RangeIndex { config_hash, .. } => Some(config_hash),
+            Self::DeleteStarTree => None,
+        }
+    }
+}
+
 /// A table's index settings and segments, as needed to decide which indexes are
 /// missing.
 #[derive(Debug)]
@@ -313,9 +325,10 @@ impl IndexQueue {
         }
     }
 
-    /// Queue the indexes a just-published segment is missing after `failures`,
-    /// built from the table's configuration as it is now. A job for an index the
-    /// seal failed to build counts that as its first attempt.
+    /// Queue the indexes a just-published segment is missing, built from the
+    /// table's configuration as it is now, which may have changed while the
+    /// segment sealed. A job for an index the seal failed to build, with the
+    /// same configuration, counts that as its first attempt.
     ///
     /// # Errors
     /// The catalog lock is poisoned.
@@ -327,15 +340,15 @@ impl IndexQueue {
         segment_id: &str,
         failures: &[IndexFailure],
     ) -> anyhow::Result<()> {
-        if failures.is_empty() {
-            return Ok(());
-        }
         let jobs = missing_jobs(catalog, data_dir, table_name, |id| id == segment_id)?
             .into_iter()
             .map(|job| {
                 let kind = sidecar_kind(&job.action);
                 let mut queued = QueuedJob::new(job);
-                if let Some(failure) = failures.iter().find(|failure| failure.kind == kind) {
+                if let Some(failure) = failures.iter().find(|failure| {
+                    failure.kind == kind
+                        && queued.job.action.config_hash() == Some(&failure.config_hash)
+                }) {
                     queued.failed(failure.cause.clone(), failure.unindexable);
                 }
                 queued
@@ -1415,6 +1428,37 @@ mod tests {
             queue.unindexable_for_table("events"),
             Some((1, "value too large".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_seal_marks_only_the_job_of_the_configuration_it_built_with() {
+        let (temp, catalog, _directory, job) = staged_inverted_fixture();
+        let submitted = |failures: &[IndexFailure]| {
+            let queue = IndexQueue::default();
+            queue
+                .submit_unbuilt(&catalog, temp.path(), "cities", "seg1", failures)
+                .expect("queue");
+            queue
+        };
+        let failure = |config_hash: &str| IndexFailure {
+            kind: SidecarKind::Inverted,
+            cause: "too large".to_owned(),
+            unindexable: true,
+            config_hash: config_hash.to_owned(),
+        };
+
+        let current = job.action.config_hash().expect("a build job");
+        assert!(
+            submitted(&[failure(current)])
+                .unindexable_for_table("cities")
+                .is_some()
+        );
+        // The configuration changed during the seal: whether it failed with the
+        // old one or succeeded, the new one's index has not been tried.
+        for failures in [vec![failure("an older configuration")], Vec::new()] {
+            let queue = submitted(&failures);
+            assert_eq!(queue.pop_due(false).expect("due at once").failures, 0);
+        }
     }
 
     // -- shutdown tests --
