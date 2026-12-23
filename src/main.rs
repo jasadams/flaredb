@@ -954,13 +954,162 @@ mod tests {
         assert_eq!(waiting(&state), 0);
 
         run!(".inverted t set name");
-        run!(&load);
+        // Setting them again queues the segment the table already has.
         assert_eq!(waiting(&state), 1);
+        run!(&load);
+        assert_eq!(waiting(&state), 2);
         std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
         run!(".drop t");
         run!(create);
         assert_eq!(waiting(&state), 0);
         assert!(state.indexer.queue().waiting_for_table("t").is_none());
+        state.indexer.shutdown().await;
+    }
+
+    const NAMED: &str = r#".create t '[{"name":"id","type":"Int64","nullable":true},{"name":"name","type":"Utf8","nullable":true}]'"#;
+
+    async fn run(
+        state: &mut ReplState,
+        catalog: &Arc<RwLock<Catalog>>,
+        data_dir: &Path,
+        command: &str,
+    ) {
+        crate::repl::handle_input(
+            &SessionContext::new(),
+            command,
+            data_dir,
+            catalog,
+            state,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("command");
+    }
+
+    /// Wait until every segment of `t` has the inverted index of `columns`.
+    async fn wait_inverted(catalog: &Arc<RwLock<Catalog>>, columns: &[&str]) {
+        let columns: Vec<String> = columns.iter().map(|&column| column.to_owned()).collect();
+        let hash = rust_olap::catalog::compute_inverted_index_hash(&columns);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !catalog
+                .read()
+                .expect("catalog")
+                .get_table("t")
+                .expect("table")
+                .segments()
+                .iter()
+                .all(|segment| {
+                    segment
+                        .indexes
+                        .config_hash(rust_olap::index_state::SidecarKind::Inverted)
+                        == Some(hash.as_str())
+                })
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the background indexer builds the inverted index");
+    }
+
+    /// FLA-263: `.inverted set` indexes the segments the table already has.
+    #[tokio::test]
+    async fn setting_inverted_columns_builds_them_for_existing_segments() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n2,b\n3,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        let load = format!(".load {} t", csv.display());
+        run(&mut state, &catalog, &data_dir, &load).await;
+
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        wait_inverted(&catalog, &["name"]).await;
+
+        let ctx = create_star_tree_session(&catalog, &data_dir);
+        let plan = ctx
+            .sql("SELECT COUNT(*) FROM t WHERE name = 'a'")
+            .await
+            .expect("plan")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let info = rust_olap::query_path::extract_query_path(&plan);
+        assert_eq!(
+            info.path,
+            rust_olap::query_path::QueryPath::InvertedCount,
+            "{info:?}"
+        );
+
+        // Indexed already: the same columns queue nothing.
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        assert_eq!(state.indexer.pending_for_table("t"), 0);
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-263: new columns replace the job waiting to build the old ones.
+    #[tokio::test]
+    async fn changing_inverted_columns_replaces_a_waiting_build() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        // A plain file where the table's directory goes: no index can be written.
+        std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        let load = format!(".load {} t", csv.display());
+        run(&mut state, &catalog, &data_dir, &load).await;
+        assert_eq!(state.indexer.pending_for_table("t"), 1);
+
+        run(&mut state, &catalog, &data_dir, ".inverted t set id").await;
+        assert_eq!(state.indexer.pending_for_table("t"), 1);
+
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+        wait_inverted(&catalog, &["id"]).await;
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-263: a segment a rebuild from Iceberg brings back may never have had
+    /// a job; the rebuild queues what it is missing.
+    #[tokio::test]
+    async fn a_table_rebuilt_from_iceberg_queues_its_missing_indexes() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        // A committed segment nothing queued a job for.
+        let registries = rust_olap::file_load::LoadRegistries {
+            index_queue: rust_olap::indexer::IndexQueue::default(),
+            ..state.load_registries()
+        };
+        rust_olap::file_load::load_file_reporting(
+            &catalog,
+            &data_dir,
+            &csv,
+            "t",
+            &state.iceberg_sink,
+            &registries,
+        )
+        .await
+        .expect("load");
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+        assert_eq!(state.indexer.pending_for_table("t"), 0);
+
+        crate::repl::rebuild_table_from_iceberg(&catalog, &data_dir, &state, "t")
+            .await
+            .expect("rebuild");
+
+        wait_inverted(&catalog, &["name"]).await;
         state.indexer.shutdown().await;
     }
 

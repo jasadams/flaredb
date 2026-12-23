@@ -172,6 +172,40 @@ pub fn collect_range_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec
         .collect()
 }
 
+/// The builds missing from the segments of `table_name` that `wanted` selects,
+/// by the table's configuration as it is now. A dropped table has none.
+fn missing_jobs(
+    catalog: &RwLock<Catalog>,
+    data_dir: &Path,
+    table_name: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> anyhow::Result<Vec<IndexJob>> {
+    let info = {
+        let cat = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        let Some(table) = cat.get_table(table_name) else {
+            return Ok(Vec::new());
+        };
+        let segments = table
+            .segments()
+            .iter()
+            .filter(|segment| wanted(&segment.id))
+            .cloned()
+            .collect();
+        let info = TableIndexInfo::new(table_name, table, segments);
+        drop(cat);
+        info
+    };
+    let table_dir = data_dir.join("tables").join(table_name);
+    Ok([
+        collect_star_tree_jobs(&info, &table_dir),
+        collect_inverted_index_jobs(&info, &table_dir),
+        collect_range_index_jobs(&info, &table_dir),
+    ]
+    .concat())
+}
+
 /// The longest a failed job waits before it is tried again.
 const MAX_RETRY_DELAY: Duration = Duration::from_mins(5);
 
@@ -286,42 +320,34 @@ impl IndexQueue {
         if failures.is_empty() {
             return Ok(());
         }
-        let info = {
-            let cat = catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
-            // Dropped since it was published: nothing to index.
-            let Some(table) = cat.get_table(table_name) else {
-                return Ok(());
-            };
-            let segments = table
-                .segments()
-                .iter()
-                .filter(|segment| segment.id == segment_id)
-                .cloned()
-                .collect();
-            let info = TableIndexInfo::new(table_name, table, segments);
-            drop(cat);
-            info
-        };
-        let table_dir = data_dir.join("tables").join(table_name);
-        let jobs = [
-            collect_star_tree_jobs(&info, &table_dir),
-            collect_inverted_index_jobs(&info, &table_dir),
-            collect_range_index_jobs(&info, &table_dir),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|job| {
-            let kind = sidecar_kind(&job.action);
-            let mut queued = QueuedJob::new(job);
-            if let Some(failure) = failures.iter().find(|failure| failure.kind == kind) {
-                queued.failed(failure.cause.clone());
-            }
-            queued
-        })
-        .collect();
+        let jobs = missing_jobs(catalog, data_dir, table_name, |id| id == segment_id)?
+            .into_iter()
+            .map(|job| {
+                let kind = sidecar_kind(&job.action);
+                let mut queued = QueuedJob::new(job);
+                if let Some(failure) = failures.iter().find(|failure| failure.kind == kind) {
+                    queued.failed(failure.cause.clone());
+                }
+                queued
+            })
+            .collect();
         self.push(jobs);
+        Ok(())
+    }
+
+    /// Queue every index the table's segments are missing. For a table whose
+    /// segments were just rebuilt from Iceberg, any of which may never have had
+    /// a job queued.
+    ///
+    /// # Errors
+    /// The catalog lock is poisoned.
+    pub fn submit_missing(
+        &self,
+        catalog: &RwLock<Catalog>,
+        data_dir: &Path,
+        table_name: &str,
+    ) -> anyhow::Result<()> {
+        self.submit(missing_jobs(catalog, data_dir, table_name, |_| true)?);
         Ok(())
     }
 

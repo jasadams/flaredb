@@ -975,7 +975,7 @@ async fn stop_ingestion_for_drop(table_name: &str, repl_state: &mut ReplState) {
 }
 
 /// Rebuild one table's in-memory committed state from Iceberg, as startup does.
-async fn rebuild_table_from_iceberg(
+pub async fn rebuild_table_from_iceberg(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     repl_state: &ReplState,
@@ -987,7 +987,11 @@ async fn rebuild_table_from_iceberg(
         recovery_targets(repl_state),
         table_name,
     )
-    .await
+    .await?;
+    repl_state
+        .indexer
+        .queue()
+        .submit_missing(catalog, data_dir, table_name)
 }
 
 /// The process state a rebuild from Iceberg fills or invalidates.
@@ -1109,7 +1113,14 @@ async fn run_input(
     }
 
     if let Some(rest) = input.strip_prefix(".inverted") {
-        handle_inverted(catalog, &repl_state.iceberg_sink, rest.trim()).await?;
+        handle_inverted(
+            catalog,
+            &repl_state.iceberg_sink,
+            data_dir,
+            rest.trim(),
+            &repl_state.indexer,
+        )
+        .await?;
         return Ok(false);
     }
 

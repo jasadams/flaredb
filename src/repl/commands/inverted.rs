@@ -1,14 +1,18 @@
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::indexer::{BackgroundIndexer, TableIndexInfo, collect_inverted_index_jobs};
 
 pub async fn handle_inverted(
     catalog: &Arc<RwLock<Catalog>>,
     sink: &IcebergSink,
+    data_dir: &Path,
     rest: &str,
+    indexer: &BackgroundIndexer,
 ) -> Result<()> {
     if rest.is_empty() {
         println!("Usage: .inverted <table> set <col1,col2,...>");
@@ -35,7 +39,7 @@ pub async fn handle_inverted(
             println!("Usage: .inverted <table> set <col1,col2,...>");
             return Ok(());
         }
-        handle_inverted_set(catalog, sink, table_name, columns_str).await?;
+        handle_inverted_set(catalog, sink, data_dir, table_name, columns_str, indexer).await?;
     } else if subcmd == "show" {
         handle_inverted_show(catalog, table_name)?;
     } else if subcmd == "clear" {
@@ -51,8 +55,10 @@ pub async fn handle_inverted(
 async fn handle_inverted_set(
     catalog: &Arc<RwLock<Catalog>>,
     sink: &IcebergSink,
+    data_dir: &Path,
     table_name: &str,
     columns_str: &str,
+    indexer: &BackgroundIndexer,
 ) -> Result<()> {
     let columns: Vec<String> = columns_str
         .split(',')
@@ -69,8 +75,24 @@ async fn handle_inverted_set(
     })
     .await?;
 
+    let info = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table = cat
+            .get_table(table_name)
+            .context("table disappeared after setting columns")?;
+        let info = TableIndexInfo::new(table_name, table, table.segments().to_vec());
+        drop(cat);
+        info
+    };
+    let jobs = collect_inverted_index_jobs(&info, &data_dir.join("tables").join(table_name));
+    let job_count = jobs.len();
+    indexer.submit(jobs);
+
     println!(
-        "Inverted index columns set for '{table_name}': {}",
+        "Inverted index columns set for '{table_name}': {}. \
+         Background indexing started for {job_count} segments.",
         columns.join(", ")
     );
 

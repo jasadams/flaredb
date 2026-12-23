@@ -129,7 +129,8 @@ Where they are built:
   star-tree, inverted, range; bloom filters via the Parquet writer properties in
   `src/segment.rs`).
 - Later, by `BackgroundIndexer` (`src/indexer.rs`) when a seal could not build an index, and when
-  an index is added or its config changes on an existing table (`.index <table> set ...`).
+  an index is added or its config changes on an existing table (`.index <table> set ...`,
+  `.inverted <table> set ...`). No command sets range columns on an existing table.
 - At startup `src/recovery.rs` rebuilds missing or stale indexes.
 
 A rebuild reads the segment's data file, casts it to the table's schema (Iceberg stores some
@@ -304,7 +305,8 @@ files are removed. The segment is then published without the star-tree and retri
   every admitted row. One that cannot (the warehouse cannot be written) discards the rows past
   the last commit, which the topic replays. In an upsert table those rows had superseded committed
   ones, so the table is rebuilt from Iceberg as at startup (`recover_after_failed_stop`); queries
-  keep the published snapshot until the committed rows replace it. A rebuild that fails (the
+  keep the published snapshot until the committed rows replace it, and a rebuild queues any index
+  a segment is missing. A rebuild that fails (the
   warehouse cannot be read, or the pool refuses its memory) leaves the table `Unavailable`, and
   `.stop` or `.ingest` retries it once the cause is gone.
 - **Files.** `.load` and the REPL load CSV or Parquet through the one seal function
