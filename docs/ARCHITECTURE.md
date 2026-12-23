@@ -306,7 +306,7 @@ files are removed. The segment is then published without the star-tree and retri
   the last commit, which the topic replays. In an upsert table those rows had superseded committed
   ones, so the table is rebuilt from Iceberg as at startup (`recover_after_failed_stop`); queries
   keep the published snapshot until the committed rows replace it, and a rebuild queues any index
-  a segment is missing. A rebuild that fails (the
+  a segment is missing, as does a refused DROP that puts a table back. A rebuild that fails (the
   warehouse cannot be read, or the pool refuses its memory) leaves the table `Unavailable`, and
   `.stop` or `.ingest` retries it once the cause is gone.
 - **Files.** `.load` and the REPL load CSV or Parquet through the one seal function

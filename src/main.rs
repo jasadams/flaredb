@@ -1113,6 +1113,64 @@ mod tests {
         state.indexer.shutdown().await;
     }
 
+    /// FLA-263: a refused DROP puts the table back with its missing indexes
+    /// queued, on a table that was not ingesting too.
+    #[tokio::test]
+    async fn a_refused_drop_queues_the_missing_indexes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("create data dir");
+        let csv = write_csv(tmp.path(), "t.csv", "id,name\n1,a\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        run(&mut state, &catalog, &data_dir, NAMED).await;
+        run(&mut state, &catalog, &data_dir, ".inverted t set name").await;
+        std::fs::write(data_dir.join("tables/t"), "x").expect("block the table");
+        // A committed segment with no job, as when the DROP discarded it.
+        let registries = rust_olap::file_load::LoadRegistries {
+            index_queue: rust_olap::indexer::IndexQueue::default(),
+            ..state.load_registries()
+        };
+        rust_olap::file_load::load_file_reporting(
+            &catalog,
+            &data_dir,
+            &csv,
+            "t",
+            &state.iceberg_sink,
+            &registries,
+        )
+        .await
+        .expect("load");
+        std::fs::remove_file(data_dir.join("tables/t")).expect("unblock");
+
+        // The catalog's pointer directory is read-only: the drop is refused.
+        let pointers = data_dir.join("iceberg_catalog/tables");
+        let mode = |mode| {
+            std::fs::set_permissions(&pointers, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+        };
+        mode(0o555);
+        let refused = crate::repl::handle_input(
+            &SessionContext::new(),
+            ".drop t",
+            &data_dir,
+            &catalog,
+            &mut state,
+            Duration::from_secs(30),
+        )
+        .await;
+        mode(0o755);
+        assert!(
+            catalog.read().expect("catalog").get_table("t").is_some(),
+            "{refused:?}"
+        );
+
+        wait_inverted(&catalog, &["name"]).await;
+        state.indexer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn handle_load_rejects_incompatible_schema() {
         let tmp = TempDir::new().expect("should create temp dir");

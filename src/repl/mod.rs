@@ -707,13 +707,20 @@ async fn restore_after_refused_drop(
     repl_state: &mut ReplState,
 ) -> Result<()> {
     if !restore.had_ingestion {
-        return restore_captured_provider(
+        restore_captured_provider(
             restore.ctx,
             restore.table_name,
             restore.session_provider,
             restore.provider_handle,
             restore.mutable_segments,
             repl_state,
+        )?;
+        // A build that fell due while the table was out of the catalog was
+        // discarded as no longer applying.
+        return repl_state.indexer.queue().submit_missing(
+            restore.catalog,
+            restore.data_dir,
+            restore.table_name,
         );
     }
     if let Err(error) = rebuild_table_from_iceberg(
