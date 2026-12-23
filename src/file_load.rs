@@ -32,9 +32,9 @@ use crate::load_source::align_to_table;
 use crate::segment::read_source_batches_as;
 use crate::star_tree::StarTreeConfig;
 use crate::table_settings::TableSettings;
+use crate::upsert::PkIndexRegistry;
 use crate::upsert::key_store::StoredLocation;
 use crate::upsert::manager::SegmentRef;
-use crate::upsert::{PkIndexRegistry, UpsertConfig};
 
 /// The in-memory state a load into an upsert table updates: the primary-key
 /// index and the validity registry, the same ones the streaming seal updates.
@@ -195,6 +195,10 @@ pub async fn load_file_reporting(
     );
 
     let (previous, native_uuid) = target_table(catalog, table_name, &schema, sink).await?;
+    // Publication needs the key index; find out it is missing before the commit.
+    if previous.upsert_config().is_some() {
+        registries.pk_index.shared_manager(table_name)?;
+    }
 
     let sealed = seal_loaded(
         sink,
@@ -471,7 +475,7 @@ fn publish_loaded(
     key_hashes: Option<Vec<u64>>,
 ) -> Result<()> {
     let table_name = target.table_name;
-    if let Some(upsert) = previous.upsert_config() {
+    if previous.upsert_config().is_some() {
         let key_hashes = key_hashes.context("the seal of an upsert table returned no keys")?;
         anyhow::ensure!(
             key_hashes.len() == segment.row_count,
@@ -479,7 +483,7 @@ fn publish_loaded(
             key_hashes.len(),
             segment.row_count
         );
-        crate::blocking::in_place(|| publish_loaded_upsert(target, upsert, segment, &key_hashes))?;
+        crate::blocking::in_place(|| publish_loaded_upsert(target, segment, &key_hashes))?;
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
@@ -525,7 +529,6 @@ fn loaded_winners(
 /// concurrent upsert cannot interleave.
 fn publish_loaded_upsert(
     target: &LoadTarget<'_>,
-    upsert: &UpsertConfig,
     segment: SegmentMetadata,
     key_hashes: &[u64],
 ) -> Result<()> {
@@ -616,9 +619,6 @@ fn publish_loaded_upsert(
             restored.context("restore the key index after an unpublished load")?;
             return Err(error);
         }
-        // Only the cap remains after the publication; it fails only when fjall is
-        // poisoned, which stops every later write too.
-        manager.enforce_max_entries(upsert.max_entries, table_name)?;
         drop(manager);
         Ok(())
     };

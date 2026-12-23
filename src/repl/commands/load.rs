@@ -487,7 +487,6 @@ mod tests {
                         mode: rust_olap::upsert::UpsertMode::Full,
                         primary_key_columns: vec!["id".to_owned()],
                         comparison_column: None,
-                        max_entries: None,
                     }),
                     ..Default::default()
                 },
@@ -506,7 +505,6 @@ mod tests {
                     mode: rust_olap::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 },
             )
             .unwrap();

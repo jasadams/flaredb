@@ -93,7 +93,6 @@ fn upsert_config() -> UpsertConfig {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
-        max_entries: None,
     }
 }
 

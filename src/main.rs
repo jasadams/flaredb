@@ -906,6 +906,277 @@ mod tests {
         state
     }
 
+    const UPSERT_SCHEMA: &str = r#"[{"name":"id","type":"Int64","nullable":false},{"name":"v","type":"Int64","nullable":false}]"#;
+
+    fn upsert_table_config(table: &str, extra: &str) -> String {
+        format!(
+            r#"{{"tableName":"{table}","schema":{UPSERT_SCHEMA},"upsertConfig":{{"mode":"FULL","primary_key_columns":["id"]}}{extra}}}"#
+        )
+    }
+
+    async fn command(
+        state: &mut ReplState,
+        catalog: &Arc<RwLock<Catalog>>,
+        data_dir: &Path,
+        input: &str,
+    ) -> Result<bool> {
+        crate::repl::handle_input(
+            &SessionContext::new(),
+            input,
+            data_dir,
+            catalog,
+            state,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// Every `(id, v)` row a query of `table` returns, in order.
+    async fn id_values(
+        state: &ReplState,
+        catalog: &Arc<RwLock<Catalog>>,
+        data_dir: &Path,
+        table: &str,
+    ) -> Vec<(i64, i64)> {
+        let olap_schema = OlapSchema::new(
+            Arc::clone(catalog),
+            Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+            None,
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        )
+        .with_bitmap_registry(Arc::clone(&state.bitmap_registry));
+        let parts = rust_olap::session::SessionParts::new(
+            StarTreeOptimizer::new(Arc::clone(catalog)),
+            StarTreeQueryPlanner {
+                extension_planners: vec![],
+            },
+            planner_sink(data_dir),
+        );
+        let ctx = rust_olap::session::build_session(parts).expect("session");
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+        let batches = ctx
+            .sql(&format!("SELECT id, v FROM {table} ORDER BY id, v"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |i: usize| {
+                    batch
+                        .column(i)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("Int64")
+                };
+                let (ids, values) = (column(0), column(1));
+                (0..batch.num_rows()).map(|row| (ids.value(row), values.value(row)))
+            })
+            .collect()
+    }
+
+    /// FLA-266: updating the oldest key returns one row, before and after a
+    /// restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn updating_the_oldest_key_returns_one_row_across_a_restart() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let files = [
+            write_csv(tmp.path(), "a.csv", "id,v\n1,10\n2,20\n"),
+            write_csv(tmp.path(), "b.csv", "id,v\n3,30\n"),
+            write_csv(tmp.path(), "c.csv", "id,v\n1,11\n"),
+        ];
+        let expected = vec![(1, 11), (2, 20), (3, 30)];
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        let create = format!(
+            r#".create t '{UPSERT_SCHEMA}' --upsert '{{"mode":"FULL","primary_key_columns":["id"]}}'"#
+        );
+        command(&mut state, &catalog, &data_dir, &create)
+            .await
+            .expect("create");
+        for file in &files {
+            let load = format!(".load {} t", file.display());
+            command(&mut state, &catalog, &data_dir, &load)
+                .await
+                .expect("load");
+        }
+        assert_eq!(id_values(&state, &catalog, &data_dir, "t").await, expected);
+        state.indexer.shutdown().await;
+        drop(state);
+
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let state = test_repl_state(&catalog, &data_dir).await;
+        crate::recovery::prepare_committed_state(None, None, &data_dir, &catalog, &state)
+            .await
+            .expect("restart");
+        assert_eq!(id_values(&state, &catalog, &data_dir, "t").await, expected);
+    }
+
+    /// A table made from a config file, by `.table` or from the startup folder,
+    /// takes loads and keeps one row per key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_file_upsert_tables_take_loads_and_keep_one_row_per_key() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let configs = tmp.path().join("configs");
+        std::fs::create_dir_all(&configs).expect("configs dir");
+        std::fs::write(
+            configs.join("folder.json"),
+            upsert_table_config("folder", ""),
+        )
+        .expect("config");
+        let command_config = tmp.path().join("by_command.json");
+        std::fs::write(&command_config, upsert_table_config("by_command", "")).expect("config");
+        let first = write_csv(tmp.path(), "a.csv", "id,v\n1,10\n2,20\n");
+        let second = write_csv(tmp.path(), "c.csv", "id,v\n1,11\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        crate::table_config_loader::load_table_configs(
+            &configs,
+            &catalog,
+            None,
+            &state.iceberg_sink,
+            &state.pk_index_registry,
+            &std::collections::HashSet::new(),
+        )
+        .await
+        .expect("folder");
+        let table = format!(".table {}", command_config.display());
+        command(&mut state, &catalog, &data_dir, &table)
+            .await
+            .expect(".table");
+
+        for name in ["folder", "by_command"] {
+            for file in [&first, &second] {
+                let load = format!(".load {} {name}", file.display());
+                command(&mut state, &catalog, &data_dir, &load)
+                    .await
+                    .expect("load");
+            }
+            assert_eq!(
+                id_values(&state, &catalog, &data_dir, name).await,
+                vec![(1, 11), (2, 20)],
+                "{name}"
+            );
+        }
+        state.indexer.shutdown().await;
+    }
+
+    /// `.table` with an ingestion source starts it for an upsert table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_config_file_upsert_table_starts_streaming() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let config = tmp.path().join("s.json");
+        std::fs::write(
+            &config,
+            upsert_table_config(
+                "s",
+                r#","ingestionConfig":{"topic":"events","brokers":"127.0.0.1:1"}"#,
+            ),
+        )
+        .expect("config");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        state.ingestion_memory_pool = Some(Arc::new(
+            datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
+        ));
+
+        let table = format!(".table {}", config.display());
+        command(&mut state, &catalog, &data_dir, &table)
+            .await
+            .expect(".table starts the source");
+        assert!(state.active_ingestions.contains_key("s"));
+        command(&mut state, &catalog, &data_dir, ".stop s")
+            .await
+            .expect("stop");
+        state.indexer.shutdown().await;
+    }
+
+    /// A load finds out that an upsert table has no key index before it commits.
+    #[tokio::test]
+    async fn a_load_into_a_table_without_a_key_index_commits_nothing() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let csv = write_csv(tmp.path(), "a.csv", "id,v\n1,10\n");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+        let create = format!(
+            r#".create t '{UPSERT_SCHEMA}' --upsert '{{"mode":"FULL","primary_key_columns":["id"]}}'"#
+        );
+        command(&mut state, &catalog, &data_dir, &create)
+            .await
+            .expect("create");
+        state.pk_index_registry.release_table("t").expect("release");
+
+        let load = format!(".load {} t", csv.display());
+        let error = command(&mut state, &catalog, &data_dir, &load)
+            .await
+            .expect_err("no key index");
+        assert!(
+            format!("{error:#}").contains("has no key index"),
+            "{error:#}"
+        );
+        let committed = state
+            .iceberg_sink
+            .capture_committed_snapshot("t")
+            .await
+            .expect("snapshot")
+            .expect("table");
+        assert!(committed.data_files.is_empty());
+        state.indexer.shutdown().await;
+    }
+
+    /// FLA-266: `max_entries` is an unknown upsert field, refused by name.
+    #[tokio::test]
+    async fn upsert_settings_with_an_unknown_field_are_refused_by_name() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("tables")).expect("data dir");
+        let config = tmp.path().join("c.json");
+        std::fs::write(
+            &config,
+            upsert_table_config("c", "").replace(r#"["id"]"#, r#"["id"],"max_entries":100"#),
+        )
+        .expect("config");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let mut state = test_repl_state(&catalog, &data_dir).await;
+
+        let create = format!(
+            r#".create t '{UPSERT_SCHEMA}' --upsert '{{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}}'"#
+        );
+        let table = format!(".table {}", config.display());
+        for input in [create, table] {
+            let error = command(&mut state, &catalog, &data_dir, &input)
+                .await
+                .expect_err("refused");
+            assert!(
+                format!("{error:#}").contains("unknown field `max_entries`"),
+                "{error:#}"
+            );
+        }
+        let names: Vec<String> = catalog
+            .read()
+            .expect("catalog")
+            .list_tables()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        state.indexer.shutdown().await;
+    }
+
     /// FLA-263: a failed index job waits to be retried. It goes when its table
     /// or configuration does, and only then.
     #[tokio::test]

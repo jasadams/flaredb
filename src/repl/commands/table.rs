@@ -6,10 +6,11 @@ use anyhow::{Context, Result, bail};
 use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
 use rust_olap::catalog::{Catalog, FieldDef};
 use rust_olap::health::unavailable_cause_nonblocking;
+use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::ingestion::mutable_table_provider::{TableProviderRegistry, get_table_provider};
 use rust_olap::table_settings::TableSettings;
 use rust_olap::table_snapshot::RowCounts;
-use rust_olap::upsert::UpsertConfig;
+use rust_olap::upsert::{PkIndexRegistry, UpsertConfig};
 
 pub fn handle_tables(
     catalog: &Arc<RwLock<Catalog>>,
@@ -179,35 +180,55 @@ pub async fn handle_create(
         .transpose()
         .context("failed to parse upsert config JSON")?;
 
-    // An upsert table's key index (its keyspace) is created first, so a store
-    // that cannot create it refuses the table before anything else is created; a
-    // failed create removes it.
-    let added = match upsert_config.as_ref() {
-        Some(upsert) if pk_index.get(&table_name)?.is_none() => {
-            pk_index.create_table_index(&table_name, upsert)?;
+    create_table_with_key_index(
+        catalog,
+        sink,
+        pk_index,
+        &table_name,
+        &schema,
+        TableSettings {
+            upsert: upsert_config,
+            ..TableSettings::default()
+        },
+    )
+    .await?;
+
+    println!("Created table '{table_name}'");
+    Ok(())
+}
+
+/// Create a table with its settings, in Iceberg and in memory. Every way of
+/// creating a table with settings goes through here, so an upsert table has a key
+/// index as soon as it exists. The index (its keyspace) is created first, so a
+/// store that cannot create it refuses the table before anything else is created;
+/// a failed create removes it.
+///
+/// # Errors
+/// The key index or the table cannot be created.
+pub async fn create_table_with_key_index(
+    catalog: &RwLock<Catalog>,
+    sink: &IcebergSink,
+    pk_index: &PkIndexRegistry,
+    table_name: &str,
+    schema: &datafusion::arrow::datatypes::Schema,
+    settings: TableSettings,
+) -> Result<()> {
+    let added = match settings.upsert.as_ref() {
+        Some(upsert) if pk_index.get(table_name)?.is_none() => {
+            pk_index.create_table_index(table_name, upsert)?;
             true
         }
         _ => false,
     };
-    let created = sink
-        .create_table(
-            catalog,
-            &table_name,
-            &schema,
-            TableSettings {
-                upsert: upsert_config,
-                ..TableSettings::default()
-            },
-        )
-        .await;
-    if let Err(error) = created {
+    if let Err(error) = sink
+        .create_table(catalog, table_name, schema, settings)
+        .await
+    {
         if added {
-            pk_index.release_table(&table_name)?;
+            pk_index.release_table(table_name)?;
         }
         return Err(error);
     }
-
-    println!("Created table '{table_name}'");
     Ok(())
 }
 
@@ -404,7 +425,6 @@ mod drop_tests {
             mode: rust_olap::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
-            max_entries: None,
         };
         let registries = rust_olap::file_load::LoadRegistries::temporary()?;
         registries.pk_index.create_table_index("u", &upsert)?;
@@ -473,7 +493,6 @@ mod drop_tests {
             mode: rust_olap::upsert::UpsertMode::Full,
             primary_key_columns: vec!["id".to_owned()],
             comparison_column: None,
-            max_entries: None,
         };
         pk_index.create_table_index("first", &upsert)?;
         pk_index.insert(

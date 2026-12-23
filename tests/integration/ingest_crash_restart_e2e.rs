@@ -58,7 +58,6 @@ fn upsert_config() -> UpsertConfig {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
-        max_entries: None,
     }
 }
 
@@ -1308,32 +1307,6 @@ mod key_store {
         // A later update of the key leaves one row, not two.
         rig.append_to(1, &[7], &[3], 1);
         assert_eq!(rig.rows().await, expected(&[(7, 3)]));
-    }
-
-    /// The exact key count survives `max_entries` eviction and a seal: mutable
-    /// entries are never evicted, so every key a seal re-points was counted.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_key_count_stays_exact_across_eviction_and_a_seal() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("data");
-        let rig = Rig::create(&dir, Kind::Upsert).await;
-        let ids: Vec<i64> = (0..100).collect();
-        rig.append(&ids, &ids, 0);
-        assert_eq!(rig.seal().await, 0);
-        let more: Vec<i64> = (100..150).collect();
-        rig.append(&more, &more, 1);
-        {
-            let mut manager = rig.manager.as_ref().unwrap().lock().unwrap();
-            // Over the cap: the sealed segment's keys go, the 50 mutable ones stay.
-            let evicted = manager.evict_if_over_cap(60, TABLE).unwrap();
-            assert_eq!(evicted, 100);
-            assert_eq!(manager.len(), 50);
-        }
-        assert_eq!(rig.seal().await, 1);
-        let manager = rig.manager.as_ref().unwrap().lock().unwrap();
-        let (total, mutable) = manager.count_entries_scanning().unwrap();
-        assert_eq!((total, mutable), (50, 0));
-        assert_eq!(manager.len(), 50, "the count equals a full scan");
     }
 
     /// A stop discards a partition's unsealed rows: the key index removes the keys

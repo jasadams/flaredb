@@ -95,7 +95,6 @@ impl Warehouse {
                         mode: rust_olap::upsert::UpsertMode::Full,
                         primary_key_columns: vec!["id".to_owned()],
                         comparison_column: None,
-                        max_entries: None,
                     }),
                     ingestion: Some(ingestion),
                     ..Default::default()
@@ -130,7 +129,6 @@ impl Warehouse {
                         mode: rust_olap::upsert::UpsertMode::Full,
                         primary_key_columns: vec!["id".to_owned()],
                         comparison_column: None,
-                        max_entries: None,
                     }),
                     ..Default::default()
                 },
@@ -2268,7 +2266,6 @@ async fn server_with_unsealed_updates_of(
                     mode: rust_olap::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ingestion: Some(ingestion),
                 inverted_columns,

@@ -107,6 +107,7 @@ pub async fn prepare_committed_state(
             catalog,
             brokers,
             &repl_state.iceberg_sink,
+            &repl_state.pk_index_registry,
             &definition_failures
                 .iter()
                 .map(|failure| failure.table.clone())

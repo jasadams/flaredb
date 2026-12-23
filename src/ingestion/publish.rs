@@ -211,18 +211,6 @@ impl SealedPublication<'_> {
         let mut born_invalid: Option<roaring::RoaringBitmap> = None;
         let staged_index = if let Some(ref mgr) = publication_manager {
             // Manager precedes catalog, matching admission.
-            let pk_max_entries = {
-                let cat = self
-                    .catalog
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-                let uc = cat
-                    .get_table(self.table_name)
-                    .and_then(|t| t.upsert_config());
-                let resolved = uc.and_then(|uc| uc.max_entries);
-                drop(cat);
-                resolved
-            };
             let mut staged = mgr
                 .stage_segment_index(
                     &new_segment_id,
@@ -240,7 +228,7 @@ impl SealedPublication<'_> {
             {
                 *initial -= born_invalid;
             }
-            Some((staged, pk_max_entries))
+            Some(staged)
         } else {
             None
         };
@@ -277,14 +265,11 @@ impl SealedPublication<'_> {
         )?;
 
         // Membership and validity are visible together. Apply the staged key
-        // index, evict over the cap and forget the sealed mutable segment. A
+        // index and forget the sealed mutable segment. A
         // key-index write that fails here reports the seal as failed and the
         // partition stops, as for a failed snapshot rebuild below.
-        if let (Some(ref mut mgr), Some((staged, pk_max_entries))) =
-            (publication_manager.as_mut(), staged_index)
-        {
+        if let (Some(ref mut mgr), Some(staged)) = (publication_manager.as_mut(), staged_index) {
             mgr.apply_staged_segment_index(&staged)?;
-            mgr.enforce_max_entries(pk_max_entries, self.table_name)?;
             // Every row the source held was admitted through the index and is in
             // the sealed file, so the staged entries replaced all of the source's.
             mgr.forget_mutable(self.segment);
@@ -358,7 +343,6 @@ mod tests {
                     mode: crate::upsert::UpsertMode::Full,
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
-                    max_entries: None,
                 }),
                 ..Default::default()
             },
