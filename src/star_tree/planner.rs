@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DFSchemaRef, DataFusionError, Result, TableReference};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{
@@ -22,7 +23,9 @@ use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceCh
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use tokio_util::sync::CancellationToken;
 
-use super::scan::{Coverage, SegmentScan, StarTreeStateExec, StateSource, Stored, pending_scan};
+use super::scan::{
+    Coverage, PendingScanExec, SegmentScan, StarTreeStateExec, StateSource, Stored, pending_scan,
+};
 use super::serve::can_serve_star_tree;
 use crate::catalog::Catalog;
 use crate::iceberg_startree::IcebergSegmentSource;
@@ -328,6 +331,11 @@ impl StarTreePlanner {
         node: &StarTreeAggregate,
         aggregate: &Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // The filters are optimised after the node is made, and ones no row can
+        // pass take the scan out: the plan is `DataFusion`'s over no rows.
+        if !aggregate.exists(|plan| Ok(plan.downcast_ref::<PendingScanExec>().is_some()))? {
+            return Ok(Arc::clone(aggregate));
+        }
         let partial = partial_of(aggregate)?;
         let partial_schema = partial.schema();
         let request = &node.request;

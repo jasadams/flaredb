@@ -649,3 +649,32 @@ async fn ungrouped_float_extremes_of_nan_and_signed_zeros_match_a_scan() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Conditions `DataFusion` folds to "no rows" once the aggregate is already
+/// taken for the indexes: there is no scan left to plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_no_row_can_pass_answers_like_a_scan() {
+    let fixture = Fixture::new();
+    let filter = "WHERE name = 'absent' AND name IN ('a', 'a')";
+    let mut failures = Vec::new();
+    for indexes in [
+        Indexes::StarTree,
+        Indexes::PartialStarTree,
+        Indexes::Counting,
+        Indexes::None,
+    ] {
+        let table = fixture.table(indexes, true).await;
+        for sql in [
+            format!("SELECT AVG(c_u64) FROM t {filter}"),
+            format!("SELECT COUNT(*) FROM t {filter}"),
+            format!("SELECT name, SUM(c_i32) FROM t {filter} GROUP BY name"),
+        ] {
+            let (expected, _) = answer(&table.oracle, &sql).await;
+            match table.harness.ctx.sql(&sql).await.unwrap().collect().await {
+                Ok(_) => assert_eq!(answer(&table.harness.ctx, &sql).await.0, expected, "{sql}"),
+                Err(e) => failures.push(format!("{indexes:?} {sql}: {e}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
