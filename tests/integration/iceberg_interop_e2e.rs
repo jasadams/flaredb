@@ -173,8 +173,6 @@ async fn flaredb_sink(stack: &IcebergRestStack) -> IcebergSink {
 // The interop dataset
 // ---------------------------------------------------------------------------
 
-/// The expected Iceberg schema, as the independent engine prints it: the
-/// documented storage mapping of the declared types (`src/iceberg_schema.rs`).
 /// The REST catalog a `FlareDB` sink writes through.
 async fn rest_catalog(stack: &IcebergRestStack) -> Arc<dyn Catalog> {
     let mut props = file_io_props_from_object_store(&stack.object_store);
@@ -191,6 +189,8 @@ async fn rest_catalog(stack: &IcebergRestStack) -> Arc<dyn Catalog> {
     )
 }
 
+/// The expected Iceberg schema, as the independent engine prints it: the
+/// documented storage mapping of the declared types (`src/iceberg_schema.rs`).
 fn expected_schema() -> Vec<(&'static str, &'static str)> {
     vec![
         ("id", "long"),
