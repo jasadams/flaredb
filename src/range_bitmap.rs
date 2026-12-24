@@ -296,62 +296,15 @@ impl RangeBitmap {
         ))
     }
 
-    /// Rows with value `<= threshold`, in original row position space.
+    /// Rows with value in `[min, max]` (inclusive), in original row position space.
     ///
-    /// # Algorithm
-    ///
-    /// Walk slices from LSB (bit 0) to MSB:
+    /// Built from "value `<= threshold`" walks over the slices, from LSB
+    /// (bit 0) to MSB:
     /// - **Bit 0**: if threshold bit is 1, fill result with all 1s (all rows
     ///   are candidates). If 0, copy slice[0] (only rows with 0 at bit 0).
     /// - **Subsequent bits**: if threshold bit is 1, OR the slice into the
     ///   result (rows with 0 at this bit are `< threshold` at this position).
     ///   If 0, AND the slice (rows must also have 0 at this bit).
-    #[must_use]
-    pub fn lte(&self, threshold: u64) -> RoaringBitmap {
-        let raw = self.lte_raw(threshold);
-        self.remap_bitmap(&raw)
-    }
-
-    /// Rows with value `< threshold`, in original row position space.
-    #[must_use]
-    pub fn lt(&self, threshold: u64) -> RoaringBitmap {
-        if threshold == 0 {
-            return RoaringBitmap::new();
-        }
-        self.lte(threshold - 1)
-    }
-
-    /// Rows with value `>= threshold`, in original row position space.
-    #[must_use]
-    pub fn gte(&self, threshold: u64) -> RoaringBitmap {
-        if threshold == 0 {
-            return self.remap_bitmap(&all_rows_bitmap(self.non_null_rows));
-        }
-        let lt = self.lte_raw(threshold - 1);
-        let diff = difference_raw_bitmap(self.non_null_rows, &lt);
-        self.remap_bitmap(&diff)
-    }
-
-    /// Rows with value `> threshold`, in original row position space.
-    #[must_use]
-    pub fn gt(&self, threshold: u64) -> RoaringBitmap {
-        let lte = self.lte_raw(threshold);
-        let diff = difference_raw_bitmap(self.non_null_rows, &lte);
-        self.remap_bitmap(&diff)
-    }
-
-    /// Rows with value exactly equal to `value`, in original row position space.
-    #[must_use]
-    pub fn eq(&self, value: u64) -> RoaringBitmap {
-        let upper = self.lte_raw(value);
-        if value == 0 {
-            return self.remap_bitmap(&upper);
-        }
-        let lower = self.lte_raw(value - 1);
-        self.remap_bitmap(&(upper - lower))
-    }
-
-    /// Rows with value in `[min, max]` (inclusive), in original row position space.
     #[must_use]
     pub fn between(&self, min: u64, max: u64) -> RoaringBitmap {
         let upper = self.lte_raw(max);
@@ -622,12 +575,6 @@ fn all_rows_bitmap(max_row: u32) -> RoaringBitmap {
     RoaringBitmap::from_sorted_iter(0..max_row).expect("0..max_row is sorted")
 }
 
-/// Create a `RoaringBitmap` that is the difference of all rows minus `subtract`.
-fn difference_raw_bitmap(max_row: u32, subtract: &RoaringBitmap) -> RoaringBitmap {
-    let all = all_rows_bitmap(max_row);
-    all - subtract
-}
-
 /// Convert a raw `u64` bitmap buffer to a `RoaringBitmap`.
 fn bitmap_to_roaring(bitmap: &[u64], max_row: u32) -> RoaringBitmap {
     let mut rb = RoaringBitmap::new();
@@ -725,7 +672,7 @@ mod tests {
         let rb = b.build();
 
         // lte(3) = {0, 1, 2, 3}
-        let result = rb.lte(3);
+        let result = rb.between(0, 3);
         assert_eq!(result.len(), 4, "lte(3) should have 4 rows");
         for i in 0..=3 {
             assert!(result.contains(i), "lte(3) should contain row {i}");
@@ -744,7 +691,7 @@ mod tests {
         let rb = b.build();
 
         // lte(0) = {0}
-        let result = rb.lte(0);
+        let result = rb.between(0, 0);
         assert_eq!(result.len(), 1, "lte(0) should have 1 row");
         assert!(result.contains(0));
     }
@@ -758,7 +705,7 @@ mod tests {
         let rb = b.build();
 
         // lte(7) = all rows
-        let result = rb.lte(7);
+        let result = rb.between(0, 7);
         assert_eq!(result.len(), 8, "lte(7) should have all 8 rows");
     }
 
@@ -771,7 +718,7 @@ mod tests {
         let rb = b.build();
 
         // lte(100) = all rows (threshold >= mask)
-        let result = rb.lte(100);
+        let result = rb.between(0, 100);
         assert_eq!(result.len(), 8, "lte(100) should have all 8 rows");
     }
 
@@ -784,7 +731,7 @@ mod tests {
         let rb = b.build();
 
         // lte(6) = {0, 1, 2, 3, 4, 5, 6}
-        let result = rb.lte(6);
+        let result = rb.between(0, 6);
         assert_eq!(result.len(), 7, "lte(6) should have 7 rows");
         for i in 0..=6 {
             assert!(result.contains(i), "lte(6) should contain row {i}");
@@ -801,7 +748,7 @@ mod tests {
         let rb = b.build();
 
         // lte(5) = {0, 1, 2, 3, 4, 5}
-        let result = rb.lte(5);
+        let result = rb.between(0, 5);
         assert_eq!(result.len(), 6, "lte(5) should have 6 rows");
         for i in 0..=5 {
             assert!(result.contains(i), "lte(5) should contain row {i}");
@@ -809,36 +756,6 @@ mod tests {
         for i in 6..=7 {
             assert!(!result.contains(i), "lte(5) should not contain row {i}");
         }
-    }
-
-    // ─── lt tests ───────────────────────────────────────────────────
-
-    #[test]
-    fn lt_basic() {
-        let mut b = RangeBitmapBuilder::new(7);
-        for v in 0..=7 {
-            b.add(v);
-        }
-        let rb = b.build();
-
-        // lt(4) = {0, 1, 2, 3}
-        let result = rb.lt(4);
-        assert_eq!(result.len(), 4, "lt(4) should have 4 rows");
-        for i in 0..=3 {
-            assert!(result.contains(i), "lt(4) should contain row {i}");
-        }
-    }
-
-    #[test]
-    fn lt_zero_is_empty() {
-        let mut b = RangeBitmapBuilder::new(7);
-        for v in 0..=7 {
-            b.add(v);
-        }
-        let rb = b.build();
-
-        let result = rb.lt(0);
-        assert!(result.is_empty(), "lt(0) should be empty");
     }
 
     // ─── gte tests ──────────────────────────────────────────────────
@@ -852,7 +769,7 @@ mod tests {
         let rb = b.build();
 
         // gte(5) = {5, 6, 7}
-        let result = rb.gte(5);
+        let result = rb.between(5, u64::MAX);
         assert_eq!(result.len(), 3, "gte(5) should have 3 rows");
         for i in 5..=7 {
             assert!(result.contains(i), "gte(5) should contain row {i}");
@@ -867,7 +784,7 @@ mod tests {
         }
         let rb = b.build();
 
-        let result = rb.gte(0);
+        let result = rb.between(0, u64::MAX);
         assert_eq!(result.len(), 8, "gte(0) should have all 8 rows");
     }
 
@@ -882,7 +799,7 @@ mod tests {
         let rb = b.build();
 
         // gt(5) = {6, 7}
-        let result = rb.gt(5);
+        let result = rb.between(6, u64::MAX);
         assert_eq!(result.len(), 2, "gt(5) should have 2 rows");
         assert!(result.contains(6));
         assert!(result.contains(7));
@@ -896,7 +813,7 @@ mod tests {
         }
         let rb = b.build();
 
-        let result = rb.gt(7);
+        let result = rb.between(8, u64::MAX);
         assert!(result.is_empty(), "gt(7) should be empty");
     }
 
@@ -911,7 +828,7 @@ mod tests {
         let rb = b.build();
 
         // eq(3) = {3}
-        let result = rb.eq(3);
+        let result = rb.between(3, 3);
         assert_eq!(result.len(), 1, "eq(3) should have 1 row");
         assert!(result.contains(3));
     }
@@ -924,7 +841,7 @@ mod tests {
         }
         let rb = b.build();
 
-        let result = rb.eq(0);
+        let result = rb.between(0, 0);
         assert_eq!(result.len(), 1, "eq(0) should have 1 row");
         assert!(result.contains(0));
     }
@@ -985,7 +902,7 @@ mod tests {
         for t in 0..=7 {
             assert_eq!(
                 rb.lte_cardinality(t),
-                u64::from(rb.lte(t).len()),
+                rb.between(0, t).len(),
                 "lte_cardinality({t}) should match lte({t}).len()"
             );
         }
@@ -1001,7 +918,7 @@ mod tests {
 
         assert_eq!(
             rb.between_cardinality(2, 5),
-            u64::from(rb.between(2, 5).len()),
+            rb.between(2, 5).len(),
             "between_cardinality should match between().len()"
         );
     }
@@ -1021,14 +938,14 @@ mod tests {
         assert_eq!(rb.row_count(), 5);
 
         // eq(1) = {0, 1, 3}
-        let result = rb.eq(1);
+        let result = rb.between(1, 1);
         assert_eq!(result.len(), 3, "eq(1) should have 3 rows");
         assert!(result.contains(0));
         assert!(result.contains(1));
         assert!(result.contains(3));
 
         // lte(1) = {0, 1, 3}
-        let result = rb.lte(1);
+        let result = rb.between(0, 1);
         assert_eq!(result.len(), 3, "lte(1) should have 3 rows");
     }
 
@@ -1053,7 +970,7 @@ mod tests {
 
         // lte(threshold_at_index_2) should include rows 0, 1, 2
         let threshold = values[2];
-        let result = rb.lte(threshold);
+        let result = rb.between(0, threshold);
         assert_eq!(result.len(), 3, "lte should include first 3 rows");
         for i in 0..=2 {
             assert!(result.contains(i));
@@ -1084,8 +1001,8 @@ mod tests {
         // Verify query results match.
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                rb2.lte(t),
+                rb.between(0, t),
+                rb2.between(0, t),
                 "lte({t}) should match after round-trip"
             );
         }
@@ -1118,8 +1035,8 @@ mod tests {
         // Verify query results match in original row space.
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                rb2.lte(t),
+                rb.between(0, t),
+                rb2.between(0, t),
                 "lte({t}) should match after round-trip with nulls"
             );
         }
@@ -1142,8 +1059,8 @@ mod tests {
         let rb = b.build();
 
         assert_eq!(rb.row_count(), 0);
-        assert!(rb.lte(100).is_empty());
-        assert!(rb.gt(0).is_empty());
+        assert!(rb.between(0, 100).is_empty());
+        assert!(rb.between(1, u64::MAX).is_empty());
         assert_eq!(rb.lte_cardinality(100), 0);
     }
 
@@ -1156,12 +1073,12 @@ mod tests {
         let rb = b.build();
 
         assert_eq!(rb.row_count(), 1);
-        assert!(rb.eq(42).contains(0));
-        assert!(!rb.eq(43).contains(0));
-        assert!(rb.lte(42).contains(0));
-        assert!(!rb.lte(41).contains(0));
-        assert!(rb.gte(42).contains(0));
-        assert!(!rb.gte(43).contains(0));
+        assert!(rb.between(42, 42).contains(0));
+        assert!(!rb.between(43, 43).contains(0));
+        assert!(rb.between(0, 42).contains(0));
+        assert!(!rb.between(0, 41).contains(0));
+        assert!(rb.between(42, u64::MAX).contains(0));
+        assert!(!rb.between(43, u64::MAX).contains(0));
     }
 
     // ─── Null handling tests ────────────────────────────────────────
@@ -1181,12 +1098,12 @@ mod tests {
         assert!(rb.has_nulls());
 
         // eq(1) should return {0} (original row 0)
-        let result = rb.eq(1);
+        let result = rb.between(1, 1);
         assert_eq!(result.len(), 1, "eq(1) should have 1 row");
         assert!(result.contains(0), "eq(1) should contain row 0");
 
         // lte(3) should return {0, 2} (original rows with values 1 and 3)
-        let result = rb.lte(3);
+        let result = rb.between(0, 3);
         assert_eq!(result.len(), 2, "lte(3) should have 2 rows");
         assert!(result.contains(0), "lte(3) should contain row 0");
         assert!(result.contains(2), "lte(3) should contain row 2");
@@ -1194,7 +1111,7 @@ mod tests {
         assert!(!result.contains(3), "lte(3) should not contain null row 3");
 
         // gte(3) should return {2, 4}
-        let result = rb.gte(3);
+        let result = rb.between(3, u64::MAX);
         assert_eq!(result.len(), 2, "gte(3) should have 2 rows");
         assert!(result.contains(2));
         assert!(result.contains(4));
@@ -1232,8 +1149,14 @@ mod tests {
         assert_eq!(rb.non_null_rows(), 0);
         assert!(rb.has_nulls());
 
-        assert!(rb.lte(100).is_empty(), "all nulls → lte should be empty");
-        assert!(rb.eq(0).is_empty(), "all nulls → eq should be empty");
+        assert!(
+            rb.between(0, 100).is_empty(),
+            "all nulls → lte should be empty"
+        );
+        assert!(
+            rb.between(0, 0).is_empty(),
+            "all nulls → eq should be empty"
+        );
     }
 
     // ─── CacheableIndex impl test ───────────────────────────────────
@@ -1288,8 +1211,8 @@ mod tests {
 
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                loaded.lte(t),
+                rb.between(0, t),
+                loaded.between(0, t),
                 "lte({t}) should match after CacheableIndex load"
             );
         }
@@ -1321,8 +1244,8 @@ mod tests {
 
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                loaded.lte(t),
+                rb.between(0, t),
+                loaded.between(0, t),
                 "lte({t}) should match after CacheableIndex load with nulls"
             );
         }

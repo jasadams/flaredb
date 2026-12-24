@@ -1237,8 +1237,11 @@ mod tests {
         let mut file = std::fs::File::open(dir.join(&range_state.files[0])).expect("range index");
         let bitmap = crate::range_bitmap::RangeBitmap::deserialize(&mut file).unwrap();
         // Built from the in-memory batch order [5, 1, 3].
-        assert_eq!(bitmap.gt(3).iter().collect::<Vec<u32>>(), [0]);
-        assert_eq!(bitmap.lte(1).iter().collect::<Vec<u32>>(), [1]);
+        assert_eq!(
+            bitmap.between(4, u64::MAX).iter().collect::<Vec<u32>>(),
+            [0]
+        );
+        assert_eq!(bitmap.between(0, 1).iter().collect::<Vec<u32>>(), [1]);
     }
 
     #[tokio::test]

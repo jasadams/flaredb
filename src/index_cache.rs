@@ -619,8 +619,11 @@ mod tests {
                 .expect("write range index");
         }
         let (original, current) = replace_warm_generation::<RangeBitmap>(&path, &replacement);
-        assert_eq!(original.eq(0).iter().collect::<Vec<_>>(), vec![0, 2]);
-        assert_eq!(current.eq(0).iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            original.between(0, 0).iter().collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert_eq!(current.between(0, 0).iter().collect::<Vec<_>>(), vec![1]);
     }
 
     #[cfg(unix)]
