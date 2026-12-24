@@ -36,8 +36,11 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
 
 ## 3. The query session
 
-`src/session.rs` is the one place a session is built. The server (`main.rs`) and the tests call `build_session(SessionParts)`. It builds a DataFusion
-`SessionContext` with:
+`src/session.rs` is the one place a session is built. `build_session(SessionParts)` builds a DataFusion
+`SessionContext`. The server (`main.rs`) and the query-path test harness reach it through
+`build_server_session`, which also wires the optimizer, the segment planner with its caches and
+segment source, and the `OlapSchema`, so a test plans a query the way the server does. The
+session has:
 
 - the session config from `default_session_config()` in `lib.rs` (Parquet filter pushdown,
   filter reordering and page index on, native bloom-on-read off) plus the caller's extensions
@@ -49,8 +52,8 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
 - the `distinctcounthll` UDAF (`src/udaf.rs`, backed by `src/hll.rs`);
 - the S3 object store, when configured.
 
-After building it, `main.rs` registers `OlapSchema` as the `datafusion.public` schema, so
-every catalog table resolves through it. The HTTP API, Flight SQL and REPL all execute SQL
+`build_server_session` registers `OlapSchema` as the `datafusion.public` schema, so every
+catalog table resolves through it. The HTTP API, Flight SQL and REPL all execute SQL
 against this one context. A foreign Iceberg catalog attached with `ATTACH ICEBERG CATALOG`
 appears as another DataFusion catalog (section 8).
 
@@ -95,13 +98,17 @@ renamed column that is still in the plan between the aggregate and the scan leav
 DataFusion, as does a named subquery or CTE. The node keeps the replaced aggregate's schema. Without
 a star-tree config, tables get four
 narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
-bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. Foreign Iceberg tables
+bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. A filtered count reads
+no data only when every segment's indexes answer every predicate exactly (equality from the
+inverted index, or a bloom filter proving the value absent; ranges from the range index);
+otherwise the segments are scanned. A raw scan, by contrast, may use whichever indexes it has to
+skip rows, because it applies the whole `WHERE` clause afterwards. Foreign Iceberg tables
 resolve a star-tree config from the Iceberg registry instead (section 8).
 
 `SegmentQueryPlanner` (`src/query_exec.rs`) turns the node into `SegmentQueryExec`:
 
-- it gathers segments: the table's sealed `ParquetSegment`s from the catalog, committed
-  Iceberg segments (the "cold tier", section 8) and the mutable segments;
+- it gathers segments from the statement's one `TableSnapshot`: the sealed `ParquetSegment`s
+  and the mutable segments, so each row is in exactly one of them;
 - it drops segments that statistics, bloom or inverted indexes prove cannot match;
 - segments whose star-tree covers the request answer from the index (on a rayon pool);
   the rest are scanned through a separate scan context built from the segment's
@@ -133,8 +140,8 @@ and described in the catalog by a config hash so a config change triggers a rebu
 | Index | Code | File | Used for |
 |---|---|---|---|
 | Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`, over every integer and float type; integer values are stored as `Int64`, so a segment holding a `UInt64` metric value above `i64::MAX` cannot be indexed (the build fails, naming the column; [Building a star-tree](#building-a-star-tree) says what a failed build does); `max_leaf_records` defaults to 10,000. Binary format version 7 in `format.rs` (`VERSION`). The version is part of the config hash, so a file of an older format is not used: the segment is scanned until the index has been rebuilt from its data. |
-| Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. |
-| Range | `src/range_bitmap.rs` | `range_{column}.{generation}.idx` (one per column) | Bit-sliced index for range predicates. |
+| Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. String, integer and float columns; a column of another type is left out, so its predicates are scanned. |
+| Range | `src/range_bitmap.rs` | `range_{column}.{generation}.idx` (one per column) | Bit-sliced index for range predicates on `Int64` columns. Each value is stored as its offset from the segment's minimum, so negative values order correctly; NULLs satisfy no range. |
 | Bloom | `src/bloom_filter.rs` | inside the segment's Iceberg data file | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
 
 Where they are built:
@@ -388,18 +395,19 @@ Two mechanisms record sealed segments, and one small local file records what was
   list item names survive) is kept in the `flaredb.declared_schema` table property, and every
   read, and every restart, returns it exactly.
 
-When an Iceberg star-tree is bound to the table's current snapshot,
-aggregate queries use a **hybrid** plan (otherwise everything is read locally): committed
-segments are served by the Iceberg star-tree "cold tier" (`src/iceberg_startree/`) and only the not-yet-committed tail
-and the mutable segments are read locally. There is no retention or compaction: a sealed data file is never
-rewritten or deleted in place, and a bloom config applies to segments sealed after it is set. Iceberg-based
-compaction, retention and snapshot expiry are Phase 5.
+`FlareDB`'s own tables are always read through their own segments and indexes; a query never
+reads them back through an Iceberg scan or an Iceberg star-tree, and planning it does not load
+the table from the Iceberg catalog. There is no retention or compaction: a sealed data file is
+never rewritten or deleted in place, and a bloom config applies to segments sealed after it is
+set. Iceberg-based compaction, retention and snapshot expiry are Phase 5.
 
 Foreign tables: `ATTACH ICEBERG CATALOG` (`src/iceberg_attach.rs`, [`ICEBERG.md`](ICEBERG.md))
 registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.ns.table`
 (`src/iceberg_startree/ddl.rs`) builds a star-tree for an append-only foreign table and stores
 it in a separate index store, bound to the Iceberg snapshot id; the optimizer rewrites only
 when a `Ready` artifact exists for the current snapshot. Merge-on-read tables are refused.
+`CREATE STARTREE INDEX` on `flaredb-owned.*` is refused: `FlareDB`'s own tables take
+`.index <table> set`.
 
 This is two catalogs of truth (Iceberg and `IcebergStarTreeRegistry`). Tables, their
 configuration, segments and resume offsets come from Iceberg at start; `DROP TABLE` is durable

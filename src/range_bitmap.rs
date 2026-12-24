@@ -10,6 +10,10 @@
 //! has a 0 at the corresponding bit position. Range queries walk slices from
 //! LSB to MSB, progressively AND-ing or OR-ing based on threshold bits.
 //!
+//! Signed columns are stored as each value's offset from the segment's
+//! minimum, so negative values sort below positive ones and the slice count
+//! follows the column's spread rather than its magnitude.
+//!
 //! This is a faithful port of the Java Roaring `RangeBitmap` algorithm,
 //! adapted for raw `u64` buffers instead of Roaring containers.
 
@@ -18,9 +22,9 @@ use std::io::{Read, Write};
 use anyhow::{Context, Result, bail};
 use roaring::RoaringBitmap;
 
-/// Magic bytes identifying a serialized `RangeBitmap`: `"RBM\x02"`.
-/// Version 2 adds null bitmap support.
-const RANGE_BITMAP_MAGIC: &[u8; 4] = b"RBM\x02";
+/// Magic bytes identifying a serialized `RangeBitmap`: `"RBM\x03"`.
+/// Version 3 adds the base value that offsets are measured from.
+const RANGE_BITMAP_MAGIC: &[u8; 4] = b"RBM\x03";
 
 // ---------------------------------------------------------------------------
 // RangeBitmapBuilder
@@ -51,6 +55,8 @@ pub struct RangeBitmapBuilder {
     row_map: Vec<u32>,
     /// Total rows seen (including nulls).
     total_rows: u32,
+    /// The column value that offset 0 stands for.
+    base: i64,
 }
 
 impl std::fmt::Debug for RangeBitmapBuilder {
@@ -83,7 +89,24 @@ impl RangeBitmapBuilder {
             row_count: 0,
             row_map: Vec::new(),
             total_rows: 0,
+            base: 0,
         }
+    }
+
+    /// Create a builder for a signed column whose non-null values lie in
+    /// `[min, max]`. Add its rows with [`Self::add_value`].
+    #[must_use]
+    pub fn for_values(min: i64, max: i64) -> Self {
+        Self {
+            base: min,
+            ..Self::new(max.abs_diff(min))
+        }
+    }
+
+    /// Append a non-null column value, which must lie within the bounds given
+    /// to [`Self::for_values`].
+    pub fn add_value(&mut self, value: i64) {
+        self.add(value.abs_diff(self.base));
     }
 
     /// Append a non-null value for the next row.
@@ -154,6 +177,7 @@ impl RangeBitmapBuilder {
             slices,
             row_map: self.row_map,
             null_bitmap,
+            base: self.base,
         }
     }
 }
@@ -190,6 +214,8 @@ pub struct RangeBitmap {
     /// Bitmap of null row positions in original row space. Empty when there
     /// are no nulls.
     null_bitmap: RoaringBitmap,
+    /// The column value that offset 0 stands for.
+    base: i64,
 }
 
 impl std::fmt::Debug for RangeBitmap {
@@ -207,12 +233,6 @@ impl std::fmt::Debug for RangeBitmap {
 
 impl RangeBitmap {
     // ─── Accessors ───────────────────────────────────────────────────
-
-    /// Total number of rows in this index (including nulls).
-    #[must_use]
-    pub const fn row_count(&self) -> u32 {
-        self.total_rows
-    }
 
     /// Number of non-null rows indexed.
     #[must_use]
@@ -243,62 +263,42 @@ impl RangeBitmap {
 
     // ─── Range queries ───────────────────────────────────────────────
 
-    /// Rows with value `<= threshold`, in original row position space.
+    /// The inclusive offsets covering the column values between two optional
+    /// bounds, each given as `(value, inclusive)`. `None` when no indexed
+    /// value can fall between them.
+    #[must_use]
+    pub fn offset_bounds(
+        &self,
+        lower: Option<(i64, bool)>,
+        upper: Option<(i64, bool)>,
+    ) -> Option<(u64, u64)> {
+        let base = i128::from(self.base);
+        let low = lower.map_or(base, |(value, inclusive)| {
+            i128::from(value) + i128::from(!inclusive)
+        });
+        let high = upper.map_or_else(
+            || i128::from(i64::MAX),
+            |(value, inclusive)| i128::from(value) - i128::from(!inclusive),
+        );
+        let low = low.max(base);
+        if low > high {
+            return None;
+        }
+        Some((
+            u64::try_from(low - base).ok()?,
+            u64::try_from(high - base).ok()?,
+        ))
+    }
+
+    /// Rows with value in `[min, max]` (inclusive), in original row position space.
     ///
-    /// # Algorithm
-    ///
-    /// Walk slices from LSB (bit 0) to MSB:
+    /// Built from "value `<= threshold`" walks over the slices, from LSB
+    /// (bit 0) to MSB:
     /// - **Bit 0**: if threshold bit is 1, fill result with all 1s (all rows
     ///   are candidates). If 0, copy slice[0] (only rows with 0 at bit 0).
     /// - **Subsequent bits**: if threshold bit is 1, OR the slice into the
     ///   result (rows with 0 at this bit are `< threshold` at this position).
     ///   If 0, AND the slice (rows must also have 0 at this bit).
-    #[must_use]
-    pub fn lte(&self, threshold: u64) -> RoaringBitmap {
-        let raw = self.lte_raw(threshold);
-        self.remap_bitmap(&raw)
-    }
-
-    /// Rows with value `< threshold`, in original row position space.
-    #[must_use]
-    pub fn lt(&self, threshold: u64) -> RoaringBitmap {
-        if threshold == 0 {
-            return RoaringBitmap::new();
-        }
-        self.lte(threshold - 1)
-    }
-
-    /// Rows with value `>= threshold`, in original row position space.
-    #[must_use]
-    pub fn gte(&self, threshold: u64) -> RoaringBitmap {
-        if threshold == 0 {
-            return self.all_rows_bitmap();
-        }
-        let lt = self.lte_raw(threshold - 1);
-        let diff = difference_raw_bitmap(self.non_null_rows, &lt);
-        self.remap_bitmap(&diff)
-    }
-
-    /// Rows with value `> threshold`, in original row position space.
-    #[must_use]
-    pub fn gt(&self, threshold: u64) -> RoaringBitmap {
-        let lte = self.lte_raw(threshold);
-        let diff = difference_raw_bitmap(self.non_null_rows, &lte);
-        self.remap_bitmap(&diff)
-    }
-
-    /// Rows with value exactly equal to `value`, in original row position space.
-    #[must_use]
-    pub fn eq(&self, value: u64) -> RoaringBitmap {
-        let upper = self.lte_raw(value);
-        if value == 0 {
-            return self.remap_bitmap(&upper);
-        }
-        let lower = self.lte_raw(value - 1);
-        self.remap_bitmap(&(upper - lower))
-    }
-
-    /// Rows with value in `[min, max]` (inclusive), in original row position space.
     #[must_use]
     pub fn between(&self, min: u64, max: u64) -> RoaringBitmap {
         let upper = self.lte_raw(max);
@@ -314,7 +314,7 @@ impl RangeBitmap {
     #[must_use]
     pub fn lte_cardinality(&self, threshold: u64) -> u64 {
         if threshold >= self.mask {
-            return u64::from(self.total_rows);
+            return u64::from(self.non_null_rows);
         }
 
         let words = self.words_per_slice();
@@ -361,8 +361,8 @@ impl RangeBitmap {
     #[must_use]
     pub fn serialized_size(&self) -> usize {
         // Header: magic(4) + slice_count(4) + non_null_rows(4) + total_rows(4)
-        //       + mask(8) + null_bitmap_len(4) + pad(4) = 32 bytes
-        let header_size = 32;
+        //       + mask(8) + base(8) + null_bitmap_len(4) + pad(4) = 40 bytes
+        let header_size = 40;
         let data_size = self.slices.len() * self.words_per_slice() * 8;
         let null_size = self.null_bitmap.serialized_size();
         header_size + data_size + null_size
@@ -373,7 +373,7 @@ impl RangeBitmap {
     /// Format:
     /// ```text
     /// [magic: 4 bytes] [slice_count: u32 LE] [non_null_rows: u32 LE] [total_rows: u32 LE]
-    /// [mask: u64 LE] [null_bitmap_len: u32 LE] [pad: u32 LE]
+    /// [mask: u64 LE] [base: i64 LE] [null_bitmap_len: u32 LE] [pad: u32 LE]
     /// [slice_0: [u64; words_per_slice] LE]
     /// [slice_1: [u64; words_per_slice] LE]
     /// ...
@@ -395,6 +395,9 @@ impl RangeBitmap {
         writer
             .write_all(&self.mask.to_le_bytes())
             .context("failed to write mask")?;
+        writer
+            .write_all(&self.base.to_le_bytes())
+            .context("failed to write base")?;
 
         // Serialize null bitmap into a buffer first so we can write its length.
         let mut null_buf = Vec::new();
@@ -431,9 +434,6 @@ impl RangeBitmap {
         reader
             .read_exact(&mut magic)
             .context("failed to read range bitmap magic")?;
-        if magic == *b"RBM\x01" {
-            return Self::deserialize_v1(reader);
-        }
         if magic != *RANGE_BITMAP_MAGIC {
             bail!("invalid range bitmap magic: expected {RANGE_BITMAP_MAGIC:?}, got {magic:?}");
         }
@@ -442,6 +442,9 @@ impl RangeBitmap {
         let non_null_rows = read_u32_le(reader).context("failed to read non_null_rows")?;
         let total_rows = read_u32_le(reader).context("failed to read total_rows")?;
         let mask = read_u64_le(reader).context("failed to read mask")?;
+        let base = read_u64_le(reader)
+            .context("failed to read base")?
+            .cast_signed();
         let null_bitmap_len = read_u32_le(reader).context("failed to read null_bitmap_len")?;
         let _pad = read_u32_le(reader).context("failed to read padding")?;
 
@@ -484,35 +487,7 @@ impl RangeBitmap {
             slices,
             row_map,
             null_bitmap,
-        })
-    }
-
-    /// Deserialize a v1 format bitmap (no null support).
-    fn deserialize_v1<R: Read>(reader: &mut R) -> Result<Self> {
-        let slice_count = read_u32_le(reader).context("failed to read slice_count")?;
-        let max_row = read_u32_le(reader).context("failed to read max_row")?;
-        let _pad = read_u32_le(reader).context("failed to read padding")?;
-        let mask = read_u64_le(reader).context("failed to read mask")?;
-
-        let words_per_slice = max_row.div_ceil(64) as usize;
-        let mut slices = Vec::with_capacity(slice_count as usize);
-
-        for _ in 0..slice_count {
-            let mut slice = vec![0u64; words_per_slice];
-            for word in &mut slice {
-                *word = read_u64_le(reader).context("failed to read slice word")?;
-            }
-            slices.push(slice);
-        }
-
-        Ok(Self {
-            slice_count,
-            non_null_rows: max_row,
-            total_rows: max_row,
-            mask,
-            slices,
-            row_map: Vec::new(),
-            null_bitmap: RoaringBitmap::new(),
+            base,
         })
     }
 
@@ -568,11 +543,6 @@ impl RangeBitmap {
         }
         result
     }
-
-    /// All rows bitmap in original row position space.
-    fn all_rows_bitmap(&self) -> RoaringBitmap {
-        all_rows_bitmap(self.total_rows)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -597,12 +567,6 @@ fn all_rows_bitmap(max_row: u32) -> RoaringBitmap {
         return RoaringBitmap::new();
     }
     RoaringBitmap::from_sorted_iter(0..max_row).expect("0..max_row is sorted")
-}
-
-/// Create a `RoaringBitmap` that is the difference of all rows minus `subtract`.
-fn difference_raw_bitmap(max_row: u32, subtract: &RoaringBitmap) -> RoaringBitmap {
-    let all = all_rows_bitmap(max_row);
-    all - subtract
 }
 
 /// Convert a raw `u64` bitmap buffer to a `RoaringBitmap`.
@@ -702,7 +666,7 @@ mod tests {
         let rb = b.build();
 
         // lte(3) = {0, 1, 2, 3}
-        let result = rb.lte(3);
+        let result = rb.between(0, 3);
         assert_eq!(result.len(), 4, "lte(3) should have 4 rows");
         for i in 0..=3 {
             assert!(result.contains(i), "lte(3) should contain row {i}");
@@ -721,7 +685,7 @@ mod tests {
         let rb = b.build();
 
         // lte(0) = {0}
-        let result = rb.lte(0);
+        let result = rb.between(0, 0);
         assert_eq!(result.len(), 1, "lte(0) should have 1 row");
         assert!(result.contains(0));
     }
@@ -735,7 +699,7 @@ mod tests {
         let rb = b.build();
 
         // lte(7) = all rows
-        let result = rb.lte(7);
+        let result = rb.between(0, 7);
         assert_eq!(result.len(), 8, "lte(7) should have all 8 rows");
     }
 
@@ -748,7 +712,7 @@ mod tests {
         let rb = b.build();
 
         // lte(100) = all rows (threshold >= mask)
-        let result = rb.lte(100);
+        let result = rb.between(0, 100);
         assert_eq!(result.len(), 8, "lte(100) should have all 8 rows");
     }
 
@@ -761,7 +725,7 @@ mod tests {
         let rb = b.build();
 
         // lte(6) = {0, 1, 2, 3, 4, 5, 6}
-        let result = rb.lte(6);
+        let result = rb.between(0, 6);
         assert_eq!(result.len(), 7, "lte(6) should have 7 rows");
         for i in 0..=6 {
             assert!(result.contains(i), "lte(6) should contain row {i}");
@@ -778,7 +742,7 @@ mod tests {
         let rb = b.build();
 
         // lte(5) = {0, 1, 2, 3, 4, 5}
-        let result = rb.lte(5);
+        let result = rb.between(0, 5);
         assert_eq!(result.len(), 6, "lte(5) should have 6 rows");
         for i in 0..=5 {
             assert!(result.contains(i), "lte(5) should contain row {i}");
@@ -786,36 +750,6 @@ mod tests {
         for i in 6..=7 {
             assert!(!result.contains(i), "lte(5) should not contain row {i}");
         }
-    }
-
-    // ─── lt tests ───────────────────────────────────────────────────
-
-    #[test]
-    fn lt_basic() {
-        let mut b = RangeBitmapBuilder::new(7);
-        for v in 0..=7 {
-            b.add(v);
-        }
-        let rb = b.build();
-
-        // lt(4) = {0, 1, 2, 3}
-        let result = rb.lt(4);
-        assert_eq!(result.len(), 4, "lt(4) should have 4 rows");
-        for i in 0..=3 {
-            assert!(result.contains(i), "lt(4) should contain row {i}");
-        }
-    }
-
-    #[test]
-    fn lt_zero_is_empty() {
-        let mut b = RangeBitmapBuilder::new(7);
-        for v in 0..=7 {
-            b.add(v);
-        }
-        let rb = b.build();
-
-        let result = rb.lt(0);
-        assert!(result.is_empty(), "lt(0) should be empty");
     }
 
     // ─── gte tests ──────────────────────────────────────────────────
@@ -829,7 +763,7 @@ mod tests {
         let rb = b.build();
 
         // gte(5) = {5, 6, 7}
-        let result = rb.gte(5);
+        let result = rb.between(5, u64::MAX);
         assert_eq!(result.len(), 3, "gte(5) should have 3 rows");
         for i in 5..=7 {
             assert!(result.contains(i), "gte(5) should contain row {i}");
@@ -844,7 +778,7 @@ mod tests {
         }
         let rb = b.build();
 
-        let result = rb.gte(0);
+        let result = rb.between(0, u64::MAX);
         assert_eq!(result.len(), 8, "gte(0) should have all 8 rows");
     }
 
@@ -859,7 +793,7 @@ mod tests {
         let rb = b.build();
 
         // gt(5) = {6, 7}
-        let result = rb.gt(5);
+        let result = rb.between(6, u64::MAX);
         assert_eq!(result.len(), 2, "gt(5) should have 2 rows");
         assert!(result.contains(6));
         assert!(result.contains(7));
@@ -873,7 +807,7 @@ mod tests {
         }
         let rb = b.build();
 
-        let result = rb.gt(7);
+        let result = rb.between(8, u64::MAX);
         assert!(result.is_empty(), "gt(7) should be empty");
     }
 
@@ -888,7 +822,7 @@ mod tests {
         let rb = b.build();
 
         // eq(3) = {3}
-        let result = rb.eq(3);
+        let result = rb.between(3, 3);
         assert_eq!(result.len(), 1, "eq(3) should have 1 row");
         assert!(result.contains(3));
     }
@@ -901,7 +835,7 @@ mod tests {
         }
         let rb = b.build();
 
-        let result = rb.eq(0);
+        let result = rb.between(0, 0);
         assert_eq!(result.len(), 1, "eq(0) should have 1 row");
         assert!(result.contains(0));
     }
@@ -962,7 +896,7 @@ mod tests {
         for t in 0..=7 {
             assert_eq!(
                 rb.lte_cardinality(t),
-                u64::from(rb.lte(t).len()),
+                rb.between(0, t).len(),
                 "lte_cardinality({t}) should match lte({t}).len()"
             );
         }
@@ -978,7 +912,7 @@ mod tests {
 
         assert_eq!(
             rb.between_cardinality(2, 5),
-            u64::from(rb.between(2, 5).len()),
+            rb.between(2, 5).len(),
             "between_cardinality should match between().len()"
         );
     }
@@ -995,17 +929,17 @@ mod tests {
         b.add(3);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 5);
+        assert_eq!(rb.total_rows, 5);
 
         // eq(1) = {0, 1, 3}
-        let result = rb.eq(1);
+        let result = rb.between(1, 1);
         assert_eq!(result.len(), 3, "eq(1) should have 3 rows");
         assert!(result.contains(0));
         assert!(result.contains(1));
         assert!(result.contains(3));
 
         // lte(1) = {0, 1, 3}
-        let result = rb.lte(1);
+        let result = rb.between(0, 1);
         assert_eq!(result.len(), 3, "lte(1) should have 3 rows");
     }
 
@@ -1030,7 +964,7 @@ mod tests {
 
         // lte(threshold_at_index_2) should include rows 0, 1, 2
         let threshold = values[2];
-        let result = rb.lte(threshold);
+        let result = rb.between(0, threshold);
         assert_eq!(result.len(), 3, "lte should include first 3 rows");
         for i in 0..=2 {
             assert!(result.contains(i));
@@ -1053,7 +987,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&buf);
         let rb2 = RangeBitmap::deserialize(&mut cursor).expect("deserialize should succeed");
 
-        assert_eq!(rb2.row_count(), rb.row_count());
+        assert_eq!(rb2.total_rows, rb.total_rows);
         assert_eq!(rb2.non_null_rows(), rb.non_null_rows());
         assert_eq!(rb2.slice_count, rb.slice_count);
         assert_eq!(rb2.mask, rb.mask);
@@ -1061,8 +995,8 @@ mod tests {
         // Verify query results match.
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                rb2.lte(t),
+                rb.between(0, t),
+                rb2.between(0, t),
                 "lte({t}) should match after round-trip"
             );
         }
@@ -1078,7 +1012,7 @@ mod tests {
         b.add(5);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 5);
+        assert_eq!(rb.total_rows, 5);
         assert_eq!(rb.non_null_rows(), 3);
         assert!(rb.has_nulls());
 
@@ -1088,15 +1022,15 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&buf);
         let rb2 = RangeBitmap::deserialize(&mut cursor).expect("deserialize should succeed");
 
-        assert_eq!(rb2.row_count(), 5);
+        assert_eq!(rb2.total_rows, 5);
         assert_eq!(rb2.non_null_rows(), 3);
         assert!(rb2.has_nulls());
 
         // Verify query results match in original row space.
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                rb2.lte(t),
+                rb.between(0, t),
+                rb2.between(0, t),
                 "lte({t}) should match after round-trip with nulls"
             );
         }
@@ -1118,9 +1052,9 @@ mod tests {
         let b = RangeBitmapBuilder::new(7);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 0);
-        assert!(rb.lte(100).is_empty());
-        assert!(rb.gt(0).is_empty());
+        assert_eq!(rb.total_rows, 0);
+        assert!(rb.between(0, 100).is_empty());
+        assert!(rb.between(1, u64::MAX).is_empty());
         assert_eq!(rb.lte_cardinality(100), 0);
     }
 
@@ -1132,13 +1066,13 @@ mod tests {
         b.add(42);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 1);
-        assert!(rb.eq(42).contains(0));
-        assert!(!rb.eq(43).contains(0));
-        assert!(rb.lte(42).contains(0));
-        assert!(!rb.lte(41).contains(0));
-        assert!(rb.gte(42).contains(0));
-        assert!(!rb.gte(43).contains(0));
+        assert_eq!(rb.total_rows, 1);
+        assert!(rb.between(42, 42).contains(0));
+        assert!(!rb.between(43, 43).contains(0));
+        assert!(rb.between(0, 42).contains(0));
+        assert!(!rb.between(0, 41).contains(0));
+        assert!(rb.between(42, u64::MAX).contains(0));
+        assert!(!rb.between(43, u64::MAX).contains(0));
     }
 
     // ─── Null handling tests ────────────────────────────────────────
@@ -1153,17 +1087,17 @@ mod tests {
         b.add(5); // row 4: value 5
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 5);
+        assert_eq!(rb.total_rows, 5);
         assert_eq!(rb.non_null_rows(), 3);
         assert!(rb.has_nulls());
 
         // eq(1) should return {0} (original row 0)
-        let result = rb.eq(1);
+        let result = rb.between(1, 1);
         assert_eq!(result.len(), 1, "eq(1) should have 1 row");
         assert!(result.contains(0), "eq(1) should contain row 0");
 
         // lte(3) should return {0, 2} (original rows with values 1 and 3)
-        let result = rb.lte(3);
+        let result = rb.between(0, 3);
         assert_eq!(result.len(), 2, "lte(3) should have 2 rows");
         assert!(result.contains(0), "lte(3) should contain row 0");
         assert!(result.contains(2), "lte(3) should contain row 2");
@@ -1171,7 +1105,7 @@ mod tests {
         assert!(!result.contains(3), "lte(3) should not contain null row 3");
 
         // gte(3) should return {2, 4}
-        let result = rb.gte(3);
+        let result = rb.between(3, u64::MAX);
         assert_eq!(result.len(), 2, "gte(3) should have 2 rows");
         assert!(result.contains(2));
         assert!(result.contains(4));
@@ -1205,12 +1139,18 @@ mod tests {
         b.add_null();
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 3);
+        assert_eq!(rb.total_rows, 3);
         assert_eq!(rb.non_null_rows(), 0);
         assert!(rb.has_nulls());
 
-        assert!(rb.lte(100).is_empty(), "all nulls → lte should be empty");
-        assert!(rb.eq(0).is_empty(), "all nulls → eq should be empty");
+        assert!(
+            rb.between(0, 100).is_empty(),
+            "all nulls → lte should be empty"
+        );
+        assert!(
+            rb.between(0, 0).is_empty(),
+            "all nulls → eq should be empty"
+        );
     }
 
     // ─── CacheableIndex impl test ───────────────────────────────────
@@ -1261,12 +1201,12 @@ mod tests {
 
         // Load via CacheableIndex.
         let loaded = RangeBitmap::load_from_path(&path).expect("load");
-        assert_eq!(loaded.row_count(), rb.row_count());
+        assert_eq!(loaded.total_rows, rb.total_rows);
 
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                loaded.lte(t),
+                rb.between(0, t),
+                loaded.between(0, t),
                 "lte({t}) should match after CacheableIndex load"
             );
         }
@@ -1292,14 +1232,14 @@ mod tests {
         drop(file);
 
         let loaded = RangeBitmap::load_from_path(&path).expect("load");
-        assert_eq!(loaded.row_count(), rb.row_count());
+        assert_eq!(loaded.total_rows, rb.total_rows);
         assert_eq!(loaded.non_null_rows(), rb.non_null_rows());
         assert!(loaded.has_nulls());
 
         for t in 0..=7 {
             assert_eq!(
-                rb.lte(t),
-                loaded.lte(t),
+                rb.between(0, t),
+                loaded.between(0, t),
                 "lte({t}) should match after CacheableIndex load with nulls"
             );
         }

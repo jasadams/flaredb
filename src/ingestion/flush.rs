@@ -753,7 +753,7 @@ pub fn build_range_indexes_from_batches(
     columns: &[String],
     generation: u64,
 ) -> Result<()> {
-    use datafusion::arrow::array::{Array, Int64Array};
+    use datafusion::arrow::array::Int64Array;
     use std::io::Write as _;
 
     if all_batches.is_empty() {
@@ -766,38 +766,34 @@ pub fn build_range_indexes_from_batches(
             .index_of(col_name)
             .with_context(|| format!("range index column '{col_name}' not in batch schema"))?;
 
-        // Find the max value to determine slice count.
-        let mut max_value: u64 = 0;
-        for batch in all_batches {
-            let array = batch.column(col_idx);
-            let i64_array = array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .with_context(|| format!("range index column '{col_name}' is not Int64"))?;
-            for i in 0..i64_array.len() {
-                if !i64_array.is_null(i) {
-                    let v = i64_array.value(i).cast_unsigned();
-                    if v > max_value {
-                        max_value = v;
-                    }
-                }
-            }
-        }
+        let arrays = all_batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .column(col_idx)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .with_context(|| format!("range index column '{col_name}' is not Int64"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // The bounds fix the base and the slice count.
+        let (min, max) = arrays
+            .iter()
+            .flat_map(|array| array.iter().flatten())
+            .fold(None, |bounds: Option<(i64, i64)>, value| {
+                Some(bounds.map_or((value, value), |(min, max)| {
+                    (min.min(value), max.max(value))
+                }))
+            })
+            .unwrap_or_default();
 
         // Build the range bitmap.
-        let mut builder = RangeBitmapBuilder::new(max_value);
-        for batch in all_batches {
-            let array = batch.column(col_idx);
-            let i64_array = array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .context("range index column is not Int64")?;
-            for i in 0..i64_array.len() {
-                if i64_array.is_null(i) {
-                    builder.add_null();
-                } else {
-                    builder.add(i64_array.value(i).cast_unsigned());
-                }
+        let mut builder = RangeBitmapBuilder::for_values(min, max);
+        for value in arrays.iter().flat_map(|array| array.iter()) {
+            match value {
+                Some(value) => builder.add_value(value),
+                None => builder.add_null(),
             }
         }
         let bitmap = builder.build();
@@ -1241,8 +1237,11 @@ mod tests {
         let mut file = std::fs::File::open(dir.join(&range_state.files[0])).expect("range index");
         let bitmap = crate::range_bitmap::RangeBitmap::deserialize(&mut file).unwrap();
         // Built from the in-memory batch order [5, 1, 3].
-        assert_eq!(bitmap.gt(3).iter().collect::<Vec<u32>>(), [0]);
-        assert_eq!(bitmap.lte(1).iter().collect::<Vec<u32>>(), [1]);
+        assert_eq!(
+            bitmap.between(4, u64::MAX).iter().collect::<Vec<u32>>(),
+            [0]
+        );
+        assert_eq!(bitmap.between(0, 1).iter().collect::<Vec<u32>>(), [1]);
     }
 
     #[tokio::test]

@@ -1035,7 +1035,6 @@ mod tests {
             Some(Arc::clone(&inverted_cache)),
             Some(Arc::clone(&bloom_cache)),
             None,
-            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],

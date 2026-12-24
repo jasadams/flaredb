@@ -384,7 +384,6 @@ async fn mixed_index_fixture() -> (
         None,
         None,
         None,
-        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&cache));
@@ -770,7 +769,6 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         None,
         None,
         None,
-        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&decoded))
@@ -1038,7 +1036,6 @@ async fn mutable_sealed_upsert_fixture() -> (
         None,
         None,
         None,
-        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(Arc::clone(&registry));
     let parts = rust_olap::session::SessionParts::new(

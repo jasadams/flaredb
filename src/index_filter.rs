@@ -170,11 +170,7 @@ impl IndexFilter for AndFilter {
 /// Wraps a [`RangeBitmap`] to answer range predicates (`<=`, `<`, `>=`, `>`,
 /// `between`) using the bit-sliced index.
 ///
-/// Accepts `i64` bounds (the common column type for timestamps and integers)
-/// and casts them to `u64` for the underlying `RangeBitmap` query. This works
-/// correctly for non-negative values (epoch milliseconds, unsigned-like
-/// columns). For signed integer columns with negative values, the index
-/// builder must apply the same `wrapping_add(i64::MAX as u64 + 1)` offset.
+/// Bounds are `i64` column values; NULL rows satisfy no bound.
 #[derive(Debug)]
 pub struct RangeIndexFilter {
     range_bitmap: Arc<RangeBitmap>,
@@ -202,105 +198,28 @@ impl RangeIndexFilter {
         }
     }
 
+    /// The index offsets the bounds cover, `None` when nothing can match.
+    fn offsets(&self) -> Option<(u64, u64)> {
+        self.range_bitmap.offset_bounds(
+            self.lower.map(|value| (value, self.lower_inclusive)),
+            self.upper.map(|value| (value, self.upper_inclusive)),
+        )
+    }
+
     /// Compute the matching bitmap from the range bounds.
     fn compute_bitmap(&self) -> RoaringBitmap {
-        match (self.lower, self.upper) {
-            (Some(lo), Some(hi)) => {
-                let lo_u = lo.cast_unsigned();
-                let hi_u = hi.cast_unsigned();
-                if lo_u > hi_u {
-                    return RoaringBitmap::new();
-                }
-                // Adjust for exclusive bounds.
-                let effective_min = if self.lower_inclusive {
-                    lo_u
-                } else {
-                    lo_u.saturating_add(1)
-                };
-                let effective_max = if self.upper_inclusive {
-                    hi_u
-                } else {
-                    hi_u.saturating_sub(1)
-                };
-                if effective_min > effective_max {
-                    return RoaringBitmap::new();
-                }
-                self.range_bitmap.between(effective_min, effective_max)
-            }
-            (Some(lo), None) => {
-                let lo_u = lo.cast_unsigned();
-                if self.lower_inclusive {
-                    self.range_bitmap.gte(lo_u)
-                } else {
-                    self.range_bitmap.gt(lo_u)
-                }
-            }
-            (None, Some(hi)) => {
-                let hi_u = hi.cast_unsigned();
-                if self.upper_inclusive {
-                    self.range_bitmap.lte(hi_u)
-                } else {
-                    self.range_bitmap.lt(hi_u)
-                }
-            }
-            (None, None) => all_rows_bitmap(self.range_bitmap.row_count()),
-        }
+        self.offsets()
+            .map_or_else(RoaringBitmap::new, |(min, max)| {
+                self.range_bitmap.between(min, max)
+            })
     }
 
     /// Compute the matching cardinality without materializing the bitmap.
     fn compute_cardinality(&self) -> u64 {
-        match (self.lower, self.upper) {
-            (Some(lo), Some(hi)) => {
-                let lo_u = lo.cast_unsigned();
-                let hi_u = hi.cast_unsigned();
-                if lo_u > hi_u {
-                    return 0;
-                }
-                let effective_min = if self.lower_inclusive {
-                    lo_u
-                } else {
-                    lo_u.saturating_add(1)
-                };
-                let effective_max = if self.upper_inclusive {
-                    hi_u
-                } else {
-                    hi_u.saturating_sub(1)
-                };
-                if effective_min > effective_max {
-                    return 0;
-                }
-                self.range_bitmap
-                    .between_cardinality(effective_min, effective_max)
-            }
-            (Some(lo), None) => {
-                let lo_u = lo.cast_unsigned();
-                if self.lower_inclusive {
-                    u64::from(self.range_bitmap.row_count())
-                        - self.range_bitmap.lte_cardinality(lo_u.saturating_sub(1))
-                } else {
-                    u64::from(self.range_bitmap.row_count())
-                        - self.range_bitmap.lte_cardinality(lo_u)
-                }
-            }
-            (None, Some(hi)) => {
-                let hi_u = hi.cast_unsigned();
-                if self.upper_inclusive {
-                    self.range_bitmap.lte_cardinality(hi_u)
-                } else {
-                    self.range_bitmap.lte_cardinality(hi_u.saturating_sub(1))
-                }
-            }
-            (None, None) => u64::from(self.range_bitmap.row_count()),
-        }
+        self.offsets().map_or(0, |(min, max)| {
+            self.range_bitmap.between_cardinality(min, max)
+        })
     }
-}
-
-/// Helper: create a `RoaringBitmap` containing all rows `[0, row_count)`.
-fn all_rows_bitmap(row_count: u32) -> RoaringBitmap {
-    if row_count == 0 {
-        return RoaringBitmap::new();
-    }
-    RoaringBitmap::from_sorted_iter(0..row_count).expect("0..row_count is sorted")
 }
 
 impl IndexFilter for RangeIndexFilter {

@@ -22,9 +22,7 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::Catalog;
 use rust_olap::health::{HealthRegistry, TaskHealthRegistry};
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use tokio::net::TcpListener;
 
 use cli::{
@@ -228,18 +226,6 @@ async fn main() -> Result<()> {
     // table excludes invalidated (dead) rows, not just predicated queries.
     let olap_schema = olap_schema.with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
 
-    // Register the sink's catalog on the read-side registry under the reserved
-    // owned name so the `IcebergSegmentSource` (and the `CREATE STARTREE INDEX`
-    // DDL) can resolve owned tables for cold reads.
-    repl_state
-        .iceberg_startree_registry
-        .register_catalog(
-            rust_olap::iceberg_sink::OWNED_CATALOG_NAME,
-            iceberg_sink.catalog(),
-            object_store_config.clone(),
-        )
-        .context("failed to register owned Iceberg catalog for reads")?;
-
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
         format!(
             "invalid --index-cache-size value: '{}'",
@@ -288,53 +274,25 @@ async fn main() -> Result<()> {
             .set_index_store(std::sync::Arc::clone(s3_config), &prefix)
             .context("failed to configure Iceberg star-tree index store")?;
     }
-    let iceberg_source = Arc::new(rust_olap::iceberg_startree::IcebergSegmentSource::new(
-        Arc::clone(&iceberg_registry),
-        Arc::clone(&index_cache),
-        data_dir.join("iceberg_startree_cache"),
-    ));
-
-    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc))
-        .with_iceberg_registry(Arc::clone(&iceberg_registry));
-    let mut segment_query_planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog_arc),
-        data_dir.clone(),
-        index_cache,
-        Some(Arc::clone(&inverted_cache)),
-        Some(Arc::clone(&bloom_cache)),
-        Some(Arc::clone(&range_cache)),
-        Arc::clone(&repl_state.iceberg_sink),
-    )
-    .with_column_cache(Arc::clone(&column_cache))
-    .with_metadata_cache(Arc::clone(&parquet_metadata_cache))
-    .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
-    .with_iceberg_segment_source(Arc::clone(&iceberg_source));
-    if let Some(ref s3_config) = object_store_config {
-        segment_query_planner =
-            segment_query_planner.with_object_store_config(std::sync::Arc::clone(s3_config));
-    }
-    let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(segment_query_planner)],
-    };
-    let mut query_config = rust_olap::default_session_config();
-    query_config = query_config.with_extension(Arc::clone(&repl_state.iceberg_sink));
-    let config = query_config.with_extension(Arc::clone(&column_cache));
-
     let runtime_env = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
         .build_arc()
         .context("failed to build DataFusion RuntimeEnv")?;
-    let config = config.with_extension(
-        rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(
-            Arc::clone(&parquet_metadata_cache),
-            Arc::clone(&column_cache),
-        ),
-    );
-    let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts {
-        config,
+    let ctx = rust_olap::session::build_server_session(rust_olap::session::ServerSessionParts {
+        config: rust_olap::default_session_config(),
         runtime_env: Some(runtime_env),
-        optimizer,
-        query_planner,
+        schema: olap_schema,
+        catalog: Arc::clone(&catalog_arc),
+        data_dir: data_dir.clone(),
+        index_cache,
+        inverted_cache: Arc::clone(&inverted_cache),
+        bloom_cache: Arc::clone(&bloom_cache),
+        range_cache: Arc::clone(&range_cache),
+        column_cache: Arc::clone(&column_cache),
+        metadata_cache: Arc::clone(&parquet_metadata_cache),
+        sink: Arc::clone(&repl_state.iceberg_sink),
+        bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
+        iceberg_registry,
         object_store: object_store_config.clone(),
     })?;
     if let Some(ref s3_config) = object_store_config {
@@ -345,10 +303,6 @@ async fn main() -> Result<()> {
         );
     }
 
-    ctx.catalog("datafusion")
-        .context("default catalog not found")?
-        .register_schema("public", Arc::new(olap_schema))
-        .context("failed to register OLAP schema")?;
     repl_state.indexer.start();
     if let Some(h) = repl_state.indexer.take_handle() {
         spawn_task_monitor("indexer", h, &task_health);
@@ -1595,7 +1549,6 @@ mod tests {
             Some(inverted_cache),
             Some(bloom_cache),
             None,
-            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
@@ -2122,7 +2075,6 @@ mod tests {
             Some(Arc::clone(&inverted_cache)),
             Some(Arc::clone(&bloom_cache)),
             None,
-            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
@@ -3069,12 +3021,8 @@ mod tests {
         assert_eq!((value(0), value(1)), (3, 6));
 
         // Reopening from the same data directory sees the same snapshot.
-        let before = sink
-            .capture_committed_snapshot("events")
-            .await
-            .unwrap()
-            .expect("committed table")
-            .snapshot_id;
+        let before = sink.current_snapshot_id("events").await;
+        assert!(before.is_some());
         drop(sink);
         let reopened = sink_for(&cli, &data_dir).await.expect("reopen the sink");
         let after = reopened
@@ -3082,7 +3030,7 @@ mod tests {
             .await
             .unwrap()
             .expect("committed table after reopen");
-        assert_eq!(after.snapshot_id, before);
+        assert_eq!(reopened.current_snapshot_id("events").await, before);
         assert_eq!(after.data_files.len(), 1);
         assert_eq!(after.data_files[0].url, location);
     }

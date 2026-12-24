@@ -23,7 +23,7 @@ use datafusion::arrow::datatypes::DataType;
 use roaring::RoaringBitmap;
 
 /// Magic bytes identifying a `FlareDB` inverted index file, plus a format version byte.
-const MAGIC: &[u8; 6] = b"FLIDX\x01";
+const MAGIC: &[u8; 6] = b"FLIDX\x02";
 
 /// Inverted index covering one or more columns within a segment.
 ///
@@ -44,8 +44,9 @@ impl InvertedIndex {
     /// validating column names against the table schema at config time).
     ///
     /// Supported column types: `Utf8`, `LargeUtf8`, `Int8`..`Int64`,
-    /// `UInt8`..`UInt64`, `Float32`, `Float64`. Other types are skipped with
-    /// a warning.
+    /// `UInt8`..`UInt64`, `Float32`, `Float64`. Columns of other types are
+    /// left out of the index with a warning, so a predicate on them is not
+    /// answered here.
     pub fn build(batches: &[RecordBatch], index_columns: &[String]) -> Result<Self> {
         let mut columns: HashMap<String, HashMap<String, RoaringBitmap>> =
             HashMap::with_capacity(index_columns.len());
@@ -61,6 +62,14 @@ impl InvertedIndex {
                 // Column not in schema — skip silently (validated at config time).
                 continue;
             };
+            let data_type = schema.field(col_idx).data_type();
+            if !is_indexable(data_type) {
+                tracing::warn!(
+                    "unsupported data type {data_type} for inverted index — skipping column \
+                     '{col_name}'"
+                );
+                continue;
+            }
 
             let mut value_map: HashMap<String, RoaringBitmap> = HashMap::new();
             let mut global_row: u32 = 0;
@@ -289,6 +298,32 @@ impl InvertedIndex {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The key a float value is indexed and looked up under. The engine compares
+/// `-0.0` equal to `0.0`, and adding positive zero gives both the same text.
+pub(crate) fn float_key<T: std::ops::Add<Output = T> + Default + ToString>(value: T) -> String {
+    (value + T::default()).to_string()
+}
+
+/// Whether [`add_array_to_value_map`] can index a column of this type.
+const fn is_indexable(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+    )
+}
+
 /// Extract string values from an Arrow array and insert into the value map.
 fn add_array_to_value_map(
     value_map: &mut HashMap<String, RoaringBitmap>,
@@ -303,10 +338,14 @@ fn add_array_to_value_map(
 
     macro_rules! index_typed_array {
         ($array_type:ty) => {
+            index_typed_array!($array_type, value => value.to_string())
+        };
+        ($array_type:ty, $value:ident => $key:expr) => {
             if let Some(typed) = array.as_any().downcast_ref::<$array_type>() {
                 for i in 0..num_rows {
                     if !typed.is_null(i) {
-                        let val = typed.value(i).to_string();
+                        let $value = typed.value(i);
+                        let val = $key;
                         let row_idx = global_row_offset
                             .checked_add(u32::try_from(i).context("row index exceeds u32")?)
                             .context("row index overflow")?;
@@ -333,8 +372,8 @@ fn add_array_to_value_map(
     index_typed_array!(UInt64Array);
 
     // Float types
-    index_typed_array!(Float32Array);
-    index_typed_array!(Float64Array);
+    index_typed_array!(Float32Array, value => float_key(value));
+    index_typed_array!(Float64Array, value => float_key(value));
 
     // Also handle Utf8View which DataFusion sometimes uses when reading Parquet
     if let Some(typed) = array
@@ -353,10 +392,10 @@ fn add_array_to_value_map(
         return Ok(());
     }
 
-    let dt = array.data_type();
-    tracing::warn!("unsupported data type {dt} for inverted index — skipping column");
-
-    Ok(())
+    anyhow::bail!(
+        "inverted index cannot read an array of type {}",
+        array.data_type()
+    )
 }
 
 /// Read a u32 in little-endian from a reader.

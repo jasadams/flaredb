@@ -152,7 +152,6 @@ fn build_session(
         Some(inverted_cache),
         Some(bloom_cache),
         None,
-        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(Arc::clone(bitmaps))
     .with_object_store_config(Arc::clone(config));

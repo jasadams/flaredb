@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::iceberg_sink::OWNED_CATALOG_NAME;
 use crate::iceberg_startree::build::{
     BuildResources, IcebergStarTreeBuildJob, resolve_supported_snapshot,
 };
@@ -317,6 +318,7 @@ fn find_keyword_ci(haystack: &str, keyword: &str) -> Option<usize> {
 /// For `Drop`: remove the registry entry. Idempotent.
 ///
 /// # Errors
+/// - `Create` names one of `FlareDB`'s own tables, which take `.index` instead.
 /// - The named catalog is not an attached Iceberg catalog.
 /// - The table is missing / empty / carries an unsupported delete kind.
 /// - A named dimension or metric column is not in the table schema.
@@ -342,6 +344,13 @@ pub async fn execute_startree_ddl(
             config,
         } => {
             let qualified = format!("{catalog}.{namespace}.{table}");
+            if catalog == OWNED_CATALOG_NAME {
+                bail!(
+                    "cannot define star-tree on '{qualified}': CREATE STARTREE INDEX is for \
+                     attached foreign Iceberg tables. For FlareDB's own table use \
+                     `.index {table} set '<json>'`"
+                );
+            }
 
             let (iceberg_catalog, _object_store) = registry
                 .catalog(catalog)?
@@ -422,6 +431,28 @@ async fn validate_columns_exist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn create_on_an_own_table_names_the_index_command() {
+        let ddl = parse_startree_ddl(
+            "CREATE STARTREE INDEX ON flaredb-owned.flaredb.events \
+             DIMENSIONS (country) METRICS (COUNT(*))",
+        )
+        .expect("parse")
+        .expect("is ddl");
+        let directory = tempfile::tempdir().expect("tmp");
+        let resources = BuildResources {
+            data_dir: directory.path().to_owned(),
+            memory_pool: Arc::new(
+                datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
+            ),
+        };
+        let error =
+            execute_startree_ddl(&ddl, &Arc::new(IcebergStarTreeRegistry::new()), &resources)
+                .await
+                .expect_err("own tables take .index");
+        assert!(error.to_string().contains(".index events set"), "{error:#}");
+    }
 
     #[test]
     fn non_startree_returns_none() {

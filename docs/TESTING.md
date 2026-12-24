@@ -264,7 +264,7 @@ RUST_LOG=rust_olap=debug cargo run --bin rust-olap -- --data-dir /tmp/test <<'EO
 .index t status
 .quit
 EOF
-# Expected: "Index recovery: 1 segments need indexing for 1 tables"
+# Expected: "Index recovery: 1 index builds needed across 1 tables"
 #           After quit (which drains), status would show 100% on next restart
 ```
 

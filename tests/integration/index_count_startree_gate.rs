@@ -264,7 +264,6 @@ fn build_session(
         Some(Arc::clone(&caches.inverted)),
         Some(Arc::clone(&caches.bloom)),
         Some(Arc::clone(&caches.range)),
-        Arc::clone(&planner_sink),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],

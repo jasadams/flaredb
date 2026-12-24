@@ -1,0 +1,6 @@
+---
+source: tests/integration/common/mod.rs
+description: SELECT id FROM t WHERE f = -0.0
+expression: text
+---
+DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[id], file_type=parquet, predicate=f@1 = -0 AND f@1 = -0, pruning_predicate=f_null_count@2 != row_count@3 AND f_min@0 <= -0 AND -0 <= f_max@1 AND f_null_count@2 != row_count@3 AND f_min@0 <= -0 AND -0 <= f_max@1, required_guarantees=[f in (-0)]

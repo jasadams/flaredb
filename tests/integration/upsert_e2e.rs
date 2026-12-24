@@ -814,7 +814,6 @@ async fn bitmap_registry_invalidation_across_segments() {
         Some(inverted_cache),
         Some(bloom_cache),
         None,
-        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(bitmap_registry.clone());
 
@@ -1034,7 +1033,6 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         Some(inverted_cache),
         Some(bloom_cache),
         None,
-        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(bitmap_registry.clone());
 

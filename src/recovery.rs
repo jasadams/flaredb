@@ -75,7 +75,7 @@ pub fn recover_indexes(
     repl_state.indexer.submit(all_jobs);
 
     println!(
-        "Index recovery: {job_count} segments need indexing across {tables_needing_indexing} tables",
+        "Index recovery: {job_count} index builds needed across {tables_needing_indexing} tables",
     );
 
     Ok(())

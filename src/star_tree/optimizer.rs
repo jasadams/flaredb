@@ -412,7 +412,7 @@ fn scalar_text(scalar: &ScalarValue) -> Option<String> {
 fn extract_literal_as_string(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Literal(scalar, _) => match scalar {
-            ScalarValue::Float64(Some(v)) => Some(v.to_string()),
+            ScalarValue::Float64(Some(v)) => Some(crate::inverted_index::float_key(*v)),
             ScalarValue::TimestampMillisecond(Some(ms), _) => Some(ms.to_string()),
             ScalarValue::TimestampMicrosecond(Some(us), _) => Some((us / 1000).to_string()),
             ScalarValue::TimestampSecond(Some(s), _) => Some((s * 1000).to_string()),
@@ -2360,7 +2360,6 @@ mod tests {
             None,
             None,
             None,
-            Arc::clone(&sink),
         );
 
         let query_planner = StarTreeQueryPlanner {
@@ -2860,7 +2859,6 @@ mod tests {
             None,
             None,
             None,
-            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],

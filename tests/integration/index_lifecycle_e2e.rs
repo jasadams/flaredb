@@ -197,7 +197,6 @@ async fn indexed_population_sum_plan(
         Some(inverted),
         Some(bloom),
         None,
-        Arc::clone(&planner_sink),
     );
     let parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(catalog)),

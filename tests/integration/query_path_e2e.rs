@@ -102,6 +102,64 @@ async fn an_old_format_index_is_scanned_until_rebuilt() {
     assert_eq!(fla189_rows(&h.execute_sql(sql).await), expected);
 }
 
+/// An inverted file of the older format listed an unindexable column as having
+/// no values, which reads as "no rows"; it must not be used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_format_inverted_index_is_not_read() {
+    use rust_olap::index_state::SidecarKind;
+
+    let h = OptimizationTestHarness::builder()
+        .table("t", "id,flag\n1,true\n2,false\n3,true\n")
+        .inverted_index_columns(vec!["flag".to_owned()])
+        .build()
+        .await;
+    let segment = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0].clone();
+    let mut state = segment.indexes.inverted.clone().expect("inverted state");
+    let path = h
+        .tmp_dir
+        .path()
+        .join("data/tables/t")
+        .join(&segment.id)
+        .join(&state.files[0]);
+    // What the older server wrote: version 1, one column, no values.
+    let mut old = b"FLIDX\x01".to_vec();
+    old.extend_from_slice(&1_u32.to_le_bytes());
+    old.extend_from_slice(&4_u32.to_le_bytes());
+    old.extend_from_slice(b"flag");
+    old.extend_from_slice(&0_u32.to_le_bytes());
+    std::fs::write(&path, old).unwrap();
+    state.config_hash = "built-by-an-older-format".to_owned();
+    h.catalog
+        .write()
+        .unwrap()
+        .set_segment_index("t", &segment.id, SidecarKind::Inverted, Some(state))
+        .unwrap();
+
+    let rows = h
+        .execute_sql("SELECT COUNT(*) FROM t WHERE flag = true")
+        .await;
+    assert_eq!(fla189_rows(&rows), vec![vec!["2".to_owned()]]);
+}
+
+/// `-0.0 = 0.0` to the engine, so the inverted index must not tell them apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_negative_zero_is_found_through_the_inverted_index() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", "id,f\n1,-0.0\n2,1.5\n")
+        .inverted_index_columns(vec!["f".to_owned()])
+        .build()
+        .await;
+    for literal in ["0", "-0.0"] {
+        for (sql, expected) in [
+            (format!("SELECT COUNT(*) FROM t WHERE f = {literal}"), "1"),
+            (format!("SELECT id FROM t WHERE f = {literal}"), "1"),
+        ] {
+            let rows = h.execute_sql(&sql).await;
+            assert_eq!(fla189_rows(&rows), vec![vec![expected.to_owned()]], "{sql}");
+        }
+    }
+}
+
 /// The star-tree used to aggregate a dimension's dictionary IDs when a metric
 /// named that dimension's column.
 #[tokio::test]
@@ -4518,5 +4576,296 @@ async fn fla264_a_subquery_that_computes_or_renames_a_column_is_not_served_by_th
             fla264_outcome(&plain, sql).await,
             "upsert: {sql}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FLA-265: filtered counts on FlareDB's own tables are answered by the
+// table's own indexes, and an index answer is the scan's answer.
+// ---------------------------------------------------------------------------
+
+mod own_table_filtered_count {
+    use super::*;
+    use datafusion::arrow::array::{BooleanArray, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{Schema, SchemaRef};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use rust_olap::catalog::BloomFilterColumnConfig;
+    use rust_olap::index_state::SidecarKind;
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            ArrowField::new("visitor", ArrowType::Utf8, true),
+            ArrowField::new("n", ArrowType::Int64, true),
+            ArrowField::new("flag", ArrowType::Boolean, true),
+        ]))
+    }
+
+    type Row = (Option<&'static str>, Option<i64>, Option<bool>);
+
+    fn batch(rows: &[Row]) -> RecordBatch {
+        RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(rows.iter().map(|r| r.0).collect::<StringArray>()),
+                Arc::new(rows.iter().map(|r| r.1).collect::<Int64Array>()),
+                Arc::new(rows.iter().map(|r| r.2).collect::<BooleanArray>()),
+            ],
+        )
+        .expect("batch")
+    }
+
+    const FIRST: &[Row] = &[
+        (Some("a"), Some(-7), Some(true)),
+        (Some("a"), Some(0), Some(false)),
+        (Some("b"), Some(2), Some(true)),
+        (None, Some(5), None),
+        (Some("a"), None, Some(true)),
+        (Some("c"), Some(-1), Some(false)),
+    ];
+    const SECOND: &[Row] = &[
+        (Some("a"), Some(3), Some(true)),
+        (Some("b"), Some(0), None),
+        (Some("a"), None, None),
+        (None, None, Some(false)),
+        (Some("a"), Some(9), Some(false)),
+    ];
+    const HOT: &[Row] = &[
+        (Some("a"), Some(-2), Some(true)),
+        (Some("a"), Some(4), Some(false)),
+        (Some("b"), None, Some(true)),
+    ];
+
+    /// `t`: two sealed segments (and optionally in-memory rows) with inverted,
+    /// bloom and range indexes; `truth`: the same rows in a plain table.
+    async fn fixture(
+        inverted: Option<&[&str]>,
+        bloom: Option<&str>,
+        range: Option<&str>,
+        hot: bool,
+    ) -> SealedFixture {
+        let owned = |columns: &[&str]| columns.iter().map(|c| (*c).to_owned()).collect();
+        let fixture = build_sealed_fixture(
+            "t",
+            None,
+            schema(),
+            vec![vec![batch(FIRST)], vec![batch(SECOND)]],
+            SealedIndexes {
+                inverted: inverted.map(owned),
+                bloom: bloom.map(|column| {
+                    vec![BloomFilterColumnConfig {
+                        column: column.to_owned(),
+                        fpp: 0.01,
+                        ndv: None,
+                    }]
+                }),
+                range: range.map(|column| vec![column.to_owned()]),
+                ..SealedIndexes::default()
+            },
+            hot.then(|| batch(HOT)),
+        )
+        .await;
+        let mut rows = [FIRST, SECOND].concat();
+        if hot {
+            rows.extend_from_slice(HOT);
+        }
+        let truth = datafusion::datasource::MemTable::try_new(schema(), vec![vec![batch(&rows)]])
+            .expect("truth table");
+        fixture
+            .harness
+            .ctx
+            .register_table("public.truth", Arc::new(truth))
+            .expect("register truth table");
+        fixture
+    }
+
+    async fn count(h: &OptimizationTestHarness, table: &str, predicate: &str) -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE {predicate}");
+        let plan = h.plan_unrecorded(&sql).await;
+        let batches = datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 count")
+            .value(0)
+    }
+
+    /// The rows a plain scan returns, which uses the same indexes to skip rows.
+    async fn rows(h: &OptimizationTestHarness, table: &str, predicate: &str) -> String {
+        let sql = format!("SELECT * FROM {table} WHERE {predicate} ORDER BY visitor, n, flag");
+        let batches = h
+            .ctx
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+            .expect("format rows")
+            .to_string()
+    }
+
+    const PREDICATES: &[&str] = &[
+        "visitor = 'a'",
+        "visitor = 'zzz'",
+        "n >= 0",
+        "n > 0",
+        "n < 0",
+        "n <= 0",
+        "n > -3",
+        "n < 3",
+        "n >= -7 AND n <= 0",
+        "n > -100",
+        "n > 100",
+        "n < -100",
+        "n > '2'",
+        "n > 1.5",
+        "visitor = 'a' AND n >= 0",
+        "visitor = 'a' AND n < 0",
+        "visitor = 'b' AND n > 1",
+        "flag = true",
+        "visitor = 'a' AND flag",
+    ];
+
+    async fn assert_counts_match_the_scan(f: &SealedFixture) {
+        let mut wrong = Vec::new();
+        for predicate in PREDICATES {
+            let got = count(&f.harness, "t", predicate).await;
+            let expected = count(&f.harness, "truth", predicate).await;
+            if got != expected {
+                wrong.push(format!("{predicate}: got {got}, expected {expected}"));
+            }
+            let got = rows(&f.harness, "t", predicate).await;
+            let expected = rows(&f.harness, "truth", predicate).await;
+            if got != expected {
+                wrong.push(format!("{predicate} rows:\n{got}\nexpected:\n{expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "wrong counts:\n{}", wrong.join("\n"));
+    }
+
+    /// An upsert count must not drop the predicate no index answers: `n` has
+    /// no range index here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upsert_count_keeps_the_predicate_no_index_answers() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data_dir = tmp.path().join("data");
+        let catalog = common::new_harness_catalog(&data_dir);
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let inverted = vec!["visitor".to_owned()];
+        sink.create_table(
+            &catalog,
+            "u",
+            &schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(rust_olap::upsert::UpsertConfig {
+                    mode: rust_olap::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["n".to_owned()],
+                    comparison_column: None,
+                }),
+                inverted_columns: Some(inverted.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create table");
+        let rows = [
+            (Some("a"), Some(1), None),
+            (Some("a"), Some(2), None),
+            (Some("a"), Some(20), None),
+            (Some("b"), Some(30), None),
+        ];
+        let meta = common::seal_with(
+            &sink,
+            common::SealSpec::new(&data_dir, "u", schema(), vec![batch(&rows)], 0, 10).indexes(
+                rust_olap::ingestion::flush::SealIndexConfig {
+                    inverted_index_columns: Some(&inverted),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await;
+        catalog
+            .write()
+            .expect("catalog write")
+            .add_segment("u", meta.clone())
+            .expect("add segment");
+        let bitmaps = rust_olap::bitmap_registry::new_bitmap_registry();
+        rust_olap::bitmap_registry::register_bitmap(&bitmaps, "u", &meta.id, (0..4).collect())
+            .expect("all rows valid");
+        let (ctx, _, _) = common::create_test_session_with_bitmaps(
+            &catalog, &data_dir, None, None, None, sink, bitmaps,
+        );
+
+        let batches = ctx
+            .sql("SELECT COUNT(*) FROM u WHERE visitor = 'a' AND n > 15")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("count");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 count")
+            .value(0);
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inverted_index_answers_on_an_append_only_table() {
+        let f = fixture(Some(&["visitor"]), None, None, false).await;
+        let sql = "SELECT COUNT(*) FROM t WHERE visitor = 'a'";
+        f.harness.assert_inverted_count(sql).await;
+        assert_eq!(count(&f.harness, "t", "visitor = 'a'").await, 6);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn range_index_answers_on_an_append_only_table() {
+        let f = fixture(None, None, Some("n"), false).await;
+        let sql = "SELECT COUNT(*) FROM t WHERE n > 1";
+        f.harness.assert_inverted_count(sql).await;
+        assert_eq!(count(&f.harness, "t", "n > 1").await, 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn combined_predicates_are_answered_by_both_indexes() {
+        let f = fixture(Some(&["visitor"]), Some("visitor"), Some("n"), false).await;
+        for predicate in ["visitor = 'a'", "visitor = 'a' AND n >= 0", "n < 0"] {
+            f.harness
+                .assert_inverted_count(&format!("SELECT COUNT(*) FROM t WHERE {predicate}"))
+                .await;
+        }
+        assert_counts_match_the_scan(&f).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn counts_match_without_a_bloom_filter() {
+        let f = fixture(Some(&["visitor", "flag"]), None, Some("n"), false).await;
+        assert_counts_match_the_scan(&f).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn counts_match_when_one_segment_lacks_an_index() {
+        for kind in [SidecarKind::Inverted, SidecarKind::Range] {
+            let f = fixture(Some(&["visitor"]), None, Some("n"), false).await;
+            f.harness
+                .catalog
+                .write()
+                .expect("catalog")
+                .set_segment_index("t", &f.segments[1].id, kind, None)
+                .expect("drop one segment's index record");
+            assert_counts_match_the_scan(&f).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn counts_match_with_rows_in_memory() {
+        let f = fixture(Some(&["visitor", "flag"]), Some("visitor"), Some("n"), true).await;
+        assert_counts_match_the_scan(&f).await;
     }
 }

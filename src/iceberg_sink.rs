@@ -9,9 +9,8 @@
 //! Iceberg table as an append-only snapshot (`fast_append` — the only snapshot
 //! producer at the pinned iceberg-rust rev, and a natural fit since sealed
 //! segments never mutate). The snapshot summary is stamped with the Kafka offset
-//! watermark ([`OffsetWatermark`]) so the hot/cold boundary becomes
-//! catalog-driven, plus the deterministic segment id (the **idempotency key**)
-//! and the schema id.
+//! watermark ([`OffsetWatermark`]) so recovery is catalog-driven, plus the
+//! deterministic segment id (the **idempotency key**) and the schema id.
 //!
 //! Iceberg is the record of every seal: the in-memory catalog is rebuilt from it at
 //! start. The sink never
@@ -19,12 +18,11 @@
 //! reconcile, never a seal blocker.
 //!
 //! ## What this module does NOT do
-//! - It does not read sealed data back for queries (Phase 4 hybrid read).
+//! - It does not read sealed data back for queries: the segments do that.
 //! - It does not commit deletes/updates (`fast_append` is append-only).
 //! - It does not unify the write with `flush.rs`'s own Parquet write yet; for now
 //!   the sink writes the segment's rows as its own Iceberg data file from the
-//!   captured batches (the parent doc's "a1" — a transient duplication removed
-//!   when the read path unifies onto Iceberg in Phase 4). The single-write "a2"
+//!   captured batches (the parent doc's "a1"). The single-write "a2"
 //!   optimization is a separate, regression-gated step.
 
 use std::collections::{HashMap, HashSet};
@@ -57,17 +55,12 @@ use crate::iceberg_attach::file_io_props_from_object_store;
 use crate::object_storage::ObjectStorageConfig;
 use crate::table_settings::TableSettings;
 
-/// Reserved catalog name under which the owned Iceberg sink is registered for
-/// reads (Phase 4).
-///
-/// The sink's catalog is registered on the read-side `IcebergStarTreeRegistry`
-/// under this name so the foreign `IcebergSegmentSource` serves owned cold reads
-/// with no new source code. Provenance collapse: "owned" is just a catalog that
-/// happens to be ours.
+/// Reserved catalog name of the owned Iceberg sink. `FlareDB`'s own tables are
+/// read through their segments, so foreign-table features refuse this name.
 pub const OWNED_CATALOG_NAME: &str = "flaredb-owned";
 
 /// Snapshot-summary property carrying the Kafka offset watermark of a sealed
-/// segment (`<topic>:<partition>=<offset>,…`). Drives Phase 4's hot/cold boundary.
+/// segment (`<topic>:<partition>=<offset>,…`).
 pub const PROP_KAFKA_OFFSETS: &str = "flaredb.kafka.offsets";
 /// Snapshot-summary property carrying the sealed segment's deterministic id.
 /// The **idempotency key**: a seal is committed at most once.
@@ -91,9 +84,7 @@ pub struct CommittedDataFile {
     /// The sealed segment id this data file belongs to, read from the snapshot
     /// summary that added the file (`flaredb.segment_id`) — never from the file
     /// name, which Iceberg's writers give a unique value per write. The reader
-    /// registers its native-scan catalog segment under THIS id so the aggregation
-    /// path's `local_tail` classifier excludes it (it is committed) — otherwise it
-    /// would be served twice (star-tree cold ∪ native local-tail).
+    /// registers its native-scan catalog segment under THIS id.
     pub segment_id: String,
     /// The data file's object-store URL (e.g. `s3://bucket/wh/…parquet`).
     pub url: String,
@@ -112,7 +103,6 @@ pub struct CommittedDataFile {
 #[derive(Debug)]
 pub struct CommittedSnapshot {
     table: Table,
-    pub snapshot_id: Option<i64>,
     pub data_files: Vec<CommittedDataFile>,
     pub watermark: Option<OffsetWatermark>,
     pub schema: SchemaRef,
@@ -121,7 +111,7 @@ pub struct CommittedSnapshot {
 }
 
 /// Reconstructed storage state; installing it into a live provider belongs to
-/// recovery, after reconciling any local-tail segments.
+/// recovery, after reconciling any uncommitted segments.
 #[derive(Debug)]
 pub struct CommittedUpsertState {
     pub manager: crate::upsert::manager::PartitionUpsertManager,
@@ -130,13 +120,6 @@ pub struct CommittedUpsertState {
 }
 
 impl CommittedSnapshot {
-    /// The loaded Iceberg table this capture resolved. A cold reader pins its
-    /// scan to this same table generation.
-    #[must_use]
-    pub const fn table(&self) -> &Table {
-        &self.table
-    }
-
     /// Read PK columns in the captured file's physical row order. No reader lock
     /// may be held while this storage I/O runs.
     ///
@@ -398,8 +381,8 @@ pub struct SegmentCommit<'a> {
 
 /// The highest Kafka offset, per partition, included in a sealed segment.
 ///
-/// Stamped into the snapshot summary so recovery and the Phase-4 hot/cold
-/// boundary are catalog-driven rather than file-driven.
+/// Stamped into the snapshot summary so recovery is catalog-driven rather than
+/// file-driven.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffsetWatermark {
     pub topic: String,
@@ -976,7 +959,6 @@ impl IcebergSink {
         let data_files = committed_files_in_table(&captured, &segment_ids).await?;
         let settings = TableSettings::from_properties(table, captured.metadata().properties())?;
         Ok(Some(CommittedSnapshot {
-            snapshot_id: captured.metadata().current_snapshot_id(),
             schema: declared_arrow_schema(&captured)?,
             table: captured,
             data_files,
@@ -1177,11 +1159,7 @@ impl IcebergSink {
     /// The set of segment ids already committed to Iceberg for `table` (from the
     /// `flaredb.segment_id` stamped in each snapshot summary).
     ///
-    /// The Phase-4 hybrid classifier uses this to decide which local sealed
-    /// segments are redundant (read from Iceberg) vs the local-tail (not yet
-    /// committed). Empty if the table does not exist yet. Membership is
-    /// per-segment-id, so it is robust to non-contiguous commits (a committed
-    /// segment above an uncommitted hole does not mask the hole).
+    /// Empty if the table does not exist yet.
     pub async fn committed_segment_ids(&self, table: &str) -> HashSet<String> {
         let Ok(tbl) = self.catalog.load_table(&self.table_ident(table)).await else {
             return HashSet::new();
@@ -1198,8 +1176,7 @@ impl IcebergSink {
     }
 
     /// The current Kafka offset watermark for `table` (the `flaredb.kafka.offsets`
-    /// of its latest snapshot), if present. The Phase-4 hot/cold boundary and an
-    /// observability handle. `None` for an unknown table or a snapshot with no
+    /// of its latest snapshot), if present. `None` for an unknown table or a snapshot with no
     /// watermark.
     pub async fn current_watermark(&self, table: &str) -> Option<OffsetWatermark> {
         let tbl = self
@@ -1612,24 +1589,6 @@ pub(crate) async fn stream_pk_columns_bounded(
     Ok(())
 }
 
-/// Phase-4 hybrid classifier: return a table's **local-tail** sealed segments.
-///
-/// The local-tail = sealed segments NOT yet committed to Iceberg, which must
-/// still be read from the local catalog; the committed ones are read from
-/// Iceberg instead. Membership is per-segment-id (not an offset cut), so a
-/// committed segment above an uncommitted hole never masks the hole: the hole
-/// stays in the tail and is served locally → no gap.
-#[must_use]
-pub fn local_tail_segments<'a, S: std::hash::BuildHasher>(
-    sealed: &'a [crate::catalog::SegmentMetadata],
-    committed: &HashSet<String, S>,
-) -> Vec<&'a crate::catalog::SegmentMetadata> {
-    sealed
-        .iter()
-        .filter(|s| !committed.contains(&s.id))
-        .collect()
-}
-
 /// The data files one snapshot added, read from that snapshot's own manifests
 /// (not every file of the table).
 async fn files_added_by_snapshot(
@@ -1885,7 +1844,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(empty.settings.upsert, Some(config.clone()));
-        assert!(empty.snapshot_id.is_none());
         assert!(empty.data_files.is_empty());
         assert!(empty.watermark.is_none());
         commit_recovery_rows(&sink, &schema, 0, 10, vec![1]).await;
@@ -1895,7 +1853,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(committed.settings.upsert, Some(config));
-        assert!(committed.snapshot_id.is_some());
+        assert_eq!(committed.data_files.len(), 1);
     }
 
     /// The `events` table of a writer, with no settings.
@@ -2500,7 +2458,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(captured.snapshot_id, current.snapshot_id);
         assert_eq!(
             current.watermark,
             Some(OffsetWatermark::new("source", vec![(0, 20), (1, 7)]))
@@ -2601,60 +2558,6 @@ mod tests {
         let w = OffsetWatermark::new("t", vec![]);
         assert_eq!(w.encode(), "t:");
         assert_eq!(OffsetWatermark::decode("t:").unwrap(), w);
-    }
-
-    fn seg(id: &str) -> crate::catalog::SegmentMetadata {
-        crate::catalog::SegmentMetadata {
-            id: id.to_owned(),
-            row_count: 100,
-            size_bytes: 1000,
-            parquet_location: format!("file:///warehouse/{id}.parquet"),
-            indexes: Default::default(),
-        }
-    }
-
-    #[test]
-    fn local_tail_excludes_committed_segments() {
-        let sealed = vec![
-            seg("events__p0__o100"),
-            seg("events__p0__o200"),
-            seg("events__p0__o300"),
-        ];
-        let committed: HashSet<String> =
-            ["events__p0__o100".to_owned(), "events__p0__o300".to_owned()]
-                .into_iter()
-                .collect();
-        let tail = local_tail_segments(&sealed, &committed);
-        // Only o200 is uncommitted → it is the local-tail (served locally). The
-        // committed o100/o300 are read from Iceberg, not double-counted.
-        assert_eq!(tail.len(), 1);
-        assert_eq!(tail[0].id, "events__p0__o200");
-    }
-
-    #[test]
-    fn local_tail_keeps_hole_below_a_committed_segment() {
-        // o200 is an uncommitted HOLE below the committed o300. A naive
-        // watermark cut ("<= 300 is in Iceberg") would wrongly drop it; the
-        // per-segment-id classifier keeps it in the tail → no gap.
-        let sealed = vec![seg("t__p0__o100"), seg("t__p0__o200"), seg("t__p0__o300")];
-        let committed: HashSet<String> = ["t__p0__o100".to_owned(), "t__p0__o300".to_owned()]
-            .into_iter()
-            .collect();
-        let tail = local_tail_segments(&sealed, &committed);
-        assert_eq!(tail.len(), 1);
-        assert_eq!(
-            tail[0].id, "t__p0__o200",
-            "the hole must remain in the tail"
-        );
-    }
-
-    #[test]
-    fn local_tail_all_committed_is_empty() {
-        let sealed = vec![seg("t__p0__o1"), seg("t__p0__o2")];
-        let committed: HashSet<String> = ["t__p0__o1".to_owned(), "t__p0__o2".to_owned()]
-            .into_iter()
-            .collect();
-        assert!(local_tail_segments(&sealed, &committed).is_empty());
     }
 
     /// `committed_segment_ids` + `current_watermark` read back what
