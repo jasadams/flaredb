@@ -1,9 +1,9 @@
-//! FLA-267: a `Float32` value is compared with statistics as `f32`, so the
-//! smallest and largest value of a segment are still found.
+//! FLA-267: pruning on float statistics keeps every row the query's own filter
+//! keeps: a `Float32` value is compared as `f32`, and a `NaN` hides no row.
 
 use std::sync::{Arc, RwLock};
 
-use datafusion::arrow::array::{Float32Array, Int64Array, RecordBatch};
+use datafusion::arrow::array::{Float32Array, Float64Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
 use rust_olap::catalog::Catalog;
@@ -177,4 +177,73 @@ async fn a_float32_at_the_edge_of_rows_in_memory_is_found() {
     register_live_table(&providers, "t", provider).expect("register for the planner");
 
     assert_every_edge_is_found(&ctx).await;
+}
+
+/// A table `t(id, f Float64)` of one streaming partition holding `values`, one
+/// append per group.
+async fn doubles(values: &[&[f64]]) -> (TempDir, SessionContext) {
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("f", DataType::Float64, false),
+    ]));
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+    sink.create_table(&catalog, "t", &schema, Default::default())
+        .await
+        .expect("create table");
+    let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+    let mut id = 0_i64;
+    for group in values {
+        let ids = id..id + i64::try_from(group.len()).expect("rows");
+        id = ids.end;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids)),
+                Arc::new(Float64Array::from(group.to_vec())),
+            ],
+        )
+        .expect("batch");
+        segment.append(batch, id).expect("append");
+    }
+    let list = Arc::new(RwLock::new(vec![segment]));
+    let registry = Arc::new(RwLock::new(std::collections::HashMap::from([(
+        "t".to_owned(),
+        Arc::clone(&list),
+    )])));
+    let (ctx, inverted, providers) = common::create_test_session_with_bitmaps(
+        &catalog,
+        &data_dir,
+        None,
+        Some(registry),
+        None,
+        sink,
+        rust_olap::bitmap_registry::new_bitmap_registry(),
+    );
+    let cache = Arc::new(ParquetMetadataCache::new(0));
+    let provider = Arc::new(
+        LiveTable::new(schema, Vec::new(), list, cache)
+            .expect("live table")
+            .with_live_index_caches(&inverted),
+    );
+    ctx.register_table(
+        "public.t",
+        Arc::new(FlareTable::live(Arc::clone(&provider)))
+            as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .expect("register");
+    register_live_table(&providers, "t", provider).expect("register for the planner");
+    (tmp, ctx)
+}
+
+/// `NaN` sorts above every number in the query's filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nan_in_memory_does_not_hide_rows() {
+    let (_tmp, ctx) = doubles(&[&[1.0], &[f64::NAN]]).await;
+    assert_eq!(ids(&ctx, "f > 100.0").await, [1]);
+
+    let (_tmp, ctx) = doubles(&[&[1.0, f64::NAN]]).await;
+    assert_eq!(ids(&ctx, "f IN (1.0, 2.0, 3.0, 4.0)").await, [0]);
 }

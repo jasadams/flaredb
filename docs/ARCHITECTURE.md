@@ -83,7 +83,8 @@ table that is ingesting publishes a new one as it changes (`LiveTable`,
   or dictionaries rule the filters out is not read.
 
 **Segment handles** (`ParquetSegment`) are kept from one statement to the next, so what a
-handle has read (its footer, its column statistics) is not read again. A handle is kept while
+handle has read of its column statistics is not read again. A handle keeps no footer: footers
+stay in the shared footer cache, which has a limit. A handle is kept while
 the table's UUID, schema and index settings are unchanged, and is dropped with the table.
 What handles keep is reserved from the shared memory pool until the last holder drops them.
 

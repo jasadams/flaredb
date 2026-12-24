@@ -83,7 +83,9 @@ impl PrimitiveBuilder {
     }
 }
 
-use crate::segment_index::{self, Predicate, Pruned, SegmentIndex, SegmentPruning};
+use crate::segment_index::{
+    self, Predicate, Pruned, SegmentIndex, SegmentPruning, StatisticsIndex,
+};
 use crate::segment_indexes::{ColumnStatValue, ColumnStats};
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
@@ -435,8 +437,8 @@ impl MutableStats {
     fn clear(&mut self) {
         self.0.clear();
     }
-    fn proves_no_match(&self, request: &AggregationRequest) -> bool {
-        crate::segment_indexes::stats_prove_no_match_with(request, |column| self.get(column))
+    fn index<'a>(&'a self) -> StatisticsIndex<impl Fn(&str) -> Option<&'a ColumnStats>> {
+        StatisticsIndex(move |column: &str| self.get(column))
     }
 }
 impl std::ops::Index<&str> for MutableStats {
@@ -447,6 +449,9 @@ impl std::ops::Index<&str> for MutableStats {
 }
 
 /// Widen the stats entry for `column` to cover a new batch's min/max.
+///
+/// A `NaN` bound is kept once seen: the query's filter sorts `NaN` beyond every
+/// number, so a range that lost it would rule out a row that matches.
 fn merge_column_stats(
     stats: &mut MutableStats,
     column: &str,
@@ -455,10 +460,10 @@ fn merge_column_stats(
 ) {
     use std::cmp::Ordering;
     if let Some(entry) = stats.get_mut(column) {
-        if batch_min.partial_cmp(&entry.min) == Some(Ordering::Less) {
+        if batch_min.is_nan() || batch_min.partial_cmp(&entry.min) == Some(Ordering::Less) {
             entry.min = batch_min;
         }
-        if batch_max.partial_cmp(&entry.max) == Some(Ordering::Greater) {
+        if batch_max.is_nan() || batch_max.partial_cmp(&entry.max) == Some(Ordering::Greater) {
             entry.max = batch_max;
         }
     } else {
@@ -469,7 +474,7 @@ fn merge_column_stats(
                 max: batch_max,
                 // The mutable segment does not track null counts: `None`
                 // means unknown, which is accurate. Its stats feed pruning
-                // only (`stats_prove_no_match`, null-agnostic) — vacuous
+                // only (statistics pruning, null-agnostic) — vacuous
                 // -predicate elision (FLA-106) never applies here because
                 // `MutableSegment::can_use_index` is unconditionally false.
                 null_count: None,
@@ -1411,12 +1416,14 @@ impl MutableSegment {
             anyhow::ensure!(rows <= guard.total_rows(), "rollback row beyond source");
             Self::truncate_batches(guard.raw_batches(None)?, rows)
         };
+        // Freeze after each batch, so the rebuilt buffer is cut where this one
+        // was: a query may already hold columns of the retained rows.
         let mut buffer = SegmentBuffer::new(&self.schema)?;
         for batch in &retained {
             let batch = cast_to_table_schema(batch, &self.schema)?;
             buffer.append_batch(&batch)?;
+            buffer.maybe_freeze_active()?;
         }
-        buffer.maybe_freeze_active()?;
         let retained_bytes = buffer.storage_bytes();
         *self
             .buffer
@@ -1886,8 +1893,8 @@ impl MutableSegment {
         if batch_rows.is_none() || !missing.is_empty() {
             let built = self.build_columns(&missing, rows, validity)?;
             let built_rows: Vec<usize> = built.iter().map(RecordBatch::num_rows).collect();
-            // Batches are cut where the builders froze, which later appends do
-            // not move, so columns of one view always line up.
+            // Batches are cut where the builders froze, which neither later
+            // appends nor a rollback move, so columns of one view line up.
             anyhow::ensure!(
                 batch_rows
                     .as_ref()
@@ -2361,7 +2368,9 @@ impl Segment for MutableSegment {
                     return None;
                 }
             };
-            if buffer.is_empty() || buffer.stats.proves_no_match(request) {
+            if buffer.is_empty()
+                || segment_index::prune(&[&buffer.stats.index()], request).is_none()
+            {
                 return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
             }
         }
@@ -2420,15 +2429,12 @@ impl Segment for MutableSegment {
             return false;
         };
 
-        // 2. Empty buffer or stats prove no match → prune.
-        if buffer.is_empty() || buffer.stats.proves_no_match(request) {
-            return true;
-        }
-
-        // 3. Dictionary columns: prune when no row holds the values asked for.
-        //    Does NOT intersect with the validity bitmap — intentionally
-        //    less precise but avoids O(dead-rows) cost.
-        segment_index::prune(&[&DictionaryIndex(&buffer)], request).is_none()
+        // 2. Statistics, then dictionary columns: prune when no row can hold
+        //    the values asked for. Does NOT intersect with the validity bitmap
+        //    — intentionally less precise but avoids O(dead-rows) cost.
+        buffer.is_empty()
+            || segment_index::prune(&[&buffer.stats.index(), &DictionaryIndex(&buffer)], request)
+                .is_none()
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
@@ -5157,6 +5163,35 @@ mod tests {
             seg.can_prune(&request),
             "empty mutable segment should be prunable"
         );
+    }
+
+    /// A query may hold some columns of the retained rows when a failed append
+    /// is undone, so the columns it reads afterwards must be cut the same way.
+    #[test]
+    fn a_rollback_keeps_the_batch_boundaries() {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        let append = |rows: usize, offset: i64| {
+            let values = Int64Array::from_iter_values((0_i64..).take(rows));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)]).expect("batch");
+            segment.append(batch, offset).expect("append");
+        };
+        let cuts = || -> Vec<usize> {
+            let batches = segment.snapshot().expect("snapshot");
+            batches.iter().map(RecordBatch::num_rows).collect()
+        };
+        for offset in 0..3 {
+            append(BUILDER_FLUSH_THRESHOLD, offset);
+        }
+        append(5, 3);
+        let before = cuts();
+
+        let start = u32::try_from(segment.num_rows()).expect("rows");
+        append(BUILDER_FLUSH_THRESHOLD, 4);
+        segment.rollback_append(start, 3).expect("rollback");
+
+        assert_eq!(cuts(), before);
     }
 
     #[test]

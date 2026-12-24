@@ -17,6 +17,7 @@
 
 use roaring::RoaringBitmap;
 
+use crate::segment_indexes::{ColumnStats, stats_rule_out};
 use crate::segment_query::{AggregationRequest, EqualityPredicate, InPredicate, RangePredicate};
 
 /// One conjunct an index can be asked about.
@@ -77,6 +78,19 @@ impl Pruned {
 
 pub trait SegmentIndex {
     fn prune(&self, predicate: &Predicate<'_>) -> Pruned;
+}
+
+/// Min/max statistics, looked up by column name. In memory, so asked first.
+pub struct StatisticsIndex<F>(pub F);
+
+impl<'a, F: Fn(&str) -> Option<&'a ColumnStats>> SegmentIndex for StatisticsIndex<F> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        if (self.0)(predicate.column()).is_some_and(|stats| stats_rule_out(stats, predicate)) {
+            Pruned::Skip
+        } else {
+            Pruned::NoOpinion
+        }
+    }
 }
 
 /// What the indexes together know about a segment.

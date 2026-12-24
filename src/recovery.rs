@@ -708,10 +708,9 @@ fn live_provider(
     schema: &SchemaRef,
     mutable_segments: &Arc<RwLock<Vec<Arc<MutableSegment>>>>,
 ) -> Result<Arc<LiveTable>> {
-    let immutable_table = Vec::new();
     let provider = LiveTable::new(
             Arc::clone(schema),
-            immutable_table,
+            Vec::new(),
             Arc::clone(mutable_segments),
             Arc::clone(&repl_state.parquet_metadata_cache),
         )?

@@ -3,9 +3,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! A composite `TableProvider` that unions immutable Parquet segments with
-//! in-memory mutable segments for real-time query access during streaming
-//! ingestion.
+//! A streaming table: its immutable Parquet segments and the in-memory mutable
+//! segments of real-time ingestion, published together for queries.
 //!
 //! Every reader takes one [`crate::table_snapshot::TableSnapshot`] and builds
 //! its whole plan from it. Writers clone-build-swap that snapshot in one step

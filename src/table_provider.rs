@@ -220,9 +220,9 @@ impl TableProvider for FlareTable {
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        // Sealed segments prune with a predicate and the rows in memory do
-        // not, so DataFusion keeps the exact filter above the scan. A volatile
-        // predicate is evaluated only there.
+        // Pruning skips whole segments and partitions, and only sealed files
+        // filter rows, so DataFusion keeps the exact filter above the scan. A
+        // volatile predicate is evaluated only there.
         Ok(filters
             .iter()
             .map(|filter| {

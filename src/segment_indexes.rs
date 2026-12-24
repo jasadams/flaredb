@@ -80,6 +80,15 @@ impl ColumnStatValue {
         }
     }
 
+    /// A `NaN` bound, which orders against no value and so proves nothing.
+    pub(crate) const fn is_nan(&self) -> bool {
+        match self {
+            Self::Float32(value) => value.is_nan(),
+            Self::Double(value) => value.is_nan(),
+            _ => false,
+        }
+    }
+
     pub fn parse_predicate(&self, value: &str) -> Option<Self> {
         match self {
             Self::Int64(_) => value.parse::<i64>().ok().map(Self::Int64),
@@ -124,38 +133,12 @@ pub struct ColumnStats {
     pub null_count: Option<u64>,
 }
 
-/// Returns `true` if the column statistics prove that no rows can match the
-/// request's predicates (equality and range).
-///
-/// Shared by [`crate::parquet_segment::ParquetSegment`] (Parquet footer
-/// min/max stats) and [`crate::ingestion::mutable_segment::MutableSegment`]
-/// (in-memory min/max tracked on append) so both segment types prune with
-/// identical semantics.
-///
-/// Timestamp values on BOTH sides are epoch milliseconds: the optimizer
-/// normalizes Timestamp predicate literals to millis
-/// (`extract_literal_as_string`) and stats loaders normalize stored
-/// Timestamp stats to millis. A predicate value that does not parse as the
-/// column's stat type indicates a stats/predicate type mismatch — that is
-/// logged loudly (never silently skipped) and the column is not pruned.
-pub fn stats_prove_no_match<S: std::hash::BuildHasher>(
-    stats: &HashMap<String, ColumnStats, S>,
-    request: &crate::segment_query::AggregationRequest,
-) -> bool {
-    stats_prove_no_match_with(request, |column| stats.get(column))
-}
-
-/// Shared pruning algorithm over a storage-owned statistics directory.
-pub(crate) fn stats_prove_no_match_with<'a>(
-    request: &crate::segment_query::AggregationRequest,
-    lookup: impl Fn(&str) -> Option<&'a ColumnStats>,
-) -> bool {
-    crate::segment_index::predicates(request).any(|predicate| {
-        lookup(predicate.column()).is_some_and(|stats| stats_rule_out(stats, &predicate))
-    })
-}
-
 /// Whether a column's `[min, max]` proves that no value of it matches.
+///
+/// Sealed and in-memory segments both prune with this. Timestamp values on
+/// both sides are epoch milliseconds: the predicate extractor and the
+/// statistics loaders both normalize to millis. A value that does not parse as
+/// the statistics' type is logged and prunes nothing.
 pub(crate) fn stats_rule_out(stats: &ColumnStats, predicate: &Predicate<'_>) -> bool {
     match predicate {
         // Equality: value outside [min, max].
@@ -224,7 +207,7 @@ fn range_bound_rules_out(
 /// A proven-vacuous predicate may be dropped from a per-segment request
 /// (FLA-106 vacuous-predicate elision).
 ///
-/// Mirror image of [`stats_prove_no_match`], with a stricter posture:
+/// Mirror image of [`stats_rule_out`], with a stricter posture:
 /// elision promotes stats from a pruning hint (wrong ⇒ slow) to a
 /// row-filter substitute (wrong ⇒ wrong results). Any doubt returns
 /// `false` (keep the raw predicate — status quo):
@@ -233,7 +216,7 @@ fn range_bound_rules_out(
 ///   range bound but are invisible to min/max stats; `Some(0)` also proves
 ///   every row group contributed stats, per [`ColumnStats::null_count`]),
 /// - a bound does not parse as the column's stat type (logged loudly,
-///   matching the [`stats_prove_no_match`] refusal posture),
+///   matching the statistics pruning refusal posture),
 /// - the values are incomparable (e.g. NaN).
 ///
 /// Vacuity per bound (timestamp bounds and stats are both normalized to

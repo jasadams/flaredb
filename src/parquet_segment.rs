@@ -19,8 +19,10 @@ use crate::index_filter::{
     AndFilter, IndexFilter, InvertedIndexFilter, RangeIndexFilter, ValidDocIdsFilter,
 };
 use crate::inverted_index::InvertedIndex;
-use crate::segment_index::{self, Predicate, Pruned, SegmentIndex, SegmentPruning};
-use crate::segment_indexes::{ColumnStats, SegmentIndexes, stats_rule_out};
+use crate::segment_index::{
+    self, Predicate, Pruned, SegmentIndex, SegmentPruning, StatisticsIndex,
+};
+use crate::segment_indexes::{ColumnStats, SegmentIndexes};
 use crate::segment_query::{AggregationRequest, RangePredicate, Segment};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::StarTreeConfig;
@@ -694,23 +696,6 @@ fn candidate_values<'a>(
     }
 }
 
-/// Min/max statistics. In memory, so asked first.
-struct StatisticsIndex<'a>(Option<&'a HashMap<String, ColumnStats>>);
-
-impl SegmentIndex for StatisticsIndex<'_> {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
-        let rules_out = self
-            .0
-            .and_then(|stats| stats.get(predicate.column()))
-            .is_some_and(|stats| stats_rule_out(stats, predicate));
-        if rules_out {
-            Pruned::Skip
-        } else {
-            Pruned::NoOpinion
-        }
-    }
-}
-
 /// Parquet bloom filters: of the local data file, or those
 /// [`ParquetSegment::ensure_bloom`] loaded from object storage (FLA-128). They
 /// can only prove values absent.
@@ -1277,8 +1262,9 @@ impl ParquetSegment {
             .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref))
     }
 
-    fn statistics(&self) -> StatisticsIndex<'_> {
-        StatisticsIndex(self.known_column_stats())
+    fn statistics<'a>(&'a self) -> StatisticsIndex<impl Fn(&str) -> Option<&'a ColumnStats>> {
+        let stats = self.known_column_stats();
+        StatisticsIndex(move |column: &str| stats.and_then(|stats| stats.get(column)))
     }
 
     /// The bloom filters, when a column `request` names values for has one.
@@ -3805,7 +3791,7 @@ mod tests {
     // ─── stats_prune timestamp tests (FLA-91) ────────────────────────────
     //
     // Range predicates on Timestamp columns arrive as epoch-MILLISECOND
-    // strings (`extract_literal_as_string` normalizes all Timestamp scalar
+    // strings (the predicate extractor normalizes all Timestamp scalar
     // units to millis). Parquet stores Timestamp stats as raw Int64 in the
     // column's own unit, so stats must be normalized to millis at load time
     // or the comparison is meaningless for non-millisecond columns.

@@ -352,6 +352,24 @@ impl OlapSchema {
         })
     }
 
+    /// Keep a statement's handles for the next one, unless their table has
+    /// been dropped or replaced since the statement captured it.
+    fn keep_handles(&self, name: &str, handles: SealedHandles) -> Result<(), DataFusionError> {
+        let catalog = self.read_catalog()?;
+        let mut kept = self.sealed_handles()?;
+        // A dropped table's handles go at the next resolution.
+        kept.retain(|table, _| catalog.get_table(table).is_some());
+        if catalog
+            .get_table(name)
+            .is_some_and(|table| table.table_uuid() == handles.table_uuid())
+        {
+            kept.insert(name.to_owned(), handles);
+        }
+        drop(kept);
+        drop(catalog);
+        Ok(())
+    }
+
     fn build_native_table(
         &self,
         name: &str,
@@ -386,11 +404,7 @@ impl OlapSchema {
         let previous = self.sealed_handles()?.get(name).cloned();
         let snapshot = Arc::new(capture.into_snapshot(previous.as_ref()));
         if let Some(handles) = snapshot.sealed_handles() {
-            let catalog = self.read_catalog()?;
-            let mut kept = self.sealed_handles()?;
-            // A dropped table's handles go at the next resolution.
-            kept.retain(|table, _| catalog.get_table(table).is_some());
-            kept.insert(name.to_owned(), handles);
+            self.keep_handles(name, handles)?;
         }
         Ok(Some(Arc::new(FlareTable::over(
             snapshot,
@@ -939,5 +953,29 @@ mod tests {
             .downcast_ref::<datafusion::arrow::array::StringArray>()
             .expect("city column should be StringArray");
         assert_eq!(city_col.value(0), "Tokyo");
+    }
+
+    /// A statement can finish its capture after its table was dropped.
+    #[tokio::test]
+    async fn handles_of_a_dropped_table_are_not_kept() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::new(directory.path());
+        catalog.create_table("items", test_schema()).unwrap();
+        catalog.add_segment("items", test_segment("one")).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let schema = OlapSchema::new(
+            Arc::clone(&catalog),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        schema.table("items").await.unwrap().expect("table");
+        let handles = schema.sealed_handles().unwrap().remove("items").unwrap();
+
+        catalog.write().unwrap().drop_table("items").unwrap();
+        schema.keep_handles("items", handles).unwrap();
+
+        assert!(schema.sealed_handles().unwrap().is_empty());
     }
 }

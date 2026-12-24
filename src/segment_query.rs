@@ -349,6 +349,9 @@ impl ValueList {
     #[must_use]
     pub fn within(&self, stats: &ColumnStats) -> Vec<&str> {
         let all = || self.0.values.iter().map(String::as_str).collect();
+        if stats.min.is_nan() || stats.max.is_nan() {
+            return all();
+        }
         match (&stats.min, &stats.max) {
             (ColumnStatValue::Int64(min), ColumnStatValue::Int64(max)) => self
                 .0

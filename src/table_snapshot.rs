@@ -110,6 +110,13 @@ pub struct SealedHandles {
     handles: Arc<[Arc<ParquetSegment>]>,
 }
 
+impl SealedHandles {
+    /// The table the handles were built for.
+    pub(crate) fn table_uuid(&self) -> &str {
+        &self.reader.table_uuid
+    }
+}
+
 impl std::fmt::Debug for SealedHandles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SealedHandles")
