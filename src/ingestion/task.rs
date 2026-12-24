@@ -116,8 +116,6 @@ impl IngestionStats {
     }
 }
 
-/// Shared state for the ingestion loop, bundled to keep function signatures
-/// clean (avoids `clippy::too_many_arguments`).
 /// What one seal commits, the same on every attempt.
 struct SealRequest<'a> {
     frozen: &'a [RecordBatch],
@@ -140,6 +138,8 @@ struct FlushIndexConfig {
     no_dictionary_columns: Option<Vec<String>>,
 }
 
+/// Shared state for the ingestion loop, bundled to keep function signatures
+/// clean (avoids `clippy::too_many_arguments`).
 struct LoopContext {
     manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
