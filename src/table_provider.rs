@@ -283,7 +283,10 @@ impl FlareTable {
         let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.mutable().is_empty()) else {
             return Ok(cold);
         };
-        let Some(hot) = self.scan_memory(snapshot, projection, limit).await? else {
+        let Some(hot) = self
+            .scan_memory(snapshot, projection, &filters, limit)
+            .await?
+        else {
             return Ok(cold);
         };
         if cold.downcast_ref::<EmptyExec>().is_some() {
@@ -292,35 +295,33 @@ impl FlareTable {
         datafusion::physical_plan::union::UnionExec::try_new(vec![cold, hot])
     }
 
-    /// The scan of the rows in memory, or `None` when there are none.
+    /// The scan of the rows in memory that can match `filters`, or `None` when
+    /// there are none.
     async fn scan_memory(
         &self,
         snapshot: &Arc<TableSnapshot>,
         projection: Option<&Vec<usize>>,
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Option<Arc<dyn ExecutionPlan>>> {
-        // `COUNT(*)` asks for no columns but still needs the rows.
-        let read = projection.filter(|columns| !columns.is_empty()).cloned();
         let captured = Arc::clone(snapshot);
-        let columns = read.clone();
-        let batches =
-            tokio::task::spawn_blocking(move || captured.materialize_mutable(columns.as_deref()))
-                .await
-                .map_err(|error| {
-                    datafusion::common::DataFusionError::Execution(format!(
-                        "reading rows in memory failed: {error}"
-                    ))
-                })?
-                .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
+        let columns = projection.cloned();
+        let request = crate::star_tree::optimizer::pruning_request(filters);
+        let batches = tokio::task::spawn_blocking(move || {
+            captured.materialize_matching(columns.as_deref(), &request)
+        })
+        .await
+        .map_err(|error| {
+            datafusion::common::DataFusionError::Execution(format!(
+                "reading rows in memory failed: {error}"
+            ))
+        })?
+        .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
         let Some(first) = batches.first() else {
             return Ok(None);
         };
-        let (schema, projection) = if read.is_some() {
-            (first.schema(), None)
-        } else {
-            (Arc::clone(&self.schema), projection.cloned())
-        };
-        let source = MemorySourceConfig::try_new(&[batches], schema, projection)?.with_limit(limit);
+        let schema = first.schema();
+        let source = MemorySourceConfig::try_new(&[batches], schema, None)?.with_limit(limit);
         Ok(Some(DataSourceExec::from_data_source(source)))
     }
 

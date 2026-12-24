@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::{ExecutionPlan, collect};
@@ -50,6 +51,26 @@ fn files_scanned(plan: &dyn ExecutionPlan) -> usize {
         .children()
         .into_iter()
         .map(|child| files_scanned(child.as_ref()))
+        .sum::<usize>()
+}
+
+/// Rows in memory the plan reads.
+fn rows_scanned_in_memory(plan: &dyn ExecutionPlan) -> usize {
+    let own = plan
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<MemorySourceConfig>())
+        .map_or(0, |config| {
+            config
+                .partitions()
+                .iter()
+                .flatten()
+                .map(|batch| batch.num_rows())
+                .sum()
+        });
+    own + plan
+        .children()
+        .into_iter()
+        .map(|child| rows_scanned_in_memory(child.as_ref()))
         .sum::<usize>()
 }
 
@@ -110,6 +131,25 @@ async fn bloom_and_inverted_indexes_prune_equality_and_in_lists_alike() {
             assert_scan(&h, "city IN ('c', NULL)", 1, &["3"]).await;
             assert_scan(&h, "city IN ('c', NULL, 'c2', 'c3', 'c4')", 1, &["3"]).await;
         }
+    }
+}
+
+/// The rows in memory have statistics and dictionaries of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_in_memory_are_pruned_like_segments() {
+    let h = table(true).build().await;
+    for (condition, rows) in [
+        ("id = 102", 0),
+        ("id IN (1, 2, 3, 4, 5)", 0),
+        ("city IN ('c', 'd')", 0),
+        ("id = 200", 1),
+        ("id IN (1, 200)", 1),
+        ("city IN ('c', 'q')", 1),
+        ("length(city) = 1", 1),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {condition}");
+        let plan = h.plan_unrecorded(&sql).await;
+        assert_eq!(rows_scanned_in_memory(plan.as_ref()), rows, "{sql}");
     }
 }
 

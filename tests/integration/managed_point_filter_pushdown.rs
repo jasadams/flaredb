@@ -445,8 +445,14 @@ fn columns(expr: &dyn PhysicalExpr, names: &mut BTreeSet<String>) {
         columns(child.as_ref(), names);
     }
 }
+/// The `WHERE` clause is applied to the rows a source returns: by a
+/// `FilterExec`, or by the Parquet scan the planner handed it to.
 fn has_residual(plan: &dyn ExecutionPlan) -> bool {
     plan.downcast_ref::<FilterExec>().is_some()
+        || plan
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+            .is_some_and(|config| config.file_source().filter().is_some())
         || plan
             .children()
             .iter()

@@ -23,6 +23,7 @@ use crate::bitmap_registry::TableValidity;
 use crate::catalog::SegmentMetadata;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
+use crate::segment_query::{AggregationRequest, Segment as _};
 
 /// One mutable segment as a snapshot saw it.
 ///
@@ -260,6 +261,26 @@ impl TableSnapshot {
         let mut batches = Vec::new();
         for view in self.mutable.iter() {
             batches.extend(view.materialize(projection)?);
+        }
+        Ok(batches)
+    }
+
+    /// [`Self::materialize_mutable`] for the partitions that can hold rows
+    /// `request` matches. A partition whose statistics or dictionaries rule it
+    /// out is not read; both cover every row it holds, so more than the view.
+    ///
+    /// # Errors
+    /// As [`Self::materialize_mutable`].
+    pub(crate) fn materialize_matching(
+        &self,
+        projection: Option<&[usize]>,
+        request: &AggregationRequest,
+    ) -> anyhow::Result<Vec<RecordBatch>> {
+        let mut batches = Vec::new();
+        for view in self.mutable.iter() {
+            if !view.segment.can_prune(request) {
+                batches.extend(view.materialize(projection)?);
+            }
         }
         Ok(batches)
     }
