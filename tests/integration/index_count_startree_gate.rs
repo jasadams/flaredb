@@ -11,7 +11,7 @@
 //! (see `tests/integration/prune_probe_startree_gate.rs`). This file covers the remaining
 //! hole: a *bare* filtered `COUNT(*)` (no GROUP BY).
 //!
-//! In `SegmentQueryExec::execute`, the `is_filtered_count_star` INDEX_COUNT
+//! In the old aggregate operator, the `is_filtered_count_star` INDEX_COUNT
 //! fast-path runs `seg.build_filter()` + `.count()` for every segment BEFORE the
 //! star-tree fan-out. `build_filter` loads the multi-MB inverted index for any
 //! equality predicate whose column is inverted-indexed. When that column is also
@@ -203,7 +203,7 @@ impl Harness {
     }
 
     /// EXECUTE `sql` through the live SegmentQuery path (not just planning) so
-    /// the `SegmentQueryExec::execute` INDEX_COUNT gate under test actually
+    /// the index-count choice under test actually
     /// runs, and capture the executed-path label from the task-local
     /// `QUERY_STATS` slot plus the single-row COUNT value.
     async fn execute(&self, sql: &str) -> ExecOutcome {
@@ -284,7 +284,7 @@ fn build_session(
 /// so every segment is star-tree-servable. `US` is present in every segment, so
 /// stats pruning never fires.
 ///
-/// HOW THIS FAILS WITHOUT THE FIX: pre-fix, `SegmentQueryExec::execute` takes
+/// HOW THIS FAILS WITHOUT THE FIX: pre-fix, the aggregate operator took
 /// the `is_filtered_count_star` INDEX_COUNT fast-path first, calling
 /// `build_filter()` on every segment, which deserializes each segment's inverted
 /// index from disk. So `path == "INDEX_COUNT"` and `inverted.miss_count() == 2`.

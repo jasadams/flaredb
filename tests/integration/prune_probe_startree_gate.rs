@@ -14,14 +14,14 @@
 //! inverted prune-probes when `can_use_star_tree(request)` is true. The in-memory
 //! stats prune stays unconditional.
 //!
-//! These tests drive the real `StarTreePlanner` -> `SegmentQueryExec::new`
-//! -> `Segment::can_prune` path by BUILDING the physical plan (where `can_prune`
+//! These tests drive the real `StarTreePlanner` -> the planner's
+//! `Segment::can_prune` path by BUILDING the physical plan (where `can_prune`
 //! runs), and assert the index-LOAD path via `InvertedIndexCache::miss_count()`
 //! per the CLAUDE.md query-path rule. A result-only test would pass with or
 //! without the gate and prove nothing.
 //!
 //! Routing note (why the two harness shapes below differ): the
-//! `StarTreeOptimizer` only routes a query through `SegmentQueryExec` (the path
+//! `StarTreeOptimizer` only takes a query (the path
 //! that calls `can_prune`) in two situations —
 //!   1. the table HAS a star-tree config AND the query is FULLY covered by it
 //!      (every agg/group-by/predicate column), in which case every surviving
@@ -221,7 +221,7 @@ impl Harness {
     }
 
     /// Build the physical plan for `sql`. This is the call that drives
-    /// `SegmentQueryExec::new` -> `Segment::can_prune` (via the extension
+    /// `Segment::can_prune` (via the extension
     /// planner), without executing the query.
     async fn plan(&self, sql: &str) {
         let df = self
@@ -295,7 +295,7 @@ fn build_session(
 /// `SELECT device, COUNT(*) FROM t WHERE country = 'US' GROUP BY device` is fully
 /// covered: `device` is a split dimension (group-by covered), `country` is a
 /// split dimension (predicate covered), and `COUNT(*)` is a configured metric —
-/// so the optimizer routes it to `SegmentQueryExec` and every segment is
+/// so the optimizer takes it and every segment is
 /// star-tree-servable. `US` is present in every segment so stats pruning never
 /// fires — pre-Fix-C, the inverted prune-probe is the ONLY thing that loads an
 /// index here.
@@ -352,8 +352,7 @@ async fn fix_c_startree_servable_equality_never_loads_inverted() {
 /// plan — the budgeted shared cache retains the index across plans.
 ///
 /// The table has NO star-tree config, so `SELECT COUNT(*) FROM t WHERE
-/// device = 'mobile'` routes via the optimizer's `try_inverted_count_star` path
-/// to `SegmentQueryExec`. No segment is star-tree-servable, so Fix C does not
+/// device = 'mobile'` is counted from the inverted index. No segment is star-tree-servable, so Fix C does not
 /// apply and the inverted prune-probe legitimately loads the index.
 ///
 /// HOW THIS FAILS WITHOUT RETENTION: if the live path passed a zero-budget
@@ -405,8 +404,7 @@ async fn fix_b_nonservable_indexed_predicate_cache_retains_across_plans() {
 /// would serve the query.
 ///
 /// The table has NO star-tree config, so `SELECT COUNT(*) FROM t WHERE
-/// device = 'keyboard'` routes via `try_inverted_count_star` to
-/// `SegmentQueryExec`; `can_use_star_tree` is false for every segment, so the
+/// device = 'keyboard'` is counted from the inverted index; `can_use_star_tree` is false for every segment, so the
 /// inverted index is the stage that must prove absence. `keyboard`
 /// lexicographically sorts between each segment's device min/max
 /// (`desktop` < `keyboard` < `mobile`) so stats pruning does NOT fire, yet it is

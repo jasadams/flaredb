@@ -3,16 +3,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! [`IcebergSegmentSource`] — SEAM 2: resolve a foreign Iceberg table to
-//! index-only [`IcebergStarTreeSegment`]s.
+//! [`IcebergSegmentSource`] — SEAM 2: resolve a foreign Iceberg table's
+//! star-tree artifact to its index.
 //!
 //! On a query over a foreign table, the planner hands this source the artifact
 //! the optimizer chose. The source:
 //! 1. Downloads it to a local cache file (the star-tree index is meant to live
 //!    locally — unlike raw Parquet, which is never cached) and loads it through
 //!    the shared [`StarTreeIndexCache`].
-//! 2. Wraps the resident index in an [`IcebergStarTreeSegment`] with its
-//!    raw-scan fallback.
+//! 2. Hands the resident index to the planner, which reads its states.
 //!
 //! The Iceberg Parquet data files are NEVER read here — only the small index
 //! artifact.

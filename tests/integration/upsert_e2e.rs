@@ -846,24 +846,15 @@ async fn bitmap_registry_invalidation_across_segments() {
 // Test 8: GROUP BY on upsert table excludes dead rows via batched scan path
 // ---------------------------------------------------------------------------
 
-/// Regression test for FLA-96: two fix layers ensure GROUP BY queries on
-/// upsert tables exclude dead/superseded rows:
-///
-/// 1. **Optimizer routing**: `try_upsert_aggregate` in `StarTreeOptimizer`
-///    rewrites aggregate queries on upsert tables to `SegmentQueryExec`,
-///    ensuring they go through the segment query path (not DataFusion's
-///    native scan which is unaware of validity bitmaps).
-///
-/// 2. **Bitmap filtering in scan path**: within `SegmentQueryExec`, segments
-///    with validity bitmaps are excluded from the batched scan path and
-///    instead routed to the individual query path, which correctly applies
-///    bitmap filtering to exclude dead rows.
+/// Regression test for FLA-96: `GROUP BY` queries on upsert tables exclude
+/// dead/superseded rows. The table's scan applies the validity bitmaps, so the
+/// aggregate is `DataFusion`'s own.
 ///
 /// This test creates an upsert table with two segments where the second
 /// segment supersedes a row in the first, then runs a `GROUP BY name,
 /// COUNT(*)` query through the full DataFusion pipeline. It asserts both
-/// result correctness (GROUP BY totals match COUNT(*)) and query path
-/// correctness (the query uses `SegmentQuery` path, not `DataFusionScan`).
+/// result correctness (GROUP BY totals match COUNT(*)) and that the query is a
+/// `DataFusionScan`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_by_on_upsert_table_excludes_dead_rows() {
     let tmp = TempDir::new().expect("should create temp dir");

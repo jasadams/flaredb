@@ -684,3 +684,97 @@ impl ExecutionPlan for PendingScanExec {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use futures::StreamExt as _;
+
+    use super::*;
+    use crate::segment_query::{AggFunction, AggregateExpr};
+    use crate::star_tree::builder::StarTreeBuilder;
+    use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+
+    /// A statement's timeout drops its stream. The blocking thread reading the
+    /// star-trees must then stop, not read on to the last document.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_stream_stops_the_read() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let rows = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..100_000)),
+                Arc::new(Int64Array::from_iter_values(0..100_000)),
+            ],
+        )
+        .unwrap();
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["d".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "v".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 100,
+        };
+        let index = Arc::new(StarTreeBuilder::build(&[rows], &config).unwrap());
+        let request = Arc::new(AggregationRequest {
+            group_by: vec!["d".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "v".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: Vec::new(),
+            range_predicates: Vec::new(),
+            exclusion_predicates: Vec::new(),
+            in_predicates: Vec::new(),
+        });
+        let sources = (0..16)
+            .map(|_| StateSource::Loaded(Arc::clone(&index), Arc::clone(&request)))
+            .collect();
+        let state = StarTreeStateExec::new(
+            Stored {
+                sources,
+                count: None,
+                scan: None,
+            },
+            1,
+            Coverage {
+                table: "t".to_owned(),
+                segments: 16,
+                indexed: 16,
+                counts_only: false,
+            },
+            Arc::new(Schema::new(vec![
+                Field::new("d", DataType::Int64, true),
+                Field::new("sum(t.v)[sum]", DataType::Int64, true),
+            ])),
+            1,
+            None,
+        );
+
+        let mut stream = state.execute(0, Arc::new(TaskContext::default())).unwrap();
+        stream.next().await.unwrap().unwrap();
+        assert!(
+            Arc::strong_count(&state.sources) > 1,
+            "the reader is still at work"
+        );
+        drop(stream);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&state.sources) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reader must stop once nothing takes its rows");
+        assert_eq!(
+            state.progress.partitions_left.load(Ordering::Acquire),
+            1,
+            "a stopped read did not finish its partition"
+        );
+    }
+}

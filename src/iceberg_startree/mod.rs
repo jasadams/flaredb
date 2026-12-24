@@ -8,7 +8,7 @@
 //!
 //! This is the "point at any Iceberg catalog, define a star-tree, get
 //! Pinot-class acceleration with no data copy" differentiator. It reuses the
-//! existing `StarTreeOptimizer` rewrite and `SegmentQueryExec` node verbatim;
+//! existing `StarTreeOptimizer` rewrite and `StarTreeStateExec` operator verbatim;
 //! the only foreign-specific pieces are:
 //!
 //! - [`IcebergStarTreeRegistry`] — SEAM 1's config + per-snapshot status source,

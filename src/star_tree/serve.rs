@@ -7,19 +7,17 @@
 //! AggregationRequest)` logic that decides serviceability and answers an
 //! aggregation from a resident in-memory [`StarTreeIndex`].
 //!
-//! **Why this module exists (DRY).** Both the owned
-//! [`crate::parquet_segment::ParquetSegment`] and the foreign-Iceberg
-//! [`crate::iceberg_startree::segment::IcebergStarTreeSegment`] must answer an
-//! `AggregationRequest` from a star-tree with *identical* semantics —
-//! provenance collapse: a star-tree is a star-tree regardless of where its data
-//! came from. These functions are the single source of that logic so the
-//! foreign path can never fork the owned star-tree query semantics.
+//! **Why this module exists (DRY).** The table's own segments and a foreign
+//! Iceberg snapshot's artifact must answer an `AggregationRequest` from a
+//! star-tree with *identical* semantics: a star-tree is a star-tree regardless
+//! of where its data came from. These functions are the single source of that
+//! logic so the foreign path can never fork the owned star-tree query semantics.
 //!
 //! Nothing here touches the segment, the catalog, an on-disk sidecar, or any
 //! object store: input is a resident `&StarTreeIndex` plus a request, output is
-//! a `RecordBatch`. Loading the index (cache/disk/object) and the upsert
-//! validity gate (`has_invalidated_rows`) stay with the caller, which knows its
-//! own provenance.
+//! the selection of its documents. Loading the index (cache/disk/object) and the
+//! upsert validity gate (`has_invalidated_rows`) stay with the caller, which
+//! knows its own provenance.
 
 use std::collections::HashSet;
 

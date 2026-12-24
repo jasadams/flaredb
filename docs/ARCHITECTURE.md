@@ -112,44 +112,38 @@ between two milliseconds is rounded away from the range for pruning, and refused
 
 `StarTreeOptimizer` (`src/star_tree/optimizer.rs`) is a bottom-up logical rule. For an
 `Aggregate` over a table scan (with optional filter and projection) it extracts the
-aggregates, `GROUP BY` columns and equality, range, `IN` and exclusion predicates (a short `IN` reaches the rule as an `OR` of equalities on one column and is read back as an `IN`; every predicate on one dimension is combined into one constraint before the tree is walked), and looks up the
-table's config. If the star-tree covers every aggregate, group column and predicate, it
-replaces the `Aggregate` with a `SegmentQueryNode` carrying a string-typed
-`AggregationRequest` (`src/segment_query.rs`). An aggregate argument is a bare column, except
-that `SUM` also accepts the widening cast its own type coercion adds (`Int8` to `Int32` to
-`Int64`, `UInt8` to `UInt32` to `UInt64`, `Float32` to `Float64`); any other cast is left to
-DataFusion. A computed or
-renamed column that is still in the plan between the aggregate and the scan leaves the query to
-DataFusion, as does a named subquery or CTE. The node keeps the replaced aggregate's schema. Without
-a star-tree config, tables get four
-narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
-bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. A filtered count reads
-no data only when every segment's indexes answer every predicate exactly (`=` and `IN` from the
-inverted index, or statistics or a bloom filter proving the values absent; ranges
-from the range index);
-otherwise the segments are scanned. A raw scan, by contrast, may use whichever indexes it has to
-skip rows, because it applies the whole `WHERE` clause afterwards. Foreign Iceberg tables
-resolve a star-tree config from the Iceberg registry instead (section 8).
+aggregates, `GROUP BY` columns and equality, range, `IN` and exclusion predicates (a short `IN`
+reaches the rule as an `OR` of equalities on one column and is read back as an `IN`; every
+predicate on one dimension is combined into one constraint before the tree is walked), and looks
+up the table's config. The star-tree takes the aggregate when it covers every aggregate, group
+column and predicate. An aggregate argument is a bare column, except for the cast the function's
+own type coercion adds; any other cast, a computed or renamed column between the aggregate and
+the scan, a named subquery or CTE, and `DISTINCT`, `FILTER` or `ORDER BY` inside an aggregate
+leave the query to DataFusion. Otherwise a filtered `COUNT(*)` is taken when inverted and range
+indexes exist for its columns. Unfiltered `COUNT(*)` is DataFusion's, answered from statistics.
+Foreign Iceberg tables resolve a star-tree config from the Iceberg registry instead
+(section 8).
 
-`SegmentQueryPlanner` (`src/query_exec.rs`) turns the node into `SegmentQueryExec`:
+The rule replaces the `Aggregate` with a `StarTreeAggregate` extension node that still holds
+it, with a stand-in for the table scan. `StarTreePlanner` (`src/star_tree/planner.rs`) lets
+DataFusion plan that aggregate as usual, a partial one below a final one, then takes each
+segment of the statement's one `TableSnapshot` in turn:
 
-- it gathers segments from the statement's one `TableSnapshot`: the sealed `ParquetSegment`s
-  and the mutable segments, so each row is in exactly one of them;
-- it drops segments that statistics, bloom or inverted indexes prove cannot match;
-- segments whose star-tree covers the request answer from the index (on a rayon pool);
-  the rest are scanned through a separate scan context built from the segment's
-  `scan_provider()`;
-- every partial result, whichever path produced it, is first given the node's column names
-  and types (`conform_partial`; a distinct count stays a sketch until the end). A star-tree
-  stores integers as `Int64` and floats as `Float64`, so its values are converted here, and a
-  `SUM` over unsigned values is read back as `UInt64` bit for bit (every addition wraps, as
-  DataFusion's does);
-- `reaggregate` (`src/segment_query.rs`) merges the per-segment partial results by hand,
-  in those types and including HLL sketches, instead of DataFusion's final aggregate.
+- statistics, bloom or inverted indexes prove it cannot match: it is dropped;
+- its star-tree covers the request: its stored states are read;
+- the query is a filtered `COUNT(*)` and its indexes answer every predicate exactly (`=` and
+  `IN` from the inverted index, ranges from the range index): its row count is taken, without
+  replaced rows on an upsert table;
+- otherwise it is scanned, together with the rows still in memory, under the partial aggregate.
 
-This is the second route through the engine and the largest piece of special-case code.
-[Phase 4](plans/2026-12-05-back-to-basics-design.md#phase-4-one-query-path) replaces it with a
-star-tree source that emits partial aggregate state for DataFusion's final aggregate.
+The plan is `Final(Union[Partial(scan of the rest), StarTreeStateExec])`
+(`src/star_tree/scan.rs`). `StarTreeStateExec` aggregates nothing: it yields rows shaped like
+the partial aggregate's output, so DataFusion's final aggregate finishes stored and scanned
+states together, and the answer has the names and types of an unindexed query. Its segments are
+spread over the session's target partitions and read on blocking threads; dropping the stream
+(a query timeout) stops the read. Planning reads inverted, range and bloom indexes off the async
+threads; star-tree files are loaded at execution. A star-tree file gone by then leaves its
+segment to a scan; a corrupt one fails the query.
 
 `src/query_path.rs` classifies a physical plan as `SegmentQuery`, `DataFusionScan`,
 `MetadataOnly` (unfiltered `COUNT(*)` from segment metadata) or `InvertedCount`, with
@@ -165,7 +159,7 @@ and described in the catalog by a config hash so a config change triggers a rebu
 
 | Index | Code | File | Used for |
 |---|---|---|---|
-| Star-tree | `src/star_tree/` (`builder`, `aggregate`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated; metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `DISTINCT_COUNT_HLL`, over every integer and float type; integer values are stored as `Int64`, so a segment holding a `UInt64` metric value above `i64::MAX` cannot be indexed (the build fails, naming the column; [Building a star-tree](#building-a-star-tree) says what a failed build does); `max_leaf_records` defaults to 10,000. Binary format version 7 in `format.rs` (`VERSION`). The version is part of the config hash, so a file of an older format is not used: the segment is scanned until the index has been rebuilt from its data. |
+| Star-tree | `src/star_tree/` (`builder`, `state`, `format`, `query`, `serve`) | `startree.{generation}.idx` | Pre-aggregated `GROUP BY` and filters. Dimensions are `Utf8`, integer (`Int8` to `Int64`, `UInt8` to `UInt64`), `Date32`/`Date64` or `Boolean` columns, dictionary-encoded into sorted `i32` IDs (typed values, so integer ranges compare numerically; NULL has its own ID); binary and float columns are rejected when the config is validated. Metrics are `SUM`, `COUNT`, `MIN`, `MAX`, `AVG` and `DISTINCT_COUNT_HLL`, stored as DataFusion's own partial-aggregate state: one column per state field, in the type and nullability DataFusion gives it after input coercion, filled by DataFusion's accumulators (`state.rs`). `max_leaf_records` defaults to 10,000. Binary format version 8 in `format.rs` (`VERSION`). The header records the state layout and both are part of the config hash, so a file of an older format is not used: the segment is scanned until the index has been rebuilt from its data. |
 | Inverted | `src/inverted_index.rs` | `inverted.{generation}.idx` | Roaring bitmap per value; equality filters and `COUNT(*)`. String, integer and float columns; a column of another type is left out, so its predicates are scanned. |
 | Range | `src/range_bitmap.rs` | `range_{column}.{generation}.idx` (one per column) | Bit-sliced index for range predicates on `Int64` columns. Each value is stored as its offset from the segment's minimum, so negative values order correctly; NULLs satisfy no range. |
 | Bloom | `src/bloom_filter.rs` | inside the segment's Iceberg data file | Parquet bloom filters written with the segment; probed at plan time to skip segments, cached in `BloomFilterCache`. |
@@ -188,9 +182,7 @@ record is written only for files that are complete and synced). Queries scan the
 missing kind. The failure is logged with its cause and the job goes to the indexer's queue
 (`IndexQueue`), which retries it with a delay that doubles from 1 s to at most 5 minutes, as
 ClickHouse postpones a failed mutation. The first failure is logged as an error and repeats at
-debug level; a waiting job holds only its queue entry. A build that fails because of the values
-themselves (a `UInt64` metric above `i64::MAX`) is not retried: its entry stays, `.index <table>
-status` says why, and only a restart tries it again. After each REPL command, jobs whose segment,
+debug level; a waiting job holds only its queue entry. After each REPL command, jobs whose segment,
 table or index config the command removed or changed are dropped, waiting ones included. `.index <table> status` shows per kind how many segments are indexed, the
 pending builds, and how many wait to retry with the latest cause. The queue is in memory:
 shutdown discards waiting jobs, and startup finds every segment without a recorded index (or
@@ -202,17 +194,14 @@ going through byte-bounded LRU caches in `src/index_cache.rs`. `IndexFilter`
 (`src/index_catalog.rs`, `ManifestIndexCatalog`) answers "which artifact serves this data
 file and index kind"; today it is rebuilt per plan from the catalog and is the seam for the
 Iceberg-bound target in [`plans/2026-06-20-pinot-on-iceberg-target-architecture.md`](plans/2026-06-20-pinot-on-iceberg-target-architecture.md).
-`SUM`, `MIN` and `MAX` of no non-NULL value are NULL: each value carries whether it has seen one,
-through the build, the index file (a validity bitmap in a numeric chunk that has a NULL), the
-querier and the merge across segments, which all combine values with one function
-(`src/star_tree/fold.rs`). That function orders floats by IEEE 754 total order (NaN above
-infinity, -0.0 below 0.0), as a scan without `GROUP BY` does. A grouped scan in DataFusion 55.1
-does not: its grouped float `MIN`/`MAX` depends on row order when a group holds NaN or both zeros
-([apache/datafusion#24432](https://github.com/apache/datafusion/issues/24432)), so until the
-upgrade to DataFusion 56, which fixes it
-([apache/datafusion#24433](https://github.com/apache/datafusion/pull/24433)), a grouped scan of
-such a column, including an unindexed segment merged with indexed ones, can differ from the
-star-tree.
+The states are what a DataFusion accumulator holds, so NULLs, overflow and result types behave
+as in a scan. One difference is DataFusion's own: in 55.1, grouped float `MIN`/`MAX` depends on
+row order when a group holds NaN or both zeros
+([apache/datafusion#24432](https://github.com/apache/datafusion/issues/24432)), so for such a
+column an indexed, partly indexed and unindexed table can differ until the upgrade to
+DataFusion 56, which fixes it
+([apache/datafusion#24433](https://github.com/apache/datafusion/pull/24433)). Float sums depend
+on the order of addition, as between any two scans.
 
 Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`). A sketch has one serialized
 form, used by the index and by `DISTINCTCOUNTHLL`'s partial state: the non-zero registers
@@ -485,7 +474,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
   `Arc` clone however many sealed segments the table has. Startup rebuilds the registry from
   the committed Iceberg rows in commit order (`src/committed_recovery.rs`), and the upsert
   manager updates it as newer rows arrive and as segments seal. Scans apply it as a row
-  selection; the aggregate path applies it in `SegmentQueryExec`. A segment of an upsert
+  selection, and index row counts intersect with it. A segment of an upsert
   table that is missing from the registry fails admission rather than reading as all-valid.
 - The Kafka topic must be partitioned by primary key, so one writer owns each key's
   invalidations.
@@ -555,7 +544,7 @@ primary-key columns, optional comparison column). It is merge-on-write:
   The Kafka client's own buffers are not counted here; they are covered by the headroom
   `--memory-limit` leaves.
   The upsert key store is charged separately, as it is used (below). Segments kept alive by readers'
-  snapshots after a seal, the aggregation snapshot caches, the inverted and range index
+  snapshots after a seal, the inverted and range index
   builders' working memory and the plain-text copy built for the indexes are not part of this
   reservation. A star-tree build counts its own memory in the pool as it runs (section 6).
 - **Upsert key store** (`--upsert-key-memory`): one limit shared by all upsert tables, charged to

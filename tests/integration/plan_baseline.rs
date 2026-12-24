@@ -91,7 +91,7 @@ fn snapshot_plan(name: &str, text: &str) {
 #[test]
 fn snapshot_filters_preserve_operators_and_fetch_values() {
     let plan = "CooperativeExec\n\
-  SegmentQueryExec: segments=2, group_by=[country], aggregates=1\n\
+  StarTreeStateExec: table=events, segments=2, indexed=2\n\
     SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3\n\
       SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]\n\
         DataSourceExec: file_groups={2 groups: [[var/folders/tmp/data/warehouse/flaredb/events/data/0194e2c8-ff11-4b2d-b60c-098d6fb39aca-00000.parquet], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, \
@@ -103,7 +103,7 @@ sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, by
         // column 0, exactly like the inline value insta dedents here.
         insta::assert_snapshot!(plan, @r"
         CooperativeExec
-        SegmentQueryExec: segments=2, group_by=[country], aggregates=1
+        StarTreeStateExec: table=events, segments=2, indexed=2
         SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3
         SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]
         DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096

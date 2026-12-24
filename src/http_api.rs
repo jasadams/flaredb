@@ -1444,7 +1444,7 @@ mod tests {
             json["result_table"].is_object(),
             "response should contain result_table"
         );
-        // Non-segment queries (like SELECT 1) bypass SegmentQueryExec but
+        // Non-segment queries (like SELECT 1) bypass the index operators but
         // should still return stats with path="DATAFUSION" when the header
         // is present.
         let qs = json
@@ -1499,7 +1499,7 @@ mod tests {
 
     #[tokio::test]
     async fn stats_for_pure_datafusion_query_shows_datafusion_path() {
-        // SELECT 1+1 goes through pure DataFusion — never SegmentQueryExec.
+        // SELECT 1+1 goes through pure DataFusion — never an index operator.
         // With X-Include-Stats the response must include fallback stats.
         let ctx = SessionContext::new();
         let router = create_router(test_state_with_ctx(ctx));

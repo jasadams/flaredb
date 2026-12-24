@@ -8,8 +8,8 @@
 //! covered by that index, and the live `SegmentQuery` path's inverted / bloom
 //! caches must RETAIN across plans.
 //!
-//! These tests drive the real `StarTreePlanner` → `SegmentQueryExec::new`
-//! → `Segment::can_prune` path by building the physical plan (which is where
+//! These tests drive the real `StarTreePlanner` → the planner's
+//! `Segment::can_prune` path by building the physical plan (which is where
 //! `can_prune` runs, per `plan_extension`). They assert the index-LOAD count
 //! via `InvertedIndexCache::miss_count()` / `BloomFilterCache::miss_count()`,
 //! per the CLAUDE.md query-path rule — a result-only test would pass with or
@@ -215,7 +215,7 @@ impl Harness {
     }
 
     /// Build the physical plan for `sql`. This is the call that drives
-    /// `SegmentQueryExec::new` → `Segment::can_prune` (via the extension
+    /// `Segment::can_prune` (via the extension
     /// planner), without executing the query.
     async fn plan(&self, sql: &str) {
         let df = self
@@ -269,7 +269,7 @@ fn build_session(
 /// `device` has neither an inverted index nor a bloom filter (only `country`
 /// does). `SELECT SUM(value) FROM t WHERE device = 'mobile'` is FULLY covered by
 /// the star-tree (`SUM(value)` is a configured metric, `device` is a split
-/// dimension) so it routes to `SegmentQueryExec` and every segment is
+/// dimension) so the optimizer takes it and every segment is
 /// star-tree-servable — meaning the FLA-119 Fix C gate skips both prune-probes.
 /// `device='mobile'` is present in every segment so stats pruning never fires —
 /// the ONLY thing that could load an index here is a prune probe, and none runs.
@@ -332,7 +332,7 @@ async fn fix_a_non_indexed_predicate_never_loads_index() {
 /// prune the equality at execution time) and there is no inverted load to
 /// assert. The table is built WITHOUT a star-tree config and the query is a
 /// filtered `COUNT(*)`, so it routes via the optimizer's
-/// `try_inverted_count_star` path to `SegmentQueryExec` with no segment being
+/// index-count rewrite with no segment being
 /// star-tree-servable. (The servable case is covered by
 /// `prune_probe_startree_gate::fix_c_*`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

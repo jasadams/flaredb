@@ -46,7 +46,7 @@ pub struct QueryStats {
     pub segments_total: usize,
     /// Number of segments that used a star-tree index.
     pub segments_indexed: usize,
-    /// Total rows scanned across all segments (pre-reaggregation).
+    /// Total rows scanned across all segments (before the final aggregate).
     pub rows_scanned: usize,
 }
 

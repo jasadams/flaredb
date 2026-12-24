@@ -14,7 +14,7 @@
 //! pin down the *query path*, not just the result:
 //!
 //!   1. **A committed segment answers from its local star-tree**
-//!      (`SegmentQueryExec` with `scan_segments == 0`, `indexed_segments > 0`).
+//!      (`StarTreeStateExec` with `scan_segments == 0`, `indexed_segments > 0`).
 //!   2. **A segment with no local index is scanned from its own data file.**
 //!   3. **Planning such an aggregate does not load the table from the Iceberg
 //!      catalog.**

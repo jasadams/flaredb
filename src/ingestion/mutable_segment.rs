@@ -3160,7 +3160,7 @@ mod tests {
     // A mutable segment must be prunable by the planner exactly like a
     // Parquet segment: range/equality predicates that provably exclude every
     // buffered row (or an empty post-flush buffer) must yield an empty
-    // filter so `SegmentQueryExec` drops the segment and the PRUNED fast
+    // filter so the planner drops the segment and the PRUNED fast
     // path stays reachable for live tables.
 
     fn timeseries_schema() -> SchemaRef {

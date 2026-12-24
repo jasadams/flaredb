@@ -75,8 +75,8 @@ struct TableEntry {
     snapshots: HashMap<i64, SnapshotEntry>,
 }
 
-/// What SEAM 2 needs to build an [`crate::iceberg_startree::segment::IcebergStarTreeSegment`]
-/// for a resolved snapshot: the config and the artifact URL.
+/// What SEAM 2 needs to load the index
+/// of a resolved snapshot: the config and the artifact URL.
 #[derive(Clone, Debug)]
 pub(crate) struct ReadyArtifact {
     pub(crate) config: StarTreeConfig,

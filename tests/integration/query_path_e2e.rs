@@ -1201,7 +1201,7 @@ async fn inverted_count_star_absent_value_returns_zero() {
     );
 
     // Bloom filters inside build_filter() prune all segments at plan
-    // construction time, so the query never reaches SegmentQueryExec.
+    // construction time, so the query never reaches an index operator.
     // We verify correct results (count=0) above — the path assertion is
     // omitted because 0-segment InvertedCount is vacuously true and
     // doesn't test the index feature.
@@ -1235,8 +1235,8 @@ async fn inverted_count_star_multi_segment() {
 ///
 /// `country` is BOTH the leading star-tree split dimension AND inverted-indexed,
 /// and `COUNT(*)` is a configured star-tree metric, so every segment is
-/// star-tree-servable. At runtime `SegmentQueryExec::execute` routes this to the
-/// star-tree fan-out (NOT the inverted INDEX_COUNT fast-path) and loads zero
+/// star-tree-servable. The planner reads the
+/// star-tree (NOT an inverted index row count) and loads zero
 /// inverted indexes; `extract_query_path()` / `is_inverted_count()` must report
 /// the matching plan-time classification.
 ///

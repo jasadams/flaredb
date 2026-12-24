@@ -2403,7 +2403,7 @@ mod tests {
 
         // Query: SUM(population) WHERE country >= 'JP' — country is a dimension,
         // so the range predicate should be converted to a RangePredicate and
-        // the optimizer should rewrite the plan to use the SegmentQueryNode.
+        // the optimizer should rewrite the plan to use the StarTreeAggregate node.
         // The star-tree querier resolves range predicates via binary search on
         // sorted dimension dictionaries. The filter excludes DE (only JP and US
         // match), so this is a non-trivial filter that verifies correctness.

@@ -562,6 +562,114 @@ async fn an_artifact_for_an_older_snapshot_does_not_rewrite() {
     );
 }
 
+/// `AVG` of a foreign table comes from the artifact, with the column names,
+/// types and values `DataFusion` gives over the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_foreign_star_tree_serves_an_average() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = common::new_harness_catalog(&data_dir);
+    let sink = common::local_warehouse_sink(&data_dir).await;
+    let events = events_schema();
+    sink.create_table(
+        &catalog,
+        "events",
+        &events,
+        rust_olap::table_settings::TableSettings::default(),
+    )
+    .await
+    .expect("create table");
+    let initial = events_batch(&[("US", 10), ("DE", 21), ("US", 35), ("DE", 22)]);
+    common::seal_plain(
+        &sink,
+        &data_dir,
+        "events",
+        Arc::clone(&events),
+        vec![initial.clone()],
+        0,
+        0,
+    )
+    .await;
+    let snapshot = sink.current_snapshot_id("events").await.expect("snapshot");
+
+    let s3 = common::in_memory_s3_config("foreign-average");
+    let registry = Arc::new(IcebergStarTreeRegistry::new());
+    registry
+        .register_catalog("lake", sink.catalog(), Some(Arc::clone(&s3)))
+        .expect("register catalog");
+    registry
+        .set_index_store(Arc::clone(&s3), "index-store")
+        .expect("index store");
+    let mut config = star_tree_config();
+    config.metric_aggregations[0]
+        .functions
+        .push(AggregationFunction::Avg);
+    publish_ready_foreign_artifact(
+        &registry,
+        &s3,
+        "lake",
+        sink.namespace().to_url_string(),
+        "events",
+        snapshot,
+        &config,
+        std::slice::from_ref(&initial),
+    )
+    .await;
+
+    let ctx = star_tree_session(
+        &catalog,
+        &data_dir,
+        Arc::clone(&sink),
+        new_bitmap_registry(),
+        Arc::clone(&registry),
+    );
+    attach_iceberg_catalog_from_handle(&ctx, "lake", sink.catalog())
+        .await
+        .expect("attach");
+    let oracle = common::oracle_session();
+    oracle.register_batch("events", initial).expect("oracle");
+
+    for (sql, expected_sql) in [
+        (
+            "SELECT AVG(duration_ms) AS a, SUM(duration_ms) AS s FROM lake.flaredb.events",
+            "SELECT AVG(duration_ms) AS a, SUM(duration_ms) AS s FROM events",
+        ),
+        (
+            "SELECT country, AVG(duration_ms) AS a FROM lake.flaredb.events \
+             GROUP BY country ORDER BY country",
+            "SELECT country, AVG(duration_ms) AS a FROM events GROUP BY country ORDER BY country",
+        ),
+    ] {
+        let frame = ctx.sql(sql).await.expect("plan");
+        let plan = frame.create_physical_plan().await.expect("physical plan");
+        let path = extract_query_path(&plan);
+        assert_eq!(path.path, QueryPath::SegmentQuery, "{sql}: {path:?}");
+        assert!(path.indexed_segments > 0, "{sql}: {path:?}");
+        assert_eq!(path.scan_segments, 0, "{sql}: {path:?}");
+        let actual = collect(plan, ctx.task_ctx()).await.expect("collect");
+        let expected = oracle
+            .sql(expected_sql)
+            .await
+            .expect("oracle plan")
+            .collect()
+            .await
+            .expect("oracle rows");
+        let render = |batches: &[RecordBatch]| {
+            let schema = batches[0].schema();
+            let columns: Vec<_> = schema
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect();
+            let rows = datafusion::arrow::util::pretty::pretty_format_batches(batches)
+                .expect("format")
+                .to_string();
+            (columns, rows)
+        };
+        assert_eq!(render(&actual), render(&expected), "{sql}");
+    }
+}
+
 fn events_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("country", DataType::Utf8, false),
