@@ -4,5 +4,6 @@ description: "SELECT SUM(duration_ms) FROM t WHERE country >= 'JP'"
 expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[sum(t.duration_ms)]
-  CooperativeExec
-    StarTreeStateExec: table=t, segments=1, indexed=1
+  StarTreeStatsExec
+    CooperativeExec
+      StarTreeStateExec: table=t, segments=1, indexed=1

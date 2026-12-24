@@ -17,6 +17,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::prelude::SessionContext;
+use rust_olap::query_exec::{QUERY_STATS, QueryStats, QueryStatsSlot};
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -677,4 +678,108 @@ async fn a_filter_no_row_can_pass_answers_like_a_scan() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Executes `plan` and returns the statistics it published.
+async fn stats_of(
+    ctx: &SessionContext,
+    sql: &str,
+    before_reading: impl FnOnce(),
+) -> (Vec<RecordBatch>, QueryStats) {
+    QUERY_STATS
+        .scope(QueryStatsSlot::default(), async {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            before_reading();
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .unwrap();
+            let stats = QUERY_STATS
+                .with(|slot| slot.snapshot().unwrap())
+                .expect("the query published statistics");
+            (batches, stats)
+        })
+        .await
+}
+
+fn star_tree_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            star_tree_files(&path, found);
+        } else if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("startree."))
+        {
+            found.push(path);
+        }
+    }
+}
+
+/// The statistics count the rows the final aggregate is fed from the index and
+/// from the scan, also when an index is gone by the time it is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn statistics_count_stored_and_scanned_rows() {
+    let fixture = Fixture::new();
+    let sql = "SELECT name, SUM(c_i32) FROM t GROUP BY name";
+    // Every segment holds all four names: one partial row each per segment.
+    let partly = fixture.table(Indexes::PartialStarTree, false).await;
+    set_partitions(&partly.harness.ctx, 1).await;
+    let (_, stats) = stats_of(&partly.harness.ctx, sql, || {}).await;
+    assert_eq!(
+        (
+            stats.path.as_str(),
+            stats.segments_indexed,
+            stats.rows_scanned
+        ),
+        ("PARTIAL", 1, 8),
+        "{stats:?}"
+    );
+
+    let table = fixture.table(Indexes::StarTree, false).await;
+    set_partitions(&table.harness.ctx, 1).await;
+    // A limit stops reading early and still reports.
+    let (_, stats) = stats_of(
+        &table.harness.ctx,
+        "SELECT DISTINCT name FROM t LIMIT 2",
+        || {},
+    )
+    .await;
+    assert_eq!(stats.path, "STAR_TREE", "{stats:?}");
+
+    let (expected, _) = stats_of(&table.harness.ctx, sql, || {}).await;
+    let (actual, stats) = stats_of(&table.harness.ctx, sql, || {
+        let mut files = Vec::new();
+        star_tree_files(table.harness.tmp_dir.path(), &mut files);
+        assert_eq!(files.len(), 2);
+        for file in files {
+            std::fs::rename(&file, file.with_extension("gone")).unwrap();
+        }
+    })
+    .await;
+    let rows = |batches: &[RecordBatch]| {
+        let mut rows: Vec<String> = datafusion::arrow::util::pretty::pretty_format_batches(batches)
+            .unwrap()
+            .to_string()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(rows(&actual), rows(&expected));
+    assert_eq!(
+        (
+            stats.path.as_str(),
+            stats.segments_indexed,
+            stats.rows_scanned
+        ),
+        ("FULL_SCAN", 0, 8),
+        "{stats:?}"
+    );
 }

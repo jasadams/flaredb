@@ -5,9 +5,10 @@ expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[distinctcounthll(t.c_i32)]
   CoalescePartitionsExec
-    UnionExec
-      AggregateExec: mode=Partial, gby=[], aggr=[distinctcounthll(t.c_i32)]
-        UnionExec
-          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[c_i32], file_type=parquet
-          DataSourceExec: partitions=1, partition_sizes=[1]
-      StarTreeStateExec: table=t, segments=3, indexed=1
+    StarTreeStatsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[], aggr=[distinctcounthll(t.c_i32)]
+          UnionExec
+            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[c_i32], file_type=parquet
+            DataSourceExec: partitions=1, partition_sizes=[1]
+        StarTreeStateExec: table=t, segments=3, indexed=1

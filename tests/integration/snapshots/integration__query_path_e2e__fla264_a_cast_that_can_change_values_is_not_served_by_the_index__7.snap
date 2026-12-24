@@ -5,4 +5,5 @@ expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[sum(t.c_i32)]
   CoalescePartitionsExec
-    StarTreeStateExec: table=t, segments=2, indexed=2
+    StarTreeStatsExec
+      StarTreeStateExec: table=t, segments=2, indexed=2

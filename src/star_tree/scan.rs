@@ -25,14 +25,14 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, PlanProperties};
-use datafusion::physical_plan::stream::RecordBatchReceiverStream;
+use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
-    execute_stream,
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties as _, Partitioning,
+    SendableRecordBatchStream, execute_stream,
 };
 use datafusion::prelude::SessionContext;
 use futures::future::BoxFuture;
-use futures::{FutureExt as _, TryStreamExt as _};
+use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use tokio::sync::mpsc::Sender;
 
 use super::builder::StarTreeIndex;
@@ -254,8 +254,8 @@ pub struct StarTreeStateExec {
     coverage: Coverage,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
-    query_stats: Option<QueryStatsSlot>,
-    progress: Arc<Progress>,
+    /// Segments whose index was gone when they were read, so were scanned.
+    fallbacks: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for StarTreeStateExec {
@@ -275,7 +275,6 @@ impl StarTreeStateExec {
         coverage: Coverage,
         schema: SchemaRef,
         target_partitions: usize,
-        query_stats: Option<QueryStatsSlot>,
     ) -> Self {
         let Stored {
             sources,
@@ -297,8 +296,7 @@ impl StarTreeStateExec {
             coverage,
             schema,
             properties,
-            query_stats,
-            progress: Arc::new(Progress::default()),
+            fallbacks: Arc::default(),
         }
     }
 
@@ -321,6 +319,7 @@ struct PartitionReader {
     group_count: usize,
     schema: SchemaRef,
     context: Arc<TaskContext>,
+    fallbacks: Arc<AtomicUsize>,
 }
 
 impl PartitionReader {
@@ -386,6 +385,7 @@ impl PartitionReader {
                     return read(&index, request, send);
                 }
                 let scan = self.scan.as_ref().context("star-tree is not available")?;
+                self.fallbacks.fetch_add(1, Ordering::AcqRel);
                 tracing::debug!(
                     segment = segment.catalog_segment_id().unwrap_or_default(),
                     "star-tree no longer available; scanning the segment"
@@ -487,63 +487,218 @@ impl ExecutionPlan for StarTreeStateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let partitions = self.partitions();
-        self.progress.start(partitions)?;
         let reader = PartitionReader {
             partition,
-            partitions,
+            partitions: self.partitions(),
             sources: Arc::clone(&self.sources),
             count: (partition == 0).then_some(self.count).flatten(),
             scan: self.scan.clone(),
             group_count: self.group_count,
             schema: Arc::clone(&self.schema),
             context: Arc::clone(&context),
+            fallbacks: Arc::clone(&self.fallbacks),
         };
-        let coverage = self.coverage.clone();
-        let progress = Arc::clone(&self.progress);
-        let query_stats = QueryStatsSlot::current().or_else(|| self.query_stats.clone());
         let reservation = MemoryConsumer::new(format!("StarTreeStateExec[{partition}]"))
             .register(context.memory_pool());
 
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&self.schema), 1);
         let sender = builder.tx();
         builder.spawn_blocking(move || {
-            let mut rows = 0;
             // A batch is charged while it waits to be taken. A refused send
             // means the stream was dropped: stop reading.
             let mut send = |batch: RecordBatch| {
-                rows += batch.num_rows();
                 if let Err(error) = reservation.try_resize(batch.get_array_memory_size()) {
                     let _ = sender.blocking_send(Err(error));
                     return false;
                 }
                 sender.blocking_send(Ok(batch)).is_ok()
             };
-            if !reader.read(&mut send, &sender)? {
-                return Ok(());
-            }
-            let Some((elapsed, rows)) = progress.finish(rows) else {
-                return Ok(());
-            };
-            tracing::info!(
-                "{path} | {table:<16} | {elapsed:>5.0?} | segments {indexed}/{total} indexed | state rows {rows}",
-                path = coverage.label(),
-                table = coverage.table,
-                indexed = coverage.indexed,
-                total = coverage.segments,
-            );
-            if let Some(slot) = query_stats {
-                slot.publish(QueryStats {
-                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                    path: coverage.label().to_owned(),
-                    segments_total: coverage.segments,
-                    segments_indexed: coverage.indexed,
-                    rows_scanned: rows,
-                })?;
-            }
+            reader.read(&mut send, &sender)?;
             Ok(())
         });
         Ok(builder.build())
+    }
+}
+
+// ─── Query statistics ────────────────────────────────────────────────────
+
+/// Passes the partial aggregates' rows on to the final one, stored and scanned
+/// alike, and reports what the query read once every partition is done.
+pub struct StarTreeStatsExec {
+    input: Arc<dyn ExecutionPlan>,
+    report: Arc<Report>,
+}
+
+/// What a [`StarTreeStatsExec`] reports.
+struct Report {
+    coverage: Coverage,
+    fallbacks: Arc<AtomicUsize>,
+    query_stats: Option<QueryStatsSlot>,
+    progress: Progress,
+}
+
+impl Report {
+    fn publish(&self, elapsed: Duration, rows: usize) -> DFResult<()> {
+        let mut coverage = self.coverage.clone();
+        coverage.indexed = coverage
+            .indexed
+            .saturating_sub(self.fallbacks.swap(0, Ordering::AcqRel));
+        tracing::info!(
+            "{path} | {table:<16} | {elapsed:>5.0?} | segments {indexed}/{total} indexed | partial rows {rows}",
+            path = coverage.label(),
+            table = coverage.table,
+            indexed = coverage.indexed,
+            total = coverage.segments,
+        );
+        let slot = QueryStatsSlot::current().or_else(|| self.query_stats.clone());
+        if let Some(slot) = slot {
+            slot.publish(QueryStats {
+                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                path: coverage.label().to_owned(),
+                segments_total: coverage.segments,
+                segments_indexed: coverage.indexed,
+                rows_scanned: rows,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// One partition's part of a [`Report`]. It is counted once, when its stream
+/// ends or is dropped: a limit drops the streams without reading them out.
+struct Tally {
+    report: Arc<Report>,
+    rows: usize,
+    counted: bool,
+}
+
+impl Tally {
+    fn finish(&mut self) -> DFResult<()> {
+        if std::mem::replace(&mut self.counted, true) {
+            return Ok(());
+        }
+        match self.report.progress.finish(self.rows) {
+            Some((elapsed, rows)) => self.report.publish(elapsed, rows),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() {
+            tracing::warn!(%error, "query statistics not published");
+        }
+    }
+}
+
+impl fmt::Debug for StarTreeStatsExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StarTreeStatsExec")
+            .field("coverage", &self.report.coverage)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StarTreeStatsExec {
+    /// `states` is the star-tree source under `input`, whose coverage is
+    /// reported.
+    pub(crate) fn new(
+        input: Arc<dyn ExecutionPlan>,
+        states: &StarTreeStateExec,
+        query_stats: Option<QueryStatsSlot>,
+    ) -> Self {
+        Self {
+            input,
+            report: Arc::new(Report {
+                coverage: states.coverage.clone(),
+                fallbacks: Arc::clone(&states.fallbacks),
+                query_stats,
+                progress: Progress::default(),
+            }),
+        }
+    }
+}
+
+impl DisplayAs for StarTreeStatsExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("StarTreeStatsExec")
+    }
+}
+
+impl ExecutionPlan for StarTreeStatsExec {
+    fn name(&self) -> &'static str {
+        "StarTreeStatsExec"
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let (Some(input), true) = (children.pop(), children.is_empty()) else {
+            return Err(DataFusionError::Internal(
+                "StarTreeStatsExec has one input".to_owned(),
+            ));
+        };
+        Ok(Arc::new(Self {
+            input,
+            report: Arc::clone(&self.report),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        self.report
+            .progress
+            .start(self.input.output_partitioning().partition_count())?;
+        let tally = Tally {
+            report: Arc::clone(&self.report),
+            rows: 0,
+            counted: false,
+        };
+        let input = self.input.execute(partition, context)?;
+        let schema = input.schema();
+        let rows = futures::stream::unfold((input, tally), |(mut input, mut tally)| async move {
+            match input.next().await {
+                Some(batch) => {
+                    if let Ok(batch) = &batch {
+                        tally.rows += batch.num_rows();
+                    }
+                    Some((batch, (input, tally)))
+                }
+                None => match tally.finish() {
+                    Ok(()) => None,
+                    Err(error) => Some((Err(error), (input, tally))),
+                },
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
     }
 }
 
@@ -689,7 +844,6 @@ impl ExecutionPlan for PendingScanExec {
 mod tests {
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use futures::StreamExt as _;
 
     use super::*;
     use crate::segment_query::{AggFunction, AggregateExpr};
@@ -732,7 +886,8 @@ mod tests {
             exclusion_predicates: Vec::new(),
             in_predicates: Vec::new(),
         });
-        let sources = (0..16)
+        // Enough that reading them all would take far longer than the wait.
+        let sources = (0..10_000)
             .map(|_| StateSource::Loaded(Arc::clone(&index), Arc::clone(&request)))
             .collect();
         let state = StarTreeStateExec::new(
@@ -744,8 +899,8 @@ mod tests {
             1,
             Coverage {
                 table: "t".to_owned(),
-                segments: 16,
-                indexed: 16,
+                segments: 10_000,
+                indexed: 10_000,
                 counts_only: false,
             },
             Arc::new(Schema::new(vec![
@@ -753,7 +908,6 @@ mod tests {
                 Field::new("sum(t.v)[sum]", DataType::Int64, true),
             ])),
             1,
-            None,
         );
 
         let mut stream = state.execute(0, Arc::new(TaskContext::default())).unwrap();
@@ -771,10 +925,5 @@ mod tests {
         })
         .await
         .expect("the reader must stop once nothing takes its rows");
-        assert_eq!(
-            state.progress.partitions_left.load(Ordering::Acquire),
-            1,
-            "a stopped read did not finish its partition"
-        );
     }
 }

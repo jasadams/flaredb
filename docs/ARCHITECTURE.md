@@ -136,10 +136,11 @@ segment of the statement's one `TableSnapshot` in turn:
   replaced rows on an upsert table;
 - otherwise it is scanned, together with the rows still in memory, under the partial aggregate.
 
-The plan is `Final(Union[Partial(scan of the rest), StarTreeStateExec])`
+The plan is `Final(StarTreeStatsExec(Union[Partial(scan of the rest), StarTreeStateExec]))`
 (`src/star_tree/scan.rs`). `StarTreeStateExec` aggregates nothing: it yields rows shaped like
 the partial aggregate's output, so DataFusion's final aggregate finishes stored and scanned
-states together, and the answer has the names and types of an unindexed query. Its segments are
+states together, and the answer has the names and types of an unindexed query.
+`StarTreeStatsExec` above the two passes their rows through and reports the query's statistics. Its segments are
 spread over the session's target partitions and read on blocking threads; dropping the stream
 (a query timeout) stops the read. Planning reads inverted, range and bloom indexes off the async
 threads; star-tree files are loaded at execution. A star-tree file gone by then leaves its

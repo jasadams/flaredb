@@ -6,4 +6,5 @@ expression: text
 ProjectionExec: expr=[day@0 as day, count(Int64(1))@1 as count(*)]
   AggregateExec: mode=FinalPartitioned, gby=[day@0 as day], aggr=[count(Int64(1))]
     RepartitionExec: partitioning=Hash([day@0], 4), input_partitions=2
-      StarTreeStateExec: table=t, segments=2, indexed=2
+      StarTreeStatsExec
+        StarTreeStateExec: table=t, segments=2, indexed=2

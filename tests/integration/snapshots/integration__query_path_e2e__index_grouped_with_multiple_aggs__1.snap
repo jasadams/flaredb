@@ -6,4 +6,5 @@ expression: text
 ProjectionExec: expr=[country@0 as country, sum(t.duration_ms)@1 as sum(t.duration_ms), count(Int64(1))@2 as count(*)]
   AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(t.duration_ms), count(Int64(1))]
     RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=1
-      StarTreeStateExec: table=t, segments=1, indexed=1
+      StarTreeStatsExec
+        StarTreeStateExec: table=t, segments=1, indexed=1

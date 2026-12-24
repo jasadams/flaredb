@@ -5,4 +5,5 @@ expression: text
 ---
 AggregateExec: mode=FinalPartitioned, gby=[event_hour@0 as event_hour], aggr=[sum(events.duration_ms)]
   RepartitionExec: partitioning=Hash([event_hour@0], 4), input_partitions=1
-    StarTreeStateExec: table=events, segments=1, indexed=1
+    StarTreeStatsExec
+      StarTreeStateExec: table=events, segments=1, indexed=1

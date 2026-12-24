@@ -4,5 +4,6 @@ description: SELECT SUM(amount) FROM t WHERE region = -9223372036854775808
 expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
-  CooperativeExec
-    StarTreeStateExec: table=t, segments=1, indexed=1
+  StarTreeStatsExec
+    CooperativeExec
+      StarTreeStateExec: table=t, segments=1, indexed=1

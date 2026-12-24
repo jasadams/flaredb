@@ -5,4 +5,5 @@ expression: text
 ---
 AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(sales.amount)]
   RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=2
-    StarTreeStateExec: table=sales, segments=2, indexed=2
+    StarTreeStatsExec
+      StarTreeStateExec: table=sales, segments=2, indexed=2

@@ -7,4 +7,5 @@ SortPreservingMergeExec: [tag@0 ASC NULLS LAST]
   SortExec: expr=[tag@0 ASC NULLS LAST], preserve_partitioning=[true]
     AggregateExec: mode=FinalPartitioned, gby=[tag@0 as tag], aggr=[sum(t.level), max(t.level)]
       RepartitionExec: partitioning=Hash([tag@0], 4), input_partitions=1
-        StarTreeStateExec: table=t, segments=1, indexed=1
+        StarTreeStatsExec
+          StarTreeStateExec: table=t, segments=1, indexed=1

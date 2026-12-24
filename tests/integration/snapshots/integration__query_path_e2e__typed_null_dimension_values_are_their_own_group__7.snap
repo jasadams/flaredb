@@ -5,4 +5,5 @@ expression: text
 ---
 AggregateExec: mode=FinalPartitioned, gby=[label@0 as label], aggr=[sum(t.amount)]
   RepartitionExec: partitioning=Hash([label@0], 4), input_partitions=2
-    StarTreeStateExec: table=t, segments=2, indexed=2
+    StarTreeStatsExec
+      StarTreeStateExec: table=t, segments=2, indexed=2

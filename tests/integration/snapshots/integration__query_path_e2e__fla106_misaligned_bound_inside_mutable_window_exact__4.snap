@@ -5,9 +5,10 @@ expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[sum(events.duration_ms)]
   CoalescePartitionsExec
-    UnionExec
-      AggregateExec: mode=Partial, gby=[], aggr=[sum(events.duration_ms)]
-        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-          FilterExec: event_time@0 >= 1780525800500, projection=[duration_ms@1]
-            DataSourceExec: partitions=1, partition_sizes=[1]
-      StarTreeStateExec: table=events, segments=1, indexed=0
+    StarTreeStatsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[], aggr=[sum(events.duration_ms)]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+            FilterExec: event_time@0 >= 1780525800500, projection=[duration_ms@1]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+        StarTreeStateExec: table=events, segments=1, indexed=0

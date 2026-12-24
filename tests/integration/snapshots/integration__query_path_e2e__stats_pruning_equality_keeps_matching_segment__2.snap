@@ -5,5 +5,6 @@ expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.value)@1 as sum(events.value)]
   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.value)]
-    CooperativeExec
-      StarTreeStateExec: table=events, segments=1, indexed=1
+    StarTreeStatsExec
+      CooperativeExec
+        StarTreeStateExec: table=events, segments=1, indexed=1

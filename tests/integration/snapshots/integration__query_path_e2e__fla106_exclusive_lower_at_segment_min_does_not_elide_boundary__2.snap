@@ -6,9 +6,10 @@ expression: text
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
     CoalescePartitionsExec
-      UnionExec
-        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
-          FilterExec: event_time@0 > 1780401600000, projection=[]
-            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-              DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[event_time], file_type=parquet
-        StarTreeStateExec: table=events, segments=2, indexed=1
+      StarTreeStatsExec
+        UnionExec
+          AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+            FilterExec: event_time@0 > 1780401600000, projection=[]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[event_time], file_type=parquet
+          StarTreeStateExec: table=events, segments=2, indexed=1

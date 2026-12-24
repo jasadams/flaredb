@@ -5,4 +5,5 @@ expression: text
 ---
 AggregateExec: mode=FinalPartitioned, gby=[browser@0 as browser], aggr=[sum(t.duration_ms)]
   RepartitionExec: partitioning=Hash([browser@0], 4), input_partitions=2
-    StarTreeStateExec: table=t, segments=2, indexed=2
+    StarTreeStatsExec
+      StarTreeStateExec: table=t, segments=2, indexed=2

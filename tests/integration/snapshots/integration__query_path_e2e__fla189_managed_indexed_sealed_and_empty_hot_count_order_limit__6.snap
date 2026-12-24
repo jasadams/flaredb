@@ -8,4 +8,5 @@ SortPreservingMergeExec: [count(*)@1 DESC, event_type@0 ASC NULLS LAST], fetch=1
     SortExec: TopK(fetch=1), expr=[count(Int64(1))@1 DESC, event_type@0 ASC NULLS LAST], preserve_partitioning=[true]
       AggregateExec: mode=FinalPartitioned, gby=[event_type@0 as event_type], aggr=[count(Int64(1))]
         RepartitionExec: partitioning=Hash([event_type@0], 4), input_partitions=2
-          StarTreeStateExec: table=events, segments=2, indexed=2
+          StarTreeStatsExec
+            StarTreeStateExec: table=events, segments=2, indexed=2

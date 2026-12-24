@@ -6,4 +6,5 @@ expression: text
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
     CoalescePartitionsExec
-      StarTreeStateExec: table=events, segments=3, indexed=3
+      StarTreeStatsExec
+        StarTreeStateExec: table=events, segments=3, indexed=3

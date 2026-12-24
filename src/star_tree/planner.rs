@@ -4,7 +4,7 @@
 //! final one, with [`PendingScan`](super::scan::PendingScan) standing for the
 //! table. Here each segment is given to the star-tree, to an inverted or range
 //! index's row count, or to the scan, and the plan becomes
-//! `Final(Union[Partial(scan of the rest), StarTreeStateExec])`.
+//! `Final(StarTreeStatsExec(Union[Partial(scan of the rest), StarTreeStateExec]))`.
 
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -24,7 +24,8 @@ use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use tokio_util::sync::CancellationToken;
 
 use super::scan::{
-    Coverage, PendingScanExec, SegmentScan, StarTreeStateExec, StateSource, Stored, pending_scan,
+    Coverage, PendingScanExec, SegmentScan, StarTreeStateExec, StarTreeStatsExec, StateSource,
+    Stored, pending_scan,
 };
 use super::serve::can_serve_star_tree;
 use crate::catalog::Catalog;
@@ -377,7 +378,7 @@ impl StarTreePlanner {
         };
 
         let group_count = request.group_by.len();
-        let states: Arc<dyn ExecutionPlan> = Arc::new(StarTreeStateExec::new(
+        let states = Arc::new(StarTreeStateExec::new(
             Stored {
                 sources: parts.sources,
                 count: (parts.counted > 0).then_some(parts.count),
@@ -387,13 +388,13 @@ impl StarTreePlanner {
             coverage,
             partial_schema,
             session.config().target_partitions(),
-            QueryStatsSlot::current(),
         ));
         let below = match scanned {
-            Some(scanned) => UnionExec::try_new(vec![scanned, states])?,
-            None => states,
+            Some(scanned) => UnionExec::try_new(vec![scanned, Arc::clone(&states) as _])?,
+            None => Arc::clone(&states) as _,
         };
-        replace_child(aggregate, below)
+        let below = StarTreeStatsExec::new(below, &states, QueryStatsSlot::current());
+        replace_child(aggregate, Arc::new(below))
     }
 }
 

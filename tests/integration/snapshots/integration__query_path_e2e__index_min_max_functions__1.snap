@@ -4,5 +4,6 @@ description: "SELECT MIN(duration_ms), MAX(duration_ms) FROM t"
 expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[min(t.duration_ms), max(t.duration_ms)]
-  CooperativeExec
-    StarTreeStateExec: table=t, segments=1, indexed=1
+  StarTreeStatsExec
+    CooperativeExec
+      StarTreeStateExec: table=t, segments=1, indexed=1

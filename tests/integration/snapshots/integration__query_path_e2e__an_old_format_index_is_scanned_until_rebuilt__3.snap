@@ -7,7 +7,8 @@ SortPreservingMergeExec: [country@0 ASC NULLS LAST]
   SortExec: expr=[country@0 ASC NULLS LAST], preserve_partitioning=[true]
     AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(t.duration_ms)]
       RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=2
-        UnionExec
-          AggregateExec: mode=Partial, gby=[country@0 as country], aggr=[sum(t.duration_ms)]
-            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, duration_ms], file_type=parquet
-          StarTreeStateExec: table=t, segments=1, indexed=0
+        StarTreeStatsExec
+          UnionExec
+            AggregateExec: mode=Partial, gby=[country@0 as country], aggr=[sum(t.duration_ms)]
+              DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, duration_ms], file_type=parquet
+            StarTreeStateExec: table=t, segments=1, indexed=0

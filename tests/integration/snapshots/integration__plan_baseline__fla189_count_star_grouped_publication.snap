@@ -7,7 +7,8 @@ SortPreservingMergeExec: [event_type@0 ASC NULLS LAST]
     SortExec: expr=[event_type@0 ASC NULLS LAST], preserve_partitioning=[true]
       AggregateExec: mode=FinalPartitioned, gby=[event_type@0 as event_type], aggr=[count(Int64(1))]
         RepartitionExec: partitioning=Hash([event_type@0], 4), input_partitions=3
-          UnionExec
-            AggregateExec: mode=Partial, gby=[event_type@0 as event_type], aggr=[count(Int64(1))]
-              DataSourceExec: partitions=1, partition_sizes=[1]
-            StarTreeStateExec: table=events, segments=3, indexed=2
+          StarTreeStatsExec
+            UnionExec
+              AggregateExec: mode=Partial, gby=[event_type@0 as event_type], aggr=[count(Int64(1))]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+              StarTreeStateExec: table=events, segments=3, indexed=2

@@ -7,4 +7,5 @@ SortPreservingMergeExec: [name@0 ASC NULLS LAST]
   SortExec: expr=[name@0 ASC NULLS LAST], preserve_partitioning=[true]
     AggregateExec: mode=FinalPartitioned, gby=[name@0 as name], aggr=[sum(t.c_i8), min(t.c_i8), max(t.c_i8), count(t.c_i8), sum(t.c_i16), min(t.c_i16), max(t.c_i16), count(t.c_i16), sum(t.c_i32), min(t.c_i32), max(t.c_i32), count(t.c_i32), sum(t.c_i64), min(t.c_i64), max(t.c_i64), count(t.c_i64), sum(t.c_u8), min(t.c_u8), max(t.c_u8), count(t.c_u8), sum(t.c_u16), min(t.c_u16), max(t.c_u16), count(t.c_u16), sum(t.c_u32), min(t.c_u32), max(t.c_u32), count(t.c_u32), sum(t.c_u64), min(t.c_u64), max(t.c_u64), count(t.c_u64), sum(t.c_f32), min(t.c_f32), max(t.c_f32), count(t.c_f32), sum(t.c_f64), min(t.c_f64), max(t.c_f64), count(t.c_f64)]
       RepartitionExec: partitioning=Hash([name@0], 4), input_partitions=2
-        StarTreeStateExec: table=t, segments=2, indexed=2
+        StarTreeStatsExec
+          StarTreeStateExec: table=t, segments=2, indexed=2

@@ -144,7 +144,6 @@ mod tests {
                 true,
             )])),
             1,
-            None,
         ))
     }
 

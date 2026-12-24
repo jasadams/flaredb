@@ -5,4 +5,5 @@ expression: text
 ProjectionExec: expr=[country@0 as country, sum(s3_events.amount)@1 as total]
   AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(s3_events.amount)]
     RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=1
-      StarTreeStateExec: table=s3_events, segments=1, indexed=1
+      StarTreeStatsExec
+        StarTreeStateExec: table=s3_events, segments=1, indexed=1

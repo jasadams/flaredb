@@ -4,5 +4,6 @@ description: "SELECT SUM(duration_ms) FROM events WHERE event_time > '2027-01-01
 expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[sum(events.duration_ms)]
-  CooperativeExec
-    StarTreeStateExec: table=events, segments=0, indexed=0
+  StarTreeStatsExec
+    CooperativeExec
+      StarTreeStateExec: table=events, segments=0, indexed=0

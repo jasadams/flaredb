@@ -6,12 +6,13 @@ expression: text
 ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.duration_ms)@1 as sum(events.duration_ms), min(events.duration_ms)@2 as min(events.duration_ms), max(events.duration_ms)@3 as max(events.duration_ms), distinctcounthll(events.user_id)@4 as distinctcounthll(events.user_id)]
   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.duration_ms), min(events.duration_ms), max(events.duration_ms), distinctcounthll(events.user_id)]
     CoalescePartitionsExec
-      UnionExec
-        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(events.duration_ms), min(events.duration_ms), max(events.duration_ms), distinctcounthll(events.user_id)]
-          UnionExec
-            FilterExec: event_time@0 >= 1780304400500, projection=[user_id@1, duration_ms@2]
-              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[event_time, user_id, duration_ms], file_type=parquet
-            FilterExec: event_time@0 >= 1780304400500, projection=[user_id@1, duration_ms@2]
-              DataSourceExec: partitions=1, partition_sizes=[1]
-        StarTreeStateExec: table=events, segments=4, indexed=2
+      StarTreeStatsExec
+        UnionExec
+          AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(events.duration_ms), min(events.duration_ms), max(events.duration_ms), distinctcounthll(events.user_id)]
+            UnionExec
+              FilterExec: event_time@0 >= 1780304400500, projection=[user_id@1, duration_ms@2]
+                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[event_time, user_id, duration_ms], file_type=parquet
+              FilterExec: event_time@0 >= 1780304400500, projection=[user_id@1, duration_ms@2]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+          StarTreeStateExec: table=events, segments=4, indexed=2
