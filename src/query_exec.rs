@@ -2640,6 +2640,79 @@ mod tests {
         assert_eq!(qs.rows_scanned, 0, "metadata path scans zero rows");
     }
 
+    /// Answers any count from an index and records being asked to plan a scan.
+    #[derive(Debug, Default)]
+    struct IndexCountSegment {
+        scans_planned: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Segment for IndexCountSegment {
+        fn query(&self, _request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
+            anyhow::bail!("an answered count queries no segment")
+        }
+
+        async fn prepare_scan_provider(
+            self: Arc<Self>,
+            _request: &AggregationRequest,
+        ) -> anyhow::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+            self.scans_planned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(None)
+        }
+
+        fn can_use_index(&self, _request: &AggregationRequest) -> bool {
+            false
+        }
+
+        fn build_filter(
+            &self,
+            _request: &AggregationRequest,
+        ) -> Option<Box<dyn crate::index_filter::IndexFilter>> {
+            Some(Box::new(crate::index_filter::InvertedIndexFilter::new(
+                [1, 2, 3].into_iter().collect(),
+            )))
+        }
+    }
+
+    /// Planning a scan per segment for a count that reads nothing made a long
+    /// `IN` list cost seconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_count_the_indexes_answer_plans_no_scan() {
+        let segment = Arc::new(IndexCountSegment::default());
+        let mut request = count_star_request();
+        request.in_predicates = vec![crate::segment_query::InPredicate {
+            column: "country".to_owned(),
+            values: vec!["US".to_owned(), "DE".to_owned()].into(),
+        }];
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![Arc::clone(&segment) as Arc<dyn Segment>],
+            request,
+            count_star_schema(),
+            None,
+        )
+        .await;
+        assert!(exec.is_inverted_count());
+        assert_eq!(
+            segment
+                .scans_planned
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let batches =
+            datafusion::physical_plan::collect(Arc::new(exec), Arc::new(TaskContext::default()))
+                .await
+                .expect("count");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column")
+            .value(0);
+        assert_eq!(count, 3);
+    }
+
     /// Segment whose `row_count()` returns `None` — should fall through
     /// to the normal query path.
     #[derive(Debug)]
