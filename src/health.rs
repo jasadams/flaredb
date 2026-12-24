@@ -33,17 +33,24 @@ pub struct TableHealth {
 /// and read by the health endpoint.
 pub type HealthRegistry = Arc<RwLock<HashMap<String, TableHealth>>>;
 
-/// Forget a table's ingestion health: its own entry (`<table>`) and every
-/// partition's (`<table>:p<partition>`).
+/// Whether the health entry named `entry` belongs to `table`: its own entry
+/// (`<table>`) or a partition's (`<table>:p<partition>`).
+#[must_use]
+pub fn is_table_entry(entry: &str, table: &str) -> bool {
+    entry
+        .strip_prefix(table)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(":p"))
+}
+
+/// Forget a table's ingestion health entries.
 ///
 /// # Errors
 /// Returns an error if the registry `RwLock` is poisoned.
 pub fn clear_table_health(registry: &HealthRegistry, table: &str) -> anyhow::Result<()> {
-    let prefix = format!("{table}:p");
     registry
         .write()
         .map_err(|error| anyhow::anyhow!("ingestion health registry poisoned: {error}"))?
-        .retain(|entry, _| entry != table && !entry.starts_with(&prefix));
+        .retain(|entry, _| !is_table_entry(entry, table));
     Ok(())
 }
 

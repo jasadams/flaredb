@@ -4,16 +4,15 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
-use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
+use rust_olap::bitmap_registry::BitmapRegistry;
 use rust_olap::catalog::{Catalog, FieldDef, SegmentMetadata};
 use rust_olap::health::unavailable_tables;
 use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::ingestion::live_table::{LiveTableRegistry, get_live_table};
+use rust_olap::ingestion::live_table::LiveTableRegistry;
 use rust_olap::table_settings::TableSettings;
-use rust_olap::table_snapshot::RowCounts;
 use rust_olap::upsert::{PkIndexRegistry, UpsertConfig};
 
-use super::describe::{format_size, saved_data_bytes};
+use super::describe::{format_size, published_contents, saved_data_bytes};
 
 pub fn handle_tables(
     catalog: &Arc<RwLock<Catalog>>,
@@ -69,31 +68,18 @@ fn table_lines(
             if let Some(cause) = unavailable.get(&name) {
                 return Ok(format!("  {name}  (unavailable: {cause})"));
             }
-            let (segments, bytes, rows) = if let Some(provider) = get_live_table(providers, &name) {
-                let snapshot = provider.snapshot()?;
-                let sealed = snapshot.sealed_metadata();
-                (
-                    sealed.len(),
-                    saved_data_bytes(sealed),
-                    snapshot.row_counts()?,
-                )
-            } else {
-                let validity = table_validity(bitmaps, &name)?;
-                (
-                    sealed.len(),
-                    saved_data_bytes(&sealed),
-                    RowCounts::sealed(&sealed, validity.as_ref())?,
-                )
-            };
+            let (segments, rows) = published_contents(&name, sealed, providers, bitmaps)?;
+            let rows = rows.counts;
             let superseded = if rows.superseded == 0 {
                 String::new()
             } else {
                 format!("; {} superseded rows still stored", rows.superseded)
             };
             Ok(format!(
-                "  {name}  ({segments} segments, {} rows, {}{superseded})",
+                "  {name}  ({} segments, {} rows, {}{superseded})",
+                segments.len(),
                 rows.live,
-                format_size(bytes)
+                format_size(saved_data_bytes(&segments))
             ))
         })
         .collect()

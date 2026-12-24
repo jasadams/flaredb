@@ -10,12 +10,12 @@ use iceberg::writer::file_writer::location_generator::{
     DefaultLocationGenerator, LocationGenerator,
 };
 
-use rust_olap::bitmap_registry::table_validity;
+use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
 use rust_olap::catalog::{Catalog, SegmentMetadata, TableMetadata};
-use rust_olap::health::unavailable_cause_nonblocking;
+use rust_olap::health::{is_table_entry, unavailable_tables};
 use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::index_state::SidecarKind;
-use rust_olap::ingestion::live_table::get_live_table;
+use rust_olap::ingestion::live_table::{LiveTableRegistry, get_live_table};
 use rust_olap::inverted_index::is_indexable_type;
 use rust_olap::star_tree::config::AggregationFunction;
 use rust_olap::table_snapshot::{MutableSegmentView, RowCounts};
@@ -44,11 +44,45 @@ struct Contents {
     rows: Option<Rows>,
 }
 
-struct Rows {
-    counts: RowCounts,
+pub(super) struct Rows {
+    pub counts: RowCounts,
     /// Rows stored in memory, not yet saved, and the bytes they hold.
-    in_memory: usize,
-    in_memory_bytes: u64,
+    pub in_memory: usize,
+    pub in_memory_bytes: u64,
+}
+
+/// A table's saved segments and rows at one moment, for `.tables` and
+/// `.describe`. A table with a live provider is read from one published
+/// snapshot, so a seal cannot show its rows twice or not at all. Any other table
+/// is changed only by commands typed at this prompt: its segments are the
+/// catalog's (`catalog_segments`).
+pub(super) fn published_contents(
+    table_name: &str,
+    catalog_segments: Vec<SegmentMetadata>,
+    providers: &LiveTableRegistry,
+    bitmaps: &BitmapRegistry,
+) -> Result<(Vec<SegmentMetadata>, Rows)> {
+    if let Some(provider) = get_live_table(providers, table_name) {
+        let snapshot = provider.snapshot()?;
+        let mutable = snapshot.mutable();
+        let rows = Rows {
+            counts: snapshot.row_counts()?,
+            in_memory: mutable.iter().map(MutableSegmentView::visible_rows).sum(),
+            in_memory_bytes: mutable
+                .iter()
+                .filter(|view| view.visible_rows() > 0)
+                .map(|view| view.segment().estimated_bytes())
+                .sum(),
+        };
+        return Ok((snapshot.sealed_metadata().to_vec(), rows));
+    }
+    let validity = table_validity(bitmaps, table_name)?;
+    let rows = Rows {
+        counts: RowCounts::sealed(&catalog_segments, validity.as_ref())?,
+        in_memory: 0,
+        in_memory_bytes: 0,
+    };
+    Ok((catalog_segments, rows))
 }
 
 /// The lines `.describe` prints.
@@ -58,7 +92,7 @@ pub async fn describe_lines(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<Vec<String>> {
-    let cause = unavailable_cause_nonblocking(&repl_state.recovery, table_name);
+    let cause = unavailable_tables(&repl_state.recovery)?.remove(table_name);
     let table = catalog
         .read()
         .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
@@ -82,7 +116,24 @@ pub async fn describe_lines(
         bail!("table '{table_name}' not found");
     };
 
-    let contents = contents(table_name, &table, cause.is_some(), repl_state)?;
+    let segments = table.segments().to_vec();
+    let contents = if cause.is_some() {
+        Contents {
+            segments,
+            rows: None,
+        }
+    } else {
+        let (segments, rows) = published_contents(
+            table_name,
+            segments,
+            &repl_state.table_provider_registry,
+            &repl_state.bitmap_registry,
+        )?;
+        Contents {
+            segments,
+            rows: Some(rows),
+        }
+    };
     let mut lines = vec![header];
     size_lines(&mut lines, table_name, data_dir, &table, &contents).await?;
     contents_lines(&mut lines, &table, &contents);
@@ -90,52 +141,8 @@ pub async fn describe_lines(
     upsert_lines(&mut lines, &table);
     index_lines(&mut lines, &table, &contents);
     location_lines(&mut lines, table_name, &repl_state.iceberg_sink).await;
-    ingestion_lines(&mut lines, table_name, &table, repl_state)?;
+    ingestion_lines(&mut lines, table_name, &table, cause.is_some(), repl_state)?;
     Ok(lines)
-}
-
-/// The table at one moment. A table with a live provider is read from one
-/// published snapshot, so a seal cannot show its rows twice or not at all. Any
-/// other table is changed only by commands typed at this prompt.
-fn contents(
-    table_name: &str,
-    table: &TableMetadata,
-    unavailable: bool,
-    repl_state: &ReplState,
-) -> Result<Contents> {
-    if unavailable {
-        return Ok(Contents {
-            segments: table.segments().to_vec(),
-            rows: None,
-        });
-    }
-    if let Some(provider) = get_live_table(&repl_state.table_provider_registry, table_name) {
-        let snapshot = provider.snapshot()?;
-        let mutable = snapshot.mutable();
-        return Ok(Contents {
-            segments: snapshot.sealed_metadata().to_vec(),
-            rows: Some(Rows {
-                counts: snapshot.row_counts()?,
-                in_memory: mutable.iter().map(MutableSegmentView::visible_rows).sum(),
-                in_memory_bytes: mutable
-                    .iter()
-                    .filter(|view| view.visible_rows() > 0)
-                    .map(|view| view.segment().estimated_bytes())
-                    .sum(),
-            }),
-        });
-    }
-    let segments = table.segments().to_vec();
-    let validity = table_validity(&repl_state.bitmap_registry, table_name)?;
-    let counts = RowCounts::sealed(&segments, validity.as_ref())?;
-    Ok(Contents {
-        segments,
-        rows: Some(Rows {
-            counts,
-            in_memory: 0,
-            in_memory_bytes: 0,
-        }),
-    })
 }
 
 async fn size_lines(
@@ -449,26 +456,32 @@ fn ingestion_lines(
     lines: &mut Vec<String>,
     table_name: &str,
     table: &TableMetadata,
+    unavailable: bool,
     repl_state: &ReplState,
 ) -> Result<()> {
     let Some(config) = table.ingestion_config() else {
         return Ok(());
     };
-    let partition_prefix = format!("{table_name}:p");
     // The table's own entry first, then one per partition in partition order.
     let mut health: Vec<_> = repl_state
         .health_registry
         .read()
         .map_err(|error| anyhow::anyhow!("ingestion health poisoned: {error}"))?
         .iter()
-        .filter(|(name, _)| *name == table_name || name.starts_with(&partition_prefix))
+        .filter(|(name, _)| is_table_entry(name, table_name))
         .map(|(_, health)| health.clone())
         .collect();
     health.sort_by_key(|health| health.partition);
 
-    let resume = format!("`.ingest {} {table_name}` resumes it", config.topic);
+    // `.ingest` is refused for an unavailable table, unless a failed stop left it
+    // to be rebuilt by that command.
+    let resume = if unavailable && !repl_state.stop_recovery_pending.contains(table_name) {
+        String::new()
+    } else {
+        format!(" (`.ingest {} {table_name}` resumes it)", config.topic)
+    };
     let state = if config.stopped {
-        format!("stopped ({resume})")
+        format!("stopped{resume}")
     } else if let Some(active) = repl_state.active_ingestions.get(table_name) {
         // Every entry is this run's: a source starts with none. A partition is
         // `consuming`, or names what stopped it.
@@ -486,7 +499,7 @@ fn ingestion_lines(
             format!("running ({} partitions)", active.partition_count())
         }
     } else {
-        format!("not running ({resume})")
+        format!("not running{resume}")
     };
     lines.push(String::new());
     lines.push("Ingestion".to_owned());
@@ -766,6 +779,21 @@ mod tests {
             assert!(!unavailable.contains(absent), "{absent}: {unavailable}");
         }
 
+        // A failed rebuild leaves the table no segments: nothing is counted.
+        server
+            .catalog
+            .write()
+            .expect("catalog")
+            .replace_segments("profiles", Vec::new())?;
+        let unknown = server.describe("profiles").await?;
+        assert!(
+            unknown.contains("Size and row counts are not known"),
+            "{unknown}"
+        );
+        for absent in ["Saved data files", "Saved segments", "0 B"] {
+            assert!(!unknown.contains(absent), "{absent}: {unknown}");
+        }
+
         // A table whose definition could not be read has no catalog entry.
         rust_olap::health::mark_unavailable(&server.state.recovery, "orders", "bad metadata")?;
         assert_eq!(
@@ -797,10 +825,10 @@ mod tests {
     }
 
     /// Wait until the description of `profiles` contains `expected`.
-    async fn described(server: &Server, expected: &str) -> Result<String> {
+    async fn described(server: &Server, table: &str, expected: &str) -> Result<String> {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let text = server.describe("profiles").await?;
+                let text = server.describe(table).await?;
                 if text.contains(expected) {
                     return anyhow::Ok(text);
                 }
@@ -826,7 +854,7 @@ mod tests {
             ))
             .await?;
         produce(&brokers, &[1]).await?;
-        described(&server, "Rows in memory:    1 rows").await?;
+        described(&server, "profiles", "Rows in memory:    1 rows").await?;
 
         // A file where the data directory goes: the seal fails.
         let data = server.data_dir.join("warehouse/flaredb/profiles/data");
@@ -835,7 +863,7 @@ mod tests {
             .run(".flush profiles")
             .await
             .expect_err("the seal fails");
-        let failed = described(&server, "State:       error").await?;
+        let failed = described(&server, "profiles", "State:       error").await?;
         assert!(failed.contains("Last error:  partition 0: "), "{failed}");
 
         std::fs::remove_file(&data)?;
@@ -865,6 +893,67 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn range_and_bloom_settings_derived_columns_and_missing_indexes_are_shown() -> Result<()>
+    {
+        let mut server = Server::start().await?;
+        let config = server.data_dir.join("orders.json");
+        std::fs::write(
+            &config,
+            r#"{"tableName":"orders",
+                "schema":[{"name":"city","type":"Utf8","nullable":false},
+                          {"name":"amount","type":"Int64","nullable":false}],
+                "transformConfigs":[{"columnName":"prefix",
+                                     "transformFunction":"substr(city, 0, 2)"}],
+                "indexConfig":{"rangeIndexColumns":["amount"],
+                               "bloomFilterColumns":["city"]}}"#,
+        )?;
+        server.run(&format!(".table {}", config.display())).await?;
+        server
+            .load("orders", "a.csv", "city,amount\nSydney,1\nPerth,2\n")
+            .await?;
+        server
+            .load("orders", "b.csv", "city,amount\nHobart,3\n")
+            .await?;
+        let complete = described(&server, "orders", "Complete (2 of 2 segments)").await?;
+        let range_files = size_on_disk(&server.data_dir.join("tables").join("orders"), &|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("range_"))
+        });
+        assert!(range_files > 0);
+        for expected in [
+            "Range:          amount. Complete (2 of 2 segments)".to_owned(),
+            "Bloom filters:  city (stored inside the data files)".to_owned(),
+            "(derived)".to_owned(),
+            format!("Index files:       {}", format_size(range_files)),
+        ] {
+            assert!(complete.contains(&expected), "{expected}: {complete}");
+        }
+
+        let segment = server
+            .catalog
+            .read()
+            .expect("catalog")
+            .get_table("orders")
+            .context("orders")?
+            .segments()[0]
+            .id
+            .clone();
+        server.catalog.write().expect("catalog").set_segment_index(
+            "orders",
+            &segment,
+            SidecarKind::Range,
+            None,
+        )?;
+        let missing = server.describe("orders").await?;
+        assert!(
+            missing.contains("Range:          amount. Incomplete (1 of 2 segments)"),
+            "{missing}"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_streaming_table_is_described_while_running_and_once_stopped() -> Result<()> {
         let cluster = MockCluster::new(1)?;
@@ -880,9 +969,6 @@ mod tests {
             ))
             .await?;
 
-        let producer: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", &brokers)
-            .create()?;
         produce(&brokers, &[1, 2, 1]).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
@@ -919,6 +1005,15 @@ mod tests {
         ] {
             assert!(stopped.contains(expected), "{expected}: {stopped}");
         }
+
+        // An unavailable table is not offered a command that is refused.
+        rust_olap::health::mark_unavailable(&server.state.recovery, "profiles", "broken")?;
+        let unavailable = server.describe("profiles").await?;
+        assert!(
+            unavailable.contains("State:       stopped") && !unavailable.contains("resumes it"),
+            "{unavailable}"
+        );
+        rust_olap::health::remove(&server.state.recovery, "profiles")?;
 
         // Metadata that cannot be read costs the location line and no other.
         let metadata = server.data_dir.join("warehouse/flaredb/profiles/metadata");
