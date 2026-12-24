@@ -196,11 +196,12 @@ file and index kind"; today it is rebuilt per plan from the catalog and is the s
 Iceberg-bound target in [`plans/2026-06-20-pinot-on-iceberg-target-architecture.md`](plans/2026-06-20-pinot-on-iceberg-target-architecture.md).
 The states are what a DataFusion accumulator holds, so NULLs, overflow and result types behave
 as in a scan. Float `MIN` and `MAX` states come from the row accumulator, which orders `NaN` and
-the two zeros totally, so ungrouped answers match a scan whatever the order of the rows. One difference is DataFusion's own: in 55.1, grouped float `MIN`/`MAX` depends on
-row order when a group holds NaN or both zeros
+the two zeros totally, so ungrouped answers match a scan whatever the order of the rows. One
+difference is DataFusion's own: in 55.1, grouped float `MIN`/`MAX` depends on row order when a
+group holds NaN or both zeros
 ([apache/datafusion#24432](https://github.com/apache/datafusion/issues/24432)), so for such a
-column an indexed, partly indexed and unindexed table can differ until the upgrade to
-DataFusion 56, which fixes it
+column grouped answers from an indexed, partly indexed and unindexed table can differ until the
+upgrade to DataFusion 56, which fixes it
 ([apache/datafusion#24433](https://github.com/apache/datafusion/pull/24433)). Float sums depend
 on the order of addition, as between any two scans.
 
