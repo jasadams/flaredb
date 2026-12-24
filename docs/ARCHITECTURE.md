@@ -96,8 +96,8 @@ segment's dictionaries) implements `SegmentIndex`: asked about one predicate, it
 the segment holds no match, that exactly these rows match, or nothing. They are asked
 cheapest first. `=` and `IN` take the same path, for any list length: statistics look up the
 values inside the segment's `[min, max]` (the list is sorted once per query), bloom filters
-stop at the first value that may be present, the inverted index unions the values' rows, and
-the range index merges neighbouring integers into ranges. A scan's predicates are taken from
+stop at the first value that may be present, and the inverted index unions the values' rows.
+The range index answers range conditions only, not `=` or `IN`. A scan's predicates are taken from
 each conjunct of the `WHERE` clause separately, so one that no index understands does not
 stop the others. A NULL in an `IN` list is ignored; `NOT IN` prunes nothing. A timestamp bound
 between two milliseconds is rounded away from the range for pruning, and refused for counts.
@@ -119,7 +119,7 @@ a star-tree config, tables get four
 narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
 bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. A filtered count reads
 no data only when every segment's indexes answer every predicate exactly (`=` and `IN` from the
-inverted or range index, or statistics or a bloom filter proving the values absent; ranges
+inverted index, or statistics or a bloom filter proving the values absent; ranges
 from the range index);
 otherwise the segments are scanned. A raw scan, by contrast, may use whichever indexes it has to
 skip rows, because it applies the whole `WHERE` clause afterwards. Foreign Iceberg tables

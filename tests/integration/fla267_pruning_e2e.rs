@@ -7,12 +7,13 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::{ExecutionPlan, collect};
-use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};
+use rust_olap::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
 use rust_olap::index_catalog::ManifestIndexCatalog;
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment as _,
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, InPredicate, RangePredicate,
+    Segment as _,
 };
 use tempfile::TempDir;
 
@@ -224,6 +225,104 @@ async fn a_count_over_an_in_list_is_read_off_the_indexes() {
             assert_eq!(run(&h, &sql).await.1, [expected], "{sql}");
         }
     }
+}
+
+/// The range index answers range conditions only. On a column that has no other
+/// index, `=` and `IN` prune by statistics, and a count keeps them: it is not
+/// read off the range index, which would count every row in the range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_count_over_an_in_list_on_a_range_indexed_column_keeps_the_in() {
+    for streaming in [false, true] {
+        let h = table(streaming)
+            .range_index_columns(vec!["id".to_owned()])
+            .build()
+            .await;
+        assert_scan(&h, "id IN (102, 103, 104, 105)", 1, &["102"]).await;
+        for condition in [
+            "id > 1 AND id IN (3, 4, 500, 501, 502)",
+            "id > 1 AND id = 3 OR id > 1 AND id = 4",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
+            let plan = h.plan_unrecorded(&sql).await;
+            assert_ne!(
+                rust_olap::query_path::extract_query_path(&plan).path,
+                rust_olap::query_path::QueryPath::InvertedCount,
+                "{sql}"
+            );
+            assert_eq!(run(&h, &sql).await.1, ["2"], "{sql}");
+        }
+    }
+}
+
+/// A segment asked directly, as a count does, for a range and an `IN` over one
+/// range-indexed column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_segment_does_not_answer_an_in_count_from_its_range_index() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path();
+    let source = write_csv(data_dir, "rows.csv", "id\n1\n2\n3\n4\n5\n");
+    let sink = local_warehouse_sink(data_dir).await;
+    let columns = ["id".to_owned()];
+    let (schema, meta) = seal_test_segment(
+        &sink,
+        data_dir,
+        "t",
+        &source,
+        None,
+        SealIndexConfig {
+            range_index_columns: Some(&columns),
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .await;
+    let segment = ParquetSegment::with_index_cache_and_location(
+        data_dir.join("tables/t").join(&meta.id),
+        schema,
+        None,
+        None,
+        meta.row_count,
+        Arc::new(StarTreeIndexCache::new(0)),
+        None,
+        None,
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        meta.parquet_location.clone(),
+        meta.size_bytes,
+    )
+    .with_index_catalog(
+        Arc::new(ManifestIndexCatalog::empty()),
+        "t",
+        meta.indexes.clone(),
+        None,
+    );
+
+    let mut request = AggregationRequest {
+        group_by: vec![],
+        aggregates: vec![AggregateExpr {
+            column: "*".to_owned(),
+            function: AggFunction::Count,
+        }],
+        predicates: vec![],
+        range_predicates: vec![RangePredicate {
+            column: "id".to_owned(),
+            lower: Some("1".to_owned()),
+            lower_inclusive: false,
+            upper: None,
+            upper_inclusive: false,
+        }],
+        in_predicates: vec![],
+        exclusion_predicates: vec![],
+    };
+    let filter = segment
+        .build_filter(&request)
+        .expect("the range alone is read off the index");
+    assert_eq!(filter.count(), Some(4));
+
+    request.in_predicates = vec![InPredicate {
+        column: "id".to_owned(),
+        values: vec!["3".to_owned(), "4".to_owned()].into(),
+    }];
+    assert!(segment.build_filter(&request).is_none());
 }
 
 /// A bound between two milliseconds used to be cut to the earlier one, which

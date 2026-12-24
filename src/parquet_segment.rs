@@ -848,45 +848,24 @@ impl SegmentIndex for InvertedSidecar<'_> {
     }
 }
 
-/// The bit-sliced range indexes, one file per column. Values are answered as
-/// ranges of one or of consecutive integers.
-struct RangeSidecar<'a> {
-    segment: &'a ParquetSegment,
-    answers_values: bool,
-}
+/// The bit-sliced range indexes, one file per column. They answer range
+/// conditions only.
+struct RangeSidecar<'a>(&'a ParquetSegment);
 
 impl SegmentIndex for RangeSidecar<'_> {
     fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
-        if predicate.names_values() && !self.answers_values {
-            return Pruned::NoOpinion;
-        }
-        let column = predicate.column();
-        let bounds: Option<Vec<IndexBounds>> = match predicate {
-            Predicate::Range(range) => range_bounds(range).map(|bounds| vec![bounds]),
-            _ => candidate_values(predicate, self.segment.known_column_stats())
-                .and_then(|values| consecutive_runs(&values)),
-        };
-        let Some(bounds) = bounds else {
+        let Predicate::Range(range) = predicate else {
             return Pruned::NoOpinion;
         };
-        let Some(bitmap) = self.segment.indexes.range(column).ok().flatten() else {
+        let Some((lower, lower_inclusive, upper, upper_inclusive)) = range_bounds(range) else {
             return Pruned::NoOpinion;
         };
-        let mut rows = RoaringBitmap::new();
-        for (lower, lower_inclusive, upper, upper_inclusive) in bounds {
-            let filter = RangeIndexFilter::new(
-                Arc::clone(&bitmap),
-                lower,
-                lower_inclusive,
-                upper,
-                upper_inclusive,
-            );
-            let Some(matching) = filter.bitmap() else {
-                return Pruned::NoOpinion;
-            };
-            rows |= matching;
-        }
-        Pruned::rows(rows)
+        let Some(bitmap) = self.0.indexes.range(predicate.column()).ok().flatten() else {
+            return Pruned::NoOpinion;
+        };
+        RangeIndexFilter::new(bitmap, lower, lower_inclusive, upper, upper_inclusive)
+            .bitmap()
+            .map_or(Pruned::NoOpinion, Pruned::rows)
     }
 }
 
@@ -906,28 +885,6 @@ fn range_bounds(predicate: &RangePredicate) -> Option<IndexBounds> {
         parse(&predicate.upper)?,
         predicate.upper_inclusive,
     ))
-}
-
-/// The values as inclusive ranges, neighbouring integers merged. `None` when a
-/// value is not an integer.
-fn consecutive_runs(values: &[&str]) -> Option<Vec<IndexBounds>> {
-    let mut numbers = values
-        .iter()
-        .map(|value| value.parse::<i64>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    numbers.sort_unstable();
-    let mut runs: Vec<(i64, i64)> = Vec::new();
-    for number in numbers {
-        match runs.last_mut() {
-            Some((_, end)) if number <= end.saturating_add(1) => *end = number,
-            _ => runs.push((number, number)),
-        }
-    }
-    Some(
-        runs.into_iter()
-            .map(|(start, end)| (Some(start), true, Some(end), true))
-            .collect(),
-    )
 }
 
 // ─── Segment trait implementation ───────────────────────────────────────
@@ -1390,10 +1347,7 @@ impl ParquetSegment {
         let inverted = (!bloom_was_available)
             .then(|| self.inverted_for(request))
             .flatten();
-        let range = RangeSidecar {
-            segment: self,
-            answers_values: !bloom_was_available,
-        };
+        let range = RangeSidecar(self);
         let mut indexes: Vec<&dyn SegmentIndex> = Vec::with_capacity(3);
         indexes.extend(bloom.as_ref().map(|index| index as &dyn SegmentIndex));
         indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
@@ -1419,10 +1373,7 @@ impl ParquetSegment {
 
         let bloom = self.bloom_for(request);
         let inverted = self.inverted_for(request);
-        let range = RangeSidecar {
-            segment: self,
-            answers_values: true,
-        };
+        let range = RangeSidecar(self);
         let mut indexes: Vec<&dyn SegmentIndex> = Vec::with_capacity(3);
         indexes.extend(bloom.as_ref().map(|index| index as &dyn SegmentIndex));
         indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
