@@ -61,6 +61,7 @@ struct Server {
     bitmaps: BitmapRegistry,
     pk: PkIndexRegistry,
     ctx: datafusion::prelude::SessionContext,
+    providers: rust_olap::ingestion::live_table::LiveTableRegistry,
 }
 
 async fn start(data_dir: &Path) -> Server {
@@ -92,7 +93,7 @@ async fn start(data_dir: &Path) -> Server {
     .await
     .unwrap();
     assert!(failures.is_empty(), "{failures:?}");
-    let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
+    let (ctx, _inverted, providers) = common::create_test_session_with_bitmaps(
         &catalog,
         data_dir,
         None,
@@ -107,6 +108,7 @@ async fn start(data_dir: &Path) -> Server {
         bitmaps,
         pk,
         ctx,
+        providers,
     }
 }
 
@@ -390,4 +392,105 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     let restarted = start(&data_dir).await;
     assert_winners(&restarted.ctx, &with_mutable, 4).await;
     assert_only_expected_files(&data_dir);
+}
+
+/// An idle table keeps its snapshot and segment handles between statements, so
+/// each statement must still read one segment list with the validity that goes
+/// with it. Every load replaces every key, so any mix of the two shows as extra
+/// rows, missing rows or two versions at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_racing_a_load_on_an_idle_upsert_table_see_one_version_of_each_key() {
+    const KEYS: usize = 500;
+    const LOADS: usize = 20;
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    {
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let catalog = std::sync::RwLock::new(Catalog::new(&data_dir));
+        sink.create_table(
+            &catalog,
+            "accounts",
+            &schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(upsert()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let server = start(&data_dir).await;
+    let registries = LoadRegistries {
+        pk_index: Arc::clone(&server.pk),
+        bitmaps: Arc::clone(&server.bitmaps),
+        providers: Arc::clone(&server.providers),
+        memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
+        index_queue: rust_olap::indexer::IndexQueue::default(),
+    };
+    let source = tmp.path().join("accounts.csv");
+    let write_version = |version: usize| {
+        let mut csv = String::from("id,name\n");
+        for id in 0..KEYS {
+            csv.push_str(&format!("{id},v{version:03}\n"));
+        }
+        std::fs::write(&source, csv).unwrap();
+    };
+    let load = || async {
+        load_file(
+            &server.catalog,
+            &data_dir,
+            &source,
+            "accounts",
+            &server.sink,
+            &registries,
+        )
+        .await
+        .unwrap();
+    };
+    write_version(0);
+    load().await;
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let ctx = server.ctx.clone();
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                let mut statements = 0_usize;
+                let mut newest = String::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let (rows, _) = managed(
+                        &ctx,
+                        "SELECT COUNT(*), COUNT(DISTINCT id), MIN(name), MAX(name) FROM accounts",
+                    )
+                    .await;
+                    let fields: Vec<&str> = rows[0].split(',').collect();
+                    assert_eq!(
+                        fields[..2],
+                        [KEYS.to_string(), KEYS.to_string()],
+                        "{rows:?}"
+                    );
+                    assert_eq!(fields[2], fields[3], "two versions at once: {rows:?}");
+                    assert!(fields[2] >= newest.as_str(), "went back from {newest}");
+                    fields[2].clone_into(&mut newest);
+                    let (count, _) = managed(&ctx, "SELECT COUNT(*) FROM accounts").await;
+                    assert_eq!(count, [KEYS.to_string()]);
+                    let (point, _) = managed(&ctx, "SELECT id FROM accounts WHERE id = 7").await;
+                    assert_eq!(point, ["7"]);
+                    statements += 3;
+                }
+                statements
+            })
+        })
+        .collect();
+    for version in 1..=LOADS {
+        write_version(version);
+        load().await;
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    for reader in readers {
+        assert!(reader.await.unwrap() > 0, "a reader never ran");
+    }
+    let (rows, _) = managed(&server.ctx, "SELECT MIN(name) FROM accounts").await;
+    assert_eq!(rows, [format!("v{LOADS:03}")]);
 }
