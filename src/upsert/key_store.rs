@@ -23,6 +23,11 @@
 //! cap is deprecated and never read, so before a write the store flushes early
 //! when the live memtables' share is nearly used (`flush_if_near_limit`), and
 //! holds writers while flushing is behind (`wait_for_room`).
+//! The limit is not a hard cap. A write is checked before it is added, so an
+//! active memtable can pass half the share by one batch before it is rotated,
+//! and fjall keeps that flushed copy while the next active one fills the same
+//! way: one table being written can hold the limit plus two batches. Writers
+//! waiting for a slow flush add their own batches.
 //! Pinned filter and index blocks are charged on top of the limit: flushing
 //! cannot free them.
 
@@ -294,10 +299,13 @@ impl Accounting {
     /// only once total use is also at the full buffer size: fjall keeps the
     /// flushed copy until the next rotation of any upsert table (a rotation
     /// runs version maintenance on every keyspace, so idle tables' copies do
-    /// not add up), and the other half is its room. From
+    /// not add up), and the other half is its room. The check runs before the
+    /// write, so the copy and the active memtable can each be a batch larger
+    /// than half. From
     /// 7/8 of the share (`ShouldFlush`'s `mutable_limit_`) the largest is rotated
     /// whatever its size, as `RocksDB` and Cassandra have no floor, so many small
-    /// tables cannot hold the store over its share.
+    /// tables' active memtables cannot add up past 7/8 of the share and the
+    /// batch being written.
     fn flush_if_near_limit(&mut self, write_buffer: u64) -> Result<()> {
         let active = self.observe();
         let mut total: u64 = active.iter().sum();
@@ -486,7 +494,8 @@ impl UpsertKeyStore {
     /// `WriteBufferManager`'s `allow_stall`). fjall's workers drain those; if
     /// one fails or panics it poisons the database, which ends the wait with an
     /// error. The accounting lock is not held while waiting. Writers already
-    /// past this check add their own batches on top.
+    /// past this check add their own batches on top, as can the flushed copies
+    /// fjall keeps.
     fn wait_for_room(&self) -> Result<()> {
         let write_buffer = self.budget.write_buffer as u64;
         let mut stalled_since = None;
@@ -886,13 +895,34 @@ mod tests {
         store.commit(batch).unwrap();
     }
 
-    /// Memtables and cache are inside the limit, fjall's own counter agrees,
-    /// and the pool is charged exactly what is held. Pinned blocks are on top.
-    fn within(store: &UpsertKeyStore, pool: &Arc<dyn MemoryPool>, limit: u64) -> MemoryUse {
+    /// The memtable heap of one batch of `keys` writes, measured in an
+    /// otherwise empty store.
+    fn batch_heap(keys: u64) -> u64 {
+        let (_dir, _pool, store) = limited(64 * MIB);
+        let table = store.open_table().unwrap();
+        write(&store, &table, 0..keys);
+        store.charge().unwrap().memtables
+    }
+
+    /// Memtables and cache are inside the limit plus `over` bytes, fjall's own
+    /// counter agrees, and the pool is charged exactly what is held. Pinned
+    /// blocks are on top.
+    ///
+    /// `over` is two batches where one table is being written: the active
+    /// memtable and the flushed copy fjall keeps can each pass half the share
+    /// by a batch, as a write is checked before it is added. The tests that
+    /// spread writes over many tables pass nothing.
+    fn within(
+        store: &UpsertKeyStore,
+        pool: &Arc<dyn MemoryPool>,
+        limit: u64,
+        over: u64,
+    ) -> MemoryUse {
+        let bound = limit + over;
         let held = store.charge().unwrap();
         assert!(
-            held.memtables + held.cache <= limit,
-            "{held:?} over {limit}"
+            held.memtables + held.cache <= bound,
+            "{held:?} over {bound}"
         );
         assert!(store.write_buffer_size() <= limit, "{held:?}");
         assert_eq!(pool.reserved() as u64, held.charged());
@@ -917,18 +947,22 @@ mod tests {
     fn small_tables_cost_what_they_hold_beside_a_busy_one() {
         let limit = 64 * MIB;
         let (_dir, pool, store) = limited(limit);
+        let over = 2 * batch_heap(5_000);
         let busy = store.open_table().unwrap();
         let small: Vec<TableKeys> = (0..100).map(|_| store.open_table().unwrap()).collect();
-        assert!(within(&store, &pool, limit).charged() < MIB, "empty tables");
+        assert!(
+            within(&store, &pool, limit, over).charged() < MIB,
+            "empty tables"
+        );
         for table in &small {
             write(&store, table, 0..1_000);
         }
         // 100,000 keys of about 100 heap bytes each.
-        let small_cost = within(&store, &pool, limit).charged();
+        let small_cost = within(&store, &pool, limit, over).charged();
         assert!((8 * MIB..14 * MIB).contains(&small_cost), "{small_cost}");
         for chunk in 0..100 {
             write(&store, &busy, chunk * 5_000..(chunk + 1) * 5_000);
-            within(&store, &pool, limit);
+            within(&store, &pool, limit, over);
         }
         assert!(busy.keyspace().table_count() > 0, "the busy table flushed");
         assert!(
@@ -951,13 +985,13 @@ mod tests {
         for chunk in 0..60 {
             for table in &tables {
                 write(&store, table, chunk * 5_000..(chunk + 1) * 5_000);
-                within(&store, &pool, limit);
+                within(&store, &pool, limit, 0);
             }
         }
         for table in &tables {
             assert!(table.keyspace().table_count() > 0, "flushed early");
             assert_reads(table, 0..300_000);
-            within(&store, &pool, limit);
+            within(&store, &pool, limit, 0);
         }
     }
 
@@ -971,7 +1005,7 @@ mod tests {
         for chunk in 0..10 {
             for table in &tables {
                 write(&store, table, chunk * 1_000..(chunk + 1) * 1_000);
-                within(&store, &pool, limit);
+                within(&store, &pool, limit, 0);
             }
         }
         assert!(
@@ -1007,7 +1041,7 @@ mod tests {
                 memtables.insert(table.keyspace().tree.active_memtable().id());
             }
             assert!(memtables.len() > 2, "flushed more than once");
-            within(&store, &pool, limit);
+            within(&store, &pool, limit, 0);
         }
     }
 
