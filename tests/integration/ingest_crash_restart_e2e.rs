@@ -44,8 +44,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use futures::TryStreamExt;
 use rust_olap::bitmap_registry::BitmapRegistry;
 use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes};
-use rust_olap::ingestion::flush::{SealInput, seal_segment, streaming_segment_id};
+use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig};
+use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::ingestion::publish::SealedPublication;
@@ -332,11 +332,11 @@ impl Rig {
                 table_name: TABLE,
                 data_dir: &self.data_dir,
                 schema: schema(),
-                indexes: Default::default(),
+                indexes: SealIndexConfig::default(),
                 segment_id: streaming_segment_id(TABLE, partition, latest_offset),
                 watermark: &watermark,
                 native_uuid: None,
-                write_config: Default::default(),
+                write_config: SegmentWriteConfig::default(),
                 deletes,
                 memory_pool: unbounded_pool(),
                 key_columns: None,
@@ -1938,7 +1938,7 @@ mod key_store {
 struct Sequence(u64);
 
 impl Sequence {
-    fn below(&mut self, bound: u64) -> u64 {
+    const fn below(&mut self, bound: u64) -> u64 {
         // xorshift64
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -1952,7 +1952,7 @@ impl Sequence {
 struct Model {
     /// The newest committed row of each key.
     committed: std::collections::BTreeMap<i64, i64>,
-    /// The newest admitted row of each key: what FlareDB itself shows.
+    /// The newest admitted row of each key: what `FlareDB` itself shows.
     live: std::collections::BTreeMap<i64, i64>,
     /// Every row admitted so far; it names the offset and the value of the next.
     admitted: i64,
@@ -2015,7 +2015,7 @@ impl Model {
         );
     }
 
-    /// FlareDB's own answer.
+    /// `FlareDB`'s own answer.
     async fn check_live(&self, rig: &Rig) {
         let rows: Vec<(i64, i64)> = self.live.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(rig.rows().await, expected(&rows));

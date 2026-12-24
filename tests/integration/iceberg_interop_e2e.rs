@@ -99,7 +99,7 @@ use rust_olap::iceberg_schema::{
 use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
 };
-use rust_olap::ingestion::flush::{SealInput, seal_segment, streaming_segment_id};
+use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::ingestion::publish::SealedPublication;
@@ -1275,11 +1275,11 @@ impl UpsertWriter {
                 table_name: UPSERT_TABLE,
                 data_dir: &self.data_dir,
                 schema: Arc::clone(&self.schema),
-                indexes: Default::default(),
+                indexes: SealIndexConfig::default(),
                 segment_id: streaming_segment_id(UPSERT_TABLE, partition_id, latest_offset),
                 watermark: &watermark,
                 native_uuid: None,
-                write_config: Default::default(),
+                write_config: SegmentWriteConfig::default(),
                 deletes: &replaced.deletes,
                 memory_pool: common::unbounded_pool(),
                 key_columns: None,
@@ -1324,7 +1324,7 @@ impl UpsertWriter {
     }
 }
 
-/// Every row PyIceberg reads from the upsert table must be `expected`.
+/// Every row `PyIceberg` reads from the upsert table must be `expected`.
 async fn assert_pyiceberg_upsert_rows(
     python: &std::path::Path,
     stack: &IcebergRestStack,
