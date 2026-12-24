@@ -30,11 +30,11 @@ pub async fn handle_load(
         |loaded| {
             files = loaded.number;
             println!(
-                "[{}/{}] {}: {} rows",
+                "[{}/{}] {}: {}",
                 loaded.number,
                 loaded.total,
                 loaded.path.display(),
-                loaded.rows
+                rows_loaded_message(loaded.rows, loaded.repeated_keys_left_out)
             );
             for failure in loaded.index_failures {
                 println!("{}", unbuilt_index_message(loaded.path, failure));
@@ -44,6 +44,15 @@ pub async fn handle_load(
     .await?;
     println!("Loaded {row_count} rows in {files} file(s) into '{table_name}' from {path}");
     Ok(())
+}
+
+/// What `.load` says one file added.
+fn rows_loaded_message(rows: usize, repeated_keys_left_out: usize) -> String {
+    match repeated_keys_left_out {
+        0 => format!("{rows} rows"),
+        1 => format!("{rows} rows, 1 earlier row with a repeated key left out"),
+        n => format!("{rows} rows, {n} earlier rows with a repeated key left out"),
+    }
 }
 
 /// The line `.load` prints for an index it could not build.
@@ -131,6 +140,19 @@ mod tests {
         collect_star_tree_jobs(&info, &dir).len()
             + collect_inverted_index_jobs(&info, &dir).len()
             + crate::recovery::collect_range_index_jobs(&info, &dir).len()
+    }
+
+    #[test]
+    fn the_file_line_names_the_rows_left_out_only_when_there_are_some() {
+        assert_eq!(rows_loaded_message(3, 0), "3 rows");
+        assert_eq!(
+            rows_loaded_message(3, 1),
+            "3 rows, 1 earlier row with a repeated key left out"
+        );
+        assert_eq!(
+            rows_loaded_message(3, 2),
+            "3 rows, 2 earlier rows with a repeated key left out"
+        );
     }
 
     #[test]

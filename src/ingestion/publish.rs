@@ -77,6 +77,59 @@ pub struct ReplacedRows {
     _memory: Option<MemoryReservation>,
 }
 
+impl ReplacedRows {
+    /// Name the data file of every segment that loses the rows at `positions`,
+    /// and charge the pool.
+    ///
+    /// # Errors
+    /// The table is closed, or a segment of `positions` is not in it.
+    pub(crate) fn locate(
+        catalog: &RwLock<Catalog>,
+        table_name: &str,
+        positions: HashMap<String, RoaringBitmap>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Self> {
+        if positions.is_empty() {
+            return Ok(Self::default());
+        }
+        let deletes = {
+            let catalog = catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned before a seal: {error}"))?;
+            let table = catalog
+                .get_table(table_name)
+                .context("ingestion table closed before a seal")?;
+            let files: HashMap<&str, &str> = table
+                .segments()
+                .iter()
+                .map(|segment| (segment.id.as_str(), segment.parquet_location.as_str()))
+                .collect();
+            let deletes = positions
+                .into_iter()
+                .map(|(segment_id, positions)| {
+                    let data_file = files.get(segment_id.as_str()).with_context(|| {
+                        format!(
+                            "segment '{segment_id}' holds replaced rows but is not in the table"
+                        )
+                    })?;
+                    Ok(PositionDeletes {
+                        data_file: (*data_file).to_owned(),
+                        positions,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            drop(catalog);
+            deletes
+        };
+        let memory = MemoryConsumer::new("upsert-seal-deletes").register(pool);
+        memory.grow(delete_memory(&deletes));
+        Ok(Self {
+            deletes,
+            _memory: Some(memory),
+        })
+    }
+}
+
 /// What publishing one sealed segment works on.
 pub struct SealedPublication<'a> {
     pub provider: &'a MutableTableProvider,
@@ -156,54 +209,7 @@ impl SealedPublication<'_> {
                 }
             }
         }
-        self.locate(positions, pool)
-    }
-
-    /// Name the data file of every segment that loses rows, and charge the pool.
-    fn locate(
-        &self,
-        positions: HashMap<String, RoaringBitmap>,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> Result<ReplacedRows> {
-        if positions.is_empty() {
-            return Ok(ReplacedRows::default());
-        }
-        let deletes = {
-            let catalog = self
-                .catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned before a seal: {error}"))?;
-            let table = catalog
-                .get_table(self.table_name)
-                .context("ingestion table closed before a seal")?;
-            let files: HashMap<&str, &str> = table
-                .segments()
-                .iter()
-                .map(|segment| (segment.id.as_str(), segment.parquet_location.as_str()))
-                .collect();
-            let deletes = positions
-                .into_iter()
-                .map(|(segment_id, positions)| {
-                    let data_file = files.get(segment_id.as_str()).with_context(|| {
-                        format!(
-                            "segment '{segment_id}' holds replaced rows but is not in the table"
-                        )
-                    })?;
-                    Ok(PositionDeletes {
-                        data_file: (*data_file).to_owned(),
-                        positions,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            drop(catalog);
-            deletes
-        };
-        let memory = MemoryConsumer::new("upsert-seal-deletes").register(pool);
-        memory.grow(delete_memory(&deletes));
-        Ok(ReplacedRows {
-            deletes,
-            _memory: Some(memory),
-        })
+        ReplacedRows::locate(self.catalog, self.table_name, positions, pool)
     }
 
     /// Take the keys of the rows that stopped being valid since the capture out

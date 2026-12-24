@@ -291,6 +291,7 @@ pub async fn seal_test_segment(
             native_uuid: None,
             write_config,
             memory_pool: unbounded_pool(),
+            deletes: &[],
             key_columns: None,
         },
     )

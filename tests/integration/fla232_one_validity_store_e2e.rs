@@ -333,7 +333,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     )
     .await
     .unwrap();
-    assert_eq!(loaded, 4);
+    assert_eq!(loaded, 3, "one of key 5's two rows is stored");
     let winners = ["1,l1", "2,b2", "3,b3", "4,l4", "5,d5"];
     // No manual refresh: the load publishes through the provider.
     assert_winners(&live, &winners, 3).await;

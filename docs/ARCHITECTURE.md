@@ -471,10 +471,14 @@ primary-key columns, optional comparison column). It is merge-on-write:
   replaced while its own row is being committed remembers that row's position in the new file,
   and the next seal that holds the newer row deletes it. Nothing is stored for this outside the
   key index, and FlareDB's own reads still use the validity bitmaps.
-- Limits: `.load` does not write delete files, so a key loaded from a file and also present in
-  an earlier file appears twice to another engine (FlareDB itself shows one; FLA-271). Rows
-  replaced before delete files were written are not backfilled. After a failure, a re-read can
-  leave duplicates (at-least-once).
+- **`.load`** does the same in its own commit (`src/file_load.rs`). Of the file's rows that share
+  a key only the last is stored. Under the table's seal lock and before the commit, it looks up
+  the committed row of every loaded key (a sealed entry, or the one an unsaved entry remembers)
+  and commits those position deletes with its data file. A loaded row wins over a streamed row
+  admitted before the load publishes, and loses to one admitted after.
+- Limits: rows replaced before delete files were written are not backfilled. After a failure, a
+  re-read can leave duplicates (at-least-once). If publishing fails after a load's commit, the
+  rows are saved and appear after a restart; the error says not to load the file again.
 
 ## 10. Caches and memory
 

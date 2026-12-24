@@ -13,20 +13,24 @@
 //! left for the background indexer; the rows are loaded either way.
 
 use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{BooleanArray, RecordBatch};
+use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
+use roaring::RoaringBitmap;
 
 use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata, TableMetadata};
-use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentWriteConfig};
+use crate::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig};
 use crate::indexer::IndexQueue;
 use crate::ingestion::flush::{
-    IndexFailure, SealIndexConfig, SealInput, SealedSegment, seal_segment,
+    IndexFailure, SealIndexConfig, SealInput, SealedSegment, row_key_hashes, seal_segment,
 };
 use crate::ingestion::mutable_table_provider::MutableTableProvider;
+use crate::ingestion::publish::ReplacedRows;
 use crate::ingestion::transform::TransformConfig;
 use crate::load_source::align_to_table;
 use crate::segment::read_source_batches_as;
@@ -34,7 +38,7 @@ use crate::star_tree::StarTreeConfig;
 use crate::table_settings::TableSettings;
 use crate::upsert::PkIndexRegistry;
 use crate::upsert::key_store::StoredLocation;
-use crate::upsert::manager::SegmentRef;
+use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
 /// The in-memory state a load into an upsert table updates: the primary-key
 /// index and the validity registry, the same ones the streaming seal updates.
@@ -77,6 +81,8 @@ struct LoadTarget<'a> {
     table_name: &'a str,
     native_uuid: &'a str,
     provider: Option<&'a MutableTableProvider>,
+    /// The key index; `None` for an append-only table.
+    manager: Option<&'a Mutex<PartitionUpsertManager>>,
 }
 
 /// What `.load` reads from the table's configuration, owned so the catalog lock
@@ -122,8 +128,13 @@ fn read_index_config(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
 ///
 /// Loading into an upsert table behaves like a streaming seal: the loaded rows
 /// enter the primary-key index, a validity bitmap is registered for the segment
-/// and the rows they overwrite (in earlier segments, the mutable tier, or earlier
-/// in the same file) are invalidated.
+/// and the rows they overwrite (in earlier segments or the mutable tier) are
+/// invalidated. The committed ones among them are deleted in Iceberg by the
+/// load's own commit. Of rows of the file that share a key only the last is
+/// stored, and the number returned counts the rows stored.
+///
+/// A loaded row wins over a streamed row of its key admitted before the load
+/// publishes, and loses to one admitted after.
 ///
 /// The segment id is a ULID and its commit records no Kafka offsets.
 ///
@@ -158,6 +169,35 @@ pub async fn load_file_reporting(
     sink: &IcebergSink,
     registries: &LoadRegistries,
 ) -> Result<(usize, Vec<IndexFailure>)> {
+    load_one(catalog, data_dir, source_path, table_name, sink, registries)
+        .await
+        .map(|outcome| (outcome.rows, outcome.index_failures))
+}
+
+/// What loading one file did.
+struct FileOutcome {
+    rows: usize,
+    repeated_keys_left_out: usize,
+    index_failures: Vec<IndexFailure>,
+}
+
+/// Said of an error that happens once the rows are committed.
+fn rows_are_saved(source_path: &Path, table_name: &str) -> String {
+    format!(
+        "the rows of {} are saved in '{table_name}' and appear after a restart; \
+         do not load the file again",
+        source_path.display()
+    )
+}
+
+async fn load_one(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    source_path: &Path,
+    table_name: &str,
+    sink: &IcebergSink,
+    registries: &LoadRegistries,
+) -> Result<FileOutcome> {
     if !source_path.exists() {
         bail!("File not found: {}", source_path.display());
     }
@@ -195,9 +235,32 @@ pub async fn load_file_reporting(
     );
 
     let (previous, native_uuid) = target_table(catalog, table_name, &schema, sink).await?;
-    // Publication needs the key index; find out it is missing before the commit.
-    if previous.upsert_config().is_some() {
-        registries.pk_index.shared_manager(table_name)?;
+    // Everything publication needs that can be checked is checked before the
+    // commit, which cannot be taken back.
+    let manager = previous
+        .upsert_config()
+        .map(|_| registries.pk_index.shared_manager(table_name))
+        .transpose()?;
+    let target = LoadTarget {
+        catalog,
+        registries,
+        table_name,
+        native_uuid: &native_uuid,
+        provider: provider.as_deref(),
+        manager: manager.as_deref(),
+    };
+    let mut repeated_keys_left_out = 0;
+    let mut replaced = ReplacedRows::default();
+    if let (Some(upsert), Some(manager)) = (previous.upsert_config(), target.manager) {
+        (repeated_keys_left_out, replaced) = crate::blocking::in_place(|| {
+            prepare_upsert(
+                &target,
+                manager,
+                &upsert.primary_key_columns,
+                &schema,
+                &mut batches,
+            )
+        })?;
     }
 
     let sealed = seal_loaded(
@@ -219,6 +282,7 @@ pub async fn load_file_reporting(
                 no_dictionary_columns: config.no_dictionary_columns.as_deref(),
             },
             memory_pool: &registries.memory_pool,
+            deletes: &replaced.deletes,
             key_columns: previous
                 .upsert_config()
                 .map(|upsert| upsert.primary_key_columns.as_slice()),
@@ -234,6 +298,25 @@ pub async fn load_file_reporting(
             });
         }
     };
+    publish_and_queue(
+        &target,
+        data_dir,
+        source_path,
+        sealed,
+        repeated_keys_left_out,
+    )
+}
+
+/// Publish the committed segment and queue the indexes it does not have. The
+/// rows are saved by now, and an error says so.
+fn publish_and_queue(
+    target: &LoadTarget<'_>,
+    data_dir: &Path,
+    source_path: &Path,
+    sealed: SealedSegment,
+    repeated_keys_left_out: usize,
+) -> Result<FileOutcome> {
+    let table_name = target.table_name;
     let SealedSegment {
         metadata: segment,
         index_failures,
@@ -242,24 +325,125 @@ pub async fn load_file_reporting(
     let row_count = segment.row_count;
     let segment_id = segment.id.clone();
 
-    let target = LoadTarget {
-        catalog,
-        registries,
-        table_name,
-        native_uuid: &native_uuid,
-        provider: provider.as_deref(),
-    };
-    publish_loaded(&target, &previous, segment, key_hashes)?;
+    publish_loaded(target, segment, key_hashes)
+        .with_context(|| rows_are_saved(source_path, table_name))?;
     // Queued only now: a job exists only for a segment the catalog holds.
-    registries.index_queue.submit_unbuilt(
-        catalog,
-        data_dir,
-        table_name,
-        &segment_id,
-        &index_failures,
-    )?;
+    target
+        .registries
+        .index_queue
+        .submit_unbuilt(
+            target.catalog,
+            data_dir,
+            table_name,
+            &segment_id,
+            &index_failures,
+        )
+        .with_context(|| rows_are_saved(source_path, table_name))?;
 
-    Ok((row_count, index_failures))
+    Ok(FileOutcome {
+        rows: row_count,
+        repeated_keys_left_out,
+        index_failures,
+    })
+}
+
+/// Before an upsert table's commit: drop the rows of the file a later row
+/// replaces, and collect the committed rows the rest replace. Returns how many
+/// rows were dropped, and those committed rows.
+fn prepare_upsert(
+    target: &LoadTarget<'_>,
+    manager: &Mutex<PartitionUpsertManager>,
+    key_columns: &[String],
+    schema: &SchemaRef,
+    batches: &mut Vec<RecordBatch>,
+) -> Result<(usize, ReplacedRows)> {
+    let mut hashes = row_key_hashes(batches, schema, key_columns)?;
+    let left_out = keep_last_row_per_key(batches, &mut hashes)?;
+    let replaced = committed_rows_replaced(target, manager, &hashes)?;
+    Ok((left_out, replaced))
+}
+
+/// Drop every row whose key a later row of the file has, from `batches` and from
+/// `hashes` (one per row, in order). A batch without such a row is left as it
+/// is. Returns how many rows were dropped.
+fn keep_last_row_per_key(batches: &mut Vec<RecordBatch>, hashes: &mut Vec<u64>) -> Result<usize> {
+    let rows = u32::try_from(hashes.len()).context("the file has more than u32::MAX rows")?;
+    let mut seen = HashSet::with_capacity(hashes.len());
+    let mut earlier = RoaringBitmap::new();
+    for row in (0..rows).rev() {
+        if !seen.insert(hashes[row as usize]) {
+            earlier.insert(row);
+        }
+    }
+    drop(seen);
+    if earlier.is_empty() {
+        return Ok(0);
+    }
+    let mut start = 0_u32;
+    for batch in batches.iter_mut() {
+        let end = start + u32::try_from(batch.num_rows())?;
+        if earlier.range_cardinality(start..end) > 0 {
+            let keep: BooleanArray = (start..end)
+                .map(|row| Some(!earlier.contains(row)))
+                .collect();
+            *batch = filter_record_batch(batch, &keep).context("leave out repeated keys")?;
+        }
+        start = end;
+    }
+    batches.retain(|batch| batch.num_rows() > 0);
+    let mut row = 0_u32;
+    hashes.retain(|_| {
+        let kept = !earlier.contains(row);
+        row += 1;
+        kept
+    });
+    Ok(usize::try_from(earlier.len())?)
+}
+
+/// Keys looked up per hold of the key index lock, so admissions go on.
+const LOOKUP_CHUNK: usize = 1_000;
+
+/// The committed rows the loaded keys replace, as the load's commit deletes them.
+///
+/// The caller holds the table's seal lock, if the table is streamed into: only a
+/// seal or a load changes which committed row a key has, and an admission
+/// carries it forward, so the answer holds until the load publishes.
+fn committed_rows_replaced(
+    target: &LoadTarget<'_>,
+    manager: &Mutex<PartitionUpsertManager>,
+    hashes: &[u64],
+) -> Result<ReplacedRows> {
+    let mut positions: HashMap<String, RoaringBitmap> = HashMap::new();
+    for chunk in hashes.chunks(LOOKUP_CHUNK) {
+        let manager = manager
+            .lock()
+            .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
+        for &hash in chunk {
+            if let Some(row) = manager
+                .lookup_stored(hash)?
+                .and_then(StoredLocation::committed_row)
+            {
+                positions
+                    .entry(row.segment_id)
+                    .or_default()
+                    .insert(row.doc_id);
+            }
+        }
+    }
+    for segment_id in positions.keys() {
+        crate::bitmap_registry::get_bitmap(
+            &target.registries.bitmaps,
+            target.table_name,
+            segment_id,
+        )
+        .with_context(|| format!("segment '{segment_id}' has no validity bitmap"))?;
+    }
+    ReplacedRows::locate(
+        target.catalog,
+        target.table_name,
+        positions,
+        &target.registries.memory_pool,
+    )
 }
 
 /// The table a load seals into, and its Iceberg generation.
@@ -408,6 +592,9 @@ pub struct LoadedFile<'a> {
     pub path: &'a Path,
     /// The rows it added.
     pub rows: usize,
+    /// The rows of an upsert table's file not stored because a later row of the
+    /// file has their key.
+    pub repeated_keys_left_out: usize,
     /// The indexes its segment does not have, and why.
     pub index_failures: &'a [IndexFailure],
 }
@@ -439,11 +626,14 @@ pub async fn load_files(
     let total = files.len();
     let mut rows_total = 0_usize;
     for (index, file) in files.iter().enumerate() {
-        let loaded =
-            load_file_reporting(catalog, data_dir, file, table_name, sink, registries).await;
+        let loaded = load_one(catalog, data_dir, file, table_name, sink, registries).await;
         // A file the user named keeps `load_file`'s own error; a directory's or a
         // glob's error names the file, even when it matched only one.
-        let (rows, index_failures) = if named_file {
+        let FileOutcome {
+            rows,
+            repeated_keys_left_out,
+            index_failures,
+        } = if named_file {
             loaded?
         } else {
             loaded.with_context(|| {
@@ -459,6 +649,7 @@ pub async fn load_files(
             total,
             path: file,
             rows,
+            repeated_keys_left_out,
             index_failures: &index_failures,
         });
     }
@@ -470,12 +661,11 @@ pub async fn load_files(
 /// committed rows, from the seal: nothing is read back after the commit.
 fn publish_loaded(
     target: &LoadTarget<'_>,
-    previous: &crate::catalog::TableMetadata,
     segment: SegmentMetadata,
     key_hashes: Option<Vec<u64>>,
 ) -> Result<()> {
     let table_name = target.table_name;
-    if previous.upsert_config().is_some() {
+    if let Some(manager) = target.manager {
         let key_hashes = key_hashes.context("the seal of an upsert table returned no keys")?;
         anyhow::ensure!(
             key_hashes.len() == segment.row_count,
@@ -483,7 +673,7 @@ fn publish_loaded(
             key_hashes.len(),
             segment.row_count
         );
-        crate::blocking::in_place(|| publish_loaded_upsert(target, segment, &key_hashes))?;
+        crate::blocking::in_place(|| publish_loaded_upsert(target, manager, segment, &key_hashes))?;
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
@@ -505,23 +695,6 @@ fn publish_loaded(
     Ok(())
 }
 
-/// The last row of each key in the loaded file (earlier ones are invalid at
-/// birth) and the segment's initial validity.
-fn loaded_winners(
-    key_hashes: &[u64],
-) -> Result<(std::collections::HashMap<u64, u32>, roaring::RoaringBitmap)> {
-    let mut winners: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-    let mut initial = roaring::RoaringBitmap::new();
-    for (row, &hash) in key_hashes.iter().enumerate() {
-        let doc_id = u32::try_from(row).context("loaded segment row count exceeds u32::MAX")?;
-        initial.insert(doc_id);
-        if let Some(earlier) = winners.insert(hash, doc_id) {
-            initial.remove(earlier);
-        }
-    }
-    Ok((winners, initial))
-}
-
 /// Publish a loaded segment of an upsert table: membership, its initial validity
 /// bitmap and the invalidation of every sealed row a loaded row overwrites are one
 /// catalog+registry critical section, then the primary-key index entries move.
@@ -529,6 +702,7 @@ fn loaded_winners(
 /// concurrent upsert cannot interleave.
 fn publish_loaded_upsert(
     target: &LoadTarget<'_>,
+    manager: &Mutex<PartitionUpsertManager>,
     segment: SegmentMetadata,
     key_hashes: &[u64],
 ) -> Result<()> {
@@ -538,25 +712,28 @@ fn publish_loaded_upsert(
         table_name,
         native_uuid,
         provider,
+        manager: _,
     } = *target;
     // The flush's order: the table's writer lock, then the key index manager.
     let change = || -> Result<()> {
-        let manager = registries.pk_index.shared_manager(table_name)?;
         let mut manager = manager
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
         let segment_id = segment.id.clone();
-        let (winners, initial) = loaded_winners(key_hashes)?;
+        // Every loaded row has its own key, so every row is valid.
+        let rows =
+            u32::try_from(key_hashes.len()).context("loaded segment row count exceeds u32::MAX")?;
+        let mut initial = RoaringBitmap::new();
+        initial.insert_range(0..rows);
         // Collect every prior immutable row the loaded rows supersede before
         // anything is published. They are applied in the same catalog+registry
         // critical section as the new segment, so a reader can never observe the
         // new row without the invalidations that hide the old one; the registry
         // validates every touched segment there before membership changes.
-        let mut invalidations: std::collections::HashMap<String, roaring::RoaringBitmap> =
-            std::collections::HashMap::new();
-        let mut priors: std::collections::HashMap<u64, Option<StoredLocation>> =
-            std::collections::HashMap::with_capacity(winners.len());
-        for hash in winners.keys() {
+        let mut invalidations: HashMap<String, RoaringBitmap> = HashMap::new();
+        let mut priors: HashMap<u64, Option<StoredLocation>> =
+            HashMap::with_capacity(key_hashes.len());
+        for hash in key_hashes {
             let prior = manager.lookup_stored(*hash)?;
             if let Some(StoredLocation::Immutable { segment_id, doc_id }) = &prior {
                 invalidations
@@ -569,11 +746,11 @@ fn publish_loaded_upsert(
         // Everything that can fail happens before the publication: the hot rows
         // the loaded keys supersede are resolved and invalidated, then the key
         // index moves; the publication is last, and a failed one puts both back.
-        let mut writes = Vec::with_capacity(winners.len());
-        let mut undo = Vec::with_capacity(winners.len());
+        let mut writes = Vec::with_capacity(key_hashes.len());
+        let mut undo = Vec::with_capacity(key_hashes.len());
         let mut hot: Vec<crate::upsert::manager::HotRows> = Vec::new();
         let mut added = 0_u64;
-        for (hash, doc_id) in winners {
+        for (doc_id, &hash) in (0..rows).zip(key_hashes) {
             let prior = priors.remove(&hash).flatten();
             match &prior {
                 None => added += 1,
@@ -650,6 +827,8 @@ pub struct LoadedSegment<'a> {
     pub write_config: SegmentWriteConfig<'a>,
     /// The shared pool the star-tree build is counted in.
     pub memory_pool: &'a Arc<dyn MemoryPool>,
+    /// As [`SealInput::deletes`].
+    pub deletes: &'a [PositionDeletes],
     /// As [`SealInput::key_columns`]; a loaded segment's id is never replayed.
     pub key_columns: Option<&'a [String]>,
 }
@@ -673,6 +852,7 @@ pub async fn seal_loaded(
         native_uuid,
         write_config,
         memory_pool,
+        deletes,
         key_columns,
     } = segment;
     seal_segment(
@@ -687,7 +867,7 @@ pub async fn seal_loaded(
             watermark: &OffsetWatermark::new(table_name, Vec::new()),
             native_uuid,
             write_config,
-            deletes: &[],
+            deletes,
             memory_pool,
             key_columns,
         },
