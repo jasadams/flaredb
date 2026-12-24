@@ -509,6 +509,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
   bytes wanted, the pool size and `--memory-limit`. The reservation comes from the query
   runtime's pool, so it applies with `--column-cache-size 0` too. Decoded batches handed downstream are the
   consumer's to account, as any other Arrow batch in a DataFusion plan.
+- **Temporary query files** (`src/query_tmp.rs`): a sort, join or aggregate that does not fit
+  the pool spills to `<data-dir>/.query-tmp/`, not the system temporary folder, so the data
+  directory's disk must have room for large queries. Startup removes what a killed server left
+  there, after taking the data directory's lock. The folder must be a real directory: a
+  symbolic link stops the start.
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata

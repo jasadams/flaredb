@@ -274,8 +274,11 @@ async fn main() -> Result<()> {
             .set_index_store(std::sync::Arc::clone(s3_config), &prefix)
             .context("failed to configure Iceberg star-tree index store")?;
     }
+    // Spilled query files stay inside the data directory, whose lock the upsert
+    // key store above holds: what a killed server left there is removed now.
     let runtime_env = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
+        .with_disk_manager_builder(rust_olap::query_tmp::prepare(&data_dir)?)
         .build_arc()
         .context("failed to build DataFusion RuntimeEnv")?;
     let ctx = rust_olap::session::build_server_session(rust_olap::session::ServerSessionParts {

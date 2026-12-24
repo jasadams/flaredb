@@ -536,6 +536,53 @@ fn tables(data_dir: &Path) -> PathBuf {
 /// A local table directory with no table in Iceberg is left over from a DROP
 /// that crashed between the Iceberg drop and the local delete; startup removes it
 /// and keeps the local state of catalog tables.
+/// A killed server's temporary query files are removed at the next start. A
+/// second server on the same data directory, reached through a link, is refused
+/// before it removes anything.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_removes_temporary_query_files_a_killed_server_left() {
+    let warehouse = Warehouse::new().await;
+    warehouse.create_table("t").await;
+    let (tmp, dir) = warehouse.close();
+    let query_tmp = dir.join(rust_olap::query_tmp::QUERY_TMP_DIR);
+    let folders = || -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&query_tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        found.sort();
+        found
+    };
+
+    let mut server = Server::start(&dir, &[]).await;
+    let killed = folders();
+    assert_eq!(killed.len(), 1, "DataFusion's working folder: {killed:?}");
+    std::fs::write(killed[0].join("spill"), b"left behind").unwrap();
+    std::fs::write(query_tmp.join("notes.txt"), b"the user's").unwrap();
+    server.kill();
+    assert!(killed[0].join("spill").is_file());
+
+    let server = Server::start(&dir, &[]).await;
+    let running = folders();
+    assert!(!killed[0].exists(), "the killed server's folder is removed");
+    assert_eq!(running.len(), 1);
+    assert!(query_tmp.join("notes.txt").is_file());
+
+    let link = tmp.path().join("linked-data");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let (status, log) = Server::exits(&link, &[]);
+    assert!(!status.success(), "{log}");
+    assert!(log.contains("another FlareDB process"), "{log}");
+    assert_eq!(
+        folders(),
+        running,
+        "the running server's folder is untouched"
+    );
+    server.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_deletes_local_table_directories_iceberg_does_not_hold() {
     let warehouse = Warehouse::new().await;

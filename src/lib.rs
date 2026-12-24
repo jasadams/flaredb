@@ -38,6 +38,7 @@ pub(crate) mod parquet_object_reader;
 pub mod parquet_segment;
 pub mod query_exec;
 pub mod query_path;
+pub mod query_tmp;
 pub mod range_bitmap;
 pub mod scan_bloom_policy;
 pub mod schema_provider;
