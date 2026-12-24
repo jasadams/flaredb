@@ -870,14 +870,16 @@ async fn a_held_partition_whose_seal_fails_stops_the_table() {
         .unwrap();
 
     drop(seal);
+    // The health status is written after the flush's own failure flag.
     wait_until("the failed seal to stop the table", || {
-        held.stats(0).flush_failed()
+        held.health("held_fail", 0)
+            .is_some_and(|(status, _)| status == "persistence_failed")
     })
     .await;
-    let (status, error) = held
+    assert!(held.stats(0).flush_failed());
+    let (_, error) = held
         .health("held_fail", 0)
         .expect("the table reports health");
-    assert_eq!(status, "persistence_failed");
     assert!(error.is_some_and(|error| !error.is_empty()));
     assert_eq!(warehouse.committed("held_fail", 0).await, None);
     let before = held.stats(0).rows_ingested();
