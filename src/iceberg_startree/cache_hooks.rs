@@ -156,8 +156,7 @@ impl WorkerIcebergReadHooks {
         .build();
 
         let plan = DataSourceExec::from_data_source(config);
-        let context = crate::query_exec::local_scan_context(Some(&execution), Some(&self.decoded))
-            .map_err(iceberg_error)?;
+        let context = crate::query_exec::local_scan_context(&execution, Some(&self.decoded));
         let stream = datafusion::physical_plan::execute_stream(plan, context.task_ctx())
             .map_err(iceberg_error)?;
         Ok(Box::pin(stream.map_err(iceberg_error)))

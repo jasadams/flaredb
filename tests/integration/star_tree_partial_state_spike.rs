@@ -6,8 +6,7 @@
 //! FLA-199 spike: can star-tree results feed `DataFusion`'s final aggregate as
 //! partial state?
 //!
-//! Phase 4 of the back-to-basics design replaces `reaggregate` with
-//! `AggregateExec(Final)` merging star-tree output with raw-scan output. That
+//! `AggregateExec(Final)` merges star-tree output with raw-scan output. That
 //! works only if, for every star-tree function, the queried result is *exactly*
 //! the partial state `DataFusion`'s own accumulator produces.
 //!

@@ -53,7 +53,7 @@ session has:
 - the optional runtime environment (the shared memory pool, section 10);
 - `StarTreeOptimizer` as an extra logical optimizer rule (section 5);
 - `StarTreeQueryPlanner`, which runs DataFusion's default physical planner with
-  `SegmentQueryPlanner` registered as an extension planner;
+  `StarTreePlanner` registered as an extension planner;
 - the `distinctcounthll` UDAF (`src/udaf.rs`, backed by `src/hll.rs`);
 - the S3 object store, when configured.
 

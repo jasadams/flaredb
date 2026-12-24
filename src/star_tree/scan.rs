@@ -41,7 +41,7 @@ use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
 use crate::query_exec::{QueryStats, QueryStatsSlot};
 use crate::segment_query::AggregationRequest;
-use crate::table_provider::FlareTable;
+use crate::table_provider::{FlareTable, filter_pushdown};
 use crate::table_snapshot::TableSnapshot;
 
 /// One index whose documents answer part of the query.
@@ -734,16 +734,7 @@ impl datafusion::catalog::TableProvider for PendingScan {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        Ok(filters
-            .iter()
-            .map(|filter| {
-                if filter.is_volatile() {
-                    TableProviderFilterPushDown::Unsupported
-                } else {
-                    TableProviderFilterPushDown::Inexact
-                }
-            })
-            .collect())
+        Ok(filter_pushdown(filters))
     }
 
     async fn scan(

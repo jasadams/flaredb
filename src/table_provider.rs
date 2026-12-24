@@ -250,6 +250,23 @@ impl FlareTable {
     }
 }
 
+/// How a table's scan takes `filters`, and so how a plan made before the scan
+/// must treat them. Pruning skips whole segments and partitions, and only
+/// sealed files filter rows, so `DataFusion` keeps the exact filter above the
+/// scan. A volatile predicate is evaluated only there.
+pub(crate) fn filter_pushdown(filters: &[&Expr]) -> Vec<TableProviderFilterPushDown> {
+    filters
+        .iter()
+        .map(|filter| {
+            if filter.is_volatile() {
+                TableProviderFilterPushDown::Unsupported
+            } else {
+                TableProviderFilterPushDown::Inexact
+            }
+        })
+        .collect()
+}
+
 #[async_trait]
 impl TableProvider for FlareTable {
     fn schema(&self) -> SchemaRef {
@@ -264,19 +281,7 @@ impl TableProvider for FlareTable {
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        // Pruning skips whole segments and partitions, and only sealed files
-        // filter rows, so DataFusion keeps the exact filter above the scan. A
-        // volatile predicate is evaluated only there.
-        Ok(filters
-            .iter()
-            .map(|filter| {
-                if filter.is_volatile() {
-                    TableProviderFilterPushDown::Unsupported
-                } else {
-                    TableProviderFilterPushDown::Inexact
-                }
-            })
-            .collect())
+        Ok(filter_pushdown(filters))
     }
 
     async fn scan(

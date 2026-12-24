@@ -87,8 +87,8 @@ query with DataFusion's resources-exhausted error naming the bytes wanted, the
 pool size and `--memory-limit`. A decoder refusal fails the query; it never
 falls back to streaming the file uncached.
 
-The writer engine installs the memory policy. Legacy local
-aggregation contexts inherit the worker runtime or the shared pool; they do not
+The writer engine installs the memory policy. Temporary local
+scan contexts inherit the worker runtime or the shared pool; they do not
 create an independent query-memory budget.
 
 Storage owns immutable data identity, buffer accounting and the admission and eviction policy above. The

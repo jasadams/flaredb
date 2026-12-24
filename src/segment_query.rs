@@ -1,4 +1,3 @@
-use crate::index_filter::IndexFilter;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
@@ -252,8 +251,6 @@ pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
 
 /// What can be asked of one segment's indexes and metadata.
 pub trait Segment: Send + Sync {
-    /// Whether this segment can fully answer the request from its star-tree.
-    fn can_use_index(&self, request: &AggregationRequest) -> bool;
     /// Return the segment's total live row count from metadata, if available.
     ///
     /// Used by the metadata-only `COUNT(*)` path to avoid star-tree or scan
@@ -287,26 +284,9 @@ pub trait Segment: Send + Sync {
         None
     }
 
-    /// Build a composable [`IndexFilter`] for the given request, if possible.
-    ///
-    /// Returns `Some(filter)` when the segment's indexes can produce a bitmap
-    /// of matching row IDs for the request's predicates. The caller can then
-    /// use `filter.count()` for `COUNT(*)` or `filter.bitmap()` for row
-    /// filtering — without scanning Parquet data.
-    ///
-    /// The default returns `None`, meaning the segment has no index-based
-    /// filter and the caller should fall through to the normal query path.
-    fn build_filter(&self, _request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
-        None
-    }
-
     /// Returns `true` when the segment's cheap indexes (stats, bloom,
     /// inverted) prove zero rows can match — WITHOUT intersecting the
     /// validity bitmap, which is O(dead-row-volume) on upsert tables.
-    ///
-    /// Used for the prune decision only; the full
-    /// `build_filter()` (including validity bitmap) is still used for
-    /// query execution.
     fn can_prune(&self, _request: &AggregationRequest) -> bool {
         false
     }

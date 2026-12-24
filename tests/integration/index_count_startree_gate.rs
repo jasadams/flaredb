@@ -12,7 +12,7 @@
 //! hole: a *bare* filtered `COUNT(*)` (no GROUP BY).
 //!
 //! In the old aggregate operator, the `is_filtered_count_star` INDEX_COUNT
-//! fast-path runs `seg.build_filter()` + `.count()` for every segment BEFORE the
+//! fast-path runs `seg.count_filter()` + `.count()` for every segment BEFORE the
 //! star-tree fan-out. `build_filter` loads the multi-MB inverted index for any
 //! equality predicate whose column is inverted-indexed. When that column is also
 //! a star-tree split dimension (and `COUNT(*)` is a configured star-tree metric),
@@ -286,7 +286,7 @@ fn build_session(
 ///
 /// HOW THIS FAILS WITHOUT THE FIX: pre-fix, the aggregate operator took
 /// the `is_filtered_count_star` INDEX_COUNT fast-path first, calling
-/// `build_filter()` on every segment, which deserializes each segment's inverted
+/// `count_filter()` on every segment, which deserializes each segment's inverted
 /// index from disk. So `path == "INDEX_COUNT"` and `inverted.miss_count() == 2`.
 /// The fix gates that fast-path on star-tree serviceability, so the query falls
 /// through to the star-tree fan-out. With both segments star-tree-servable the

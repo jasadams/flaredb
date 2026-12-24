@@ -550,7 +550,7 @@ struct SegmentBuffer {
     /// Per-column min/max over every appended row, keyed by column name.
     /// Timestamp values are normalized to epoch milliseconds (matching how
     /// the optimizer normalizes predicate literals). Used by
-    /// [`MutableSegment::build_filter`] for stats pruning — the in-memory
+    /// [`Segment::can_prune`] for stats pruning — the in-memory
     /// equivalent of Parquet footer statistics. Cleared on [`Self::reset`].
     stats: MutableStats,
 }
@@ -1777,8 +1777,8 @@ impl MutableSegment {
     /// Run `store` against the cache entry for `gen_before`, creating or
     /// replacing the entry as needed.
     ///
-    /// - Same generation: merge into the existing entry (full-schema and
-    ///   aggregation-shaped variants coexist under one generation key).
+    /// - Same generation: merge into the existing entry (the variants
+    ///   coexist under one generation key).
     /// - Existing entry older than `gen_before`: replace it wholesale.
     /// - Existing entry newer than `gen_before`: leave it — our build raced
     ///   a mutation and is already stale; storing it would discard fresher
@@ -2026,11 +2026,6 @@ impl MutableSegment {
 
 #[async_trait::async_trait]
 impl Segment for MutableSegment {
-    fn can_use_index(&self, _request: &AggregationRequest) -> bool {
-        // Mutable segments have no star-tree index.
-        false
-    }
-
     fn row_count(&self) -> Option<usize> {
         if let Some(ref bitmap_lock) = self.valid_doc_ids {
             let bitmap = bitmap_lock.read().ok()?;
@@ -2246,47 +2241,6 @@ mod tests {
             ],
         )
         .expect("failed to create test city RecordBatch")
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_always_returns_false() {
-        let schema = segment_test_schema();
-        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
-
-        seg.append(make_city_batch(&schema, &["NYC"], &["US"], &[8_000_000]), 1)
-            .expect("append should succeed");
-
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        };
-
-        assert!(
-            !seg.can_use_index(&request),
-            "mutable segments should never report index availability"
-        );
-
-        // Also test with empty request.
-        let empty_request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        };
-
-        assert!(
-            !seg.can_use_index(&empty_request),
-            "mutable segments should never report index availability, even for empty requests"
-        );
     }
 
     // ─── Upsert bitmap tests ──────────────────────────────────────────
@@ -3153,14 +3107,12 @@ mod tests {
         );
     }
 
-    // ─── build_filter() tests ───────────────────────────────────────────
-
     // ─── stats pruning tests (FLA-91) ────────────────────────────────────
     //
     // A mutable segment must be prunable by the planner exactly like a
     // Parquet segment: range/equality predicates that provably exclude every
-    // buffered row (or an empty post-flush buffer) must yield an empty
-    // filter so the planner drops the segment and the PRUNED fast
+    // buffered row (or an empty post-flush buffer) must be pruned, so the
+    // planner drops the segment and the PRUNED fast
     // path stays reachable for live tables.
 
     fn timeseries_schema() -> SchemaRef {
@@ -3671,7 +3623,7 @@ mod tests {
         assert_eq!(rows3, 0);
     }
 
-    // ─── Aggregation snapshot cache tests (FLA-103, fan-out path) ─────────
+    // ─── Pruning an empty segment ───────────────────────────────────────
 
     #[test]
     fn empty_mutable_segment_is_pruned() {

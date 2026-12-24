@@ -39,8 +39,8 @@ pub(crate) fn max_concurrent_segment_scans() -> usize {
 pub struct QueryStats {
     /// Wall-clock time for segment execution in milliseconds.
     pub elapsed_ms: u64,
-    /// Query execution path: `"STAR_TREE"`, `"FULL_SCAN"`, `"PARTIAL"`, or
-    /// `"DATAFUSION"` (pure `DataFusion`, no segment query exec).
+    /// Query execution path: `"STAR_TREE"`, `"INDEX_COUNT"`, `"PARTIAL"`,
+    /// `"FULL_SCAN"`, `"PRUNED"`, or `"DATAFUSION"` (no index took part).
     pub path: String,
     /// Total number of segments queried.
     pub segments_total: usize,
@@ -107,34 +107,20 @@ pub struct ScanExecutionContext {
 /// Worker-local execution configuration shared by native and adapted scans.
 /// Storage caches supply their memory pool; they never plan or run operators.
 pub(crate) fn local_scan_context(
-    execution: Option<&ScanExecutionContext>,
+    execution: &ScanExecutionContext,
     cache: Option<&Arc<DecodedColumnCache>>,
-) -> anyhow::Result<datafusion::prelude::SessionContext> {
-    let mut config = execution.map_or_else(crate::default_session_config, |execution| {
-        execution.config.clone()
-    })
-    // This is a fresh worker-local context for one temporary scan provider. It
-    // needs a private schema while keeping the invoking runtime, memory pool and
-    // configured default namespace.
-    .with_create_default_catalog_and_schema(true);
+) -> datafusion::prelude::SessionContext {
+    let mut config = execution
+        .config
+        .clone()
+        // This is a fresh worker-local context for one temporary scan provider.
+        // It needs a private schema while keeping the invoking runtime, memory
+        // pool and configured default namespace.
+        .with_create_default_catalog_and_schema(true);
     if let Some(cache) = cache {
         config = config.with_extension(Arc::clone(cache));
     }
-    let runtime = match execution {
-        Some(execution) => Some(Arc::clone(&execution.runtime)),
-        None => match cache.and_then(|cache| cache.memory_pool()) {
-            Some(pool) => Some(
-                datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-                    .with_memory_pool(pool)
-                    .build_arc()?,
-            ),
-            None => None,
-        },
-    };
-    Ok(runtime.map_or_else(
-        || datafusion::prelude::SessionContext::new_with_config(config.clone()),
-        |runtime| datafusion::prelude::SessionContext::new_with_config_rt(config.clone(), runtime),
-    ))
+    datafusion::prelude::SessionContext::new_with_config_rt(config, Arc::clone(&execution.runtime))
 }
 
 #[cfg(test)]
@@ -159,7 +145,7 @@ mod tests {
                 .with_create_default_catalog_and_schema(false),
             runtime: original.runtime_env(),
         };
-        let local = local_scan_context(Some(&execution), None).unwrap();
+        let local = local_scan_context(&execution, None);
         assert!(Arc::ptr_eq(&local.runtime_env(), &execution.runtime));
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",

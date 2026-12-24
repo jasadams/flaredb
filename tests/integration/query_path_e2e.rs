@@ -1182,7 +1182,7 @@ async fn inverted_count_star_absent_value_returns_zero() {
 
     // 'beta' is alphabetically between 'acme' and 'initech', so column
     // statistics will NOT prune the segment. However, bloom filters inside
-    // build_filter() prove 'beta' is absent, pruning the segment at plan
+    // count_filter() prove 'beta' is absent, pruning the segment at plan
     // construction time. The InvertedCount path still applies (vacuously)
     // with 0 segments, giving COUNT(*) = 0.
     let sql = "SELECT COUNT(*) FROM inv WHERE tenant_id = 'beta'";
@@ -1200,7 +1200,7 @@ async fn inverted_count_star_absent_value_returns_zero() {
         "COUNT(*) WHERE tenant_id='beta' should be 0 (no matching rows), got {count}"
     );
 
-    // Bloom filters inside build_filter() prune all segments at plan
+    // Bloom filters inside count_filter() prune all segments at plan
     // construction time, so the query never reaches an index operator.
     // We verify correct results (count=0) above — the path assertion is
     // omitted because 0-segment InvertedCount is vacuously true and
@@ -1241,12 +1241,12 @@ async fn inverted_count_star_multi_segment() {
 /// the matching plan-time classification.
 ///
 /// HOW THIS FAILS WITHOUT THE FIX: pre-fix, `is_inverted_count()` ignored
-/// star-tree serviceability and called `build_filter()` for every segment of
+/// star-tree serviceability and called `count_filter()` for every segment of
 /// this shape — both deserialising the inverted index at plan time AND reporting
 /// `QueryPath::InvertedCount`, diverging from the runtime path that the staged
 /// `execute()` gate now sends to the star-tree. The fix adds the same
 /// `!star_tree_servable()` gate FIRST, so the classification matches the runtime
-/// path and the expensive `build_filter()` is short-circuited.
+/// path and the expensive `count_filter()` is short-circuited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startree_servable_filtered_count_not_inverted_count_path() {
     let h = build_clickstream_star_servable_inverted_harness().await;

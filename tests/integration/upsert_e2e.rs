@@ -785,9 +785,8 @@ async fn bitmap_registry_invalidation_across_segments() {
     );
 
     // ── Step 12: Query COUNT(*) through full DataFusion pipeline ─────
-    // The COUNT(*) query goes through StarTreeOptimizer -> SegmentQueryNode
-    // -> StarTreePlanner -> build_cached_segments, which reads bitmaps
-    // from the in-memory registry via bitmap_from_registry_or_disk.
+    // `DataFusion` answers it from the row counts of the table's scan, which
+    // are of the live rows.
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));

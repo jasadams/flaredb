@@ -578,10 +578,6 @@ pub(crate) enum SegmentAnswer {
 // ─── Segment trait ──────────────────────────────────────────────────────
 
 impl Segment for ParquetSegment {
-    fn can_use_index(&self, request: &AggregationRequest) -> bool {
-        self.star_tree_request(request).is_some()
-    }
-
     fn row_count(&self) -> Option<usize> {
         // Upsert segment: count live (valid) rows from its bitmap;
         // append-only segment: the catalog row count.
@@ -599,10 +595,6 @@ impl Segment for ParquetSegment {
 
     fn parquet_size_bytes(&self) -> Option<u64> {
         Some(self.parquet_size_bytes_cached)
-    }
-
-    fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
-        self.count_filter(request)
     }
 
     fn can_prune(&self, request: &AggregationRequest) -> bool {
@@ -987,8 +979,7 @@ impl ParquetSegment {
     /// range predicates removed when THAT qualifies. Returns `None` when the
     /// segment must answer the original request another way (scan).
     ///
-    /// Both [`Segment::can_use_index`] and [`Segment::query`] route through
-    /// this method, so plan-time classification and execution always agree.
+    /// [`Self::answer`] routes through this method.
     ///
     /// Gate ordering (the FLA-96 bug class): segments with invalidated rows
     /// must never reach the star-tree — pre-aggregated values include dead
@@ -1138,7 +1129,10 @@ impl ParquetSegment {
     /// The rows matching the whole WHERE clause, for a count that reads no
     /// data. `None`, so the segment is scanned, unless every predicate is
     /// answered exactly.
-    fn count_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+    /// The rows matching `request`, when the indexes and metadata can list
+    /// them exactly.
+    #[must_use]
+    pub fn count_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
         if self.footer_proves_no_match(request) {
             return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
         }
@@ -1347,10 +1341,10 @@ mod tests {
         (tmp, segment_dir, schema, config, seg_meta)
     }
 
-    // ─── can_use_index tests ────────────────────────────────────────────
+    // ─── star-tree serviceability tests ────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_true_when_index_exists_and_covers_request() {
+    async fn star_tree_request_returns_true_when_index_exists_and_covers_request() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1374,13 +1368,13 @@ mod tests {
         };
 
         assert!(
-            segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_some(),
             "should return true when index exists and covers the request"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_without_config() {
+    async fn star_tree_request_returns_false_without_config() {
         let (_tmp, segment_dir, schema, _config, meta) = setup_segment(true).await;
         // Create segment without star-tree config.
         let segment = crate::test_utils::sealed_parquet_segment_with(
@@ -1405,13 +1399,13 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "should return false when no star-tree config"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_without_index_file() {
+    async fn star_tree_request_returns_false_without_index_file() {
         let (_tmp, segment_dir, schema, _config, meta) = setup_segment(false).await;
         // Has config but no actual index file.
         let config = Some(test_star_tree_config());
@@ -1437,13 +1431,13 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "should return false when index file does not exist"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_for_uncovered_agg() {
+    async fn star_tree_request_returns_false_for_uncovered_agg() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1467,13 +1461,13 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "should return false when aggregate function is not covered"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_for_uncovered_group_by() {
+    async fn star_tree_request_returns_false_for_uncovered_group_by() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1497,13 +1491,13 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "should return false when group-by column is not a dimension"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_for_uncovered_predicate() {
+    async fn star_tree_request_returns_false_for_uncovered_predicate() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1530,13 +1524,13 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "should return false when predicate column is not a dimension"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_true_for_dimension_range_predicate() {
+    async fn star_tree_request_returns_true_for_dimension_range_predicate() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1566,13 +1560,13 @@ mod tests {
         };
 
         assert!(
-            segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_some(),
             "range predicate on dimension column should allow star-tree"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_for_non_dimension_range_predicate() {
+    async fn star_tree_request_returns_false_for_non_dimension_range_predicate() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1605,7 +1599,7 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "binding range predicate on non-dimension column must not use star-tree"
         );
     }
@@ -1636,7 +1630,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_elides_vacuous_non_dimension_range_predicate() {
+    async fn star_tree_request_elides_vacuous_non_dimension_range_predicate() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1648,7 +1642,9 @@ mod tests {
         );
 
         assert!(
-            segment.can_use_index(&vacuous_range_request()),
+            segment
+                .star_tree_request(&vacuous_range_request())
+                .is_some(),
             "a range predicate proven vacuous by column stats must be elided, \
              making the segment star-tree eligible (FLA-106)"
         );
@@ -1657,7 +1653,7 @@ mod tests {
     // ─── Exclusion predicate tests ─────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_true_for_dimension_exclusion_predicate() {
+    async fn star_tree_request_returns_true_for_dimension_exclusion_predicate() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1684,13 +1680,13 @@ mod tests {
         };
 
         assert!(
-            segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_some(),
             "exclusion predicate on dimension column should allow star-tree"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_for_non_dimension_exclusion_predicate() {
+    async fn star_tree_request_returns_false_for_non_dimension_exclusion_predicate() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
         let segment = crate::test_utils::sealed_parquet_segment_with(
             segment_dir,
@@ -1717,7 +1713,7 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "exclusion predicate on non-dimension column must not use star-tree"
         );
     }
@@ -1850,7 +1846,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_false_when_bitmap_has_invalidated_rows() {
+    async fn star_tree_request_returns_false_when_bitmap_has_invalidated_rows() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         // Create a bitmap with all 6 rows valid, then invalidate one.
@@ -1882,14 +1878,14 @@ mod tests {
         };
 
         assert!(
-            !segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_none(),
             "can_use_index should return false when bitmap has invalidated rows, \
              because star-tree pre-aggregations include the deleted rows"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn can_use_index_returns_true_when_bitmap_is_full() {
+    async fn star_tree_request_returns_true_when_bitmap_is_full() {
         let (_tmp, segment_dir, schema, config, meta) = setup_segment(true).await;
 
         // All 6 rows valid — no invalidations.
@@ -1920,7 +1916,7 @@ mod tests {
         };
 
         assert!(
-            segment.can_use_index(&request),
+            segment.star_tree_request(&request).is_some(),
             "can_use_index should return true when bitmap has no invalidated rows"
         );
     }
