@@ -95,7 +95,7 @@ pub enum RecoveryStatus {
     Failed,
     /// The table's committed state could not be rebuilt from Iceberg (at startup,
     /// or after a failed stop), so its data is not known. Queries against it are refused with the cause
-    /// (see [`unavailable_cause_nonblocking`]) instead of answering from stale or
+    /// (see [`query_gate_nonblocking`]) instead of answering from stale or
     /// empty state.
     Unavailable,
 }
@@ -251,16 +251,6 @@ pub fn query_gate_nonblocking(registry: &RecoveryRegistry, table: &str) -> Query
             ),
             RecoveryStatus::Ready | RecoveryStatus::Failed => QueryGate::Open,
         })
-}
-
-/// Why `table` is [`RecoveryStatus::Unavailable`], without blocking on the lock.
-#[must_use]
-pub fn unavailable_cause_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<String> {
-    registry.try_read().ok().and_then(|g| {
-        g.get(table)
-            .filter(|entry| entry.status == RecoveryStatus::Unavailable)
-            .and_then(|entry| entry.cause.as_deref().map(str::to_owned))
-    })
 }
 
 /// Every [`RecoveryStatus::Unavailable`] table and its cause, in name order.
