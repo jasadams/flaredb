@@ -1560,12 +1560,6 @@ pub struct SegmentQueryPlanner {
     /// `SegmentQueryNode` naming a foreign catalog routes here instead of the
     /// owned `build_cached_segments` path.
     iceberg_segment_source: Option<Arc<crate::iceberg_startree::IcebergSegmentSource>>,
-    /// Phase 4: the owned-table Iceberg sink. When set (alongside the segment
-    /// source), an owned table's **committed** sealed segments are served from
-    /// the owned Iceberg star-tree (cold tier) and only the uncommitted tail +
-    /// mutable segments are served locally (hot tier). `None` → today's all-local
-    /// path.
-    iceberg_sink: Arc<crate::iceberg_sink::IcebergSink>,
 }
 
 /// Per-table index inputs threaded into [`SegmentQueryPlanner::build_cached_segments`].
@@ -1591,30 +1585,6 @@ struct OwnedQueryInputs {
     bloom: Option<Arc<[String]>>,
     indexes: Arc<dyn crate::index_catalog::IndexCatalog>,
 }
-struct HybridSelection {
-    /// The one view this plan is built from: sealed segments, hot rows and
-    /// validity, all captured together. Nothing is re-captured after this.
-    snapshot: Arc<crate::table_snapshot::TableSnapshot>,
-    cold: Vec<Arc<dyn Segment>>,
-    local: Vec<crate::catalog::SegmentMetadata>,
-}
-
-/// Whether the committed Iceberg generation contains a segment the snapshot
-/// has not published yet.
-///
-/// Such a segment's rows are still hot in that snapshot, so serving the
-/// committed copy cold as well would count them twice. Callers serve the whole
-/// snapshot locally until the snapshot catches up.
-fn committed_ahead_of_sealed(
-    committed_ids: &HashSet<String>,
-    sealed: &[crate::catalog::SegmentMetadata],
-) -> bool {
-    let sealed: HashSet<&str> = sealed.iter().map(|segment| segment.id.as_str()).collect();
-    committed_ids
-        .iter()
-        .any(|segment_id| !sealed.contains(segment_id.as_str()))
-}
-
 impl SegmentQueryPlanner {
     /// Create a new `SegmentQueryPlanner` with shared index caches.
     pub fn new(
@@ -1624,7 +1594,6 @@ impl SegmentQueryPlanner {
         inverted_cache: Option<Arc<InvertedIndexCache>>,
         bloom_cache: Option<Arc<BloomFilterCache>>,
         range_cache: Option<Arc<RangeIndexCache>>,
-        iceberg_sink: Arc<crate::iceberg_sink::IcebergSink>,
     ) -> Self {
         Self {
             catalog,
@@ -1641,7 +1610,6 @@ impl SegmentQueryPlanner {
                 1024,
             )),
             iceberg_segment_source: None,
-            iceberg_sink,
         }
     }
 
@@ -1714,45 +1682,12 @@ impl SegmentQueryPlanner {
         Ok(inputs)
     }
 
-    /// Split one captured snapshot's sealed segments into the Iceberg cold tier
-    /// and the local tail, or keep everything local when a segment was already
-    /// committed but not yet published to the capture (serving both would
-    /// double count it).
-    async fn hybrid_split(
-        &self,
-        name: &str,
-        snapshot: Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Result<(Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>)> {
-        // The cold tier is pinned from one committed Iceberg capture, so the
-        // cold set, the local tail and the scan's snapshot id agree.
-        let committed = self
-            .iceberg_sink
-            .capture_committed_snapshot(name)
-            .await
-            .map_err(|error| DataFusionError::External(error.into()))?;
-        let committed_not_published = committed.as_ref().is_some_and(|captured| {
-            let committed_ids: HashSet<String> = captured
-                .data_files
-                .iter()
-                .map(|file| file.segment_id.clone())
-                .collect();
-            committed_ahead_of_sealed(&committed_ids, snapshot.sealed_metadata())
-        });
-        if committed_not_published {
-            return Ok((Vec::new(), snapshot.sealed_metadata().to_vec()));
-        }
-        Ok(self
-            .owned_hybrid_split(name, snapshot.sealed_metadata().to_vec(), committed)
-            .await)
-    }
-
     fn capture_local_query_input(
         &self,
         name: &str,
         request: &AggregationRequest,
         inputs: &OwnedQueryInputs,
         snapshot: &crate::table_snapshot::TableSnapshot,
-        local: &[crate::catalog::SegmentMetadata],
     ) -> Result<Vec<Arc<dyn Segment>>> {
         let index_inputs = TableIndexInputs {
             star_tree_config: inputs.star_tree.as_ref(),
@@ -1762,7 +1697,7 @@ impl SegmentQueryPlanner {
         };
         let mut segments = self.build_cached_segments(
             name,
-            local,
+            snapshot.sealed_metadata(),
             &inputs.schema,
             &index_inputs,
             snapshot.validity(),
@@ -1777,6 +1712,10 @@ impl SegmentQueryPlanner {
         Ok(segments)
     }
 
+    /// The segments of one of `FlareDB`'s own tables: every committed segment
+    /// with its own indexes, and the rows in memory, all from the one snapshot
+    /// the statement captured. A seal replaces in-memory rows with their
+    /// committed segment in one publication, so each row is in exactly one.
     async fn capture_owned_query_segments(
         &self,
         node: &SegmentQueryNode,
@@ -1792,172 +1731,18 @@ impl SegmentQueryPlanner {
         // aggregate here read exactly that snapshot.
         #[cfg(test)]
         selection_hook::pause_after_snapshot_capture(node.table_name());
-        let (cold, local) = self
-            .hybrid_split(node.table_name(), Arc::clone(snapshot))
-            .await?;
-        self.check_same_generation(node.table_name(), snapshot)?;
-        let selection = HybridSelection {
-            snapshot: Arc::clone(snapshot),
-            cold,
-            local,
-        };
         let planner = self.clone();
         let name = node.table_name().to_owned();
         let request = node.request().clone();
-        tokio::task::spawn_blocking(move || {
-            let HybridSelection {
-                snapshot,
-                cold,
-                local,
-            } = selection;
-            let mut segments =
-                planner.capture_local_query_input(&name, &request, &inputs, &snapshot, &local)?;
-            segments.extend(cold);
-            Ok(segments)
+        let snapshot = Arc::clone(snapshot);
+        let segments = tokio::task::spawn_blocking(move || {
+            planner.capture_local_query_input(&name, &request, &inputs, &snapshot)
         })
         .await
         .map_err(|error| {
             DataFusionError::Execution(format!("native provider construction failed: {error}"))
-        })?
-    }
-
-    /// Phase 4 hybrid split for an owned table's sealed segments.
-    ///
-    /// `committed` is the single Iceberg generation captured at planning. When
-    /// the table has a Ready owned Iceberg star-tree for that snapshot, returns
-    /// `(cold_iceberg, local_tail)`: the cold segments for the committed data
-    /// plus only the uncommitted local-tail metas. Otherwise every meta stays
-    /// local (never undercounts: a merged cold segment is keyed by the exact
-    /// committed id).
-    async fn owned_hybrid_split(
-        &self,
-        table_name: &str,
-        segment_metas: Vec<crate::catalog::SegmentMetadata>,
-        committed: Option<crate::iceberg_sink::CommittedSnapshot>,
-    ) -> (Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>) {
-        let Some(captured) = committed else {
-            return (Vec::new(), segment_metas);
-        };
-        let Some(snapshot_id) = captured.snapshot_id else {
-            return (Vec::new(), segment_metas);
-        };
-        let committed_ids: HashSet<String> = captured
-            .data_files
-            .iter()
-            .map(|file| file.segment_id.clone())
-            .collect();
-        let Some(source) = self.iceberg_segment_source.as_ref() else {
-            // The session has no Iceberg segment source (the plain test session
-            // shape): every sealed segment stays local.
-            return (Vec::new(), segment_metas);
-        };
-        let owned_ref = crate::iceberg_startree::source::IcebergTableRef {
-            catalog: crate::iceberg_sink::OWNED_CATALOG_NAME.to_owned(),
-            namespace: self.iceberg_sink.namespace().to_url_string(),
-            table: table_name.to_owned(),
-        };
-        // Pin the cold segment's raw-scan fallback to the very table the owned
-        // capture resolved; a second load could bind a different generation.
-        let loaded = Arc::new(captured.table().clone());
-        match source
-            .segments_for_snapshot(&owned_ref, snapshot_id, Some(loaded))
-            .await
-        {
-            Ok(cold) if !cold.is_empty() => {
-                let tail = crate::iceberg_sink::local_tail_segments(&segment_metas, &committed_ids)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                (cold, tail)
-            }
-            // No Ready owned star-tree. Phase 5d: serve the committed set from a
-            // plain Iceberg scan (append-only only) so committed data is always
-            // Iceberg-served and only the uncommitted tail stays local.
-            Ok(_) => self.owned_iceberg_scan_split(table_name, &captured, segment_metas),
-            Err(e) => {
-                tracing::debug!(
-                    table = %table_name,
-                    error = %format!("{e:#}"),
-                    "owned Iceberg cold star-tree unavailable; trying cold scan",
-                );
-                self.owned_iceberg_scan_split(table_name, &captured, segment_metas)
-            }
-        }
-    }
-
-    /// Phase 5d cold-scan split: serve the committed set from an
-    /// [`IcebergScanSegment`] pinned to the captured snapshot and keep only the
-    /// uncommitted tail local.
-    ///
-    /// Gated to **append-only** tables: `to_arrow` does not apply the upsert
-    /// validity bitmap, so an upsert table stays all-local until a
-    /// validity-aware cold scan exists.
-    fn owned_iceberg_scan_split(
-        &self,
-        table_name: &str,
-        captured: &crate::iceberg_sink::CommittedSnapshot,
-        segment_metas: Vec<crate::catalog::SegmentMetadata>,
-    ) -> (Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>) {
-        if self.table_is_upsert(table_name) {
-            return (Vec::new(), segment_metas);
-        }
-        let committed_ids: HashSet<String> = captured
-            .data_files
-            .iter()
-            .map(|file| file.segment_id.clone())
-            .collect();
-        if committed_ids.is_empty() || self.has_local_star_tree(table_name, &segment_metas) {
-            return (Vec::new(), segment_metas);
-        }
-        let Some(snapshot_id) = captured.snapshot_id else {
-            return (Vec::new(), segment_metas);
-        };
-        let qualified = format!(
-            "{}.{}.{table_name}",
-            crate::iceberg_sink::OWNED_CATALOG_NAME,
-            self.iceberg_sink.namespace().to_url_string()
-        );
-        let scan = crate::iceberg_startree::IcebergScanSegment::new(
-            crate::index_catalog::SnapshotId(snapshot_id),
-            Arc::from(qualified.as_str()),
-            Arc::new(captured.table().clone()),
-        );
-        let tail = crate::iceberg_sink::local_tail_segments(&segment_metas, &committed_ids)
-            .into_iter()
-            .cloned()
-            .collect();
-        (vec![Arc::new(scan) as Arc<dyn Segment>], tail)
-    }
-    /// Whether `table_name` is an upsert table (per the local catalog config).
-    /// Cold-scan serving is gated off for these (validity not applied by scan).
-    fn table_is_upsert(&self, table_name: &str) -> bool {
-        self.catalog.read().is_ok_and(|cat| {
-            cat.get_table(table_name)
-                .is_some_and(|t| t.upsert_config().is_some())
-        })
-    }
-
-    /// Whether any of `segment_metas` has a locally-built star-tree index on
-    /// disk. The writer builds one per sealed segment at flush, so its committed
-    /// (single-copy Iceberg) segments retain a local star-tree sidecar even though
-    /// their data lives only in Iceberg; a reader with no local config has no local
-    /// segment dirs and so returns `false` (keeping the cold-scan fallback).
-    /// Used to route committed append-only serving through the per-segment
-    /// star-tree path instead of a star-tree-less cold scan.
-    fn has_local_star_tree(
-        &self,
-        table_name: &str,
-        segment_metas: &[crate::catalog::SegmentMetadata],
-    ) -> bool {
-        let table_dir = self.data_dir.join("tables").join(table_name);
-        segment_metas.iter().any(|m| {
-            m.indexes.star_tree.as_ref().is_some_and(|state| {
-                state
-                    .files
-                    .iter()
-                    .any(|file| table_dir.join(&m.id).join(file).is_file())
-            })
-        })
+        })??;
+        Ok(segments)
     }
 
     /// Attach the foreign-Iceberg segment source (SEAM 2) so qualified
@@ -2025,7 +1810,7 @@ impl SegmentQueryPlanner {
                 &foreign,
                 pinned.snapshot_id,
                 &pinned.artifact,
-                Some(Arc::clone(&pinned.table)),
+                Arc::clone(&pinned.table),
             )
             .await
             .map_err(|e| {
@@ -2313,8 +2098,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             )));
         }
 
-        // One table snapshot and one committed Iceberg capture per plan; the
-        // plan holds them for its whole execution.
+        // One table snapshot per plan, held for its whole execution.
         let segments = this.capture_owned_query_segments(query_node).await?;
 
         let exec = build_local_segment_exec(
@@ -3137,16 +2921,8 @@ mod tests {
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        let planner = SegmentQueryPlanner::new(
-            catalog,
-            data_dir.clone(),
-            index_cache,
-            None,
-            None,
-            None,
-            sink,
-        );
+        let planner =
+            SegmentQueryPlanner::new(catalog, data_dir.clone(), index_cache, None, None, None);
 
         // Verify cache starts empty.
         assert!(
@@ -3218,21 +2994,16 @@ mod tests {
         );
     }
 
-    // ─── has_local_star_tree tests ───────────────────────────────────
+    // ─── Planner snapshot tests ──────────────────────────────────────
 
-    /// Build a minimal planner rooted at `data_dir` for `has_local_star_tree`
-    /// probing. The helper only reads `self.data_dir`, so the caches/catalog are
-    /// inert here — an empty catalog and zero-byte caches suffice.
-    fn planner_at(data_dir: std::path::PathBuf) -> (tempfile::TempDir, SegmentQueryPlanner) {
+    /// A minimal planner rooted at `data_dir`, with an empty catalog and no
+    /// caches beyond a small star-tree cache.
+    fn planner_at(data_dir: std::path::PathBuf) -> SegmentQueryPlanner {
         let catalog = Arc::new(std::sync::RwLock::new(crate::catalog::Catalog::new(
             &data_dir,
         )));
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(1024));
-        let (sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        (
-            sink_dir,
-            SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None, sink),
-        )
+        SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None)
     }
 
     /// One catalog capture built through the production snapshot API.
@@ -3271,19 +3042,6 @@ mod tests {
         }
     }
 
-    /// A committed segment that records one local star-tree file.
-    fn seg_meta_with_star_file(id: &str, generation: u64) -> crate::catalog::SegmentMetadata {
-        let mut meta = seg_meta(id);
-        let filename = crate::index_state::SidecarKind::StarTree.file_name(None, generation);
-        meta.indexes.star_tree = Some(crate::index_state::IndexState::built_now(
-            "config".to_owned(),
-            Some(1),
-            generation,
-            vec![filename],
-        ));
-        meta
-    }
-
     #[tokio::test]
     async fn optimized_local_committed_scan_reuses_cached_segment_without_s3() {
         let directory = tempfile::tempdir().unwrap();
@@ -3302,7 +3060,7 @@ mod tests {
         metadata.parquet_location = physical.to_string_lossy().into_owned();
         metadata.row_count = 2;
         metadata.size_bytes = std::fs::metadata(&physical).unwrap().len();
-        let (_sink_dir, planner) = planner_at(directory.path().to_path_buf());
+        let planner = planner_at(directory.path().to_path_buf());
         {
             let mut catalog = planner.catalog.write().unwrap();
             catalog.create_table("events", Arc::clone(&schema)).unwrap();
@@ -3353,7 +3111,7 @@ mod tests {
     #[tokio::test]
     async fn catalog_snapshot_is_fixed_at_capture() {
         let tmp = tempfile::tempdir().unwrap();
-        let (_sink_dir, planner) = planner_at(tmp.path().to_path_buf());
+        let planner = planner_at(tmp.path().to_path_buf());
         let old = seg_meta("cold_old");
         {
             let mut catalog = planner.catalog.write().unwrap();
@@ -3378,79 +3136,6 @@ mod tests {
         assert_eq!(snapshot.sealed_metadata(), std::slice::from_ref(&old));
         let fresh = captured_snapshot(&planner, "events");
         assert_eq!(fresh.sealed_metadata().len(), 2);
-    }
-
-    /// The single-copy writer builds a per-segment star-tree on local disk
-    /// even though the data copy lives only in Iceberg. `has_local_star_tree`
-    /// must detect that file so committed serving routes through the per-segment
-    /// star-tree path (`ParquetSegment`) instead of the star-tree-less cold scan.
-    #[test]
-    fn has_local_star_tree_true_when_index_file_present() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let data_dir = tmp.path().to_path_buf();
-
-        // Materialize the recorded tables/events/<seg>/star-tree file (no local data.parquet —
-        // this is the single-copy layout).
-        let seg_dir = data_dir
-            .join("tables")
-            .join("events")
-            .join("events__p0__o100");
-        std::fs::create_dir_all(&seg_dir).expect("seg dir");
-        let meta = seg_meta_with_star_file("events__p0__o100", 1);
-        std::fs::write(
-            seg_dir.join(&meta.indexes.star_tree.as_ref().unwrap().files[0]),
-            b"startree-bytes",
-        )
-        .expect("write the recorded star-tree");
-
-        let (_sink_dir, planner) = planner_at(data_dir);
-        assert!(
-            planner.has_local_star_tree("events", &[meta]),
-            "a recorded per-segment star-tree must be detected (route to star-tree path)"
-        );
-    }
-
-    /// A reader with no local config has no local segment dirs — only the catalog entry
-    /// pointing at the Iceberg copy. `has_local_star_tree` must return false so
-    /// the cold-scan fallback engages.
-    #[test]
-    fn has_local_star_tree_false_when_index_file_absent() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let data_dir = tmp.path().to_path_buf();
-        let (_sink_dir, planner) = planner_at(data_dir);
-
-        // No recorded tables/events/<seg>/star-tree on disk (no local segment dirs).
-        assert!(
-            !planner.has_local_star_tree("events", &[seg_meta("events__p0__o100")]),
-            "absent recorded star-tree must return false (keep the cold-scan fallback)"
-        );
-    }
-
-    /// `any`-semantics: if even one committed segment carries a local star-tree,
-    /// the table routes through the per-segment path. A sibling without an index
-    /// dir must not flip the result back to false.
-    #[test]
-    fn has_local_star_tree_true_when_any_segment_has_index() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let data_dir = tmp.path().to_path_buf();
-
-        let with_idx = data_dir
-            .join("tables")
-            .join("events")
-            .join("events__p0__o100");
-        std::fs::create_dir_all(&with_idx).expect("seg dir");
-        let indexed = seg_meta_with_star_file("events__p0__o100", 1);
-        std::fs::write(
-            with_idx.join(&indexed.indexes.star_tree.as_ref().unwrap().files[0]),
-            b"startree-bytes",
-        )
-        .expect("write the recorded star-tree");
-
-        let (_sink_dir, planner) = planner_at(data_dir);
-        assert!(
-            planner.has_local_star_tree("events", &[indexed, seg_meta("events__p0__o200")],),
-            "any segment with a local star-tree must route the table to the star-tree path"
-        );
     }
 
     // ─── Metadata-only COUNT(*) tests ────────────────────────────────
@@ -4068,7 +3753,6 @@ mod mutable_gap_regression {
             None,
             None,
             None,
-            Arc::clone(&sink),
         )
         .with_bitmap_registry(Arc::clone(&bitmaps));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
@@ -4194,7 +3878,6 @@ mod mutable_gap_regression {
             None,
             None,
             None,
-            Arc::clone(&sink),
         )
         .with_bitmap_registry(Arc::clone(&bitmaps));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
@@ -4274,7 +3957,7 @@ mod mutable_gap_regression {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn committed_before_published_segment_stays_local() {
+    async fn a_segment_committed_but_not_yet_published_is_counted_once() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
         let schema = Arc::new(Schema::new(vec![
@@ -4343,8 +4026,9 @@ mod mutable_gap_regression {
             .unwrap(),
         );
         provider.refresh_from_catalog(&catalog, "events").unwrap();
-        // Commit the hot row to Iceberg but do not publish it to the snapshot.
-        let meta_b = crate::test_utils::seal_plain(
+        // Commit the hot row to Iceberg but do not publish it: the window inside
+        // a seal. The row is still in memory, so it must be counted once.
+        crate::test_utils::seal_plain(
             &sink,
             data_dir,
             "events",
@@ -4354,19 +4038,6 @@ mod mutable_gap_regression {
             1,
         )
         .await;
-        let registry = Arc::new(crate::iceberg_startree::IcebergStarTreeRegistry::new());
-        registry
-            .register_catalog(
-                crate::iceberg_sink::OWNED_CATALOG_NAME,
-                sink.catalog(),
-                None,
-            )
-            .unwrap();
-        let source = Arc::new(crate::iceberg_startree::IcebergSegmentSource::new(
-            registry,
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-            data_dir.join("startree-cache"),
-        ));
         let planner = SegmentQueryPlanner::new(
             Arc::clone(&catalog),
             data_dir.to_path_buf(),
@@ -4374,18 +4045,47 @@ mod mutable_gap_regression {
             None,
             None,
             None,
-            Arc::clone(&sink),
-        )
-        .with_iceberg_segment_source(source);
-        let snapshot = super::tests::captured_snapshot(&planner, "events");
-        let (cold, local) = planner.hybrid_split("events", snapshot).await.unwrap();
-        assert!(
-            cold.is_empty(),
-            "a segment committed before the snapshot published it must not be served cold"
         );
-        assert_eq!(local.len(), 1);
-        assert_eq!(local[0].id, meta_a.id);
-        assert_ne!(local[0].id, meta_b.id);
+        let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
+        let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let mut parts =
+            crate::session::SessionParts::new(optimizer, query_planner, Arc::clone(&sink));
+        parts.config = crate::default_session_config().with_target_partitions(1);
+        let ctx = crate::session::build_session(parts).unwrap();
+        let olap = OlapSchema::new(
+            Arc::clone(&catalog),
+            Arc::new(crate::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(crate::index_cache::BloomFilterCache::new(0)),
+            None,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
+        ctx.catalog("datafusion")
+            .unwrap()
+            .register_schema("public", Arc::new(olap))
+            .unwrap();
+        ctx.register_table(
+            "public.events",
+            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        )
+        .unwrap();
+
+        let plan = ctx
+            .sql("SELECT COUNT(*) FROM events WHERE country = 'US'")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 2, "one sealed row and one row still in memory");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4497,7 +4197,6 @@ mod mutable_gap_regression {
             None,
             None,
             None,
-            Arc::clone(&sink),
         )
         .with_bitmap_registry(Arc::clone(&bitmaps));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
@@ -4621,72 +4320,5 @@ mod mutable_gap_regression {
             "the plan must keep the captured hot row and not lose it to the seal"
         );
         assert_eq!(meta_a.row_count, 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn committed_but_unpublished_segment_is_not_served_cold() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("country", DataType::Utf8, true),
-        ]));
-        let catalog = Arc::new(std::sync::RwLock::new(Catalog::new(data_dir)));
-        let sink = Arc::new(crate::test_utils::local_warehouse_sink(data_dir).await);
-        sink.create_table(
-            &catalog,
-            "admitted_gap",
-            schema.as_ref(),
-            TableSettings::default(),
-        )
-        .await
-        .unwrap();
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(vec![1])),
-                Arc::new(StringArray::from(vec!["US"])),
-            ],
-        )
-        .unwrap();
-        crate::test_utils::seal_plain(
-            &sink,
-            data_dir,
-            "admitted_gap",
-            Arc::clone(&schema),
-            vec![batch],
-            0,
-            0,
-        )
-        .await;
-        // A source with no attached catalog errors if the split tries to load
-        // cold segments. The subset check must run first and keep everything
-        // local because the plan's snapshot has not published the committed
-        // segment yet.
-        let source = Arc::new(crate::iceberg_startree::IcebergSegmentSource::new(
-            Arc::new(crate::iceberg_startree::IcebergStarTreeRegistry::new()),
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-            data_dir.join("artifacts"),
-        ));
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.to_path_buf(),
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-            None,
-            None,
-            None,
-            Arc::clone(&sink),
-        )
-        .with_iceberg_segment_source(source);
-        let snapshot = super::tests::captured_snapshot(&planner, "admitted_gap");
-        let (cold, local) = planner
-            .hybrid_split("admitted_gap", snapshot)
-            .await
-            .unwrap();
-        assert!(
-            cold.is_empty(),
-            "a committed but unpublished segment must not be served cold"
-        );
-        assert!(local.is_empty());
     }
 }

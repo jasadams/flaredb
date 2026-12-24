@@ -2360,7 +2360,6 @@ mod tests {
             None,
             None,
             None,
-            Arc::clone(&sink),
         );
 
         let query_planner = StarTreeQueryPlanner {
@@ -2860,7 +2859,6 @@ mod tests {
             None,
             None,
             None,
-            Arc::clone(&sink),
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],

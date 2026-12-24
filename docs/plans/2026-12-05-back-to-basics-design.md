@@ -370,17 +370,33 @@ duration. Revisit only if measured seal time is large compared with segment fill
 Done when: FLA-237's tests pass with no `#[ignore]`, FLA-244's test shows ingestion memory
 stays within the configured pool under load, and none of the deleted modules remain.
 
+**Signed off (Jason, 2026-12-24).**
+
 FLA-200 baseline ([`benchmarks/baselines/2026-12-back-to-basics.md`](../../benchmarks/baselines/2026-12-back-to-basics.md)):
 Done when also checks ingest throughput (about 120k rows per minute per table at about 4% CPU) and that macOS needs no explicit memory flags. FLA-202 found that Q46 repeated under a 6 GiB container limit crashed FlareDB because the decoded-column LRU cache thrashed (about 6.3 GB decoded per run against a 3 GiB pool) and process memory grew 2867, 4635, 4979, 5190 and 5429 MB over five runs; FLA-202 fixed the churn (its PR records the post-fix run), and the remaining out-of-pool decode memory of about 1.5 GB is FLA-247.
 
 ### Phase 4: One query path
 
-- Merge `SegmentTable` and `MutableTableProvider` into one provider over `TableSnapshot`.
-- Introduce `SegmentIndex`; move stats, bloom, inverted and range pruning behind it.
-- Replace `SegmentQueryExec` with the partial-state star-tree source and DataFusion's
-  final aggregate. Delete the listed consequences.
-- Star-tree nodes store DataFusion partial-aggregate state built by DataFusion's own
-  accumulators (open decision 6); delete the star-tree's own aggregate code.
+Four tickets, in this order (Jason, 2026-12-24):
+
+1. **Remove the mixed Iceberg/local query path (FLA-265).** `FlareDB`'s own tables are read
+   through their own segments and indexes, so filtered counts use them; `CREATE STARTREE INDEX`
+   is for foreign Iceberg tables only, which keep their star-trees and scan.
+2. **One table provider with all pruning in one place.** Merge `SegmentTable` and
+   `MutableTableProvider` into one provider over `TableSnapshot`; introduce `SegmentIndex` and
+   move stats, bloom, inverted and range pruning behind it.
+3. **The star-tree stores DataFusion's partial state.** Nodes store partial-aggregate state
+   built by DataFusion's own accumulators (open decision 6); delete the star-tree's own
+   aggregate code, `SegmentQueryExec` and the listed consequences. The cut-over uses a logical
+   rule that emits an extension node, whose planner adds the star-tree's state beside
+   `Partial(scan)` under DataFusion's `Final` aggregate. Replacing only the scan cannot work,
+   because DataFusion's logical aggregate has no partial mode.
+4. **DataFusion's footer cache.**
+
+Upsert deletes are written to Iceberg alongside this phase (open decision 8(a)).
+
+Delivery is at-least-once: duplicates after a failure or a re-read are accepted, and nothing is
+built to imitate exactly-once.
 
 Done when: every `assert_uses_index` case passes, the benchmark is within noise of the
 Phase 0 baseline or better, and `query_exec.rs` no longer exists in its current form.
@@ -1855,7 +1871,11 @@ These are flagged, not resolved here.
      keeping the thin factory that requests page indexes for filtered scans (FLA-196 step
      2) and the Iceberg reader hook storing into the same cache (step 4).
 8. **When upsert deletes become production, reconciliation, and maintenance.
-   Open for Jason (spike result above).** FLA-254 proves the pinned iceberg-rust can
+   (a) decided 2026-12-24 (Jason), see below; the spike result it answers is above.**
+   **Decided:** deletes for replaced upsert rows are written to Iceberg alongside Phase 4, as
+   v2 position deletes in the seal's own commit. There is no startup reconciliation and no
+   backfill (so item 5 of the recommended tickets is not built), and `max_entries` is removed.
+   The text below is the question as it was put. FLA-254 proves the pinned iceberg-rust can
    commit position deletes with a 313-added-line (290-net) carried fork prototype, and
    recommends writing them at each seal in the seal's own row-delta snapshot, keeping
    in-memory validity as FlareDB's read-side truth. Decisions needed:

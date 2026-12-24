@@ -6,30 +6,25 @@
 //! End-to-end **query-path** contract for M3 single-copy serving.
 //!
 //! In single-copy mode the writer seals each segment ONCE into Iceberg (S3) and
-//! keeps a per-segment star-tree (`startree.idx`) on local disk, but writes **no**
-//! local `data.parquet`. A committed segment is therefore a single catalog entry
-//! whose `parquet_location` is the Iceberg data-file URL plus a local star-tree —
-//! there is no divergent local copy and no double-count hazard.
+//! keeps a per-segment star-tree on local disk, but writes **no** local
+//! `data.parquet`. A committed segment is therefore a single catalog entry whose
+//! `parquet_location` is the Iceberg data-file URL plus a local star-tree.
 //!
-//! The contract these tests pin down is the *query path*, not just the result
-//! (per CLAUDE.md "Index usage is a first-class test requirement"):
+//! `FlareDB`'s own tables are always read through their own segments, so these
+//! pin down the *query path*, not just the result:
 //!
-//!   1. **Single-copy serving uses the per-segment star-tree** — a writer that
-//!      built a local `startree.idx` serves its committed append-only segments as
-//!      `ParquetSegment`s (`SegmentQueryExec` with `scan_segments == 0`,
-//!      `indexed_segments > 0`), NOT a monolithic star-tree-less cold scan. A cold
-//!      scan would orphan the star-tree and full-scan S3 (the 32s→26ms fix).
-//!   2. **A reader with no local config falls back to the cold scan** — a committed
-//!      segment with NO local star-tree dir (`has_local_star_tree == false`) is
-//!      served by the Iceberg cold scan and still returns the ground truth.
+//!   1. **A committed segment answers from its local star-tree**
+//!      (`SegmentQueryExec` with `scan_segments == 0`, `indexed_segments > 0`).
+//!   2. **A segment with no local index is scanned from its own data file.**
+//!   3. **Planning such an aggregate does not load the table from the Iceberg
+//!      catalog.**
 //!
-//! Both register the committed segment the faithful single-copy way:
-//! [`rust_olap::ingestion::flush::seal_segment`] with an
-//! [`rust_olap::ingestion::flush::IcebergSegmentWrite`] — one seal that commits to
+//! Each registers the committed segment the faithful single-copy way:
+//! [`rust_olap::ingestion::flush::seal_segment`] — one seal that commits to
 //! Iceberg, builds the local star-tree, and records the S3 `parquet_location`.
 //!
-//! The writer's own file catalog serves both tests, with an `s3://` warehouse in
-//! the in-memory object store, so they run on every `cargo test` with nothing
+//! The writer's own file catalog serves them, with an `s3://` warehouse in the
+//! in-memory object store, so they run on every `cargo test` with nothing
 //! external.
 
 use crate::common;
@@ -46,26 +41,20 @@ use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::iceberg_sink::{
     IcebergSink, OWNED_CATALOG_NAME, OffsetWatermark, SegmentWriteConfig,
 };
+use rust_olap::iceberg_startree::IcebergStarTreeRegistry;
 use rust_olap::iceberg_startree::build::IcebergStarTreeBuildJob;
-use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
-use rust_olap::index_cache::{
-    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
-};
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::object_storage::list_object_keys;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
-use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
 const SEGMENT_ID: &str = "events__p0__o100";
 
 /// The single-copy committed rows: `(country, v)`. There is exactly ONE copy of
 /// these — sealed into Iceberg — so unlike the obsolete M2→M3 double-count test
 /// there is no divergent local sentinel row to distinguish copies. Correctness
-/// here is the ground-truth aggregate; the *path* (star-tree vs cold scan) is
+/// here is the ground-truth aggregate; the *path* (star-tree vs scan) is
 /// asserted separately via `extract_query_path`.
 fn committed_rows() -> Vec<(&'static str, i64)> {
     vec![("US", 10), ("DE", 20), ("US", 30), ("JP", 40)]
@@ -198,18 +187,9 @@ async fn open_owned_sink(env: &TestEnv) -> Arc<IcebergSink> {
     common::s3_warehouse_sink(env.catalog_dir.path(), &env.object_store_config, "wh").await
 }
 
-/// **The fix (positive query-path contract).** A single-copy committed,
-/// append-only segment — sealed ONCE into Iceberg with a per-segment local
-/// `startree.idx` and no local `data.parquet` — must be served through the
-/// per-segment star-tree path (`ParquetSegment`), NOT a monolithic cold scan.
-///
-/// `has_local_star_tree` is true (the writer built the local idx), so
-/// `owned_iceberg_scan_split` early-returns the all-local `(empty, all_metas)`
-/// path and the committed segment is built as a `ParquetSegment` carrying its
-/// star-tree + S3 `parquet_location`. The plan must therefore be a
-/// `SegmentQueryExec` with `scan_segments == 0` and `indexed_segments > 0` — a
-/// cold scan would surface as a non-indexable `IcebergScanSegment`
-/// (`indexed_segments == 0`, full-scan S3). This is the 32s→26ms / 40s→89ms fix.
+/// A single-copy committed segment — sealed ONCE into Iceberg with a
+/// per-segment local star-tree and no local `data.parquet` — answers from that
+/// star-tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_copy_committed_segment_uses_local_star_tree() {
     let env = TestEnv::new("singlecopy");
@@ -226,17 +206,16 @@ async fn single_copy_committed_segment_uses_local_star_tree() {
 
     let sql = "SELECT country, SUM(v) FROM events GROUP BY country";
 
-    // (a) PATH: served via the per-segment star-tree, not the cold scan.
+    // (a) PATH: served via the per-segment star-tree.
     let info = engine.query_path(sql).await;
     assert_eq!(
         info.path,
         QueryPath::SegmentQuery,
-        "single-copy committed serving must take the SegmentQuery path, not a cold scan: {info:?}"
+        "single-copy committed serving must take the SegmentQuery path: {info:?}"
     );
     assert_eq!(
         info.scan_segments, 0,
-        "no segment may fall back to a star-tree-less scan (cold scan orphans the star-tree): \
-         {info:?}"
+        "no segment may fall back to a scan: {info:?}"
     );
     assert!(
         info.indexed_segments > 0,
@@ -252,53 +231,72 @@ async fn single_copy_committed_segment_uses_local_star_tree() {
     );
 }
 
-/// **Cold-scan fallback (reader with no local config).** A committed append-only segment
-/// with NO local star-tree dir (`has_local_star_tree == false`) is served by the
-/// Iceberg cold scan and still returns the ground truth.
-///
-/// The reader has the catalog entry (S3 `parquet_location`, no local idx), so
-/// `owned_iceberg_scan_split` falls through to the `IcebergScanSegment` cold
-/// scan: `scan_segments > 0`, `indexed_segments == 0` — the scan never answers
-/// from an index. This pins the fix's gate (`only the reader cold-scans`).
+/// A committed segment with no local index directory is scanned from its own
+/// data file and returns the ground truth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cold_scan_serves_committed_without_local_star_tree() {
-    let env = TestEnv::new("coldscan");
+async fn committed_segment_without_local_index_is_scanned_from_its_data_file() {
+    let env = TestEnv::new("noindex");
     let sink = open_owned_sink(&env).await;
 
-    // Seal the committed segment into Iceberg via a throwaway data_dir, then
-    // register ONLY its catalog entry (S3 location) on an engine with no local star-tree — no
-    // local star-tree dir is copied over.
+    // Seal into a throwaway data_dir, then register ONLY the catalog entry (S3
+    // location) on an engine that has no files for the segment.
     let meta = seal_committed_segment_to_iceberg(&sink).await;
-
     let engine = Engine::build(&env, &sink);
     engine.add_committed_segment_without_local_dir(meta);
 
     let sql = "SELECT country, SUM(v) FROM events GROUP BY country";
-
-    // PATH: with no local star-tree, the committed set engages the cold scan
-    // (`IcebergScanSegment`) — a non-indexable scan segment.
     let info = engine.query_path(sql).await;
-    assert_eq!(
-        info.path,
-        QueryPath::SegmentQuery,
-        "the cold scan is wrapped in a SegmentQueryExec: {info:?}"
-    );
-    assert_eq!(
-        info.indexed_segments, 0,
-        "the reader has no local star-tree — nothing answers from an index: {info:?}"
-    );
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert_eq!(info.indexed_segments, 0, "no local star-tree: {info:?}");
+    assert_eq!(info.scan_segments, 1, "the segment is scanned: {info:?}");
+
+    assert_eq!(engine.query_sums(sql).await, sums_of(&committed_rows()));
+}
+
+/// A rewritten aggregate on `FlareDB`'s own table is planned from the published
+/// segments alone: it still answers when the table cannot be loaded from the
+/// Iceberg catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planning_an_aggregate_does_not_load_the_iceberg_table() {
+    let env = TestEnv::new("noload");
+    let sink = open_owned_sink(&env).await;
+    let engine = Engine::build(&env, &sink);
+    engine.add_single_copy_segment().await;
+
+    // Make every table pointer unreadable, so any load of the table fails.
+    let tables = walk(env.catalog_dir.path())
+        .into_iter()
+        .filter(|path| path.parent().is_some_and(|dir| dir.ends_with("tables")));
+    let mut broken = 0;
+    for pointer in tables {
+        std::fs::write(pointer, "not a pointer").expect("break pointer");
+        broken += 1;
+    }
+    assert!(broken > 0, "the writer's catalog holds the table pointer");
     assert!(
-        info.scan_segments > 0,
-        "the committed set must engage the Iceberg cold scan: {info:?}"
+        sink.capture_committed_snapshot("events").await.is_err(),
+        "loading the table must now fail"
     );
 
-    // RESULT: the cold scan still returns the ground truth.
-    let got = engine.query_sums(sql).await;
-    assert_eq!(
-        got,
-        sums_of(&committed_rows()),
-        "the Iceberg cold scan must return the ground-truth aggregate"
-    );
+    let sql = "SELECT country, SUM(v) FROM events GROUP BY country";
+    let info = engine.query_path(sql).await;
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert_eq!(engine.query_sums(sql).await, sums_of(&committed_rows()));
+}
+
+/// Every file under `dir`.
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .expect("read directory")
+        .map(|entry| entry.expect("entry").path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                walk(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
 }
 
 /// The wired engine: a local `OlapSchema` table plus the owned Iceberg sink.
@@ -314,60 +312,14 @@ impl Engine {
         let data_dir = tempfile::tempdir().expect("tmp").keep();
         // Managed: the table carries the sink's reader policy, as the server's catalog does.
         let catalog = common::new_harness_catalog(&data_dir);
-        let s3 = Arc::clone(&env.object_store_config);
-
-        let registry = Arc::new(IcebergStarTreeRegistry::new());
-        registry
-            .register_catalog(OWNED_CATALOG_NAME, sink.catalog(), Some(Arc::clone(&s3)))
-            .expect("register owned catalog");
-        registry
-            .set_index_store(Arc::clone(&s3), "flaredb-index")
-            .expect("index store");
-
-        let index_cache = Arc::new(StarTreeIndexCache::new(256 * 1024 * 1024));
-        let inverted_cache = Arc::new(InvertedIndexCache::new(64 * 1024 * 1024));
-        let bloom_cache = Arc::new(BloomFilterCache::new(64 * 1024 * 1024));
-        let range_cache = Arc::new(RangeIndexCache::new(64 * 1024 * 1024));
-        let artifact_dir = tempfile::tempdir().expect("tmp").keep();
-        let source = Arc::new(IcebergSegmentSource::new(
-            Arc::clone(&registry),
-            Arc::clone(&index_cache),
-            artifact_dir,
-        ));
-
-        let olap_schema = OlapSchema::new(
-            Arc::clone(&catalog),
-            Arc::clone(&inverted_cache),
-            Arc::clone(&bloom_cache),
-            Some(Arc::clone(&range_cache)),
-            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
-
-        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog))
-            .with_iceberg_registry(Arc::clone(&registry));
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.clone(),
-            index_cache,
-            Some(Arc::clone(&inverted_cache)),
-            Some(bloom_cache),
-            Some(range_cache),
+        let (ctx, _, _) = common::create_test_session(
+            &catalog,
+            &data_dir,
+            None,
+            None,
+            Some(Arc::clone(&env.object_store_config)),
             Arc::clone(sink),
-        )
-        .with_object_store_config(Arc::clone(&s3))
-        .with_iceberg_segment_source(Arc::clone(&source));
-
-        let query_planner = StarTreeQueryPlanner {
-            extension_planners: vec![Arc::new(planner)],
-        };
-        let mut parts =
-            rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(sink));
-        parts.object_store = Some(Arc::clone(&env.object_store_config));
-        let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
-        ctx.catalog("datafusion")
-            .expect("default catalog")
-            .register_schema("public", Arc::new(olap_schema))
-            .expect("register schema");
+        );
 
         Self {
             ctx,
@@ -382,8 +334,7 @@ impl Engine {
     /// `parquet_location`) that ALSO builds the per-segment `startree.idx` on
     /// local disk — no local `data.parquet`. Then register the table, its
     /// star-tree config, and the resulting `SegmentMetadata` in the local catalog.
-    /// This reproduces exactly what the writer produces in single-copy mode (the
-    /// state `has_local_star_tree` keys off of).
+    /// This reproduces exactly what the writer produces in single-copy mode.
     async fn add_single_copy_segment(&self) {
         let cfg = star_tree_config();
         let meta = seal_single_copy(&self.data_dir, &self.sink, Some(&cfg)).await;
@@ -425,10 +376,8 @@ impl Engine {
     }
 
     /// Register ONLY the committed segment's catalog entry (S3
-    /// `parquet_location`) on an engine with no local segment dir.
-    /// `has_local_star_tree` is therefore false and serving falls through to the
-    /// Iceberg cold scan. The `meta` was produced by sealing into a *different*
-    /// (throwaway) `data_dir`, so this engine's `data_dir` has no segment files.
+    /// `parquet_location`) on an engine with no local segment dir. The `meta`
+    /// was produced by sealing into a *different* (throwaway) `data_dir`.
     fn add_committed_segment_without_local_dir(&self, meta: SegmentMetadata) {
         assert!(
             !self
@@ -437,7 +386,7 @@ impl Engine {
                 .join("events")
                 .join(&meta.id)
                 .exists(),
-            "engine must have NO local segment dir (cold-scan fallback)"
+            "engine must have NO local segment dir"
         );
         let mut cat = self.catalog.write().expect("catalog lock");
         cat.create_table("events", events_schema())

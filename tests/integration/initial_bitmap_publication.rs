@@ -107,7 +107,6 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         None,
         None,
         None,
-        Arc::clone(&planner_sink),
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&cache));
@@ -400,7 +399,6 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
         None,
         None,
         None,
-        Arc::clone(&sink),
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&cache));

@@ -84,7 +84,6 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
         None,
         None,
         None,
-        Arc::clone(&planner_sink),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],

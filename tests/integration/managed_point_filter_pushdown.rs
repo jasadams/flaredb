@@ -576,7 +576,7 @@ async fn fla193_point_projects_eleven_fields_prunes_bloom_and_keeps_hot() {
             "exact SQL residual must remain above inexact children"
         );
         // The residual no longer needs a FilterExec above the union: DataFusion
-        // pushes the filter into each child that accepts it (cold scan
+        // pushes the filter into each child that accepts it (the sealed scan's
         // predicate, FilterExec over the hot MemTable); `has_residual` above
         // still requires at least one exact residual somewhere.
         let ids = candidate_ids(

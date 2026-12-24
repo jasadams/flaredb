@@ -6,7 +6,9 @@ Attaching a catalog is read-only: `ATTACH ICEBERG CATALOG` never writes to the
 attached catalog. (Separately, the Iceberg sink in `src/iceberg_sink.rs` writes
 FlareDB's *own* sealed segments to an owned Iceberg table; see
 `docs/ARCHITECTURE.md`.) Star-tree indexes over attached tables are created with
-`CREATE STARTREE INDEX` (see `src/iceberg_startree/ddl.rs`).
+`CREATE STARTREE INDEX` (see `src/iceberg_startree/ddl.rs`). That statement is for attached
+tables only: FlareDB's own tables are read through their own segments and take
+`.index <table> set`.
 
 ## Attach a catalog
 

@@ -10,6 +10,10 @@
 //! has a 0 at the corresponding bit position. Range queries walk slices from
 //! LSB to MSB, progressively AND-ing or OR-ing based on threshold bits.
 //!
+//! Signed columns are stored as each value's offset from the segment's
+//! minimum, so negative values sort below positive ones and the slice count
+//! follows the column's spread rather than its magnitude.
+//!
 //! This is a faithful port of the Java Roaring `RangeBitmap` algorithm,
 //! adapted for raw `u64` buffers instead of Roaring containers.
 
@@ -18,9 +22,9 @@ use std::io::{Read, Write};
 use anyhow::{Context, Result, bail};
 use roaring::RoaringBitmap;
 
-/// Magic bytes identifying a serialized `RangeBitmap`: `"RBM\x02"`.
-/// Version 2 adds null bitmap support.
-const RANGE_BITMAP_MAGIC: &[u8; 4] = b"RBM\x02";
+/// Magic bytes identifying a serialized `RangeBitmap`: `"RBM\x03"`.
+/// Version 3 adds the base value that offsets are measured from.
+const RANGE_BITMAP_MAGIC: &[u8; 4] = b"RBM\x03";
 
 // ---------------------------------------------------------------------------
 // RangeBitmapBuilder
@@ -51,6 +55,8 @@ pub struct RangeBitmapBuilder {
     row_map: Vec<u32>,
     /// Total rows seen (including nulls).
     total_rows: u32,
+    /// The column value that offset 0 stands for.
+    base: i64,
 }
 
 impl std::fmt::Debug for RangeBitmapBuilder {
@@ -83,7 +89,24 @@ impl RangeBitmapBuilder {
             row_count: 0,
             row_map: Vec::new(),
             total_rows: 0,
+            base: 0,
         }
+    }
+
+    /// Create a builder for a signed column whose non-null values lie in
+    /// `[min, max]`. Add its rows with [`Self::add_value`].
+    #[must_use]
+    pub fn for_values(min: i64, max: i64) -> Self {
+        Self {
+            base: min,
+            ..Self::new(max.abs_diff(min))
+        }
+    }
+
+    /// Append a non-null column value, which must lie within the bounds given
+    /// to [`Self::for_values`].
+    pub fn add_value(&mut self, value: i64) {
+        self.add(value.abs_diff(self.base));
     }
 
     /// Append a non-null value for the next row.
@@ -154,6 +177,7 @@ impl RangeBitmapBuilder {
             slices,
             row_map: self.row_map,
             null_bitmap,
+            base: self.base,
         }
     }
 }
@@ -190,6 +214,8 @@ pub struct RangeBitmap {
     /// Bitmap of null row positions in original row space. Empty when there
     /// are no nulls.
     null_bitmap: RoaringBitmap,
+    /// The column value that offset 0 stands for.
+    base: i64,
 }
 
 impl std::fmt::Debug for RangeBitmap {
@@ -243,6 +269,33 @@ impl RangeBitmap {
 
     // ─── Range queries ───────────────────────────────────────────────
 
+    /// The inclusive offsets covering the column values between two optional
+    /// bounds, each given as `(value, inclusive)`. `None` when no indexed
+    /// value can fall between them.
+    #[must_use]
+    pub fn offset_bounds(
+        &self,
+        lower: Option<(i64, bool)>,
+        upper: Option<(i64, bool)>,
+    ) -> Option<(u64, u64)> {
+        let base = i128::from(self.base);
+        let low = lower.map_or(base, |(value, inclusive)| {
+            i128::from(value) + i128::from(!inclusive)
+        });
+        let high = upper.map_or_else(
+            || i128::from(i64::MAX),
+            |(value, inclusive)| i128::from(value) - i128::from(!inclusive),
+        );
+        let low = low.max(base);
+        if low > high {
+            return None;
+        }
+        Some((
+            u64::try_from(low - base).ok()?,
+            u64::try_from(high - base).ok()?,
+        ))
+    }
+
     /// Rows with value `<= threshold`, in original row position space.
     ///
     /// # Algorithm
@@ -272,7 +325,7 @@ impl RangeBitmap {
     #[must_use]
     pub fn gte(&self, threshold: u64) -> RoaringBitmap {
         if threshold == 0 {
-            return self.all_rows_bitmap();
+            return self.remap_bitmap(&all_rows_bitmap(self.non_null_rows));
         }
         let lt = self.lte_raw(threshold - 1);
         let diff = difference_raw_bitmap(self.non_null_rows, &lt);
@@ -314,7 +367,7 @@ impl RangeBitmap {
     #[must_use]
     pub fn lte_cardinality(&self, threshold: u64) -> u64 {
         if threshold >= self.mask {
-            return u64::from(self.total_rows);
+            return u64::from(self.non_null_rows);
         }
 
         let words = self.words_per_slice();
@@ -361,8 +414,8 @@ impl RangeBitmap {
     #[must_use]
     pub fn serialized_size(&self) -> usize {
         // Header: magic(4) + slice_count(4) + non_null_rows(4) + total_rows(4)
-        //       + mask(8) + null_bitmap_len(4) + pad(4) = 32 bytes
-        let header_size = 32;
+        //       + mask(8) + base(8) + null_bitmap_len(4) + pad(4) = 40 bytes
+        let header_size = 40;
         let data_size = self.slices.len() * self.words_per_slice() * 8;
         let null_size = self.null_bitmap.serialized_size();
         header_size + data_size + null_size
@@ -373,7 +426,7 @@ impl RangeBitmap {
     /// Format:
     /// ```text
     /// [magic: 4 bytes] [slice_count: u32 LE] [non_null_rows: u32 LE] [total_rows: u32 LE]
-    /// [mask: u64 LE] [null_bitmap_len: u32 LE] [pad: u32 LE]
+    /// [mask: u64 LE] [base: i64 LE] [null_bitmap_len: u32 LE] [pad: u32 LE]
     /// [slice_0: [u64; words_per_slice] LE]
     /// [slice_1: [u64; words_per_slice] LE]
     /// ...
@@ -395,6 +448,9 @@ impl RangeBitmap {
         writer
             .write_all(&self.mask.to_le_bytes())
             .context("failed to write mask")?;
+        writer
+            .write_all(&self.base.to_le_bytes())
+            .context("failed to write base")?;
 
         // Serialize null bitmap into a buffer first so we can write its length.
         let mut null_buf = Vec::new();
@@ -431,9 +487,6 @@ impl RangeBitmap {
         reader
             .read_exact(&mut magic)
             .context("failed to read range bitmap magic")?;
-        if magic == *b"RBM\x01" {
-            return Self::deserialize_v1(reader);
-        }
         if magic != *RANGE_BITMAP_MAGIC {
             bail!("invalid range bitmap magic: expected {RANGE_BITMAP_MAGIC:?}, got {magic:?}");
         }
@@ -442,6 +495,9 @@ impl RangeBitmap {
         let non_null_rows = read_u32_le(reader).context("failed to read non_null_rows")?;
         let total_rows = read_u32_le(reader).context("failed to read total_rows")?;
         let mask = read_u64_le(reader).context("failed to read mask")?;
+        let base = read_u64_le(reader)
+            .context("failed to read base")?
+            .cast_signed();
         let null_bitmap_len = read_u32_le(reader).context("failed to read null_bitmap_len")?;
         let _pad = read_u32_le(reader).context("failed to read padding")?;
 
@@ -484,35 +540,7 @@ impl RangeBitmap {
             slices,
             row_map,
             null_bitmap,
-        })
-    }
-
-    /// Deserialize a v1 format bitmap (no null support).
-    fn deserialize_v1<R: Read>(reader: &mut R) -> Result<Self> {
-        let slice_count = read_u32_le(reader).context("failed to read slice_count")?;
-        let max_row = read_u32_le(reader).context("failed to read max_row")?;
-        let _pad = read_u32_le(reader).context("failed to read padding")?;
-        let mask = read_u64_le(reader).context("failed to read mask")?;
-
-        let words_per_slice = max_row.div_ceil(64) as usize;
-        let mut slices = Vec::with_capacity(slice_count as usize);
-
-        for _ in 0..slice_count {
-            let mut slice = vec![0u64; words_per_slice];
-            for word in &mut slice {
-                *word = read_u64_le(reader).context("failed to read slice word")?;
-            }
-            slices.push(slice);
-        }
-
-        Ok(Self {
-            slice_count,
-            non_null_rows: max_row,
-            total_rows: max_row,
-            mask,
-            slices,
-            row_map: Vec::new(),
-            null_bitmap: RoaringBitmap::new(),
+            base,
         })
     }
 
@@ -567,11 +595,6 @@ impl RangeBitmap {
             }
         }
         result
-    }
-
-    /// All rows bitmap in original row position space.
-    fn all_rows_bitmap(&self) -> RoaringBitmap {
-        all_rows_bitmap(self.total_rows)
     }
 }
 

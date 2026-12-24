@@ -15,8 +15,8 @@ FFI, catalog implementations or distributed execution runtime are introduced.
 
 ## Patch surface
 
-- `arrow/reader/hooks.rs`: new optional `ParquetReadHooks` (range-reader wrapper,
-  row selection and raw stream), `ParquetReadContext` and `RawParquetScan`
+- `arrow/reader/hooks.rs`: new optional `ParquetReadHooks` (range-reader wrapper
+  and raw stream), `ParquetReadContext` and `RawParquetScan`
   storage interfaces.
 - `arrow/reader/mod.rs`, `pipeline.rs`: install the hook after the normal
   ArrowFileReader is configured and before metadata loading. Offer eligible raw
@@ -94,13 +94,17 @@ DataFusion prepared-admission half; `TableScan::read_tasks` and the DataFusion
 `build_table_scan` helper return to their upstream shape. Measured against the
 same upstream commit by diffing each changed file and counting added lines
 outside the first top-level `#[cfg(test)] mod tests` block (the whole new
-`hooks.rs` counts), the production patch is now 381 added lines (247 in the
+`hooks.rs` counts), the production patch was then 381 added lines (247 in the
 changed files plus the 134-line `hooks.rs`), down 123 from 504 before FLA-242.
 
 FLA-243 re-homed query-scoped snapshot pinning out of the fork: `admit_current_table`
 (`datafusion/src/table/mod.rs`) was deleted because FlareDB now pins the loaded
 table itself when it resolves a foreign table for a statement (`IcebergStaticTableProvider`
 at its current snapshot), so the five added lines are gone.
+
+FLA-265 removed the last user of the `row_selection` hook (frozen upsert visibility over an
+owned cold scan), so the hook and its use in `pipeline.rs` are gone. The production patch is
+349 added lines (226 in the changed files plus the 123-line `hooks.rs`).
 
 ## FLA-254 spike: carried row delta prototype
 
@@ -128,8 +132,8 @@ this action has no upstream equivalent yet.
 Measured the same way as the patch above (added lines outside the first upstream
 `#[cfg(test)] mod tests`), the prototype adds **313 lines** and removes 23 across
 `transaction/{append,mod,row_delta,snapshot}.rs` (290 net; 119 of the added lines
-are the new action). The production patch above is 381 added lines, so the carried
-fork is 694 added lines. It is kept on its own commit, to be carried until
+are the new action). The production patch above is 349 added lines, so the carried
+fork is 662 added lines. It is kept on its own commit, to be carried until
 upstream #2203 (or its successor) lands or the implementation ticket replaces it;
 prefer upstreaming it over carrying it long-term. It has no fork tests, requires
 one data file per delete file, and refuses v3 tables.

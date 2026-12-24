@@ -96,30 +96,11 @@ impl IcebergSegmentSource {
     }
 
     /// Whether `catalog_name` names an attached Iceberg catalog. Used by the
-    /// planner to decide if a qualified table is foreign (routes to this source)
-    /// vs owned.
+    /// planner to decide if a qualified table is foreign and routes to this
+    /// source.
     #[must_use]
     pub fn is_foreign_catalog(&self, catalog_name: &str) -> bool {
         self.registry.has_catalog(catalog_name)
-    }
-
-    /// Resolve the servable segment for one known snapshot.
-    ///
-    /// `loaded` pins the raw-scan fallback to the same table generation as the
-    /// caller's capture. Returns `Ok(vec![])` when no `Ready` artifact is bound
-    /// to this snapshot.
-    pub async fn segments_for_snapshot(
-        &self,
-        table: &IcebergTableRef,
-        snapshot_id: i64,
-        loaded: Option<Arc<iceberg::table::Table>>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        let qualified = table.qualified();
-        let Some(artifact) = self.registry.ready_artifact(&qualified, snapshot_id) else {
-            return Ok(vec![]);
-        };
-        self.segments_for_artifact(table, snapshot_id, &artifact, loaded)
-            .await
     }
 
     /// Build the segment for exactly `artifact`, the one the statement's
@@ -129,25 +110,22 @@ impl IcebergSegmentSource {
         table: &IcebergTableRef,
         snapshot_id: i64,
         artifact: &crate::iceberg_startree::registry::ReadyArtifact,
-        loaded: Option<Arc<iceberg::table::Table>>,
+        loaded: Arc<iceberg::table::Table>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
         let qualified = table.qualified();
         let index = self
             .load_index(&table.catalog, &artifact.artifact_url, &qualified)
             .await?;
-        let mut segment = IcebergStarTreeSegment::new(
+        let segment = IcebergStarTreeSegment::new(
             Arc::from(qualified.as_str()),
             SnapshotId(snapshot_id),
             index,
             artifact.config.clone(),
-        );
-        if let Some(loaded) = loaded {
-            segment =
-                segment.with_fallback(Arc::new(super::scan_segment::IcebergScanProvider::new(
-                    loaded.as_ref().clone(),
-                    SnapshotId(snapshot_id),
-                )?));
-        }
+        )
+        .with_fallback(Arc::new(super::scan_segment::IcebergScanProvider::new(
+            loaded.as_ref().clone(),
+            SnapshotId(snapshot_id),
+        )?));
         Ok(vec![Arc::new(segment) as Arc<dyn Segment>])
     }
 

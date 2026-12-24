@@ -39,5 +39,4 @@ pub mod segment;
 pub mod source;
 
 pub use registry::{IcebergStarTreeRegistry, IcebergStarTreeStatus};
-pub use scan_segment::IcebergScanSegment;
 pub use source::IcebergSegmentSource;

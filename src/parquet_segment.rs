@@ -625,8 +625,7 @@ impl ParquetSegment {
         if !self.index_generation_matches() {
             return None;
         }
-        self.build_filter_snapshot(request)
-            .and_then(|filter| filter.bitmap())
+        self.scan_filter(request).and_then(|filter| filter.bitmap())
     }
 
     /// Whether a cached segment still describes the catalog's current data
@@ -827,7 +826,7 @@ impl Segment for ParquetSegment {
     }
 
     fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
-        self.build_filter_snapshot(request)
+        self.count_filter(request)
     }
 
     fn can_prune(&self, request: &AggregationRequest) -> bool {
@@ -1223,7 +1222,9 @@ impl ParquetSegment {
         false
     }
 
-    fn build_filter_snapshot(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+    /// Rows a raw scan may skip to. It can answer only some predicates: the
+    /// scan applies the whole WHERE clause to whatever this leaves.
+    fn scan_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
         // 1. Stats pruning first — handles ALL predicate types (equality,
         //    range, exclusion). If stats prove no rows can match, return an
         //    empty filter immediately.
@@ -1290,21 +1291,13 @@ impl ParquetSegment {
             filters.push(Box::new(InvertedIndexFilter::new(matching_bitmap)));
         }
 
-        // 3b. Range index — for range predicates where the column has a
-        //     range index on disk.
-        for rp in &request.range_predicates {
-            if let Some(range_bitmap) = self.range_match_internal(&rp.column) {
-                let lower = rp.lower.as_ref().and_then(|v| v.parse::<i64>().ok());
-                let upper = rp.upper.as_ref().and_then(|v| v.parse::<i64>().ok());
-                filters.push(Box::new(RangeIndexFilter::new(
-                    range_bitmap,
-                    lower,
-                    rp.lower_inclusive,
-                    upper,
-                    rp.upper_inclusive,
-                )));
-            }
-        }
+        // 3b. Range index — for each range predicate it can answer.
+        filters.extend(
+            request
+                .range_predicates
+                .iter()
+                .filter_map(|rp| self.range_filter(rp)),
+        );
 
         // If no index filters were collected, signal no optimization.
         if filters.is_empty() {
@@ -1313,16 +1306,89 @@ impl ParquetSegment {
 
         // 4. If this segment has a validity bitmap (upsert table), add it
         //    to the AND composition.
+        Some(self.compose_with_validity(filters))
+    }
+
+    /// The rows matching the whole WHERE clause, for a count that reads no
+    /// data. `None`, so the segment is scanned, unless every predicate is
+    /// answered exactly.
+    fn count_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+        if self.footer_proves_no_match(request) {
+            return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+        }
+        if !self.index_generation_matches()
+            || !request.in_predicates.is_empty()
+            || !request.exclusion_predicates.is_empty()
+        {
+            return None;
+        }
+
+        let mut filters: Vec<Box<dyn IndexFilter>> = Vec::new();
+        if !request.predicates.is_empty() {
+            let columns = || request.predicates.iter().map(|p| p.column.as_str());
+            if self.indexes.should_probe_bloom(columns()) {
+                let eq_pairs: Vec<(String, String)> = request
+                    .predicates
+                    .iter()
+                    .map(|p| (p.column.clone(), p.value.clone()))
+                    .collect();
+                if self.bloom_proves_absent(&eq_pairs) {
+                    return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+                }
+            }
+            if !self.indexes.should_probe_inverted(columns()) {
+                return None;
+            }
+            let matching = self.inverted_match_internal(&request.predicates)?;
+            filters.push(Box::new(InvertedIndexFilter::new(matching)));
+        }
+        for rp in &request.range_predicates {
+            filters.push(self.range_filter(rp)?);
+        }
+        if filters.is_empty() {
+            return None;
+        }
+        Some(self.compose_with_validity(filters))
+    }
+
+    /// The range index's answer to one predicate, `None` without an index on
+    /// the column or with a bound that is not an integer.
+    fn range_filter(
+        &self,
+        predicate: &crate::segment_query::RangePredicate,
+    ) -> Option<Box<dyn IndexFilter>> {
+        let range_bitmap = self.range_match_internal(&predicate.column)?;
+        let lower = match &predicate.lower {
+            Some(value) => Some(value.parse::<i64>().ok()?),
+            None => None,
+        };
+        let upper = match &predicate.upper {
+            Some(value) => Some(value.parse::<i64>().ok()?),
+            None => None,
+        };
+        Some(Box::new(RangeIndexFilter::new(
+            range_bitmap,
+            lower,
+            predicate.lower_inclusive,
+            upper,
+            predicate.upper_inclusive,
+        )))
+    }
+
+    /// AND the filters, and on an upsert table the rows still valid.
+    fn compose_with_validity(
+        &self,
+        mut filters: Vec<Box<dyn IndexFilter>>,
+    ) -> Box<dyn IndexFilter> {
         if let Some(ref valid_bitmap) = self.valid_doc_ids {
             filters.push(Box::new(ValidDocIdsFilter::new((**valid_bitmap).clone())));
         }
-
-        // Compose all filters with AND.
-        if filters.len() == 1 {
-            filters.into_iter().next()
-        } else {
-            Some(Box::new(AndFilter::new(filters)))
+        if filters.len() == 1
+            && let Some(only) = filters.pop()
+        {
+            return only;
         }
+        Box::new(AndFilter::new(filters))
     }
 
     fn can_prune_snapshot(&self, request: &AggregationRequest) -> bool {

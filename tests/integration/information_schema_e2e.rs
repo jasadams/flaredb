@@ -52,7 +52,6 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
         Some(Arc::clone(&inverted_cache)),
         Some(Arc::clone(&bloom_cache)),
         None,
-        Arc::clone(&planner_sink),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],

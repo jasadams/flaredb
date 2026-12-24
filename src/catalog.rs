@@ -50,6 +50,9 @@ fn is_default_fpp(fpp: &f64) -> bool {
 // Config hash helpers
 // ---------------------------------------------------------------------------
 
+/// Version of what an inverted index file holds; see [`RANGE_INDEX_FORMAT`].
+const INVERTED_INDEX_FORMAT: &str = "inverted-2";
+
 /// Compute a deterministic SHA-256 hash of an inverted index column list.
 ///
 /// Sorts the column names to produce a stable hash regardless of the order
@@ -57,9 +60,13 @@ fn is_default_fpp(fpp: &f64) -> bool {
 pub fn compute_inverted_index_hash(columns: &[String]) -> String {
     let mut sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
     sorted.sort_unstable();
-    let canonical = sorted.join(",");
+    let canonical = format!("{INVERTED_INDEX_FORMAT}:{}", sorted.join(","));
     sha256_hex(canonical.as_bytes())
 }
+
+/// Version of what an index file holds. It is part of the config hash, so a
+/// file written by an older build is rebuilt instead of being read.
+const RANGE_INDEX_FORMAT: &str = "range-3";
 
 /// Compute a deterministic SHA-256 hash of a range index column list.
 ///
@@ -68,7 +75,7 @@ pub fn compute_inverted_index_hash(columns: &[String]) -> String {
 pub fn compute_range_index_hash(columns: &[String]) -> String {
     let mut sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
     sorted.sort_unstable();
-    let canonical = sorted.join(",");
+    let canonical = format!("{RANGE_INDEX_FORMAT}:{}", sorted.join(","));
     sha256_hex(canonical.as_bytes())
 }
 

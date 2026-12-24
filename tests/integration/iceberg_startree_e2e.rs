@@ -500,7 +500,6 @@ impl Engine {
             None,
             None,
             None,
-            Arc::clone(&planner_sink),
         )
         .with_object_store_config(Arc::clone(&s3))
         .with_iceberg_segment_source(Arc::clone(&source));

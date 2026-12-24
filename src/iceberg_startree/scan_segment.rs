@@ -3,28 +3,18 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 5d: serve an owned table's **committed** cold tier from Iceberg with a
-//! plain scan — no star-tree required.
+//! Snapshot-bound `DataFusion` scan of an Iceberg table: the provider behind
+//! attached foreign tables, and the raw-scan fallback of their star-tree
+//! segments.
 //!
-//! [`IcebergScanSegment`] scans a committed snapshot's data files
-//! (`TableScan::to_arrow`, streaming from object storage — no local copy) and
-//! aggregates them through the **same** scan-aggregation path the local Parquet
-//! scan uses ([`crate::query_exec::execute_scan_query_public`]). It is the cold
-//! tier's fallback when no Ready owned star-tree is bound to the current
-//! snapshot, so the committed set is **always** servable from Iceberg by any
-//! node — the structural step that lets Iceberg be the source of truth for
-//! committed data (Decision E5: indexed-local → Iceberg-scan on the
-//! cold tier, a perf-for-correctness trade).
-//!
-//! Iceberg position/equality deletes and the admitted upsert validity bitmap
-//! apply together. Validity selects original file row positions before decode,
-//! preserving their meaning through row-group pruning and delete filtering.
+//! Iceberg plans the files and applies position and equality deletes;
+//! `DataFusion` owns predicates, limits, ordering and aggregation above the
+//! emitted Arrow stream.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
@@ -38,100 +28,6 @@ use datafusion::physical_plan::{
 use futures::{StreamExt, TryStreamExt};
 
 use crate::index_catalog::SnapshotId;
-use crate::segment_query::{AggregationRequest, Segment};
-
-/// A cold-tier segment that serves an owned table's committed data by scanning a
-/// committed Iceberg snapshot directly (no star-tree).
-pub struct IcebergScanSegment {
-    /// The table and snapshot the owned capture resolved together. Holding the
-    /// loaded table means execution never loads the catalog again.
-    table: Arc<iceberg::table::Table>,
-    snapshot_id: SnapshotId,
-    /// `catalog.namespace.table`, for logs / the registered scan-view name.
-    qualified: Arc<str>,
-}
-
-impl std::fmt::Debug for IcebergScanSegment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IcebergScanSegment")
-            .field("qualified", &self.qualified)
-            .field("snapshot_id", &self.snapshot_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl IcebergScanSegment {
-    /// Build a scan segment from the table the owned capture loaded.
-    #[must_use]
-    pub const fn new(
-        snapshot_id: SnapshotId,
-        qualified: Arc<str>,
-        table: Arc<iceberg::table::Table>,
-    ) -> Self {
-        Self {
-            table,
-            snapshot_id,
-            qualified,
-        }
-    }
-
-    /// The provider is built from the captured table; execution performs no
-    /// catalog load.
-    pub fn scan_provider(&self) -> Result<IcebergScanProvider> {
-        IcebergScanProvider::new(self.table.as_ref().clone(), self.snapshot_id)
-    }
-    /// Execute worker-local operators with the invoking query's runtime and
-    /// memory budget. Snapshot/FileIO ownership stays in the storage adapter.
-    async fn query_with_execution(
-        &self,
-        request: &AggregationRequest,
-        execution: Option<&crate::query_exec::ScanExecutionContext>,
-    ) -> Result<RecordBatch> {
-        let provider = self.scan_provider()?;
-        let ctx = crate::query_exec::local_scan_context(execution, None)?;
-        let view = "iceberg_cold_scan";
-        ctx.register_table(view, Arc::new(provider))
-            .with_context(|| format!("failed to register scan view for '{}'", self.qualified))?;
-        crate::query_exec::execute_scan_query_public(&ctx, view, request)
-            .await
-            .with_context(|| format!("failed to aggregate cold scan for '{}'", self.qualified))
-    }
-}
-
-#[async_trait::async_trait]
-impl Segment for IcebergScanSegment {
-    async fn prepare_scan_provider(
-        self: Arc<Self>,
-        _request: &AggregationRequest,
-    ) -> Result<Option<Arc<dyn TableProvider>>> {
-        Ok(Some(Arc::new(Self::scan_provider(&self)?)))
-    }
-
-    fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        // Sync entry (the rayon/fallback path): bridge to the async scan. Runs on
-        // the multi-threaded runtime worker, where block_in_place is valid.
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.query_async(request))
-        })
-    }
-
-    async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        self.query_with_execution(request, None).await
-    }
-
-    async fn query_async_with_execution(
-        &self,
-        request: &AggregationRequest,
-        execution: &crate::query_exec::ScanExecutionContext,
-    ) -> Result<RecordBatch> {
-        self.query_with_execution(request, Some(execution)).await
-    }
-
-    /// A plain scan never answers from an index — it always reads data.
-    fn can_use_index(&self, _request: &AggregationRequest) -> bool {
-        false
-    }
-}
 
 /// Snapshot-bound Iceberg storage adapter.
 ///
@@ -146,19 +42,9 @@ pub struct IcebergScanProvider {
     /// statement, so it scans as empty rather than reloading the catalog.
     snapshot_id: Option<SnapshotId>,
     schema: SchemaRef,
-    validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
 }
 
 impl IcebergScanProvider {
-    /// Frozen upsert visibility keyed by immutable file URL, in original row IDs.
-    #[must_use]
-    pub fn with_validity(
-        mut self,
-        validity: std::collections::HashMap<String, roaring::RoaringBitmap>,
-    ) -> Self {
-        self.validity = Some(Arc::new(validity));
-        self
-    }
     /// Retain the loaded metadata rather than resolving the current snapshot
     /// again when a worker begins consuming batches.
     pub fn new(table: iceberg::table::Table, snapshot_id: SnapshotId) -> Result<Self> {
@@ -190,7 +76,6 @@ impl IcebergScanProvider {
             table: Arc::new(table),
             snapshot_id,
             schema: Arc::new(declared),
-            validity: None,
         })
     }
 
@@ -248,10 +133,8 @@ impl TableProvider for IcebergScanProvider {
             .select(columns)
             .build()
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        check_frozen_visibility(&scan, self.validity.as_deref()).await?;
         Ok(Arc::new(IcebergScanExec {
             scan: Arc::new(scan),
-            validity: self.validity.as_ref().map(Arc::clone),
             snapshot_id,
             source_schema: Arc::clone(&schema),
             properties,
@@ -259,39 +142,10 @@ impl TableProvider for IcebergScanProvider {
     }
 }
 
-/// The frozen upsert visibility is captured with the snapshot: every file the
-/// scan can ever read from it must have its row positions. Checking the planned
-/// tasks keeps that proof with the plan that uses it.
-async fn check_frozen_visibility(
-    scan: &iceberg::scan::TableScan,
-    validity: Option<&std::collections::HashMap<String, roaring::RoaringBitmap>>,
-) -> DataFusionResult<()> {
-    let Some(validity) = validity else {
-        return Ok(());
-    };
-    let tasks = scan
-        .plan_files()
-        .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    for task in &tasks {
-        if !validity.contains_key(task.data_file_path()) {
-            return Err(DataFusionError::Plan(format!(
-                "frozen upsert visibility missing immutable file: {}",
-                task.data_file_path()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Worker-local stream leaf; no query-wide batch collection or `MemTable`.
 #[derive(Debug)]
 pub struct IcebergScanExec {
     scan: Arc<iceberg::scan::TableScan>,
-    validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
     snapshot_id: SnapshotId,
     source_schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -341,10 +195,7 @@ impl ExecutionPlan for IcebergScanExec {
                 "Iceberg scan has one partition".into(),
             ));
         }
-        let hooks = visibility_hooks(
-            storage_hooks(&context),
-            self.validity.as_ref().map(Arc::clone),
-        );
+        let hooks = storage_hooks(&context);
         let scan = Arc::clone(&self.scan);
         let source_schema = Arc::clone(&self.source_schema);
         // Iceberg's reader loads equality-delete keys independently of the
@@ -373,125 +224,6 @@ impl ExecutionPlan for IcebergScanExec {
             self.schema(),
             stream,
         )))
-    }
-}
-
-#[derive(Debug)]
-struct VisibilityHooks {
-    inner: Arc<dyn iceberg::arrow::ParquetReadHooks>,
-    validity: Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>,
-}
-fn visibility_hooks(
-    inner: Arc<dyn iceberg::arrow::ParquetReadHooks>,
-    validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
-) -> Arc<dyn iceberg::arrow::ParquetReadHooks> {
-    match validity {
-        None => inner,
-        Some(validity) => Arc::new(VisibilityHooks { inner, validity }),
-    }
-}
-impl iceberg::arrow::ParquetReadHooks for VisibilityHooks {
-    fn wrap_reader(
-        &self,
-        context: iceberg::arrow::ParquetReadContext,
-        reader: Box<dyn parquet::arrow::async_reader::AsyncFileReader>,
-    ) -> iceberg::Result<Box<dyn parquet::arrow::async_reader::AsyncFileReader>> {
-        self.inner.wrap_reader(context, reader)
-    }
-    fn read_raw(
-        &self,
-        scan: iceberg::arrow::RawParquetScan,
-    ) -> futures::future::BoxFuture<
-        'static,
-        iceberg::Result<Option<iceberg::scan::ArrowRecordBatchStream>>,
-    > {
-        if self.validity.contains_key(scan.task.data_file_path()) {
-            Box::pin(async { Ok(None) })
-        } else {
-            self.inner.read_raw(scan)
-        }
-    }
-    fn row_selection(
-        &self,
-        task: &iceberg::scan::FileScanTask,
-        groups: &[parquet::file::metadata::RowGroupMetaData],
-        selected: &Option<Vec<usize>>,
-    ) -> iceberg::Result<Option<parquet::arrow::arrow_reader::RowSelection>> {
-        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
-        let inherited = self.inner.row_selection(task, groups, selected)?;
-        let valid = self.validity.get(task.data_file_path()).ok_or_else(|| {
-            iceberg::Error::new(
-                iceberg::ErrorKind::DataInvalid,
-                "frozen upsert visibility missing immutable file",
-            )
-            .with_context("file", task.data_file_path())
-        })?;
-        let row_count = |count: u64| {
-            usize::try_from(count).map_err(|error| {
-                iceberg::Error::new(
-                    iceberg::ErrorKind::DataInvalid,
-                    "row selection length exceeds platform size",
-                )
-                .with_source(error)
-            })
-        };
-        let mut selectors = Vec::new();
-        let mut base = 0u64;
-        for (index, group) in groups.iter().enumerate() {
-            let count = u64::try_from(group.num_rows()).map_err(|error| {
-                iceberg::Error::new(
-                    iceberg::ErrorKind::DataInvalid,
-                    "negative Parquet row count",
-                )
-                .with_source(error)
-            })?;
-            let end = base.checked_add(count).ok_or_else(|| {
-                iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "row position overflow")
-            })?;
-            if selected
-                .as_ref()
-                .is_none_or(|selected| selected.contains(&index))
-            {
-                let start = u32::try_from(base).map_err(|error| {
-                    iceberg::Error::new(
-                        iceberg::ErrorKind::DataInvalid,
-                        "upsert row ID exceeds u32",
-                    )
-                    .with_source(error)
-                })?;
-                let stop = u32::try_from(end).map_err(|error| {
-                    iceberg::Error::new(
-                        iceberg::ErrorKind::DataInvalid,
-                        "upsert row ID exceeds u32",
-                    )
-                    .with_source(error)
-                })?;
-                let mut invalid = roaring::RoaringBitmap::new();
-                invalid.insert_range(start..stop);
-                invalid -= valid;
-                if invalid.len() == count {
-                    selectors.push(RowSelector::skip(row_count(count)?));
-                } else {
-                    let mut position = base;
-                    for row in invalid.iter().map(u64::from) {
-                        if row > position {
-                            selectors.push(RowSelector::select(row_count(row - position)?));
-                        }
-                        selectors.push(RowSelector::skip(1));
-                        position = row + 1;
-                    }
-                    if position < end {
-                        selectors.push(RowSelector::select(row_count(end - position)?));
-                    }
-                }
-            }
-            base = end;
-        }
-        let selection = RowSelection::from(selectors);
-        Ok(Some(match inherited {
-            Some(inherited) => inherited.intersection(&selection),
-            None => selection,
-        }))
     }
 }
 
@@ -530,105 +262,15 @@ mod tests {
 
     use super::*;
     use crate::iceberg_sink::{IcebergSink, OffsetWatermark};
-    use crate::segment_query::{AggFunction, AggregateExpr};
-
-    #[test]
-    fn frozen_visibility_keeps_absolute_ids_after_row_group_pruning() {
-        use iceberg::arrow::ParquetReadHooks;
-        use parquet::arrow::arrow_reader::{
-            ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
-        };
-        #[derive(Debug)]
-        struct NoopHooks;
-        impl ParquetReadHooks for NoopHooks {}
-        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
-            "id",
-            DataType::Int64,
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5]))],
-        )
-        .unwrap();
-        let mut bytes = Vec::new();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            &mut bytes,
-            schema.clone(),
-            Some(
-                parquet::file::properties::WriterProperties::builder()
-                    .set_max_row_group_row_count(Some(2))
-                    .build(),
-            ),
-        )
-        .unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
-        let task = iceberg::scan::FileScanTask::builder()
-            .with_file_size_in_bytes(1)
-            .with_start(0)
-            .with_length(1)
-            .with_data_file_path("immutable".into())
-            .with_data_file_format(iceberg::spec::DataFileFormat::Parquet)
-            .with_schema(Arc::new(
-                iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(&schema).unwrap(),
-            ))
-            .with_project_field_ids(vec![1])
-            .with_case_sensitive(false)
-            .build()
-            .unwrap();
-        let hooks = VisibilityHooks {
-            inner: Arc::new(NoopHooks),
-            validity: Arc::new(HashMap::from([(
-                "immutable".into(),
-                roaring::RoaringBitmap::from_iter([0, 2, 4]),
-            )])),
-        };
-        let selected = hooks
-            .row_selection(&task, reader.metadata().row_groups(), &Some(vec![2]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            selected,
-            RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(1)])
-        );
-        let selected = hooks
-            .row_selection(&task, reader.metadata().row_groups(), &Some(vec![1, 2]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            selected,
-            RowSelection::from(vec![
-                RowSelector::select(1),
-                RowSelector::skip(1),
-                RowSelector::select(1),
-                RowSelector::skip(1)
-            ])
-        );
-        let selected = hooks
-            .row_selection(&task, reader.metadata().row_groups(), &Some(vec![0, 2]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            selected,
-            RowSelection::from(vec![
-                RowSelector::select(1),
-                RowSelector::skip(1),
-                RowSelector::select(1),
-                RowSelector::skip(1)
-            ])
-        );
-    }
+    use datafusion::arrow::record_batch::RecordBatch;
 
     async fn verify_stream_and_snapshot(
         sink: &IcebergSink,
-        seg: &IcebergScanSegment,
+        provider: IcebergScanProvider,
         schema: &SchemaRef,
         batch: &RecordBatch,
         snapshot_id: i64,
     ) {
-        let provider = seg.scan_provider().expect("snapshot provider");
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         let plan = provider
             .scan(&ctx.state(), Some(&vec![2, 1]), &[], None)
@@ -712,53 +354,10 @@ mod tests {
         );
     }
 
-    async fn verify_invoking_execution_context(seg: &IcebergScanSegment) {
-        let config = crate::default_session_config()
-            .with_batch_size(2)
-            .with_target_partitions(3);
-        let invoking = SessionContext::new_with_config(config.clone());
-        let execution = crate::query_exec::ScanExecutionContext {
-            config,
-            runtime: Arc::clone(&invoking.runtime_env()),
-        };
-        let local = crate::query_exec::local_scan_context(Some(&execution), None)
-            .expect("local execution context");
-        assert!(Arc::ptr_eq(&local.runtime_env(), &execution.runtime));
-        assert_eq!(local.copied_config().batch_size(), 2);
-        assert_eq!(local.copied_config().target_partitions(), 3);
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![AggregateExpr {
-                column: "v".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        };
-        let batch = seg
-            .query_async_with_execution(&request, &execution)
-            .await
-            .expect("aggregate with invoking execution options");
-        assert_eq!(
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("sum")
-                .value(0),
-            60
-        );
-    }
-
-    /// Contract: a committed append-only segment with NO star-tree is served by
-    /// scanning the Iceberg snapshot directly and aggregating it — proving the
-    /// cold tier no longer depends on a local star-tree (Phase 5d). Container-free
-    /// (`MemoryCatalog` + a tempdir warehouse: `commit_segment` writes a real data
-    /// file, `to_arrow` reads it back).
+    /// The provider reads the snapshot it was built over, with the declared
+    /// types, whatever is committed afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn scans_committed_append_only_data_from_iceberg() {
+    async fn provider_reads_the_pinned_snapshot() {
         let tmp = tempfile::tempdir().expect("tmp");
         let warehouse = tmp.path().to_str().expect("utf8").to_owned();
         let memcat: Arc<dyn Catalog> = Arc::new(
@@ -816,58 +415,8 @@ mod tests {
             "events".to_owned(),
         );
         let loaded = memcat.load_table(&ident).await.expect("load owned table");
-        let seg = IcebergScanSegment::new(
-            SnapshotId(snapshot_id),
-            Arc::from("flaredb-owned.flaredb.events"),
-            Arc::new(loaded),
-        );
-
-        verify_stream_and_snapshot(&sink, &seg, &schema, &batch, snapshot_id).await;
-        verify_invoking_execution_context(&seg).await;
-
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "v".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        };
-
-        let result = seg
-            .query_async(&request)
-            .await
-            .expect("cold scan + aggregate");
-
-        // Column 0 = group key (country), column 1 = SUM(v).
-        let countries = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("country col");
-        let sums = result
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("sum col");
-        let mut by: HashMap<String, i64> = HashMap::new();
-        for i in 0..result.num_rows() {
-            by.insert(countries.value(i).to_owned(), sums.value(i));
-        }
-        assert_eq!(by.get("US"), Some(&40), "US = 10 + 30, served from Iceberg");
-        assert_eq!(by.get("DE"), Some(&20), "DE = 20, served from Iceberg");
-        assert_eq!(by.len(), 2, "exactly the two committed groups");
-
-        // Execution must not reload the catalog: the segment owns the table the
-        // owned capture resolved.
-        memcat
-            .drop_table(&ident)
-            .await
-            .expect("drop the catalog entry");
-        seg.scan_provider()
-            .expect("the captured table needs no catalog reload");
+        let provider =
+            IcebergScanProvider::new(loaded, SnapshotId(snapshot_id)).expect("snapshot provider");
+        verify_stream_and_snapshot(&sink, provider, &schema, &batch, snapshot_id).await;
     }
 }

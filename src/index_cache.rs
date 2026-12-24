@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::io::BufReader;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -44,9 +45,10 @@ impl CacheableIndex for StarTreeIndex {
 
 impl CacheableIndex for InvertedIndex {
     fn load_from_path(path: &Path) -> Result<Self> {
-        let mut file = std::fs::File::open(path)
+        let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open inverted index: {}", path.display()))?;
-        Self::read_from(&mut file)
+        // Parsed a few bytes at a time, so unbuffered it is a system call each.
+        Self::read_from(&mut BufReader::new(file))
     }
 
     fn estimated_byte_size(&self) -> usize {
@@ -60,9 +62,10 @@ impl CacheableIndex for InvertedIndex {
 
 impl CacheableIndex for RangeBitmap {
     fn load_from_path(path: &Path) -> Result<Self> {
-        let mut file = std::fs::File::open(path)
+        let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open range index: {}", path.display()))?;
-        Self::deserialize(&mut file)
+        // Parsed a few bytes at a time, so unbuffered it is a system call each.
+        Self::deserialize(&mut BufReader::new(file))
     }
 
     fn estimated_byte_size(&self) -> usize {

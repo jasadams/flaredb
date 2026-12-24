@@ -173,7 +173,6 @@ fn star_tree_session(
         Some(Arc::clone(&inverted)),
         Some(Arc::clone(&bloom)),
         None,
-        Arc::clone(&sink),
     )
     .with_bitmap_registry(bitmaps.clone())
     .with_iceberg_segment_source(source)

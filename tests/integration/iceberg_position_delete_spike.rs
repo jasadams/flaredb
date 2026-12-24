@@ -420,7 +420,7 @@ fn replaced_positions(
 }
 
 /// Run the production owned-query path (`SELECT COUNT(*)` takes the upsert
-/// SegmentQuery branch, whose hybrid split captures the committed generation).
+/// `SegmentQuery` branch over the published segments).
 async fn owned_count(ctx: &SessionContext) -> Result<usize> {
     let batches = ctx
         .sql("SELECT COUNT(*) FROM accounts")
@@ -719,7 +719,7 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
     assert_eq!(latest, ["1,a1", "2,c2", "3,b3", "4,a4", "6,f6"]);
 
     // Reader two: FlareDB's IcebergScanProvider, the TableScan path used for
-    // foreign Iceberg tables and the owned cold-scan fallback.
+    // foreign Iceberg tables.
     let snapshot_id = table
         .metadata()
         .current_snapshot_id()
@@ -753,20 +753,11 @@ async fn upsert_seals_publish_position_deletes_for_replaced_rows() -> Result<()>
         "position deletes must be an applied delete kind for a star-tree build"
     );
 
-    // The real owned-query path after the first delete commit must now fail: the
-    // hybrid split captures the committed generation, and recovery refuses a
-    // row-delta snapshot in the owned append ancestry. This is the gap ticket 4
-    // must close; the hand-built SegmentTable this test used to assert around
-    // bypassed the real planner.
-    let error = owned_count(&owned_ctx)
-        .await
-        .expect_err("owned query path must fail on the row-delta ancestry today");
-    let rendered = format!("{error:#}");
-    println!("after deletes, owned query path error: {rendered}");
-    assert!(
-        rendered.contains("append-only snapshot history"),
-        "expected the recovery refusal, got: {rendered}"
-    );
+    // FlareDB's own queries read the published segments and their validity
+    // bitmaps, never the Iceberg snapshot, so a row delta committed outside the
+    // seal path does not change their answer. (Recovery still refuses a
+    // row-delta snapshot in the owned append ancestry.)
+    assert_eq!(owned_count(&owned_ctx).await?, count_before);
 
     Ok(())
 }

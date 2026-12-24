@@ -61,11 +61,10 @@ use rust_olap::file_load::load_file;
 use rust_olap::index_state::SidecarKind;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
-use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
+use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
 // ---------------------------------------------------------------------------
 // Plan rendering, normalisation, and snapshots (FLA-194, FLA-201)
@@ -1051,25 +1050,21 @@ pub fn oracle_session() -> SessionContext {
     )
 }
 
-/// The single test session builder. It calls `rust_olap::session::build_session`,
-/// the same function the server uses, so the config, optimizer rule, query
-/// planner, `DISTINCTCOUNTHLL` udaf and (when `s3_config` is given) S3 store
-/// are the server's. Around it the harness wires the caches and
-/// `OlapSchema` the way `src/main.rs` does. `None` for `s3_config` is a
-/// local-only run; pass [`in_memory_s3_config`] for an S3-configured run over
-/// the in-memory store `tests/integration/s3_inmemory_e2e.rs` uses.
+/// The single test session builder. It calls
+/// `rust_olap::session::build_server_session`, the function `src/main.rs`
+/// wires the server's optimizer, planner, storage handles and `public` schema
+/// with, so a query plans here as it does on the server. Around it the harness
+/// builds the caches and `OlapSchema`. `None` for `s3_config` is a local-only
+/// run; pass [`in_memory_s3_config`] for an S3-configured run over the
+/// in-memory store `tests/integration/s3_inmemory_e2e.rs` uses.
 ///
 /// One deliberate deviation: `target_partitions` is pinned to
 /// [`TEST_TARGET_PARTITIONS`] instead of the machine's core count. The plan
 /// text embeds the partition count (`RepartitionExec`/`RoundRobinBatch`), so
 /// an unpinned session renders different plans on a 10-core dev Mac and a
 /// 4-vCPU CI runner with no plan change; pinning keeps the FLA-194 baseline
-/// snapshots identical everywhere.
-///
-/// Deliberately omitted because they carry no plan-shape influence or need
-/// production infrastructure the test harness does not have: the Iceberg
-/// registry/source/sink wiring (FLA-200 scope), the shared memory pool /
-/// `RuntimeEnv` sizing, and the Iceberg read hooks extension.
+/// snapshots identical everywhere. The memory pool is `DataFusion`'s default
+/// unless a runtime is passed.
 ///
 /// Returns the session, the shared inverted-index cache (so tests can assert
 /// how many inverted-index loads a query triggers on the `SegmentQuery`
@@ -1206,49 +1201,32 @@ pub fn create_test_session_with_metadata_cache(
     // `build_object_store_config(&cli)?`.
     .with_object_store_config(s3_config.clone());
 
-    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let mut segment_query_planner = SegmentQueryPlanner::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        index_cache,
-        Some(Arc::clone(&inverted_cache)),
-        Some(bloom_cache),
-        Some(range_cache),
-        Arc::clone(&sink),
-    )
-    .with_column_cache(Arc::clone(&column_cache))
-    .with_metadata_cache(Arc::clone(&metadata_cache))
-    .with_bitmap_registry(bitmap_registry);
     // The statement capture comes from OlapSchema's live provider override, so
     // the planner no longer holds a mutable/provider registry of its own.
     let _ = mutable_registry;
-    // main.rs wires the planner's object-store config only when S3 is
-    // configured.
-    if let Some(ref s3) = s3_config {
-        segment_query_planner = segment_query_planner.with_object_store_config(Arc::clone(s3));
-    }
-    let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(segment_query_planner)],
-    };
-
-    let config = rust_olap::default_session_config()
+    let ctx = rust_olap::session::build_server_session(rust_olap::session::ServerSessionParts {
         // Pinned for cross-machine plan determinism (FLA-194 finding 1);
         // `main.rs` leaves the machine default.
-        .with_target_partitions(TEST_TARGET_PARTITIONS)
-        .with_extension(Arc::clone(&sink));
-    let mut parts =
-        rust_olap::session::SessionParts::new(optimizer, query_planner, Arc::clone(&sink));
-    parts.config = config;
-    parts.object_store = s3_config;
-    parts.runtime_env = runtime_env;
-    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
-    ctx.catalog("datafusion")
-        .expect("default catalog")
-        .register_schema("public", Arc::new(olap_schema))
-        .expect("register schema");
+        config: rust_olap::default_session_config().with_target_partitions(TEST_TARGET_PARTITIONS),
+        runtime_env,
+        schema: olap_schema,
+        catalog: Arc::clone(catalog),
+        data_dir: data_dir.to_path_buf(),
+        index_cache,
+        inverted_cache: Arc::clone(&inverted_cache),
+        bloom_cache,
+        range_cache,
+        column_cache,
+        metadata_cache,
+        sink,
+        bitmap_registry,
+        iceberg_registry: Arc::new(rust_olap::iceberg_startree::IcebergStarTreeRegistry::new()),
+        object_store: s3_config,
+    })
+    .expect("build FlareDB session");
     (ctx, inverted_cache, table_providers)
 }
 
