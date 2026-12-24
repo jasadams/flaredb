@@ -500,7 +500,7 @@ impl CatalogCapture {
         let star_tree_hash = reader
             .star_tree
             .as_ref()
-            .map(crate::star_tree::config::StarTreeConfig::config_hash);
+            .and_then(|config| config.config_hash(&reader.schema).ok());
         let handle = handle
             .with_index_columns(
                 reader.inverted_columns.clone(),

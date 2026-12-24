@@ -24,10 +24,10 @@ use tempfile::TempDir;
 use rust_olap::bitmap_registry;
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 use rust_olap::upsert::manager::PartitionUpsertManager;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
@@ -570,7 +570,7 @@ fn multiple_upserts_on_same_pk() {
 ///   (a) reading both segments with bitmaps sourced from the registry (not
 ///       disk) produces the correct non-invalidated rows, and
 ///   (b) a `SELECT COUNT(*)` through the full DataFusion pipeline (which
-///       routes through `SegmentQueryPlanner` with the bitmap registry
+///       routes through `StarTreePlanner` with the bitmap registry
 ///       attached) returns the correct count.
 ///
 /// No validity file is written to disk — the in-memory registry
@@ -786,7 +786,7 @@ async fn bitmap_registry_invalidation_across_segments() {
 
     // ── Step 12: Query COUNT(*) through full DataFusion pipeline ─────
     // The COUNT(*) query goes through StarTreeOptimizer -> SegmentQueryNode
-    // -> SegmentQueryPlanner -> build_cached_segments, which reads bitmaps
+    // -> StarTreePlanner -> build_cached_segments, which reads bitmaps
     // from the in-memory registry via bitmap_from_registry_or_disk.
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
@@ -808,7 +808,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
+    let segment_query_planner = StarTreePlanner::new(Arc::clone(&catalog));
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
@@ -1020,7 +1020,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
+    let segment_query_planner = StarTreePlanner::new(Arc::clone(&catalog));
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
@@ -1111,11 +1111,8 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         "GROUP BY total ({group_by_total}) must match COUNT(*) ({metadata_count}) — both must agree on live-row semantics"
     );
 
-    // ── Step 11: Assert query path is SegmentQuery (not DataFusionScan) ─
-    // Per CLAUDE.md: "Every ticket that adds or modifies index behavior MUST
-    // include tests that assert the query path." The GROUP BY query must be
-    // rewritten by try_upsert_aggregate to SegmentQueryExec, proving the
-    // optimizer routes upsert aggregates through the bitmap-aware path.
+    // ── Step 11: No index takes part, so this is DataFusion's own scan, ─
+    // which reads the live rows only.
     let group_sql =
         format!("SELECT name, COUNT(*) AS cnt FROM {table_name} GROUP BY name ORDER BY name");
     let group_df2 = ctx
@@ -1129,12 +1126,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let path_info = rust_olap::query_path::extract_query_path(&group_plan);
     assert_eq!(
         path_info.path,
-        rust_olap::query_path::QueryPath::SegmentQuery,
-        "GROUP BY on upsert table must use SegmentQuery path (not DataFusionScan) — \
-         try_upsert_aggregate should rewrite the query to SegmentQueryExec. Got: {path_info:?}"
-    );
-    assert!(
-        path_info.total_segments > 0,
-        "SegmentQuery path should involve at least one segment, got: {path_info:?}"
+        rust_olap::query_path::QueryPath::DataFusionScan,
+        "{path_info:?}"
     );
 }

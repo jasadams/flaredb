@@ -14,7 +14,7 @@
 //! inverted prune-probes when `can_use_star_tree(request)` is true. The in-memory
 //! stats prune stays unconditional.
 //!
-//! These tests drive the real `SegmentQueryPlanner` -> `SegmentQueryExec::new`
+//! These tests drive the real `StarTreePlanner` -> `SegmentQueryExec::new`
 //! -> `Segment::can_prune` path by BUILDING the physical plan (where `can_prune`
 //! runs), and assert the index-LOAD path via `InvertedIndexCache::miss_count()`
 //! per the CLAUDE.md query-path rule. A result-only test would pass with or
@@ -58,10 +58,10 @@ use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 
 /// Budget large enough that nothing is evicted: the Fix B retention assertion
 /// relies on the second plan finding the index resident.
@@ -252,7 +252,7 @@ impl Harness {
 }
 
 /// Build a `SessionContext` wired with the same budgeted shared caches on BOTH
-/// `OlapSchema` and the `SegmentQueryPlanner` — exactly how `main.rs` wires the
+/// `OlapSchema` and the `StarTreePlanner` — exactly how `main.rs` wires the
 /// live server. Caches are passed by `Arc::clone`, so the instances the tests
 /// read are the instances the query path consults.
 fn build_session(
@@ -270,7 +270,7 @@ fn build_session(
     .with_star_tree_cache(Arc::clone(&caches.star_tree));
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(catalog));
+    let segment_query_planner = StarTreePlanner::new(Arc::clone(catalog));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };

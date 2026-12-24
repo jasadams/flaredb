@@ -53,9 +53,7 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use parquet::file::properties::WriterProperties;
 
-use rust_olap::iceberg_startree::segment::IcebergStarTreeSegment;
 use rust_olap::index_catalog::SnapshotId;
-use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
 use rust_olap::star_tree::builder::StarTreeBuilder;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -213,20 +211,6 @@ fn star_tree_config() -> StarTreeConfig {
     }
 }
 
-fn sum_by_country_request() -> AggregationRequest {
-    AggregationRequest {
-        group_by: vec!["country".to_owned()],
-        aggregates: vec![AggregateExpr {
-            column: "duration_ms".to_owned(),
-            function: AggFunction::Sum,
-        }],
-        predicates: vec![],
-        range_predicates: vec![],
-        exclusion_predicates: vec![],
-        in_predicates: vec![],
-    }
-}
-
 /// The reader must drop the equality-deleted (`JP`) rows, and a star-tree built
 /// from those post-delete rows must answer the post-delete aggregate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -294,31 +278,26 @@ async fn star_tree_over_post_delete_rows_excludes_deleted() {
     // ── Feature proof: a star-tree built from the post-delete rows serves the
     //    post-delete aggregate (the path Phase 2b's build feeds). ──
     let index = Arc::new(StarTreeBuilder::build(&batches, &star_tree_config()).expect("build"));
-    let segment = IcebergStarTreeSegment::new(
-        Arc::from("lake.bench.events"),
-        SnapshotId(1),
-        index,
-        star_tree_config(),
+    use datafusion::arrow::array::Array as _;
+    let (groups, states) = crate::common::star_tree_states(
+        &index,
+        &[],
+        &["country".to_owned()],
+        &[("duration_ms".to_owned(), AggregationFunction::Sum)],
     );
-    assert!(segment.can_use_index(&sum_by_country_request()));
-    let answer = segment
-        .query(&sum_by_country_request())
-        .expect("star-tree query");
-
-    let countries = answer
-        .column(0)
+    let countries = groups[0]
         .as_any()
         .downcast_ref::<StringArray>()
         .expect("country group key");
-    let star_sums = answer
-        .column(1)
+    let star_sums = states[0]
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("int64 sum");
-    let mut got: Vec<(String, i64)> = (0..answer.num_rows())
-        .map(|i| (countries.value(i).to_owned(), star_sums.value(i)))
-        .collect();
-    got.sort();
+    let mut merged = std::collections::BTreeMap::<String, i64>::new();
+    for row in 0..countries.len() {
+        *merged.entry(countries.value(row).to_owned()).or_default() += star_sums.value(row);
+    }
+    let got: Vec<(String, i64)> = merged.into_iter().collect();
     assert_eq!(
         got,
         vec![("DE".to_owned(), 80), ("US".to_owned(), 70)],

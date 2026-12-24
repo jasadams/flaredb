@@ -25,11 +25,8 @@ use iceberg::Catalog;
 use sha2::{Digest, Sha256};
 
 use crate::iceberg_startree::registry::IcebergStarTreeRegistry;
-use crate::iceberg_startree::segment::IcebergStarTreeSegment;
 use crate::index_cache::StarTreeIndexCache;
-use crate::index_catalog::SnapshotId;
 use crate::object_storage::{ObjectStorageConfig, key_from_s3_url};
-use crate::segment_query::Segment;
 
 /// A fully-qualified foreign Iceberg table reference (`catalog.namespace.table`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,30 +94,15 @@ impl IcebergSegmentSource {
         self.registry.has_catalog(catalog_name)
     }
 
-    /// Build the segment for exactly `artifact`, the one the statement's
-    /// optimizer chose. No registry lookup happens here.
-    pub(crate) async fn segments_for_artifact(
+    /// The index of exactly `artifact`, the one the statement's optimizer
+    /// chose. No registry lookup happens here.
+    pub(crate) async fn index_for_artifact(
         &self,
         table: &IcebergTableRef,
-        snapshot_id: i64,
         artifact: &crate::iceberg_startree::registry::ReadyArtifact,
-        loaded: Arc<iceberg::table::Table>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        let qualified = table.qualified();
-        let index = self
-            .load_index(&table.catalog, &artifact.artifact_url, &qualified)
-            .await?;
-        let segment = IcebergStarTreeSegment::new(
-            Arc::from(qualified.as_str()),
-            SnapshotId(snapshot_id),
-            index,
-            artifact.config.clone(),
-        )
-        .with_fallback(Arc::new(super::scan_segment::IcebergScanProvider::new(
-            loaded.as_ref().clone(),
-            SnapshotId(snapshot_id),
-        )?));
-        Ok(vec![Arc::new(segment) as Arc<dyn Segment>])
+    ) -> Result<Arc<crate::star_tree::builder::StarTreeIndex>> {
+        self.load_index(&table.catalog, &artifact.artifact_url, &table.qualified())
+            .await
     }
 
     /// Download the artifact (if not already cached locally) and load it through

@@ -3,5 +3,6 @@ source: tests/integration/common/mod.rs
 description: "SELECT name, SUM(c_i8), MIN(c_i8), MAX(c_i8), COUNT(c_i8), SUM(c_i16), MIN(c_i16), MAX(c_i16), COUNT(c_i16), SUM(c_i32), MIN(c_i32), MAX(c_i32), COUNT(c_i32), SUM(c_i64), MIN(c_i64), MAX(c_i64), COUNT(c_i64), SUM(c_u8), MIN(c_u8), MAX(c_u8), COUNT(c_u8), SUM(c_u16), MIN(c_u16), MAX(c_u16), COUNT(c_u16), SUM(c_u32), MIN(c_u32), MAX(c_u32), COUNT(c_u32), SUM(c_u64), MIN(c_u64), MAX(c_u64), COUNT(c_u64), SUM(c_f32), MIN(c_f32), MAX(c_f32), COUNT(c_f32), SUM(c_f64), MIN(c_f64), MAX(c_f64), COUNT(c_f64) FROM t WHERE name = 'b' AND d = 0 GROUP BY name"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[name], aggregates=40
+AggregateExec: mode=FinalPartitioned, gby=[name@0 as name], aggr=[sum(t.c_i8), min(t.c_i8), max(t.c_i8), count(t.c_i8), sum(t.c_i16), min(t.c_i16), max(t.c_i16), count(t.c_i16), sum(t.c_i32), min(t.c_i32), max(t.c_i32), count(t.c_i32), sum(t.c_i64), min(t.c_i64), max(t.c_i64), count(t.c_i64), sum(t.c_u8), min(t.c_u8), max(t.c_u8), count(t.c_u8), sum(t.c_u16), min(t.c_u16), max(t.c_u16), count(t.c_u16), sum(t.c_u32), min(t.c_u32), max(t.c_u32), count(t.c_u32), sum(t.c_u64), min(t.c_u64), max(t.c_u64), count(t.c_u64), sum(t.c_f32), min(t.c_f32), max(t.c_f32), count(t.c_f32), sum(t.c_f64), min(t.c_f64), max(t.c_f64), count(t.c_f64)]
+  RepartitionExec: partitioning=Hash([name@0], 4), input_partitions=2
+    StarTreeStateExec: table=t, segments=2, indexed=2

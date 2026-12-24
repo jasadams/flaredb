@@ -1,8 +1,7 @@
 //! FLA-105 regression test: positional validity-bitmap filtering must not
 //! depend on batch arrival order from a multi-partition Parquet scan.
 //!
-//! Root cause being tested: `ParquetSegment::query_via_scan_async` (the
-//! validity-bitmap branch) used to collect projected batches via a
+//! Root cause being tested: the segment scan's validity-bitmap branch used to collect projected batches via a
 //! multi-partition `DataFusion` `collect()` — which gives NO ordering guarantee
 //! relative to file row order — and then applied the validity bitmap
 //! POSITIONALLY (bit N == global row N in arrival order). With multiple row
@@ -40,7 +39,7 @@ use roaring::RoaringBitmap;
 use tempfile::TempDir;
 
 use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
+use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest};
 
 const NUM_ROW_GROUPS: u32 = 40;
 const ROWS_PER_GROUP: u32 = 2_000;
@@ -200,8 +199,8 @@ async fn upsert_scan_group_by_counts_are_exact_and_stable() {
         "fixture bitmap must be partial"
     );
 
-    // No star-tree — Segment::query falls through to the
-    // Parquet scan path (query_via_scan_async), the path under test.
+    // No star-tree: the segment is read by the table scan, the path under
+    // test.
     let segment = ParquetSegment::new(
         segment_dir.clone(),
         segment_dir
@@ -232,8 +231,8 @@ async fn upsert_scan_group_by_counts_are_exact_and_stable() {
     ];
 
     for iteration in 0..20 {
-        let result = segment
-            .query(&request)
+        let result = crate::common::scan_aggregate(&segment, None, None, None, &request)
+            .await
             .unwrap_or_else(|e| panic!("query failed on iteration {iteration}: {e:#}"));
         let observed = extract_counts(&result);
         assert_eq!(

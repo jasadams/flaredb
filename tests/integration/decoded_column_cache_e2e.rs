@@ -21,7 +21,7 @@ use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate, Segment,
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate,
 };
 use rust_olap::table_provider::FlareTable;
 
@@ -291,7 +291,7 @@ async fn legacy_selective_aggregation_uses_shared_query_memory_pool() {
         value: "1".to_owned(),
     });
     assert_eq!(
-        batch_rows(&[segment.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&segment, Some(&cache), &request).await.unwrap()]),
         vec![vec!["a".to_owned(), "10".to_owned()]],
     );
     assert!(
@@ -317,24 +317,18 @@ async fn legacy_selective_aggregation_uses_shared_query_memory_pool() {
     let operator_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
     let concurrent_query = MemoryConsumer::new("concurrent-query").register(&operator_pool);
     concurrent_query.try_grow(pool.limit_bytes()).unwrap();
-    let error = segment.query_async(&request).await.unwrap_err();
+    let error = scan(&segment, Some(&cache), &request).await.unwrap_err();
     assert!(
-        error.chain().any(|cause| {
-            cause
-                .downcast_ref::<datafusion::common::DataFusionError>()
-                .is_some_and(|error| {
-                    matches!(
-                        error.find_root(),
-                        datafusion::common::DataFusionError::ResourcesExhausted(_)
-                    )
-                })
-        }),
-        "legacy aggregation must report resource exhaustion from the shared query pool",
+        matches!(
+            error.find_root(),
+            datafusion::common::DataFusionError::ResourcesExhausted(_)
+        ),
+        "a scan must report resource exhaustion from the shared query pool: {error}",
     );
     assert_eq!(pool.reserved(), pool.limit_bytes());
     concurrent_query.free();
     assert_eq!(
-        batch_rows(&[segment.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&segment, Some(&cache), &request).await.unwrap()]),
         vec![vec!["a".to_owned(), "10".to_owned()]],
     );
     assert_eq!(pool.reserved(), 0);
@@ -519,6 +513,14 @@ fn batch_rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
     rows
 }
 
+async fn scan(
+    segment: &ParquetSegment,
+    cache: Option<&Arc<DecodedColumnCache>>,
+    request: &AggregationRequest,
+) -> datafusion::common::Result<RecordBatch> {
+    crate::common::scan_aggregate(segment, None, cache, None, request).await
+}
+
 fn sum_request() -> AggregationRequest {
     AggregationRequest {
         group_by: vec![],
@@ -556,8 +558,10 @@ async fn oversized_local_legacy_sum_streams_with_cache_enabled() {
         None,
         ROWS,
     )
-    .with_column_cache(baseline_cache);
-    let expected = batch_rows(&[baseline.query_async(&request).await.unwrap()]);
+    .with_column_cache(Arc::clone(&baseline_cache));
+    let expected = batch_rows(&[scan(&baseline, Some(&baseline_cache), &request)
+        .await
+        .unwrap()]);
     assert_eq!(baseline_pool.reserved(), 0);
 
     let (cache, pool) = shared_cache(LIMIT);
@@ -574,7 +578,7 @@ async fn oversized_local_legacy_sum_streams_with_cache_enabled() {
     )
     .with_column_cache(Arc::clone(&cache));
     assert_eq!(
-        batch_rows(&[enabled.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&enabled, Some(&cache), &request).await.unwrap()]),
         expected
     );
     let stats = cache.stats();
@@ -624,10 +628,10 @@ async fn legacy_segment_fallback_reuses_raw_columns_and_filters_correctly() {
         3,
     );
     let request = sum_request();
-    let cold = enabled.query_async(&request).await.unwrap();
+    let cold = scan(&enabled, Some(&cache), &request).await.unwrap();
     assert_eq!(
         batch_rows(&[cold]),
-        batch_rows(&[disabled.query_async(&request).await.unwrap()])
+        batch_rows(&[scan(&disabled, None, &request).await.unwrap()])
     );
     assert_eq!(
         cache.stats().misses,
@@ -635,7 +639,7 @@ async fn legacy_segment_fallback_reuses_raw_columns_and_filters_correctly() {
         "legacy fallback must fill the physical value column"
     );
     let before = cache.stats();
-    let warm = enabled.query_async(&request).await.unwrap();
+    let warm = scan(&enabled, Some(&cache), &request).await.unwrap();
     assert_eq!(batch_rows(&[warm]), vec![vec!["33".to_owned()]]);
     assert_eq!(cache.stats().misses, before.misses);
     assert!(cache.stats().hits > before.hits);
@@ -646,11 +650,11 @@ async fn legacy_segment_fallback_reuses_raw_columns_and_filters_correctly() {
         value: "a".to_owned(),
     });
     assert_eq!(
-        batch_rows(&[enabled.query_async(&filtered).await.unwrap()]),
-        batch_rows(&[disabled.query_async(&filtered).await.unwrap()])
+        batch_rows(&[scan(&enabled, Some(&cache), &filtered).await.unwrap()]),
+        batch_rows(&[scan(&disabled, None, &filtered).await.unwrap()])
     );
     assert_eq!(
-        batch_rows(&[enabled.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&enabled, Some(&cache), &request).await.unwrap()]),
         vec![vec!["33".to_owned()]],
         "filtered queries must never replace raw columns with filtered rows"
     );
@@ -663,7 +667,7 @@ async fn legacy_segment_fallback_reuses_raw_columns_and_filters_correctly() {
         upper_inclusive: false,
     });
     assert_eq!(
-        batch_rows(&[enabled.query_async(&ranged).await.unwrap()]),
+        batch_rows(&[scan(&enabled, Some(&cache), &ranged).await.unwrap()]),
         vec![vec!["23".to_owned()]]
     );
 }
@@ -687,7 +691,7 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
     .with_column_cache(Arc::clone(&cache));
     let request = sum_request();
     assert_eq!(
-        batch_rows(&[raw.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&raw, Some(&cache), &request).await.unwrap()]),
         vec![vec!["33".to_owned()]]
     );
     assert_eq!(cache.stats().misses, 1);
@@ -726,7 +730,9 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
         std::fs::metadata(tmp.path().join("data.parquet")).map_or(0, |m| m.len()),
     );
     assert_eq!(
-        batch_rows(&[validity_segment.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&validity_segment, Some(&cache), &request)
+            .await
+            .unwrap()]),
         vec![vec!["33".to_owned()]]
     );
     // A writer publishes a new generation; the next query binds it.
@@ -736,11 +742,13 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
     let validity_disabled = validity_disabled.with_validity(Some(Arc::clone(&invalidated)));
     let before_invalidated_scan = cache.stats();
     assert_eq!(
-        batch_rows(&[validity_segment.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&validity_segment, Some(&cache), &request)
+            .await
+            .unwrap()]),
         vec![vec!["22".to_owned()]]
     );
     assert_eq!(
-        batch_rows(&[validity_disabled.query_async(&request).await.unwrap()]),
+        batch_rows(&[scan(&validity_disabled, None, &request).await.unwrap()]),
         vec![vec!["22".to_owned()]]
     );
     assert_eq!(cache.stats().misses, before_invalidated_scan.misses);
@@ -1215,7 +1223,7 @@ async fn sql_and_raw_aggregation_plan_the_same_native_segment_and_share_decoded_
     );
     let before = cache.stats();
     assert_eq!(
-        batch_rows(&[segment.query_async(&sum_request()).await.unwrap()]),
+        batch_rows(&[scan(&segment, Some(&cache), &sum_request()).await.unwrap()]),
         vec![vec!["33".to_owned()]]
     );
     assert_eq!(
@@ -1228,34 +1236,6 @@ async fn sql_and_raw_aggregation_plan_the_same_native_segment_and_share_decoded_
         "SQL-populated decoded columns reach aggregation"
     );
     assert_eq!(cache.stats().misses, before.misses);
-}
-
-fn assert_interleaved_hll_oracle(merged: &RecordBatch, request: &AggregationRequest) {
-    let mut expected_sketch = rust_olap::hll::HyperLogLog::new(rust_olap::hll::DEFAULT_LOG2M);
-    for id in 0..9 {
-        expected_sketch.insert_value(&id.to_string());
-    }
-    let actual_sketch = merged
-        .column(0)
-        .as_any()
-        .downcast_ref::<datafusion::arrow::array::BinaryArray>()
-        .unwrap();
-    assert_eq!(
-        actual_sketch.value(0),
-        expected_sketch.serialize(),
-        "merging file sketches must retain every input hash"
-    );
-    let result = rust_olap::segment_query::finalize_hll_columns(
-        merged,
-        request,
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        batch_rows(&[result]),
-        vec![vec![expected_sketch.count().to_string()]],
-        "HLL finalization must match the directly constructed oracle"
-    );
 }
 
 #[tokio::test]
@@ -1332,38 +1312,25 @@ async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_
         rows(&ctx, "SELECT COUNT(DISTINCT id) FROM events").await,
         vec![vec!["9".to_owned()]]
     );
-    let request = AggregationRequest {
-        aggregates: vec![AggregateExpr {
-            column: "id".to_owned(),
-            function: AggFunction::DistinctCountHll,
-        }],
-        ..sum_request()
-    };
     let before: Vec<u64> = segments
         .iter()
         .map(|segment| segment.native_scan_count())
         .collect();
-    let mut outputs = Vec::new();
-    for segment in &segments {
-        outputs.push(segment.query_async(&request).await.unwrap());
+    let mut expected_sketch = rust_olap::hll::HyperLogLog::new(rust_olap::hll::DEFAULT_LOG2M);
+    for id in 0..9 {
+        expected_sketch.insert_value(&id.to_string());
     }
-    let merged = rust_olap::segment_query::reaggregate(
-        &outputs,
-        &request,
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
     assert_eq!(
-        merged.column(0).data_type(),
-        &DataType::Binary,
-        "fallback returns mergeable sketches"
+        rows(&ctx, "SELECT distinctcounthll(id) FROM events").await,
+        vec![vec![expected_sketch.count().to_string()]],
+        "merging file sketches must retain every input hash"
     );
-    assert_interleaved_hll_oracle(&merged, &request);
     for (segment, previous) in segments.iter().zip(before) {
         assert_eq!(
             segment.native_scan_count(),
             previous + 1,
-            "HLL raw fallback uses common native provider"
+            "the sketch aggregate uses the common native provider"
         );
     }
 }

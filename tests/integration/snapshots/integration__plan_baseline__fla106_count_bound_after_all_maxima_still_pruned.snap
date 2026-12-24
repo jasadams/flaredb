@@ -1,7 +1,8 @@
 ---
-source: tests/plan_baseline.rs
+source: tests/integration/plan_baseline.rs
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=0, group_by=[], aggregates=1
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CooperativeExec
+      StarTreeStateExec: table=events, segments=0, indexed=0

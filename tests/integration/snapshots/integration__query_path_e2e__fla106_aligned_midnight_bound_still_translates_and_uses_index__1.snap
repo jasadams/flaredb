@@ -1,7 +1,8 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-02 00:00:00'"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=3, group_by=[], aggregates=1
+AggregateExec: mode=Final, gby=[], aggr=[sum(events.duration_ms)]
+  CoalescePartitionsExec
+    StarTreeStateExec: table=events, segments=3, indexed=3

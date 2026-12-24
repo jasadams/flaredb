@@ -29,7 +29,6 @@ use crate::iceberg_sink::{
     IcebergSink, OffsetWatermark, PositionDeletes, SegmentCommit, SegmentWriteConfig,
 };
 use crate::index_staging::INDEX_BUILD_DIR;
-use crate::index_state::UnindexableData;
 use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind};
 use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
@@ -57,7 +56,7 @@ pub struct SealIndexConfig<'a> {
 impl SealIndexConfig<'_> {
     /// The sidecar kinds this configuration asks for, each with the hash of
     /// its part of the configuration.
-    fn configured(&self) -> Vec<(SidecarKind, String)> {
+    fn configured(&self, schema: &SchemaRef) -> Vec<(SidecarKind, String)> {
         let columns = |columns: Option<&'_ [String]>| {
             columns
                 .filter(|columns| !columns.is_empty())
@@ -66,7 +65,11 @@ impl SealIndexConfig<'_> {
         [
             (
                 SidecarKind::StarTree,
-                self.star_tree.map(StarTreeConfig::config_hash),
+                self.star_tree.map(|config| {
+                    // A config the schema cannot serve has no hash; its build
+                    // fails and records why.
+                    config.config_hash(schema).unwrap_or_default()
+                }),
             ),
             (
                 SidecarKind::Inverted,
@@ -141,9 +144,6 @@ pub struct SealedSegment {
 pub struct IndexFailure {
     pub kind: SidecarKind,
     pub cause: String,
-    /// The data itself cannot be indexed ([`UnindexableData`]), so the build is
-    /// not tried again.
-    pub unindexable: bool,
     /// The hash of the index configuration the seal built with, which may no
     /// longer be the table's.
     pub config_hash: String,
@@ -345,7 +345,7 @@ async fn write_sidecars(
     target: &SidecarTarget<'_>,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> (SegmentIndexes, Vec<IndexFailure>) {
-    let kinds = indexes.configured();
+    let kinds = indexes.configured(schema);
     let failed = |error: anyhow::Error| {
         let cause = format!("{error:#}");
         let failures = kinds
@@ -353,7 +353,6 @@ async fn write_sidecars(
             .map(|(kind, config_hash)| IndexFailure {
                 kind: *kind,
                 cause: cause.clone(),
-                unindexable: false,
                 config_hash: config_hash.clone(),
             })
             .collect();
@@ -390,6 +389,7 @@ async fn write_sidecars(
                     segment_dir.clone(),
                     target.data_dir.join(INDEX_BUILD_DIR),
                     BuildMemory::counted(memory_pool),
+                    Arc::clone(schema),
                 )
                 .await
             }
@@ -421,7 +421,6 @@ async fn write_sidecars(
                     failures.push(IndexFailure {
                         kind,
                         cause: cause.clone(),
-                        unindexable: false,
                         config_hash: state.config_hash.clone(),
                     });
                 }
@@ -467,6 +466,7 @@ async fn build_sidecars(
     segment_dir: PathBuf,
     scratch: PathBuf,
     memory: BuildMemory,
+    schema: SchemaRef,
 ) -> Result<(SegmentIndexes, Vec<IndexFailure>)> {
     let star_tree = indexes.star_tree.cloned();
     let inverted = indexes
@@ -496,12 +496,12 @@ async fn build_sidecars(
                 failures.push(IndexFailure {
                     kind,
                     cause: format!("{error:#}"),
-                    unindexable: error.is::<UnindexableData>(),
                     config_hash,
                 });
             }
         };
         if let Some(config) = &star_tree {
+            let config_hash = config.config_hash(&schema).unwrap_or_default();
             let filename = SidecarKind::StarTree.file_name(None, generation);
             let built = StarTreeBuilder::build_file(
                 &merged,
@@ -513,18 +513,13 @@ async fn build_sidecars(
             .context("failed to build star-tree index")
             .map(|size| {
                 IndexState::built_now(
-                    config.config_hash(),
+                    config_hash.clone(),
                     Some(size),
                     generation,
                     vec![filename.clone()],
                 )
             });
-            keep(
-                SidecarKind::StarTree,
-                config.config_hash(),
-                &[filename],
-                built,
-            );
+            keep(SidecarKind::StarTree, config_hash, &[filename], built);
         }
         if let Some(columns) = &inverted {
             let filename = SidecarKind::Inverted.file_name(None, generation);
@@ -1300,7 +1295,10 @@ mod tests {
                 "no temporary file remains after the seal"
             );
         }
-        assert_eq!(built.config_hash, config.config_hash());
+        assert_eq!(
+            built.config_hash,
+            config.config_hash(&test_schema()).expect("hash")
+        );
         assert!(built.size_bytes.is_some_and(|size| size > 0));
     }
 

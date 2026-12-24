@@ -3,6 +3,8 @@ source: tests/integration/common/mod.rs
 description: "SELECT j, k, SUM(v) FROM t GROUP BY j, k ORDER BY j, k"
 expression: text
 ---
-SortExec: expr=[j@0 ASC NULLS LAST, k@1 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[j, k], aggregates=1
+SortPreservingMergeExec: [j@0 ASC NULLS LAST, k@1 ASC NULLS LAST]
+  SortExec: expr=[j@0 ASC NULLS LAST, k@1 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[j@0 as j, k@1 as k], aggr=[sum(t.v)]
+      RepartitionExec: partitioning=Hash([j@0, k@1], 4), input_partitions=1
+        StarTreeStateExec: table=t, segments=1, indexed=1

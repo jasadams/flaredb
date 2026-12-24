@@ -1,8 +1,9 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT is_mobile, COUNT(*) FROM t GROUP BY is_mobile"
 expression: text
 ---
 ProjectionExec: expr=[is_mobile@0 as is_mobile, count(Int64(1))@1 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[is_mobile], aggregates=1
+  AggregateExec: mode=FinalPartitioned, gby=[is_mobile@0 as is_mobile], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([is_mobile@0], 4), input_partitions=2
+      StarTreeStateExec: table=t, segments=2, indexed=2

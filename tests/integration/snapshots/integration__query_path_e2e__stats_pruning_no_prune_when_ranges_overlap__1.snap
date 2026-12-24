@@ -1,8 +1,9 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT tenant_id, COUNT(*) FROM events WHERE event_time >= '2025-01-01 00:00:00' GROUP BY tenant_id"
 expression: text
 ---
 ProjectionExec: expr=[tenant_id@0 as tenant_id, count(Int64(1))@1 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[tenant_id], aggregates=1
+  AggregateExec: mode=FinalPartitioned, gby=[tenant_id@0 as tenant_id], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([tenant_id@0], 4), input_partitions=2
+      StarTreeStateExec: table=events, segments=2, indexed=2

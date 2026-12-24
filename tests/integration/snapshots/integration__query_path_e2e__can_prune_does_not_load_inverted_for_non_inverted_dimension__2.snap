@@ -1,7 +1,8 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT browser, SUM(duration_ms) FROM t WHERE device = 'mobile' GROUP BY browser"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[browser], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[browser@0 as browser], aggr=[sum(t.duration_ms)]
+  RepartitionExec: partitioning=Hash([browser@0], 4), input_partitions=2
+    StarTreeStateExec: table=t, segments=2, indexed=2

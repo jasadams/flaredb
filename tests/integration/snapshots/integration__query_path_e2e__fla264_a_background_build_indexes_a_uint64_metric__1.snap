@@ -3,5 +3,6 @@ source: tests/integration/common/mod.rs
 description: "SELECT name, SUM(c_u64) FROM t GROUP BY name"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[name], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[name@0 as name], aggr=[sum(t.c_u64)]
+  RepartitionExec: partitioning=Hash([name@0], 4), input_partitions=2
+    StarTreeStateExec: table=t, segments=2, indexed=2

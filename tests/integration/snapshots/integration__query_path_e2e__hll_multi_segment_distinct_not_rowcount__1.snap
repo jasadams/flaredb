@@ -1,8 +1,9 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT DISTINCTCOUNTHLL(session) AS d FROM t WHERE tenant = 'A'"
 expression: text
 ---
 ProjectionExec: expr=[distinctcounthll(t.session)@0 as d]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[], aggregates=1
+  AggregateExec: mode=Final, gby=[], aggr=[distinctcounthll(t.session)]
+    CoalescePartitionsExec
+      StarTreeStateExec: table=t, segments=2, indexed=2

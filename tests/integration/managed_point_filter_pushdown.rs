@@ -14,7 +14,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::TableProviderFilterPushDown;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
-use datafusion::physical_plan::{ExecutionPlan, filter::FilterExec, union::UnionExec};
+use datafusion::physical_plan::{ExecutionPlan, filter::FilterExec};
 use datafusion::prelude::*;
 use object_store::{ObjectStoreExt as _, path::Path as ObjectPath};
 use rust_olap::bitmap_registry::{self, BitmapRegistry};

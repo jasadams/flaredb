@@ -280,6 +280,9 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
                 primary_key_columns: vec!["id".to_owned()],
                 comparison_column: None,
             }),
+            // Only an aggregate the indexes take part in looks the table up
+            // again while it is planned.
+            inverted_columns: Some(vec!["id".to_owned()]),
             ..Default::default()
         },
     )
@@ -320,7 +323,7 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
 
     // Resolution captures the original table generation.
     let dataframe = ctx
-        .sql("SELECT id, COUNT(*) FROM events GROUP BY id")
+        .sql("SELECT COUNT(*) FROM events WHERE id = 1")
         .await
         .expect("logical plan");
     catalog
@@ -340,6 +343,7 @@ async fn a_table_recreated_between_resolution_and_planning_fails_clearly() {
                     primary_key_columns: vec!["id".to_owned()],
                     comparison_column: None,
                 }),
+                inverted_columns: Some(vec!["id".to_owned()]),
                 ..Default::default()
             },
         )
@@ -396,18 +400,23 @@ async fn a_fully_qualified_native_reference_still_rewrites() {
     // Without their headers: a column is named after the reference the query
     // used, as it is without the index.
     let render = |batches: &[RecordBatch]| {
-        let columns = batches[0].columns();
-        (0..batches[0].num_rows())
-            .map(|row| {
-                columns
-                    .iter()
-                    .map(|column| {
-                        datafusion::arrow::util::display::array_value_to_string(column, row)
-                            .expect("render")
-                    })
-                    .collect::<Vec<_>>()
+        let mut rows = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| {
+                            datafusion::arrow::util::display::array_value_to_string(column, row)
+                                .expect("render")
+                        })
+                        .collect::<Vec<_>>()
+                })
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
     };
     assert_eq!(
         render(&qualified_rows),

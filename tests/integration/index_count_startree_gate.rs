@@ -53,10 +53,11 @@ use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::query_exec::{QUERY_STATS, QueryStats, SegmentQueryPlanner};
+use rust_olap::query_exec::{QUERY_STATS, QueryStats};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 
 /// Budget large enough that nothing is evicted within a single query.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
@@ -240,7 +241,7 @@ impl Harness {
 }
 
 /// Build a `SessionContext` wired with the same budgeted shared caches on BOTH
-/// `OlapSchema` and the `SegmentQueryPlanner` — exactly how `main.rs` wires the
+/// `OlapSchema` and the `StarTreePlanner` — exactly how `main.rs` wires the
 /// live server. Caches are passed by `Arc::clone`, so the instances the tests
 /// read are the instances the query path consults.
 fn build_session(
@@ -258,7 +259,7 @@ fn build_session(
     .with_star_tree_cache(Arc::clone(&caches.star_tree));
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(catalog));
+    let segment_query_planner = StarTreePlanner::new(Arc::clone(catalog));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };

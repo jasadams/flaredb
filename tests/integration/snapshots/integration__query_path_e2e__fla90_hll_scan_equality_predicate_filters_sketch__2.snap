@@ -1,8 +1,14 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT DISTINCTCOUNTHLL(session_id) AS d FROM events WHERE tenant = 'acme'"
 expression: text
 ---
 ProjectionExec: expr=[distinctcounthll(events.session_id)@0 as d]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[], aggregates=1
+  AggregateExec: mode=Final, gby=[], aggr=[distinctcounthll(events.session_id)]
+    CoalescePartitionsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[], aggr=[distinctcounthll(events.session_id)]
+          FilterExec: tenant@0 = acme, projection=[session_id@1]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+              DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[tenant, session_id], file_type=parquet
+        StarTreeStateExec: table=events, segments=1, indexed=0

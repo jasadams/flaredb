@@ -3,6 +3,8 @@ source: tests/integration/common/mod.rs
 description: "SELECT country, SUM(duration_ms) FROM t GROUP BY country ORDER BY country"
 expression: text
 ---
-SortExec: expr=[country@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[country], aggregates=1
+SortPreservingMergeExec: [country@0 ASC NULLS LAST]
+  SortExec: expr=[country@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(t.duration_ms)]
+      RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=1
+        StarTreeStateExec: table=t, segments=1, indexed=1

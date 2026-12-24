@@ -382,7 +382,7 @@ pub fn sealed_parquet_segment_with(
     };
     let star_tree_hash = star_tree_config
         .as_ref()
-        .map(crate::star_tree::StarTreeConfig::config_hash);
+        .and_then(|config| config.config_hash(&schema).ok());
     crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
         segment_dir,
         schema,

@@ -11,6 +11,7 @@ pub enum AggregationFunction {
     Count,
     Min,
     Max,
+    Avg,
     DistinctCountHll,
 }
 
@@ -69,29 +70,34 @@ const fn is_numeric_type(dt: &DataType) -> bool {
 }
 
 impl StarTreeConfig {
-    /// Compute a deterministic SHA-256 hash of this config for change detection.
+    /// Compute a deterministic SHA-256 hash of what a star-tree of this config
+    /// over `schema` holds, for change detection: the configuration, the file
+    /// format version and the layout of the stored states. A segment whose
+    /// index has another hash is rebuilt.
     ///
-    /// Serializes the config to canonical JSON via `serde_json::to_string`
-    /// (which produces deterministic output for the same struct layout),
-    /// then returns the hex-encoded SHA-256 digest.
-    pub fn config_hash(&self) -> String {
+    /// # Errors
+    ///
+    /// A metric column is not in `schema`, or cannot be aggregated.
+    pub fn config_hash(&self, schema: &SchemaRef) -> anyhow::Result<String> {
         // serde_json::to_string is deterministic for a given struct with fixed
         // field order — the JSON keys follow Rust struct declaration order.
-        let json = serde_json::to_string(self).expect("StarTreeConfig serialization is infallible");
-        // Include the on-disk format version in the hash so that a format
-        // version bump (e.g., v3 → v4) automatically triggers index rebuild
-        // even if the config itself hasn't changed.
+        let json = serde_json::to_string(self)?;
         let mut hasher = Sha256::new();
         hasher.update(json.as_bytes());
         hasher.update(b":format_version:");
         hasher.update(super::format::VERSION.to_le_bytes());
+        for metric in super::state::metrics(self, schema)? {
+            for field in metric.fields {
+                hasher.update(format!(":{}:{}", field.data_type(), field.is_nullable()));
+            }
+        }
         let digest = hasher.finalize();
         // Format each byte as two lowercase hex chars.
-        digest.iter().fold(String::with_capacity(64), |mut acc, b| {
+        Ok(digest.iter().fold(String::with_capacity(64), |mut acc, b| {
             use std::fmt::Write;
-            write!(acc, "{b:02x}").expect("writing to String is infallible");
+            let _ = write!(acc, "{b:02x}");
             acc
-        })
+        }))
     }
 
     /// Validate this config against the given table schema.
@@ -791,11 +797,17 @@ mod tests {
 
     // -- Config hash tests --
 
+    fn hash(config: &StarTreeConfig) -> String {
+        config
+            .config_hash(&olap_schema())
+            .expect("the schema has the config's columns")
+    }
+
     #[test]
     fn config_hash_same_config_produces_same_hash() {
         let config = valid_config();
-        let hash1 = config.config_hash();
-        let hash2 = config.config_hash();
+        let hash1 = hash(&config);
+        let hash2 = hash(&config);
         assert_eq!(
             hash1, hash2,
             "same config instance should produce the same hash"
@@ -807,8 +819,8 @@ mod tests {
         let config_a = valid_config();
         let config_b = valid_config();
         assert_eq!(
-            config_a.config_hash(),
-            config_b.config_hash(),
+            hash(&config_a),
+            hash(&config_b),
             "structurally equal configs should produce the same hash"
         );
     }
@@ -820,8 +832,8 @@ mod tests {
         config_b.dimensions_split_order.push("device".to_owned());
 
         assert_ne!(
-            config_a.config_hash(),
-            config_b.config_hash(),
+            hash(&config_a),
+            hash(&config_b),
             "configs with different dimensions should produce different hashes"
         );
     }
@@ -835,8 +847,8 @@ mod tests {
             .push(AggregationFunction::Max);
 
         assert_ne!(
-            config_a.config_hash(),
-            config_b.config_hash(),
+            hash(&config_a),
+            hash(&config_b),
             "configs with different metric functions should produce different hashes"
         );
     }
@@ -848,15 +860,15 @@ mod tests {
         config_b.max_leaf_records = 5_000;
 
         assert_ne!(
-            config_a.config_hash(),
-            config_b.config_hash(),
+            hash(&config_a),
+            hash(&config_b),
             "configs with different max_leaf_records should produce different hashes"
         );
     }
 
     #[test]
     fn config_hash_is_valid_hex_and_correct_length() {
-        let hash = valid_config().config_hash();
+        let hash = hash(&valid_config());
         assert_eq!(hash.len(), 64, "SHA-256 hex digest should be 64 characters");
         assert!(
             hash.chars().all(|c| c.is_ascii_hexdigit()),
@@ -867,12 +879,12 @@ mod tests {
     #[test]
     fn config_hash_deterministic_across_deserialization() {
         let config = valid_config();
-        let hash_before = config.config_hash();
+        let hash_before = hash(&config);
 
         // Round-trip through JSON serialization/deserialization.
         let json = serde_json::to_string(&config).expect("should serialize");
         let restored: StarTreeConfig = serde_json::from_str(&json).expect("should deserialize");
-        let hash_after = restored.config_hash();
+        let hash_after = hash(&restored);
 
         assert_eq!(
             hash_before, hash_after,

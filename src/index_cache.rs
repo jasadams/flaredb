@@ -581,8 +581,9 @@ mod tests {
         assert!(
             !original
                 .metric_store
-                .get_chunk(0, 0)
+                .chunk(0, 0)
                 .expect("old lazy metrics survive unlink")
+                .columns()
                 .is_empty()
         );
     }

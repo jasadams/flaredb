@@ -1,8 +1,14 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-01 09:00:00.500' AND event_time <= '2026-06-03 08:45:10.122'"
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=3, group_by=[], aggregates=1
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          FilterExec: event_time@0 >= 1780304400500 AND event_time@0 <= 1780476310122, projection=[]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+              DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[event_time], file_type=parquet
+        StarTreeStateExec: table=events, segments=3, indexed=1

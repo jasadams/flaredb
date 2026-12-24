@@ -16,10 +16,10 @@ use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::column_cache::DecodedColumnCache;
 use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 async fn count(ctx: &SessionContext) -> Result<i64> {
@@ -27,8 +27,8 @@ async fn count(ctx: &SessionContext) -> Result<i64> {
     let plan = frame.create_physical_plan().await?;
     let path = extract_query_path(&plan);
     ensure!(
-        path.path == QueryPath::MetadataOnly && path.total_segments == 1,
-        "regression must exercise SegmentQueryPlanner's single cached-segment metadata COUNT: {path:?}"
+        path.path == QueryPath::MetadataOnly,
+        "regression must exercise the metadata COUNT: {path:?}"
     );
     let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
     Ok(batches[0]
@@ -100,7 +100,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     )
     .with_bitmap_registry(Arc::clone(&registry));
     let planner_sink = common::planner_sink(root.path());
-    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
+    let planner = StarTreePlanner::new(Arc::clone(&catalog));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
@@ -187,7 +187,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     assert_eq!(
         count(&ctx).await?,
         2000,
-        "repeat planning warms the original SegmentQueryPlanner segment cache"
+        "repeat planning warms the original segment handle"
     );
     let raw = ctx.sql("SELECT id FROM events").await?.collect().await?;
     assert_eq!(raw.iter().map(RecordBatch::num_rows).sum::<usize>(), ROWS);
@@ -208,8 +208,8 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
         .await?;
     let grouped_path = extract_query_path(&grouped);
     ensure!(
-        grouped_path.path == QueryPath::SegmentQuery && grouped_path.total_segments == 1,
-        "GROUP BY must reuse SegmentQueryPlanner's cached segment: {grouped_path:?}"
+        grouped_path.path == QueryPath::DataFusionScan,
+        "GROUP BY is DataFusion's own scan: {grouped_path:?}"
     );
     let grouped = datafusion::physical_plan::collect(grouped, ctx.task_ctx()).await?;
     let mut groups = Vec::new();
@@ -383,7 +383,7 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
         Arc::new(ParquetMetadataCache::new(16)),
     )
     .with_bitmap_registry(Arc::clone(&registry));
-    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
+    let planner = StarTreePlanner::new(Arc::clone(&catalog));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {

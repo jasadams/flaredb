@@ -22,13 +22,13 @@ use rust_olap::iceberg_startree::build::artifact_key;
 use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::session::{SessionParts, build_session};
 use rust_olap::star_tree::builder::StarTreeBuilder;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 use tempfile::TempDir;
 
 fn schema() -> SchemaRef {
@@ -166,7 +166,7 @@ fn star_tree_session(
         Arc::new(StarTreeIndexCache::new(0)),
         data_dir.join("artifacts"),
     ));
-    let planner = SegmentQueryPlanner::new(Arc::clone(catalog)).with_iceberg_segment_source(source);
+    let planner = StarTreePlanner::new(Arc::clone(catalog)).with_iceberg_segment_source(source);
     let optimizer =
         StarTreeOptimizer::new(Arc::clone(catalog)).with_iceberg_registry(Arc::clone(&registry));
     let query_planner = StarTreeQueryPlanner {
@@ -631,20 +631,21 @@ async fn publish_ready_foreign_artifact(
     config: &StarTreeConfig,
     batches: &[RecordBatch],
 ) {
+    let config_hash = crate::common::config_hash(config, &batches[0].schema());
     let key = artifact_key(
         "index-store",
         catalog,
         &namespace,
         table,
         snapshot,
-        &config.config_hash(),
+        &config_hash,
         &uuid::Uuid::new_v4().to_string(),
     );
     let url = upload_foreign_artifact(s3, &key, config, batches).await;
     let qualified = format!("{catalog}.{namespace}.{table}");
     registry.register_config(&qualified, config.clone(), snapshot);
     assert!(
-        registry.mark_ready(&qualified, snapshot, &config.config_hash(), url),
+        registry.mark_ready(&qualified, snapshot, config, url),
         "the configured build must publish"
     );
 }

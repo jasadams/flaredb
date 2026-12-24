@@ -27,17 +27,29 @@ async fn drain_indexer(indexer: &mut BackgroundIndexer, jobs: usize) {
     indexer.shutdown().await;
 }
 
-/// Execute `plan` in a query-statistics scope and return its rows and the
+/// Plan `sql` in a query-statistics scope, as the HTTP API does: the plan
+/// reports to the scope it was made in.
+async fn plan_in_stats_scope(
+    harness: &common::OptimizationTestHarness,
+    sql: &str,
+) -> (Arc<dyn ExecutionPlan>, QueryStatsSlot) {
+    let slot = QueryStatsSlot::default();
+    let plan = QUERY_STATS
+        .scope(slot.clone(), harness.plan_unrecorded(sql))
+        .await;
+    (plan, slot)
+}
+
+/// Execute `plan` in its query-statistics scope and return its rows and the
 /// executed path. `segments_indexed` is the observable proof that a segment ran
 /// through its index instead of the raw-scan fallback.
 async fn collect_with_stats(
-    plan: Arc<dyn ExecutionPlan>,
+    (plan, slot): (Arc<dyn ExecutionPlan>, QueryStatsSlot),
     ctx: &datafusion::prelude::SessionContext,
 ) -> (
     Vec<datafusion::arrow::record_batch::RecordBatch>,
     QueryStats,
 ) {
-    let slot = QueryStatsSlot::default();
     let rows = QUERY_STATS
         .scope(
             slot.clone(),
@@ -80,7 +92,7 @@ async fn a_running_query_keeps_the_old_index_and_the_next_query_uses_the_new_gen
 
     // Planning resolves the segment and its indexes before the rebuild. The
     // plan keeps this storage snapshot when the index is rebuilt underneath it.
-    let old_plan = harness.plan_unrecorded(sql).await;
+    let old_plan = plan_in_stats_scope(&harness, sql).await;
     let segment = harness
         .catalog
         .read()
@@ -105,7 +117,7 @@ async fn a_running_query_keeps_the_old_index_and_the_next_query_uses_the_new_gen
         segment_id: segment.id.clone(),
         action: IndexAction::StarTree {
             config: config.clone(),
-            config_hash: config.config_hash(),
+            config_hash: crate::common::table_config_hash(&harness.catalog, "t", &config),
         },
     }]);
     indexer.start();
@@ -143,7 +155,7 @@ async fn a_running_query_keeps_the_old_index_and_the_next_query_uses_the_new_gen
 
     // The next query resolves the recorded new generation and uses its index.
     harness.assert_uses_index(sql).await;
-    let new_plan = harness.plan_unrecorded(sql).await;
+    let new_plan = plan_in_stats_scope(&harness, sql).await;
     let (new_rows, new_stats) = collect_with_stats(new_plan, &harness.ctx).await;
     assert_eq!(
         new_stats.path, "STAR_TREE",
@@ -160,7 +172,7 @@ async fn a_running_query_keeps_the_old_index_and_the_next_query_uses_the_new_gen
     );
     assert_eq!(
         after.indexes.config_hash(SidecarKind::StarTree),
-        Some(config.config_hash().as_str())
+        Some(crate::common::table_config_hash(&harness.catalog, "t", &config).as_str())
     );
     assert!(
         std::fs::read(&before_file).unwrap() == b"corrupt old generation",

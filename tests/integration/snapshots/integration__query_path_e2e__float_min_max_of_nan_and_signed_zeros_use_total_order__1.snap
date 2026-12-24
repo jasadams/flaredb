@@ -1,8 +1,0 @@
----
-source: tests/integration/common/mod.rs
-description: "SELECT k, SUM(f), MIN(f), MAX(f) FROM t GROUP BY k ORDER BY k"
-expression: text
----
-SortExec: expr=[k@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[k], aggregates=3

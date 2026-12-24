@@ -11,7 +11,7 @@
 //! (`common::create_test_session`, mirroring `src/main.rs`'s inline builder
 //! for the plan-shaping parts: `default_session_config` +
 //! `information_schema`, `StarTreeOptimizer`,
-//! `SegmentQueryPlanner`, `StarTreeQueryPlanner`, `OlapSchema`, and the
+//! `StarTreePlanner`, `StarTreeQueryPlanner`, `OlapSchema`, and the
 //! `DISTINCTCOUNTHLL` udaf) and rendered with
 //! `displayable(plan).indent(true)` ([`common::render_plan`]).
 //!

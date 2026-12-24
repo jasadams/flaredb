@@ -1,8 +1,9 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT region, COUNT(*) FROM t WHERE region IN (9, 100) GROUP BY region"
 expression: text
 ---
 ProjectionExec: expr=[region@0 as region, count(Int64(1))@1 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[region], aggregates=1
+  AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([region@0], 4), input_partitions=2
+      StarTreeStateExec: table=t, segments=2, indexed=2

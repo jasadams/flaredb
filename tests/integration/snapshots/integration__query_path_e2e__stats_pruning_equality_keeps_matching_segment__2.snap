@@ -1,8 +1,9 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT COUNT(*), SUM(value) FROM events WHERE country = 'US'"
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.value)@1 as sum(events.value)]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[], aggregates=2
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(events.value)]
+    CooperativeExec
+      StarTreeStateExec: table=events, segments=1, indexed=1

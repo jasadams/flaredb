@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::common::{DFSchema, DataFusionError, ExprSchema as _, Result, ScalarValue};
+use datafusion::datasource::provider_as_source;
 use datafusion::logical_expr::expr::AggregateFunction as AggFuncExpr;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::utils::split_conjunction;
@@ -17,13 +18,14 @@ use crate::catalog::Catalog;
 use crate::ingestion::transform::{
     TransformConfig, is_literal_granule_aligned, translate_literal_to_dimension,
 };
-use crate::query_exec::SegmentQueryNode;
 use crate::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, ExclusionPredicate,
-    InPredicate, RangePredicate,
+    AggregateExpr, AggregationRequest, EqualityPredicate, ExclusionPredicate, InPredicate,
+    RangePredicate,
 };
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::dictionary::is_valid_dimension_literal;
+use crate::star_tree::planner::{ForeignPinnedTable, SegmentCapture, StarTreeAggregate};
+use crate::star_tree::scan::PendingScan;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -38,6 +40,7 @@ fn map_agg_function(name: &str) -> Option<AggregationFunction> {
         "count" => Some(AggregationFunction::Count),
         "min" => Some(AggregationFunction::Min),
         "max" => Some(AggregationFunction::Max),
+        "avg" => Some(AggregationFunction::Avg),
         "distinctcounthll" => Some(AggregationFunction::DistinctCountHll),
         _ => None,
     }
@@ -70,7 +73,11 @@ fn extract_agg_info(expr: &Expr, input: &DFSchema) -> Option<ExtractedAgg> {
     };
 
     // We only support simple aggregations — no DISTINCT, no filter, no ORDER BY.
-    if params.distinct || params.filter.is_some() || !params.order_by.is_empty() {
+    if params.distinct
+        || params.filter.is_some()
+        || !params.order_by.is_empty()
+        || params.null_treatment.is_some()
+    {
         return None;
     }
 
@@ -79,9 +86,7 @@ fn extract_agg_info(expr: &Expr, input: &DFSchema) -> Option<ExtractedAgg> {
     // Extract the column name from the arguments.
     let column = match params.args.as_slice() {
         [Expr::Column(col)] => col.name.clone(),
-        [Expr::Cast(cast)] if agg_fn == AggregationFunction::Sum => {
-            sum_coercion_column(func, cast, input)?
-        }
+        [Expr::Cast(cast)] => coercion_column(func, cast, input)?,
         // COUNT(*) appears in several forms depending on how DataFusion
         // represents it: Literal(1), Wildcard, or empty args list.
         [Expr::Literal(ScalarValue::Int64(Some(1)), _)] if agg_fn == AggregationFunction::Count => {
@@ -99,17 +104,80 @@ fn extract_agg_info(expr: &Expr, input: &DFSchema) -> Option<ExtractedAgg> {
     })
 }
 
-/// The column under a `SUM` argument's cast, if the cast is the one `SUM`'s own
-/// type coercion adds (to `Int64`, `UInt64` or `Float64` from a narrower type
-/// of the same kind). Each widens, so the sum of the column is the sum the
-/// query asked for. Any other cast can change values.
-fn sum_coercion_column(sum: &Arc<AggregateUDF>, cast: &Cast, input: &DFSchema) -> Option<String> {
+/// The column under an argument's cast, if the cast is the one the function's
+/// own type coercion adds, which is also how the index's states were built. Any
+/// other cast can change values.
+fn coercion_column(function: &Arc<AggregateUDF>, cast: &Cast, input: &DFSchema) -> Option<String> {
     let Expr::Column(column) = cast.expr.as_ref() else {
         return None;
     };
     let source = Arc::clone(input.field_from_column(column).ok()?);
-    let coerced = fields_with_udf(std::slice::from_ref(&source), sum.as_ref()).ok()?;
+    let coerced = fields_with_udf(std::slice::from_ref(&source), function.as_ref()).ok()?;
     (coerced.first()?.data_type() == cast.field.data_type()).then(|| column.name.clone())
+}
+
+/// The prefix of the columns `DataFusion`'s common subexpression elimination
+/// adds.
+const CSE_PREFIX: &str = "__common_expr";
+
+/// The aggregate's expressions and input, with the casts two aggregates share,
+/// which `DataFusion` moves into a projection, put back where they are used.
+fn without_shared_casts(aggregate: &Aggregate) -> (Vec<Expr>, &LogicalPlan) {
+    let LogicalPlan::Projection(projection) = aggregate.input.as_ref() else {
+        return (aggregate.aggr_expr.clone(), aggregate.input.as_ref());
+    };
+    let mut casts = std::collections::HashMap::new();
+    for expr in &projection.expr {
+        match expr {
+            // Only the columns `CommonSubexprEliminate` makes: a user's own
+            // `CAST(x) AS y` names a different column.
+            Expr::Alias(alias)
+                if alias.name.starts_with(CSE_PREFIX)
+                    && matches!(alias.expr.as_ref(), Expr::Cast(_)) =>
+            {
+                casts.insert(alias.name.as_str(), alias.expr.as_ref());
+            }
+            expr if passes_column_through(expr) => {}
+            _ => return (aggregate.aggr_expr.clone(), aggregate.input.as_ref()),
+        }
+    }
+    let inlined = aggregate
+        .aggr_expr
+        .iter()
+        .map(|expr| {
+            expr.clone()
+                .transform_up(|expr| {
+                    Ok(match &expr {
+                        Expr::Column(column) => casts.get(column.name.as_str()).map_or_else(
+                            || Transformed::no(expr.clone()),
+                            |cast| Transformed::yes((*cast).clone()),
+                        ),
+                        _ => Transformed::no(expr),
+                    })
+                })
+                .map(|transformed| transformed.data)
+        })
+        .collect::<Result<Vec<_>>>();
+    inlined.map_or_else(
+        |_| (aggregate.aggr_expr.clone(), aggregate.input.as_ref()),
+        |inlined| (inlined, projection.input.as_ref()),
+    )
+}
+
+/// `aggregate` with its table scan left for the planner to make.
+fn with_pending_scan(aggregate: &Aggregate) -> Result<LogicalPlan> {
+    LogicalPlan::Aggregate(aggregate.clone())
+        .transform_up(|plan| {
+            Ok(match plan {
+                LogicalPlan::TableScan(mut scan) => {
+                    scan.source =
+                        provider_as_source(Arc::new(PendingScan::new(scan.source.schema())));
+                    Transformed::yes(LogicalPlan::TableScan(scan))
+                }
+                other => Transformed::no(other),
+            })
+        })
+        .map(|transformed| transformed.data)
 }
 
 /// Extract column names from GROUP BY expressions.
@@ -172,19 +240,6 @@ struct ExtractedPredicates {
     in_list: Vec<ExtractedInPredicate>,
     /// Exclusion predicates: `col != 'value'` or `col NOT IN (...)`.
     exclusion: Vec<ExtractedExclusionPredicate>,
-}
-
-/// Everything a table without star-tree config needs to attempt the fallback
-/// rewrites. One value keeps the helper's argument list small as the rewrites
-/// share the same extracted query.
-struct NonStarTreeRewrite<'a> {
-    table_name: &'a str,
-    is_upsert: bool,
-    agg_funcs: &'a [ExtractedAgg],
-    group_by: &'a [String],
-    extracted: &'a ExtractedPredicates,
-    schema: &'a datafusion::common::DFSchemaRef,
-    capture: Arc<crate::table_snapshot::TableSnapshot>,
 }
 
 impl ExtractedPredicates {
@@ -840,15 +895,18 @@ fn try_translate_range_predicate(
 
 /// The table view [`crate::schema_provider::OlapSchema::table`] captured when
 /// it resolved this scan.
-fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::TableSnapshot>> {
-    datafusion::datasource::source_as_provider(&table_scan.source)
-        .ok()
-        .and_then(|provider| {
-            provider
-                .downcast_ref::<crate::table_provider::FlareTable>()
-                .and_then(crate::table_provider::FlareTable::snapshot)
-                .map(Arc::clone)
-        })
+fn table_capture(
+    table_scan: &TableScan,
+) -> Option<(
+    Arc<crate::table_snapshot::TableSnapshot>,
+    Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+)> {
+    let provider = datafusion::datasource::source_as_provider(&table_scan.source).ok()?;
+    let table = provider.downcast_ref::<crate::table_provider::FlareTable>()?;
+    Some((
+        Arc::clone(table.snapshot()?),
+        Arc::clone(table.metadata_cache()),
+    ))
 }
 
 /// Walk through the plan below an `Aggregate` node to find the underlying
@@ -874,7 +932,7 @@ fn extract_table_scan_inner(
     have_filter: bool,
 ) -> Option<(&TableScan, ExtractedPredicates)> {
     match plan {
-        LogicalPlan::TableScan(scan) => {
+        LogicalPlan::TableScan(scan) if scan.fetch.is_none() => {
             let preds = if have_filter {
                 ExtractedPredicates::default()
             } else {
@@ -1060,45 +1118,117 @@ fn literals_fit_column_types(
 
 // ─── StarTreeOptimizer (OptimizerRule) ──────────────────────────────────
 
-/// Optimizer rule that rewrites star-tree-eligible aggregation queries.
-///
-/// Detects aggregation queries matching a table's star-tree configuration
-/// and rewrites them to use the pre-computed star-tree index instead of
-/// scanning raw Parquet data.
-///
-/// The rule pattern-matches the logical plan for:
-///   `Aggregate → optional Filter → TableScan`
-///
-/// If the table has a star-tree config and all aggregate functions, GROUP
-/// BY columns, and filter predicates are covered by the config, the
-/// optimizer rewrites the plan to a [`SegmentQueryNode`] extension node.
-/// The physical planner resolves actual segments at planning time.
-/// One table scan's rewrite decision, including the statement capture the
+/// What one table scan's indexes could answer, and the statement capture the
 /// physical planner must use.
-enum ResolvedRewrite {
-    /// A star-tree config applies; rewrite to the star-tree path.
-    StarTree {
-        config: StarTreeConfig,
-        transforms: Option<Vec<TransformConfig>>,
-        table_ref: datafusion::common::TableReference,
-        capture: crate::query_exec::SegmentCapture,
-    },
-    /// Owned table without a star-tree config; try the non-star-tree rewrites
-    /// (upsert/inverted COUNT(*)).
-    NonStarTree {
-        is_upsert: bool,
-        capture: Arc<crate::table_snapshot::TableSnapshot>,
-    },
+struct ResolvedRewrite {
+    config: Option<StarTreeConfig>,
+    transforms: Option<Vec<TransformConfig>>,
+    inverted_columns: Vec<String>,
+    range_columns: Vec<String>,
+    table_ref: datafusion::common::TableReference,
+    capture: SegmentCapture,
 }
 
+impl ResolvedRewrite {
+    /// The request the star-tree answers, if its config covers the query.
+    fn star_tree_request(
+        &self,
+        table_name: &str,
+        schema: &datafusion::arrow::datatypes::Schema,
+        aggregates: &[ExtractedAgg],
+        group_by: &[String],
+        extracted: &ExtractedPredicates,
+    ) -> Option<AggregationRequest> {
+        let config = self.config.as_ref()?;
+        // DataFusion answers an unfiltered COUNT(*) from the table's own row
+        // counts.
+        let unfiltered = extracted.equality.is_empty()
+            && extracted.in_list.is_empty()
+            && extracted.range.is_empty()
+            && extracted.exclusion.is_empty();
+        if unfiltered
+            && group_by.is_empty()
+            && matches!(aggregates, [ExtractedAgg { column, .. }] if column == "*")
+        {
+            return None;
+        }
+        if !all_aggs_covered(aggregates, config)
+            || !all_group_by_covered(group_by, config)
+            || !all_predicates_covered(&extracted.equality, config)
+            || !all_exclusion_predicates_covered(&extracted.exclusion, config)
+        {
+            return None;
+        }
+        let ranges = classify_range_predicates(
+            table_name,
+            &extracted.range,
+            config,
+            self.transforms.as_deref(),
+            group_by,
+        )?;
+        // Literals must be well-formed for the column types.
+        if !literals_fit_column_types(schema, extracted, &ranges) {
+            return None;
+        }
+        let request = build_star_tree_request(group_by.to_vec(), aggregates, extracted, ranges);
+        super::serve::all_in_predicates_covered(&request, config).then_some(request)
+    }
+
+    /// The request of a filtered `COUNT(*)` that inverted and range indexes
+    /// can count.
+    fn index_count_request(
+        &self,
+        aggregates: &[ExtractedAgg],
+        group_by: &[String],
+        extracted: &ExtractedPredicates,
+    ) -> Option<AggregationRequest> {
+        let count_star = matches!(
+            aggregates,
+            [ExtractedAgg {
+                column,
+                function: AggregationFunction::Count,
+            }] if column == "*"
+        );
+        let filtered = !extracted.equality.is_empty()
+            || !extracted.in_list.is_empty()
+            || !extracted.range.is_empty();
+        if !count_star || !group_by.is_empty() || !filtered || !extracted.exclusion.is_empty() {
+            return None;
+        }
+        let ranges = extracted
+            .range
+            .iter()
+            .map(extract_range_predicate)
+            .collect::<Option<Vec<_>>>()?;
+        let has = |columns: &[String], column: &str| columns.iter().any(|c| c == column);
+        if !ranges
+            .iter()
+            .all(|range| has(&self.range_columns, &range.column))
+            || !value_columns(extracted).all(|column| has(&self.inverted_columns, column))
+        {
+            return None;
+        }
+        Some(build_star_tree_request(
+            Vec::new(),
+            aggregates,
+            extracted,
+            ranges,
+        ))
+    }
+}
+
+/// Optimizer rule that lets a table's indexes take part in an aggregate.
+///
+/// Matches `Aggregate → optional Filter → TableScan` where the star-tree
+/// config covers the aggregate functions, `GROUP BY` columns and filters, or
+/// where inverted and range indexes can count a filtered `COUNT(*)`. It
+/// replaces the aggregate with a [`StarTreeAggregate`] node that still holds it.
 #[derive(Debug)]
 pub struct StarTreeOptimizer {
     catalog: Arc<RwLock<Catalog>>,
     /// Foreign Iceberg star-tree state keyed by the fully-qualified
-    /// `catalog.namespace.table`. Consulted (SEAM 1) for a scan pinned by our
-    /// `IcebergScanProvider`, at exactly that snapshot. `None` when no Iceberg
-    /// catalog has been attached — the optimizer then behaves exactly as
-    /// before (owned-only).
+    /// `catalog.namespace.table`. Consulted for a scan pinned by our
+    /// `IcebergScanProvider`, at exactly that snapshot.
     iceberg_registry: Option<Arc<crate::iceberg_startree::IcebergStarTreeRegistry>>,
 }
 
@@ -1112,8 +1242,8 @@ impl StarTreeOptimizer {
         }
     }
 
-    /// Attach the foreign-Iceberg star-tree registry (SEAM 1 source) so the
-    /// optimizer can rewrite aggregations over attached Iceberg tables.
+    /// Attach the foreign-Iceberg star-tree registry so the optimizer can
+    /// rewrite aggregations over attached Iceberg tables.
     #[must_use]
     pub fn with_iceberg_registry(
         mut self,
@@ -1158,505 +1288,106 @@ impl StarTreeOptimizer {
                 );
                 return Ok(None);
             };
-            let pinned = Arc::new(crate::query_exec::ForeignPinnedTable {
-                table: Arc::clone(iceberg.table()),
+            let pinned = Arc::new(ForeignPinnedTable {
                 snapshot_id: snapshot_id.0,
                 artifact: ready.clone(),
             });
-            return Ok(Some(ResolvedRewrite::StarTree {
-                config: ready.config,
+            return Ok(Some(ResolvedRewrite {
+                config: Some(ready.config),
                 // Foreign Iceberg snapshots are append-only (Phase 2a) with no
-                // derived-column transforms.
+                // derived-column transforms and no inverted or range indexes.
                 transforms: None,
+                inverted_columns: Vec::new(),
+                range_columns: Vec::new(),
                 table_ref: table_scan.table_name.clone(),
-                capture: crate::query_exec::SegmentCapture::Foreign(pinned),
+                capture: SegmentCapture::Foreign(pinned),
             }));
         }
 
         // The view resolution captured for this statement, shared by the
         // provider scan and this node's physical planning. A scan without a
         // captured provider keeps DataFusion's own plan.
-        let Some(capture) = table_capture(table_scan) else {
+        let Some((snapshot, footer_cache)) = table_capture(table_scan) else {
             return Ok(None);
         };
-        let table_name = table_scan.table_name.table();
         let catalog = self.catalog.read().map_err(|_| {
             DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
         })?;
-        let Some(table_meta) = catalog.get_table(table_name) else {
+        let Some(table_meta) = catalog.get_table(table_scan.table_name.table()) else {
             return Ok(None);
         };
-        if let Some(config) = table_meta.star_tree_config().cloned() {
-            let transforms = table_meta
+        let resolved = ResolvedRewrite {
+            config: table_meta.star_tree_config().cloned(),
+            transforms: table_meta
                 .transform_configs()
-                .map(<[TransformConfig]>::to_vec);
-            return Ok(Some(ResolvedRewrite::StarTree {
-                config,
-                transforms,
-                table_ref: table_scan.table_name.clone(),
-                capture: crate::query_exec::SegmentCapture::Native(capture),
-            }));
-        }
-        let is_upsert = table_meta.upsert_config().is_some();
+                .map(<[TransformConfig]>::to_vec),
+            inverted_columns: table_meta
+                .inverted_index_columns()
+                .map(<[String]>::to_vec)
+                .unwrap_or_default(),
+            range_columns: table_meta
+                .range_index_columns()
+                .map(<[String]>::to_vec)
+                .unwrap_or_default(),
+            // Owned native tables are bare references; foreign ones stay
+            // fully qualified, so a foreign `events` never collides with an
+            // owned one.
+            table_ref: datafusion::common::TableReference::bare(
+                table_scan.table_name.table().to_owned(),
+            ),
+            capture: SegmentCapture::Native(snapshot, footer_cache),
+        };
         drop(catalog);
-        Ok(Some(ResolvedRewrite::NonStarTree { is_upsert, capture }))
+        Ok(Some(resolved))
     }
 
-    /// Attempt to rewrite an `Aggregate` plan node into a `SegmentQuery`
-    /// if the query is fully covered by the star-tree config.
+    /// The node that replaces `aggregate`, if the table's indexes can take
+    /// part in it.
     fn try_rewrite_aggregate(&self, aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
-        // ── Step 1: Extract aggregate functions ─────────────────────
-        let agg_funcs: Vec<ExtractedAgg> = aggregate
-            .aggr_expr
+        let (aggr_expr, input) = without_shared_casts(aggregate);
+        let agg_funcs: Vec<ExtractedAgg> = aggr_expr
             .iter()
-            .filter_map(|expr| extract_agg_info(expr, aggregate.input.schema()))
+            .filter_map(|expr| extract_agg_info(expr, input.schema()))
             .collect();
-        if agg_funcs.len() != aggregate.aggr_expr.len() {
+        if agg_funcs.len() != aggr_expr.len() {
             return Ok(None);
         }
-
-        // ── Step 2: Extract GROUP BY columns ────────────────────────
         let Some(group_by) = extract_group_by_columns(&aggregate.group_expr) else {
             return Ok(None);
         };
-
-        // ── Step 3: Pattern-match the input to find the TableScan ──────
-        //
-        // DataFusion's optimizer may rewrite the plan in several ways before
-        // our rule runs. We handle all common shapes:
-        //   Aggregate → TableScan
-        //   Aggregate → Filter → TableScan
-        //   Aggregate → Projection → TableScan (filter pushed into scan)
-        //   Aggregate → Projection → Filter → TableScan
-        let Some((table_scan, extracted)) = extract_table_scan(aggregate.input.as_ref()) else {
+        let Some((table_scan, extracted)) = extract_table_scan(input) else {
             tracing::debug!(
-                input = %aggregate.input.display(),
+                input = %input.display(),
                 "star-tree skip: cannot find TableScan in plan"
             );
             return Ok(None);
         };
-        let table_name = table_scan.table_name.table();
-
-        // ── Step 4: Resolve the rewrite decision and statement capture ──
-        //
-        // `node_table_ref` is BARE for owned native tables (looked up by the
-        // bare name in the local catalog, unchanged) and FULLY QUALIFIED for
-        // foreign Iceberg tables (so SEAM 2 routes to the Iceberg source and a
-        // foreign `events` never collides with an owned `events` — Decision 1).
         let Some(resolved) = self.resolve_rewrite(table_scan)? else {
             return Ok(None);
         };
-        let (star_tree_config, transform_configs, node_table_ref, capture) = match resolved {
-            ResolvedRewrite::StarTree {
-                config,
-                transforms,
-                table_ref,
-                capture,
-            } => (config, transforms, table_ref, capture),
-            ResolvedRewrite::NonStarTree { is_upsert, capture } => {
-                let request = NonStarTreeRewrite {
-                    table_name,
-                    is_upsert,
-                    agg_funcs: &agg_funcs,
-                    group_by: &group_by,
-                    extracted: &extracted,
-                    schema: &aggregate.schema,
-                    capture,
-                };
-                return Ok(self.try_non_star_tree_rewrite(&request));
-            }
-        };
-
-        // ── Step 5: Check that the query is fully covered ───────────
-        if !all_aggs_covered(&agg_funcs, &star_tree_config)
-            || !all_group_by_covered(&group_by, &star_tree_config)
-            || !all_predicates_covered(&extracted.equality, &star_tree_config)
-            || !all_exclusion_predicates_covered(&extracted.exclusion, &star_tree_config)
-        {
-            return Ok(None);
-        }
-
-        // ── Step 6: Classify range predicates ──────────────────────
-        let Some(range_predicates) = classify_range_predicates(
-            table_name,
-            &extracted.range,
-            &star_tree_config,
-            transform_configs.as_deref(),
-            &group_by,
-        ) else {
+        let Some(request) = resolved
+            .star_tree_request(
+                table_scan.table_name.table(),
+                table_scan.source.schema().as_ref(),
+                &agg_funcs,
+                &group_by,
+                &extracted,
+            )
+            .or_else(|| resolved.index_count_request(&agg_funcs, &group_by, &extracted))
+        else {
             return Ok(None);
         };
 
-        // ── Step 6b: Literals must be well-formed for the column types ─
-        if !literals_fit_column_types(
-            table_scan.source.schema().as_ref(),
-            &extracted,
-            &range_predicates,
-        ) {
-            return Ok(None);
-        }
+        tracing::debug!(table = %resolved.table_ref, "query rewritten to use the table's indexes");
 
-        // ── Step 7: Build the SegmentQuery logical node ─────────────
-        let request = build_star_tree_request(group_by, &agg_funcs, &extracted, range_predicates);
-        if !super::serve::all_in_predicates_covered(&request, &star_tree_config) {
-            return Ok(None);
-        }
-
-        tracing::debug!(table = %node_table_ref, "query rewritten to use star-tree index");
-
-        let node = match capture {
-            crate::query_exec::SegmentCapture::Native(snapshot) => SegmentQueryNode::new(
-                node_table_ref,
-                request,
-                Arc::clone(&aggregate.schema),
-                snapshot,
-            ),
-            crate::query_exec::SegmentCapture::Foreign(pinned) => SegmentQueryNode::new_foreign(
-                node_table_ref,
-                request,
-                Arc::clone(&aggregate.schema),
-                pinned,
-            ),
-        };
         Ok(Some(LogicalPlan::Extension(Extension {
-            node: Arc::new(node),
+            node: Arc::new(StarTreeAggregate::new(
+                resolved.table_ref,
+                with_pending_scan(aggregate)?,
+                request,
+                resolved.capture,
+            )),
         })))
-    }
-
-    /// Fallback for tables without a star-tree config: try upsert metadata
-    /// COUNT(*) first, then inverted-index filtered COUNT(*).
-    fn try_non_star_tree_rewrite(&self, request: &NonStarTreeRewrite<'_>) -> Option<LogicalPlan> {
-        let NonStarTreeRewrite {
-            table_name,
-            is_upsert,
-            agg_funcs,
-            group_by,
-            extracted,
-            schema,
-            capture,
-        } = request;
-        if *is_upsert
-            && let Some(plan) = Self::try_upsert_count_star(
-                table_name,
-                agg_funcs,
-                group_by,
-                extracted,
-                schema,
-                Arc::clone(capture),
-            )
-        {
-            return Some(plan);
-        }
-        // Upsert tables must route ALL aggregate queries through
-        // SegmentQueryExec so that per-segment validity bitmap filtering
-        // is applied. Without this, the default DataFusion scan path
-        // includes dead/superseded rows in aggregation results (FLA-96).
-        if *is_upsert
-            && let Some(plan) = Self::try_upsert_aggregate(
-                table_name,
-                agg_funcs,
-                group_by,
-                extracted,
-                schema,
-                Arc::clone(capture),
-            )
-        {
-            return Some(plan);
-        }
-        self.try_inverted_count_star(
-            table_name,
-            agg_funcs,
-            group_by,
-            extracted,
-            schema,
-            Arc::clone(capture),
-        )
-        .or_else(|| {
-            self.try_range_count_star(
-                table_name,
-                agg_funcs,
-                group_by,
-                extracted,
-                schema,
-                Arc::clone(capture),
-            )
-        })
-    }
-
-    /// Upsert tables without star-tree config can still use the
-    /// `SegmentQueryExec` METADATA path for unfiltered `COUNT(*)`.
-    /// The metadata path reads bitmap cardinality from each segment
-    /// in O(1) — no Parquet scan needed.
-    fn try_upsert_count_star(
-        table_name: &str,
-        agg_funcs: &[ExtractedAgg],
-        group_by: &[String],
-        extracted: &ExtractedPredicates,
-        schema: &datafusion::common::DFSchemaRef,
-        capture: Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Option<LogicalPlan> {
-        let is_count_star = agg_funcs.len() == 1
-            && agg_funcs[0].column == "*"
-            && matches!(agg_funcs[0].function, AggregationFunction::Count)
-            && group_by.is_empty()
-            && extracted.equality.is_empty()
-            && extracted.in_list.is_empty()
-            && extracted.range.is_empty()
-            && extracted.exclusion.is_empty();
-
-        if !is_count_star {
-            return None;
-        }
-
-        tracing::debug!(
-            table = table_name,
-            "upsert COUNT(*) rewritten to segment metadata path"
-        );
-
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![AggregateExpr {
-                column: "*".to_owned(),
-                function: AggFunction::Count,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        };
-
-        let node = SegmentQueryNode::new(
-            datafusion::common::TableReference::bare(table_name.to_owned()),
-            request,
-            schema.clone(),
-            capture,
-        );
-        Some(LogicalPlan::Extension(Extension {
-            node: Arc::new(node),
-        }))
-    }
-
-    /// Upsert tables without star-tree config route ALL aggregate queries
-    /// through `SegmentQueryExec` so that per-segment validity bitmap
-    /// filtering is applied. Without this rewrite, the default `DataFusion`
-    /// scan path reads raw Parquet files and includes dead/superseded rows
-    /// in aggregation results (FLA-96).
-    ///
-    /// This is a catch-all for any aggregate query shape (GROUP BY, SUM,
-    /// COUNT, etc.) on upsert tables that was not handled by the more
-    /// specific `try_upsert_count_star` path.
-    fn try_upsert_aggregate(
-        table_name: &str,
-        agg_funcs: &[ExtractedAgg],
-        group_by: &[String],
-        extracted: &ExtractedPredicates,
-        schema: &datafusion::common::DFSchemaRef,
-        capture: Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Option<LogicalPlan> {
-        if agg_funcs.is_empty() {
-            return None;
-        }
-
-        // Convert range `Expr`s to `RangePredicate` structs. If any range
-        // expression cannot be parsed, bail and let DataFusion handle it.
-        let range_predicates: Vec<RangePredicate> = extracted
-            .range
-            .iter()
-            .map(extract_range_predicate)
-            .collect::<Option<Vec<_>>>()?;
-
-        tracing::debug!(
-            table = table_name,
-            group_by_cols = group_by.len(),
-            agg_count = agg_funcs.len(),
-            "upsert aggregate rewritten to SegmentQueryExec for bitmap filtering"
-        );
-
-        let request =
-            build_star_tree_request(group_by.to_vec(), agg_funcs, extracted, range_predicates);
-
-        let node = SegmentQueryNode::new(
-            datafusion::common::TableReference::bare(table_name.to_owned()),
-            request,
-            schema.clone(),
-            capture,
-        );
-        Some(LogicalPlan::Extension(Extension {
-            node: Arc::new(node),
-        }))
-    }
-
-    /// Tables without a star-tree config can still use the `SegmentQueryExec`
-    /// `INVERTED_COUNT` path for filtered `COUNT(*)` when inverted indexes
-    /// cover all predicate columns. Only called from the no-star-tree-config
-    /// branch — tables with a star-tree that fails coverage checks do not
-    /// reach this method.
-    ///
-    /// Works for upsert and non-upsert tables alike — the only requirement is that
-    /// inverted indexes exist for every equality-predicate column in the query.
-    fn try_inverted_count_star(
-        &self,
-        table_name: &str,
-        agg_funcs: &[ExtractedAgg],
-        group_by: &[String],
-        extracted: &ExtractedPredicates,
-        schema: &datafusion::common::DFSchemaRef,
-        capture: Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Option<LogicalPlan> {
-        // Must be COUNT(*) with no GROUP BY, with `=` or `IN` predicates,
-        // no range/exclusion.
-        let is_filtered_count = agg_funcs.len() == 1
-            && agg_funcs[0].column == "*"
-            && matches!(agg_funcs[0].function, AggregationFunction::Count)
-            && group_by.is_empty()
-            && (!extracted.equality.is_empty() || !extracted.in_list.is_empty())
-            && extracted.range.is_empty()
-            && extracted.exclusion.is_empty();
-
-        if !is_filtered_count {
-            return None;
-        }
-
-        // Check that all predicate columns have inverted indexes.
-        let catalog = self.catalog.read().ok()?;
-        let table_meta = catalog.get_table(table_name)?;
-        let inverted_cols = table_meta.inverted_index_columns()?;
-
-        if !value_columns(extracted).all(|column| inverted_cols.iter().any(|c| c == column)) {
-            return None;
-        }
-        drop(catalog);
-
-        tracing::debug!(
-            table = table_name,
-            predicates = extracted.equality.len(),
-            in_lists = extracted.in_list.len(),
-            "filtered COUNT(*) rewritten to inverted index path"
-        );
-
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![AggregateExpr {
-                column: "*".to_owned(),
-                function: AggFunction::Count,
-            }],
-            predicates: extracted
-                .equality
-                .iter()
-                .map(|p| EqualityPredicate {
-                    column: p.column.clone(),
-                    value: p.value.clone(),
-                })
-                .collect(),
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: in_predicates(extracted),
-        };
-
-        let node = SegmentQueryNode::new(
-            datafusion::common::TableReference::bare(table_name.to_owned()),
-            request,
-            schema.clone(),
-            capture,
-        );
-        Some(LogicalPlan::Extension(Extension {
-            node: Arc::new(node),
-        }))
-    }
-
-    /// Filtered `COUNT(*)` via the range index.
-    ///
-    /// When a table has range index columns configured and the query is a
-    /// filtered `COUNT(*)` with range predicates on range-indexed columns
-    /// (optionally combined with equality predicates on inverted-indexed
-    /// columns), this rewrites to a `SegmentQueryNode` so the
-    /// `RangeIndexFilter` can answer the count without scanning Parquet.
-    fn try_range_count_star(
-        &self,
-        table_name: &str,
-        agg_funcs: &[ExtractedAgg],
-        group_by: &[String],
-        extracted: &ExtractedPredicates,
-        schema: &datafusion::common::DFSchemaRef,
-        capture: Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Option<LogicalPlan> {
-        // Must be COUNT(*) with no GROUP BY.
-        let is_count_star = agg_funcs.len() == 1
-            && agg_funcs[0].column == "*"
-            && matches!(agg_funcs[0].function, AggregationFunction::Count)
-            && group_by.is_empty();
-
-        if !is_count_star {
-            return None;
-        }
-
-        // Must have at least one range predicate, and nothing this rewrite
-        // would drop: it builds its request from range, equality and IN.
-        if extracted.range.is_empty() || !extracted.exclusion.is_empty() {
-            return None;
-        }
-
-        // Check that all range predicate columns have range indexes.
-        let catalog = self.catalog.read().ok()?;
-        let table_meta = catalog.get_table(table_name)?;
-        let range_cols = table_meta.range_index_columns()?;
-
-        for range_expr in &extracted.range {
-            let rp = extract_range_predicate(range_expr)?;
-            if !range_cols.iter().any(|c| c == &rp.column) {
-                return None;
-            }
-        }
-
-        // Columns asked for values need inverted indexes.
-        let inverted_cols = table_meta.inverted_index_columns().unwrap_or(&[]);
-        if !value_columns(extracted).all(|column| inverted_cols.iter().any(|c| c == column)) {
-            return None;
-        }
-        drop(catalog);
-
-        // Convert range expressions to RangePredicate objects.
-        let mut range_predicates = Vec::new();
-        for range_expr in &extracted.range {
-            let rp = extract_range_predicate(range_expr)?;
-            range_predicates.push(rp);
-        }
-
-        tracing::debug!(
-            table = table_name,
-            range_predicates = range_predicates.len(),
-            equality_predicates = extracted.equality.len(),
-            "filtered COUNT(*) rewritten to range index path"
-        );
-
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![AggregateExpr {
-                column: "*".to_owned(),
-                function: AggFunction::Count,
-            }],
-            predicates: extracted
-                .equality
-                .iter()
-                .map(|p| EqualityPredicate {
-                    column: p.column.clone(),
-                    value: p.value.clone(),
-                })
-                .collect(),
-            range_predicates,
-            exclusion_predicates: vec![],
-            in_predicates: in_predicates(extracted),
-        };
-
-        let node = SegmentQueryNode::new(
-            datafusion::common::TableReference::bare(table_name.to_owned()),
-            request,
-            schema.clone(),
-            capture,
-        );
-        Some(LogicalPlan::Extension(Extension {
-            node: Arc::new(node),
-        }))
     }
 }
 
@@ -1701,7 +1432,7 @@ impl OptimizerRule for StarTreeOptimizer {
 // ─── Query planner wrapper ──────────────────────────────────────────────
 
 /// A [`QueryPlanner`] that delegates to [`DefaultPhysicalPlanner`] with
-/// custom extension planners (e.g. [`SegmentQueryPlanner`]) registered.
+/// custom extension planners (e.g. [`StarTreePlanner`](super::planner::StarTreePlanner)) registered.
 pub struct StarTreeQueryPlanner {
     pub extension_planners:
         Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>,
@@ -2417,11 +2148,11 @@ mod tests {
 
         let catalog = Arc::new(RwLock::new(catalog));
 
-        // Build a SessionContext with our optimizer and SegmentQueryPlanner.
+        // Build a SessionContext with our optimizer and StarTreePlanner.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
         let segment_query_planner =
-            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog));
+            crate::star_tree::planner::StarTreePlanner::new(Arc::clone(&catalog));
 
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
@@ -2882,7 +2613,7 @@ mod tests {
             parquet_location: parquet_path.to_string_lossy().into_owned(),
             indexes: crate::index_state::SegmentIndexes {
                 star_tree: Some(crate::index_state::IndexState::built_now(
-                    config.config_hash(),
+                    config.config_hash(&schema).expect("config hash"),
                     Some(index_size),
                     generation,
                     vec![filename],
@@ -2910,7 +2641,7 @@ mod tests {
         // Build SessionContext with optimizer and planner.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        let planner = crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog));
+        let planner = crate::star_tree::planner::StarTreePlanner::new(Arc::clone(&catalog));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
@@ -3571,7 +3302,7 @@ mod tests {
         assert!(registry.mark_ready(
             "lake.demo.events",
             100,
-            &config.config_hash(),
+            &config,
             Arc::from("s3://idx/a.idx"),
         ));
 

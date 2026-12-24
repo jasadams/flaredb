@@ -66,9 +66,10 @@ use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl}
 use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::object_storage::ObjectStorageConfig;
-use rust_olap::query_exec::{QUERY_STATS, SegmentQueryPlanner};
+use rust_olap::query_exec::QUERY_STATS;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 
 use crate::common::iceberg_rest_stack;
 
@@ -493,7 +494,7 @@ impl Engine {
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog))
             .with_iceberg_registry(Arc::clone(&registry));
         let planner_sink = common::planner_sink(&tempfile::tempdir().expect("tmp").keep());
-        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog))
+        let planner = StarTreePlanner::new(Arc::clone(&catalog))
             .with_object_store_config(Arc::clone(&s3))
             .with_iceberg_segment_source(Arc::clone(&source));
 

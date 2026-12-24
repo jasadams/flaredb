@@ -179,7 +179,9 @@ async fn assert_sealed_segments(fixture: &SealedFixture) {
         }
         assert_eq!(
             meta.indexes.config_hash(SidecarKind::StarTree),
-            Some(indexes.star_tree.as_ref().unwrap().config_hash().as_str())
+            Some(
+                crate::common::config_hash(indexes.star_tree.as_ref().unwrap(), &schema()).as_str()
+            )
         );
         assert!(
             meta.indexes

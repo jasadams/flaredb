@@ -12,10 +12,7 @@ use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::query_exec::ScanExecutionContext;
-use rust_olap::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment,
-    finalize_hll_columns,
-};
+use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate};
 
 use crate::common;
 
@@ -47,7 +44,14 @@ fn write_fixture(directory: &Path) -> Arc<Schema> {
     schema
 }
 
-async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegment) {
+async fn fixture(
+    remote: bool,
+    partial: bool,
+) -> (
+    tempfile::TempDir,
+    ParquetSegment,
+    Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+) {
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path as ObjectPath;
 
@@ -67,7 +71,7 @@ async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegm
             bitmap,
             4,
         );
-        return (temporary, segment);
+        return (temporary, segment, None);
     }
     let config = common::in_memory_s3_config(&format!("selective-cache-{}", ulid::Ulid::new()));
     let bytes = std::fs::read(temporary.path().join("data.parquet")).unwrap();
@@ -92,8 +96,8 @@ async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegm
         location,
         size,
     )
-    .with_object_store_config(config);
-    (temporary, segment)
+    .with_object_store_config(Arc::clone(&config));
+    (temporary, segment, Some(config))
 }
 
 fn selective_request() -> AggregationRequest {
@@ -133,15 +137,23 @@ async fn finalized(
     execution: &ScanExecutionContext,
     request: &AggregationRequest,
 ) -> RecordBatch {
-    let raw = segment
-        .query_async_with_execution(request, execution)
-        .await
-        .unwrap();
-    finalize_hll_columns(&raw, request, &tokio_util::sync::CancellationToken::new()).unwrap()
+    // The segment's own cache, when it has one, is passed by the caller through
+    // the session config's extensions.
+    let cache = execution.config.get_extension::<DecodedColumnCache>();
+    let metadata = execution.config.get_extension::<ParquetMetadataCache>();
+    crate::common::scan_aggregate(
+        segment,
+        Some((execution.config.clone(), Arc::clone(&execution.runtime))),
+        cache.as_ref(),
+        metadata.as_ref(),
+        request,
+    )
+    .await
+    .unwrap()
 }
 
 async fn verify_selective_cache(remote: bool, partial: bool) {
-    let (_temporary, source) = fixture(remote, partial).await;
+    let (_temporary, source, store) = fixture(remote, partial).await;
     let cache = Arc::new(DecodedColumnCache::new(4 * 1024 * 1024));
     let metadata = Arc::new(ParquetMetadataCache::new(16));
     let cached = source
@@ -155,6 +167,9 @@ async fn verify_selective_cache(remote: bool, partial: bool) {
             .with_extension(Arc::clone(&cache))
             .with_extension(Arc::clone(&metadata)),
     );
+    if let Some(store) = &store {
+        rust_olap::register_s3_object_store(&ctx, store).unwrap();
+    }
     let execution = ScanExecutionContext {
         config: ctx.copied_config(),
         runtime: ctx.runtime_env(),

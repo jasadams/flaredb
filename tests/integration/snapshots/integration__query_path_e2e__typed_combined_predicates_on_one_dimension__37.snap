@@ -1,7 +1,8 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT SUM(amount) FROM t WHERE label NOT IN ('a', 'b') AND label < 'zz'"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[], aggregates=1
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    StarTreeStateExec: table=t, segments=2, indexed=2

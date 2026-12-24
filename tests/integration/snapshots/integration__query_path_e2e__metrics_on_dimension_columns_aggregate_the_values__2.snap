@@ -3,6 +3,8 @@ source: tests/integration/common/mod.rs
 description: "SELECT tag, SUM(level), MAX(level) FROM t GROUP BY tag ORDER BY tag"
 expression: text
 ---
-SortExec: expr=[tag@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[tag], aggregates=2
+SortPreservingMergeExec: [tag@0 ASC NULLS LAST]
+  SortExec: expr=[tag@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[tag@0 as tag], aggr=[sum(t.level), max(t.level)]
+      RepartitionExec: partitioning=Hash([tag@0], 4), input_partitions=1
+        StarTreeStateExec: table=t, segments=1, indexed=1

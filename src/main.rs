@@ -782,10 +782,10 @@ mod tests {
 
     use rust_olap::catalog::Catalog;
     use rust_olap::indexer::BackgroundIndexer;
-    use rust_olap::query_exec::SegmentQueryPlanner;
     use rust_olap::schema_provider::OlapSchema;
     use rust_olap::star_tree::StarTreeConfig;
     use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+    use rust_olap::star_tree::planner::StarTreePlanner;
     use rust_olap::table_config::TableConfig;
 
     use crate::recovery::{
@@ -1539,7 +1539,7 @@ mod tests {
         ));
         let olap_schema = olap_schema.with_star_tree_cache(index_cache);
         let sink = planner_sink(data_dir);
-        let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(catalog));
+        let segment_query_planner = StarTreePlanner::new(Arc::clone(catalog));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
@@ -2056,7 +2056,7 @@ mod tests {
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
         let sink = planner_sink(&data_dir);
-        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog_arc));
+        let planner = StarTreePlanner::new(Arc::clone(&catalog_arc));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
@@ -2420,7 +2420,7 @@ mod tests {
             }],
             max_leaf_records: 10_000,
         };
-        let old_hash = old_stc.config_hash();
+        let old_hash = old_stc.config_hash(&schema).expect("hash");
 
         let sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
             &data_dir, None, "flaredb", None,
@@ -2474,7 +2474,7 @@ mod tests {
             }],
             max_leaf_records: 10_000,
         };
-        let new_hash = new_stc.config_hash();
+        let new_hash = new_stc.config_hash(&schema).expect("hash");
         assert_ne!(old_hash, new_hash, "config hashes must differ");
 
         let table_config = TableConfig {
@@ -2501,6 +2501,7 @@ mod tests {
             let table = cat.get_table("test_table").unwrap();
             TableIndexInfo {
                 name: "test_table".to_owned(),
+                schema: Arc::clone(table.schema()),
                 star_tree_config: table.star_tree_config().cloned(),
                 inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
                 range_columns: table.range_index_columns().map(<[String]>::to_vec),
@@ -2657,6 +2658,7 @@ mod tests {
         let meta = cat.get_table(table).unwrap();
         TableIndexInfo {
             name: table.to_owned(),
+            schema: Arc::clone(meta.schema()),
             star_tree_config: meta.star_tree_config().cloned(),
             inverted_columns: meta.inverted_index_columns().map(<[String]>::to_vec),
             range_columns: meta.range_index_columns().map(<[String]>::to_vec),

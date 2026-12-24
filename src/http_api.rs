@@ -986,9 +986,9 @@ mod tests {
     #[tokio::test]
     async fn http_query_information_schema_tables() {
         use datafusion::arrow::datatypes::{Field, Schema};
-        use rust_olap::query_exec::SegmentQueryPlanner;
         use rust_olap::schema_provider::OlapSchema;
         use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+        use rust_olap::star_tree::planner::StarTreePlanner;
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -1026,7 +1026,7 @@ mod tests {
             .await
             .expect("open sink"),
         );
-        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog_arc));
+        let planner = StarTreePlanner::new(Arc::clone(&catalog_arc));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };

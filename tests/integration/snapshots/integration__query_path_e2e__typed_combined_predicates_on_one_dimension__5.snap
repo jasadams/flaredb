@@ -1,7 +1,8 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT region, SUM(amount) FROM t WHERE region IN (10, 9) AND region >= 10 GROUP BY region"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[region], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([region@0], 4), input_partitions=2
+    StarTreeStateExec: table=t, segments=2, indexed=2

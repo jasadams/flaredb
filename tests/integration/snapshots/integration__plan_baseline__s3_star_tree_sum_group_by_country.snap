@@ -1,7 +1,8 @@
 ---
-source: tests/plan_baseline.rs
-expression: normalize(&text)
+source: tests/integration/plan_baseline.rs
+expression: text
 ---
 ProjectionExec: expr=[country@0 as country, sum(s3_events.amount)@1 as total]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[country], aggregates=1
+  AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(s3_events.amount)]
+    RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=1
+      StarTreeStateExec: table=s3_events, segments=1, indexed=1

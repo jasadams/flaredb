@@ -16,7 +16,7 @@
 //! 1. One in-memory table is split into "covered" rows (built into a real
 //!    star-tree with [`StarTreeBuilder`]) and "raw" rows.
 //! 2. Star-tree state is produced by the production reader,
-//!    [`StarTreeQuerier`], not by a private walk of the index.
+//!    `StarTreeQuerier`, not by a private walk of the index.
 //! 3. `Partial` state for the raw rows comes from a real
 //!    `AggregateExec(mode=Partial)` over a real in-memory source.
 //! 4. Both state batches are unioned and fed to a real `AggregateExec(Final)`.
@@ -39,7 +39,6 @@ use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::AggregateUDF;
-use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::expressions::{Column, Literal};
@@ -50,7 +49,6 @@ use datafusion::physical_plan::{ExecutionPlan, collect};
 
 use rust_olap::star_tree::builder::StarTreeBuilder;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::query::StarTreeQuerier;
 use rust_olap::udaf::distinctcounthll_udaf;
 
 // ─── Fixture ────────────────────────────────────────────────────────────
@@ -389,54 +387,33 @@ impl StarTree {
     }
 
     /// Runs the production reader for the given grouping and returns its
-    /// output as a state batch.
-    ///
-    /// The querier names its metric columns `{column}_{FUNCTION}` and types
-    /// them from the index; the final aggregate wants the accumulator's own
-    /// `state_fields` names and types. Renaming is a pure relabel here — the
-    /// value is never cast — so a type or nullability difference surfaces as a
-    /// finding rather than being silently coerced.
+    /// rows as a state batch, the stored values under `DataFusion`'s own state
+    /// field names and types.
     fn state_batch(&self, schema: &SchemaRef, group_by: &[&str]) -> RecordBatch {
-        // Every `AggFn` maps to a distinct `(column, function)` spec; the
-        // querier rejects duplicates, so this also proves the mapping is
-        // one-to-one.
-        let agg_funcs = Self::star_specs();
-
         let group_by: Vec<String> = group_by.iter().map(|d| (*d).to_owned()).collect();
-        let queried = StarTreeQuerier::new(&self.index)
-            .query(&[], &[], &[], &[], &group_by, &agg_funcs)
-            .expect("the querier must serve every configured metric");
+        let (groups, states) =
+            crate::common::star_tree_states(&self.index, &[], &group_by, &Self::star_specs());
 
-        // The querier emits group columns first, then metrics in `agg_funcs`
-        // order — the same order as `AggFn::ALL`.
+        // Group columns first, then metrics in `star_specs` order: the same
+        // order as `AggFn::ALL`.
         let mut fields: Vec<Field> = group_by
             .iter()
             .map(|dim| Field::new(dim, DataType::Utf8, true))
             .collect();
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(queried.num_columns());
-        for (idx, field) in group_by.iter().enumerate() {
-            let queried_field = queried.schema().field(idx).clone();
-            assert_eq!(
-                queried_field.data_type(),
-                &DataType::Utf8,
-                "group column {field} must be Utf8"
-            );
-            columns.push(Arc::clone(queried.column(idx)));
+        let mut columns = groups;
+        for (column, func) in columns.iter().zip(&group_by) {
+            assert_eq!(column.data_type(), &DataType::Utf8, "group column {func}");
         }
-
-        for (offset, func) in AggFn::ALL.iter().enumerate() {
-            let state = single_state_field(*func, schema);
-            let queried_field = queried.schema().field(group_by.len() + offset).clone();
+        for (column, func) in states.into_iter().zip(AggFn::ALL) {
+            let state = single_state_field(func, schema);
             assert_eq!(
-                queried_field.data_type(),
+                column.data_type(),
                 state.data_type(),
-                "{}: the querier emits {:?} but DataFusion's partial state is {:?}",
+                "{}: stored state and DataFusion's partial state differ",
                 func.alias(),
-                queried_field.data_type(),
-                state.data_type()
             );
             fields.push(state.as_ref().clone());
-            columns.push(Arc::clone(queried.column(group_by.len() + offset)));
+            columns.push(column);
         }
 
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
@@ -600,40 +577,14 @@ fn sort_by_first_column(batch: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(batch.schema(), columns).expect("sorted batch must be valid")
 }
 
-/// The state field `DataFusion` declares per source type, after its own
-/// coercion rules, for `func`'s `UDAF` applied to a column of `source_type`.
-///
-/// Uses `DataFusion`'s `fields_with_aggregate_udf` rather than a hand-copied type
-/// table, so the spike tracks the engine rather than a transcription of it.
-fn coerced_state_type(func: AggFn, source_type: &DataType) -> Option<DataType> {
-    let field = Arc::new(Field::new("v", source_type.clone(), true));
-    let udaf = func.udaf();
-    let coerced = fields_with_udf(std::slice::from_ref(&field), udaf.as_ref()).ok()?;
-    let return_field = udaf.return_field(&coerced).ok()?;
-    let state = udaf
-        .state_fields(datafusion::logical_expr::function::StateFieldsArgs {
-            name: "a",
-            input_fields: &coerced,
-            return_field,
-            ordering_fields: &[],
-            is_distinct: false,
-        })
-        .ok()?;
-    Some(state[0].data_type().clone())
-}
-
 // ─── Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The type half of the mapping, read from a real querier output.
-    ///
-    /// The querier's emitted type must equal the state type `DataFusion`
-    /// declares. For the fixture (all metrics on `Int64`/`Float64`/binary
-    /// sources) they agree; the narrower-width mismatches are covered in
-    /// `limits`.
+    /// The type half of the mapping, read from a real selection: what the
+    /// star-tree stores has the state type `DataFusion` declares.
     #[test]
     fn querier_types_match_datafusion_state_types() {
         let schema = table_schema();
@@ -796,84 +747,6 @@ mod tests {
         assert_eq!(*fields[1].data_type(), DataType::Float64, "avg sum state");
     }
 
-    /// The state type per source width, measured through `DataFusion`'s own
-    /// coercion, against the type the star-tree stores.
-    ///
-    /// The star-tree widens every integer metric to `Int64` and every float to
-    /// `Float64`. This asserts exactly which source types therefore cannot
-    /// supply their state as stored, and that `Int64`/`Float64` stay exact.
-    #[test]
-    fn source_type_state_types_vs_star_tree_storage() {
-        // (source type, expected mismatch for SUM, MIN, MAX)
-        // Mismatch means DataFusion's state type differs from the star-tree's
-        // stored Int64/Float64.
-        let cases: &[(DataType, [bool; 3])] = &[
-            // SUM, MIN, MAX
-            (DataType::Int8, [false, true, true]),
-            (DataType::Int16, [false, true, true]),
-            (DataType::Int32, [false, true, true]),
-            (DataType::Int64, [false, false, false]),
-            (DataType::UInt8, [true, true, true]),
-            (DataType::UInt16, [true, true, true]),
-            (DataType::UInt32, [true, true, true]),
-            (DataType::UInt64, [true, true, true]),
-            (DataType::Float32, [false, true, true]),
-            (DataType::Float64, [false, false, false]),
-        ];
-
-        for (source_type, expected) in cases {
-            for (idx, func) in [AggFn::SumAmount, AggFn::MinAmount, AggFn::MaxAmount]
-                .iter()
-                .enumerate()
-            {
-                let stored = match source_type {
-                    DataType::Float32 | DataType::Float64 => DataType::Float64,
-                    _ => DataType::Int64,
-                };
-                let state = coerced_state_type(*func, source_type).unwrap_or_else(|| {
-                    panic!("{} over {source_type} must have a state", func.alias())
-                });
-                let mismatch = state != stored;
-                assert_eq!(
-                    mismatch,
-                    expected[idx],
-                    "{}: over {source_type} state is {state} and stored is {stored}, \
-                     so mismatch should be {}",
-                    func.alias(),
-                    expected[idx]
-                );
-            }
-        }
-    }
-
-    /// The querier declares `SUM`, `MIN` and `MAX` nullable, as `DataFusion`
-    /// declares their state, and `COUNT` and `HLL` not: it always has a count
-    /// and a sketch.
-    #[test]
-    fn querier_metric_fields_are_nullable_for_sum_min_and_max() {
-        let schema = table_schema();
-        let tree = StarTree::from_rows(&covered_rows());
-        let queried = StarTreeQuerier::new(&tree.index)
-            .query(&[], &[], &[], &[], &[], &StarTree::star_specs())
-            .expect("the querier must serve the fixture");
-
-        for (idx, func) in AggFn::ALL.iter().enumerate() {
-            let is_count = matches!(func, AggFn::CountAmount | AggFn::CountStar);
-            assert_eq!(
-                queried.schema().field(idx).is_nullable(),
-                !is_count && !matches!(func, AggFn::HllUsers),
-                "{}: querier nullability",
-                func.alias()
-            );
-            assert_eq!(
-                single_state_field(*func, &schema).is_nullable(),
-                !is_count,
-                "{}: only COUNT state is non-nullable in DataFusion",
-                func.alias()
-            );
-        }
-    }
-
     /// What a nullability mismatch actually causes: nothing, until a NULL is
     /// emitted.
     ///
@@ -1016,9 +889,8 @@ mod tests {
 
     /// Prints the concrete state layout per function.
     ///
-    /// This is a report, not an assertion: `querier_types_match_datafusion_state_types`
-    /// and `source_type_state_types_vs_star_tree_storage` are what actually
-    /// check the mapping.
+    /// This is a report, not an assertion:
+    /// `querier_types_match_datafusion_state_types` checks the mapping.
     #[test]
     fn state_layout_report() {
         let schema = table_schema();

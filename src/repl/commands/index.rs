@@ -69,15 +69,20 @@ pub async fn handle_index_set(
     let config: StarTreeConfig = serde_json::from_str(json_config)
         .with_context(|| format!("failed to parse star-tree config JSON: {json_config}"))?;
 
-    let config_hash = config.config_hash();
-
-    let existing_hash = {
+    let (config_hash, existing_hash) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.get_table(table_name)
-            .and_then(|t| t.star_tree_config())
-            .map(StarTreeConfig::config_hash)
+        let table = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let schema = Arc::clone(table.schema());
+        let existing = table.star_tree_config().cloned();
+        drop(cat);
+        (
+            config.config_hash(&schema)?,
+            existing.map(|c| c.config_hash(&schema)).transpose()?,
+        )
     };
 
     let is_unchanged = existing_hash.as_deref() == Some(config_hash.as_str());
@@ -194,16 +199,22 @@ async fn handle_index_drop(
 
 /// The config hash a segment's index of `kind` must record to be the table's
 /// configured one, or `None` when the table has no such index.
-pub(super) fn configured_index_hash(table: &TableMetadata, kind: SidecarKind) -> Option<String> {
-    match kind {
-        SidecarKind::StarTree => table.star_tree_config().map(StarTreeConfig::config_hash),
+pub(super) fn configured_index_hash(
+    table: &TableMetadata,
+    kind: SidecarKind,
+) -> Result<Option<String>> {
+    Ok(match kind {
+        SidecarKind::StarTree => table
+            .star_tree_config()
+            .map(|config| config.config_hash(table.schema()))
+            .transpose()?,
         SidecarKind::Inverted => table
             .inverted_index_columns()
             .map(rust_olap::catalog::compute_inverted_index_hash),
         SidecarKind::Range => table
             .range_index_columns()
             .map(rust_olap::catalog::compute_range_index_hash),
-    }
+    })
 }
 
 /// How many of `segments` have the index of `kind` built from `config_hash`.
@@ -260,7 +271,7 @@ fn index_status_lines(
         ("Inverted", SidecarKind::Inverted),
         ("Range", SidecarKind::Range),
     ] {
-        if let Some(hash) = configured_index_hash(table_meta, kind) {
+        if let Some(hash) = configured_index_hash(table_meta, kind)? {
             kinds.push((label, indexed_segments(table_meta.segments(), kind, &hash)));
         }
     }
@@ -282,11 +293,6 @@ fn index_status_lines(
     if let Some((waiting, error)) = indexer.queue().waiting_for_table(table_name) {
         lines.push(format!(
             "  Waiting to retry: {waiting}, last error: {error}"
-        ));
-    }
-    if let Some((unindexable, error)) = indexer.queue().unindexable_for_table(table_name) {
-        lines.push(format!(
-            "  Not retried: {unindexable}, the data cannot be indexed: {error}"
         ));
     }
     Ok(lines)
@@ -417,80 +423,5 @@ mod tests {
             lines[3].starts_with("  Waiting to retry: 1, last error: "),
             "{lines:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn a_build_the_data_cannot_satisfy_is_not_retried_from_a_seal_or_the_indexer() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let csv = dir.path().join("events.csv");
-        std::fs::write(&csv, format!("name,v\na,{}\n", u64::MAX)).unwrap();
-        let sink = IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
-            .await
-            .unwrap();
-        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
-        let schema = Schema::new(vec![
-            Field::new("name", DataType::Utf8, true),
-            Field::new("v", DataType::UInt64, true),
-        ]);
-        let config: StarTreeConfig = serde_json::from_str(
-            r#"{"dimensions_split_order":["name"],"metric_aggregations":[{"column":"v","functions":["SUM"]}]}"#,
-        )
-        .unwrap();
-        let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
-        let registries = LoadRegistries {
-            index_queue: indexer.queue(),
-            ..LoadRegistries::temporary().unwrap()
-        };
-        let not_retried = |lines: &[String]| {
-            assert_eq!(lines[3], "  Index builds: 1 pending", "{lines:?}");
-            assert_eq!(lines.len(), 5, "{lines:?}");
-            assert!(
-                lines[4].starts_with("  Not retried: 1, the data cannot be indexed: ")
-                    && lines[4].contains("metric column 'v'")
-                    && lines[4].contains("exceeds i64::MAX"),
-                "{lines:?}"
-            );
-        };
-
-        // The seal's own build fails.
-        sink.create_table(
-            &catalog,
-            "events",
-            &schema,
-            TableSettings {
-                star_tree: Some(config.clone()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        load_file_reporting(&catalog, &data_dir, &csv, "events", &sink, &registries)
-            .await
-            .unwrap();
-        not_retried(&index_status_lines(&catalog, "events", &indexer).unwrap());
-
-        // The background build of a segment sealed before the index existed.
-        sink.create_table(&catalog, "later", &schema, TableSettings::default())
-            .await
-            .unwrap();
-        load_file_reporting(&catalog, &data_dir, &csv, "later", &sink, &registries)
-            .await
-            .unwrap();
-        let json = serde_json::to_string(&config).unwrap();
-        handle_index_set(&catalog, &sink, "later", &json, &indexer)
-            .await
-            .unwrap();
-        indexer.start();
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            while indexer.queue().unindexable_for_table("later").is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the build fails");
-        indexer.shutdown().await;
-        not_retried(&index_status_lines(&catalog, "later", &indexer).unwrap());
     }
 }
