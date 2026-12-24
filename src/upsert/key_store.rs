@@ -670,25 +670,59 @@ impl TableKeys {
 const TAG_MUTABLE: u8 = 0;
 const TAG_IMMUTABLE: u8 = 1;
 
+/// A row of a sealed segment, at its position in the committed data file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedRow {
+    pub segment_id: String,
+    pub doc_id: u32,
+}
+
 /// Where a key's latest row lives, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredLocation {
     /// A row of a mutable segment, named by the manager's process-local id.
-    Mutable { segment: u64, doc_id: u32 },
+    Mutable {
+        segment: u64,
+        doc_id: u32,
+        /// The committed row of this key that the unsaved row replaces. The seal
+        /// that commits a row of the key deletes it in the same commit. A newer
+        /// unsaved row carries it forward.
+        replaced: Option<CommittedRow>,
+    },
     /// A row of a sealed segment.
     Immutable { segment_id: String, doc_id: u32 },
 }
 
 impl StoredLocation {
-    /// `tag, doc_id (LE), segment`.
+    /// The key's row that is committed and not yet deleted, if it has one.
+    #[must_use]
+    pub fn committed_row(self) -> Option<CommittedRow> {
+        match self {
+            Self::Mutable { replaced, .. } => replaced,
+            Self::Immutable { segment_id, doc_id } => Some(CommittedRow { segment_id, doc_id }),
+        }
+    }
+
+    /// `tag, doc_id (LE)`, then `segment id` for a sealed row, or `segment (LE)`
+    /// and, when the row replaces a committed one, that row's `doc_id (LE),
+    /// segment id`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Mutable { segment, doc_id } => {
-                let mut out = Vec::with_capacity(13);
+            Self::Mutable {
+                segment,
+                doc_id,
+                replaced,
+            } => {
+                let extra = replaced.as_ref().map_or(0, |row| 4 + row.segment_id.len());
+                let mut out = Vec::with_capacity(13 + extra);
                 out.push(TAG_MUTABLE);
                 out.extend_from_slice(&doc_id.to_le_bytes());
                 out.extend_from_slice(&segment.to_le_bytes());
+                if let Some(row) = replaced {
+                    out.extend_from_slice(&row.doc_id.to_le_bytes());
+                    out.extend_from_slice(row.segment_id.as_bytes());
+                }
                 out
             }
             Self::Immutable { segment_id, doc_id } => {
@@ -713,21 +747,37 @@ impl StoredLocation {
         let doc_id = u32::from_le_bytes(*doc);
         match tag {
             TAG_MUTABLE => {
-                let segment = u64::from_le_bytes(
-                    *rest
-                        .first_chunk::<8>()
-                        .context("truncated mutable upsert key value")?,
-                );
-                Ok(Self::Mutable { segment, doc_id })
+                let (segment, rest) = rest
+                    .split_first_chunk::<8>()
+                    .context("truncated mutable upsert key value")?;
+                let replaced = if rest.is_empty() {
+                    None
+                } else {
+                    let (doc, id) = rest
+                        .split_first_chunk::<4>()
+                        .context("truncated replaced row in an upsert key value")?;
+                    Some(CommittedRow {
+                        segment_id: decode_segment_id(id)?,
+                        doc_id: u32::from_le_bytes(*doc),
+                    })
+                };
+                Ok(Self::Mutable {
+                    segment: u64::from_le_bytes(*segment),
+                    doc_id,
+                    replaced,
+                })
             }
             TAG_IMMUTABLE => Ok(Self::Immutable {
-                segment_id: String::from_utf8(rest.to_vec())
-                    .context("segment id in an upsert key value is not UTF-8")?,
+                segment_id: decode_segment_id(rest)?,
                 doc_id,
             }),
             other => bail!("unknown upsert key value tag {other}"),
         }
     }
+}
+
+fn decode_segment_id(bytes: &[u8]) -> Result<String> {
+    String::from_utf8(bytes.to_vec()).context("segment id in an upsert key value is not UTF-8")
 }
 
 /// The stored form of a primary-key hash.
@@ -754,6 +804,15 @@ mod tests {
     fn location_round_trips() {
         for location in [
             StoredLocation::Mutable {
+                replaced: Some(CommittedRow {
+                    segment_id: "events__p0__o9".to_owned(),
+                    doc_id: 3,
+                }),
+                segment: 9,
+                doc_id: 2,
+            },
+            StoredLocation::Mutable {
+                replaced: None,
                 segment: 7,
                 doc_id: 9,
             },

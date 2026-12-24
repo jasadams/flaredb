@@ -9,7 +9,9 @@ use fjall::Keyspace;
 use roaring::RoaringBitmap;
 use xxhash_rust::xxh64::xxh64;
 
-use super::key_store::{StoredLocation, TableKeys, UpsertKeyStore, decode_key, encode_key};
+use super::key_store::{
+    CommittedRow, StoredLocation, TableKeys, UpsertKeyStore, decode_key, encode_key,
+};
 use crate::ingestion::mutable_segment::MutableSegment;
 
 const COLUMN_SEPARATOR: u8 = 0xFF;
@@ -42,16 +44,23 @@ pub struct StagedSegment {
     segment_id: String,
     /// The last row of each key in the file wins.
     winners: HashMap<u64, u32>,
+    /// Keys whose newer unsaved row replaced their row here while the seal was
+    /// committing, with that row's position.
+    replaced_meanwhile: Vec<(u64, u32)>,
 }
 
 impl StagedSegment {
     /// Drop keys whose newest row is not in this file; returns the file positions
     /// of their rows here, which are born invalid.
     pub fn exclude_keys(&mut self, hashes: &[u64]) -> RoaringBitmap {
-        hashes
-            .iter()
-            .filter_map(|hash| self.winners.remove(hash))
-            .collect()
+        let mut positions = RoaringBitmap::new();
+        for hash in hashes {
+            if let Some(position) = self.winners.remove(hash) {
+                positions.insert(position);
+                self.replaced_meanwhile.push((*hash, position));
+            }
+        }
+        positions
     }
 }
 
@@ -68,10 +77,20 @@ pub struct PartitionUpsertManager {
     store: Arc<UpsertKeyStore>,
     /// `None` once the table is dropped.
     keys: Option<TableKeys>,
-    mutables: Vec<(u64, Arc<MutableSegment>)>,
+    mutables: Vec<TrackedMutable>,
     next_mutable: u64,
     /// Distinct keys in the keyspace, kept exact by every write.
     entries: u64,
+}
+
+/// A mutable segment the key index names.
+#[derive(Debug)]
+struct TrackedMutable {
+    id: u64,
+    segment: Arc<MutableSegment>,
+    /// Whether an entry naming this segment ever carried a replaced committed
+    /// row. Its seal reads the keys back only then.
+    remembers_replaced: bool,
 }
 
 impl Drop for PartitionUpsertManager {
@@ -146,17 +165,34 @@ impl PartitionUpsertManager {
 
     /// The process-local id a stored location uses for a mutable segment.
     pub(crate) fn mutable_id(&mut self, segment: &Arc<MutableSegment>) -> u64 {
-        if let Some((id, _)) = self
+        if let Some(tracked) = self
             .mutables
             .iter()
-            .find(|(_, candidate)| Arc::ptr_eq(candidate, segment))
+            .find(|tracked| Arc::ptr_eq(&tracked.segment, segment))
         {
-            return *id;
+            return tracked.id;
         }
         let id = self.next_mutable;
         self.next_mutable += 1;
-        self.mutables.push((id, Arc::clone(segment)));
+        self.mutables.push(TrackedMutable {
+            id,
+            segment: Arc::clone(segment),
+            remembers_replaced: false,
+        });
         id
+    }
+
+    fn mark_remembers_replaced(&mut self, id: u64) {
+        if let Some(tracked) = self.mutables.iter_mut().find(|tracked| tracked.id == id) {
+            tracked.remembers_replaced = true;
+        }
+    }
+
+    /// Whether a row of `segment` may have replaced a committed one.
+    pub(crate) fn remembers_replaced(&self, segment: &Arc<MutableSegment>) -> bool {
+        self.mutables
+            .iter()
+            .any(|tracked| tracked.remembers_replaced && Arc::ptr_eq(&tracked.segment, segment))
     }
 
     /// Stop tracking a mutable segment that is sealed: every entry that named it
@@ -164,7 +200,7 @@ impl PartitionUpsertManager {
     /// [`Self::discard_mutables`], which also removes the entries.
     pub fn forget_mutable(&mut self, segment: &Arc<MutableSegment>) {
         self.mutables
-            .retain(|(_, candidate)| !Arc::ptr_eq(candidate, segment));
+            .retain(|tracked| !Arc::ptr_eq(&tracked.segment, segment));
     }
 
     /// The stored form of a location.
@@ -174,6 +210,7 @@ impl PartitionUpsertManager {
             SegmentRef::Mutable(segment) => StoredLocation::Mutable {
                 segment: self.mutable_id(segment),
                 doc_id,
+                replaced: None,
             },
             SegmentRef::Immutable { segment_id } => StoredLocation::Immutable {
                 segment_id: segment_id.clone(),
@@ -191,12 +228,14 @@ impl PartitionUpsertManager {
                 segment_ref: SegmentRef::Immutable { segment_id },
                 doc_id,
             }),
-            StoredLocation::Mutable { segment, doc_id } => self
+            StoredLocation::Mutable {
+                segment, doc_id, ..
+            } => self
                 .mutables
                 .iter()
-                .find(|(id, _)| *id == segment)
-                .map(|(_, mutable)| RecordLocation {
-                    segment_ref: SegmentRef::Mutable(Arc::clone(mutable)),
+                .find(|tracked| tracked.id == segment)
+                .map(|tracked| RecordLocation {
+                    segment_ref: SegmentRef::Mutable(Arc::clone(&tracked.segment)),
                     doc_id,
                 }),
         }
@@ -275,7 +314,16 @@ impl PartitionUpsertManager {
         doc_id: u32,
     ) -> Result<Option<RecordLocation>> {
         let previous = self.lookup_stored(pk_hash)?;
-        let stored = self.stored(&segment_ref, doc_id);
+        let mut stored = self.stored(&segment_ref, doc_id);
+        if let StoredLocation::Mutable {
+            segment, replaced, ..
+        } = &mut stored
+        {
+            *replaced = previous.clone().and_then(StoredLocation::committed_row);
+            if replaced.is_some() {
+                self.mark_remembers_replaced(*segment);
+            }
+        }
         self.write_stored([(pk_hash, stored)], u64::from(previous.is_none()))?;
         Ok(previous.and_then(|previous| self.resolve(previous)))
     }
@@ -323,8 +371,12 @@ impl PartitionUpsertManager {
         let ids: Vec<u64> = self
             .mutables
             .iter()
-            .filter(|(_, tracked)| segments.iter().any(|segment| Arc::ptr_eq(segment, tracked)))
-            .map(|(id, _)| *id)
+            .filter(|tracked| {
+                segments
+                    .iter()
+                    .any(|segment| Arc::ptr_eq(segment, &tracked.segment))
+            })
+            .map(|tracked| tracked.id)
             .collect();
         let removed = if ids.is_empty() {
             0
@@ -480,6 +532,7 @@ impl PartitionUpsertManager {
         Ok(StagedSegment {
             segment_id: segment_id.to_owned(),
             winners,
+            replaced_meanwhile: Vec::new(),
         })
     }
 
@@ -492,7 +545,38 @@ impl PartitionUpsertManager {
     /// # Errors
     /// fjall cannot write.
     pub fn apply_staged_segment_index(&mut self, staged: &StagedSegment) -> Result<()> {
-        self.write_staged(staged, 0)
+        self.write_staged(staged, 0)?;
+        self.point_newer_rows_at(staged)
+    }
+
+    /// A key replaced while its row was being committed: the newer unsaved row
+    /// now replaces that committed row, so the next seal deletes it.
+    fn point_newer_rows_at(&mut self, staged: &StagedSegment) -> Result<()> {
+        for chunk in staged.replaced_meanwhile.chunks(WRITE_CHUNK) {
+            let mut writes = Vec::with_capacity(chunk.len());
+            for &(hash, position) in chunk {
+                if let Some(StoredLocation::Mutable {
+                    segment, doc_id, ..
+                }) = self.lookup_stored(hash)?
+                {
+                    // Whichever segment holds the newer row, its seal must look.
+                    self.mark_remembers_replaced(segment);
+                    writes.push((
+                        hash,
+                        StoredLocation::Mutable {
+                            segment,
+                            doc_id,
+                            replaced: Some(CommittedRow {
+                                segment_id: staged.segment_id.clone(),
+                                doc_id: position,
+                            }),
+                        },
+                    ));
+                }
+            }
+            self.write_stored(writes, 0)?;
+        }
+        Ok(())
     }
 
     fn write_staged(&mut self, staged: &StagedSegment, added: u64) -> Result<()> {
@@ -897,6 +981,7 @@ impl<'a> Admission<'a> {
         // every row has been admitted. Keyed by segment so each bitmap is
         // copied once no matter how many rows of the batch touch it.
         let mut invalidations: HashMap<String, RoaringBitmap> = HashMap::new();
+        let mut remembers = false;
         // The same batching for hot rows: one copy per touched mutable segment.
         let mut hot_invalidations: Vec<(Arc<MutableSegment>, Vec<u32>)> = Vec::new();
         for (row, hash) in hashes.into_iter().enumerate() {
@@ -911,11 +996,14 @@ impl<'a> Admission<'a> {
                 },
                 Some,
             );
+            let replaced = previous.clone().and_then(StoredLocation::committed_row);
+            remembers |= replaced.is_some();
             writes.insert(
                 hash,
                 StoredLocation::Mutable {
                     segment: segment_id,
                     doc_id: start_row + u32::try_from(row)?,
+                    replaced,
                 },
             );
             match previous {
@@ -937,6 +1025,10 @@ impl<'a> Admission<'a> {
                 }
                 None => {}
             }
+        }
+        // A batch that is then refused leaves this set: the seal only looks.
+        if remembers {
+            mgr.mark_remembers_replaced(segment_id);
         }
         // The whole batch's hot invalidations: at most one bitmap copy per
         // touched segment.

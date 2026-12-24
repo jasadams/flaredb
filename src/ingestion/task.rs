@@ -116,8 +116,16 @@ impl IngestionStats {
     }
 }
 
-/// Shared state for the ingestion loop, bundled to keep function signatures
-/// clean (avoids `clippy::too_many_arguments`).
+/// What one seal commits, the same on every attempt.
+struct SealRequest<'a> {
+    frozen: &'a [RecordBatch],
+    indexes: super::flush::SealIndexConfig<'a>,
+    watermark: &'a crate::iceberg_sink::OffsetWatermark,
+    write_config: crate::iceberg_sink::SegmentWriteConfig<'a>,
+    latest_offset: i64,
+    deletes: &'a [crate::iceberg_sink::PositionDeletes],
+}
+
 /// The table's index/write config read from the catalog at flush time (star-tree,
 /// inverted, bloom, range, sorted, no-dictionary). Bundled so `flush_segment` reads it in
 /// one helper call.
@@ -130,6 +138,8 @@ struct FlushIndexConfig {
     no_dictionary_columns: Option<Vec<String>>,
 }
 
+/// Shared state for the ingestion loop, bundled to keep function signatures
+/// clean (avoids `clippy::too_many_arguments`).
 struct LoopContext {
     manual_flush_requested: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
@@ -1745,17 +1755,30 @@ impl IngestionTask {
         );
 
         let flush_start = std::time::Instant::now();
+        // What these rows replace, computed once: every retry commits the same
+        // deletes. Reading the key index can wait, so it runs off the runtime.
+        let replaced = crate::blocking::in_place(|| {
+            Self::sealed_publication(ctx, &segment).replaced_rows(&frozen, &ctx.memory_pool)
+        });
+        let replaced = match replaced {
+            Ok(replaced) => replaced,
+            // A failed seal like any other: counted, and the partition stops.
+            Err(error) => return Self::record_flush_outcome(ctx, Err(error)).map(drop),
+        };
         let segment_meta = Self::seal_with_retry(
             ctx,
-            &frozen,
-            super::flush::SealIndexConfig {
-                star_tree: star_tree_config.as_ref(),
-                inverted_index_columns: inverted_index_columns.as_deref(),
-                range_index_columns: range_index_columns.as_deref(),
+            SealRequest {
+                frozen: &frozen,
+                indexes: super::flush::SealIndexConfig {
+                    star_tree: star_tree_config.as_ref(),
+                    inverted_index_columns: inverted_index_columns.as_deref(),
+                    range_index_columns: range_index_columns.as_deref(),
+                },
+                watermark: &watermark,
+                write_config,
+                latest_offset,
+                deletes: &replaced.deletes,
             },
-            &watermark,
-            write_config,
-            latest_offset,
         )
         .await;
         let flush_elapsed = flush_start.elapsed().as_secs_f64();
@@ -1943,12 +1966,16 @@ impl IngestionTask {
     /// error wrapped with context if all attempts fail.
     async fn seal_with_retry(
         ctx: &LoopContext,
-        frozen: &[RecordBatch],
-        indexes: super::flush::SealIndexConfig<'_>,
-        watermark: &crate::iceberg_sink::OffsetWatermark,
-        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
-        latest_offset: i64,
+        request: SealRequest<'_>,
     ) -> Result<Option<super::flush::SealedSegment>> {
+        let SealRequest {
+            frozen,
+            indexes,
+            watermark,
+            write_config,
+            latest_offset,
+            deletes,
+        } = request;
         let table_name = ctx.config.table_name.as_str();
         let mut last_error = None;
 
@@ -1972,6 +1999,7 @@ impl IngestionTask {
                     watermark,
                     native_uuid: Some(&ctx.native_uuid),
                     write_config,
+                    deletes,
                     memory_pool: &ctx.memory_pool,
                     key_columns: None,
                 },

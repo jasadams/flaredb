@@ -42,11 +42,10 @@ Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
   has no recorded schema, so its attached read returns the stored types.
 - PyIceberg writes the same mapped column types; FlareDB attaches the catalog and its
   `SELECT *` must match.
-- The upsert case is `#[ignore]`d with the reason `FLA-254`: upsert validity lives in
-  FlareDB's memory and no Iceberg delete files are written, so another engine still sees
-  superseded rows. Its writes go through the production upsert ingest/seal path (`Admission`
-  + `seal_segment` + `SealedPublication`), so FLA-254's delete commits turn it green without
-  editing the test.
+- The upsert case: PyIceberg reads exactly one row per key after updates, after a restart and
+  more updates, and for a row replaced while its segment was being saved. Its writes go
+  through the production upsert ingest and seal calls (`Admission`, `replaced_rows`,
+  `seal_segment`, `SealedPublication`).
 - Types covered, per FlareDB write path (a second case loads a Parquet file through the real
   `.load` path, `file_load::load_file` -> `seal_segment`, exactly as the REPL runs it):
   - streaming ingest: Boolean, Int8/Int16/Int32/Int64, UInt8/UInt16/UInt32/UInt64,
@@ -95,7 +94,7 @@ rows per minute and CPU for one single-partition topic. Its method and committed
 in `benchmarks/baselines/2026-12-ingest-throughput.md`; re-run it after any change to the
 ingestion loop, the consumer settings or the mutable segment.
 
-### Ignored tests (need an external service, or spike evidence)
+### Ignored tests (need an external service)
 
 These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service exists.
 
@@ -104,8 +103,6 @@ These stay `#[ignore]`d; `cargo test -- --ignored` runs them where the service e
 | `tests/integration/iceberg_attach_e2e.rs` | Container runtime: MinIO + a foreign Iceberg REST catalog |
 | `tests/integration/iceberg_startree_e2e.rs` (`startree_serves_foreign_iceberg_aggregation`, `startree_not_yet_built_falls_back`) | Container runtime: MinIO + a foreign Iceberg REST catalog |
 | `tests/integration/iceberg_startree_e2e.rs` (`startree_refuses_deletion_vector_table`) | Blocked upstream: iceberg-rust cannot commit a deletion vector |
-| `tests/integration/iceberg_position_delete_spike.rs` (`upsert_seals_publish_position_deletes_for_replaced_rows`) | Ignored as spike evidence: uses the carried prototype `RowDeltaAction` in the vendored fork; run with `--ignored --nocapture` to see its output |
-| `tests/integration/iceberg_position_delete_spike.rs` (`pyiceberg_sees_only_latest_after_position_deletes`) | Ignored as spike evidence: container runtime (REST+MinIO) and the pinned PyIceberg venv |
 | `tests/integration/s3_upsert_concurrent_e2e.rs` (`real_minio_streaming_overlaps_latency_and_is_correct`) | A real MinIO endpoint and credentials |
 | `tests/integration/kafka_ingest_e2e.rs` (`records_larger_than_the_native_fetch_limit_are_delivered_in_order`, `multi_partition_ingestion_consumes_all_partitions`) | Container runtime: isolated Redpanda; they move 13 MiB and a 2,000-record backlog |
 

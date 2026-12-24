@@ -21,6 +21,7 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use rust_olap::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
 use rust_olap::catalog::Catalog;
 use rust_olap::health::HealthRegistry;
@@ -1189,6 +1190,38 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
 // Ordering, lifecycle and broker-wide behaviour (FLA-187, FLA-214, FLA-168)
 // ---------------------------------------------------------------------------
 
+/// The `population` of every committed row, as another engine reads the table:
+/// an Iceberg scan, which applies position deletes.
+async fn populations(warehouse: &Warehouse, table: &str) -> Vec<i64> {
+    let batches: Vec<RecordBatch> = warehouse
+        .sink
+        .load_owned_table(table)
+        .await
+        .unwrap()
+        .scan()
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("population")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
 /// Older records that reached the consumer before its partition queue was split
 /// must not overtake newer records of the same key: the last record produced is
 /// the one row an upsert table holds.
@@ -1252,6 +1285,17 @@ async fn older_records_never_overtake_newer_ones_of_the_same_key() {
         })
         .collect();
     assert_eq!(values, [101], "an older record overwrote the newest winner");
+
+    // FLA-270: the next seal replaces the committed row and deletes it in its
+    // commit, so an Iceberg scan returns one row for the key too.
+    assert_eq!(populations(&warehouse, "native_ordering").await, [101]);
+    let newest = redpanda::send(&producer, topic, 0, &record("one-key", 102)).await;
+    wait_until("the newer record", || {
+        source.stats(0).source_offset() == newest
+    })
+    .await;
+    source.tasks[0].flush().await.unwrap();
+    assert_eq!(populations(&warehouse, "native_ordering").await, [102]);
     source.tasks[0].shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
     assert_eq!(runtime.native_queue_counts(), (0, 0));

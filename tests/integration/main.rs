@@ -35,7 +35,6 @@ mod iceberg_interop_e2e;
 mod iceberg_mor_postdelete;
 mod iceberg_object_store_e2e;
 mod iceberg_optional_snapshot_schema;
-mod iceberg_position_delete_spike;
 mod iceberg_sink_e2e;
 mod iceberg_startree_e2e;
 mod index_count_startree_gate;

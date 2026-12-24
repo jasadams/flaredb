@@ -76,7 +76,7 @@
 //! Rows are sorted on the `id` key.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -91,7 +91,6 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, T
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
-use rust_olap::bitmap_registry::new_bitmap_registry;
 use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 use rust_olap::iceberg_schema::{
@@ -100,6 +99,7 @@ use rust_olap::iceberg_schema::{
 use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
 };
+use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::ingestion::publish::SealedPublication;
@@ -107,7 +107,7 @@ use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::table_provider::SegmentTable;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::Admission;
-use rust_olap::upsert::{UpsertConfig, UpsertMode, new_temporary_pk_index_registry};
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 use crate::common::iceberg_rest_stack;
 
@@ -1140,13 +1140,212 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
     );
 }
 
-/// An upsert table keeps its latest-version validity in FlareDB's memory only;
-/// no Iceberg delete files are written yet, so another engine still sees the
-/// superseded row. The writes go through the production upsert ingest/seal path
-/// (`Admission` + `seal_segment` + `SealedPublication`), so FLA-254's delete
-/// commits turn this green without editing the test.
+/// The upsert writer's state for `UPSERT_TABLE`, as a started server holds it:
+/// two partitions' live segments, the key index, validity and the publisher.
+struct UpsertWriter {
+    sink: Arc<IcebergSink>,
+    data_dir: std::path::PathBuf,
+    catalog: Arc<RwLock<rust_olap::catalog::Catalog>>,
+    bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
+    pk: rust_olap::upsert::PkIndexRegistry,
+    provider: Arc<MutableTableProvider>,
+    schema: SchemaRef,
+    segments: [Arc<MutableSegment>; 2],
+    offset: i64,
+}
+
+/// A committed, not yet published, seal.
+struct Committed {
+    meta: rust_olap::catalog::SegmentMetadata,
+    partition: usize,
+}
+
+impl UpsertWriter {
+    /// What a start or restart builds, from Iceberg alone. Live segments resume
+    /// past `offset`.
+    async fn open(sink: Arc<IcebergSink>, data_dir: &std::path::Path, offset: i64) -> Self {
+        let recovered =
+            common::recover_from_iceberg(data_dir, &sink, &common::RecoveryCaches::new()).await;
+        let schema = sink
+            .table_definition(UPSERT_TABLE)
+            .await
+            .expect("table definition")
+            .0;
+        let segments = [0, 1].map(|partition| {
+            Arc::new(MutableSegment::new_with_upsert(
+                Arc::clone(&schema),
+                partition,
+                offset,
+            ))
+        });
+        let cache = Arc::new(ParquetMetadataCache::new(0));
+        let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            Vec::new(),
+            Arc::clone(&cache),
+        ));
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                empty,
+                Arc::new(RwLock::new(segments.to_vec())),
+                cache,
+            )
+            .expect("mutable table provider")
+            .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),
+        );
+        provider
+            .refresh_from_catalog(&recovered.catalog, UPSERT_TABLE)
+            .expect("refresh the immutable snapshot");
+        Self {
+            sink,
+            data_dir: data_dir.to_owned(),
+            catalog: recovered.catalog,
+            bitmaps: recovered.bitmaps,
+            pk: recovered.pk,
+            provider,
+            schema,
+            segments,
+            offset,
+        }
+    }
+
+    fn admit(&mut self, partition: usize, rows: &[(i64, &str)]) {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&self.schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))) as ArrayRef,
+            ],
+        )
+        .expect("upsert batch");
+        self.offset += 1;
+        let manager = self
+            .pk
+            .shared_manager(UPSERT_TABLE)
+            .expect("upsert manager");
+        Admission::new(
+            &self.provider,
+            &self.segments[partition],
+            Some(manager.as_ref()),
+            &self.bitmaps,
+            UPSERT_TABLE,
+        )
+        .append(&batch, self.offset)
+        .expect("admit the upsert batch");
+    }
+
+    fn table_uuid(&self) -> String {
+        self.catalog
+            .read()
+            .expect("catalog read")
+            .get_table(UPSERT_TABLE)
+            .expect("table exists")
+            .table_uuid()
+            .to_owned()
+    }
+
+    /// The Kafka task's order: freeze, find what the rows replace, seal.
+    async fn commit(&self, partition: usize) -> Committed {
+        let segment = &self.segments[partition];
+        let (frozen, latest_offset) = segment.freeze_capture().expect("freeze_capture");
+        let rows = frozen.to_vec();
+        let manager = self
+            .pk
+            .shared_manager(UPSERT_TABLE)
+            .expect("upsert manager");
+        let table_uuid = self.table_uuid();
+        let replaced = SealedPublication {
+            provider: &self.provider,
+            catalog: &self.catalog,
+            bitmaps: &self.bitmaps,
+            manager: Some(manager.as_ref()),
+            segment,
+            table_name: UPSERT_TABLE,
+            table_uuid: &table_uuid,
+        }
+        .replaced_rows(&rows, common::unbounded_pool())
+        .expect("replaced rows");
+        let partition_id = i32::try_from(partition).expect("partition");
+        let watermark = OffsetWatermark::new(UPSERT_TABLE, vec![(partition_id, latest_offset)]);
+        let meta = seal_segment(
+            &self.sink,
+            SealInput {
+                batches: rows,
+                table_name: UPSERT_TABLE,
+                data_dir: &self.data_dir,
+                schema: Arc::clone(&self.schema),
+                indexes: SealIndexConfig::default(),
+                segment_id: streaming_segment_id(UPSERT_TABLE, partition_id, latest_offset),
+                watermark: &watermark,
+                native_uuid: None,
+                write_config: SegmentWriteConfig::default(),
+                deletes: &replaced.deletes,
+                memory_pool: common::unbounded_pool(),
+                key_columns: None,
+            },
+        )
+        .await
+        .expect("seal")
+        .expect("rows to seal")
+        .metadata;
+        Committed { meta, partition }
+    }
+
+    async fn publish(&mut self, committed: Committed) {
+        let Committed { meta, partition } = committed;
+        let manager = self
+            .pk
+            .shared_manager(UPSERT_TABLE)
+            .expect("upsert manager");
+        let table_uuid = self.table_uuid();
+        let publication = SealedPublication {
+            provider: &self.provider,
+            catalog: &self.catalog,
+            bitmaps: &self.bitmaps,
+            manager: Some(manager.as_ref()),
+            segment: &self.segments[partition],
+            table_name: UPSERT_TABLE,
+            table_uuid: &table_uuid,
+        };
+        let keys = publication
+            .read_sealed_keys(&self.sink, &meta)
+            .await
+            .expect("read the sealed keys");
+        let successor = publication
+            .publish(meta, keys.as_deref())
+            .expect("publish the sealed segment");
+        self.segments[partition] = successor;
+    }
+
+    async fn seal(&mut self, partition: usize) {
+        let committed = self.commit(partition).await;
+        self.publish(committed).await;
+    }
+}
+
+/// Every row `PyIceberg` reads from the upsert table must be `expected`.
+async fn assert_pyiceberg_upsert_rows(
+    python: &std::path::Path,
+    stack: &IcebergRestStack,
+    expected: &[(i64, &str)],
+) {
+    let read = pyiceberg_read(python, stack, &format!("{NAMESPACE}.{UPSERT_TABLE}")).await;
+    let expected: Vec<Vec<String>> = expected
+        .iter()
+        .map(|(id, v)| vec![format!("int:{id}"), format!("string:{v}")])
+        .collect();
+    assert_eq!(
+        read.rows, expected,
+        "the other engine must see only the latest version per key"
+    );
+}
+
+/// An upsert table's replaced rows are deleted in Iceberg by the commit of the
+/// seal that saves their replacement, so another engine reads one row per key.
+/// The writes go through the production upsert ingest and seal calls
+/// (`Admission`, `replaced_rows`, `seal_segment`, `SealedPublication`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FLA-254: upsert deletes are not written to Iceberg"]
 async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
     let python = require_pyiceberg();
     let stack = require_stack("upsert").await;
@@ -1170,120 +1369,66 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
         UPSERT_TABLE,
         schema.as_ref(),
         TableSettings {
-            upsert: Some(config.clone()),
+            upsert: Some(config),
             ..TableSettings::default()
         },
     )
     .await
     .expect("FlareDB creates the owned upsert table");
-
-    // The upsert writer's state, as the Kafka task builds it.
-    let segment = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
-    let segment_slot = Mutex::new(Arc::clone(&segment));
-    let pk_registry = new_temporary_pk_index_registry().unwrap();
-    let manager = pk_registry
-        .create_table_index(UPSERT_TABLE, &config)
-        .expect("upsert manager");
-    let bitmaps = new_bitmap_registry();
-    let mutable_segments = Arc::new(RwLock::new(vec![Arc::clone(&segment)]));
-    let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
-        Arc::clone(&schema),
-        Vec::new(),
-        Arc::new(ParquetMetadataCache::new(0)),
-    ));
-    let provider = Arc::new(
-        MutableTableProvider::new(
-            Arc::clone(&schema),
-            empty,
-            Arc::clone(&mutable_segments),
-            Arc::new(ParquetMetadataCache::new(0)),
-        )
-        .expect("mutable table provider")
-        .with_bitmap_registry(Arc::clone(&bitmaps)),
-    );
-    provider
-        .refresh_from_catalog(&catalog, UPSERT_TABLE)
-        .expect("refresh the immutable snapshot");
-
-    let batches = [
-        RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
-                Arc::new(StringArray::from(vec!["one", "two-old"])) as ArrayRef,
-            ],
-        )
-        .expect("first upsert batch"),
-        RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(vec![2, 3])) as ArrayRef,
-                Arc::new(StringArray::from(vec!["two-latest", "three"])) as ArrayRef,
-            ],
-        )
-        .expect("second upsert batch"),
-    ];
-
-    // Two flushes in the Kafka task's order: admit, freeze, seal, publish.
-    for (index, batch) in batches.iter().enumerate() {
-        let offset = 2 * index as i64 + 1;
-        let segment = Arc::clone(&segment_slot.lock().expect("segment slot"));
-        Admission::new(
-            &provider,
-            &segment,
-            Some(manager.as_ref()),
-            &bitmaps,
-            UPSERT_TABLE,
-        )
-        .append(batch, offset)
-        .expect("admit the upsert batch");
-        let (frozen, latest_offset) = segment.freeze_capture().expect("freeze_capture");
-        let meta = common::seal_with(
-            &sink,
-            common::SealSpec::new(
-                data_dir.path(),
-                UPSERT_TABLE,
-                Arc::clone(&schema),
-                frozen.to_vec(),
-                0,
-                latest_offset,
-            ),
-        )
-        .await;
-        let table_uuid = catalog
-            .read()
-            .expect("catalog read")
-            .get_table(UPSERT_TABLE)
-            .expect("table exists")
-            .table_uuid()
-            .to_owned();
-        let publication = SealedPublication {
-            provider: &provider,
-            catalog: &catalog,
-            bitmaps: &bitmaps,
-            manager: Some(manager.as_ref()),
-            segment: &segment,
-            table_name: UPSERT_TABLE,
-            table_uuid: &table_uuid,
-        };
-        let keys = publication
-            .read_sealed_keys(&sink, &meta)
-            .await
-            .expect("read the sealed keys");
-        let successor = publication
-            .publish(meta, keys.as_deref())
-            .expect("publish the sealed segment");
-        *segment_slot.lock().expect("segment slot") = successor;
-    }
-
-    let read = pyiceberg_read(&python, &stack, &format!("{NAMESPACE}.{UPSERT_TABLE}")).await;
-    let expected = vec![
-        vec!["int:1".to_owned(), "string:one".to_owned()],
-        vec!["int:2".to_owned(), "string:two-latest".to_owned()],
-        vec!["int:3".to_owned(), "string:three".to_owned()],
-    ];
     assert_eq!(
-        read.rows, expected,
-        "the other engine must see only the latest version per key"
+        sink.load_owned_table(UPSERT_TABLE)
+            .await
+            .expect("load the table")
+            .metadata()
+            .format_version(),
+        iceberg::spec::FormatVersion::V2,
+        "position deletes need a format version 2 table"
     );
+
+    let mut writer = UpsertWriter::open(Arc::clone(&sink), data_dir.path(), 0).await;
+    writer.admit(0, &[(1, "one"), (2, "two-old")]);
+    writer.seal(0).await;
+    writer.admit(0, &[(2, "two-latest"), (3, "three")]);
+    writer.seal(0).await;
+    assert_pyiceberg_upsert_rows(
+        &python,
+        &stack,
+        &[(1, "one"), (2, "two-latest"), (3, "three")],
+    )
+    .await;
+
+    // A restart, then more updates of rows committed before it.
+    let offset = writer.offset + 1;
+    drop(writer);
+    let mut writer = UpsertWriter::open(Arc::clone(&sink), data_dir.path(), offset).await;
+    writer.admit(0, &[(1, "one-after-restart"), (3, "three-after-restart")]);
+    writer.seal(0).await;
+    assert_pyiceberg_upsert_rows(
+        &python,
+        &stack,
+        &[
+            (1, "one-after-restart"),
+            (2, "two-latest"),
+            (3, "three-after-restart"),
+        ],
+    )
+    .await;
+
+    // A row replaced while its segment was being saved: another partition
+    // admits the key between the commit and the publication.
+    writer.admit(0, &[(2, "two-saving")]);
+    let committed = writer.commit(0).await;
+    writer.admit(1, &[(2, "two-newest")]);
+    writer.publish(committed).await;
+    writer.seal(1).await;
+    assert_pyiceberg_upsert_rows(
+        &python,
+        &stack,
+        &[
+            (1, "one-after-restart"),
+            (2, "two-newest"),
+            (3, "three-after-restart"),
+        ],
+    )
+    .await;
 }

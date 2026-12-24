@@ -65,9 +65,9 @@ Measured at `b64066f`. Line splits between production and inline tests are appro
    sidecars, `flaredb.*` table properties) may be invisible to other engines, but they must
    never be needed to read the data correctly. Laptop mode's file catalog is for testing and
    simple setups and need not be discoverable by other engines; sharing goes through a REST
-   catalog. Checked by FLA-253. Known gap: upsert tables, whose replaced rows are marked
-   invalid only in FlareDB's memory, so other engines see every version (FLA-254 spikes
-   writing Iceberg position deletes; results below).
+   catalog. Checked by FLA-253. Upsert seals write replaced rows as
+   position deletes in the same commit (FLA-270). Known gap: `.load` writes none (FLA-271) and
+   rows replaced before FLA-270 are not backfilled, so other engines see those versions.
 
 ## Target architecture
 
@@ -686,14 +686,10 @@ decision 7, and a bare replacement would ship them. Steps:
 ## FLA-254 spike: position deletes for replaced upsert rows
 
 Spike branch `chore/fla-254-delete-files-spike` at base `b339cf8` (2026-12-13).
-It changes no production behaviour. The evidence is the ignored test
-`tests/integration/iceberg_position_delete_spike.rs` plus a prototype fork change in its own
-commit (`FLA-254 spike: prototype row delta commit for data and delete files`).
-Run the prototype with:
-
-```bash
-scripts/dev-build cargo test --locked --test integration iceberg_position_delete_spike:: -- --ignored --nocapture
-```
+It changes no production behaviour. The evidence was an ignored test and a prototype fork
+change (`FLA-254 spike: prototype row delta commit for data and delete files`). FLA-270
+built the design on that row delta and replaced the test with production tests
+(`ingest_crash_restart_e2e`, `iceberg_interop_e2e`).
 
 The question: an upsert table's replaced rows are invalidated only in FlareDB's
 in-memory validity registry, so every other Iceberg engine reads every version of

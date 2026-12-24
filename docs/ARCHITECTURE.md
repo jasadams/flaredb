@@ -301,7 +301,8 @@ files are removed. The segment is then published without the star-tree and retri
   `{table}__p{partition}__o{latest_offset}`, so a replay after a crash finds the segment
   already committed and returns its data file without a second commit. The seal result is
   then recorded in the in-memory catalog and the primary-key index and validity are updated
-  (`finalize_committed_segment` in `task.rs`). A commit that fails is retried and then stops the
+  (`finalize_committed_segment` in `task.rs`). In an upsert table the same commit marks the rows
+  it replaces as deleted (section 9). A commit that fails is retried and then stops the
   table's ingestion, and nothing is published; an index that cannot be built does neither
   (section 6).
 - **Recovery** (`src/committed_recovery.rs`, `src/recovery.rs`; tests in
@@ -310,7 +311,8 @@ files are removed. The segment is then published without the star-tree and retri
   Before any query is served, the startup step first builds the in-memory catalog from Iceberg
   (every table Iceberg holds, with its declared schema and settings, section 8), then reads each
   table's committed Iceberg snapshot and
-  makes the in-memory segment list one entry per committed data file, in commit order. A segment
+  makes the in-memory segment list one entry per committed data file, in commit order (the
+  delete files of an upsert seal are skipped: the rebuild below reads every physical row). A segment
   committed whose seal crashed before it was registered in memory is found this way, and the
   sidecar directories of segments Iceberg does not hold are removed (they are cache). A
   segment's `indexes.json` that names another data file than the committed one is dropped with
@@ -381,9 +383,11 @@ Two mechanisms record sealed segments, and one small local file records what was
   format version and is rebuilt under generation names; an unreadable record is retired like a
   missing one. The segment list itself is never stored locally: a
   segment's data is the Iceberg data file named by `parquet_location`.
-- **Iceberg sink** (`src/iceberg_sink.rs`, always present in a writer): each seal is a
-  `fast_append` commit to an owned Iceberg table, stamped with the Kafka offset watermark and
-  the segment id (idempotency key). By default the catalog is a `FileCatalog`
+- **Iceberg sink** (`src/iceberg_sink.rs`, always present in a writer): each seal is one
+  commit to an owned Iceberg table, stamped with the Kafka offset watermark and
+  the segment id (idempotency key). It is a `fast_append`, or, when the seal replaces committed
+  rows of an upsert table, a row delta that adds the data file and the position delete files
+  together (an `overwrite` snapshot; recovery and the replay check accept both). By default the catalog is a `FileCatalog`
   (`src/iceberg_file_catalog.rs`; pointers and lock under `<data-dir>/iceberg_catalog`) and
   the warehouse is `--iceberg-warehouse`, default `<data-dir>/warehouse`: a local directory,
   or `s3://bucket/prefix` written through `src/iceberg_object_store.rs` with the S3 options.
@@ -459,6 +463,18 @@ primary-key columns, optional comparison column). It is merge-on-write:
   table that is missing from the registry fails admission rather than reading as all-valid.
 - The Kafka topic must be partitioned by primary key, so one writer owns each key's
   invalidations.
+- **Replaced rows in Iceberg** (format version 2 position deletes). A key's entry for an
+  unsaved row remembers the committed data-file row it replaced, and newer unsaved rows of the
+  key carry that forward. A seal looks up the keys of the rows it captured, writes one delete
+  file per data file that loses rows (`referenced_data_file` set), and commits them in the same
+  row delta as its data file, so another engine reading the table sees one row per key. A key
+  replaced while its own row is being committed remembers that row's position in the new file,
+  and the next seal that holds the newer row deletes it. Nothing is stored for this outside the
+  key index, and FlareDB's own reads still use the validity bitmaps.
+- Limits: `.load` does not write delete files, so a key loaded from a file and also present in
+  an earlier file appears twice to another engine (FlareDB itself shows one; FLA-271). Rows
+  replaced before delete files were written are not backfilled. After a failure, a re-read can
+  leave duplicates (at-least-once).
 
 ## 10. Caches and memory
 
@@ -582,11 +598,11 @@ The read replica was removed in Phase 2 (FLA-225) and is to be restored after Ph
 - `scripts/dev-build cargo test --locked`; layout and commands in `.claude/build-test.md` and
   [`TESTING.md`](TESTING.md). The Iceberg end-to-end tests over the writer's file catalog (local or in-memory `s3://`
   warehouse) run by default, including a restart. The default suite also runs
-  `iceberg_interop_e2e`, which proves both directions against PyIceberg: it needs a
+  `iceberg_interop_e2e`, which proves both directions against PyIceberg, including an upsert
+  table: it needs a
   container runtime (its own REST catalog + MinIO) and the pinned PyIceberg venv
   (`scripts/iceberg-interop/setup-venv.sh`), and fails rather than skips when either is
-  missing. Its upsert case is `#[ignore]`d for FLA-254 (upsert deletes are not written to
-  Iceberg). Only tests that need a real external service are `#[ignore]`d: a foreign REST
+  missing. Only tests that need a real external service are `#[ignore]`d: a foreign REST
   catalog with MinIO (`iceberg_attach_e2e`, `iceberg_startree_e2e`), real MinIO
   (`s3_upsert_concurrent_e2e`), two Kafka tests that move a lot of data (`tests/integration/kafka_ingest_e2e.rs`), and one case blocked upstream
   (`startree_refuses_deletion_vector_table`).

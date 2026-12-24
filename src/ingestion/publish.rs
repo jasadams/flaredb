@@ -10,17 +10,22 @@
 //! The captured mutable segment is never mutated: older snapshots keep its
 //! `Arc` and its rows.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use roaring::RoaringBitmap;
 
+use super::flush::key_batch;
 use super::mutable_segment::MutableSegment;
 use super::mutable_table_provider::MutableTableProvider;
 use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::{Catalog, SegmentMetadata};
-use crate::iceberg_sink::IcebergSink;
-use crate::upsert::manager::PartitionUpsertManager;
+use crate::iceberg_sink::{DELETE_CHUNK_ROWS, IcebergSink, PositionDeletes};
+use crate::upsert::key_store::StoredLocation;
+use crate::upsert::manager::{PartitionUpsertManager, hash_primary_key};
 
 /// Build the all-valid initial validity bitmap for a new segment before publication,
 /// while the caller holds the upsert manager. A segment already in the catalog (a
@@ -57,6 +62,21 @@ fn prepare_initial_validity(
     Ok(Some(bitmap))
 }
 
+/// Keys looked up per hold of the key index lock, so admissions of other
+/// partitions go on while a seal collects what it replaces.
+const LOOKUP_CHUNK: usize = 1_000;
+
+/// The committed rows a capture's rows replace, as the seal's commit deletes
+/// them.
+#[derive(Debug, Default)]
+pub struct ReplacedRows {
+    /// One entry per data file that loses rows.
+    pub deletes: Vec<PositionDeletes>,
+    /// The pool's charge for the positions and for writing their files, held
+    /// until the seal is done with them.
+    _memory: Option<MemoryReservation>,
+}
+
 /// What publishing one sealed segment works on.
 pub struct SealedPublication<'a> {
     pub provider: &'a MutableTableProvider,
@@ -82,6 +102,110 @@ impl std::fmt::Debug for SealedPublication<'_> {
 }
 
 impl SealedPublication<'_> {
+    /// The committed rows that `captured`, the rows about to be sealed,
+    /// replace: what each captured key's index entry remembers. Call it before
+    /// the seal's commit, off the async runtime; the result stays right however
+    /// often the seal is retried, because a newer row of a key carries the same
+    /// remembered row forward. Empty for an append-only table, and for a segment
+    /// whose rows never replaced a committed one.
+    ///
+    /// # Errors
+    /// A key cannot be hashed or read, or a remembered segment is not in the
+    /// table.
+    pub fn replaced_rows(
+        &self,
+        captured: &[RecordBatch],
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<ReplacedRows> {
+        let Some(manager) = self.manager else {
+            return Ok(ReplacedRows::default());
+        };
+        let lock = || {
+            manager
+                .lock()
+                .map_err(|error| anyhow::anyhow!("upsert manager poisoned before a seal: {error}"))
+        };
+        let columns = {
+            let manager = lock()?;
+            if !manager.remembers_replaced(self.segment) {
+                return Ok(ReplacedRows::default());
+            }
+            manager.primary_key_columns().to_vec()
+        };
+        let mut positions: HashMap<String, RoaringBitmap> = HashMap::new();
+        let mut hashes = Vec::with_capacity(LOOKUP_CHUNK);
+        for batch in captured {
+            let batch = key_batch(batch, self.segment.schema(), &columns)?;
+            for start in (0..batch.num_rows()).step_by(LOOKUP_CHUNK) {
+                hashes.clear();
+                for row in start..batch.num_rows().min(start + LOOKUP_CHUNK) {
+                    hashes.push(hash_primary_key(&columns, &batch, row)?);
+                }
+                let manager = lock()?;
+                for &hash in &hashes {
+                    if let Some(StoredLocation::Mutable {
+                        replaced: Some(row),
+                        ..
+                    }) = manager.lookup_stored(hash)?
+                    {
+                        positions
+                            .entry(row.segment_id)
+                            .or_default()
+                            .insert(row.doc_id);
+                    }
+                }
+            }
+        }
+        self.locate(positions, pool)
+    }
+
+    /// Name the data file of every segment that loses rows, and charge the pool.
+    fn locate(
+        &self,
+        positions: HashMap<String, RoaringBitmap>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<ReplacedRows> {
+        if positions.is_empty() {
+            return Ok(ReplacedRows::default());
+        }
+        let deletes = {
+            let catalog = self
+                .catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned before a seal: {error}"))?;
+            let table = catalog
+                .get_table(self.table_name)
+                .context("ingestion table closed before a seal")?;
+            let files: HashMap<&str, &str> = table
+                .segments()
+                .iter()
+                .map(|segment| (segment.id.as_str(), segment.parquet_location.as_str()))
+                .collect();
+            let deletes = positions
+                .into_iter()
+                .map(|(segment_id, positions)| {
+                    let data_file = files.get(segment_id.as_str()).with_context(|| {
+                        format!(
+                            "segment '{segment_id}' holds replaced rows but is not in the table"
+                        )
+                    })?;
+                    Ok(PositionDeletes {
+                        data_file: (*data_file).to_owned(),
+                        positions,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            drop(catalog);
+            deletes
+        };
+        let memory = MemoryConsumer::new("upsert-seal-deletes").register(pool);
+        memory.grow(delete_memory(&deletes));
+        Ok(ReplacedRows {
+            deletes,
+            _memory: Some(memory),
+        })
+    }
+
     /// Take the keys of the rows that stopped being valid since the capture out
     /// of the staged set. Returns their positions in the sealed file.
     ///
@@ -289,6 +413,37 @@ impl SealedPublication<'_> {
 
         Ok(successor)
     }
+}
+
+/// What the positions take, and what writing their files takes: each file's
+/// position column until it is encoded, and one chunk of rows (the file's path
+/// repeated) for every file written at once.
+fn delete_memory(deletes: &[PositionDeletes]) -> usize {
+    let held: usize = deletes
+        .iter()
+        .map(|delete| {
+            delete.data_file.len()
+                + delete.positions.serialized_size()
+                + usize::try_from(delete.positions.len())
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(size_of::<i64>())
+        })
+        .sum();
+    let mut chunks: Vec<usize> = deletes
+        .iter()
+        .map(|delete| {
+            usize::try_from(delete.positions.len())
+                .unwrap_or(usize::MAX)
+                .min(DELETE_CHUNK_ROWS)
+                * (delete.data_file.len() + size_of::<i64>())
+        })
+        .collect();
+    chunks.sort_unstable_by(|a, b| b.cmp(a));
+    let written_at_once: usize = chunks
+        .iter()
+        .take(crate::query_exec::max_concurrent_segment_scans())
+        .sum();
+    held.saturating_add(written_at_once)
 }
 
 #[cfg(test)]

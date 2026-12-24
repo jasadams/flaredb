@@ -1,5 +1,5 @@
 //! Shared PyIceberg tooling for the container-backed Iceberg interoperability
-//! tests (`iceberg_interop_e2e` and `iceberg_position_delete_spike`).
+//! tests (`iceberg_interop_e2e`).
 //!
 //! Declared in `common/mod.rs`; a test that needs it writes
 //! `use crate::common::pyiceberg_interop;`. It uses

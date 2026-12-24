@@ -687,6 +687,7 @@ pub async fn seal_loaded(
             watermark: &OffsetWatermark::new(table_name, Vec::new()),
             native_uuid,
             write_config,
+            deletes: &[],
             memory_pool,
             key_columns,
         },

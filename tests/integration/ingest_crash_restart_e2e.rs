@@ -8,7 +8,8 @@
 //! from Iceberg alone.
 //!
 //! Each test runs the same public calls the ingestion task makes, in its order:
-//! `Admission::append`, the table's seal lock, `freeze_capture`, `seal_segment`,
+//! `Admission::append`, the table's seal lock, `freeze_capture`,
+//! `SealedPublication::replaced_rows`, `seal_segment`,
 //! `SealedPublication::publish`. It stops after one of them, drops every
 //! in-memory object (the crash), reopens the warehouse the way a restarted
 //! server does (`recover_from_iceberg`), and asserts what a reader sees and where
@@ -24,18 +25,27 @@
 //!
 //! No Kafka is involved: a record the broker redelivers after the crash is the
 //! same `Admission::append` call.
+//!
+//! FLA-270: an upsert seal also deletes, in its own commit, the committed rows
+//! its rows replace. Another engine (an Iceberg scan, which applies position
+//! deletes) must see exactly the newest committed row of each key after every
+//! seal.
 
 use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use common::{RecoveryCaches, SealSpec, local_warehouse_sink, new_harness_catalog, seal_with};
+use common::{
+    RecoveryCaches, SealSpec, local_warehouse_sink, new_harness_catalog, seal_with, unbounded_pool,
+};
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use futures::TryStreamExt;
 use rust_olap::bitmap_registry::BitmapRegistry;
 use rust_olap::catalog::{Catalog, SegmentMetadata};
-use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig};
+use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::ingestion::publish::SealedPublication;
@@ -284,23 +294,119 @@ impl Rig {
 
     async fn commit_partition(&self, partition: i32) -> (SegmentMetadata, i64) {
         let _seal = self.provider.seal_lock().lock_owned().await;
-        let (frozen, latest_offset) = self
-            .segment_of(partition)
-            .freeze_capture()
-            .expect("freeze_capture");
-        let meta = seal_with(
-            &self.sink,
-            SealSpec::new(
-                &self.data_dir,
-                TABLE,
-                schema(),
-                frozen.to_vec(),
-                partition,
-                latest_offset,
-            ),
-        )
-        .await;
+        let segment = self.segment_of(partition);
+        let (frozen, latest_offset) = segment.freeze_capture().expect("freeze_capture");
+        let rows = frozen.to_vec();
+        let deletes = self.replaced_rows(&segment, &rows);
+        let meta = self
+            .commit_rows(partition, rows, latest_offset, &deletes)
+            .await;
         (meta, latest_offset)
+    }
+
+    /// What the Kafka task computes between the capture and the commit.
+    fn replaced_rows(
+        &self,
+        segment: &Arc<MutableSegment>,
+        rows: &[RecordBatch],
+    ) -> Vec<PositionDeletes> {
+        let table_uuid = self.table_uuid();
+        self.publication(segment, &table_uuid)
+            .replaced_rows(rows, unbounded_pool())
+            .expect("replaced rows")
+            .deletes
+    }
+
+    async fn commit_rows(
+        &self,
+        partition: i32,
+        rows: Vec<RecordBatch>,
+        latest_offset: i64,
+        deletes: &[PositionDeletes],
+    ) -> SegmentMetadata {
+        let watermark = OffsetWatermark::new(TABLE, vec![(partition, latest_offset)]);
+        seal_segment(
+            &self.sink,
+            SealInput {
+                batches: rows,
+                table_name: TABLE,
+                data_dir: &self.data_dir,
+                schema: schema(),
+                indexes: SealIndexConfig::default(),
+                segment_id: streaming_segment_id(TABLE, partition, latest_offset),
+                watermark: &watermark,
+                native_uuid: None,
+                write_config: SegmentWriteConfig::default(),
+                deletes,
+                memory_pool: unbounded_pool(),
+                key_columns: None,
+            },
+        )
+        .await
+        .expect("seal_segment")
+        .expect("rows to seal")
+        .metadata
+    }
+
+    fn table_uuid(&self) -> String {
+        self.catalog
+            .read()
+            .expect("catalog read")
+            .get_table(TABLE)
+            .expect("table exists")
+            .table_uuid()
+            .to_owned()
+    }
+
+    fn publication<'a>(
+        &'a self,
+        segment: &'a Arc<MutableSegment>,
+        table_uuid: &'a str,
+    ) -> SealedPublication<'a> {
+        SealedPublication {
+            provider: &self.provider,
+            catalog: &self.catalog,
+            bitmaps: &self.bitmaps,
+            manager: self.manager.as_deref(),
+            segment,
+            table_name: TABLE,
+            table_uuid,
+        }
+    }
+
+    /// The committed rows another engine reads: an Iceberg scan, which applies
+    /// the position deletes, as `(id, v)` sorted.
+    async fn iceberg_rows(&self) -> Vec<(i64, i64)> {
+        let batches: Vec<RecordBatch> = self
+            .sink
+            .load_owned_table(TABLE)
+            .await
+            .expect("load the table")
+            .scan()
+            .build()
+            .expect("build the scan")
+            .to_arrow()
+            .await
+            .expect("plan the scan")
+            .try_collect()
+            .await
+            .expect("scan");
+        let mut rows = Vec::new();
+        for batch in batches {
+            let column = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .expect("column")
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+                    .clone()
+            };
+            let (ids, values) = (column("id"), column("v"));
+            rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), values.value(row))));
+        }
+        rows.sort_unstable();
+        rows
     }
 
     /// The second half: publish the committed segment, which retires the
@@ -311,23 +417,8 @@ impl Rig {
 
     async fn publish_partition(&self, partition: i32, meta: SegmentMetadata) {
         let segment = self.segment_of(partition);
-        let table_uuid = self
-            .catalog
-            .read()
-            .expect("catalog read")
-            .get_table(TABLE)
-            .expect("table exists")
-            .table_uuid()
-            .to_owned();
-        let publication = SealedPublication {
-            provider: &self.provider,
-            catalog: &self.catalog,
-            bitmaps: &self.bitmaps,
-            manager: self.manager.as_deref(),
-            segment: &segment,
-            table_name: TABLE,
-            table_uuid: &table_uuid,
-        };
+        let table_uuid = self.table_uuid();
+        let publication = self.publication(&segment, &table_uuid);
         let keys = publication
             .read_sealed_keys(&self.sink, &meta)
             .await
@@ -1644,6 +1735,7 @@ mod key_store {
                 table.keyspace(),
                 encode_key(key),
                 StoredLocation::Mutable {
+                    replaced: None,
                     segment: 1,
                     doc_id: 1,
                 }
@@ -1840,4 +1932,188 @@ mod key_store {
             );
         }
     }
+}
+
+/// A small fixed-seed generator: the sequence is the same on every run.
+struct Sequence(u64);
+
+impl Sequence {
+    const fn below(&mut self, bound: u64) -> u64 {
+        // xorshift64
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+}
+
+/// What the generated sequence has admitted and committed.
+#[derive(Default)]
+struct Model {
+    /// The newest committed row of each key.
+    committed: std::collections::BTreeMap<i64, i64>,
+    /// The newest admitted row of each key: what `FlareDB` itself shows.
+    live: std::collections::BTreeMap<i64, i64>,
+    /// Every row admitted so far; it names the offset and the value of the next.
+    admitted: i64,
+}
+
+impl Model {
+    /// Admit a batch of one to six rows, keys repeating, into `partition`.
+    fn admit(&mut self, rig: &Rig, sequence: &mut Sequence, partition: i32) {
+        let rows = 1 + sequence.below(6);
+        let ids: Vec<i64> = (0..rows)
+            .map(|_| i64::try_from(sequence.below(24)).unwrap())
+            .collect();
+        let values: Vec<i64> = ids
+            .iter()
+            .map(|id| {
+                self.admitted += 1;
+                self.live.insert(*id, self.admitted);
+                self.admitted
+            })
+            .collect();
+        rig.append_to(partition, &ids, &values, self.admitted);
+    }
+
+    /// Seal `partition`, admitting into the other partition between the capture
+    /// and the publication when `during` is set.
+    async fn seal(&mut self, rig: &Rig, sequence: &mut Sequence, partition: i32, during: bool) {
+        let segment = rig.segment_of(partition);
+        let (frozen, _) = segment.freeze_capture().expect("freeze_capture");
+        if frozen.is_empty() {
+            return;
+        }
+        let captured: Vec<(i64, i64)> = frozen
+            .iter()
+            .flat_map(|batch| {
+                let column = |index: usize| {
+                    batch
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("Int64")
+                        .clone()
+                };
+                let (ids, values) = (column(0), column(1));
+                (0..batch.num_rows())
+                    .map(move |row| (ids.value(row), values.value(row)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let (meta, _) = rig.commit_partition(partition).await;
+        self.committed.extend(captured);
+        if during {
+            self.admit(rig, sequence, 1 - partition);
+        }
+        rig.publish_partition(partition, meta).await;
+        let expected: Vec<(i64, i64)> = self.committed.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(
+            rig.iceberg_rows().await,
+            expected,
+            "another engine sees the newest committed row of each key, once"
+        );
+    }
+
+    /// `FlareDB`'s own answer.
+    async fn check_live(&self, rig: &Rig) {
+        let rows: Vec<(i64, i64)> = self.live.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(rig.rows().await, expected(&rows));
+    }
+}
+
+/// Admissions on two partitions with repeated keys, seals, admissions while a
+/// seal is committing, refused batches and restarts, in a fixed generated order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_seal_leaves_one_committed_row_per_key_in_a_generated_history() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let mut rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+    let mut sequence = Sequence(0x0005_EEDF_1A27_0001);
+    let mut model = Model::default();
+    let (mut restarts, mut seals) = (0, 0);
+    for step in 0..320 {
+        let partition = i32::try_from(sequence.below(2)).unwrap();
+        match sequence.below(20) {
+            0..=10 => model.admit(&rig, &mut sequence, partition),
+            11..=14 => {
+                seals += 1;
+                model.seal(&rig, &mut sequence, partition, false).await;
+            }
+            15..=17 => {
+                seals += 1;
+                model.seal(&rig, &mut sequence, partition, true).await;
+            }
+            18 => {
+                // A batch the segment refuses changes nothing.
+                let wrong = RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+                    vec![Arc::new(Int64Array::from(vec![1]))],
+                )
+                .unwrap();
+                rig.try_append_batch(&wrong, model.admitted)
+                    .expect_err("a batch of another schema is refused");
+            }
+            _ if step % 3 == 0 => {
+                // Unsaved rows are lost with the process; committed ones stay.
+                drop(rig);
+                restarts += 1;
+                model.live = model.committed.clone();
+                rig = Rig::open_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+            }
+            _ => {}
+        }
+        model.check_live(&rig).await;
+    }
+    assert!(
+        seals > 60 && restarts > 1,
+        "{seals} seals, {restarts} restarts"
+    );
+}
+
+/// A key that was never committed is replaced while the seal that commits it is
+/// running: the newer row, in another segment, had nothing to remember when it
+/// was admitted. The publication gives it the committed row, and its own seal
+/// must delete that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_first_committed_by_the_seal_it_was_replaced_during_is_deleted_by_the_next() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = Rig::create_partitioned(&dir, Kind::Upsert, &[0, 1]).await;
+    rig.append_to(0, &[1], &[10], 0);
+    let (meta, _) = rig.commit_partition(0).await;
+    rig.append_to(1, &[1], &[11], 1);
+    rig.publish_partition(0, meta).await;
+    assert_eq!(rig.iceberg_rows().await, [(1, 10)]);
+    rig.seal_partition(1).await;
+    assert_eq!(rig.iceberg_rows().await, [(1, 11)]);
+}
+
+/// A seal that replaces rows and is sealed again finds its commit: no second
+/// snapshot, one data file, and it goes on to publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_seal_with_deletes_finds_its_commit() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("data");
+    let rig = first_commit(&dir, Kind::Upsert).await;
+    admit_second(&rig, Kind::Upsert);
+    let segment = rig.segment();
+    let (frozen, offset) = segment.freeze_capture().expect("freeze_capture");
+    let rows = frozen.to_vec();
+    let deletes = rig.replaced_rows(&segment, &rows);
+    assert_eq!(deletes.len(), 1, "one earlier data file loses rows");
+    assert_eq!(deletes[0].positions.len(), 5);
+
+    let first = rig.commit_rows(0, rows.clone(), offset, &deletes).await;
+    let snapshot = rig.snapshot().await;
+    let again = rig.commit_rows(0, rows, offset, &deletes).await;
+    assert_eq!(again.parquet_location, first.parquet_location);
+    assert_eq!(rig.snapshot().await, snapshot, "no second commit");
+    rig.publish(again).await;
+    let expected: Vec<(i64, i64)> = (0..5)
+        .map(|id| (id, id))
+        .chain(second_batch(Kind::Upsert))
+        .collect();
+    assert_eq!(rig.iceberg_rows().await, expected);
+    assert_eq!(rig.rows().await, after_both(Kind::Upsert));
 }
