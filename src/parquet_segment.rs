@@ -1129,8 +1129,6 @@ impl ParquetSegment {
     /// The rows matching the whole WHERE clause, for a count that reads no
     /// data. `None`, so the segment is scanned, unless every predicate is
     /// answered exactly.
-    /// The rows matching `request`, when the indexes and metadata can list
-    /// them exactly.
     #[must_use]
     pub fn count_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
         if self.footer_proves_no_match(request) {
@@ -1879,7 +1877,7 @@ mod tests {
 
         assert!(
             segment.star_tree_request(&request).is_none(),
-            "can_use_index should return false when bitmap has invalidated rows, \
+            "the star-tree must not answer when bitmap has invalidated rows, \
              because star-tree pre-aggregations include the deleted rows"
         );
     }
@@ -1917,7 +1915,7 @@ mod tests {
 
         assert!(
             segment.star_tree_request(&request).is_some(),
-            "can_use_index should return true when bitmap has no invalidated rows"
+            "the star-tree should answer when bitmap has no invalidated rows"
         );
     }
 

@@ -7,7 +7,7 @@
 //! process-wide index LRU caches with `OlapSchema` and the `SegmentQuery` path.
 //!
 //! These tests exercise the DataFusion-native scan path (`FlareTable::scan`
-//! → `ParquetSegment::build_filter`) through a `LiveTable` and assert
+//! → `ParquetSegment::count_filter`) through a `LiveTable` and assert
 //! that a filtered equality query populates the shared `InvertedIndexCache`.
 //! A test that asserted only result correctness would pass identically with or
 //! without the cache wiring — these assert the cache state, per the index-path

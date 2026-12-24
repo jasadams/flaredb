@@ -13,7 +13,7 @@
 //!
 //! In the old aggregate operator, the `is_filtered_count_star` INDEX_COUNT
 //! fast-path runs `seg.count_filter()` + `.count()` for every segment BEFORE the
-//! star-tree fan-out. `build_filter` loads the multi-MB inverted index for any
+//! star-tree fan-out. `count_filter` loads the multi-MB inverted index for any
 //! equality predicate whose column is inverted-indexed. When that column is also
 //! a star-tree split dimension (and `COUNT(*)` is a configured star-tree metric),
 //! the star-tree fan-out answers the filtered count from the in-memory index

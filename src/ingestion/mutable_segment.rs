@@ -468,7 +468,7 @@ fn merge_column_stats(
                 // means unknown, which is accurate. Its stats feed pruning
                 // only (statistics pruning, null-agnostic) — vacuous
                 // -predicate elision (FLA-106) never applies here because
-                // `MutableSegment::can_use_index` is unconditionally false.
+                // a mutable segment has no star-tree.
                 null_count: None,
             },
         );

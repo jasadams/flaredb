@@ -203,45 +203,44 @@ pub(crate) struct Stored {
     pub(crate) scan: Option<Arc<SegmentScan>>,
 }
 
-impl Progress {
-    /// The first partition of an execution starts its statistics.
-    fn start(&self, partitions: usize) -> DFResult<()> {
-        let mut started = self
-            .started
-            .lock()
-            .map_err(|e| DataFusionError::Internal(format!("statistics poisoned: {e}")))?;
-        if self.partitions_left.load(Ordering::Acquire) == 0 {
-            *started = Some(Instant::now());
-            self.rows.store(0, Ordering::Release);
-            self.partitions_left.store(partitions, Ordering::Release);
-        }
-        drop(started);
-        Ok(())
-    }
-
-    /// Count a finished partition's rows. The last one gets the execution's
-    /// time and rows.
-    fn finish(&self, rows: usize) -> Option<(Duration, usize)> {
-        self.rows.fetch_add(rows, Ordering::AcqRel);
-        if self.partitions_left.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return None;
-        }
-        let elapsed = self
-            .started
-            .lock()
-            .ok()
-            .and_then(|started| *started)
-            .map(|started| started.elapsed())
-            .unwrap_or_default();
-        Some((elapsed, self.rows.load(Ordering::Acquire)))
-    }
-}
-
+/// How far the latest execution of a [`StarTreeStatsExec`] has got.
 #[derive(Debug, Default)]
 struct Progress {
     partitions_left: AtomicUsize,
     rows: AtomicUsize,
     started: Mutex<Option<Instant>>,
+}
+
+impl Progress {
+    /// Returns whether this partition is the first of an execution.
+    fn start(&self, partitions: usize) -> DFResult<bool> {
+        let mut started = self
+            .started
+            .lock()
+            .map_err(|e| DataFusionError::Internal(format!("statistics poisoned: {e}")))?;
+        let first = self.partitions_left.load(Ordering::Acquire) == 0;
+        if first {
+            *started = Some(Instant::now());
+            self.rows.store(0, Ordering::Release);
+            self.partitions_left.store(partitions, Ordering::Release);
+        }
+        drop(started);
+        Ok(first)
+    }
+
+    /// Returns whether the partition that ended was the last one.
+    fn finish(&self) -> bool {
+        self.partitions_left.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started
+            .lock()
+            .ok()
+            .and_then(|started| *started)
+            .map(|started| started.elapsed())
+            .unwrap_or_default()
+    }
 }
 
 /// The stored partial states of the segments an index covers, spread over the
@@ -538,49 +537,64 @@ struct Report {
 }
 
 impl Report {
-    fn publish(&self, elapsed: Duration, rows: usize) -> DFResult<()> {
+    fn coverage(&self) -> Coverage {
         let mut coverage = self.coverage.clone();
         coverage.indexed = coverage
             .indexed
-            .saturating_sub(self.fallbacks.swap(0, Ordering::AcqRel));
+            .saturating_sub(self.fallbacks.load(Ordering::Acquire));
+        coverage
+    }
+
+    /// Make the statistics current. This is done as execution goes, not only at
+    /// its end: after a limit, the streams under a repartition are dropped by
+    /// other tasks, which may be after the result has been returned.
+    fn publish(&self) -> DFResult<()> {
+        let Some(slot) = QueryStatsSlot::current().or_else(|| self.query_stats.clone()) else {
+            return Ok(());
+        };
+        let coverage = self.coverage();
+        slot.publish(QueryStats {
+            elapsed_ms: u64::try_from(self.progress.elapsed().as_millis()).unwrap_or(u64::MAX),
+            path: coverage.label().to_owned(),
+            segments_total: coverage.segments,
+            segments_indexed: coverage.indexed,
+            rows_scanned: self.progress.rows.load(Ordering::Acquire),
+        })
+    }
+
+    fn log(&self) {
+        let coverage = self.coverage();
         tracing::info!(
             "{path} | {table:<16} | {elapsed:>5.0?} | segments {indexed}/{total} indexed | partial rows {rows}",
             path = coverage.label(),
             table = coverage.table,
+            elapsed = self.progress.elapsed(),
             indexed = coverage.indexed,
             total = coverage.segments,
+            rows = self.progress.rows.load(Ordering::Acquire),
         );
-        let slot = QueryStatsSlot::current().or_else(|| self.query_stats.clone());
-        if let Some(slot) = slot {
-            slot.publish(QueryStats {
-                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                path: coverage.label().to_owned(),
-                segments_total: coverage.segments,
-                segments_indexed: coverage.indexed,
-                rows_scanned: rows,
-            })?;
-        }
-        Ok(())
     }
 }
 
-/// One partition's part of a [`Report`]. It is counted once, when its stream
-/// ends or is dropped: a limit drops the streams without reading them out.
+/// One partition's part of a [`Report`], ended once: when its stream ends or is
+/// dropped.
 struct Tally {
     report: Arc<Report>,
-    rows: usize,
-    counted: bool,
+    ended: bool,
 }
 
 impl Tally {
+    fn add(&self, rows: usize) -> DFResult<()> {
+        self.report.progress.rows.fetch_add(rows, Ordering::AcqRel);
+        self.report.publish()
+    }
+
     fn finish(&mut self) -> DFResult<()> {
-        if std::mem::replace(&mut self.counted, true) {
+        if std::mem::replace(&mut self.ended, true) || !self.report.progress.finish() {
             return Ok(());
         }
-        match self.report.progress.finish(self.rows) {
-            Some((elapsed, rows)) => self.report.publish(elapsed, rows),
-            None => Ok(()),
-        }
+        self.report.log();
+        self.report.publish()
     }
 }
 
@@ -674,22 +688,27 @@ impl ExecutionPlan for StarTreeStatsExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        self.report
+        if self
+            .report
             .progress
-            .start(self.input.output_partitioning().partition_count())?;
+            .start(self.input.output_partitioning().partition_count())?
+        {
+            self.report.fallbacks.store(0, Ordering::Release);
+            self.report.publish()?;
+        }
         let tally = Tally {
             report: Arc::clone(&self.report),
-            rows: 0,
-            counted: false,
+            ended: false,
         };
         let input = self.input.execute(partition, context)?;
         let schema = input.schema();
         let rows = futures::stream::unfold((input, tally), |(mut input, mut tally)| async move {
             match input.next().await {
                 Some(batch) => {
-                    if let Ok(batch) = &batch {
-                        tally.rows += batch.num_rows();
-                    }
+                    let batch = batch.and_then(|batch| {
+                        tally.add(batch.num_rows())?;
+                        Ok(batch)
+                    });
                     Some((batch, (input, tally)))
                 }
                 None => match tally.finish() {

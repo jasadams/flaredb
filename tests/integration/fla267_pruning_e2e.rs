@@ -13,7 +13,6 @@ use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, InPredicate, RangePredicate,
-    Segment as _,
 };
 use tempfile::TempDir;
 

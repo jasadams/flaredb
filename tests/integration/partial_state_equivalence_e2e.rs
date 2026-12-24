@@ -743,14 +743,34 @@ async fn statistics_count_stored_and_scanned_rows() {
 
     let table = fixture.table(Indexes::StarTree, false).await;
     set_partitions(&table.harness.ctx, 1).await;
-    // A limit stops reading early and still reports.
-    let (_, stats) = stats_of(
-        &table.harness.ctx,
-        "SELECT DISTINCT name FROM t LIMIT 2",
-        || {},
-    )
-    .await;
-    assert_eq!(stats.path, "STAR_TREE", "{stats:?}");
+    // A limit stops reading early, and the result can return before the
+    // streams above a repartition are dropped. It has reported by then.
+    set_partitions(&table.harness.ctx, 4).await;
+    table
+        .harness
+        .ctx
+        .sql("SET datafusion.execution.batch_size = 1")
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        let (_, stats) = stats_of(
+            &table.harness.ctx,
+            "SELECT DISTINCT name FROM t LIMIT 1",
+            || {},
+        )
+        .await;
+        assert_eq!(
+            (stats.path.as_str(), stats.segments_indexed),
+            ("STAR_TREE", 2),
+            "{stats:?}"
+        );
+    }
+    table
+        .harness
+        .ctx
+        .sql("SET datafusion.execution.batch_size = 8192")
+        .await
+        .unwrap();
 
     let (expected, _) = stats_of(&table.harness.ctx, sql, || {}).await;
     let (actual, stats) = stats_of(&table.harness.ctx, sql, || {
