@@ -106,9 +106,9 @@ FLA-265 removed the last user of the `row_selection` hook (frozen upsert visibil
 owned cold scan), so the hook and its use in `pipeline.rs` are gone. The production patch is
 349 added lines (226 in the changed files plus the 123-line `hooks.rs`).
 
-## FLA-254 spike: carried row delta prototype
+## Carried row delta (FLA-254, used by upsert seals since FLA-270)
 
-`transaction/row_delta.rs` adds a prototype `RowDeltaAction` and
+`transaction/row_delta.rs` adds a `RowDeltaAction` and
 `Transaction::row_delta()`: it commits data files and position/equality delete
 files in one snapshot. `SnapshotProducer` now carries added delete files, writes
 a separate `deletes` manifest for them, and shares the append-like snapshot
@@ -130,12 +130,12 @@ but still has no delete-commit action (#1104, PR #2203/#2678/#2785 unmerged), so
 this action has no upstream equivalent yet.
 
 Measured the same way as the patch above (added lines outside the first upstream
-`#[cfg(test)] mod tests`), the prototype adds **313 lines** and removes 23 across
+`#[cfg(test)] mod tests`), the row delta adds **313 lines** and removes 23 across
 `transaction/{append,mod,row_delta,snapshot}.rs` (290 net; 119 of the added lines
 are the new action). The production patch above is 349 added lines, so the carried
 fork is 662 added lines. It is kept on its own commit, to be carried until
-upstream #2203 (or its successor) lands or the implementation ticket replaces it;
-prefer upstreaming it over carrying it long-term. It has no fork tests, requires
+upstream #2203 (or its successor) lands; prefer upstreaming it over carrying it
+long-term. It has no fork tests, requires
 one data file per delete file, and refuses v3 tables.
 
 Strict upstream Clippy on Rust 1.98 fails the unchanged

@@ -42,11 +42,10 @@ Iceberg implementation used as test tooling only (FlareDB stays pure Rust):
   has no recorded schema, so its attached read returns the stored types.
 - PyIceberg writes the same mapped column types; FlareDB attaches the catalog and its
   `SELECT *` must match.
-- The upsert case is `#[ignore]`d with the reason `FLA-254`: upsert validity lives in
-  FlareDB's memory and no Iceberg delete files are written, so another engine still sees
-  superseded rows. Its writes go through the production upsert ingest/seal path (`Admission`
-  + `seal_segment` + `SealedPublication`), so FLA-254's delete commits turn it green without
-  editing the test.
+- The upsert case: PyIceberg reads exactly one row per key after updates, after a restart and
+  more updates, and for a row replaced while its segment was being saved. Its writes go
+  through the production upsert ingest and seal calls (`Admission`, `replaced_rows`,
+  `seal_segment`, `SealedPublication`).
 - Types covered, per FlareDB write path (a second case loads a Parquet file through the real
   `.load` path, `file_load::load_file` -> `seal_segment`, exactly as the REPL runs it):
   - streaming ingest: Boolean, Int8/Int16/Int32/Int64, UInt8/UInt16/UInt32/UInt64,

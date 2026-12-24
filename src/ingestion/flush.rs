@@ -25,7 +25,9 @@ use datafusion::arrow::datatypes::{DataType, Int32Type, Schema, SchemaRef};
 use datafusion::execution::memory_pool::MemoryPool;
 
 use crate::catalog::SegmentMetadata;
-use crate::iceberg_sink::{IcebergSink, OffsetWatermark, SegmentCommit, SegmentWriteConfig};
+use crate::iceberg_sink::{
+    IcebergSink, OffsetWatermark, PositionDeletes, SegmentCommit, SegmentWriteConfig,
+};
 use crate::index_staging::INDEX_BUILD_DIR;
 use crate::index_state::UnindexableData;
 use crate::index_state::{INDEXES_FILENAME, IndexRecord, IndexState, SegmentIndexes, SidecarKind};
@@ -107,6 +109,9 @@ pub struct SealInput<'a> {
     pub native_uuid: Option<&'a str>,
     /// Parquet write tuning (bloom, sorted and no-dictionary columns).
     pub write_config: SegmentWriteConfig<'a>,
+    /// Rows of earlier data files that these rows replace, deleted in the same
+    /// commit (an upsert table).
+    pub deletes: &'a [PositionDeletes],
     /// The shared pool the star-tree build's memory is counted in.
     pub memory_pool: &'a Arc<dyn MemoryPool>,
     /// The primary-key columns whose hashes the caller wants back, in the order
@@ -175,6 +180,7 @@ pub async fn seal_segment(
         watermark,
         native_uuid,
         write_config,
+        deletes,
         memory_pool,
         key_columns,
     } = input;
@@ -220,7 +226,7 @@ pub async fn seal_segment(
     // A segment id that was already committed (a re-seal after a crash before
     // the catalog write) yields the file of that commit, with no second commit.
     let data_file = sink
-        .commit_segment_file(commit, native_uuid)
+        .commit_segment_file(commit, deletes, native_uuid)
         .await
         .with_context(|| format!("Iceberg commit failed for segment '{segment_id}'"))?;
 
@@ -263,6 +269,27 @@ pub async fn seal_segment(
     }))
 }
 
+/// The key columns of `batch` in the types `schema` declares, which is how a
+/// record is admitted: a segment's captured rows hold strings
+/// dictionary-encoded.
+pub(crate) fn key_batch(
+    batch: &RecordBatch,
+    schema: &SchemaRef,
+    key_columns: &[String],
+) -> Result<RecordBatch> {
+    let mut fields = Vec::with_capacity(key_columns.len());
+    let mut columns = Vec::with_capacity(key_columns.len());
+    for name in key_columns {
+        let field = schema.field_with_name(name)?;
+        let column = batch
+            .column_by_name(name)
+            .with_context(|| format!("primary key column '{name}' not in the rows"))?;
+        columns.push(datafusion::arrow::compute::cast(column, field.data_type())?);
+        fields.push(field.clone());
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).context("primary key columns")
+}
+
 /// One primary-key hash per row, over the key columns as reading the committed
 /// file back gives them, one batch at a time.
 fn row_key_hashes(
@@ -272,19 +299,8 @@ fn row_key_hashes(
 ) -> Result<Vec<u64>> {
     let mut hashes = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
     for batch in batches {
-        let mut fields = Vec::with_capacity(key_columns.len());
-        let mut columns = Vec::with_capacity(key_columns.len());
-        for name in key_columns {
-            let field = schema.field_with_name(name)?;
-            let column = batch
-                .column_by_name(name)
-                .with_context(|| format!("primary key column '{name}' not in the rows"))?;
-            columns.push(datafusion::arrow::compute::cast(column, field.data_type())?);
-            fields.push(field.clone());
-        }
-        let declared = Arc::new(Schema::new(fields));
-        let keys =
-            RecordBatch::try_new(Arc::clone(&declared), columns).context("primary key columns")?;
+        let keys = key_batch(batch, schema, key_columns)?;
+        let declared = keys.schema();
         // Through the type the data file stores and back, so a key is hashed as
         // a read of the file returns it (a `Date64` loses its time of day).
         let stored = Arc::new(crate::iceberg_schema::normalize_scalar_types_for_iceberg(
@@ -898,6 +914,7 @@ mod tests {
             watermark,
             native_uuid,
             write_config: SegmentWriteConfig::default(),
+            deletes: &[],
             memory_pool: crate::test_utils::unbounded_pool(),
             key_columns: None,
         }

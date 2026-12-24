@@ -87,6 +87,7 @@ async fn seal(
             watermark: &watermark,
             native_uuid: Some(native_uuid),
             write_config: SegmentWriteConfig::default(),
+            deletes: &[],
             memory_pool: crate::common::unbounded_pool(),
             key_columns: None,
         },

@@ -2930,6 +2930,7 @@ mod tests {
                     watermark: &watermark,
                     native_uuid: None,
                     write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+                    deletes: &[],
                     memory_pool: &(Arc::new(
                         datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
                     ) as Arc<dyn MemoryPool>),

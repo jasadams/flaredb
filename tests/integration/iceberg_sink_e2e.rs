@@ -285,6 +285,7 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
             watermark: &watermark,
             native_uuid: None,
             write_config: SegmentWriteConfig::default(),
+            deletes: &[],
             memory_pool: crate::common::unbounded_pool(),
             key_columns: None,
         },

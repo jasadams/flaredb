@@ -225,6 +225,7 @@ pub async fn seal_with(
             watermark: &watermark,
             native_uuid: None,
             write_config: spec.write_config,
+            deletes: &[],
             memory_pool: unbounded_pool(),
             key_columns: None,
         },
