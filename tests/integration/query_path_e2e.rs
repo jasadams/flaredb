@@ -102,6 +102,64 @@ async fn an_old_format_index_is_scanned_until_rebuilt() {
     assert_eq!(fla189_rows(&h.execute_sql(sql).await), expected);
 }
 
+/// An inverted file of the older format listed an unindexable column as having
+/// no values, which reads as "no rows"; it must not be used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_format_inverted_index_is_not_read() {
+    use rust_olap::index_state::SidecarKind;
+
+    let h = OptimizationTestHarness::builder()
+        .table("t", "id,flag\n1,true\n2,false\n3,true\n")
+        .inverted_index_columns(vec!["flag".to_owned()])
+        .build()
+        .await;
+    let segment = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0].clone();
+    let mut state = segment.indexes.inverted.clone().expect("inverted state");
+    let path = h
+        .tmp_dir
+        .path()
+        .join("data/tables/t")
+        .join(&segment.id)
+        .join(&state.files[0]);
+    // What the older server wrote: version 1, one column, no values.
+    let mut old = b"FLIDX\x01".to_vec();
+    old.extend_from_slice(&1_u32.to_le_bytes());
+    old.extend_from_slice(&4_u32.to_le_bytes());
+    old.extend_from_slice(b"flag");
+    old.extend_from_slice(&0_u32.to_le_bytes());
+    std::fs::write(&path, old).unwrap();
+    state.config_hash = "built-by-an-older-format".to_owned();
+    h.catalog
+        .write()
+        .unwrap()
+        .set_segment_index("t", &segment.id, SidecarKind::Inverted, Some(state))
+        .unwrap();
+
+    let rows = h
+        .execute_sql("SELECT COUNT(*) FROM t WHERE flag = true")
+        .await;
+    assert_eq!(fla189_rows(&rows), vec![vec!["2".to_owned()]]);
+}
+
+/// `-0.0 = 0.0` to the engine, so the inverted index must not tell them apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_negative_zero_is_found_through_the_inverted_index() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", "id,f\n1,-0.0\n2,1.5\n")
+        .inverted_index_columns(vec!["f".to_owned()])
+        .build()
+        .await;
+    for literal in ["0", "-0.0"] {
+        for (sql, expected) in [
+            (format!("SELECT COUNT(*) FROM t WHERE f = {literal}"), "1"),
+            (format!("SELECT id FROM t WHERE f = {literal}"), "1"),
+        ] {
+            let rows = h.execute_sql(&sql).await;
+            assert_eq!(fla189_rows(&rows), vec![vec![expected.to_owned()]], "{sql}");
+        }
+    }
+}
+
 /// The star-tree used to aggregate a dimension's dictionary IDs when a metric
 /// named that dimension's column.
 #[tokio::test]

@@ -20,8 +20,8 @@
 //!    recommended design uses at seal time).
 //!
 //! Readers exercised: iceberg-rust's own `TableScan::to_arrow`, FlareDB's
-//! `IcebergScanProvider` (the provider that serves foreign Iceberg reads and owns
-//! the owned cold-scan fallback), the same provider with the worker decoded-column
+//! `IcebergScanProvider` (the provider that serves foreign Iceberg reads), the
+//! same provider with the worker decoded-column
 //! cache hooks, and the foreign-Iceberg star-tree delete gate. A second ignored
 //! test writes the same position deletes to the FLA-253 REST+MinIO stack and has
 //! PyIceberg read the table, so the interop contract is proven against a different

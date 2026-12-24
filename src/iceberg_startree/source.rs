@@ -6,19 +6,13 @@
 //! [`IcebergSegmentSource`] — SEAM 2: resolve a foreign Iceberg table to
 //! index-only [`IcebergStarTreeSegment`]s.
 //!
-//! On a query over a foreign table, the planner asks this source for the
-//! servable segments. It:
-//! 1. Loads the table and reads its **current** snapshot id, refreshing the
-//!    registry's TTL'd snapshot cache (so SEAM 1's sync gate stays correct —
-//!    Decision 3).
-//! 2. Asks the registry for a `Ready` artifact bound to *that* snapshot. If
-//!    none (unbuilt / advanced / `MoR`), returns `Ok(vec![])` — scan fallback (the
-//!    optimizer will not have rewritten in that case, but this is the
-//!    belt-and-suspenders path).
-//! 3. Downloads the artifact to a local cache file (the star-tree index is meant
-//!    to live locally — unlike raw Parquet, which is never cached) and loads it
-//!    through the shared [`StarTreeIndexCache`].
-//! 4. Wraps the resident index in an [`IcebergStarTreeSegment`].
+//! On a query over a foreign table, the planner hands this source the artifact
+//! the optimizer chose. The source:
+//! 1. Downloads it to a local cache file (the star-tree index is meant to live
+//!    locally — unlike raw Parquet, which is never cached) and loads it through
+//!    the shared [`StarTreeIndexCache`].
+//! 2. Wraps the resident index in an [`IcebergStarTreeSegment`] with its
+//!    raw-scan fallback.
 //!
 //! The Iceberg Parquet data files are NEVER read here — only the small index
 //! artifact.

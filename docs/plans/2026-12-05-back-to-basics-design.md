@@ -522,6 +522,10 @@ and a query pins an Iceberg snapshot instead of taking a lease.
 | `strict_metrics_evaluator` `#[cfg(test)]` (`expr/visitors/mod.rs`) | none in production | Silences a dead-code warning once the crate is built as a path dependency | **Keep, or drop with the lint.** Upstream `main` now calls it from a `#[cfg(test)]` path in `parquet_writer.rs`, so the marking may become unnecessary | **Fixed upstream in effect** (the module has a test-only caller on `main`); not at the pin |
 | `object_cache.rs`: `snapshot.schema(table_metadata)?` replacing `snapshot.schema_id().unwrap()` | none directly; reached through every Iceberg manifest-list load | Replaces a panic on a snapshot with no `schema-id` (legal in v1 metadata) with an error | **Keep.** A one-line panic fix in Iceberg's own metadata cache, unrelated to retirement. It is the smallest independent hunk in the patch | **Fixed differently upstream.** `main` removed `schema-id` (and format version) from the manifest-list cache key entirely (PR #3235, 2026-09-21; PR #3259, 2026-09-22), which deletes the `unwrap`. Still present in the latest release, `v0.11.0` |
 
+Removed by FLA-265: the `row_selection` hook and `VisibilityHooks`, its only
+user, are gone with the owned Iceberg read path, so the table above records the
+state before that change.
+
 **The smallest patch that would remain.** After Phase 3, four capabilities still have
 no upstream equivalent: (1) injecting a footer-cache wrapper before metadata load,
 (2) replacing a planned whole-file flat Parquet stream with a DataFusion source,
@@ -839,6 +843,8 @@ after deletes, owned query path error: execute owned query: External error: owne
     (`iceberg_startree/ddl.rs`) has no upsert check, so user DDL can build an
     owned upsert star-tree. The underlying bug is with the coordinator/Jason; not
     fixed in this spike.
+    Removed by FLA-265: `owned_hybrid_split` and the owned cold star-tree no
+    longer exist, and `CREATE STARTREE INDEX` on FlareDB's own tables is refused.
   - *Iceberg scan and foreign tables* (`IcebergScanProvider`):
     `to_arrow_with_hooks` applies deletes first; FlareDB's
     `VisibilityHooks::row_selection` intersects validity after the delete row

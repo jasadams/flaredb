@@ -1,0 +1,11 @@
+---
+source: tests/integration/common/mod.rs
+description: SELECT COUNT(*) FROM t WHERE f = -0.0
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, file_type=parquet, predicate=f@1 = -0 AND f@1 = -0, pruning_predicate=f_null_count@2 != row_count@3 AND f_min@0 <= -0 AND -0 <= f_max@1 AND f_null_count@2 != row_count@3 AND f_min@0 <= -0 AND -0 <= f_max@1, required_guarantees=[f in (-0)]

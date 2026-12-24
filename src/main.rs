@@ -3021,12 +3021,8 @@ mod tests {
         assert_eq!((value(0), value(1)), (3, 6));
 
         // Reopening from the same data directory sees the same snapshot.
-        let before = sink
-            .capture_committed_snapshot("events")
-            .await
-            .unwrap()
-            .expect("committed table")
-            .snapshot_id;
+        let before = sink.current_snapshot_id("events").await;
+        assert!(before.is_some());
         drop(sink);
         let reopened = sink_for(&cli, &data_dir).await.expect("reopen the sink");
         let after = reopened
@@ -3034,7 +3030,7 @@ mod tests {
             .await
             .unwrap()
             .expect("committed table after reopen");
-        assert_eq!(after.snapshot_id, before);
+        assert_eq!(reopened.current_snapshot_id("events").await, before);
         assert_eq!(after.data_files.len(), 1);
         assert_eq!(after.data_files[0].url, location);
     }

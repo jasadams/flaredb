@@ -103,7 +103,6 @@ pub struct CommittedDataFile {
 #[derive(Debug)]
 pub struct CommittedSnapshot {
     table: Table,
-    pub snapshot_id: Option<i64>,
     pub data_files: Vec<CommittedDataFile>,
     pub watermark: Option<OffsetWatermark>,
     pub schema: SchemaRef,
@@ -960,7 +959,6 @@ impl IcebergSink {
         let data_files = committed_files_in_table(&captured, &segment_ids).await?;
         let settings = TableSettings::from_properties(table, captured.metadata().properties())?;
         Ok(Some(CommittedSnapshot {
-            snapshot_id: captured.metadata().current_snapshot_id(),
             schema: declared_arrow_schema(&captured)?,
             table: captured,
             data_files,
@@ -1846,7 +1844,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(empty.settings.upsert, Some(config.clone()));
-        assert!(empty.snapshot_id.is_none());
         assert!(empty.data_files.is_empty());
         assert!(empty.watermark.is_none());
         commit_recovery_rows(&sink, &schema, 0, 10, vec![1]).await;
@@ -1856,7 +1853,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(committed.settings.upsert, Some(config));
-        assert!(committed.snapshot_id.is_some());
+        assert_eq!(committed.data_files.len(), 1);
     }
 
     /// The `events` table of a writer, with no settings.
@@ -2461,7 +2458,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(captured.snapshot_id, current.snapshot_id);
         assert_eq!(
             current.watermark,
             Some(OffsetWatermark::new("source", vec![(0, 20), (1, 7)]))

@@ -92,9 +92,8 @@ fn batch_of(rows: &[(&'static str, i64)]) -> RecordBatch {
     .expect("batch")
 }
 
-/// Star-tree over `country` with a `SUM(v)` metric — used both as the local
-/// table's config (to trigger the optimizer rewrite) and the owned Iceberg
-/// star-tree (the cold-tier accelerator).
+/// Star-tree over `country` with a `SUM(v)` metric: the local table's config,
+/// which triggers the optimizer rewrite.
 fn star_tree_config() -> StarTreeConfig {
     StarTreeConfig {
         dimensions_split_order: vec!["country".to_owned()],

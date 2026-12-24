@@ -23,7 +23,7 @@ use datafusion::arrow::datatypes::DataType;
 use roaring::RoaringBitmap;
 
 /// Magic bytes identifying a `FlareDB` inverted index file, plus a format version byte.
-const MAGIC: &[u8; 6] = b"FLIDX\x01";
+const MAGIC: &[u8; 6] = b"FLIDX\x02";
 
 /// Inverted index covering one or more columns within a segment.
 ///
@@ -298,6 +298,12 @@ impl InvertedIndex {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The key a float value is indexed and looked up under. The engine compares
+/// `-0.0` equal to `0.0`, and adding positive zero gives both the same text.
+pub(crate) fn float_key<T: std::ops::Add<Output = T> + Default + ToString>(value: T) -> String {
+    (value + T::default()).to_string()
+}
+
 /// Whether [`add_array_to_value_map`] can index a column of this type.
 const fn is_indexable(data_type: &DataType) -> bool {
     matches!(
@@ -332,10 +338,14 @@ fn add_array_to_value_map(
 
     macro_rules! index_typed_array {
         ($array_type:ty) => {
+            index_typed_array!($array_type, value => value.to_string())
+        };
+        ($array_type:ty, $value:ident => $key:expr) => {
             if let Some(typed) = array.as_any().downcast_ref::<$array_type>() {
                 for i in 0..num_rows {
                     if !typed.is_null(i) {
-                        let val = typed.value(i).to_string();
+                        let $value = typed.value(i);
+                        let val = $key;
                         let row_idx = global_row_offset
                             .checked_add(u32::try_from(i).context("row index exceeds u32")?)
                             .context("row index overflow")?;
@@ -362,8 +372,8 @@ fn add_array_to_value_map(
     index_typed_array!(UInt64Array);
 
     // Float types
-    index_typed_array!(Float32Array);
-    index_typed_array!(Float64Array);
+    index_typed_array!(Float32Array, value => float_key(value));
+    index_typed_array!(Float64Array, value => float_key(value));
 
     // Also handle Utf8View which DataFusion sometimes uses when reading Parquet
     if let Some(typed) = array

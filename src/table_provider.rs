@@ -260,12 +260,12 @@ impl TableProvider for SegmentTable {
         }
 
         // Extract equality predicates (column = 'literal') from the filters
-        // for index-based segment pruning via build_filter().
+        // for index-based segment pruning via scan_index_bitmap().
         let equality_predicates = extract_equality_predicates(filters);
 
         // Build a minimal AggregationRequest from the equality predicates so
-        // we can route all index checks through build_filter(). Stats, bloom,
-        // and inverted index pruning all happen inside build_filter().
+        // we can route all index checks through scan_index_bitmap(). Stats,
+        // bloom, and inverted index pruning all happen inside it.
         let filter_request = crate::segment_query::AggregationRequest {
             group_by: vec![],
             aggregates: vec![],
@@ -327,8 +327,8 @@ impl TableProvider for SegmentTable {
             .into_iter()
             .flatten()
             .collect();
-        // Prune via build_filter(): stats, bloom, and inverted index checks
-        // are all handled inside each segment's build_filter() implementation.
+        // Prune via scan_index_bitmap(): stats, bloom, and inverted index
+        // checks are all handled inside it, per segment.
         // Each surviving segment carries an optional bitmap of matching row
         // positions from the inverted index.
         let t_prune = std::time::Instant::now();
@@ -842,8 +842,8 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
         ScalarValue::UInt16(Some(v)) => Some(v.to_string()),
         ScalarValue::UInt32(Some(v)) => Some(v.to_string()),
         ScalarValue::UInt64(Some(v)) => Some(v.to_string()),
-        ScalarValue::Float32(Some(v)) => Some(v.to_string()),
-        ScalarValue::Float64(Some(v)) => Some(v.to_string()),
+        ScalarValue::Float32(Some(v)) => Some(crate::inverted_index::float_key(*v)),
+        ScalarValue::Float64(Some(v)) => Some(crate::inverted_index::float_key(*v)),
         _ => None,
     }
 }

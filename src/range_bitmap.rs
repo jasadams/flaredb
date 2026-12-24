@@ -234,12 +234,6 @@ impl std::fmt::Debug for RangeBitmap {
 impl RangeBitmap {
     // ─── Accessors ───────────────────────────────────────────────────
 
-    /// Total number of rows in this index (including nulls).
-    #[must_use]
-    pub const fn row_count(&self) -> u32 {
-        self.total_rows
-    }
-
     /// Number of non-null rows indexed.
     #[must_use]
     pub const fn non_null_rows(&self) -> u32 {
@@ -935,7 +929,7 @@ mod tests {
         b.add(3);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 5);
+        assert_eq!(rb.total_rows, 5);
 
         // eq(1) = {0, 1, 3}
         let result = rb.between(1, 1);
@@ -993,7 +987,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&buf);
         let rb2 = RangeBitmap::deserialize(&mut cursor).expect("deserialize should succeed");
 
-        assert_eq!(rb2.row_count(), rb.row_count());
+        assert_eq!(rb2.total_rows, rb.total_rows);
         assert_eq!(rb2.non_null_rows(), rb.non_null_rows());
         assert_eq!(rb2.slice_count, rb.slice_count);
         assert_eq!(rb2.mask, rb.mask);
@@ -1018,7 +1012,7 @@ mod tests {
         b.add(5);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 5);
+        assert_eq!(rb.total_rows, 5);
         assert_eq!(rb.non_null_rows(), 3);
         assert!(rb.has_nulls());
 
@@ -1028,7 +1022,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&buf);
         let rb2 = RangeBitmap::deserialize(&mut cursor).expect("deserialize should succeed");
 
-        assert_eq!(rb2.row_count(), 5);
+        assert_eq!(rb2.total_rows, 5);
         assert_eq!(rb2.non_null_rows(), 3);
         assert!(rb2.has_nulls());
 
@@ -1058,7 +1052,7 @@ mod tests {
         let b = RangeBitmapBuilder::new(7);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 0);
+        assert_eq!(rb.total_rows, 0);
         assert!(rb.between(0, 100).is_empty());
         assert!(rb.between(1, u64::MAX).is_empty());
         assert_eq!(rb.lte_cardinality(100), 0);
@@ -1072,7 +1066,7 @@ mod tests {
         b.add(42);
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 1);
+        assert_eq!(rb.total_rows, 1);
         assert!(rb.between(42, 42).contains(0));
         assert!(!rb.between(43, 43).contains(0));
         assert!(rb.between(0, 42).contains(0));
@@ -1093,7 +1087,7 @@ mod tests {
         b.add(5); // row 4: value 5
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 5);
+        assert_eq!(rb.total_rows, 5);
         assert_eq!(rb.non_null_rows(), 3);
         assert!(rb.has_nulls());
 
@@ -1145,7 +1139,7 @@ mod tests {
         b.add_null();
         let rb = b.build();
 
-        assert_eq!(rb.row_count(), 3);
+        assert_eq!(rb.total_rows, 3);
         assert_eq!(rb.non_null_rows(), 0);
         assert!(rb.has_nulls());
 
@@ -1207,7 +1201,7 @@ mod tests {
 
         // Load via CacheableIndex.
         let loaded = RangeBitmap::load_from_path(&path).expect("load");
-        assert_eq!(loaded.row_count(), rb.row_count());
+        assert_eq!(loaded.total_rows, rb.total_rows);
 
         for t in 0..=7 {
             assert_eq!(
@@ -1238,7 +1232,7 @@ mod tests {
         drop(file);
 
         let loaded = RangeBitmap::load_from_path(&path).expect("load");
-        assert_eq!(loaded.row_count(), rb.row_count());
+        assert_eq!(loaded.total_rows, rb.total_rows);
         assert_eq!(loaded.non_null_rows(), rb.non_null_rows());
         assert!(loaded.has_nulls());
 

@@ -1630,38 +1630,11 @@ impl SegmentQueryPlanner {
         self
     }
 
-    /// The capture and the live catalog must describe the same table
-    /// generation. A DROP + CREATE between resolution and physical planning
-    /// must fail clearly instead of mixing two generations.
-    fn check_same_generation(
-        &self,
-        name: &str,
-        snapshot: &Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Result<()> {
-        let catalog = self
-            .catalog
-            .read()
-            .map_err(|error| DataFusionError::Execution(format!("catalog poisoned: {error}")))?;
-        let table_uuid = catalog
-            .get_table(name)
-            .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?
-            .table_uuid()
-            .to_owned();
-        drop(catalog);
-        if snapshot.table_uuid() != Some(table_uuid.as_str()) {
-            return Err(DataFusionError::Plan(format!(
-                "native table generation changed before physical planning (table '{name}')"
-            )));
-        }
-        Ok(())
-    }
-
     fn owned_query_inputs(
         &self,
         name: &str,
         snapshot: &Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Result<OwnedQueryInputs> {
-        self.check_same_generation(name, snapshot)?;
         let catalog = self
             .catalog
             .read()
@@ -1669,6 +1642,13 @@ impl SegmentQueryPlanner {
         let table = catalog
             .get_table(name)
             .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
+        // Under the same lock as the reads below, so a DROP and re-create
+        // cannot pair the new table's configuration with the old segments.
+        if snapshot.table_uuid() != Some(table.table_uuid()) {
+            return Err(DataFusionError::Plan(format!(
+                "native table generation changed before physical planning (table '{name}')"
+            )));
+        }
         let inputs = OwnedQueryInputs {
             schema: Arc::clone(table.schema()),
             star_tree: table.star_tree_config().cloned(),
