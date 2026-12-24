@@ -312,7 +312,7 @@ files are removed. The segment is then published without the star-tree and retri
   (every table Iceberg holds, with its declared schema and settings, section 8), then reads each
   table's committed Iceberg snapshot and
   makes the in-memory segment list one entry per committed data file, in commit order (the
-  delete files of an upsert seal are skipped: the rebuild below reads every physical row). A segment
+  delete files of an upsert seal or `.load` are skipped: the rebuild below reads every physical row). A segment
   committed whose seal crashed before it was registered in memory is found this way, and the
   sidecar directories of segments Iceberg does not hold are removed (they are cache). A
   segment's `indexes.json` that names another data file than the committed one is dropped with
@@ -478,7 +478,9 @@ primary-key columns, optional comparison column). It is merge-on-write:
   admitted before the load publishes, and loses to one admitted after.
 - Limits: rows replaced before delete files were written are not backfilled. After a failure, a
   re-read can leave duplicates (at-least-once). If publishing fails after a load's commit, the
-  rows are saved and appear after a restart; the error says not to load the file again.
+  rows are saved and appear after a restart; the error says not to load the file again. A
+  streamed row that a load replaced comes back if the server restarts before a later save records
+  the stream's position past it, because the stream is read again from the last saved position.
 
 ## 10. Caches and memory
 

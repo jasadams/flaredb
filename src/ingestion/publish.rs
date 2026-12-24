@@ -24,7 +24,7 @@ use super::mutable_table_provider::MutableTableProvider;
 use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::{Catalog, SegmentMetadata};
 use crate::iceberg_sink::{DELETE_CHUNK_ROWS, IcebergSink, PositionDeletes};
-use crate::upsert::key_store::StoredLocation;
+use crate::upsert::key_store::{CommittedRow, StoredLocation};
 use crate::upsert::manager::{PartitionUpsertManager, hash_primary_key};
 
 /// Build the all-valid initial validity bitmap for a new segment before publication,
@@ -62,18 +62,60 @@ fn prepare_initial_validity(
     Ok(Some(bitmap))
 }
 
-/// Keys looked up per hold of the key index lock, so admissions of other
-/// partitions go on while a seal collects what it replaces.
+/// Keys looked up per hold of the key index lock, so admissions go on while a
+/// seal or a load collects what it replaces.
 const LOOKUP_CHUNK: usize = 1_000;
 
-/// The committed rows a capture's rows replace, as the seal's commit deletes
-/// them.
+/// Add to `positions` (by segment) the committed row that `selector` takes from
+/// each key's index entry.
+///
+/// The selector decides which rows the caller's commit deletes, and the two
+/// callers differ: a seal takes only the row remembered by an unsaved entry
+/// ([`remembered_row`]), because a saved entry may name a newer row than the one
+/// it is committing; a load takes the committed row of any entry
+/// ([`StoredLocation::committed_row`]), because it replaces them all. Mixing
+/// them up deletes live rows.
+///
+/// # Errors
+/// A poisoned lock, or a failed key index read.
+pub(crate) fn collect_committed_rows(
+    manager: &Mutex<PartitionUpsertManager>,
+    hashes: &[u64],
+    selector: fn(StoredLocation) -> Option<CommittedRow>,
+    positions: &mut HashMap<String, RoaringBitmap>,
+) -> Result<()> {
+    for chunk in hashes.chunks(LOOKUP_CHUNK) {
+        let manager = manager
+            .lock()
+            .map_err(|error| anyhow::anyhow!("upsert manager poisoned before a commit: {error}"))?;
+        for &hash in chunk {
+            if let Some(row) = manager.lookup_stored(hash)?.and_then(selector) {
+                positions
+                    .entry(row.segment_id)
+                    .or_default()
+                    .insert(row.doc_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The committed row an unsaved entry remembers replacing: a seal's selector.
+fn remembered_row(location: StoredLocation) -> Option<CommittedRow> {
+    match location {
+        StoredLocation::Mutable { replaced, .. } => replaced,
+        StoredLocation::Immutable { .. } => None,
+    }
+}
+
+/// The committed rows that the rows of a seal or a load replace, as its commit
+/// deletes them.
 #[derive(Debug, Default)]
 pub struct ReplacedRows {
     /// One entry per data file that loses rows.
     pub deletes: Vec<PositionDeletes>,
     /// The pool's charge for the positions and for writing their files, held
-    /// until the seal is done with them.
+    /// until the commit is done with them.
     _memory: Option<MemoryReservation>,
 }
 
@@ -93,12 +135,12 @@ impl ReplacedRows {
             return Ok(Self::default());
         }
         let deletes = {
-            let catalog = catalog
-                .read()
-                .map_err(|error| anyhow::anyhow!("catalog lock poisoned before a seal: {error}"))?;
+            let catalog = catalog.read().map_err(|error| {
+                anyhow::anyhow!("catalog lock poisoned before a commit: {error}")
+            })?;
             let table = catalog
                 .get_table(table_name)
-                .context("ingestion table closed before a seal")?;
+                .context("table closed before a commit")?;
             let files: HashMap<&str, &str> = table
                 .segments()
                 .iter()
@@ -121,7 +163,7 @@ impl ReplacedRows {
             drop(catalog);
             deletes
         };
-        let memory = MemoryConsumer::new("upsert-seal-deletes").register(pool);
+        let memory = MemoryConsumer::new("upsert-deletes").register(pool);
         memory.grow(delete_memory(&deletes));
         Ok(Self {
             deletes,
@@ -173,13 +215,10 @@ impl SealedPublication<'_> {
         let Some(manager) = self.manager else {
             return Ok(ReplacedRows::default());
         };
-        let lock = || {
-            manager
-                .lock()
-                .map_err(|error| anyhow::anyhow!("upsert manager poisoned before a seal: {error}"))
-        };
         let columns = {
-            let manager = lock()?;
+            let manager = manager.lock().map_err(|error| {
+                anyhow::anyhow!("upsert manager poisoned before a seal: {error}")
+            })?;
             if !manager.remembers_replaced(self.segment) {
                 return Ok(ReplacedRows::default());
             }
@@ -194,19 +233,7 @@ impl SealedPublication<'_> {
                 for row in start..batch.num_rows().min(start + LOOKUP_CHUNK) {
                     hashes.push(hash_primary_key(&columns, &batch, row)?);
                 }
-                let manager = lock()?;
-                for &hash in &hashes {
-                    if let Some(StoredLocation::Mutable {
-                        replaced: Some(row),
-                        ..
-                    }) = manager.lookup_stored(hash)?
-                    {
-                        positions
-                            .entry(row.segment_id)
-                            .or_default()
-                            .insert(row.doc_id);
-                    }
-                }
+                collect_committed_rows(manager, &hashes, remembered_row, &mut positions)?;
             }
         }
         ReplacedRows::locate(self.catalog, self.table_name, positions, pool)

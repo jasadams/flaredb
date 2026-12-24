@@ -92,14 +92,10 @@ use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
 use iceberg::{Catalog, CatalogBuilder};
-use iceberg_catalog_rest::{
-    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
-};
+use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use rust_olap::file_load::{LoadRegistries, load_file, load_files};
-use rust_olap::iceberg_attach::{
-    attach_iceberg_catalog, file_io_props_from_object_store, parse_attach_iceberg_catalog,
-};
+use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 use rust_olap::iceberg_schema::{
     cast_batch_to_schema, normalize_arrow_schema_for_iceberg, normalize_scalar_types_for_iceberg,
 };
@@ -175,15 +171,12 @@ async fn flaredb_sink(stack: &IcebergRestStack) -> IcebergSink {
 
 /// The REST catalog a `FlareDB` sink writes through.
 async fn rest_catalog(stack: &IcebergRestStack) -> Arc<dyn Catalog> {
-    let mut props = file_io_props_from_object_store(&stack.object_store);
-    props.insert(REST_CATALOG_PROP_URI.to_owned(), stack.rest_uri.clone());
-    props.insert(REST_CATALOG_PROP_WAREHOUSE.to_owned(), stack.warehouse());
     Arc::new(
         RestCatalogBuilder::default()
             .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
                 customized_credential_load: None,
             }))
-            .load("flaredb", props)
+            .load("flaredb", stack.catalog_props())
             .await
             .expect("load the REST catalog"),
     )
@@ -1274,7 +1267,8 @@ impl UpsertWriter {
     }
 
     /// `.load` of `path`, a file or a folder of CSV files, into the live table.
-    async fn load(&self, path: &Path) -> usize {
+    /// Returns the rows stored and the rows left out for a repeated key.
+    async fn load(&self, path: &Path) -> (usize, usize) {
         let providers = rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
         rust_olap::ingestion::mutable_table_provider::register_table_provider(
             &providers,
@@ -1282,7 +1276,8 @@ impl UpsertWriter {
             Arc::clone(&self.provider),
         )
         .expect("register the live provider");
-        load_files(
+        let mut left_out = 0;
+        let stored = load_files(
             &self.catalog,
             &self.data_dir,
             path.to_str().expect("utf8 path"),
@@ -1295,10 +1290,11 @@ impl UpsertWriter {
                 memory_pool: Arc::clone(common::unbounded_pool()),
                 index_queue: rust_olap::indexer::IndexQueue::default(),
             },
-            |_| {},
+            |file| left_out += file.repeated_keys_left_out,
         )
         .await
-        .expect("load")
+        .expect("load");
+        (stored, left_out)
     }
 
     /// The table's rows as `FlareDB` answers them.
@@ -1547,7 +1543,7 @@ async fn loads_leave_one_row_per_key(
         writer
             .load(&csv("saved.csv", "1,one-load\n3,three-load\n"))
             .await,
-        2
+        (2, 0)
     );
     read(&[(1, "one-load"), (2, "two-newest"), (3, "three-load")]).await;
 
@@ -1599,7 +1595,11 @@ async fn loads_leave_one_row_per_key(
     )
     .expect("write a");
     std::fs::write(folder.join("b.csv"), "id,v\n8,eight-first\n8,eight-b\n").expect("write b");
-    assert_eq!(writer.load(&folder).await, 3, "the rows stored");
+    assert_eq!(
+        writer.load(&folder).await,
+        (3, 2),
+        "the rows stored, and those left out"
+    );
     let latest = [
         (1, "one-load2"),
         (2, "two-load"),

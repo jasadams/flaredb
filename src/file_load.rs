@@ -30,7 +30,7 @@ use crate::ingestion::flush::{
     IndexFailure, SealIndexConfig, SealInput, SealedSegment, row_key_hashes, seal_segment,
 };
 use crate::ingestion::mutable_table_provider::MutableTableProvider;
-use crate::ingestion::publish::ReplacedRows;
+use crate::ingestion::publish::{ReplacedRows, collect_committed_rows};
 use crate::ingestion::transform::TransformConfig;
 use crate::load_source::align_to_table;
 use crate::segment::read_source_batches_as;
@@ -400,9 +400,6 @@ fn keep_last_row_per_key(batches: &mut Vec<RecordBatch>, hashes: &mut Vec<u64>) 
     Ok(usize::try_from(earlier.len())?)
 }
 
-/// Keys looked up per hold of the key index lock, so admissions go on.
-const LOOKUP_CHUNK: usize = 1_000;
-
 /// The committed rows the loaded keys replace, as the load's commit deletes them.
 ///
 /// The caller holds the table's seal lock, if the table is streamed into: only a
@@ -414,22 +411,12 @@ fn committed_rows_replaced(
     hashes: &[u64],
 ) -> Result<ReplacedRows> {
     let mut positions: HashMap<String, RoaringBitmap> = HashMap::new();
-    for chunk in hashes.chunks(LOOKUP_CHUNK) {
-        let manager = manager
-            .lock()
-            .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
-        for &hash in chunk {
-            if let Some(row) = manager
-                .lookup_stored(hash)?
-                .and_then(StoredLocation::committed_row)
-            {
-                positions
-                    .entry(row.segment_id)
-                    .or_default()
-                    .insert(row.doc_id);
-            }
-        }
-    }
+    collect_committed_rows(
+        manager,
+        hashes,
+        StoredLocation::committed_row,
+        &mut positions,
+    )?;
     for segment_id in positions.keys() {
         crate::bitmap_registry::get_bitmap(
             &target.registries.bitmaps,
@@ -890,6 +877,22 @@ mod tests {
             .iter()
             .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn only_the_last_row_of_each_key_is_kept_across_batches() {
+        use datafusion::arrow::array::Int64Array;
+
+        let batch = |values: &[i64]| {
+            RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(values.to_vec())) as _)])
+                .unwrap()
+        };
+        // Batch 0 loses one row, batch 1 all of its rows, batch 2 none.
+        let mut batches = vec![batch(&[0, 1, 2]), batch(&[3, 4]), batch(&[5, 6, 7])];
+        let mut hashes = vec![10, 11, 12, 13, 14, 11, 13, 14];
+        assert_eq!(keep_last_row_per_key(&mut batches, &mut hashes).unwrap(), 3);
+        assert_eq!(batches, [batch(&[0, 2]), batch(&[5, 6, 7])]);
+        assert_eq!(hashes, [10, 12, 11, 13, 14]);
     }
 
     #[test]
