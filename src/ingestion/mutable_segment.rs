@@ -372,14 +372,10 @@ fn array_min_max(array: &dyn Array) -> Option<(ColumnStatValue, ColumnStatValue)
             ))
         }
         DataType::Float32 => {
-            // A predicate bound is parsed as an f64 but compared to the column
-            // in f32, so it can land up to half an f32 step away from the
-            // stored value. Widening the range by one step each way keeps
-            // pruning sound; it can only keep more segments.
             let arr = array.as_any().downcast_ref::<Float32Array>()?;
             Some((
-                ColumnStatValue::Double(f64::from(compute::min(arr)?.next_down())),
-                ColumnStatValue::Double(f64::from(compute::max(arr)?.next_up())),
+                ColumnStatValue::Float32(compute::min(arr)?),
+                ColumnStatValue::Float32(compute::max(arr)?),
             ))
         }
         DataType::Timestamp(unit, _) => {
@@ -5917,7 +5913,10 @@ mod scalar_type_tests {
             (
                 "f32",
                 cycle::<Float32Array, _>([Some(f32::MIN), Some(f32::MAX), None, Some(-0.5)], rows),
-                None,
+                Some((
+                    ColumnStatValue::Float32(f32::MIN),
+                    ColumnStatValue::Float32(f32::MAX),
+                )),
             ),
             (
                 "f64",
@@ -6005,19 +6004,9 @@ mod scalar_type_tests {
         let buffer = segment.buffer.read().unwrap();
         for (name, _, expected) in &columns {
             let stats = &buffer.stats[name];
-            match expected {
-                Some((min, max)) => {
-                    assert_eq!(&stats.min, min, "{name} min");
-                    assert_eq!(&stats.max, max, "{name} max");
-                }
-                None => {
-                    // Float32: the range covers the data and is widened by
-                    // one f32 step so a predicate bound parsed as f64 can
-                    // never be pruned wrongly.
-                    assert!(stats.min <= ColumnStatValue::Double(f64::from(f32::MIN)));
-                    assert!(stats.max >= ColumnStatValue::Double(f64::from(f32::MAX)));
-                }
-            }
+            let (min, max) = expected.as_ref().unwrap();
+            assert_eq!(&stats.min, min, "{name} min");
+            assert_eq!(&stats.max, max, "{name} max");
         }
     }
 

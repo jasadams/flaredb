@@ -317,6 +317,7 @@ struct ValueListInner {
     by_int: OnceLock<Option<Vec<(i64, u32)>>>,
     by_uint: OnceLock<Option<Vec<(u64, u32)>>>,
     by_double: OnceLock<Option<Vec<(f64, u32)>>>,
+    by_float: OnceLock<Option<Vec<(f32, u32)>>>,
 }
 
 impl ValueList {
@@ -358,6 +359,12 @@ impl ValueList {
             (ColumnStatValue::UInt64(min), ColumnStatValue::UInt64(max)) => self
                 .0
                 .by_uint
+                .get_or_init(|| self.sorted_numbers())
+                .as_ref()
+                .map_or_else(all, |sorted| self.between(sorted, min, max)),
+            (ColumnStatValue::Float32(min), ColumnStatValue::Float32(max)) => self
+                .0
+                .by_float
                 .get_or_init(|| self.sorted_numbers())
                 .as_ref()
                 .map_or_else(all, |sorted| self.between(sorted, min, max)),

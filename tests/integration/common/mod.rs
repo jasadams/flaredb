@@ -1156,7 +1156,7 @@ pub fn create_test_session_with_bitmaps_and_runtime(
 }
 
 /// Attach index caches to a live provider, as `recovery.rs` does.
-trait WithLiveIndexCaches {
+pub trait WithLiveIndexCaches {
     fn with_live_index_caches(
         self,
         inverted_cache: &Arc<rust_olap::index_cache::InvertedIndexCache>,

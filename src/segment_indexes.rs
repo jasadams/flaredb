@@ -41,6 +41,9 @@ pub enum ColumnStatValue {
     /// `UINT_64` columns: values above `i64::MAX` have no `Int64` form, and a
     /// signed read would turn `u64::MAX` into -1 and invert the [min, max].
     UInt64(u64),
+    /// `Float32` columns. A literal is compared in the column's own width: the
+    /// `f32` written as `0.1` is not the `f64` written as `0.1`.
+    Float32(f32),
     Double(f64),
     Bytes(Vec<u8>),
     /// Immutable managed dictionary backing; stats retain its owner.
@@ -57,6 +60,7 @@ impl PartialOrd for ColumnStatValue {
         match (self, other) {
             (Self::Int64(a), Self::Int64(b)) => a.partial_cmp(b),
             (Self::UInt64(a), Self::UInt64(b)) => a.partial_cmp(b),
+            (Self::Float32(a), Self::Float32(b)) => a.partial_cmp(b),
             (Self::Double(a), Self::Double(b)) => a.partial_cmp(b),
             (Self::Bytes(a), Self::Bytes(b)) => a.partial_cmp(b),
             (Self::SharedBytes(a), Self::SharedBytes(b)) => a.partial_cmp(b),
@@ -72,7 +76,7 @@ impl ColumnStatValue {
         match self {
             Self::Bytes(value) => Some(value),
             Self::SharedBytes(value) => Some(value),
-            Self::Int64(_) | Self::UInt64(_) | Self::Double(_) => None,
+            Self::Int64(_) | Self::UInt64(_) | Self::Float32(_) | Self::Double(_) => None,
         }
     }
 
@@ -81,6 +85,7 @@ impl ColumnStatValue {
             Self::Int64(_) => value.parse::<i64>().ok().map(Self::Int64),
             // A negative or non-numeric literal does not parse: no pruning.
             Self::UInt64(_) => value.parse::<u64>().ok().map(Self::UInt64),
+            Self::Float32(_) => value.parse::<f32>().ok().map(Self::Float32),
             Self::Double(_) => value.parse::<f64>().ok().map(Self::Double),
             Self::Bytes(_) | Self::SharedBytes(_) => Some(Self::Bytes(value.as_bytes().to_vec())),
         }
@@ -91,6 +96,7 @@ impl ColumnStatValue {
         match self {
             Self::Int64(_) => "Int64",
             Self::UInt64(_) => "UInt64",
+            Self::Float32(_) => "Float32",
             Self::Double(_) => "Double",
             Self::Bytes(_) | Self::SharedBytes(_) => "Bytes",
         }
@@ -670,6 +676,19 @@ impl SegmentIndexes {
                 _ => false,
             }
         });
+        // A column widened to `Float64` since its file was written is compared
+        // as `f64`, like its values.
+        for (name, column) in &mut stats {
+            if declared.field_with_name(name).is_ok_and(|field| {
+                *field.data_type() == datafusion::arrow::datatypes::DataType::Float64
+            }) {
+                for bound in [&mut column.min, &mut column.max] {
+                    if let ColumnStatValue::Float32(value) = *bound {
+                        *bound = ColumnStatValue::Double(f64::from(value));
+                    }
+                }
+            }
+        }
         (!stats.is_empty()).then_some(stats)
     }
 
@@ -869,8 +888,9 @@ fn decimal_bytes_as_u64(bytes: &[u8]) -> Option<u64> {
 /// Whether min/max statistics of a column stored as `file` compare correctly
 /// with a literal of the `declared` type: the same type, integers of any width
 /// (statistics are widened to Int64), a `UInt64` stored as a scale-0 decimal
-/// (statistics are read as `u64`), strings, floats, or timestamps (the file's unit is converted to
-/// milliseconds when the statistics are read).
+/// (statistics are read as `u64`), strings, a `Float32` file column declared
+/// `Float64`, or timestamps (the file's unit is converted to milliseconds when
+/// the statistics are read).
 fn stats_domain_matches(
     declared: &datafusion::arrow::datatypes::DataType,
     file: &datafusion::arrow::datatypes::DataType,
@@ -890,7 +910,7 @@ fn stats_domain_matches(
     (integer(declared) && integer(file))
         || (matches!(declared, UInt64) && matches!(file, Decimal128(_, 0)))
         || (string(declared) && string(file))
-        || (matches!(declared, Float32 | Float64) && matches!(file, Float32 | Float64))
+        || (matches!(declared, Float64) && matches!(file, Float32))
         || (matches!(declared, Timestamp(..)) && matches!(file, Timestamp(..)))
 }
 
@@ -979,8 +999,8 @@ fn extract_min_max(
             }),
         ),
         Statistics::Float(s) => (
-            s.min_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),
-            s.max_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),
+            s.min_opt().map(|v| ColumnStatValue::Float32(*v)),
+            s.max_opt().map(|v| ColumnStatValue::Float32(*v)),
         ),
         Statistics::Double(s) => (
             s.min_opt().map(|v| ColumnStatValue::Double(*v)),
