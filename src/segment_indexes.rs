@@ -29,6 +29,7 @@ use crate::index_catalog::{
 };
 use crate::inverted_index::InvertedIndex;
 use crate::range_bitmap::RangeBitmap;
+use crate::segment_index::Predicate;
 use crate::star_tree::builder::StarTreeIndex;
 
 // ─── Column statistics types ───────────────────────────────────────────
@@ -67,6 +68,14 @@ impl PartialOrd for ColumnStatValue {
 }
 
 impl ColumnStatValue {
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(value) => Some(value),
+            Self::SharedBytes(value) => Some(value),
+            Self::Int64(_) | Self::UInt64(_) | Self::Double(_) => None,
+        }
+    }
+
     pub fn parse_predicate(&self, value: &str) -> Option<Self> {
         match self {
             Self::Int64(_) => value.parse::<i64>().ok().map(Self::Int64),
@@ -135,76 +144,72 @@ pub(crate) fn stats_prove_no_match_with<'a>(
     request: &crate::segment_query::AggregationRequest,
     lookup: impl Fn(&str) -> Option<&'a ColumnStats>,
 ) -> bool {
-    // Equality predicates: value outside [min, max] → prune
-    for pred in &request.predicates {
-        let Some(col_stats) = lookup(&pred.column) else {
-            continue;
-        };
-        let Some(pred_val) = col_stats.min.parse_predicate(&pred.value) else {
-            tracing::warn!(
-                column = %pred.column,
-                value = %pred.value,
-                stat_type = col_stats.min.type_name(),
-                "stats pruning skipped: equality predicate value does not \
-                 parse as the column's stat type — stats/predicate mismatch"
-            );
-            continue;
-        };
-        if pred_val < col_stats.min || pred_val > col_stats.max {
-            return true;
+    crate::segment_index::predicates(request).any(|predicate| {
+        lookup(predicate.column()).is_some_and(|stats| stats_rule_out(stats, &predicate))
+    })
+}
+
+/// Whether a column's `[min, max]` proves that no value of it matches.
+pub(crate) fn stats_rule_out(stats: &ColumnStats, predicate: &Predicate<'_>) -> bool {
+    match predicate {
+        // Equality: value outside [min, max].
+        Predicate::Equals(pred) => {
+            let Some(pred_val) = stats.min.parse_predicate(&pred.value) else {
+                tracing::warn!(
+                    column = %pred.column,
+                    value = %pred.value,
+                    stat_type = stats.min.type_name(),
+                    "stats pruning skipped: equality predicate value does not \
+                     parse as the column's stat type — stats/predicate mismatch"
+                );
+                return false;
+            };
+            pred_val < stats.min || pred_val > stats.max
+        }
+        // IN: every value outside [min, max].
+        Predicate::In(pred) => pred.values.within(stats).is_empty(),
+        // Range: no overlap with [min, max].
+        Predicate::Range(rp) => {
+            range_bound_rules_out(stats, rp, rp.lower.as_deref(), Bound::Lower)
+                || range_bound_rules_out(stats, rp, rp.upper.as_deref(), Bound::Upper)
         }
     }
+}
 
-    // Range predicates: no overlap with [min, max] → prune
-    for rp in &request.range_predicates {
-        let Some(col_stats) = lookup(&rp.column) else {
-            continue;
-        };
-        // Query's lower bound > segment's max → no overlap
-        if let Some(ref lower) = rp.lower {
-            if let Some(lower_val) = col_stats.min.parse_predicate(lower) {
-                let prune = if rp.lower_inclusive {
-                    lower_val > col_stats.max
-                } else {
-                    lower_val >= col_stats.max
-                };
-                if prune {
-                    return true;
-                }
-            } else {
-                tracing::warn!(
-                    column = %rp.column,
-                    value = %lower,
-                    stat_type = col_stats.min.type_name(),
-                    "stats pruning skipped: range lower bound does not parse \
-                     as the column's stat type — stats/predicate mismatch"
-                );
-            }
-        }
-        // Query's upper bound < segment's min → no overlap
-        if let Some(ref upper) = rp.upper {
-            if let Some(upper_val) = col_stats.min.parse_predicate(upper) {
-                let prune = if rp.upper_inclusive {
-                    upper_val < col_stats.min
-                } else {
-                    upper_val <= col_stats.min
-                };
-                if prune {
-                    return true;
-                }
-            } else {
-                tracing::warn!(
-                    column = %rp.column,
-                    value = %upper,
-                    stat_type = col_stats.min.type_name(),
-                    "stats pruning skipped: range upper bound does not parse \
-                     as the column's stat type — stats/predicate mismatch"
-                );
-            }
-        }
+#[derive(Debug, Clone, Copy)]
+enum Bound {
+    Lower,
+    Upper,
+}
+
+fn range_bound_rules_out(
+    stats: &ColumnStats,
+    rp: &crate::segment_query::RangePredicate,
+    value: Option<&str>,
+    bound: Bound,
+) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let Some(parsed) = stats.min.parse_predicate(value) else {
+        tracing::warn!(
+            column = %rp.column,
+            value = %value,
+            stat_type = stats.min.type_name(),
+            ?bound,
+            "stats pruning skipped: range bound does not parse as the \
+             column's stat type — stats/predicate mismatch"
+        );
+        return false;
+    };
+    match bound {
+        // Query's lower bound > segment's max.
+        Bound::Lower if rp.lower_inclusive => parsed > stats.max,
+        Bound::Lower => parsed >= stats.max,
+        // Query's upper bound < segment's min.
+        Bound::Upper if rp.upper_inclusive => parsed < stats.min,
+        Bound::Upper => parsed <= stats.min,
     }
-
-    false
 }
 
 /// Returns `true` if the column statistics PROVE that every row in the

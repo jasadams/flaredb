@@ -83,6 +83,18 @@ There are two scan providers today, to be merged in
 Non-aggregate queries (and aggregates the optimizer does not rewrite) take these providers
 and DataFusion's normal planning, joins, sort and aggregation.
 
+Index pruning is in one place, `src/segment_index.rs`, and scans, filtered counts and
+aggregates all use it. Each index (statistics, bloom, inverted, range, and an in-memory
+segment's dictionaries) implements `SegmentIndex`: asked about one predicate, it answers that
+the segment holds no match, that exactly these rows match, or nothing. They are asked
+cheapest first. `=` and `IN` take the same path, for any list length: statistics look up the
+values inside the segment's `[min, max]` (the list is sorted once per query), bloom filters
+stop at the first value that may be present, the inverted index unions the values' rows, and
+the range index merges neighbouring integers into ranges. A scan's predicates are taken from
+each conjunct of the `WHERE` clause separately, so one that no index understands does not
+stop the others. A NULL in an `IN` list is ignored; `NOT IN` prunes nothing. A timestamp bound
+between two milliseconds is rounded away from the range for pruning, and refused for counts.
+
 ## 5. The star-tree optimizer and the aggregate path
 
 `StarTreeOptimizer` (`src/star_tree/optimizer.rs`) is a bottom-up logical rule. For an
@@ -99,8 +111,9 @@ DataFusion, as does a named subquery or CTE. The node keeps the replaced aggrega
 a star-tree config, tables get four
 narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
 bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. A filtered count reads
-no data only when every segment's indexes answer every predicate exactly (equality from the
-inverted index, or a bloom filter proving the value absent; ranges from the range index);
+no data only when every segment's indexes answer every predicate exactly (`=` and `IN` from the
+inverted or range index, or statistics or a bloom filter proving the values absent; ranges
+from the range index);
 otherwise the segments are scanned. A raw scan, by contrast, may use whichever indexes it has to
 skip rows, because it applies the whole `WHERE` clause afterwards. Foreign Iceberg tables
 resolve a star-tree config from the Iceberg registry instead (section 8).

@@ -22,6 +22,7 @@
 //! access for lock-free iteration is forbidden by `docs/CODING_STANDARDS.md`.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -237,18 +238,17 @@ impl DictColumn {
         Arc::new(Int32Array::from(builder))
     }
 
-    /// Return a [`RoaringBitmap`] of all row indices whose dict key equals
-    /// `target_id`. Iterates through frozen chunks and the active tail without
-    /// allocating an intermediate array — O(rows) time, O(1) extra memory
-    /// (beyond the bitmap itself).
-    pub(crate) fn matching_row_ids(&self, target_id: i32) -> roaring::RoaringBitmap {
+    /// The row indices whose dict key is one of `target_ids`. Iterates through
+    /// frozen chunks and the active tail without allocating an intermediate
+    /// array — O(rows) time, O(1) extra memory (beyond the bitmap itself).
+    pub(crate) fn matching_row_ids(&self, target_ids: &HashSet<i32>) -> roaring::RoaringBitmap {
         let mut bitmap = roaring::RoaringBitmap::new();
         let mut row_offset = 0u32;
 
         // Scan frozen chunks.
         for chunk in &self.frozen_keys {
             for i in 0..chunk.len() {
-                if !chunk.is_null(i) && chunk.value(i) == target_id {
+                if !chunk.is_null(i) && target_ids.contains(&chunk.value(i)) {
                     bitmap.insert(row_offset + u32::try_from(i).expect("row index within u32"));
                 }
             }
@@ -257,7 +257,7 @@ impl DictColumn {
 
         // Scan active (un-frozen) tail.
         for (i, &key) in self.active_keys.iter().enumerate() {
-            if key == target_id {
+            if key != NULL_ID && target_ids.contains(&key) {
                 bitmap.insert(row_offset + u32::try_from(i).expect("row index within u32"));
             }
         }

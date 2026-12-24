@@ -257,6 +257,12 @@ impl InvertedIndex {
         result
     }
 
+    /// Whether `column` is indexed.
+    #[must_use]
+    pub fn covers(&self, column: &str) -> bool {
+        self.columns.contains_key(column)
+    }
+
     /// The set of column names indexed.
     pub fn indexed_columns(&self) -> Vec<&str> {
         self.columns.keys().map(String::as_str).collect()

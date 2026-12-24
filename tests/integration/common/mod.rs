@@ -802,7 +802,8 @@ impl HarnessBuilder {
             let provider = Arc::new(
                 MutableTableProvider::new(full_schema, empty_immutable, list, pq_cache)
                     .unwrap()
-                    .with_bitmap_registry(Arc::clone(&bitmaps)),
+                    .with_bitmap_registry(Arc::clone(&bitmaps))
+                    .with_live_index_caches(&inverted_cache),
             );
             provider
                 .refresh_from_catalog(&catalog, &self.table_name)
@@ -1154,6 +1155,32 @@ pub fn create_test_session_with_bitmaps_and_runtime(
         // variant directly.
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     )
+}
+
+/// Attach index caches to a live provider, as `recovery.rs` does.
+trait WithLiveIndexCaches {
+    fn with_live_index_caches(
+        self,
+        inverted_cache: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+    ) -> Self;
+}
+
+impl WithLiveIndexCaches for rust_olap::ingestion::mutable_table_provider::MutableTableProvider {
+    fn with_live_index_caches(
+        self,
+        inverted_cache: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+    ) -> Self {
+        self.with_index_caches(
+            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+            Some(Arc::clone(inverted_cache)),
+            Some(Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+                64 * 1024 * 1024,
+            ))),
+            Some(Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+                256 * 1024 * 1024,
+            ))),
+        )
+    }
 }
 
 /// [`create_test_session_with_bitmaps`] over a caller-supplied footer cache.
@@ -1706,7 +1733,8 @@ pub async fn build_sealed_fixture(
         let provider = Arc::new(
             MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
                 .unwrap()
-                .with_bitmap_registry(Arc::clone(&bitmaps)),
+                .with_bitmap_registry(Arc::clone(&bitmaps))
+                .with_live_index_caches(&inverted_cache),
         );
         provider
             .refresh_from_catalog(&catalog, table)

@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,6 +9,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringBitmap;
 
+use crate::bloom_filter::BloomFilterSet;
 use crate::column_cache::DecodedColumnCache;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
@@ -14,8 +17,10 @@ use crate::index_cache::{
 use crate::index_filter::{
     AndFilter, IndexFilter, InvertedIndexFilter, RangeIndexFilter, ValidDocIdsFilter,
 };
-use crate::segment_indexes::SegmentIndexes;
-use crate::segment_query::{AggregationRequest, Segment};
+use crate::inverted_index::InvertedIndex;
+use crate::segment_index::{self, Predicate, Pruned, SegmentIndex, SegmentPruning};
+use crate::segment_indexes::{ColumnStats, SegmentIndexes, stats_rule_out};
+use crate::segment_query::{AggregationRequest, RangePredicate, Segment};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::StarTreeConfig;
 
@@ -707,9 +712,246 @@ pub fn needed_columns(request: &AggregationRequest) -> Vec<String> {
     cols
 }
 
-// ─── Coverage checking ──────────────────────────────────────────────────
+// ─── Index pruning ──────────────────────────────────────────────────────
 
-/// Check whether all aggregations in the request are covered by the config.
+/// The columns `request` asks particular values of (`=` or `IN`).
+fn value_columns(request: &AggregationRequest) -> impl Iterator<Item = &str> {
+    segment_index::predicates(request)
+        .filter(Predicate::names_values)
+        .map(|predicate| predicate.column())
+}
+
+/// The values of an `=` or `IN` predicate that the column's `[min, max]` does
+/// not exclude. `None` for a range.
+fn candidate_values<'a>(
+    predicate: &Predicate<'a>,
+    stats: Option<&HashMap<String, ColumnStats>>,
+) -> Option<Vec<&'a str>> {
+    let column_stats = stats.and_then(|stats| stats.get(predicate.column()));
+    match *predicate {
+        Predicate::Equals(equality) => Some(vec![equality.value.as_str()]),
+        Predicate::In(list) => Some(column_stats.map_or_else(
+            || list.values.iter().map(String::as_str).collect(),
+            |stats| list.values.within(stats),
+        )),
+        Predicate::Range(_) => None,
+    }
+}
+
+/// Min/max statistics. In memory, so asked first.
+struct StatisticsIndex<'a>(Option<&'a HashMap<String, ColumnStats>>);
+
+impl SegmentIndex for StatisticsIndex<'_> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        let rules_out = self
+            .0
+            .and_then(|stats| stats.get(predicate.column()))
+            .is_some_and(|stats| stats_rule_out(stats, predicate));
+        if rules_out {
+            Pruned::Skip
+        } else {
+            Pruned::NoOpinion
+        }
+    }
+}
+
+/// Parquet bloom filters: of the local data file, or those
+/// [`ParquetSegment::ensure_bloom`] loaded from object storage (FLA-128). They
+/// can only prove values absent.
+struct BloomIndex<'a> {
+    segment: &'a ParquetSegment,
+    read_local: bool,
+    local: OnceCell<Option<Arc<BloomFilterSet>>>,
+}
+
+impl<'a> BloomIndex<'a> {
+    const fn new(segment: &'a ParquetSegment) -> Self {
+        Self {
+            segment,
+            read_local: true,
+            local: OnceCell::new(),
+        }
+    }
+
+    /// Only the filters already loaded from object storage.
+    const fn remote(segment: &'a ParquetSegment) -> Self {
+        Self {
+            segment,
+            read_local: false,
+            local: OnceCell::new(),
+        }
+    }
+
+    fn local(&self) -> Option<&BloomFilterSet> {
+        if !self.read_local {
+            return None;
+        }
+        self.local
+            .get_or_init(|| self.segment.indexes.bloom().ok().flatten())
+            .as_deref()
+    }
+}
+
+impl SegmentIndex for BloomIndex<'_> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        let column = predicate.column();
+        let Some(values) = candidate_values(predicate, self.segment.known_column_stats()) else {
+            return Pruned::NoOpinion;
+        };
+        // `all` stops at the first value that may be present.
+        let absent = self.local().map_or_else(
+            || {
+                let Ok(columns) = self.segment.lazy_bloom.lock() else {
+                    return false;
+                };
+                columns
+                    .get(column)
+                    .and_then(|cell| cell.get())
+                    .is_some_and(|bloom| {
+                        values
+                            .iter()
+                            .all(|value| bloom.is_literal_absent(column, value))
+                    })
+            },
+            |bloom| {
+                values
+                    .iter()
+                    .all(|value| bloom.is_literal_absent(column, value))
+            },
+        );
+        if absent {
+            Pruned::Skip
+        } else {
+            Pruned::NoOpinion
+        }
+    }
+}
+
+/// The inverted index file, loaded when first asked about.
+struct InvertedSidecar<'a> {
+    segment: &'a ParquetSegment,
+    index: OnceCell<Option<Arc<InvertedIndex>>>,
+}
+
+impl<'a> InvertedSidecar<'a> {
+    const fn new(segment: &'a ParquetSegment) -> Self {
+        Self {
+            segment,
+            index: OnceCell::new(),
+        }
+    }
+}
+
+impl SegmentIndex for InvertedSidecar<'_> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        if !predicate.names_values() {
+            return Pruned::NoOpinion;
+        }
+        let Some(index) = self
+            .index
+            .get_or_init(|| self.segment.indexes.inverted().ok().flatten())
+        else {
+            return Pruned::NoOpinion;
+        };
+        let column = predicate.column();
+        if !index.covers(column) {
+            return Pruned::NoOpinion;
+        }
+        let Some(values) = candidate_values(predicate, self.segment.known_column_stats()) else {
+            return Pruned::NoOpinion;
+        };
+        let mut rows = RoaringBitmap::new();
+        for value in values {
+            if let Some(matching) = index.lookup(column, value) {
+                rows |= matching;
+            }
+        }
+        Pruned::rows(rows)
+    }
+}
+
+/// The bit-sliced range indexes, one file per column. Values are answered as
+/// ranges of one or of consecutive integers.
+struct RangeSidecar<'a> {
+    segment: &'a ParquetSegment,
+    answers_values: bool,
+}
+
+impl SegmentIndex for RangeSidecar<'_> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        if predicate.names_values() && !self.answers_values {
+            return Pruned::NoOpinion;
+        }
+        let column = predicate.column();
+        let bounds: Option<Vec<IndexBounds>> = match predicate {
+            Predicate::Range(range) => range_bounds(range).map(|bounds| vec![bounds]),
+            _ => candidate_values(predicate, self.segment.known_column_stats())
+                .and_then(|values| consecutive_runs(&values)),
+        };
+        let Some(bounds) = bounds else {
+            return Pruned::NoOpinion;
+        };
+        let Some(bitmap) = self.segment.indexes.range(column).ok().flatten() else {
+            return Pruned::NoOpinion;
+        };
+        let mut rows = RoaringBitmap::new();
+        for (lower, lower_inclusive, upper, upper_inclusive) in bounds {
+            let filter = RangeIndexFilter::new(
+                Arc::clone(&bitmap),
+                lower,
+                lower_inclusive,
+                upper,
+                upper_inclusive,
+            );
+            let Some(matching) = filter.bitmap() else {
+                return Pruned::NoOpinion;
+            };
+            rows |= matching;
+        }
+        Pruned::rows(rows)
+    }
+}
+
+/// `(lower, lower_inclusive, upper, upper_inclusive)` for the range index.
+type IndexBounds = (Option<i64>, bool, Option<i64>, bool);
+
+/// `None` when a bound is not an integer.
+fn range_bounds(predicate: &RangePredicate) -> Option<IndexBounds> {
+    let parse = |bound: &Option<String>| {
+        bound
+            .as_ref()
+            .map_or(Some(None), |value| value.parse::<i64>().ok().map(Some))
+    };
+    Some((
+        parse(&predicate.lower)?,
+        predicate.lower_inclusive,
+        parse(&predicate.upper)?,
+        predicate.upper_inclusive,
+    ))
+}
+
+/// The values as inclusive ranges, neighbouring integers merged. `None` when a
+/// value is not an integer.
+fn consecutive_runs(values: &[&str]) -> Option<Vec<IndexBounds>> {
+    let mut numbers = values
+        .iter()
+        .map(|value| value.parse::<i64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    numbers.sort_unstable();
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for number in numbers {
+        match runs.last_mut() {
+            Some((_, end)) if number <= end.saturating_add(1) => *end = number,
+            _ => runs.push((number, number)),
+        }
+    }
+    Some(
+        runs.into_iter()
+            .map(|(start, end)| (Some(start), true, Some(end), true))
+            .collect(),
+    )
+}
+
 // ─── Segment trait implementation ───────────────────────────────────────
 
 #[async_trait::async_trait]
@@ -899,25 +1141,9 @@ impl ParquetSegment {
 impl ParquetSegment {
     // ─── Private index helpers (called by the filter builders) ─────────────
 
-    /// Returns `true` if column statistics prove no rows can match the
-    /// request's predicates (equality and range). The first pruning
-    /// stage of `scan_filter()` and `count_filter()`.
-    ///
-    /// The comparison logic lives in
-    /// [`crate::segment_indexes::stats_prove_no_match`], shared with
-    /// [`crate::ingestion::mutable_segment::MutableSegment`] so both segment
-    /// types prune with identical semantics.
+    /// Whether the column statistics known so far prove that no row matches.
     fn stats_prove_no_match(&self, request: &AggregationRequest) -> bool {
-        // Prefer the construction-time stats (local segments read them from the
-        // local `data.parquet`). For S3-backed segments those are absent, so
-        // fall back to the footer-derived stats populated by
-        // `ensure_column_stats` (FLA-124). Both stages are pure in-memory min/max
-        // comparisons — no I/O happens here.
-        let stats = self
-            .indexes
-            .column_stats()
-            .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref));
-        stats.is_some_and(|stats| crate::segment_indexes::stats_prove_no_match(stats, request))
+        segment_index::prune(&[&self.statistics()], request).is_none()
     }
 
     /// Populate footer-derived column statistics for an S3-backed segment so the
@@ -961,32 +1187,32 @@ impl ParquetSegment {
         Ok(())
     }
 
-    /// Load only equality-predicate bloom columns from the committed remote file.
+    /// Load the bloom filters of the columns `request` names values for from the
+    /// committed remote file, unless the statistics already rule the segment out.
     /// Per-column initialization shares concurrent reads and records missing
     /// coverage without pretending other file columns have already been loaded.
-    pub(crate) async fn ensure_bloom(
-        &self,
-        predicates: &[crate::segment_query::EqualityPredicate],
-    ) -> Result<()> {
+    pub(crate) async fn ensure_bloom(&self, request: &AggregationRequest) -> Result<()> {
         let (url, Some(cfg)) = (
             self.parquet_location.as_str(),
             self.object_store_config.as_deref(),
         ) else {
             return Ok(());
         };
+        if self.stats_prove_no_match(request) {
+            return Ok(());
+        }
         let cells = {
             let mut columns = self
                 .lazy_bloom
                 .lock()
                 .map_err(|_| anyhow::anyhow!("remote bloom coverage lock poisoned"))?;
-            predicates
-                .iter()
-                .filter(|predicate| self.schema.field_with_name(&predicate.column).is_ok())
-                .map(|predicate| {
+            value_columns(request)
+                .filter(|column| self.schema.field_with_name(column).is_ok())
+                .map(|column| {
                     let cell = columns
-                        .entry(predicate.column.clone())
+                        .entry(column.to_owned())
                         .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()));
-                    (predicate.column.clone(), Arc::clone(cell))
+                    (column.to_owned(), Arc::clone(cell))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1010,56 +1236,6 @@ impl ParquetSegment {
             .await?;
         }
         Ok(())
-    }
-
-    fn remote_bloom_proves_absent(&self, predicates: &[(String, String)]) -> bool {
-        let Ok(columns) = self.lazy_bloom.lock() else {
-            return false;
-        };
-        predicates.iter().any(|(column, value)| {
-            columns
-                .get(column)
-                .and_then(|cell| cell.get())
-                .is_some_and(|bloom| bloom.is_literal_absent(column, value))
-        })
-    }
-
-    /// Returns `true` if bloom filters prove that at least one equality
-    /// predicate value is definitely absent from this segment. Called inside
-    /// the filter builders as the second pruning stage.
-    ///
-    /// Prefers the local bloom filters (resolved from the on-disk `data.parquet`
-    /// via `indexes.bloom()`); for S3-backed segments those are absent, so it
-    /// falls back to the object-storage-loaded bloom filters populated by
-    /// [`Self::ensure_bloom`] (FLA-128) — the same local-then-lazy-remote shape
-    /// as `stats_prove_no_match`.
-    fn bloom_proves_absent(&self, predicates: &[(String, String)]) -> bool {
-        if let Some(local) = self.indexes.bloom().ok().flatten() {
-            return local.should_prune(predicates);
-        }
-        self.remote_bloom_proves_absent(predicates)
-    }
-
-    /// Query the inverted index for matching row IDs given a set of
-    /// equality predicates. Returns `None` if the inverted index is
-    /// unavailable. The third stage of the filter builders.
-    fn inverted_match_internal(
-        &self,
-        predicates: &[crate::segment_query::EqualityPredicate],
-    ) -> Option<RoaringBitmap> {
-        let idx = self.indexes.inverted().ok()??;
-        let pred_refs: Vec<(&str, &str)> = predicates
-            .iter()
-            .map(|p| (p.column.as_str(), p.value.as_str()))
-            .collect();
-        idx.matching_rows(&pred_refs)
-    }
-
-    /// Query the range index for a specific column. Returns `None` if the
-    /// range index is unavailable for this column. Called inside
-    /// the filter builders for range predicate evaluation.
-    fn range_match_internal(&self, column: &str) -> Option<Arc<crate::range_bitmap::RangeBitmap>> {
-        self.indexes.range(column).ok().flatten()
     }
 
     fn can_use_star_tree(&self, request: &AggregationRequest) -> bool {
@@ -1208,110 +1384,75 @@ impl ParquetSegment {
     fn footer_proves_no_match(&self, request: &AggregationRequest) -> bool {
         // Footer-derived metadata belongs to the immutable remote object even
         // when a reader has no sidecar directory, or the object was replaced.
-        if self.stats_prove_no_match(request) {
-            return true;
-        }
-        let predicates: Vec<_> = request
-            .predicates
-            .iter()
-            .map(|predicate| (predicate.column.clone(), predicate.value.clone()))
-            .collect();
-        if self.remote_bloom_proves_absent(&predicates) {
-            return true;
-        }
-        false
+        segment_index::prune(&[&self.statistics(), &BloomIndex::remote(self)], request).is_none()
+    }
+
+    /// The column statistics known without reading anything: those read at
+    /// construction from a local `data.parquet`, else those
+    /// [`Self::ensure_column_stats`] derived from a remote footer (FLA-124).
+    fn known_column_stats(&self) -> Option<&HashMap<String, ColumnStats>> {
+        self.indexes
+            .column_stats()
+            .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref))
+    }
+
+    fn statistics(&self) -> StatisticsIndex<'_> {
+        StatisticsIndex(self.known_column_stats())
+    }
+
+    /// The bloom filters, when a column `request` names values for has one.
+    /// Loading them for any other request is waste (FLA-119).
+    fn bloom_for(&self, request: &AggregationRequest) -> Option<BloomIndex<'_>> {
+        self.indexes
+            .should_probe_bloom(value_columns(request))
+            .then(|| BloomIndex::new(self))
+    }
+
+    /// The inverted index, when a column `request` names values for has one.
+    fn inverted_for(&self, request: &AggregationRequest) -> Option<InvertedSidecar<'_>> {
+        self.indexes
+            .should_probe_inverted(value_columns(request))
+            .then(|| InvertedSidecar::new(self))
+    }
+
+    /// Whether the bloom filters are known to cover a column `request` names
+    /// values for. Having failed to rule those values out, they make a further
+    /// lookup unlikely to narrow anything (FLA-129). With the covered columns
+    /// unknown, nothing is skipped.
+    fn bloom_was_available(&self, request: &AggregationRequest) -> bool {
+        self.indexes.bloom_columns_are_known()
+            && self.indexes.should_probe_bloom(value_columns(request))
     }
 
     /// Rows a raw scan may skip to. It can answer only some predicates: the
     /// scan applies the whole WHERE clause to whatever this leaves.
     fn scan_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
-        // 1. Stats pruning first — handles ALL predicate types (equality,
-        //    range, exclusion). If stats prove no rows can match, return an
-        //    empty filter immediately.
         if self.footer_proves_no_match(request) {
             return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
         }
-
         if !self.index_generation_matches() {
             return None;
         }
 
-        // 2. Bloom pruning — handles equality predicates only. If bloom
-        //    filters prove no equality predicate value exists, return an
-        //    empty filter immediately. Gate the (multi-MB) bloom-filter load on
-        //    column membership: a predicate column with no bloom filter can
-        //    never be pruned by it, so loading the filter set is pure waste
-        //    (FLA-119, same gate as can_prune).
-        if self.bloom_rules_out(&request.predicates) {
-            return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+        let bloom = self.bloom_for(request);
+        let bloom_was_available = self.bloom_was_available(request);
+        let inverted = (!bloom_was_available)
+            .then(|| self.inverted_for(request))
+            .flatten();
+        let range = RangeSidecar {
+            segment: self,
+            answers_values: !bloom_was_available,
+        };
+        let mut indexes: Vec<&dyn SegmentIndex> = Vec::with_capacity(3);
+        indexes.extend(bloom.as_ref().map(|index| index as &dyn SegmentIndex));
+        indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
+        indexes.push(&range);
+
+        match segment_index::prune(&indexes, request) {
+            None => Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new()))),
+            // No index listed any row: nothing to narrow the scan with.
+            Some(pruning) => pruning.rows.map(|rows| self.compose_with_validity(rows)),
         }
-
-        // 3. Collect available index filters into a composable set.
-        let mut filters: Vec<Box<dyn IndexFilter>> = Vec::new();
-
-        // FLA-129: check if bloom was available for the predicate columns.
-        // We already ran the bloom check in step 2 — if bloom was available
-        // but couldn't prune, the inverted probe is unlikely to help (the
-        // value is likely present). If bloom was NOT available, the inverted
-        // probe may still be valuable.
-        // `bloom_columns_are_known()` guards against the conservative default
-        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
-        // returns `true` for any predicate — in that case we must not skip the
-        // inverted probe because we cannot confirm bloom is actually present.
-        let bloom_was_available = !request.predicates.is_empty()
-            && self.indexes.bloom_columns_are_known()
-            && self
-                .indexes
-                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
-
-        // 3a. Inverted index — for equality predicates. FLA-129 selectivity
-        //     gate: when stats (step 1) and bloom (step 2) both indicate the
-        //     value might be present (bloom IS available but couldn't prune),
-        //     the inverted index is unlikely to produce a meaningful bitmap —
-        //     skip the multi-MB load. If bloom is NOT available (column has no
-        //     bloom filter), the inverted probe may still be valuable.
-        if !bloom_was_available
-            && !request.predicates.is_empty()
-            && self
-                .indexes
-                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
-            && let Some(matching_bitmap) = self.inverted_match_internal(&request.predicates)
-        {
-            filters.push(Box::new(InvertedIndexFilter::new(matching_bitmap)));
-        }
-
-        // 3b. Range index — for each range predicate it can answer.
-        filters.extend(
-            request
-                .range_predicates
-                .iter()
-                .filter_map(|rp| self.range_filter(rp)),
-        );
-
-        // If no index filters were collected, signal no optimization.
-        if filters.is_empty() {
-            return None;
-        }
-
-        // 4. If this segment has a validity bitmap (upsert table), add it
-        //    to the AND composition.
-        Some(self.compose_with_validity(filters))
-    }
-
-    /// Whether the bloom filters prove that an equality predicate matches no
-    /// row, probing them only for columns that have one.
-    fn bloom_rules_out(&self, predicates: &[crate::segment_query::EqualityPredicate]) -> bool {
-        if !self
-            .indexes
-            .should_probe_bloom(predicates.iter().map(|p| p.column.as_str()))
-        {
-            return false;
-        }
-        let pairs: Vec<(String, String)> = predicates
-            .iter()
-            .map(|p| (p.column.clone(), p.value.clone()))
-            .collect();
-        self.bloom_proves_absent(&pairs)
     }
 
     /// The rows matching the whole WHERE clause, for a count that reads no
@@ -1321,72 +1462,41 @@ impl ParquetSegment {
         if self.footer_proves_no_match(request) {
             return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
         }
-        if !self.index_generation_matches()
-            || !request.in_predicates.is_empty()
-            || !request.exclusion_predicates.is_empty()
-        {
+        if !self.index_generation_matches() || !request.exclusion_predicates.is_empty() {
             return None;
         }
 
-        let mut filters: Vec<Box<dyn IndexFilter>> = Vec::new();
-        if !request.predicates.is_empty() {
-            let columns = || request.predicates.iter().map(|p| p.column.as_str());
-            if self.bloom_rules_out(&request.predicates) {
-                return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
-            }
-            if !self.indexes.should_probe_inverted(columns()) {
-                return None;
-            }
-            let matching = self.inverted_match_internal(&request.predicates)?;
-            filters.push(Box::new(InvertedIndexFilter::new(matching)));
+        let bloom = self.bloom_for(request);
+        let inverted = self.inverted_for(request);
+        let range = RangeSidecar {
+            segment: self,
+            answers_values: true,
+        };
+        let mut indexes: Vec<&dyn SegmentIndex> = Vec::with_capacity(3);
+        indexes.extend(bloom.as_ref().map(|index| index as &dyn SegmentIndex));
+        indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
+        indexes.push(&range);
+
+        match segment_index::prune(&indexes, request) {
+            None => Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new()))),
+            Some(SegmentPruning {
+                rows: Some(rows),
+                exact: true,
+            }) => Some(self.compose_with_validity(rows)),
+            Some(_) => None,
         }
-        for rp in &request.range_predicates {
-            filters.push(self.range_filter(rp)?);
-        }
-        if filters.is_empty() {
-            return None;
-        }
-        Some(self.compose_with_validity(filters))
     }
 
-    /// The range index's answer to one predicate, `None` without an index on
-    /// the column or with a bound that is not an integer.
-    fn range_filter(
-        &self,
-        predicate: &crate::segment_query::RangePredicate,
-    ) -> Option<Box<dyn IndexFilter>> {
-        let range_bitmap = self.range_match_internal(&predicate.column)?;
-        let lower = match &predicate.lower {
-            Some(value) => Some(value.parse::<i64>().ok()?),
-            None => None,
-        };
-        let upper = match &predicate.upper {
-            Some(value) => Some(value.parse::<i64>().ok()?),
-            None => None,
-        };
-        Some(Box::new(RangeIndexFilter::new(
-            range_bitmap,
-            lower,
-            predicate.lower_inclusive,
-            upper,
-            predicate.upper_inclusive,
-        )))
-    }
-
-    /// AND the filters, and on an upsert table the rows still valid.
-    fn compose_with_validity(
-        &self,
-        mut filters: Vec<Box<dyn IndexFilter>>,
-    ) -> Box<dyn IndexFilter> {
-        if let Some(ref valid_bitmap) = self.valid_doc_ids {
-            filters.push(Box::new(ValidDocIdsFilter::new((**valid_bitmap).clone())));
+    /// The rows, and on an upsert table only those still valid.
+    fn compose_with_validity(&self, rows: RoaringBitmap) -> Box<dyn IndexFilter> {
+        let matching: Box<dyn IndexFilter> = Box::new(InvertedIndexFilter::new(rows));
+        match self.valid_doc_ids {
+            Some(ref valid_bitmap) => Box::new(AndFilter::new(vec![
+                matching,
+                Box::new(ValidDocIdsFilter::new((**valid_bitmap).clone())),
+            ])),
+            None => matching,
         }
-        if filters.len() == 1
-            && let Some(only) = filters.pop()
-        {
-            return only;
-        }
-        Box::new(AndFilter::new(filters))
     }
 
     fn can_prune_snapshot(&self, request: &AggregationRequest) -> bool {
@@ -1428,63 +1538,21 @@ impl ParquetSegment {
         // gate can therefore never SUPPRESS legitimate pruning — at worst it
         // leaves a small optimization gap for the rarer elision case.
         let star_tree_servable = self.can_use_star_tree(request);
-
-        // 2. Bloom pruning — O(1) per predicate hash probe.
-        //    Gate the (potentially multi-MB) bloom-filter file load on whether
-        //    any predicate column is actually covered by a bloom filter. A
-        //    column with no bloom filter can never be pruned by it, so loading
-        //    the filter set for such a predicate is pure waste (FLA-119).
-        if !star_tree_servable
-            && !request.predicates.is_empty()
-            && self
-                .indexes
-                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
-        {
-            let eq_pairs: Vec<(String, String)> = request
-                .predicates
-                .iter()
-                .map(|p| (p.column.clone(), p.value.clone()))
-                .collect();
-            if self.bloom_proves_absent(&eq_pairs) {
-                return true;
-            }
+        if star_tree_servable {
+            return false;
         }
 
-        // FLA-129 selectivity gate: when stats and bloom both indicate the
-        // value might be present (bloom IS available but couldn't prune),
-        // the inverted probe is unlikely to add meaningful pruning. If bloom
-        // is NOT available, the inverted probe may still be valuable.
-        // `bloom_columns_are_known()` guards against the conservative default
-        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
-        // returns `true` for any predicate — in that case we must not skip the
-        // inverted probe because we cannot confirm bloom is actually present.
-        let bloom_was_available = !star_tree_servable
-            && !request.predicates.is_empty()
-            && self.indexes.bloom_columns_are_known()
-            && self
-                .indexes
-                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
-
-        // 3. Inverted index — FLA-129 selectivity gate: skip the probe when
-        //    bloom was available but couldn't prune (same logic as scan_filter).
-        //    If the bitmap is empty, no rows match the equality part. Since all
-        //    filters are composed via AND, the final result is zero regardless
-        //    of any range or exclusion predicates.
-        //    Does NOT intersect with the validity bitmap — intentionally
-        //    less precise than scan_filter() but avoids O(dead-rows) cost.
-        if !bloom_was_available
-            && !star_tree_servable
-            && !request.predicates.is_empty()
-            && self
-                .indexes
-                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
-            && let Some(bitmap) = self.inverted_match_internal(&request.predicates)
-            && bitmap.is_empty()
-        {
-            return true;
-        }
-
-        false
+        let bloom = self.bloom_for(request);
+        // FLA-129: the inverted index is asked only when bloom filters could
+        // not be. It is read for emptiness alone, without the validity bitmap,
+        // which costs less than `scan_filter` and prunes a little less.
+        let inverted = (!self.bloom_was_available(request))
+            .then(|| self.inverted_for(request))
+            .flatten();
+        let mut indexes: Vec<&dyn SegmentIndex> = Vec::with_capacity(2);
+        indexes.extend(bloom.as_ref().map(|index| index as &dyn SegmentIndex));
+        indexes.extend(inverted.as_ref().map(|index| index as &dyn SegmentIndex));
+        segment_index::prune(&indexes, request).is_none()
     }
 }
 

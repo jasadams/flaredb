@@ -638,29 +638,18 @@ fn assert_findings(
         today_absent.segments_opened
     );
 
-    // FINDING 2: plan-time pruning cannot see an IN list, so the same values as
-    // an IN cost it every segment...
+    // FINDING 2: plan-time pruning sees an IN list as it sees an equality
+    // (FLA-267), so it reads no bitset warm and opens fewer segments than
+    // on-read bloom, which has to fetch every file's filters to prune it.
     let today_in = get(warm, Lookup::InList, "today");
-    assert!(
-        today_in.segments_opened > 0,
-        "FLA-198: plan-time pruning cannot see an IN list, so it must open segments for \
-         values absent from every bloom filter; opened {}",
-        today_in.segments_opened
-    );
-    assert!(
-        today_in.bytes > today_absent.bytes,
-        "the unpruned IN list must cost more bytes than the pruned equality: {} vs {}",
-        today_in.bytes,
-        today_absent.bytes
-    );
-
-    // ...while on-read bloom DOES prune it, from the same in-file filters.
     let native_in = get(warm, Lookup::InList, "native");
     assert!(
-        native_in.bytes < today_in.bytes,
-        "FLA-198: on-read bloom must prune the IN list that plan-time pruning cannot, and so \
-         read fewer bytes: today {} vs native {}",
+        today_in.segments_opened < native_in.segments_opened && today_in.bytes < native_in.bytes,
+        "FLA-267: plan-time pruning must prune an IN list: opened {} segments for {} bytes, \
+         on-read bloom {} for {}",
+        today_in.segments_opened,
         today_in.bytes,
+        native_in.segments_opened,
         native_in.bytes
     );
 
@@ -685,12 +674,10 @@ fn assert_findings(
     // THE DECIDING COLD FINDING: on a first (cold) query, our plan-time bloom load
     // issues one bounded read per (row group, column) where DataFusion's opener
     // coalesces a file's bitsets into one, so pruning the SAME equality costs
-    // today's arm strictly more bloom requests. The comparison is per equality
-    // only: an `IN` list never reaches our bloom loader at all (finding 2), so its
-    // bloom count is zero by definition, not by being cheaper. Assertions are
-    // strict with a wide margin, so the documented ~2% cold jitter cannot flip
-    // them.
-    for lookup in [Lookup::Present, Lookup::Absent] {
+    // today's arm strictly more bloom requests, for an `IN` list as for an
+    // equality. Assertions are strict with a wide margin, so the documented ~2%
+    // cold jitter cannot flip them.
+    for lookup in Lookup::ALL {
         let ours = get(cold, lookup, "today");
         let theirs = get(cold, lookup, "native");
         assert!(
@@ -703,22 +690,6 @@ fn assert_findings(
             theirs.bloom_requests
         );
     }
-
-    // Finding 2 restated as a measurement: our bloom loader is never invoked for an
-    // `IN` list, so it issues no bloom requests and pays for a full scan instead,
-    // while the opener prunes the same list from the same in-file filters.
-    let today_in_cold = get(cold, Lookup::InList, "today");
-    let native_in_cold = get(cold, Lookup::InList, "native");
-    assert_eq!(
-        today_in_cold.bloom_requests, 0,
-        "FLA-198: plan-time pruning must not load bloom for an IN list, because \
-         collect_equality_predicates never extracts one; got {} bloom requests",
-        today_in_cold.bloom_requests
-    );
-    assert!(
-        native_in_cold.bloom_requests > 0,
-        "the opener must prune the same IN list from the embedded bitsets"
-    );
 
     // On every shape, a cold native query reads fewer total bytes than a cold
     // plan-time one. This is the claim the "replace" recommendation rests on.

@@ -13,10 +13,9 @@ use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::scalar::ScalarValue;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
 use roaring::RoaringBitmap;
 
@@ -259,27 +258,9 @@ impl TableProvider for SegmentTable {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
 
-        // Extract equality predicates (column = 'literal') from the filters
-        // for index-based segment pruning via scan_index_bitmap().
-        let equality_predicates = extract_equality_predicates(filters);
-
-        // Build a minimal AggregationRequest from the equality predicates so
-        // we can route all index checks through scan_index_bitmap(). Stats,
-        // bloom, and inverted index pruning all happen inside it.
-        let filter_request = crate::segment_query::AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![],
-            predicates: equality_predicates
-                .iter()
-                .map(|(c, v)| crate::segment_query::EqualityPredicate {
-                    column: c.clone(),
-                    value: v.clone(),
-                })
-                .collect(),
-            range_predicates: collect_range_predicates(filters),
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        };
+        // What the indexes can prune with: `=`, `IN` and ranges, taken from
+        // each conjunct that has a form they understand.
+        let filter_request = crate::star_tree::optimizer::pruning_request(filters);
 
         // FLA-198: both bloom strategies are session-scoped so a measurement can
         // compare them. Defaults are exactly today's values (on-read off,
@@ -457,7 +438,8 @@ impl TableProvider for SegmentTable {
             plan_us,
             store_groups = groups.len(),
             total_us = t_scan_total.elapsed().as_micros(),
-            predicates = equality_predicates.len(),
+            predicates = filter_request.predicates.len(),
+            in_lists = filter_request.in_predicates.len(),
             "TableProvider::scan pruning",
         );
 
@@ -766,88 +748,6 @@ fn checked_bitmap_access_plan(
     })
 }
 
-fn collect_range_predicates(filters: &[Expr]) -> Vec<crate::segment_query::RangePredicate> {
-    fn visit(expr: &Expr, out: &mut Vec<crate::segment_query::RangePredicate>) {
-        if let Expr::BinaryExpr(binary) = expr
-            && binary.op == Operator::And
-        {
-            visit(&binary.left, out);
-            visit(&binary.right, out);
-        } else if let Some(predicate) = crate::star_tree::optimizer::extract_range_predicate(expr) {
-            out.push(predicate);
-        }
-    }
-    let mut predicates = Vec::new();
-    for filter in filters {
-        visit(filter, &mut predicates);
-    }
-    predicates
-}
-
-/// Extract equality predicates (`column = 'literal'`) from `DataFusion` filter
-/// expressions. Only simple `col = scalar_string` patterns are recognized.
-///
-/// Returns a list of `(column_name, literal_value)` pairs.
-fn extract_equality_predicates(filters: &[Expr]) -> Vec<(String, String)> {
-    let mut predicates = Vec::new();
-    for filter in filters {
-        collect_equality_predicates(filter, &mut predicates);
-    }
-    predicates
-}
-
-/// Recursively walk an expression tree collecting `column = literal` pairs.
-///
-/// Handles AND conjunctions (both explicit `BinaryExpr { op: And }` and
-/// `DataFusion`'s `Expr::and()` flattening), so that compound predicates like
-/// `country = 'US' AND city = 'NYC'` produce two entries.
-fn collect_equality_predicates(expr: &Expr, out: &mut Vec<(String, String)>) {
-    match expr {
-        Expr::BinaryExpr(binary) if binary.op == Operator::And => {
-            collect_equality_predicates(&binary.left, out);
-            collect_equality_predicates(&binary.right, out);
-        }
-        Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
-            // column = literal
-            if let (Expr::Column(col), Expr::Literal(scalar, _)) =
-                (binary.left.as_ref(), binary.right.as_ref())
-                && let Some(s) = scalar_to_string(scalar)
-            {
-                out.push((col.name().to_owned(), s));
-            }
-            // literal = column (commutative)
-            if let (Expr::Literal(scalar, _), Expr::Column(col)) =
-                (binary.left.as_ref(), binary.right.as_ref())
-                && let Some(s) = scalar_to_string(scalar)
-            {
-                out.push((col.name().to_owned(), s));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Convert a `ScalarValue` to its string representation for inverted index
-/// lookup. Returns `None` for null values or unsupported types.
-fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
-    match scalar {
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::Utf8View(Some(s))
-        | ScalarValue::LargeUtf8(Some(s)) => Some(s.clone()),
-        ScalarValue::Int8(Some(v)) => Some(v.to_string()),
-        ScalarValue::Int16(Some(v)) => Some(v.to_string()),
-        ScalarValue::Int32(Some(v)) => Some(v.to_string()),
-        ScalarValue::Int64(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt8(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt16(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt32(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt64(Some(v)) => Some(v.to_string()),
-        ScalarValue::Float32(Some(v)) => Some(crate::inverted_index::float_key(*v)),
-        ScalarValue::Float64(Some(v)) => Some(crate::inverted_index::float_key(*v)),
-        _ => None,
-    }
-}
-
 /// Build a [`ParquetAccessPlan`] from a bitmap of global row positions
 /// (inverted-index matches, or upsert validity bits).
 ///
@@ -1125,15 +1025,15 @@ async fn acquire_scan_snapshot(
     if !index_pushdown
         || !location.starts_with("s3://")
         || (request.predicates.is_empty()
-            && request.range_predicates.is_empty()
-            && request.exclusion_predicates.is_empty())
+            && request.in_predicates.is_empty()
+            && request.range_predicates.is_empty())
     {
         return Ok(Some((indexes, validity, bitmap, location)));
     }
     // Footer pruning can await IO before the sidecar row positions are captured.
     indexes.ensure_column_stats().await?;
     if plan_time_bloom {
-        indexes.ensure_bloom(&request.predicates).await?;
+        indexes.ensure_bloom(&request).await?;
     }
     tokio::task::spawn_blocking(move || {
         let bitmap = indexes.scan_index_bitmap(&request);

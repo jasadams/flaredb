@@ -43,6 +43,7 @@ pub mod range_bitmap;
 pub mod scan_bloom_policy;
 pub mod schema_provider;
 pub mod segment;
+pub(crate) mod segment_index;
 pub mod segment_indexes;
 pub mod segment_query;
 pub mod session;

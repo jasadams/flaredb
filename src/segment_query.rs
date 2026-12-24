@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::index_filter::IndexFilter;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
@@ -18,6 +18,7 @@ use datafusion::prelude::*;
 use tokio_util::sync::CancellationToken;
 
 use crate::hll::HyperLogLog;
+use crate::segment_indexes::{ColumnStatValue, ColumnStats};
 use crate::star_tree::config::AggregationFunction;
 use crate::star_tree::fold::fold;
 use crate::udaf::distinctcounthll_udaf;
@@ -299,7 +300,124 @@ pub(crate) fn typed_literal(value: &str, data_type: &DataType) -> Result<Expr> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InPredicate {
     pub column: String,
-    pub values: Vec<String>,
+    pub values: ValueList,
+}
+
+/// The values of an `IN` list.
+///
+/// A clone shares the list and the sorted forms built from it, so a long list
+/// is sorted once per query however many segments are pruned with it.
+#[derive(Debug, Clone, Default)]
+pub struct ValueList(Arc<ValueListInner>);
+
+#[derive(Debug, Default)]
+struct ValueListInner {
+    values: Vec<String>,
+    by_text: OnceLock<Vec<u32>>,
+    by_int: OnceLock<Option<Vec<(i64, u32)>>>,
+    by_uint: OnceLock<Option<Vec<(u64, u32)>>>,
+    by_double: OnceLock<Option<Vec<(f64, u32)>>>,
+}
+
+impl ValueList {
+    fn sorted_numbers<T: std::str::FromStr + PartialOrd + Copy>(&self) -> Option<Vec<(T, u32)>> {
+        let mut sorted = Vec::with_capacity(self.0.values.len());
+        for (position, value) in (0_u32..).zip(&self.0.values) {
+            let number = value.parse::<T>().ok()?;
+            // A value that does not order against itself (NaN) has no place
+            // in a sorted list.
+            number.partial_cmp(&number)?;
+            sorted.push((number, position));
+        }
+        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        Some(sorted)
+    }
+
+    fn between<T: PartialOrd>(&self, sorted: &[(T, u32)], min: &T, max: &T) -> Vec<&str> {
+        let start = sorted.partition_point(|(value, _)| value < min);
+        sorted[start..]
+            .iter()
+            .take_while(|(value, _)| value <= max)
+            .filter_map(|(_, position)| self.0.values.get(*position as usize))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The values that lie within a column's `[min, max]`. All of them when a
+    /// value cannot be compared with the statistics, which then prove nothing.
+    #[must_use]
+    pub fn within(&self, stats: &ColumnStats) -> Vec<&str> {
+        let all = || self.0.values.iter().map(String::as_str).collect();
+        match (&stats.min, &stats.max) {
+            (ColumnStatValue::Int64(min), ColumnStatValue::Int64(max)) => self
+                .0
+                .by_int
+                .get_or_init(|| self.sorted_numbers())
+                .as_ref()
+                .map_or_else(all, |sorted| self.between(sorted, min, max)),
+            (ColumnStatValue::UInt64(min), ColumnStatValue::UInt64(max)) => self
+                .0
+                .by_uint
+                .get_or_init(|| self.sorted_numbers())
+                .as_ref()
+                .map_or_else(all, |sorted| self.between(sorted, min, max)),
+            (ColumnStatValue::Double(min), ColumnStatValue::Double(max)) => self
+                .0
+                .by_double
+                .get_or_init(|| self.sorted_numbers())
+                .as_ref()
+                .map_or_else(all, |sorted| self.between(sorted, min, max)),
+            (min, max) => {
+                let (Some(min), Some(max)) = (min.as_bytes(), max.as_bytes()) else {
+                    return all();
+                };
+                let values = &self.0.values;
+                let sorted = self.0.by_text.get_or_init(|| {
+                    let mut order: Vec<u32> = (0_u32..).take(values.len()).collect();
+                    order.sort_by_key(|&position| values[position as usize].as_str());
+                    order
+                });
+                let text = |position: u32| values[position as usize].as_str();
+                let start = sorted.partition_point(|&position| text(position).as_bytes() < min);
+                sorted[start..]
+                    .iter()
+                    .map(|&position| text(position))
+                    .take_while(|value| value.as_bytes() <= max)
+                    .collect()
+            }
+        }
+    }
+}
+
+impl From<Vec<String>> for ValueList {
+    fn from(values: Vec<String>) -> Self {
+        Self(Arc::new(ValueListInner {
+            values,
+            ..ValueListInner::default()
+        }))
+    }
+}
+
+impl std::ops::Deref for ValueList {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.0.values
+    }
+}
+
+impl PartialEq for ValueList {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.values == other.0.values
+    }
+}
+
+impl Eq for ValueList {}
+
+impl std::hash::Hash for ValueList {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.values.hash(state);
+    }
 }
 
 /// An exclusion predicate: `column != value` or `column NOT IN (v1, v2, ...)`.

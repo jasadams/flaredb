@@ -83,6 +83,7 @@ impl PrimitiveBuilder {
     }
 }
 
+use crate::segment_index::{self, Predicate, Pruned, SegmentIndex, SegmentPruning};
 use crate::segment_indexes::{ColumnStatValue, ColumnStats};
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
@@ -478,6 +479,36 @@ fn merge_column_stats(
                 null_count: None,
             },
         );
+    }
+}
+
+/// The dictionary columns' forward indexes, which list the rows holding a
+/// value. One pass over the column answers a whole `IN` list.
+struct DictionaryIndex<'a>(&'a SegmentBuffer);
+
+impl SegmentIndex for DictionaryIndex<'_> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        let values: &[String] = match predicate {
+            Predicate::Equals(equality) => std::slice::from_ref(&equality.value),
+            Predicate::In(list) => &list.values,
+            Predicate::Range(_) => return Pruned::NoOpinion,
+        };
+        let buffer = self.0;
+        let Ok(column) = buffer.output_schema.index_of(predicate.column()) else {
+            return Pruned::NoOpinion;
+        };
+        let ColSource::Dict(dictionary) = buffer.sources[column] else {
+            return Pruned::NoOpinion;
+        };
+        let dictionary = &buffer.dicts[dictionary];
+        let ids: HashSet<i32> = values
+            .iter()
+            .filter_map(|value| dictionary.lookup_id(value))
+            .collect();
+        if ids.is_empty() {
+            return Pruned::Skip;
+        }
+        Pruned::rows(dictionary.matching_row_ids(&ids))
     }
 }
 
@@ -2243,60 +2274,28 @@ impl Segment for MutableSegment {
             }
         }
 
-        // 2. Dictionary bitmap filtering — only for pure equality
-        //    predicates; ranges and exclusions fall through to the scan.
-        if request.predicates.is_empty() {
-            return None;
-        }
-        if !request.range_predicates.is_empty()
-            || !request.in_predicates.is_empty()
-            || !request.exclusion_predicates.is_empty()
-        {
+        // 2. A count can be read off the dictionary columns' forward indexes
+        //    when they answer every predicate.
+        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
             return None;
         }
 
-        let buffer = match self.buffer.read() {
-            Ok(guard) => guard,
+        let pruning = match self.buffer.read() {
+            Ok(buffer) => segment_index::prune(&[&DictionaryIndex(&buffer)], request),
             Err(e) => {
                 tracing::error!("buffer lock poisoned in MutableSegment::build_filter: {e}");
                 return None;
             }
         };
 
-        // Build a bitmap of rows matching ALL equality predicates by scanning
-        // dict-encoded forward indexes. Each predicate's matching rows are
-        // intersected to produce the final bitmap.
-        let mut result_bitmap: Option<RoaringBitmap> = None;
-
-        for pred in &request.predicates {
-            // Find the column index in the internal schema.
-            let col_idx = buffer.output_schema.index_of(&pred.column).ok()?;
-
-            // Only dict-encoded (string) columns can be filtered via dict IDs.
-            let dict_idx = match buffer.sources[col_idx] {
-                ColSource::Dict(d) => d,
-                ColSource::Primitive(_) => return None,
-            };
-
-            // Look up the predicate value's dict ID.
-            let dict_id = buffer.dicts[dict_idx].lookup_id(&pred.value).unwrap_or(-1);
-
-            let pred_bitmap = if dict_id < 0 {
-                // Value not in dictionary — zero rows match this predicate.
-                RoaringBitmap::new()
-            } else {
-                // Scan the forward index for rows with this dict ID.
-                buffer.dicts[dict_idx].matching_row_ids(dict_id)
-            };
-
-            // Intersect with running result.
-            result_bitmap = Some(match result_bitmap {
-                None => pred_bitmap,
-                Some(existing) => existing & pred_bitmap,
-            });
-        }
-
-        let match_bitmap = result_bitmap?;
+        let match_bitmap = match pruning {
+            None => return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new()))),
+            Some(SegmentPruning {
+                rows: Some(rows),
+                exact: true,
+            }) => rows,
+            Some(_) => return None,
+        };
         let inverted_filter: Box<dyn crate::index_filter::IndexFilter> =
             Box::new(InvertedIndexFilter::new(match_bitmap));
 
@@ -2334,53 +2333,10 @@ impl Segment for MutableSegment {
             return true;
         }
 
-        // 3. Dictionary bitmap filtering — only for pure equality
-        //    predicates; ranges and exclusions fall through (can't prune).
-        if request.predicates.is_empty()
-            || !request.range_predicates.is_empty()
-            || !request.in_predicates.is_empty()
-            || !request.exclusion_predicates.is_empty()
-        {
-            return false;
-        }
-
-        // Check each equality predicate against the dictionary. If ANY
-        // predicate value is absent from the dictionary, zero rows match.
-        // If all values are present, intersect matching row bitmaps.
-        // Does NOT intersect with the validity bitmap — intentionally
-        // less precise but avoids O(dead-rows) cost.
-        let mut result_bitmap: Option<RoaringBitmap> = None;
-
-        for pred in &request.predicates {
-            let Some(col_idx) = buffer.output_schema.index_of(&pred.column).ok() else {
-                return false;
-            };
-
-            let dict_idx = match buffer.sources[col_idx] {
-                ColSource::Dict(d) => d,
-                ColSource::Primitive(_) => return false,
-            };
-
-            let dict_id = buffer.dicts[dict_idx].lookup_id(&pred.value).unwrap_or(-1);
-
-            let pred_bitmap = if dict_id < 0 {
-                // Value not in dictionary. Because predicates are
-                // AND-conjuncted, one absent value makes the entire
-                // conjunction empty — no row can satisfy all predicates.
-                // We can prune immediately without checking the
-                // remaining predicates.
-                return true;
-            } else {
-                buffer.dicts[dict_idx].matching_row_ids(dict_id)
-            };
-
-            result_bitmap = Some(match result_bitmap {
-                None => pred_bitmap,
-                Some(existing) => existing & pred_bitmap,
-            });
-        }
-
-        result_bitmap.is_some_and(|bm| bm.is_empty())
+        // 3. Dictionary columns: prune when no row holds the values asked for.
+        //    Does NOT intersect with the validity bitmap — intentionally
+        //    less precise but avoids O(dead-rows) cost.
+        segment_index::prune(&[&DictionaryIndex(&buffer)], request).is_none()
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {

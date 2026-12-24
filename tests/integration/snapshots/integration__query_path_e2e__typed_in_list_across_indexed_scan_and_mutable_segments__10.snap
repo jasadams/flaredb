@@ -1,14 +1,8 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT COUNT(*) FROM t WHERE label IN ('a', 'b')"
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
-    CoalescePartitionsExec
-      AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
-        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-          UnionExec
-            DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, file_type=parquet, predicate=(label@2 = a OR label@2 = b) AND (label@2 = a OR label@2 = b), pruning_predicate=(label_null_count@2 != row_count@3 AND label_min@0 <= a AND a <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= b AND b <= label_max@1) AND (label_null_count@2 != row_count@3 AND label_min@0 <= a AND a <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= b AND b <= label_max@1), required_guarantees=[label in (a, b)]
-            FilterExec: label@0 = a OR label@0 = b, projection=[]
-              DataSourceExec: partitions=1, partition_sizes=[1]
+  CooperativeExec
+    SegmentQueryExec: segments=3, group_by=[], aggregates=1
