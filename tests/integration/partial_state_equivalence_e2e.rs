@@ -518,6 +518,26 @@ async fn average_uses_the_index_and_other_aggregate_forms_still_answer() {
         ] {
             assert_same(&table, sql).await;
         }
+        // One sort key is what DataFusion's top-K aggregation takes over. Which
+        // group wins a tie is not defined; the values are.
+        for sql in [
+            "SELECT name, MAX(c_i32) AS m FROM t GROUP BY name ORDER BY m DESC LIMIT 2",
+            "SELECT d, MIN(c_u64) AS m FROM t GROUP BY d ORDER BY m ASC LIMIT 3",
+        ] {
+            let values = |answer: Answer| -> Vec<String> {
+                let mut values: Vec<String> = answer
+                    .1
+                    .iter()
+                    .map(|row| row.rsplit('|').next().unwrap().to_owned())
+                    .collect();
+                values.sort();
+                values
+            };
+            let (expected, _) = answer(&table.oracle, sql).await;
+            let (actual, _) = answer(&table.harness.ctx, sql).await;
+            assert_eq!(actual.0, expected.0, "{sql}");
+            assert_eq!(values(actual), values(expected), "{sql}");
+        }
         // Which values an unordered limit keeps is not defined; that there are
         // that many, all of them real, is.
         let (all, _) = answer(&table.oracle, "SELECT DISTINCT d FROM t").await;
