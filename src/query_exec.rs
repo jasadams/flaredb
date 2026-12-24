@@ -498,10 +498,16 @@ impl SegmentQueryExec {
         // of O(dead-rows) on upsert tables.
         let segments = Self::prune_segments(&table_name, segments, &request).await?;
 
-        let admitted_scans =
+        // A count the indexes answer reads nothing, so no scan is planned for
+        // it: planning one per segment costs far more with a long `IN` list.
+        let filtered_count_snapshot = Self::snapshot_filtered_count(&segments, &request).await?;
+        let admitted_scans = if filtered_count_snapshot.is_some() {
+            Vec::new()
+        } else {
             Self::admit_scan_providers(&segments, &request, object_store_config, execution)
                 .await
-                .map_err(|error| DataFusionError::External(error.into()))?;
+                .map_err(|error| DataFusionError::External(error.into()))?
+        };
         let metadata_count_snapshot = Self::snapshot_row_count(&segments, &admitted_scans);
 
         // Collect scan paths from segments that need full parquet scanning.
@@ -531,7 +537,6 @@ impl SegmentQueryExec {
             ))
         };
 
-        let filtered_count_snapshot = Self::snapshot_filtered_count(&segments, &request).await?;
         Ok(Self {
             table_name,
             segments,

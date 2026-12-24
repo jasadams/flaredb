@@ -8,7 +8,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryReservation;
 use parquet::file::metadata::ParquetMetaData;
-use roaring::RoaringBitmap;
+use roaring::{MultiOps as _, RoaringBitmap};
 
 use crate::bloom_filter::BloomFilterSet;
 use crate::column_cache::DecodedColumnCache;
@@ -837,13 +837,14 @@ impl SegmentIndex for InvertedSidecar<'_> {
         let Some(values) = candidate_values(predicate, self.segment.known_column_stats()) else {
             return Pruned::NoOpinion;
         };
-        let mut rows = RoaringBitmap::new();
-        for value in values {
-            if let Some(matching) = index.lookup(column, value) {
-                rows |= matching;
-            }
-        }
-        Pruned::rows(rows)
+        // Unioned all at once: adding one value's rows at a time costs the
+        // square of the list's length.
+        Pruned::rows(
+            values
+                .into_iter()
+                .filter_map(|value| index.lookup(column, value))
+                .union(),
+        )
     }
 }
 

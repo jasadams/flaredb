@@ -202,17 +202,26 @@ async fn a_count_over_an_in_list_is_read_off_the_indexes() {
             .range_index_columns(vec!["id".to_owned()])
             .build()
             .await;
-        for (condition, expected) in [
-            ("city IN ('c', 'd')", "2"),
+        // Rows in memory do not answer counts, so once they can match, the
+        // count is scanned.
+        for (condition, expected, read_off_indexes) in [
+            ("city IN ('c', 'd')", "2", true),
             (
                 "city IN ('c', 'd', 'q', 'yy')",
                 if streaming { "3" } else { "2" },
+                !streaming,
             ),
-            ("city IN ('a', 'c', 'e') AND id > 1", "2"),
+            ("city IN ('a', 'c', 'e') AND id > 1", "2", true),
         ] {
             let sql = format!("SELECT COUNT(*) FROM t WHERE {condition}");
-            let (files, counted) = run(&h, &sql).await;
-            assert_eq!((files, counted), (0, vec![expected.to_owned()]), "{sql}");
+            let plan = h.plan_unrecorded(&sql).await;
+            let path = rust_olap::query_path::extract_query_path(&plan).path;
+            assert_eq!(
+                path == rust_olap::query_path::QueryPath::InvertedCount,
+                read_off_indexes,
+                "{sql} streaming={streaming}: {path:?}"
+            );
+            assert_eq!(run(&h, &sql).await.1, [expected], "{sql}");
         }
     }
 }
