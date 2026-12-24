@@ -737,8 +737,8 @@ async fn fla193_remote_point_uses_bloom_candidates_and_shared_range_reader() {
         ),
         vec![h.cold[1].id.clone()]
     );
-    // Remote Bloom columns are cached in per-segment OnceCells, not the local
-    // Bloom LRU's disk-load counter. Actual remote pruning is proved by the
+    // Remote Bloom columns are kept in the Bloom LRU, but reading one is not a
+    // local disk load, so it is not counted as one. Actual remote pruning is proved by the
     // fixture's Bloom/statistics witnesses, typed candidate, and ranged IO below.
     assert_eq!(
         planned_bloom_loads, 0,

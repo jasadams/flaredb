@@ -268,6 +268,21 @@ async fn flight_query_over_the_timeout_returns_deadline_exceeded_within_the_marg
     );
 }
 
+/// What the pool holds with no query running, once `sql` has been planned: the
+/// table's segment handles keep the footers planning loaded, and are counted.
+async fn idle_reservation(fixture: &SlowFixture, sql: &str) -> usize {
+    let plan = fixture
+        .ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    drop(plan);
+    fixture.pool.reserved()
+}
+
 /// Wait, bounded, for `condition`, yielding to the query's own tasks.
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -284,8 +299,7 @@ async fn dropping_a_flight_stream_stops_the_query_and_frees_its_memory() {
     let fixture = slow_fixture().await;
     let addr = start_flight_server(fixture.ctx.clone(), Duration::from_secs(60)).await;
     let mut client = flight_client(addr).await;
-    let baseline = fixture.pool.reserved();
-    assert_eq!(baseline, 0, "the fixture session starts with an empty pool");
+    let baseline = idle_reservation(&fixture, ALLOCATING_SLOW_SQL).await;
 
     let info = client
         .execute(ALLOCATING_SLOW_SQL.to_owned(), None)
@@ -350,7 +364,7 @@ async fn dropping_the_http_connection_stops_the_query_and_frees_its_memory() {
             .expect("http test server");
     });
 
-    let baseline = fixture.pool.reserved();
+    let baseline = idle_reservation(&fixture, ALLOCATING_SLOW_SQL).await;
     let body = serde_json::json!({ "sql": ALLOCATING_SLOW_SQL }).to_string();
     let request = format!(
         "POST /query/sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

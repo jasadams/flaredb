@@ -149,6 +149,10 @@ pub fn build_server_session(parts: ServerSessionParts) -> anyhow::Result<Session
         object_store,
     } = parts;
     let shared_columns = Arc::clone(&column_cache);
+    let schema = match &runtime_env {
+        Some(runtime) => schema.with_memory_pool(&runtime.memory_pool),
+        None => schema,
+    };
     let iceberg_source = Arc::new(IcebergSegmentSource::new(
         Arc::clone(&iceberg_registry),
         Arc::clone(&index_cache),

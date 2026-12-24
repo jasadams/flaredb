@@ -736,6 +736,10 @@ fn live_provider(
         Some(cache) => provider.with_column_cache(Arc::clone(cache)),
         None => provider,
     };
+    let provider = match &repl_state.ingestion_memory_pool {
+        Some(pool) => provider.with_memory_pool(pool),
+        None => provider,
+    };
     let provider = Arc::new(provider);
     provider
         .refresh_from_catalog(catalog, table_name)

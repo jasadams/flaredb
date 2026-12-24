@@ -16,6 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Context as _;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::MemoryReservation;
 use roaring::RoaringBitmap;
 
 use crate::bitmap_registry::TableValidity;
@@ -83,6 +84,9 @@ impl std::fmt::Debug for MutableSegmentView {
             .finish_non_exhaustive()
     }
 }
+
+/// The memory pool consumer kept segment handles are counted under.
+pub const SEGMENT_HANDLE_CONSUMER: &str = "segment-handles";
 
 /// The table and settings a segment handle was built for. A handle is kept
 /// from one capture to the next only while these are unchanged.
@@ -308,6 +312,8 @@ pub struct SnapshotCatalog<'a> {
     pub range_cache: Option<&'a Arc<crate::index_cache::RangeIndexCache>>,
     pub metadata_cache: &'a Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     pub column_cache: Option<&'a Arc<crate::column_cache::DecodedColumnCache>>,
+    /// The consumer the segment handles count what they hold against.
+    pub handle_account: Option<&'a Arc<MemoryReservation>>,
     pub object_store: Option<&'a Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
@@ -365,6 +371,7 @@ pub struct CatalogCapture {
     range_cache: Option<Arc<crate::index_cache::RangeIndexCache>>,
     metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     column_cache: Option<Arc<crate::column_cache::DecodedColumnCache>>,
+    handle_account: Option<Arc<MemoryReservation>>,
     object_store: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
@@ -466,7 +473,7 @@ impl CatalogCapture {
             .star_tree
             .as_ref()
             .map(crate::star_tree::config::StarTreeConfig::config_hash);
-        handle
+        let handle = handle
             .with_index_columns(
                 reader.inverted_columns.clone(),
                 Some(Arc::clone(&reader.bloom_columns)),
@@ -476,7 +483,12 @@ impl CatalogCapture {
                 &self.table_name,
                 segment.indexes.clone(),
                 star_tree_hash.as_deref(),
-            )
+            );
+        match &self.handle_account {
+            // After the index record is attached, which the count includes.
+            Some(account) => handle.with_memory_account(account),
+            None => handle,
+        }
     }
 }
 
@@ -526,6 +538,7 @@ impl TableSnapshot {
             range_cache: input.range_cache.map(Arc::clone),
             metadata_cache: Arc::clone(input.metadata_cache),
             column_cache: input.column_cache.map(Arc::clone),
+            handle_account: input.handle_account.map(Arc::clone),
             object_store: input.object_store.map(Arc::clone),
         };
         drop(catalog);
@@ -596,6 +609,7 @@ mod tests {
             range_cache: None,
             metadata_cache: &metadata_cache,
             column_cache: None,
+            handle_account: None,
             object_store: None,
         })
         .unwrap()
@@ -655,6 +669,44 @@ mod tests {
         }
         let recreated = capture_events(&catalog, first.sealed_handles().as_ref());
         assert!(!Arc::ptr_eq(&recreated.sealed[0], &first.sealed[0]));
+    }
+
+    #[test]
+    fn handles_are_counted_until_the_last_one_using_them_is_dropped() {
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let account = Arc::new(MemoryConsumer::new(SEGMENT_HANDLE_CONSUMER).register(&pool));
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = crate::catalog::Catalog::new(directory.path());
+        catalog.create_table("events", schema()).unwrap();
+        for id in ["first", "second"] {
+            catalog.add_segment("events", sealed_metadata(id)).unwrap();
+        }
+        let catalog = Arc::new(RwLock::new(catalog));
+        let star_tree_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
+        let metadata_cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let snapshot = TableSnapshot::capture_catalog(&SnapshotCatalog {
+            catalog: &catalog,
+            bitmaps: None,
+            table_name: "events",
+            star_tree_cache: &star_tree_cache,
+            inverted_cache: None,
+            bloom_cache: None,
+            range_cache: None,
+            metadata_cache: &metadata_cache,
+            column_cache: None,
+            handle_account: Some(&account),
+            object_store: None,
+        })
+        .unwrap()
+        .into_snapshot(None);
+        let held = pool.reserved();
+        assert!(held > 0, "two handles are counted");
+        let reader = snapshot.sealed_segments();
+        drop(snapshot);
+        assert_eq!(pool.reserved(), held, "a reader still uses them");
+        drop(reader);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::MemoryReservation;
 use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringBitmap;
 
@@ -26,14 +27,20 @@ use crate::star_tree::config::StarTreeConfig;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
-type RemoteBloomColumns = Arc<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            Arc<tokio::sync::OnceCell<Arc<crate::bloom_filter::BloomFilterSet>>>,
-        >,
-    >,
->;
+/// The heap bytes of one segment's column statistics.
+fn column_stats_bytes(
+    stats: &std::collections::HashMap<String, crate::segment_indexes::ColumnStats>,
+) -> usize {
+    stats
+        .iter()
+        .map(|(column, stats)| {
+            column.len()
+                + std::mem::size_of::<crate::segment_indexes::ColumnStats>()
+                + stats.min.as_bytes().map_or(0, <[u8]>::len)
+                + stats.max.as_bytes().map_or(0, <[u8]>::len)
+        })
+        .sum()
+}
 
 // ─── ParquetSegment ─────────────────────────────────────────────────────
 
@@ -112,10 +119,14 @@ pub struct ParquetSegment {
             Option<std::collections::HashMap<String, crate::segment_indexes::ColumnStats>>,
         >,
     >,
-    /// Requested-column remote bloom coverage, shared by immutable snapshots.
-    /// Each file-schema column initializes independently; missing coverage is
-    /// cached conservatively without suppressing a later different predicate.
-    lazy_bloom: RemoteBloomColumns,
+    /// The remote bloom filters [`Self::ensure_bloom`] read for the statement
+    /// this copy of the handle serves. The bloom cache keeps them between
+    /// statements.
+    statement_blooms: std::collections::HashMap<String, Arc<crate::bloom_filter::BloomFilterSet>>,
+    /// What this handle holds, counted against the shared memory pool until the
+    /// last copy of it is dropped. `None` for a handle built outside a table's
+    /// capture.
+    held: Option<Arc<MemoryReservation>>,
     metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     native_scan_count: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -145,10 +156,7 @@ impl std::fmt::Debug for ParquetSegment {
                 "lazy_column_stats_populated",
                 &self.lazy_column_stats.get().is_some(),
             )
-            .field(
-                "remote_bloom_columns",
-                &self.lazy_bloom.lock().map_or(0, |columns| columns.len()),
-            )
+            .field("remote_bloom_columns", &self.statement_blooms.len())
             .finish_non_exhaustive()
     }
 }
@@ -233,7 +241,8 @@ impl ParquetSegment {
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parquet_metadata: Arc::new(std::sync::OnceLock::new()),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
-            lazy_bloom: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            statement_blooms: std::collections::HashMap::new(),
+            held: None,
         }
     }
 
@@ -315,7 +324,30 @@ impl ParquetSegment {
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             parquet_metadata: Arc::new(std::sync::OnceLock::new()),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
-            lazy_bloom: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            statement_blooms: std::collections::HashMap::new(),
+            held: None,
+        }
+    }
+
+    /// Count what this handle holds, now and as it loads more, as a
+    /// reservation of `account`'s consumer. Never refused: the handle exists
+    /// for as long as its segment does.
+    #[must_use]
+    pub(crate) fn with_memory_account(mut self, account: &MemoryReservation) -> Self {
+        let held = Arc::new(account.new_empty());
+        held.grow(
+            std::mem::size_of::<Self>()
+                + self.parquet_location.len()
+                + self.segment_dir.as_os_str().len()
+                + self.indexes.column_stats().map_or(0, column_stats_bytes),
+        );
+        self.held = Some(held);
+        self
+    }
+
+    fn count_held(&self, bytes: usize) {
+        if let Some(held) = &self.held {
+            held.grow(bytes);
         }
     }
 
@@ -540,7 +572,9 @@ impl ParquetSegment {
         };
         // Race-tolerant: an immutable segment yields identical metadata, so if
         // a concurrent query set it first we just use ours and drop the set.
-        let _ = self.parquet_metadata.set(Arc::clone(&metadata));
+        if self.parquet_metadata.set(Arc::clone(&metadata)).is_ok() {
+            self.count_held(metadata.memory_size());
+        }
         Ok(metadata)
     }
 
@@ -748,26 +782,19 @@ impl SegmentIndex for BloomIndex<'_> {
         let Some(values) = candidate_values(predicate, self.segment.known_column_stats()) else {
             return Pruned::NoOpinion;
         };
-        // `all` stops at the first value that may be present.
+        let rules_out = |bloom: &BloomFilterSet| {
+            // `all` stops at the first value that may be present.
+            values
+                .iter()
+                .all(|value| bloom.is_literal_absent(column, value))
+        };
         let absent = self.local().map_or_else(
             || {
-                let Ok(columns) = self.segment.lazy_bloom.lock() else {
-                    return false;
-                };
-                columns
-                    .get(column)
-                    .and_then(|cell| cell.get())
-                    .is_some_and(|bloom| {
-                        values
-                            .iter()
-                            .all(|value| bloom.is_literal_absent(column, value))
-                    })
+                self.segment
+                    .remote_bloom(column)
+                    .is_some_and(|bloom| rules_out(&bloom))
             },
-            |bloom| {
-                values
-                    .iter()
-                    .all(|value| bloom.is_literal_absent(column, value))
-            },
+            rules_out,
         );
         if absent {
             Pruned::Skip
@@ -1132,59 +1159,76 @@ impl ParquetSegment {
         );
         // Race-tolerant: an immutable segment yields identical stats, so if a
         // concurrent pre-pass set it first we keep theirs and drop ours.
-        let _ = self.lazy_column_stats.set(stats);
+        let bytes = stats.as_ref().map_or(0, column_stats_bytes);
+        if self.lazy_column_stats.set(stats).is_ok() {
+            self.count_held(bytes);
+        }
         Ok(())
     }
 
     /// Load the bloom filters of the columns `request` names values for from the
     /// committed remote file, unless the statistics already rule the segment out.
-    /// Per-column initialization shares concurrent reads and records missing
-    /// coverage without pretending other file columns have already been loaded.
-    pub(crate) async fn ensure_bloom(&self, request: &AggregationRequest) -> Result<()> {
+    /// A filter the cache holds is not read again.
+    pub(crate) async fn ensure_bloom(&mut self, request: &AggregationRequest) -> Result<()> {
         let (url, Some(cfg)) = (
-            self.parquet_location.as_str(),
-            self.object_store_config.as_deref(),
+            self.parquet_location.clone(),
+            self.object_store_config.clone(),
         ) else {
             return Ok(());
         };
         if self.stats_prove_no_match(request) {
             return Ok(());
         }
-        let cells = {
-            let mut columns = self
-                .lazy_bloom
-                .lock()
-                .map_err(|_| anyhow::anyhow!("remote bloom coverage lock poisoned"))?;
-            value_columns(request)
-                .filter(|column| self.schema.field_with_name(column).is_ok())
-                .map(|column| {
-                    let cell = columns
-                        .entry(column.to_owned())
-                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()));
-                    (column.to_owned(), Arc::clone(cell))
-                })
-                .collect::<Vec<_>>()
-        };
-        if cells.is_empty() {
-            return Ok(());
-        }
-        let metadata = self.segment_footer_metadata(Some((url, cfg))).await?;
-        for (column, cell) in cells {
-            cell.get_or_try_init(|| async {
-                let bloom =
+        let columns: Vec<String> = value_columns(request)
+            .filter(|column| self.schema.field_with_name(column).is_ok())
+            .map(ToOwned::to_owned)
+            .collect();
+        for column in columns {
+            if self.statement_blooms.contains_key(&column) {
+                continue;
+            }
+            let bloom = if let Some(bloom) = self.remote_bloom(&column) {
+                bloom
+            } else {
+                let metadata = self.segment_footer_metadata(Some((&url, &cfg))).await?;
+                let bloom = Arc::new(
                     crate::bloom_filter::BloomFilterSet::load_columns_from_object_store_bounded(
                         self.scan_store.as_ref(),
-                        cfg,
-                        url,
-                        Arc::clone(&metadata),
-                        &[column],
+                        &cfg,
+                        &url,
+                        metadata,
+                        std::slice::from_ref(&column),
                     )
-                    .await?;
-                Ok::<_, anyhow::Error>(Arc::new(bloom))
-            })
-            .await?;
+                    .await?,
+                );
+                if let Some(cache) = self.indexes.bloom_cache() {
+                    cache.insert_immutable(&self.remote_bloom_key(&column), &bloom);
+                }
+                bloom
+            };
+            self.statement_blooms.insert(column, bloom);
         }
         Ok(())
+    }
+
+    /// The remote bloom filter of `column` this handle can use without reading.
+    fn remote_bloom(&self, column: &str) -> Option<Arc<crate::bloom_filter::BloomFilterSet>> {
+        self.statement_blooms
+            .get(column)
+            .map(Arc::clone)
+            .or_else(|| {
+                self.indexes
+                    .bloom_cache()?
+                    .get_immutable(&self.remote_bloom_key(column))
+            })
+    }
+
+    /// The bloom cache key of one column of this segment's committed object.
+    fn remote_bloom_key(&self, column: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "{}#{}#{column}",
+            self.parquet_location, self.parquet_size_bytes_cached
+        ))
     }
 
     fn can_use_star_tree(&self, request: &AggregationRequest) -> bool {

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 
 use crate::catalog::Catalog;
 use crate::column_cache::DecodedColumnCache;
@@ -15,6 +16,7 @@ use crate::index_cache::{
 use crate::ingestion::live_table::LiveTable;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::table_provider::FlareTable;
+use crate::table_snapshot::SEGMENT_HANDLE_CONSUMER;
 use crate::table_snapshot::SealedHandles;
 
 /// A `DataFusion` [`SchemaProvider`] backed by the OLAP catalog.
@@ -39,6 +41,8 @@ pub struct OlapSchema {
     star_tree_cache: Arc<StarTreeIndexCache>,
     /// Decoded columns read through the handles.
     column_cache: Option<Arc<DecodedColumnCache>>,
+    /// What the kept handles hold is counted here.
+    handle_account: Option<Arc<MemoryReservation>>,
     /// LRU cache for deserialized inverted indexes, keyed by `inverted.idx`
     /// file path. Indexes are loaded lazily on first query and evicted under
     /// memory pressure (least-recently-used first).
@@ -125,6 +129,7 @@ impl OlapSchema {
             sealed_handles: Arc::default(),
             star_tree_cache: Arc::new(StarTreeIndexCache::new(0)),
             column_cache: None,
+            handle_account: None,
             inverted_cache,
             bloom_cache,
             range_cache,
@@ -139,6 +144,15 @@ impl OlapSchema {
     #[must_use]
     pub fn with_star_tree_cache(mut self, cache: Arc<StarTreeIndexCache>) -> Self {
         self.star_tree_cache = cache;
+        self
+    }
+
+    /// Count what the kept segment handles hold against `pool`.
+    #[must_use]
+    pub fn with_memory_pool(mut self, pool: &Arc<dyn MemoryPool>) -> Self {
+        self.handle_account = Some(Arc::new(
+            MemoryConsumer::new(SEGMENT_HANDLE_CONSUMER).register(pool),
+        ));
         self
     }
 
@@ -257,6 +271,7 @@ impl SchemaProvider for OlapSchema {
             sealed_handles: Arc::clone(&self.sealed_handles),
             star_tree_cache: Arc::clone(&self.star_tree_cache),
             column_cache: self.column_cache.as_ref().map(Arc::clone),
+            handle_account: self.handle_account.as_ref().map(Arc::clone),
             inverted_cache: Arc::clone(&self.inverted_cache),
             bloom_cache: Arc::clone(&self.bloom_cache),
             range_cache: self.range_cache.as_ref().map(Arc::clone),
@@ -358,6 +373,7 @@ impl OlapSchema {
                 range_cache: self.range_cache.as_ref(),
                 metadata_cache: &self.parquet_metadata_cache,
                 column_cache: self.column_cache.as_ref(),
+                handle_account: self.handle_account.as_ref(),
                 object_store: self.object_store_config.as_ref(),
             },
         )
@@ -487,6 +503,7 @@ mod tests {
                 range_cache: None,
                 metadata_cache: &no_cache(),
                 column_cache: None,
+                handle_account: None,
                 object_store: None,
             },
         )

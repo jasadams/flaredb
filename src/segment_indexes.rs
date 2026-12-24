@@ -565,6 +565,11 @@ impl SegmentIndexes {
         Ok(Some(index))
     }
 
+    /// The bloom filter cache, which also holds those read from object storage.
+    pub(crate) fn bloom_cache(&self) -> Option<&BloomFilterCache> {
+        self.bloom_cache.as_deref()
+    }
+
     /// Return the bloom filter set for this segment, loading it through the
     /// shared cache on first access.
     ///

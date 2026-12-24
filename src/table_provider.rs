@@ -1081,7 +1081,7 @@ async fn acquire_scan_snapshot(
     })
     .await
     .map_err(|error| anyhow::anyhow!("native snapshot acquisition task failed: {error}"))??;
-    let Some((indexes, validity, bitmap, location)) = captured else {
+    let Some((mut indexes, validity, bitmap, location)) = captured else {
         return Ok(None);
     };
     if !index_pushdown

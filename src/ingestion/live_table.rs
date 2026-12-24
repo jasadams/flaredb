@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 
 use super::mutable_segment::MutableSegment;
 use crate::catalog::Catalog;
@@ -26,7 +27,9 @@ use crate::index_cache::{
 };
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
-use crate::table_snapshot::{MutableSegmentView, TableSnapshot, next_mutable_snapshot};
+use crate::table_snapshot::{
+    MutableSegmentView, SEGMENT_HANDLE_CONSUMER, TableSnapshot, next_mutable_snapshot,
+};
 
 /// Shared registry mapping `table_name → live table`.
 ///
@@ -107,6 +110,8 @@ pub struct LiveTable {
     range_cache: Option<Arc<RangeIndexCache>>,
     /// Decoded columns shared by every reader of the sealed segments.
     column_cache: Option<Arc<DecodedColumnCache>>,
+    /// What the sealed segments' handles hold is counted here.
+    handle_account: Option<Arc<MemoryReservation>>,
     /// Per-segment upsert validity bitmaps (the SAME shared registry the writer
     /// hydrates at startup). The snapshot binds the generation captured when it
     /// was published. `None` for append-only deployments.
@@ -169,6 +174,7 @@ impl LiveTable {
             bloom_cache: None,
             range_cache: None,
             column_cache: None,
+            handle_account: None,
             bitmap_registry: None,
         })
     }
@@ -358,6 +364,7 @@ impl LiveTable {
             range_cache: self.range_cache.as_ref(),
             metadata_cache: &self.parquet_metadata_cache,
             column_cache: self.column_cache.as_ref(),
+            handle_account: self.handle_account.as_ref(),
             object_store: self.object_store_config.as_ref(),
         }
     }
@@ -487,6 +494,15 @@ impl LiveTable {
     #[must_use]
     pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
         self.column_cache = Some(cache);
+        self
+    }
+
+    /// Count what the sealed segments' handles hold against `pool`.
+    #[must_use]
+    pub fn with_memory_pool(mut self, pool: &Arc<dyn MemoryPool>) -> Self {
+        self.handle_account = Some(Arc::new(
+            MemoryConsumer::new(SEGMENT_HANDLE_CONSUMER).register(pool),
+        ));
         self
     }
 
