@@ -550,3 +550,102 @@ impl iceberg::Catalog for CommitFaultCatalog {
         Ok(updated)
     }
 }
+
+/// Local storage whose next position delete file fails after it was created, as
+/// a store that breaks part-way through a write does.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DeleteWriteFault {
+    /// Position delete writers opened while armed; the second one fails, so one
+    /// delete file of the commit is written and one is not.
+    #[serde(skip)]
+    opened: Arc<std::sync::atomic::AtomicUsize>,
+    #[serde(skip)]
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DeleteWriteFault {
+    /// Fail the second position delete file opened from now on.
+    pub fn arm(&self) {
+        self.opened.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde]
+impl iceberg::io::Storage for DeleteWriteFault {
+    async fn exists(&self, path: &str) -> iceberg::Result<bool> {
+        iceberg::io::LocalFsStorage.exists(path).await
+    }
+
+    async fn metadata(&self, path: &str) -> iceberg::Result<iceberg::io::FileMetadata> {
+        iceberg::io::LocalFsStorage.metadata(path).await
+    }
+
+    async fn read(&self, path: &str) -> iceberg::Result<bytes::Bytes> {
+        iceberg::io::LocalFsStorage.read(path).await
+    }
+
+    async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn iceberg::io::FileRead>> {
+        iceberg::io::LocalFsStorage.reader(path).await
+    }
+
+    async fn write(&self, path: &str, bs: bytes::Bytes) -> iceberg::Result<()> {
+        iceberg::io::LocalFsStorage.write(path, bs).await
+    }
+
+    async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn iceberg::io::FileWrite>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let writer = iceberg::io::LocalFsStorage.writer(path).await?;
+        if path.ends_with("-deletes.parquet")
+            && self.armed.load(SeqCst)
+            && self.opened.fetch_add(1, SeqCst) == 1
+        {
+            self.armed.store(false, SeqCst);
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "injected delete file failure",
+            ));
+        }
+        Ok(writer)
+    }
+
+    async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        iceberg::io::LocalFsStorage.delete(path).await
+    }
+
+    async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        iceberg::io::LocalFsStorage.delete_prefix(path).await
+    }
+
+    async fn delete_stream(
+        &self,
+        paths: futures::stream::BoxStream<'static, String>,
+    ) -> iceberg::Result<()> {
+        iceberg::io::LocalFsStorage.delete_stream(paths).await
+    }
+
+    fn new_input(&self, path: &str) -> iceberg::Result<iceberg::io::InputFile> {
+        Ok(iceberg::io::InputFile::new(
+            Arc::new(self.clone()),
+            path.to_owned(),
+        ))
+    }
+
+    fn new_output(&self, path: &str) -> iceberg::Result<iceberg::io::OutputFile> {
+        Ok(iceberg::io::OutputFile::new(
+            Arc::new(self.clone()),
+            path.to_owned(),
+        ))
+    }
+}
+
+#[typetag::serde]
+impl iceberg::io::StorageFactory for DeleteWriteFault {
+    fn build(
+        &self,
+        _config: &iceberg::io::StorageConfig,
+    ) -> iceberg::Result<Arc<dyn iceberg::io::Storage>> {
+        Ok(Arc::new(self.clone()))
+    }
+}

@@ -114,8 +114,8 @@ pub(crate) const DELETE_CHUNK_ROWS: usize = 8_192;
 /// One immutable Iceberg metadata generation captured for recovery.
 ///
 /// Files, configuration and offsets are resolved from the same loaded table.
-/// Data files are ordered by their append ancestry, oldest first. This owned
-/// append-only history is also the durable upsert truth: shared validity pointers
+/// Data files are ordered by their seal-commit ancestry, oldest first. This owned
+/// history of seal commits is also the durable upsert truth: shared validity pointers
 /// may describe a newer mutable writer generation and must not filter it.
 #[derive(Debug)]
 pub struct CommittedSnapshot {
@@ -486,7 +486,7 @@ pub struct IcebergSinkConfig {
     pub object_store: ObjectStorageConfig,
 }
 
-/// Commits sealed segments to an owned Iceberg catalog as append-only snapshots.
+/// Commits sealed segments to an owned Iceberg catalog, one snapshot per seal.
 ///
 /// One sink instance per process; tables are created lazily on first seal.
 /// Holds a single writable `Arc<dyn Catalog>` (the same handle shape the
@@ -1097,14 +1097,10 @@ impl IcebergSink {
             })
             .collect();
 
-        let delete_files = write_position_delete_files(&tbl, deletes)
-            .await
-            .with_context(|| format!("failed to write position delete files for '{table}'"))?;
-        // Every file this attempt wrote, removed if the catalog refuses them.
-        let written: Vec<String> = committed_files
+        // Every file this attempt writes, removed if nothing can have committed it.
+        let mut written: Vec<String> = committed_files
             .iter()
             .map(|file| file.url.clone())
-            .chain(delete_files.iter().map(|file| file.file_path().to_owned()))
             .collect();
 
         let mut props = HashMap::new();
@@ -1112,20 +1108,15 @@ impl IcebergSink {
         props.insert(PROP_SEGMENT_ID.to_owned(), segment_id.to_owned());
         props.insert(PROP_SCHEMA_ID.to_owned(), schema_id.to_string());
 
-        let tx = Transaction::new(&tbl);
-        let applied = if delete_files.is_empty() {
-            tx.fast_append()
-                .add_data_files(data_files)
-                .set_snapshot_properties(props)
-                .apply(tx.clone())
-                .context("failed to build fast-append action")?
-        } else {
-            tx.row_delta()
-                .add_data_files(data_files)
-                .add_delete_files(delete_files)
-                .set_snapshot_properties(props)
-                .apply(tx.clone())
-                .context("failed to build row-delta action")?
+        let applied = match seal_transaction(&tbl, data_files, deletes, props, &mut written).await {
+            Ok(applied) => applied,
+            Err(error) => {
+                // Nothing has gone to the catalog.
+                remove_files(&tbl, table, &written).await;
+                return Err(error.context(format!(
+                    "failed to prepare the Iceberg commit for '{table}'"
+                )));
+            }
         };
         // The commit returns the table as it committed it, so nothing that can
         // fail over the network follows a successful commit: the rows are saved
@@ -1287,9 +1278,9 @@ impl IcebergSink {
     }
 }
 
-/// Resolve offsets and append identities from this captured snapshot's ancestry,
-/// excluding detached snapshots. Owned upsert reconstruction requires complete
-/// append history; unsupported deletion/expiration must fail before offsets move.
+/// Resolve offsets and seal identities from this captured snapshot's ancestry,
+/// excluding detached snapshots. Owned upsert reconstruction requires the complete
+/// history of seal commits (appends and row deltas); unsupported deletion/expiration must fail before offsets move.
 fn committed_ancestry(table: &Table) -> Result<(Vec<String>, Option<OffsetWatermark>)> {
     let mut ids = Vec::new();
     let mut visited = HashSet::new();
@@ -1502,7 +1493,7 @@ async fn committed_files_in_table(
     for file in live_data_files(table).await? {
         let position = *positions
             .get(file.segment_id.as_str())
-            .context("owned data file is outside the captured append ancestry")?;
+            .context("owned data file is outside the captured seal-commit ancestry")?;
         anyhow::ensure!(
             files[position].is_none(),
             "owned segment must have exactly one physical data file"
@@ -1516,7 +1507,7 @@ async fn committed_files_in_table(
     }
     files
         .into_iter()
-        .map(|file| file.context("owned append ancestry references a missing data file"))
+        .map(|file| file.context("owned seal-commit ancestry references a missing data file"))
         .collect()
 }
 
@@ -1655,29 +1646,64 @@ async fn files_added_by_snapshot(
 /// returned 200 can still fail while building the returned `Table`
 /// (`PreconditionFailed` from encryption metadata, `DataInvalid` from table
 /// properties) — so deleting then would remove a committed file. `ErrorKind` is
-/// non-exhaustive, so anything not named here keeps the files. The delete itself
-/// is best effort: a failure is logged and the commit error is still returned.
+/// non-exhaustive, so anything not named here keeps the files.
 async fn remove_refused_files(
     table: &Table,
     name: &str,
     error: &iceberg::Error,
     written: &[String],
 ) {
-    if !matches!(
+    if matches!(
         error.kind(),
         iceberg::ErrorKind::CatalogCommitConflicts | iceberg::ErrorKind::TableNotFound
     ) {
-        return;
+        remove_files(table, name, written).await;
     }
+}
+
+/// Delete `written`, the files of an abandoned commit attempt, best effort: a
+/// failure is logged and the caller still returns its own error. A file that
+/// was never created is not an error.
+async fn remove_files(table: &Table, name: &str, written: &[String]) {
     for url in written {
         if let Err(delete) = table.file_io().delete(url).await {
             tracing::warn!(
                 table = %name,
                 file = %url,
                 error = %delete,
-                "failed to delete a file of a refused commit",
+                "failed to delete a file of an abandoned commit",
             );
         }
+    }
+}
+
+/// Write the position delete files of `deletes` and stage them with
+/// `data_files`: an append, or a row delta when rows are deleted. Every file
+/// this may create is added to `written` before it is created.
+async fn seal_transaction(
+    table: &Table,
+    data_files: Vec<iceberg::spec::DataFile>,
+    deletes: &[PositionDeletes],
+    props: HashMap<String, String>,
+    written: &mut Vec<String>,
+) -> Result<Transaction> {
+    let delete_files = write_position_delete_files(table, deletes, written)
+        .await
+        .context("failed to write position delete files")?;
+    let tx = Transaction::new(table);
+    if delete_files.is_empty() {
+        tx.fast_append()
+            .add_data_files(data_files)
+            .set_snapshot_properties(props)
+            .apply(tx)
+            .context("failed to build fast-append action")
+    } else {
+        tx.row_delta()
+            .add_data_files(data_files)
+            .add_delete_files(delete_files)
+            .set_snapshot_properties(props)
+            .apply(tx)
+            .context("failed to build row-delta action")
     }
 }
 
@@ -1688,6 +1714,7 @@ async fn remove_refused_files(
 async fn write_position_delete_files(
     table: &Table,
     deletes: &[PositionDeletes],
+    written: &mut Vec<String>,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     if deletes.is_empty() {
         return Ok(Vec::new());
@@ -1722,9 +1749,12 @@ async fn write_position_delete_files(
         .zip(names)
         .map(|(delete, name)| {
             let location = location_generator.generate_location(None, &name);
+            written.push(location.clone());
             write_position_delete_file(table, &writer_builder, &arrow_schema, delete, location)
         })
         .collect();
+    // Every write finishes before an error is returned, so the caller's cleanup
+    // cannot race one.
     futures::stream::iter(writes)
         .buffer_unordered(crate::query_exec::max_concurrent_segment_scans())
         .collect::<Vec<_>>()
@@ -2326,11 +2356,17 @@ mod tests {
     /// A file catalog with the `flaredb` namespace, for a test to wrap in a
     /// faulted one.
     async fn fault_free_file_catalog() -> (tempfile::TempDir, Arc<dyn Catalog>) {
+        file_catalog_over(Arc::new(iceberg::io::LocalFsStorageFactory)).await
+    }
+
+    /// [`fault_free_file_catalog`] writing through `storage`.
+    async fn file_catalog_over(
+        storage: Arc<dyn iceberg::io::StorageFactory>,
+    ) -> (tempfile::TempDir, Arc<dyn Catalog>) {
         let directory = tempfile::tempdir().expect("catalog directory");
         let warehouse = directory.path().join("warehouse");
         std::fs::create_dir_all(&warehouse).expect("create warehouse");
-        let file_io =
-            iceberg::io::FileIOBuilder::new(Arc::new(iceberg::io::LocalFsStorageFactory)).build();
+        let file_io = iceberg::io::FileIOBuilder::new(storage).build();
         let file_catalog = Arc::new(
             crate::iceberg_file_catalog::FileCatalog::open(
                 &directory.path().join("catalog"),
@@ -2475,6 +2511,80 @@ mod tests {
             .await
             .expect("the retry commits");
         assert_eq!(files(), 3, "a data file and a delete file joined the first");
+    }
+
+    /// A seal whose delete file cannot be written leaves no new file, its data
+    /// file and finished delete files included, and its retry commits.
+    #[tokio::test]
+    async fn a_failed_delete_file_write_leaves_no_new_file_and_the_retry_commits() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+
+        let fault = crate::test_utils::DeleteWriteFault::default();
+        let (directory, catalog) = file_catalog_over(Arc::new(fault.clone())).await;
+        let sink = IcebergSink::with_catalog(catalog, "flaredb");
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        sink.create_iceberg_table("events", &schema, &TableSettings::default(), "native-uuid")
+            .await
+            .expect("create the events table");
+        let batches = [RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .expect("batch")];
+        let watermark = OffsetWatermark::new("events", vec![(0, 10)]);
+        let commit = |segment_id| SegmentCommit {
+            table: "events",
+            arrow_schema: schema.as_ref(),
+            batches: &batches,
+            segment_id,
+            watermark: &watermark,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        };
+        let mut deletes = Vec::new();
+        for segment_id in ["events__p0__o1", "events__p0__o2"] {
+            let file = sink
+                .commit_segment_file(commit(segment_id), &[], None)
+                .await
+                .expect("a committed segment");
+            deletes.push(PositionDeletes {
+                data_file: file.url,
+                positions: std::iter::once(0).collect(),
+            });
+        }
+        let data_dir = directory
+            .path()
+            .join("warehouse")
+            .join("flaredb")
+            .join("events")
+            .join("data");
+        let files = || {
+            std::fs::read_dir(&data_dir)
+                .expect("data directory")
+                .count()
+        };
+        assert_eq!(files(), 2);
+
+        fault.arm();
+        let error = sink
+            .commit_segment_file(commit("events__p0__o3"), &deletes, None)
+            .await
+            .expect_err("the second delete file cannot be written");
+        assert!(
+            format!("{error:#}").contains("injected delete file failure"),
+            "{error:#}"
+        );
+        assert_eq!(files(), 2, "the data and delete files written are removed");
+
+        sink.commit_segment_file(commit("events__p0__o3"), &deletes, None)
+            .await
+            .expect("the retry commits");
+        assert_eq!(files(), 5, "a data file and two delete files");
     }
 
     /// FLA-263: once the commit has succeeded the seal does not fail, even with

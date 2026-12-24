@@ -65,9 +65,9 @@ Measured at `b64066f`. Line splits between production and inline tests are appro
    sidecars, `flaredb.*` table properties) may be invisible to other engines, but they must
    never be needed to read the data correctly. Laptop mode's file catalog is for testing and
    simple setups and need not be discoverable by other engines; sharing goes through a REST
-   catalog. Checked by FLA-253. Known gap: upsert tables, whose replaced rows are marked
-   invalid only in FlareDB's memory, so other engines see every version (FLA-254 spikes
-   writing Iceberg position deletes; results below).
+   catalog. Checked by FLA-253. Upsert seals write replaced rows as
+   position deletes in the same commit (FLA-270). Known gap: `.load` writes none (FLA-271) and
+   rows replaced before FLA-270 are not backfilled, so other engines see those versions.
 
 ## Target architecture
 

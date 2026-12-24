@@ -1759,7 +1759,12 @@ impl IngestionTask {
         // deletes. Reading the key index can wait, so it runs off the runtime.
         let replaced = crate::blocking::in_place(|| {
             Self::sealed_publication(ctx, &segment).replaced_rows(&frozen, &ctx.memory_pool)
-        })?;
+        });
+        let replaced = match replaced {
+            Ok(replaced) => replaced,
+            // A failed seal like any other: counted, and the partition stops.
+            Err(error) => return Self::record_flush_outcome(ctx, Err(error)).map(drop),
+        };
         let segment_meta = Self::seal_with_retry(
             ctx,
             SealRequest {
