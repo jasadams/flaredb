@@ -164,7 +164,7 @@ struct LoopContext {
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
     partition: i32,
-    table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
+    table_provider: Arc<super::live_table::LiveTable>,
     /// Optional transform configs for deriving columns during ingestion.
     transforms: Option<Vec<TransformConfig>>,
     /// Optional upsert manager for primary-key deduplication. `None` for
@@ -827,7 +827,7 @@ impl IngestionTask {
         data_dir: PathBuf,
         committed_offset: Option<i64>,
         partition: i32,
-        table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
+        table_provider: Arc<super::live_table::LiveTable>,
         transforms: Option<Vec<TransformConfig>>,
         shared_upsert_manager: Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>,
         health_registry: HealthRegistry,

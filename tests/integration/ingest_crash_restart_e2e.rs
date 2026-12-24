@@ -46,11 +46,11 @@ use rust_olap::bitmap_registry::BitmapRegistry;
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig};
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
+use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::ingestion::publish::SealedPublication;
 use rust_olap::query_exec::MutableSegmentsRegistry;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use rust_olap::upsert::manager::{Admission, PartitionUpsertManager};
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 use tempfile::TempDir;
@@ -98,7 +98,7 @@ struct Rig {
     bitmaps: BitmapRegistry,
     ctx: datafusion::prelude::SessionContext,
     pk: rust_olap::upsert::PkIndexRegistry,
-    provider: Arc<MutableTableProvider>,
+    provider: Arc<LiveTable>,
     /// The live mutable segment of each partition, by partition number.
     segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
     manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
@@ -202,13 +202,9 @@ impl Rig {
             Arc::clone(&recovered.bitmaps),
         );
         let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
-        let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            Vec::new(),
-            Arc::clone(&cache),
-        ));
+        let empty = Vec::new();
         let provider = Arc::new(
-            MutableTableProvider::new(Arc::clone(&schema), empty, Arc::clone(&list), cache)
+            LiveTable::new(Arc::clone(&schema), empty, Arc::clone(&list), cache)
                 .expect("mutable table provider")
                 .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),
         );
@@ -217,10 +213,11 @@ impl Rig {
             .expect("refresh immutable snapshot");
         ctx.register_table(
             format!("public.{TABLE}"),
-            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+            Arc::new(FlareTable::live(Arc::clone(&provider)))
+                as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .expect("register mutable table provider");
-        register_table_provider(&table_providers, TABLE, Arc::clone(&provider))
+        register_live_table(&table_providers, TABLE, Arc::clone(&provider))
             .expect("register provider in the planner registry");
         Self {
             data_dir: data_dir.to_owned(),
@@ -449,8 +446,11 @@ impl Rig {
     /// answers while the catalog is locked.
     async fn rows_from_snapshot(&self) -> Vec<String> {
         let ctx = datafusion::prelude::SessionContext::new();
-        ctx.register_table(TABLE, Arc::clone(&self.provider) as _)
-            .expect("register the provider");
+        ctx.register_table(
+            TABLE,
+            Arc::new(FlareTable::live(Arc::clone(&self.provider))) as _,
+        )
+        .expect("register the provider");
         self.rows_in(&ctx).await
     }
 
@@ -847,7 +847,7 @@ impl Rig {
             pk_index: Arc::clone(&self.pk),
             ..rust_olap::file_load::LoadRegistries::temporary().unwrap()
         };
-        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        rust_olap::ingestion::live_table::register_live_table(
             &registries.providers,
             TABLE,
             Arc::clone(&self.provider),

@@ -285,10 +285,12 @@ pub fn fresh_generation() -> u64 {
     )
 }
 
-/// The next generation for `kind` in `segment_dir`: a [`fresh_generation`],
-/// and higher than the recorded high-water mark, the kind's current generation
-/// and any file left by a crashed build, so a rebuild never chooses a name that
-/// was already consumed (even one whose files were removed by a startup sweep).
+/// The next generation for `kind` in `segment_dir`.
+///
+/// It is a [`fresh_generation`] that is also higher than the recorded high-water
+/// mark, the kind's current generation and any file left by a crashed build, so a
+/// rebuild never chooses a name that was already consumed (even one whose files
+/// were removed by a startup sweep).
 ///
 /// # Errors
 /// The segment directory exists and cannot be listed, or a generation in it is

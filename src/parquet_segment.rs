@@ -570,7 +570,7 @@ impl ParquetSegment {
         if let Some(config) = self.object_store_config.as_deref() {
             crate::register_s3_object_store(&ctx, config)?;
         }
-        let provider = crate::table_provider::SegmentTable::new(
+        let provider = crate::table_provider::FlareTable::new(
             Arc::clone(&self.schema),
             vec![Arc::new(self.clone())],
             Arc::clone(&self.metadata_cache),
@@ -585,7 +585,7 @@ impl ParquetSegment {
     /// The native storage contract used by SQL and aggregation consumers.
     #[must_use]
     pub fn scan_provider(&self) -> Arc<dyn datafusion::catalog::TableProvider> {
-        Arc::new(crate::table_provider::SegmentTable::new(
+        Arc::new(crate::table_provider::FlareTable::new(
             Arc::clone(&self.schema),
             vec![Arc::new(self.clone())],
             Arc::clone(&self.metadata_cache),
@@ -929,7 +929,7 @@ impl Segment for ParquetSegment {
     ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
         Ok(self.parquet_path().map(|_| {
             Arc::new(
-                crate::table_provider::SegmentTable::new(
+                crate::table_provider::FlareTable::new(
                     Arc::clone(&self.schema),
                     vec![Arc::clone(&self)],
                     Arc::clone(&self.metadata_cache),
@@ -2611,7 +2611,7 @@ mod tests {
         assert_eq!(
             segment.native_scan_count(),
             1,
-            "raw fallback must plan through SegmentTable"
+            "raw fallback must plan through FlareTable"
         );
         assert_eq!(
             segment.metadata_cache.miss_count(),
@@ -3855,7 +3855,7 @@ mod tests {
 
     /// Write a single-segment Parquet file with a timestamp column of the
     /// given unit and a `duration_ms` Int64 column. Constructed exactly like
-    /// `MutableTableProvider::refresh_from_catalog` builds segments
+    /// `LiveTable::refresh_from_catalog` builds segments
     /// (`ParquetSegment::new(dir.clone(), dir.join("data.parquet").to_string_lossy().into_owned(), schema, None, None, n)`).
     fn write_timestamp_segment(
         unit: datafusion::arrow::datatypes::TimeUnit,

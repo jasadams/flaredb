@@ -380,15 +380,11 @@ fn provider_over_hot_rows(
     source: &Arc<rust_olap::ingestion::mutable_segment::MutableSegment>,
     catalog: &Arc<RwLock<Catalog>>,
     config: &Arc<ObjectStorageConfig>,
-) -> Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider> {
+) -> Arc<rust_olap::ingestion::live_table::LiveTable> {
     let cache = Arc::new(ParquetMetadataCache::new(0));
-    let empty = Arc::new(rust_olap::table_provider::SegmentTable::new(
-        Arc::clone(schema),
-        Vec::new(),
-        Arc::clone(&cache),
-    ));
+    let empty = Vec::new();
     let provider = Arc::new(
-        rust_olap::ingestion::mutable_table_provider::MutableTableProvider::new(
+        rust_olap::ingestion::live_table::LiveTable::new(
             Arc::clone(schema),
             empty,
             Arc::new(RwLock::new(vec![Arc::clone(source)])),
@@ -470,7 +466,11 @@ async fn managed_remote_count_of_a_column_uses_the_index_and_skips_nulls() {
     let source = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 2));
     source.append(batch(vec![Some(20), None]), 3).unwrap();
     let provider = provider_over_hot_rows(&schema, &source, &catalog, &config);
-    ctx.register_table("public.events", provider).unwrap();
+    ctx.register_table(
+        "public.events",
+        Arc::new(rust_olap::table_provider::FlareTable::live(provider)),
+    )
+    .unwrap();
     let plan = ctx
         .sql("SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM events WHERE country = 'US'")
         .await
@@ -557,7 +557,9 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     let provider = provider_over_hot_rows(&schema, &source, &catalog, &config);
     ctx.register_table(
         "public.events",
-        Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        Arc::new(rust_olap::table_provider::FlareTable::live(Arc::clone(
+            &provider,
+        ))) as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .unwrap();
     let sql = "SELECT country,COUNT(*) FROM events GROUP BY country ORDER BY country";

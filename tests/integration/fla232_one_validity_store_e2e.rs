@@ -17,12 +17,12 @@ use rust_olap::catalog::Catalog;
 use rust_olap::committed_recovery::{RecoveryTargets, recover_committed_tables};
 use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use rust_olap::upsert::{PkIndexRegistry, UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
@@ -172,7 +172,7 @@ async fn assert_winners(
     );
 }
 
-/// The production session with the table's `MutableTableProvider` override
+/// The production session with the table's `LiveTable` override
 /// registered as `recovery.rs` wires it: sharing the key index and the validity
 /// registry, over the live mutable segment.
 fn live_session(
@@ -180,7 +180,7 @@ fn live_session(
     mutable: &Arc<MutableSegment>,
 ) -> (
     datafusion::prelude::SessionContext,
-    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::ingestion::live_table::LiveTableRegistry,
 ) {
     let list = Arc::new(RwLock::new(vec![Arc::clone(mutable)]));
     let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(std::collections::HashMap::from(
@@ -198,24 +198,20 @@ fn live_session(
     );
     let cache = Arc::new(ParquetMetadataCache::new(0));
     let provider = Arc::new(
-        MutableTableProvider::new(
-            schema(),
-            Arc::new(SegmentTable::new(schema(), Vec::new(), Arc::clone(&cache))),
-            list,
-            cache,
-        )
-        .unwrap()
-        .with_bitmap_registry(Arc::clone(&server.bitmaps)),
+        LiveTable::new(schema(), Vec::new(), list, cache)
+            .unwrap()
+            .with_bitmap_registry(Arc::clone(&server.bitmaps)),
     );
     provider
         .refresh_from_catalog(&server.catalog, "accounts")
         .unwrap();
     ctx.register_table(
         "public.accounts",
-        Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        Arc::new(FlareTable::live(Arc::clone(&provider)))
+            as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .unwrap();
-    register_table_provider(&providers, "accounts", provider).unwrap();
+    register_live_table(&providers, "accounts", provider).unwrap();
     (ctx, providers)
 }
 
@@ -310,9 +306,8 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     // empty mutable tier, before the load.
     let mutable = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 30));
     let (live, providers) = live_session(&server, &mutable);
-    let live_provider =
-        rust_olap::ingestion::mutable_table_provider::get_table_provider(&providers, "accounts")
-            .expect("the live provider is registered");
+    let live_provider = rust_olap::ingestion::live_table::get_live_table(&providers, "accounts")
+        .expect("the live provider is registered");
 
     // `.load` overwrites keys 1 and 4 and holds key 5 twice: the later row wins.
     let source = tmp.path().join("accounts.csv");

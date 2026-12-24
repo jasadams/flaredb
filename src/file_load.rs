@@ -29,7 +29,7 @@ use crate::indexer::IndexQueue;
 use crate::ingestion::flush::{
     IndexFailure, SealIndexConfig, SealInput, SealedSegment, row_key_hashes, seal_segment,
 };
-use crate::ingestion::mutable_table_provider::MutableTableProvider;
+use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::publish::{ReplacedRows, collect_committed_rows};
 use crate::ingestion::transform::TransformConfig;
 use crate::load_source::align_to_table;
@@ -50,7 +50,7 @@ pub struct LoadRegistries {
     pub bitmaps: crate::bitmap_registry::BitmapRegistry,
     /// The live table providers: a table that is being streamed into has one, and
     /// the load publishes through it.
-    pub providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+    pub providers: crate::ingestion::live_table::LiveTableRegistry,
     /// The shared pool a load's star-tree build is counted in.
     pub memory_pool: Arc<dyn MemoryPool>,
     /// Where an index a load could not build is queued.
@@ -67,7 +67,7 @@ impl LoadRegistries {
         Ok(Self {
             pk_index: crate::upsert::new_temporary_pk_index_registry()?,
             bitmaps: crate::bitmap_registry::new_bitmap_registry(),
-            providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            providers: crate::ingestion::live_table::new_live_table_registry(),
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
             index_queue: IndexQueue::default(),
         })
@@ -80,7 +80,7 @@ struct LoadTarget<'a> {
     registries: &'a LoadRegistries,
     table_name: &'a str,
     native_uuid: &'a str,
-    provider: Option<&'a MutableTableProvider>,
+    provider: Option<&'a LiveTable>,
     /// The key index; `None` for an append-only table.
     manager: Option<&'a Mutex<PartitionUpsertManager>>,
 }
@@ -219,10 +219,7 @@ async fn load_one(
 
     // A table being streamed into has one seal at a time: this load's Iceberg
     // commit and publication are ordered against every flush of the table.
-    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
-        &registries.providers,
-        table_name,
-    );
+    let provider = crate::ingestion::live_table::get_live_table(&registries.providers, table_name);
     let _seal = match &provider {
         Some(provider) => Some(provider.seal_lock().lock_owned().await),
         None => None,

@@ -19,8 +19,8 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use roaring::RoaringBitmap;
 
 use super::flush::key_batch;
+use super::live_table::LiveTable;
 use super::mutable_segment::MutableSegment;
-use super::mutable_table_provider::MutableTableProvider;
 use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::{Catalog, SegmentMetadata};
 use crate::iceberg_sink::{DELETE_CHUNK_ROWS, IcebergSink, PositionDeletes};
@@ -174,7 +174,7 @@ impl ReplacedRows {
 
 /// What publishing one sealed segment works on.
 pub struct SealedPublication<'a> {
-    pub provider: &'a MutableTableProvider,
+    pub provider: &'a LiveTable,
     pub catalog: &'a Arc<RwLock<Catalog>>,
     pub bitmaps: &'a BitmapRegistry,
     /// The key index; `None` for an append-only table.
@@ -510,9 +510,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_publication_leaves_membership_index_and_rotation_in_step() -> Result<()> {
-        use crate::ingestion::mutable_table_provider::MutableTableProvider;
+        use crate::ingestion::live_table::LiveTable;
         use crate::parquet_metadata_cache::ParquetMetadataCache;
-        use crate::table_provider::SegmentTable;
 
         let root = tempfile::tempdir()?;
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
@@ -546,13 +545,9 @@ mod tests {
         )?;
         source.append(batch.clone(), 1)?;
         let cache = Arc::new(ParquetMetadataCache::new(0));
-        let provider = MutableTableProvider::new(
+        let provider = LiveTable::new(
             Arc::clone(&schema),
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                Vec::new(),
-                Arc::clone(&cache),
-            )),
+            Vec::new(),
             Arc::new(std::sync::RwLock::new(vec![Arc::clone(&source)])),
             cache,
         )?

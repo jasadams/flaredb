@@ -1558,7 +1558,9 @@ impl SegmentQueryPlanner {
         let table = catalog
             .get_table(name)
             .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
-        if snapshot.table_uuid() != Some(table.table_uuid()) {
+        let same_table = snapshot.table_uuid() == Some(table.table_uuid());
+        drop(catalog);
+        if !same_table {
             return Err(DataFusionError::Plan(format!(
                 "native table generation changed before physical planning (table '{name}')"
             )));
@@ -3251,13 +3253,9 @@ mod mutable_gap_regression {
         );
         let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let provider = Arc::new(
-            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+            crate::ingestion::live_table::LiveTable::new(
                 Arc::clone(&schema),
-                Arc::new(crate::table_provider::SegmentTable::new(
-                    Arc::clone(&schema),
-                    Vec::new(),
-                    Arc::clone(&cache),
-                )),
+                Vec::new(),
                 Arc::new(std::sync::RwLock::new(vec![Arc::clone(&hot)])),
                 cache,
             )
@@ -3402,13 +3400,9 @@ mod mutable_gap_regression {
         hot.append(batch_b.clone(), 1).unwrap();
         let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let provider = Arc::new(
-            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+            crate::ingestion::live_table::LiveTable::new(
                 Arc::clone(&schema),
-                Arc::new(crate::table_provider::SegmentTable::new(
-                    Arc::clone(&schema),
-                    Vec::new(),
-                    Arc::clone(&cache),
-                )),
+                Vec::new(),
                 Arc::new(std::sync::RwLock::new(vec![Arc::clone(&hot)])),
                 cache,
             )
@@ -3449,7 +3443,9 @@ mod mutable_gap_regression {
             .unwrap();
         ctx.register_table(
             "public.events",
-            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+            Arc::new(crate::table_provider::FlareTable::live(Arc::clone(
+                &provider,
+            ))) as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .unwrap();
 
@@ -3548,13 +3544,9 @@ mod mutable_gap_regression {
         .unwrap();
         let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
         let provider = Arc::new(
-            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+            crate::ingestion::live_table::LiveTable::new(
                 Arc::clone(&schema),
-                Arc::new(crate::table_provider::SegmentTable::new(
-                    Arc::clone(&schema),
-                    Vec::new(),
-                    Arc::clone(&cache),
-                )),
+                Vec::new(),
                 Arc::new(std::sync::RwLock::new(vec![Arc::clone(&hot)])),
                 cache,
             )
@@ -3564,8 +3556,8 @@ mod mutable_gap_regression {
         provider
             .refresh_from_catalog(&catalog, "gap_seal_window")
             .unwrap();
-        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
-        crate::ingestion::mutable_table_provider::register_table_provider(
+        let providers = crate::ingestion::live_table::new_live_table_registry();
+        crate::ingestion::live_table::register_live_table(
             &providers,
             "gap_seal_window",
             Arc::clone(&provider),
@@ -3597,7 +3589,9 @@ mod mutable_gap_regression {
         // planner registry (recovery.rs); resolution captures the hot rows too.
         ctx.register_table(
             "public.gap_seal_window",
-            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+            Arc::new(crate::table_provider::FlareTable::live(Arc::clone(
+                &provider,
+            ))) as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .unwrap();
 

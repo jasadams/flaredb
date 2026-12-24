@@ -29,7 +29,7 @@ use tempfile::TempDir;
 
 use rust_olap::catalog::BloomFilterColumnConfig;
 use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 use crate::common;
 
@@ -207,10 +207,10 @@ fn find_pruning_metric(plan: &dyn ExecutionPlan, name: &str) -> Option<(usize, u
 /// Count the number of file partitions (segments) in the scan node.
 ///
 /// Walks the plan tree to find the `DataSourceExec` node (which is where our
-/// `SegmentTable` produces its scan) and returns its partition count. Each
+/// `FlareTable` produces its scan) and returns its partition count. Each
 /// surviving segment file becomes one partition.
 fn count_scan_partitions(plan: &dyn ExecutionPlan) -> Option<usize> {
-    // DataSourceExec is the leaf scan node produced by SegmentTable::scan().
+    // DataSourceExec is the leaf scan node produced by FlareTable::scan().
     if plan.name() == "DataSourceExec" {
         return Some(plan.properties().output_partitioning().partition_count());
     }
@@ -379,7 +379,7 @@ async fn bloom_filter_prunes_absent_segment() {
     let (_schema2, seg2_path, rc2, seg2_path_file) =
         write_test_segment(&csv2, "cities", &data_dir, None, Some(&bloom_configs)).await;
 
-    // Create SegmentTable WITH bloom filter pruning enabled via ParquetSegments.
+    // Create FlareTable WITH bloom filter pruning enabled via ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
         Arc::new(local_segment(
             seg1_path,
@@ -394,7 +394,7 @@ async fn bloom_filter_prunes_absent_segment() {
             seg2_path_file,
         )),
     ];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema1,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -476,7 +476,7 @@ async fn bloom_filter_safe_fallback_without_bloom_data() {
         rc,
         seg_path_file,
     ))];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -542,7 +542,7 @@ async fn inverted_index_prunes_segments() {
     let (_schema2, seg2_path, rc2, seg2_path_file) =
         write_test_segment(&csv2, "inv_test", &data_dir, Some(&inv_columns), None).await;
 
-    // Create SegmentTable — inverted indexes loaded lazily by ParquetSegments.
+    // Create FlareTable — inverted indexes loaded lazily by ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
         Arc::new(local_segment(
             seg1_path,
@@ -557,7 +557,7 @@ async fn inverted_index_prunes_segments() {
             seg2_path_file,
         )),
     ];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema1,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -630,7 +630,7 @@ async fn inverted_index_row_group_pruning() {
         indexes,
     } = build_target_segment_with_inverted_index(&seg_dir);
 
-    // Create SegmentTable and query for TARGET.
+    // Create FlareTable and query for TARGET.
     let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(
         ParquetSegment::new(
             seg_dir.clone(),
@@ -647,7 +647,7 @@ async fn inverted_index_row_group_pruning() {
             None,
         ),
     )];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -786,7 +786,7 @@ async fn inverted_index_row_group_pruning_s3() {
     // Sanity: the segment must report the s3 URL so build_group_scan_config sees
     // is_local == false. (parquet_path is exercised indirectly via scan below.)
     let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(segment)];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -917,7 +917,7 @@ async fn correctness_regression_results_identical() {
             seg2_path_file,
         )),
     ];
-    let pruning_table = SegmentTable::new(
+    let pruning_table = FlareTable::new(
         Arc::clone(&schema1),
         pruning_segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -950,7 +950,7 @@ async fn correctness_regression_results_identical() {
             seg2b_path_file,
         )),
     ];
-    let no_pruning_table = SegmentTable::new(
+    let no_pruning_table = FlareTable::new(
         schema1b,
         no_pruning_segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -1092,7 +1092,7 @@ async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         Arc::clone(&schema),
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -1213,7 +1213,7 @@ async fn remote_bloom_prunes_segments_with_overlapping_stat_ranges() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         Arc::clone(&schema),
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -1561,7 +1561,7 @@ async fn selectivity_gate_skips_inverted_when_bloom_available() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         Arc::clone(&schema),
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -1661,7 +1661,7 @@ async fn inverted_probe_fires_when_bloom_not_available() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         Arc::clone(&schema),
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -2192,7 +2192,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         Arc::clone(&schema),
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(NUM_SEGMENTS)),
@@ -2337,7 +2337,7 @@ async fn bloom_on_read_disabled_preserves_plan_time_pruning() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         Arc::clone(&schema),
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -2415,7 +2415,7 @@ async fn bloom_on_read_disabled_results_correct() {
     }
 
     let schema = schema.expect("at least one segment");
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         Arc::clone(&schema),
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),

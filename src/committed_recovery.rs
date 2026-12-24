@@ -25,7 +25,7 @@ use crate::index_cache::{
 use crate::index_state::{
     INDEXES_FILENAME, IndexRecord, IndexRecordState, SegmentIndexes, SidecarKind,
 };
-use crate::ingestion::mutable_table_provider::MutableTableProvider;
+use crate::ingestion::live_table::LiveTable;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::upsert::manager::PartitionUpsertManager;
 use crate::upsert::{PkIndexRegistry, UpsertConfig};
@@ -175,7 +175,7 @@ pub async fn recover_after_failed_stop(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     targets: RecoveryTargets<'_>,
-    provider: &MutableTableProvider,
+    provider: &LiveTable,
     table: &str,
 ) -> Result<()> {
     targets.pk_index_registry.release_table(table)?;
@@ -188,7 +188,7 @@ pub async fn recover_after_failed_stop(
 /// The table is missing or a lock is poisoned.
 pub fn publish_no_segments(
     catalog: &Arc<RwLock<Catalog>>,
-    provider: &MutableTableProvider,
+    provider: &LiveTable,
     table: &str,
 ) -> Result<()> {
     provider.with_publication(catalog, table, || {
@@ -276,7 +276,7 @@ async fn recover_table(
     catalog: &Arc<RwLock<Catalog>>,
     targets: RecoveryTargets<'_>,
     table: &str,
-    provider: Option<&MutableTableProvider>,
+    provider: Option<&LiveTable>,
 ) -> Result<()> {
     let committed = targets.sink.capture_committed_snapshot(table).await?;
     let files: &[CommittedDataFile] = committed.as_ref().map_or(&[], |view| &view.data_files);

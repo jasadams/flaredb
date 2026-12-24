@@ -24,13 +24,11 @@ use rust_olap::iceberg_sink::{IcebergSink, SegmentWriteConfig};
 use rust_olap::index_cache::{
     BloomFilterCache, CacheableIndex, InvertedIndexCache, StarTreeIndexCache,
 };
-use rust_olap::ingestion::{
-    mutable_segment::MutableSegment, mutable_table_provider::MutableTableProvider,
-};
+use rust_olap::ingestion::{live_table::LiveTable, mutable_segment::MutableSegment};
 use rust_olap::object_storage::{self, ObjectStorageConfig};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::schema_provider::OlapSchema;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
 
 const TENANT: &str = "tenant-193";
@@ -139,7 +137,7 @@ struct Fixture {
     bloom: Arc<BloomFilterCache>,
     bitmaps: BitmapRegistry,
     source: Arc<MutableSegment>,
-    provider: Arc<MutableTableProvider>,
+    provider: Arc<LiveTable>,
     cold: Vec<SegmentMetadata>,
     remote: Option<Arc<ObjectStorageConfig>>,
     io: Option<Arc<common::CountingObjectStore>>,
@@ -254,9 +252,9 @@ impl Fixture {
                 )
                 .unwrap();
         }
-        let empty = Arc::new(SegmentTable::new(schema(), Vec::new(), Arc::clone(&pq)));
+        let empty = Vec::new();
         let provider = Arc::new(
-            MutableTableProvider::new(
+            LiveTable::new(
                 schema(),
                 empty,
                 Arc::new(RwLock::new(vec![Arc::clone(&source)])),
@@ -273,8 +271,11 @@ impl Fixture {
             ),
         );
         provider.refresh_from_catalog(&catalog, "events").unwrap();
-        ctx.register_table("public.events", provider.clone() as Arc<dyn TableProvider>)
-            .unwrap();
+        ctx.register_table(
+            "public.events",
+            Arc::new(FlareTable::live(provider.clone())) as Arc<dyn TableProvider>,
+        )
+        .unwrap();
         let io = config.as_ref().map(|config| {
             let store = Arc::new(common::CountingObjectStore::new(
                 object_storage::build_object_store(config).unwrap(),

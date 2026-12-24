@@ -579,7 +579,7 @@ async fn flight_accepts_session_statements_and_rejects_ddl_dml_and_copy() {
         "SET must not mutate the shared session"
     );
 
-    // The rows still come from the live MutableTableProvider.
+    // The rows still come from the live LiveTable.
     let info = client
         .execute("SELECT id FROM events ORDER BY id".to_owned(), None)
         .await

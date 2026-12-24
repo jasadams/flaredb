@@ -845,7 +845,7 @@ mod tests {
                 memory_pool,
             },
             crate::repl::IndexCaches {
-                // Zero budget mirrors OlapSchema::table — the SegmentTable path
+                // Zero budget mirrors OlapSchema::table — the FlareTable path
                 // does not use star-tree indexes.
                 star_tree: Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
                 inverted: Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),

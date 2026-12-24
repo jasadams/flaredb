@@ -18,7 +18,7 @@
 //!
 //! # How the two arms are configured and measured
 //!
-//! Both arms run the **real production provider** (`SegmentTable`), and differ
+//! Both arms run the **real production provider** (`FlareTable`), and differ
 //! in exactly two session fields, carried by
 //! `rust_olap::scan_bloom_policy::ScanBloomPolicy`:
 //!
@@ -30,7 +30,7 @@
 //! Because both arms are the same provider, **one counting `ObjectStore`
 //! registered on the session sees every read on both**: plan-time footers,
 //! plan-time bloom loads and execution reads. Plan-time I/O reaches that store
-//! because `SegmentTable::scan` resolves the store from the session `RuntimeEnv`
+//! because `FlareTable::scan` resolves the store from the session `RuntimeEnv`
 //! (the FLA-198 seam) and hands it to each segment, instead of resolving its own
 //! through the process-global store cache. The tables below are therefore
 //! directly comparable; no figure is estimated or borrowed from another
@@ -75,7 +75,7 @@ use rust_olap::index_cache::BloomFilterCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::scan_bloom_policy::ScanBloomPolicy;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 use crate::common;
 
@@ -373,7 +373,7 @@ fn probe_bucket(tag: &str) -> String {
 // The provider both arms run
 // ---------------------------------------------------------------------------
 
-/// A `SegmentTable` over the fixture objects, wired as production does when S3 is
+/// A `FlareTable` over the fixture objects, wired as production does when S3 is
 /// configured: `ParquetSegment`s carry the object-store config and the shared
 /// bloom cache, and the session is built from `default_session_config()`.
 ///
@@ -386,7 +386,7 @@ fn provider_table(
     bloom_cache: &Arc<BloomFilterCache>,
     metadata_cache: &Arc<ParquetMetadataCache>,
     files: &[(String, u64)],
-) -> Arc<SegmentTable> {
+) -> Arc<FlareTable> {
     use rust_olap::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
 
     let schema = fixture_schema();
@@ -419,7 +419,7 @@ fn provider_table(
         segments.push(Arc::new(segment));
     }
 
-    Arc::new(SegmentTable::new(
+    Arc::new(FlareTable::new(
         schema,
         segments,
         Arc::clone(metadata_cache),
@@ -462,7 +462,7 @@ struct Fixture {
 /// policy, and return its cold and warm cost.
 ///
 /// Both bloom sources are session-scoped now (FLA-198), so this is the real
-/// `SegmentTable` path with the strategy chosen by session configuration rather
+/// `FlareTable` path with the strategy chosen by session configuration rather
 /// than by editing src/. One counting store is registered on the session, and
 /// because plan-time and execution reads both travel the session's store they
 /// are counted by the same instrument — that is the point of the (C) seam.

@@ -16,15 +16,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
-use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::catalog::{Session, TableProvider};
-use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::union::UnionExec;
 
 use super::mutable_segment::MutableSegment;
 use crate::catalog::Catalog;
@@ -33,61 +25,60 @@ use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use crate::parquet_metadata_cache::ParquetMetadataCache;
+use crate::parquet_segment::ParquetSegment;
 use crate::table_snapshot::{MutableSegmentView, TableSnapshot, next_mutable_snapshot};
 
-/// Shared registry mapping `table_name → live MutableTableProvider`.
+/// Shared registry mapping `table_name → live table`.
 ///
-/// Ingestion registers each table's provider here when streaming starts so
+/// Ingestion registers each live table here when streaming starts so
 /// that background tasks (e.g. index builds) can publish the new segment set
 /// through the same snapshot path.
-pub type TableProviderRegistry = Arc<RwLock<HashMap<String, Arc<MutableTableProvider>>>>;
+pub type LiveTableRegistry = Arc<RwLock<HashMap<String, Arc<LiveTable>>>>;
 
-/// Create a new empty table provider registry.
+/// Create a new empty live table registry.
 #[must_use]
-pub fn new_table_provider_registry() -> TableProviderRegistry {
+pub fn new_live_table_registry() -> LiveTableRegistry {
     Arc::new(RwLock::new(HashMap::new()))
 }
 
-/// Register a table's live provider so background tasks can refresh it.
-pub fn register_table_provider(
-    registry: &TableProviderRegistry,
+/// Register a live table so background tasks can refresh it.
+pub fn register_live_table(
+    registry: &LiveTableRegistry,
     table_name: &str,
-    provider: Arc<MutableTableProvider>,
+    provider: Arc<LiveTable>,
 ) -> Result<()> {
     let mut reg = registry
         .write()
-        .map_err(|e| anyhow::anyhow!("table provider registry lock poisoned: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("live table registry lock poisoned: {e}"))?;
     reg.insert(table_name.to_owned(), provider);
     drop(reg);
     Ok(())
 }
 
-/// Remove a table's provider from the registry (e.g. when ingestion stops).
-pub fn deregister_table_provider(registry: &TableProviderRegistry, table_name: &str) -> Result<()> {
+/// Remove a live table from the registry (e.g. when ingestion stops).
+pub fn deregister_live_table(registry: &LiveTableRegistry, table_name: &str) -> Result<()> {
     let mut reg = registry
         .write()
-        .map_err(|e| anyhow::anyhow!("table provider registry lock poisoned: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("live table registry lock poisoned: {e}"))?;
     reg.remove(table_name);
     drop(reg);
     Ok(())
 }
 
-/// Look up a table's live provider.
+/// Look up a live table.
 #[must_use]
-pub fn get_table_provider(
-    registry: &TableProviderRegistry,
-    table_name: &str,
-) -> Option<Arc<MutableTableProvider>> {
+pub fn get_live_table(registry: &LiveTableRegistry, table_name: &str) -> Option<Arc<LiveTable>> {
     let reg = registry.read().ok()?;
     reg.get(table_name).map(Arc::clone)
 }
 
-/// A `DataFusion` [`TableProvider`] that presents both immutable Parquet
-/// segments and in-memory mutable segments as a single logical table.
+/// A table being ingested into: the writer side of its sealed segments and
+/// in-memory rows. Queries read it through
+/// [`crate::table_provider::FlareTable`].
 ///
 /// The reader-facing view is one immutable [`TableSnapshot`]. The mutable
 /// segment list behind it is written only by this table's writers.
-pub struct MutableTableProvider {
+pub struct LiveTable {
     schema: SchemaRef,
     seal_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes snapshot publication: every writer holds it while it mutates
@@ -122,37 +113,49 @@ pub struct MutableTableProvider {
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
 }
 
-impl fmt::Debug for MutableTableProvider {
+impl fmt::Debug for LiveTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let snapshot = self
             .snapshot
             .read()
             .ok()
             .map(|snapshot| Arc::clone(&snapshot));
-        f.debug_struct("MutableTableProvider")
+        f.debug_struct("LiveTable")
             .field("schema", &self.schema)
             .field("snapshot", &snapshot)
             .finish_non_exhaustive()
     }
 }
 
-impl MutableTableProvider {
-    /// Create a new `MutableTableProvider` from the table schema, an initial
-    /// immutable provider (typically a `SegmentTable`) and the shared list of
-    /// active mutable segments.
+impl LiveTable {
+    /// Create a live table from its schema, the sealed segments it starts with
+    /// and the shared list of active mutable segments.
     ///
-    /// The provided immutable provider seeds the snapshot. Catalog-backed
-    /// callers then publish the catalog's current segment set with
-    /// [`Self::refresh_from_catalog`]; the seed exists so tests and callers
-    /// that hold an already-built provider need no second source of truth.
+    /// Catalog-backed callers then publish the catalog's current segment set
+    /// with [`Self::refresh_from_catalog`]; the seed exists so tests that hold
+    /// already-built segments need no second source of truth.
     pub fn new(
         schema: SchemaRef,
-        immutable_table: Arc<dyn TableProvider>,
+        segments: Vec<Arc<ParquetSegment>>,
         mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Result<Self> {
-        let seed = Self::seed_snapshot(Arc::clone(&schema), &immutable_table, &mutable_segments)?;
-        drop(immutable_table);
+        let metadata = segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .catalog_metadata()
+                    .context("initial immutable segment has no catalog identity")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let seed = TableSnapshot::new(
+            None,
+            Arc::clone(&schema),
+            Arc::from(metadata),
+            Arc::from(segments),
+            Self::mutable_views(&mutable_segments)?,
+            None,
+        );
         Ok(Self {
             schema,
             seal_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -170,41 +173,14 @@ impl MutableTableProvider {
         })
     }
 
-    fn seed_snapshot(
-        schema: SchemaRef,
-        immutable_table: &Arc<dyn TableProvider>,
-        mutable_segments: &Arc<RwLock<Vec<Arc<MutableSegment>>>>,
-    ) -> Result<TableSnapshot> {
-        let (sealed_metadata, sealed, validity) = if let Some(table) =
-            immutable_table.downcast_ref::<crate::table_provider::SegmentTable>()
-        {
-            let metadata = table
-                .segments()
-                .iter()
-                .map(|segment| {
-                    segment
-                        .catalog_metadata()
-                        .context("initial immutable segment has no catalog identity")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let validity = table.validity_generation()?.map(Arc::new);
-            (
-                Arc::from(metadata),
-                Arc::from(table.segments().to_vec()),
-                validity,
-            )
-        } else {
-            (Arc::from(Vec::new()), Arc::from(Vec::new()), None)
-        };
-        let mutable = Self::mutable_views(mutable_segments)?;
-        Ok(TableSnapshot::new(
-            None,
-            schema,
-            sealed_metadata,
-            sealed,
-            mutable,
-            validity,
-        ))
+    #[must_use]
+    pub const fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    #[must_use]
+    pub const fn parquet_metadata_cache(&self) -> &Arc<ParquetMetadataCache> {
+        &self.parquet_metadata_cache
     }
 
     fn mutable_views(
@@ -551,225 +527,6 @@ impl MutableTableProvider {
             })
             .collect()
     }
-
-    /// Freeze the existing in-memory hot tier alongside admitted cold metadata.
-    /// The caller holds native catalog/retirement serialization. Memoized Arrow
-    /// snapshots clone buffers; no raw history or query result is materialized.
-    ///
-    /// The production caller is [`crate::schema_provider::OlapSchema`], which
-    /// builds this view for every query. It is public so a test can give the cold
-    /// side a provider that records what reaches it.
-    ///
-    /// # Errors
-    /// `batches` do not match the table's schema.
-    pub fn admit_with_immutable(
-        &self,
-        immutable: Arc<dyn TableProvider>,
-        batches: Vec<RecordBatch>,
-    ) -> Result<Arc<dyn TableProvider>> {
-        let hot =
-            datafusion::datasource::MemTable::try_new(Arc::clone(&self.schema), vec![batches])?;
-        Ok(Arc::new(AdmittedMutableProvider {
-            schema: Arc::clone(&self.schema),
-            immutable,
-            hot,
-        }))
-    }
-}
-
-#[async_trait]
-impl TableProvider for MutableTableProvider {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let t_scan = std::time::Instant::now();
-
-        tracing::debug!(
-            target: "query_profile",
-            filters = filters.len(),
-            ?limit,
-            projection = projection.map(std::vec::Vec::len),
-            "MutableTableProvider::scan",
-        );
-        let proj_slice = projection
-            .filter(|v| !v.is_empty())
-            .map(std::vec::Vec::as_slice)
-            .map(<[usize]>::to_vec);
-        let projected = proj_slice.is_some();
-        let snapshot = self
-            .snapshot()
-            .map_err(|error| datafusion::common::DataFusionError::Execution(error.to_string()))?;
-        let schema = Arc::clone(&self.schema);
-        let cache = Arc::clone(&self.parquet_metadata_cache);
-        let (immutable, snapshots) = tokio::task::spawn_blocking(move || {
-            let batches = snapshot.materialize_mutable(proj_slice.as_deref())?;
-            let immutable = snapshot.sealed_table(Arc::clone(&schema), cache);
-            Ok::<_, anyhow::Error>((immutable, batches))
-        })
-        .await
-        .map_err(|error| {
-            datafusion::common::DataFusionError::Execution(format!(
-                "mutable capture task failed: {error}"
-            ))
-        })?
-        .map_err(|error| datafusion::common::DataFusionError::Execution(error.to_string()))?;
-
-        let immutable_plan = immutable.scan(state, projection, filters, limit).await?;
-
-        // Build one MemoryExec plan from the snapshot's mutable rows.
-        // When we projected during snapshot, the batches already have the
-        // projected schema, so pass projection=None to MemorySourceConfig.
-        let mut mutable_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
-        if !snapshots.is_empty() {
-            let mem_plan = if projected {
-                let batch_schema = snapshots[0].schema();
-                MemorySourceConfig::try_new_exec(&[snapshots], batch_schema, None)?
-            } else {
-                MemorySourceConfig::try_new_exec(
-                    &[snapshots],
-                    Arc::clone(&self.schema),
-                    projection.cloned(),
-                )?
-            };
-            mutable_plans.push(mem_plan);
-        }
-
-        // Determine whether the immutable plan produces any data. An EmptyExec
-        // with no rows means there are no Parquet segments.
-        let immutable_is_empty = immutable_plan.downcast_ref::<EmptyExec>().is_some();
-        let plan = match (immutable_is_empty, mutable_plans.is_empty()) {
-            // No mutable data — return the immutable plan as-is (may be
-            // EmptyExec if there are no Parquet segments either).
-            (_, true) => Ok(immutable_plan),
-
-            // Only mutable segments have data.
-            (true, false) => UnionExec::try_new(mutable_plans),
-
-            // Both have data — union everything together.
-            (false, false) => {
-                let mut all_plans = Vec::with_capacity(1 + mutable_plans.len());
-                all_plans.push(immutable_plan);
-                all_plans.extend(mutable_plans);
-                UnionExec::try_new(all_plans)
-            }
-        };
-
-        tracing::debug!(
-            target: "query_profile",
-            total_us = t_scan.elapsed().as_micros(),
-            "MutableTableProvider::scan complete",
-        );
-
-        plan
-    }
-}
-
-/// Query-owned hot batches plus a generation-bound cold provider.
-#[derive(Debug)]
-struct AdmittedMutableProvider {
-    schema: SchemaRef,
-    immutable: Arc<dyn TableProvider>,
-    hot: datafusion::datasource::MemTable,
-}
-#[async_trait]
-impl TableProvider for AdmittedMutableProvider {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters
-            .iter()
-            .map(|filter| {
-                if filter.is_volatile() {
-                    TableProviderFilterPushDown::Unsupported
-                } else {
-                    // Children provide pruning hints; the union always retains
-                    // an exact residual above both frozen inputs.
-                    TableProviderFilterPushDown::Inexact
-                }
-            })
-            .collect())
-    }
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let cold_filters = admitted_child_filters(self.immutable.as_ref(), filters)?;
-        let hot_filters = admitted_child_filters(&self.hot, filters)?;
-        // Limits apply after the upper residual, including when a child accepts
-        // no hints. Limiting unfiltered candidates could discard the first match.
-        let child_limit = if filters.is_empty() { limit } else { None };
-        let cold = self
-            .immutable
-            .scan(state, projection, &cold_filters, child_limit)
-            .await?;
-        let hot = self
-            .hot
-            .scan(state, projection, &hot_filters, child_limit)
-            .await?;
-        UnionExec::try_new(vec![cold, hot])
-    }
-}
-
-/// Respect each frozen child's filter contract without duplicating volatile
-/// evaluation. An unsupported hint remains exclusively in the upper residual.
-fn admitted_child_filters(
-    child: &dyn TableProvider,
-    filters: &[Expr],
-) -> datafusion::common::Result<Vec<Expr>> {
-    let candidates: Vec<_> = filters
-        .iter()
-        .filter(|filter| !filter.is_volatile())
-        .collect();
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let capabilities = child.supports_filters_pushdown(&candidates)?;
-    if capabilities.len() != candidates.len() {
-        return Err(datafusion::common::DataFusionError::Internal(format!(
-            "admitted child returned {} filter capabilities for {} expressions",
-            capabilities.len(),
-            candidates.len(),
-        )));
-    }
-    Ok(candidates
-        .into_iter()
-        .zip(capabilities)
-        .filter_map(|(filter, capability)| match capability {
-            TableProviderFilterPushDown::Exact | TableProviderFilterPushDown::Inexact => {
-                Some(filter.clone())
-            }
-            TableProviderFilterPushDown::Unsupported => None,
-        })
-        .collect())
 }
 
 #[cfg(test)]
@@ -782,7 +539,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::table_provider::SegmentTable;
+    use crate::table_provider::FlareTable;
+    use datafusion::arrow::array::RecordBatch;
 
     /// Helper: write a small CSV file and return its path.
     fn write_csv(dir: &std::path::Path, name: &str, content: &str) -> std::path::PathBuf {
@@ -835,13 +593,9 @@ mod tests {
             .unwrap();
         let list = Arc::new(RwLock::new(vec![Arc::clone(&source)]));
         let provider = Arc::new(
-            MutableTableProvider::new(
+            LiveTable::new(
                 Arc::clone(&schema),
-                Arc::new(SegmentTable::new(
-                    Arc::clone(&schema),
-                    vec![],
-                    Arc::new(ParquetMetadataCache::new(0)),
-                )),
+                vec![],
                 list,
                 Arc::new(ParquetMetadataCache::new(0)),
             )
@@ -887,13 +641,9 @@ mod tests {
     async fn append_publication_increases_only_the_visible_row_count() {
         let schema = test_schema();
         let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
-        let provider = MutableTableProvider::new(
+        let provider = LiveTable::new(
             Arc::clone(&schema),
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                vec![],
-                Arc::new(ParquetMetadataCache::new(0)),
-            )),
+            vec![],
             Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
             Arc::new(ParquetMetadataCache::new(0)),
         )
@@ -944,11 +694,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![seg],
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let immutable_table = vec![seg];
 
         // Create a mutable segment with different data.
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -966,8 +712,8 @@ mod tests {
 
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
 
-        // Create the MutableTableProvider and register it with DataFusion.
-        let provider = MutableTableProvider::new(
+        // Create the LiveTable and register it with DataFusion.
+        let provider = LiveTable::new(
             schema,
             immutable_table,
             mutable_segments,
@@ -975,8 +721,11 @@ mod tests {
         )
         .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        ctx.register_table("hybrid_test", Arc::new(provider))
-            .expect("register_table should succeed");
+        ctx.register_table(
+            "hybrid_test",
+            Arc::new(FlareTable::live(Arc::new(provider))),
+        )
+        .expect("register_table should succeed");
 
         // Query: COUNT(*) should return 4 (2 immutable + 2 mutable rows).
         let df = ctx
@@ -1027,11 +776,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![seg],
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let immutable_table = vec![seg];
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -1042,7 +787,7 @@ mod tests {
             .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
-        let provider = MutableTableProvider::new(
+        let provider = LiveTable::new(
             schema,
             immutable_table,
             mutable_segments,
@@ -1050,8 +795,11 @@ mod tests {
         )
         .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        ctx.register_table("filter_hybrid", Arc::new(provider))
-            .expect("register_table should succeed");
+        ctx.register_table(
+            "filter_hybrid",
+            Arc::new(FlareTable::live(Arc::new(provider))),
+        )
+        .expect("register_table should succeed");
 
         // Filter: population > 12_000_000 should match Tokyo (immutable) and
         // Shanghai (mutable).
@@ -1069,9 +817,9 @@ mod tests {
     /// provider and return the visible total. Registers a fresh
     /// `SessionContext` each call so DataFusion re-plans against the provider's
     /// current immutable+mutable state (AC3: this exercises `provider.scan`).
-    async fn count_via_scan(provider: &Arc<MutableTableProvider>, table_name: &str) -> i64 {
+    async fn count_via_scan(provider: &Arc<LiveTable>, table_name: &str) -> i64 {
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        ctx.register_table(table_name, Arc::clone(provider) as Arc<dyn TableProvider>)
+        ctx.register_table(table_name, Arc::new(FlareTable::live(Arc::clone(provider))))
             .expect("register_table should succeed");
         let df = ctx
             .sql(&format!("SELECT COUNT(*) AS cnt FROM {table_name}"))
@@ -1092,11 +840,7 @@ mod tests {
         let schema = test_schema();
 
         // Empty immutable table (no Parquet segments).
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![],
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let immutable_table = vec![];
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -1107,7 +851,7 @@ mod tests {
             .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
-        let provider = MutableTableProvider::new(
+        let provider = LiveTable::new(
             schema,
             immutable_table,
             mutable_segments,
@@ -1115,8 +859,11 @@ mod tests {
         )
         .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        ctx.register_table("mutable_only", Arc::new(provider))
-            .expect("register_table should succeed");
+        ctx.register_table(
+            "mutable_only",
+            Arc::new(FlareTable::live(Arc::new(provider))),
+        )
+        .expect("register_table should succeed");
 
         let df = ctx
             .sql("SELECT city, population FROM mutable_only")
@@ -1132,14 +879,10 @@ mod tests {
     async fn scan_both_empty_returns_empty() {
         let schema = test_schema();
 
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![],
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let immutable_table = vec![];
         let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
-        let provider = MutableTableProvider::new(
+        let provider = LiveTable::new(
             schema,
             immutable_table,
             mutable_segments,
@@ -1147,8 +890,11 @@ mod tests {
         )
         .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        ctx.register_table("empty_hybrid", Arc::new(provider))
-            .expect("register_table should succeed");
+        ctx.register_table(
+            "empty_hybrid",
+            Arc::new(FlareTable::live(Arc::new(provider))),
+        )
+        .expect("register_table should succeed");
 
         let df = ctx
             .sql("SELECT COUNT(*) AS cnt FROM empty_hybrid")
@@ -1173,11 +919,7 @@ mod tests {
     async fn scan_multiple_mutable_segments() {
         let schema = test_schema();
 
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![],
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let immutable_table = vec![];
 
         // Create two mutable segments (simulating two Kafka partitions).
         let seg1 = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -1197,7 +939,7 @@ mod tests {
         .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![seg1, seg2]));
-        let provider = MutableTableProvider::new(
+        let provider = LiveTable::new(
             schema,
             immutable_table,
             mutable_segments,
@@ -1205,8 +947,11 @@ mod tests {
         )
         .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        ctx.register_table("multi_mutable", Arc::new(provider))
-            .expect("register_table should succeed");
+        ctx.register_table(
+            "multi_mutable",
+            Arc::new(FlareTable::live(Arc::new(provider))),
+        )
+        .expect("register_table should succeed");
 
         let df = ctx
             .sql("SELECT COUNT(*) AS cnt FROM multi_mutable")

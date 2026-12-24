@@ -845,8 +845,9 @@ fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::Ta
         .ok()
         .and_then(|provider| {
             provider
-                .downcast_ref::<crate::schema_provider::CapturedProvider>()
-                .map(|captured| Arc::clone(captured.snapshot()))
+                .downcast_ref::<crate::table_provider::FlareTable>()
+                .and_then(crate::table_provider::FlareTable::snapshot)
+                .map(Arc::clone)
         })
 }
 
@@ -2429,7 +2430,7 @@ mod tests {
         let parts = crate::session::SessionParts::new(optimizer, query_planner, sink);
         let ctx = crate::session::build_session(parts).expect("build FlareDB session");
 
-        // Register the table using our SegmentTable provider.
+        // Register the table using our FlareTable provider.
         let cat = catalog.read().expect("read catalog");
         let table_meta = cat.get_table("cities").expect("table should exist");
         let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = table_meta
@@ -2446,7 +2447,7 @@ mod tests {
             .collect();
         drop(cat);
 
-        let table = crate::table_provider::SegmentTable::new(
+        let table = crate::table_provider::FlareTable::new(
             schema,
             segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -2935,7 +2936,7 @@ mod tests {
             })
             .collect();
         drop(cat);
-        let table = crate::table_provider::SegmentTable::new(
+        let table = crate::table_provider::FlareTable::new(
             schema,
             segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),

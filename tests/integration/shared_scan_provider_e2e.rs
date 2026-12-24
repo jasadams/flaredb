@@ -28,7 +28,7 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, reaggregate};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 fn catalog_schema(catalog: &Arc<RwLock<Catalog>>) -> SchemaRef {
     Arc::clone(
@@ -59,9 +59,10 @@ fn schema() -> SchemaRef {
 
 #[derive(Debug)]
 struct InvalidateAfterScan {
-    inner: SegmentTable,
+    sealed: Arc<ParquetSegment>,
     registry: BitmapRegistry,
     segment: String,
+    schema: SchemaRef,
     scans: AtomicUsize,
     projections: std::sync::Mutex<Vec<Option<Vec<usize>>>>,
 }
@@ -80,7 +81,7 @@ fn publish_invalidation(
 #[async_trait::async_trait]
 impl TableProvider for InvalidateAfterScan {
     fn schema(&self) -> SchemaRef {
-        self.inner.schema()
+        Arc::clone(&self.schema)
     }
     fn table_type(&self) -> TableType {
         TableType::Base
@@ -94,10 +95,13 @@ impl TableProvider for InvalidateAfterScan {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         self.projections.lock().unwrap().push(projection.cloned());
         // Production captures a frozen publication snapshot before scanning.
-        let admitted = self
-            .inner
-            .publication_snapshot()
-            .expect("validity registry poisoned");
+        let admitted = FlareTable::new(
+            Arc::clone(&self.schema),
+            vec![Arc::new(self.sealed.publication_snapshot().with_validity(
+                get_bitmap(&self.registry, "events", &self.segment),
+            ))],
+            Arc::new(ParquetMetadataCache::new(16)),
+        );
         let captured = admitted.scan(state, projection, filters, limit).await?;
         if self.scans.fetch_add(1, Ordering::SeqCst) == 0 {
             // The writer publishes a new generation after this scan captured
@@ -163,14 +167,9 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
             .into_owned(),
         std::fs::metadata(directory.join("data.parquet")).map_or(0, |m| m.len()),
     ));
-    let inner = SegmentTable::new(
-        schema,
-        vec![Arc::clone(&segment)],
-        Arc::new(ParquetMetadataCache::new(16)),
-    )
-    .with_validity_source(Arc::clone(&registry), "events".to_owned());
     let provider = Arc::new(InvalidateAfterScan {
-        inner,
+        sealed: Arc::clone(&segment),
+        schema,
         registry: Arc::clone(&registry),
         segment: "segment".to_owned(),
         scans: AtomicUsize::new(0),
@@ -794,7 +793,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     );
     ctx.register_table(
         "events",
-        Arc::new(SegmentTable::new(
+        Arc::new(FlareTable::new(
             schema,
             vec![segment],
             Arc::new(ParquetMetadataCache::new(16)),
@@ -979,11 +978,11 @@ async fn mutable_sealed_upsert_fixture() -> (
     Arc<rust_olap::ingestion::mutable_segment::MutableSegment>,
     BitmapRegistry,
     String,
-    Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>,
+    Arc<rust_olap::ingestion::live_table::LiveTable>,
     Arc<RwLock<Catalog>>,
 ) {
+    use rust_olap::ingestion::live_table::LiveTable;
     use rust_olap::ingestion::mutable_segment::MutableSegment;
-    use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
     use std::collections::HashMap;
 
     let temporary = tempfile::tempdir().unwrap();
@@ -1033,12 +1032,9 @@ async fn mutable_sealed_upsert_fixture() -> (
         Arc::new(StarTreeIndexCache::new(0)),
     ));
     let metadata = Arc::new(ParquetMetadataCache::new(16));
-    let provider = MutableTableProvider::new(
+    let provider = LiveTable::new(
         Arc::clone(&schema),
-        Arc::new(
-            SegmentTable::new(schema, vec![immutable], Arc::clone(&metadata))
-                .with_validity_source(Arc::clone(&registry), "events".to_owned()),
-        ),
+        vec![immutable],
         list,
         Arc::clone(&metadata),
     )
@@ -1059,7 +1055,7 @@ async fn mutable_sealed_upsert_fixture() -> (
     olap_schema
         .register_table(
             "events".to_owned(),
-            Arc::clone(&provider) as Arc<dyn TableProvider>,
+            Arc::new(FlareTable::live(Arc::clone(&provider))) as Arc<dyn TableProvider>,
         )
         .unwrap();
     ctx.catalog("datafusion")

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::collect;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+use rust_olap::ingestion::live_table::LiveTable;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -83,13 +83,9 @@ async fn a_native_self_join_reads_one_snapshot_while_a_seal_lands() {
     ));
     source.append(batch(&[2]), 1).expect("hot row");
     let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
-    let cold = Arc::new(rust_olap::table_provider::SegmentTable::new(
-        schema(),
-        Vec::new(),
-        Arc::clone(&cache),
-    ));
+    let cold = Vec::new();
     let provider = Arc::new(
-        MutableTableProvider::new(
+        LiveTable::new(
             schema(),
             cold,
             Arc::new(std::sync::RwLock::new(vec![Arc::clone(&source)])),
@@ -113,7 +109,9 @@ async fn a_native_self_join_reads_one_snapshot_while_a_seal_lands() {
     );
     ctx.register_table(
         "public.events",
-        Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        Arc::new(rust_olap::table_provider::FlareTable::live(Arc::clone(
+            &provider,
+        ))) as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .expect("register provider");
 

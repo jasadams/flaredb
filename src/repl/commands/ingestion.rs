@@ -6,8 +6,8 @@ use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
@@ -306,9 +306,9 @@ pub async fn handle_stop(
     }
 
     // Retain the published provider and validity generation for queries
-    // after stop; rebuilding a local-only SegmentTable would lose
+    // after stop; rebuilding a local-only FlareTable would lose
     // object-store identity and upsert validity.
-    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+    let provider = rust_olap::ingestion::live_table::get_live_table(
         &repl_state.table_provider_registry,
         table_name,
     )
@@ -395,8 +395,8 @@ async fn clear_stopped_table(
     }
 }
 
-fn stopped_provider(table_name: &str, repl_state: &ReplState) -> Result<Arc<MutableTableProvider>> {
-    rust_olap::ingestion::mutable_table_provider::get_table_provider(
+fn stopped_provider(table_name: &str, repl_state: &ReplState) -> Result<Arc<LiveTable>> {
+    rust_olap::ingestion::live_table::get_live_table(
         &repl_state.table_provider_registry,
         table_name,
     )

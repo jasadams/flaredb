@@ -47,7 +47,7 @@ use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1065,7 +1065,7 @@ async fn inverted_index_prunes_segments_during_query() {
         "the recorded inverted index should exist for segment 2"
     );
 
-    // Build the SegmentTable from ParquetSegments.
+    // Build the FlareTable from ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
         Arc::new(common::sealed_parquet_segment(
             seg1_dir,
@@ -1078,7 +1078,7 @@ async fn inverted_index_prunes_segments_during_query() {
             &meta2,
         )),
     ];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema1,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -1164,7 +1164,7 @@ async fn inverted_index_handles_compound_equality_predicates() {
         Arc::clone(&schema),
         &meta,
     ))];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -1237,7 +1237,7 @@ async fn query_works_without_inverted_index() {
         Arc::clone(&schema),
         &meta,
     ))];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -1330,7 +1330,7 @@ async fn flush_with_inverted_index_then_query() {
         common::sealed_segment(data_dir, "cities", &meta1, Arc::clone(&schema), None),
         common::sealed_segment(data_dir, "cities", &meta2, Arc::clone(&schema), None),
     ];
-    let segment_table = SegmentTable::new(
+    let segment_table = FlareTable::new(
         schema,
         segments,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),

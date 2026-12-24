@@ -12,20 +12,22 @@ use crate::health::RecoveryRegistry;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
+use crate::ingestion::live_table::LiveTable;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
+use crate::table_provider::FlareTable;
 use crate::table_snapshot::SealedHandles;
 
 /// A `DataFusion` [`SchemaProvider`] backed by the OLAP catalog.
 ///
-/// `OlapSchema` resolves table names to [`SegmentTable`] instances by reading
+/// `OlapSchema` resolves table names to [`FlareTable`] instances by reading
 /// metadata from the shared [`Catalog`]. This is the glue that lets `DataFusion`'s
 /// SQL engine query tables managed by rust-olap without manual per-table
 /// registration.
 ///
 /// The `overrides` map holds table providers that were explicitly registered
-/// via [`SchemaProvider::register_table`] (e.g., a [`MutableTableProvider`]
+/// via [`SchemaProvider::register_table`] (e.g., a live [`FlareTable`]
 /// during streaming ingestion). When a table name appears in `overrides`, the
-/// override takes precedence over the catalog-backed `SegmentTable`.
+/// override takes precedence over the catalog-backed `FlareTable`.
 pub struct OlapSchema {
     catalog: Arc<RwLock<Catalog>>,
     overrides: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
@@ -73,94 +75,23 @@ impl fmt::Debug for OlapSchema {
     }
 }
 
-/// A provider together with the one [`crate::table_snapshot::TableSnapshot`]
-/// that resolution captured for this query statement.
-///
-/// `DataFusion` resolves each distinct table reference once per statement, so the
-/// provider and the extension planner both receive this same capture: a writer
-/// publication that lands after resolution cannot give the scan and the
-/// aggregate different views of one table. `scan` delegates unchanged, so the
-/// physical plan is the delegate's.
-#[derive(Debug)]
-pub(crate) struct CapturedProvider {
-    inner: Arc<dyn TableProvider>,
-    snapshot: Arc<crate::table_snapshot::TableSnapshot>,
-}
-
-impl CapturedProvider {
-    #[must_use]
-    pub(crate) const fn new(
-        inner: Arc<dyn TableProvider>,
-        snapshot: Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Self {
-        Self { inner, snapshot }
-    }
-
-    #[must_use]
-    pub(crate) const fn snapshot(&self) -> &Arc<crate::table_snapshot::TableSnapshot> {
-        &self.snapshot
-    }
-}
-
-#[async_trait]
-impl TableProvider for CapturedProvider {
-    fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
-        self.inner.schema()
-    }
-
-    fn table_type(&self) -> datafusion::logical_expr::TableType {
-        self.inner.table_type()
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&datafusion::logical_expr::Expr],
-    ) -> datafusion::common::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>>
-    {
-        self.inner.supports_filters_pushdown(filters)
-    }
-
-    fn statistics(&self) -> Option<datafusion::common::Statistics> {
-        self.inner.statistics()
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[datafusion::logical_expr::Expr],
-        limit: Option<usize>,
-    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.inner.scan(state, projection, filters, limit).await
-    }
-}
-
-/// Freeze the published snapshot of a live streaming provider into one provider
-/// that both scans of a query statement share. The capture runs off the async
-/// workers.
-async fn freeze_live_provider(
-    provider: Arc<dyn TableProvider>,
+/// Bind a live table to the snapshot it has published now, so both scans of a
+/// query statement read the same rows. No row is read here.
+fn freeze_live_table(
+    live: &LiveTable,
     metadata_cache: Arc<ParquetMetadataCache>,
     upsert: bool,
-) -> Result<CapturedProvider, DataFusionError> {
-    tokio::task::spawn_blocking(move || -> anyhow::Result<CapturedProvider> {
-        let mutable = provider
-            .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
-            .ok_or_else(|| anyhow::anyhow!("live table provider changed type during capture"))?;
-        let snapshot = mutable.snapshot()?;
+) -> Result<FlareTable, DataFusionError> {
+    let capture = || -> anyhow::Result<FlareTable> {
+        let snapshot = live.snapshot()?;
         crate::table_snapshot::ensure_upsert_validity(
             upsert,
             snapshot.sealed_metadata(),
             snapshot.validity(),
         )?;
-        let immutable = snapshot.sealed_table(mutable.schema(), metadata_cache);
-        let hot = snapshot.materialize_mutable(None)?;
-        let inner = mutable.admit_with_immutable(Arc::new(immutable), hot)?;
-        Ok(CapturedProvider::new(inner, snapshot))
-    })
-    .await
-    .map_err(|error| DataFusionError::Execution(format!("table snapshot capture failed: {error}")))?
-    .map_err(|error| DataFusionError::External(error.into()))
+        Ok(FlareTable::over(snapshot, metadata_cache))
+    };
+    capture().map_err(|error| DataFusionError::External(error.into()))
 }
 
 /// The refusal a query against a gated table gets, or `None` when it may proceed.
@@ -292,8 +223,8 @@ impl SchemaProvider for OlapSchema {
         }
 
         // Check overrides first — an explicitly registered provider (e.g. a
-        // MutableTableProvider during streaming ingestion) takes precedence
-        // over the catalog-backed SegmentTable.
+        // LiveTable during streaming ingestion) takes precedence
+        // over the catalog-backed FlareTable.
         let override_provider = self
             .overrides
             .read()
@@ -303,24 +234,18 @@ impl SchemaProvider for OlapSchema {
             .get(name)
             .cloned();
         if let Some(provider) = override_provider {
-            // A live streaming provider is resolved once per query statement
-            // (DataFusion resolves each distinct table reference once), so freeze
-            // the snapshot it has published now: both references of a self-join
-            // read exactly these sealed segments, hot rows and validity.
-            if provider
-                .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
-                .is_some()
+            // A live table is resolved once per query statement (DataFusion
+            // resolves each distinct table reference once).
+            if let Some(live) = provider
+                .downcast_ref::<FlareTable>()
+                .and_then(FlareTable::live_table)
             {
                 let upsert = self
                     .read_catalog()?
                     .get_table(name)
                     .is_some_and(|table| table.upsert_config().is_some());
-                let captured = freeze_live_provider(
-                    provider,
-                    Arc::clone(&self.parquet_metadata_cache),
-                    upsert,
-                )
-                .await?;
+                let captured =
+                    freeze_live_table(live, Arc::clone(&self.parquet_metadata_cache), upsert)?;
                 return Ok(Some(Arc::new(captured)));
             }
             return Ok(Some(provider));
@@ -451,13 +376,9 @@ impl OlapSchema {
             kept.retain(|table, _| catalog.get_table(table).is_some());
             kept.insert(name.to_owned(), handles);
         }
-        let provider = snapshot.sealed_table(
-            Arc::clone(snapshot.schema()),
-            Arc::clone(&self.parquet_metadata_cache),
-        );
-        Ok(Some(Arc::new(CapturedProvider::new(
-            Arc::new(provider),
+        Ok(Some(Arc::new(FlareTable::over(
             snapshot,
+            Arc::clone(&self.parquet_metadata_cache),
         ))))
     }
 }
@@ -469,6 +390,7 @@ mod tests {
     use crate::health::RecoveryStatus;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
     use crate::parquet_metadata_cache::ParquetMetadataCache;
+    use crate::table_provider::FlareTable;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::prelude::SessionContext;
     use std::path::PathBuf;
@@ -632,13 +554,9 @@ mod tests {
                 metadata.size_bytes,
             ),
         );
-        let provider = crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+        let provider = crate::ingestion::live_table::LiveTable::new(
             Arc::clone(&arrow_schema),
-            Arc::new(crate::table_provider::SegmentTable::new(
-                Arc::clone(&arrow_schema),
-                vec![segment],
-                Arc::clone(&cache),
-            )),
+            vec![segment],
             Arc::new(RwLock::new(Vec::new())),
             Arc::clone(&cache),
         )
@@ -651,7 +569,10 @@ mod tests {
             Arc::clone(&cache),
         );
         schema
-            .register_table("items".into(), Arc::new(provider))
+            .register_table(
+                "items".into(),
+                Arc::new(FlareTable::live(Arc::new(provider))),
+            )
             .unwrap();
         let error = schema
             .table("items")

@@ -245,15 +245,6 @@ impl TableSnapshot {
             .collect()
     }
 
-    /// A scan of [`Self::sealed_segments`].
-    pub fn sealed_table(
-        &self,
-        schema: datafusion::arrow::datatypes::SchemaRef,
-        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
-    ) -> crate::table_provider::SegmentTable {
-        crate::table_provider::SegmentTable::new(schema, self.sealed_segments(), cache)
-    }
-
     /// Every mutable view's rows in the table schema, projected.
     ///
     /// # Errors

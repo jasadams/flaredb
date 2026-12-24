@@ -148,13 +148,13 @@ impl ActiveIngestion {
 }
 
 /// The process-wide index LRU caches threaded into [`ReplState`] so the live
-/// `MutableTableProvider` native-scan path shares the same cache instances as
+/// `LiveTable` native-scan path shares the same cache instances as
 /// `OlapSchema` and the `SegmentQuery` path (FLA-113).
 ///
 /// Bundled into one struct so [`ReplState::new`] stays under the argument-count
 /// limit and callers pass the caches as a single named group.
 pub struct IndexCaches {
-    /// Star-tree LRU cache. The `MutableTableProvider` native-scan path uses a
+    /// Star-tree LRU cache. The `LiveTable` native-scan path uses a
     /// zero-budget instance (the star-tree optimizer owns the non-zero budget on
     /// the `SegmentQueryPlanner` path), mirroring `OlapSchema::table`. The
     /// zero-budget intent lives at the single construction point in `main.rs`.
@@ -216,10 +216,9 @@ pub struct ReplState {
     /// `committed_recovery`.
     pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
     /// Shared registry of live table providers. Ingestion registers each
-    /// table's `MutableTableProvider` here so background tasks (index builds)
+    /// table's `LiveTable` here so background tasks (index builds)
     /// can refresh the immutable segment snapshot.
-    pub table_provider_registry:
-        rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    pub table_provider_registry: rust_olap::ingestion::live_table::LiveTableRegistry,
     /// Process-wide LRU cache for Parquet footer metadata. Shared with
     /// background tasks so file replacements and deletions can invalidate
     /// stale entries.
@@ -227,14 +226,14 @@ pub struct ReplState {
     /// Shared storage cache, invalidated by DROP.
     pub decoded_column_cache: Option<Arc<rust_olap::column_cache::DecodedColumnCache>>,
     /// Zero-budget star-tree LRU cache shared with the live
-    /// `MutableTableProvider` native-scan path so all four index caches are
+    /// `LiveTable` native-scan path so all four index caches are
     /// threaded from the single construction point in `main.rs` (FLA-113). The
     /// non-zero star-tree budget lives exclusively on the `SegmentQueryPlanner`
     /// path; this path uses zero budget, mirroring `OlapSchema::table`.
     pub star_tree_cache: Arc<rust_olap::index_cache::StarTreeIndexCache>,
     /// Process-wide LRU cache for inverted indexes. The same `Arc` is shared
     /// with `OlapSchema` and the `SegmentQuery` path so the live
-    /// `MutableTableProvider` native-scan path reuses one cache instance
+    /// `LiveTable` native-scan path reuses one cache instance
     /// (FLA-113).
     pub inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
     /// Process-wide LRU cache for bloom filters (see `inverted_cache`).
@@ -299,8 +298,7 @@ impl ReplState {
         let bitmap_registry =
             rust_olap::bitmap_registry::new_accounted_bitmap_registry(&memory_pool);
         let pk_index_registry = rust_olap::upsert::new_pk_index_registry(&upsert_key_store);
-        let table_provider_registry =
-            rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
+        let table_provider_registry = rust_olap::ingestion::live_table::new_live_table_registry();
 
         Self {
             ingestion_memory_pool: None,
@@ -612,7 +610,7 @@ pub async fn drop_table_command(
     let had_ingestion = repl_state.active_ingestions.contains_key(table_name);
     // What a refused DROP puts back: the published provider (session and
     // registry) and the partition mutable-segment list.
-    let provider_handle = rust_olap::ingestion::mutable_table_provider::get_table_provider(
+    let provider_handle = rust_olap::ingestion::live_table::get_live_table(
         &repl_state.table_provider_registry,
         table_name,
     );
@@ -686,8 +684,7 @@ struct RefusedDropRestore<'a> {
     data_dir: &'a Path,
     table_name: &'a str,
     session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
-    provider_handle:
-        Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
+    provider_handle: Option<Arc<rust_olap::ingestion::live_table::LiveTable>>,
     mutable_segments:
         Option<Arc<RwLock<Vec<Arc<rust_olap::ingestion::mutable_segment::MutableSegment>>>>>,
     had_ingestion: bool,
@@ -877,7 +874,7 @@ async fn undo_started_source(
     if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
         failures.push(format!("session deregistration: {error}"));
     }
-    if let Err(error) = rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+    if let Err(error) = rust_olap::ingestion::live_table::deregister_live_table(
         &repl_state.table_provider_registry,
         table_name,
     ) {
@@ -930,23 +927,21 @@ fn restore_captured_provider(
     ctx: &SessionContext,
     table_name: &str,
     session_provider: Option<Arc<dyn datafusion::catalog::TableProvider>>,
-    provider_handle: Option<
-        Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>,
-    >,
+    provider_handle: Option<Arc<rust_olap::ingestion::live_table::LiveTable>>,
     mutable_segments: Option<
         Arc<RwLock<Vec<Arc<rust_olap::ingestion::mutable_segment::MutableSegment>>>>,
     >,
     repl_state: &ReplState,
 ) -> Result<()> {
     if let Some(provider) = provider_handle {
-        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        rust_olap::ingestion::live_table::register_live_table(
             &repl_state.table_provider_registry,
             table_name,
             Arc::clone(&provider),
         )?;
         ctx.register_table(
             format!("public.{table_name}"),
-            provider as Arc<dyn datafusion::catalog::TableProvider>,
+            Arc::new(rust_olap::table_provider::FlareTable::live(provider)),
         )?;
     } else if let Some(provider) = session_provider {
         ctx.register_table(format!("public.{table_name}"), provider)?;
@@ -1020,7 +1015,7 @@ pub fn recovery_targets(
 /// Point the captured provider at the rebuilt catalog: its mutable rows belong
 /// to the aborted tasks and its sealed segments may predate an in-flight seal.
 fn refresh_captured_provider(
-    provider: Option<&Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
+    provider: Option<&Arc<rust_olap::ingestion::live_table::LiveTable>>,
     catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
 ) -> Result<()> {
