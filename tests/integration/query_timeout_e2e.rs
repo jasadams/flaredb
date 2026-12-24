@@ -269,7 +269,7 @@ async fn flight_query_over_the_timeout_returns_deadline_exceeded_within_the_marg
 }
 
 /// What the pool holds with no query running, once `sql` has been planned: the
-/// table's segment handles keep the footers planning loaded, and are counted.
+/// table's segment handles are kept between statements, and are counted.
 async fn idle_reservation(fixture: &SlowFixture, sql: &str) -> usize {
     let plan = fixture
         .ctx
@@ -593,7 +593,7 @@ async fn flight_accepts_session_statements_and_rejects_ddl_dml_and_copy() {
         "SET must not mutate the shared session"
     );
 
-    // The rows still come from the live LiveTable.
+    // The rows still come from the live table.
     let info = client
         .execute("SELECT id FROM events ORDER BY id".to_owned(), None)
         .await

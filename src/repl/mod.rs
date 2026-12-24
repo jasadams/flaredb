@@ -154,10 +154,8 @@ impl ActiveIngestion {
 /// Bundled into one struct so [`ReplState::new`] stays under the argument-count
 /// limit and callers pass the caches as a single named group.
 pub struct IndexCaches {
-    /// Star-tree LRU cache. The `LiveTable` native-scan path uses a
-    /// zero-budget instance (the star-tree optimizer owns the non-zero budget on
-    /// the `SegmentQueryPlanner` path), mirroring `OlapSchema::table`. The
-    /// zero-budget intent lives at the single construction point in `main.rs`.
+    /// Star-tree LRU cache of a live table's segment handles, which serve both
+    /// its scans and its index-answered queries.
     pub star_tree: Arc<rust_olap::index_cache::StarTreeIndexCache>,
     pub inverted: Arc<rust_olap::index_cache::InvertedIndexCache>,
     pub bloom: Arc<rust_olap::index_cache::BloomFilterCache>,
@@ -225,11 +223,9 @@ pub struct ReplState {
     pub parquet_metadata_cache: Arc<ParquetMetadataCache>,
     /// Shared storage cache, invalidated by DROP.
     pub decoded_column_cache: Option<Arc<rust_olap::column_cache::DecodedColumnCache>>,
-    /// Zero-budget star-tree LRU cache shared with the live
-    /// `LiveTable` native-scan path so all four index caches are
-    /// threaded from the single construction point in `main.rs` (FLA-113). The
-    /// non-zero star-tree budget lives exclusively on the `SegmentQueryPlanner`
-    /// path; this path uses zero budget, mirroring `OlapSchema::table`.
+    /// Process-wide star-tree LRU cache, shared with live tables so all four
+    /// index caches are threaded from the single construction point in
+    /// `main.rs` (FLA-113).
     pub star_tree_cache: Arc<rust_olap::index_cache::StarTreeIndexCache>,
     /// Process-wide LRU cache for inverted indexes. The same `Arc` is shared
     /// with `OlapSchema` and the `SegmentQuery` path so the live

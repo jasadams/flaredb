@@ -533,9 +533,6 @@ fn tables(data_dir: &Path) -> PathBuf {
 // FLA-240: startup removes what a crashed DROP left, and nothing else
 // ---------------------------------------------------------------------------
 
-/// A local table directory with no table in Iceberg is left over from a DROP
-/// that crashed between the Iceberg drop and the local delete; startup removes it
-/// and keeps the local state of catalog tables.
 /// A killed server's temporary query files are removed at the next start. A
 /// second server on the same data directory, reached through a link, is refused
 /// before it removes anything.
@@ -583,6 +580,9 @@ async fn startup_removes_temporary_query_files_a_killed_server_left() {
     server.stop();
 }
 
+/// A local table directory with no table in Iceberg is left over from a DROP
+/// that crashed between the Iceberg drop and the local delete; startup removes it
+/// and keeps the local state of catalog tables.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_deletes_local_table_directories_iceberg_does_not_hold() {
     let warehouse = Warehouse::new().await;

@@ -96,11 +96,9 @@ pub struct LiveTable {
     /// DataFusion-native scan path streams S3-backed segments instead of
     /// resolving a removed local `data.parquet` (FLA-108).
     object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
-    /// Process-wide LRU cache for star-tree indexes. The DataFusion-native scan
-    /// path does not use star-tree indexes (the star-tree optimizer handles
-    /// those), so this is a zero-budget cache by default — mirroring
-    /// `OlapSchema`. Held so sealed segments rebuilt from the catalog use the
-    /// same cache (FLA-113).
+    /// LRU cache for the star-tree indexes of this table's segment handles,
+    /// which answer index-served queries (FLA-113). Zero-budget until
+    /// [`Self::with_index_caches`] attaches the process-wide one.
     star_tree_cache: Arc<StarTreeIndexCache>,
     /// Shared LRU cache for inverted indexes (see `star_tree_cache`).
     inverted_cache: Option<Arc<InvertedIndexCache>>,

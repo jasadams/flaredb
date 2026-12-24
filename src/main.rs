@@ -845,8 +845,7 @@ mod tests {
                 memory_pool,
             },
             crate::repl::IndexCaches {
-                // Zero budget mirrors OlapSchema::table — the FlareTable path
-                // does not use star-tree indexes.
+                // No query here is answered from a star-tree.
                 star_tree: Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
                 inverted: Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
                 bloom: Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),

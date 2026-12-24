@@ -716,12 +716,9 @@ fn live_provider(
             Arc::clone(&repl_state.parquet_metadata_cache),
         )?
         .with_object_store_config(repl_state.object_store_config.clone())
-        // Share the process-wide index LRU caches so the live native-scan path's
-        // immutable segments use the same caches as OlapSchema / SegmentQuery
-        // (FLA-113). All four caches are shared Arcs threaded from ReplState; the
-        // star-tree one is zero-budget (constructed once in main.rs) because the
-        // native-scan path does not consult star-tree indexes (mirrors
-        // OlapSchema::table).
+        // The process-wide index LRU caches, as OlapSchema's tables use: a live
+        // table's segment handles serve both its scans and its index-answered
+        // queries (FLA-113).
         .with_index_caches(
             Arc::clone(&repl_state.star_tree_cache),
             Some(Arc::clone(&repl_state.inverted_cache)),

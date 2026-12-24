@@ -59,7 +59,6 @@ fn column_stats_bytes(
 #[derive(Clone)]
 pub struct ParquetSegment {
     segment_dir: PathBuf,
-    /// Retain the directory inode so replacement sidecars cannot reuse its identity.
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
     /// Per-segment handle for accessing all index types (star-tree,
@@ -98,18 +97,12 @@ pub struct ParquetSegment {
     scan_store: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
     /// Shared storage cache for complete decoded physical columns.
     column_cache: Option<Arc<DecodedColumnCache>>,
-    /// Cached Parquet footer metadata, used to build the validity access plan
-    /// without re-fetching the footer on every query. Segments are immutable,
-    /// so this is loaded once (a ranged S3 read for remote segments, a file
-    /// read for local ones) and reused for the life of the cached segment
-    /// instance. Populated lazily on the first bitmap-filtered scan.
-    parquet_metadata: Arc<std::sync::OnceLock<Arc<ParquetMetaData>>>,
     /// Footer-derived per-column min/max statistics for S3-backed segments.
     ///
     /// Local segments compute their stats at construction and store them in
     /// `indexes.column_stats()` (read from the local `data.parquet`). S3
     /// segments have no local Parquet, so `indexes.column_stats()` is `None` for
-    /// them. This `OnceLock` is populated once, lazily, from the cached Parquet
+    /// them. This `OnceLock` is populated once, lazily, from the Parquet
     /// footer metadata via [`Self::ensure_column_stats`] so stats pruning works
     /// for split-storage segments too (FLA-124). The inner `Option` records the
     /// extraction result (including a legitimate `None` when the footer carries
@@ -147,10 +140,6 @@ impl std::fmt::Debug for ParquetSegment {
             .field(
                 "has_object_store_config",
                 &self.object_store_config.is_some(),
-            )
-            .field(
-                "footer_metadata_cached",
-                &self.parquet_metadata.get().is_some(),
             )
             .field(
                 "lazy_column_stats_populated",
@@ -239,7 +228,6 @@ impl ParquetSegment {
                 1024,
             )),
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            parquet_metadata: Arc::new(std::sync::OnceLock::new()),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
             statement_blooms: std::collections::HashMap::new(),
             held: None,
@@ -322,7 +310,6 @@ impl ParquetSegment {
                 1024,
             )),
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            parquet_metadata: Arc::new(std::sync::OnceLock::new()),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
             statement_blooms: std::collections::HashMap::new(),
             held: None,
@@ -540,42 +527,27 @@ impl ParquetSegment {
     /// scan delivers batches — unlike positional post-filtering of collected
     /// batches, which silently mis-filters when batches arrive out of file
     /// order (FLA-105).
-    /// Footer metadata for this segment, cached on the instance. Loaded via a
-    /// ranged S3 read for remote segments (the footer offset comes from a live
-    /// `store.head()`, NOT the catalog `size_bytes`, so it self-heals if the
-    /// object was rewritten at a different size — FLA-120), or a footer-only file
-    /// read for local ones. Row-group row counts are all the validity access plan
-    /// needs — no page indexes are loaded.
+    /// The footer of this segment's remote file, from the shared footer cache.
+    /// The handle keeps none of it: a footer grows with columns times row
+    /// groups, and only the cache can evict it. The file's size comes from a
+    /// live `store.head()`, not the catalog `size_bytes`, so a rewritten object
+    /// is read at its real size (FLA-120).
     async fn segment_footer_metadata(
         &self,
-        s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
+        url: &str,
+        config: &crate::object_storage::ObjectStorageConfig,
     ) -> Result<Arc<ParquetMetaData>> {
-        if let Some(metadata) = self.parquet_metadata.get() {
-            return Ok(Arc::clone(metadata));
-        }
-        let metadata = if let Some((url, config)) = s3 {
-            let store = if let Some(store) = self.scan_store.as_ref() {
-                Arc::clone(store)
-            } else {
-                crate::object_storage::build_object_store(config)?
-            };
-            let authority = crate::table_provider::object_store_url_for_url(url)?;
-            let key = crate::table_provider::object_path_for_url(url);
-            self.metadata_cache
-                .get_or_load_native(&store, &key, authority.as_str(), None)
-                .await?
+        let store = if let Some(store) = self.scan_store.as_ref() {
+            Arc::clone(store)
         } else {
-            let path = PathBuf::from(&self.parquet_location);
-            let store: Arc<dyn object_store::ObjectStore> =
-                Arc::new(object_store::local::LocalFileSystem::new());
-            self.metadata_cache.get_or_load(&store, &path).await?
+            crate::object_storage::build_object_store(config)?
         };
-        // Race-tolerant: an immutable segment yields identical metadata, so if
-        // a concurrent query set it first we just use ours and drop the set.
-        if self.parquet_metadata.set(Arc::clone(&metadata)).is_ok() {
-            self.count_held(metadata.memory_size());
-        }
-        Ok(metadata)
+        let authority = crate::table_provider::object_store_url_for_url(url)?;
+        let key = crate::table_provider::object_path_for_url(url);
+        Ok(self
+            .metadata_cache
+            .get_or_load_native(&store, &key, authority.as_str(), None)
+            .await?)
     }
 
     /// Query by scanning the raw Parquet data via `DataFusion`.
@@ -1089,11 +1061,9 @@ impl ParquetSegment {
     /// a prior population of `lazy_column_stats`. Only S3-backed segments (a
     /// `parquet_location` with an `object_store_config`) ever do work here.
     ///
-    /// The footer is fetched via [`Self::segment_footer_metadata`], which caches
-    /// it in the `parquet_metadata` `OnceLock` and reuses it on subsequent calls
-    /// (FLA-112/120), so this costs one ranged read per segment and then nothing.
-    /// The extraction result (including a legitimate `None`) is stored so the
-    /// work runs at most once.
+    /// The footer comes from the shared footer cache
+    /// ([`Self::segment_footer_metadata`]). The extracted statistics (including
+    /// a legitimate `None`) are kept on the handle, so this runs once.
     pub(crate) async fn ensure_column_stats(&self) -> Result<()> {
         if self.indexes.column_stats().is_some() || self.lazy_column_stats.get().is_some() {
             return Ok(());
@@ -1110,7 +1080,7 @@ impl ParquetSegment {
             _ => return Ok(()),
         };
 
-        let metadata = self.segment_footer_metadata(Some(s3)).await?;
+        let metadata = self.segment_footer_metadata(s3.0, s3.1).await?;
         let stats = crate::segment_indexes::SegmentIndexes::column_stats_for_declared(
             &metadata,
             self.schema.as_ref(),
@@ -1148,7 +1118,7 @@ impl ParquetSegment {
             let bloom = if let Some(bloom) = self.remote_bloom(&column) {
                 bloom
             } else {
-                let metadata = self.segment_footer_metadata(Some((&url, &cfg))).await?;
+                let metadata = self.segment_footer_metadata(&url, &cfg).await?;
                 let bloom = Arc::new(
                     crate::bloom_filter::BloomFilterSet::load_columns_from_object_store_bounded(
                         self.scan_store.as_ref(),
@@ -1478,13 +1448,13 @@ mod tests {
         config: &crate::object_storage::ObjectStorageConfig,
     ) {
         let cached_footer = segment
-            .segment_footer_metadata(Some((s3_url, config)))
+            .segment_footer_metadata(s3_url, config)
             .await
             .expect("shared footer");
 
         // A direct footer fetch must return the SAME Arc — proving no re-read.
         let refetched = segment
-            .segment_footer_metadata(Some((s3_url, config)))
+            .segment_footer_metadata(s3_url, config)
             .await
             .expect("segment_footer_metadata should succeed");
         assert!(
@@ -2522,18 +2492,8 @@ mod tests {
     // ─── FLA-112 Gap #1: S3 no-bitmap scan footer caching ───────────────
 
     /// FLA-112 Gap #1: the no-bitmap S3 scan path must load the Parquet footer
-    /// exactly once (through the per-segment `parquet_metadata` `OnceLock`)
-    /// rather than re-reading it from object storage on every query.
-    ///
-    /// Before the fix this branch called `ctx.register_parquet(s3://…)`, which
-    /// never touched `segment_footer_metadata` — so the `OnceLock` stayed empty
-    /// and `DataFusion` re-read the footer per query. After the fix the branch
-    /// fetches the footer via `segment_footer_metadata` (populating the
-    /// `OnceLock`) and hands it to a `PreloadedMetadataReaderFactory`. We assert
-    /// the `OnceLock` is populated after the first query (which the old code
-    /// path never did), that a direct `segment_footer_metadata` call returns the
-    /// SAME cached `Arc` (no re-fetch), and that two queries return identical
-    /// correct results.
+    /// exactly once (through the shared footer cache) rather than re-reading it
+    /// from object storage on every query.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn s3_no_bitmap_scan_loads_footer_once() {
         use object_store::ObjectStoreExt;
@@ -2582,8 +2542,9 @@ mod tests {
         )
         .with_object_store_config(Arc::clone(&config));
 
-        assert!(
-            segment.parquet_metadata.get().is_none(),
+        assert_eq!(
+            segment.metadata_cache.miss_count(),
+            0,
             "footer must not be loaded before any query"
         );
 
