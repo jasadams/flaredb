@@ -43,16 +43,7 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
     let planner_sink = common::planner_sink(&data_dir);
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        data_dir.to_path_buf(),
-        Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-            256 * 1024 * 1024,
-        )),
-        Some(Arc::clone(&inverted_cache)),
-        Some(Arc::clone(&bloom_cache)),
-        None,
-    );
+    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],
     };

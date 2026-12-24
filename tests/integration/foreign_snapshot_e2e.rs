@@ -166,17 +166,7 @@ fn star_tree_session(
         Arc::new(StarTreeIndexCache::new(0)),
         data_dir.join("artifacts"),
     ));
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        Arc::new(StarTreeIndexCache::new(0)),
-        Some(Arc::clone(&inverted)),
-        Some(Arc::clone(&bloom)),
-        None,
-    )
-    .with_bitmap_registry(bitmaps.clone())
-    .with_iceberg_segment_source(source)
-    .with_metadata_cache(Arc::clone(&metadata));
+    let planner = SegmentQueryPlanner::new(Arc::clone(catalog)).with_iceberg_segment_source(source);
     let optimizer =
         StarTreeOptimizer::new(Arc::clone(catalog)).with_iceberg_registry(Arc::clone(&registry));
     let query_planner = StarTreeQueryPlanner {

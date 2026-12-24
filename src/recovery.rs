@@ -712,8 +712,7 @@ fn live_provider(
         Vec::new(),
         Arc::clone(&repl_state.parquet_metadata_cache),
     ));
-    let provider = Arc::new(
-        MutableTableProvider::new(
+    let provider = MutableTableProvider::new(
             Arc::clone(schema),
             immutable_table,
             Arc::clone(mutable_segments),
@@ -735,8 +734,12 @@ fn live_provider(
         // Share the SAME validity-bitmap registry the startup step filled and
         // that OlapSchema uses, so the immutable snapshot carries each committed
         // upsert segment's valid_doc_ids and excludes invalidated rows (FLA-127).
-        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry)),
-    );
+        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
+    let provider = match &repl_state.decoded_column_cache {
+        Some(cache) => provider.with_column_cache(Arc::clone(cache)),
+        None => provider,
+    };
+    let provider = Arc::new(provider);
     provider
         .refresh_from_catalog(catalog, table_name)
         .context("failed to build immutable snapshot for live provider")?;

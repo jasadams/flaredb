@@ -1,6 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -24,11 +23,7 @@ use rayon::prelude::*;
 
 use crate::catalog::Catalog;
 use crate::column_cache::DecodedColumnCache;
-use crate::index_cache::{
-    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
-};
 use crate::ingestion::mutable_segment::MutableSegment;
-use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
 
 #[cfg(test)]
@@ -1523,118 +1518,39 @@ async fn build_group_keys_only(
 /// Converts [`SegmentQueryNode`] logical nodes into [`SegmentQueryExec`]
 /// physical execution plans.
 ///
-/// The planner resolves the table name from the catalog to build the list of
-/// concrete segment implementations from the statement's captured snapshot.
+/// A native table's segments are those of the snapshot the statement captured,
+/// which the node carries.
 #[derive(Clone, Debug)]
 pub struct SegmentQueryPlanner {
+    /// Consulted only to refuse a table dropped and re-created since the
+    /// statement resolved it.
     catalog: Arc<RwLock<Catalog>>,
-    data_dir: PathBuf,
-    /// In-memory bitmap registry for upsert invalidation bitmaps.
-    /// The one validity store.
-    bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
-    /// Cache of `ParquetSegment` instances keyed by `"table_name/segment_id"`.
-    /// Avoids re-reading star-tree indexes from disk on
-    /// every query. Entries are evicted when a segment disappears from the
-    /// catalog (e.g., after DROP).
-    segment_cache: Arc<RwLock<HashMap<String, Arc<ParquetSegment>>>>,
-    /// Shared LRU cache for star-tree indexes. Segments created via this
-    /// planner use lazy loading: indexes are loaded on first query and
-    /// evicted under memory pressure.
-    index_cache: Arc<StarTreeIndexCache>,
-    /// Shared LRU cache for inverted indexes.
-    inverted_cache: Option<Arc<InvertedIndexCache>>,
-    /// Shared LRU cache for bloom filters.
-    bloom_cache: Option<Arc<BloomFilterCache>>,
-    /// Shared LRU cache for range indexes.
-    range_cache: Option<Arc<RangeIndexCache>>,
     /// S3 object storage configuration. When set, the planner registers the
     /// S3 object store on each ephemeral `SessionContext` created by
-    /// `SegmentQueryExec` and on each `ParquetSegment` that has a remote
-    /// `parquet_location`.
+    /// `SegmentQueryExec`.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
-    /// Storage cache shared with native scans and fallback segment readers.
-    column_cache: Option<Arc<DecodedColumnCache>>,
-    metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     /// SEAM 2: resolves foreign Iceberg tables to index-only star-tree segments.
     /// `None` until an Iceberg catalog is attached. When set, a qualified
-    /// `SegmentQueryNode` naming a foreign catalog routes here instead of the
-    /// owned `build_cached_segments` path.
+    /// `SegmentQueryNode` naming a foreign catalog routes here.
     iceberg_segment_source: Option<Arc<crate::iceberg_startree::IcebergSegmentSource>>,
 }
 
-/// Per-table index inputs threaded into [`SegmentQueryPlanner::build_cached_segments`].
-///
-/// All four are derived from the same `TableMetadata` under one catalog read
-/// lock; bundling them keeps the builder signature small and the FLA-119
-/// covered-column sets adjacent to the catalog seam they belong to.
-#[derive(Clone, Copy)]
-struct TableIndexInputs<'a> {
-    star_tree_config: Option<&'a crate::star_tree::config::StarTreeConfig>,
-    /// FLA-119 inverted covered-column set (drives `should_probe_inverted`).
-    inverted_columns: Option<&'a Arc<[String]>>,
-    /// FLA-119 bloom covered-column set (drives `should_probe_bloom`).
-    bloom_columns: Option<&'a Arc<[String]>>,
-    /// The shared index catalog seam used to resolve index artifacts.
-    index_catalog: &'a Arc<dyn crate::index_catalog::IndexCatalog>,
-}
-
-struct OwnedQueryInputs {
-    schema: SchemaRef,
-    star_tree: Option<crate::star_tree::config::StarTreeConfig>,
-    inverted: Option<Arc<[String]>>,
-    bloom: Option<Arc<[String]>>,
-    indexes: Arc<dyn crate::index_catalog::IndexCatalog>,
-}
 impl SegmentQueryPlanner {
-    /// Create a new `SegmentQueryPlanner` with shared index caches.
-    pub fn new(
-        catalog: Arc<RwLock<Catalog>>,
-        data_dir: PathBuf,
-        index_cache: Arc<StarTreeIndexCache>,
-        inverted_cache: Option<Arc<InvertedIndexCache>>,
-        bloom_cache: Option<Arc<BloomFilterCache>>,
-        range_cache: Option<Arc<RangeIndexCache>>,
-    ) -> Self {
+    /// Create a new `SegmentQueryPlanner`.
+    #[must_use]
+    pub const fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
         Self {
             catalog,
-            data_dir,
-            bitmap_registry: None,
-            segment_cache: Arc::new(RwLock::new(HashMap::new())),
-            index_cache,
-            inverted_cache,
-            bloom_cache,
-            range_cache,
             object_store_config: None,
-            column_cache: None,
-            metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
-                1024,
-            )),
             iceberg_segment_source: None,
         }
     }
 
-    /// Attach storage-owned decoded columns to fallback segment readers.
-    #[must_use]
-    pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
-        self.column_cache = Some(cache);
-        self
-    }
-
-    /// Share the worker footer cache with SQL and fallback providers.
-    #[must_use]
-    pub fn with_metadata_cache(
-        mut self,
-        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
-    ) -> Self {
-        self.metadata_cache = cache;
-        self
-    }
-
-    fn owned_query_inputs(
+    fn require_same_table(
         &self,
         name: &str,
-        snapshot: &Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Result<OwnedQueryInputs> {
+        snapshot: &crate::table_snapshot::TableSnapshot,
+    ) -> Result<()> {
         let catalog = self
             .catalog
             .read()
@@ -1642,54 +1558,12 @@ impl SegmentQueryPlanner {
         let table = catalog
             .get_table(name)
             .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
-        // Under the same lock as the reads below, so a DROP and re-create
-        // cannot pair the new table's configuration with the old segments.
         if snapshot.table_uuid() != Some(table.table_uuid()) {
             return Err(DataFusionError::Plan(format!(
                 "native table generation changed before physical planning (table '{name}')"
             )));
         }
-        let inputs = OwnedQueryInputs {
-            schema: Arc::clone(table.schema()),
-            star_tree: table.star_tree_config().cloned(),
-            inverted: table.inverted_index_columns().map(Arc::<[String]>::from),
-            bloom: Some(Arc::from(table.bloom_filter_column_names())),
-            indexes: Arc::new(crate::index_catalog::ManifestIndexCatalog::from_table(
-                name, table,
-            )),
-        };
-        drop(catalog);
-        Ok(inputs)
-    }
-
-    fn capture_local_query_input(
-        &self,
-        name: &str,
-        request: &AggregationRequest,
-        inputs: &OwnedQueryInputs,
-        snapshot: &crate::table_snapshot::TableSnapshot,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        let index_inputs = TableIndexInputs {
-            star_tree_config: inputs.star_tree.as_ref(),
-            inverted_columns: inputs.inverted.as_ref(),
-            bloom_columns: inputs.bloom.as_ref(),
-            index_catalog: &inputs.indexes,
-        };
-        let mut segments = self.build_cached_segments(
-            name,
-            snapshot.sealed_metadata(),
-            &inputs.schema,
-            &index_inputs,
-            snapshot.validity(),
-        )?;
-        for view in snapshot.mutable() {
-            segments.push(
-                view.segment()
-                    .published_snapshot_at(request, view.visible_rows(), view.validity())
-                    .map_err(|error| DataFusionError::External(error.into()))?,
-            );
-        }
-        Ok(segments)
+        Ok(())
     }
 
     /// The segments of one of `FlareDB`'s own tables: every committed segment
@@ -1705,24 +1579,23 @@ impl SegmentQueryPlanner {
                 "owned segment planning received a foreign capture".to_owned(),
             ));
         };
-        let inputs = self.owned_query_inputs(node.table_name(), snapshot)?;
+        self.require_same_table(node.table_name(), snapshot)?;
         // One capture per statement: the node carries the view the provider
         // resolved (OlapSchema::table), so both scans of a self-join and the
         // aggregate here read exactly that snapshot.
         #[cfg(test)]
         selection_hook::pause_after_snapshot_capture(node.table_name());
-        let planner = self.clone();
-        let name = node.table_name().to_owned();
         let request = node.request().clone();
         let snapshot = Arc::clone(snapshot);
-        let segments = tokio::task::spawn_blocking(move || {
-            planner.capture_local_query_input(&name, &request, &inputs, &snapshot)
+        let has_object_store = self.object_store_config.is_some();
+        let name = node.table_name().to_owned();
+        tokio::task::spawn_blocking(move || {
+            local_query_segments(&name, &request, &snapshot, has_object_store)
         })
         .await
         .map_err(|error| {
             DataFusionError::Execution(format!("native provider construction failed: {error}"))
-        })??;
-        Ok(segments)
+        })?
     }
 
     /// Attach the foreign-Iceberg segment source (SEAM 2) so qualified
@@ -1738,28 +1611,14 @@ impl SegmentQueryPlanner {
     }
 
     /// Attach an S3 object storage configuration so S3-backed segments are
-    /// queryable. When set, each `SegmentQueryExec` and each `ParquetSegment`
-    /// with a remote `parquet_location` will have the S3 object store
-    /// registered on their ephemeral `SessionContext`s.
+    /// queryable. When set, each `SegmentQueryExec` registers the S3 object
+    /// store on its ephemeral `SessionContext`s.
     #[must_use]
     pub fn with_object_store_config(
         mut self,
         config: std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
     ) -> Self {
         self.object_store_config = Some(config);
-        self
-    }
-
-    /// Attach the in-memory bitmap registry, the one validity store.
-    ///
-    /// When set, `build_cached_segments` captures one validity generation from
-    /// the registry per query and binds every segment to it.
-    #[must_use]
-    pub fn with_bitmap_registry(
-        mut self,
-        bitmap_registry: crate::bitmap_registry::BitmapRegistry,
-    ) -> Self {
-        self.bitmap_registry = Some(bitmap_registry);
         self
     }
 
@@ -1813,217 +1672,40 @@ impl SegmentQueryPlanner {
         .await?;
         Ok(Arc::new(exec))
     }
+}
 
-    /// Reuse cached segment payloads with this statement's captured validity.
-    /// Build segments using the segment cache.
-    ///
-    /// Used for ALL tables (both upsert and non-upsert). For an upsert table,
-    /// every cached segment is bound to the validity generation the reader
-    /// captured; the bitmaps are shared `Arc`s, so a writer batch published
-    /// after the capture is invisible to this query.
-    ///
-    /// Uses two-phase locking: first checks with a read lock whether all
-    /// segments are cached (fast path for concurrent readers), only
-    /// escalates to a write lock when there are cache misses.
-    fn capture_cached_publication(
-        cache: &HashMap<String, Arc<ParquetSegment>>,
-        table: &str,
-        metas: &[crate::catalog::SegmentMetadata],
-        validity: Option<&crate::bitmap_registry::TableValidity>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        metas
+fn local_query_segments(
+    table: &str,
+    request: &AggregationRequest,
+    snapshot: &crate::table_snapshot::TableSnapshot,
+    has_object_store: bool,
+) -> Result<Vec<Arc<dyn Segment>>> {
+    // Failing here names the flags; failing at read time would not.
+    if !has_object_store
+        && let Some(segment) = snapshot
+            .sealed_metadata()
             .iter()
-            .map(|meta| {
-                let segment = &cache[&format!("{table}/{}", meta.id)];
-                // No validity generation means nothing to bind: keep the cached
-                // handle so a cache hit returns the same `Arc`.
-                if validity.is_none() {
-                    return Ok(Arc::clone(segment) as Arc<dyn Segment>);
-                }
-                let mut snapshot = segment.publication_snapshot();
-                if let Some(validity) = validity {
-                    snapshot = snapshot.with_validity(validity.segment(&meta.id));
-                }
-                Ok(Arc::new(snapshot) as Arc<dyn Segment>)
-            })
-            .collect()
+            .find(|segment| segment.parquet_location.starts_with("s3://"))
+    {
+        return Err(DataFusionError::Plan(format!(
+            "segment '{}' in table '{table}' has a remote parquet_location but no S3 \
+             config is available — restart FlareDB with --s3-endpoint and --s3-bucket",
+            segment.id
+        )));
     }
-
-    fn build_cached_segments(
-        &self,
-        table_name: &str,
-        segment_metas: &[crate::catalog::SegmentMetadata],
-        table_schema: &SchemaRef,
-        index_inputs: &TableIndexInputs<'_>,
-        validity: Option<&crate::bitmap_registry::TableValidity>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        // The caller passes the one snapshot's segment list and validity
-        // generation; nothing here reads a live writer's state.
-        let current_keys: HashSet<String> = segment_metas
-            .iter()
-            .map(|s| format!("{table_name}/{}", s.id))
-            .collect();
-
-        // Phase 1: read lock — check if all segments are cached.
-        let all_cached = {
-            let cache = self.segment_cache.read().map_err(|e| {
-                DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
-            })?;
-            segment_metas.iter().all(|segment| {
-                cache
-                    .get(&format!("{table_name}/{}", segment.id))
-                    .is_some_and(|cached| {
-                        cached.matches_catalog_file(
-                            segment.row_count,
-                            segment.size_bytes,
-                            segment.parquet_location.as_str(),
-                            &segment.indexes,
-                        )
-                    })
-            })
-        };
-
-        if all_cached {
-            let cache = self.segment_cache.read().map_err(|e| {
-                DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
-            })?;
-            return Self::bind_cached_segments(table_name, segment_metas, &cache, validity);
-        }
-
-        // Slow path: write lock to populate cache misses and evict stale entries.
-        let mut cache = self
-            .segment_cache
-            .write()
-            .map_err(|e| DataFusionError::Internal(format!("segment cache lock poisoned: {e}")))?;
-
-        // Evict entries for THIS table that are no longer in the catalog
-        // (e.g., after DROP). Keep other tables' entries.
-        let table_prefix = format!("{table_name}/");
-        cache.retain(|key, _| {
-            if key.starts_with(&table_prefix) {
-                current_keys.contains(key)
-            } else {
-                true
-            }
-        });
-
-        // The configuration is the table's, so one hash serves every segment.
-        let star_tree_hash = index_inputs
-            .star_tree_config
-            .map(crate::star_tree::config::StarTreeConfig::config_hash);
-
-        // Populate cache misses. Using an explicit loop (rather than
-        // or_insert_with inside Iterator::map) lets us propagate errors — in
-        // particular, the early-failure when a segment has a remote
-        // parquet_location but no S3 config is available.
-        for seg in segment_metas {
-            let key = format!("{table_name}/{}", seg.id);
-            if cache.get(&key).is_some_and(|cached| {
-                cached.matches_catalog_file(
-                    seg.row_count,
-                    seg.size_bytes,
-                    seg.parquet_location.as_str(),
-                    &seg.indexes,
-                )
-            }) {
-                continue;
-            }
-            cache.remove(&key);
-            tracing::debug!(
-                table = %table_name,
-                segment_id = %seg.id,
-                "segment cache miss — creating lazy-loaded segment"
-            );
-            let ps = self.create_cached_segment(
-                table_name,
-                seg,
-                table_schema,
-                index_inputs,
-                star_tree_hash.as_deref(),
-            )?;
-            cache.insert(key, Arc::new(ps));
-        }
-
-        let segments = Self::bind_cached_segments(table_name, segment_metas, &cache, validity)?;
-
-        // Drop the write lock before returning to minimize hold time.
-        drop(cache);
-
-        Ok(segments)
-    }
-    fn bind_cached_segments(
-        table_name: &str,
-        segments: &[crate::catalog::SegmentMetadata],
-        cache: &HashMap<String, Arc<ParquetSegment>>,
-        validity: Option<&crate::bitmap_registry::TableValidity>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
-        Self::capture_cached_publication(cache, table_name, segments, validity)
-    }
-    fn create_cached_segment(
-        &self,
-        table_name: &str,
-        seg: &crate::catalog::SegmentMetadata,
-        table_schema: &SchemaRef,
-        index_inputs: &TableIndexInputs<'_>,
-        star_tree_hash: Option<&str>,
-    ) -> Result<ParquetSegment> {
-        let TableIndexInputs {
-            star_tree_config,
-            inverted_columns,
-            bloom_columns,
-            index_catalog,
-        } = *index_inputs;
-        let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-        // Validity is bound on every capture, never pinned here: a cached
-        // segment outlives many writer batches.
-        let ps = ParquetSegment::with_index_cache_and_location(
-            seg_dir,
-            Arc::clone(table_schema),
-            star_tree_config.cloned(),
-            None,
-            seg.row_count,
-            Arc::clone(&self.index_cache),
-            self.inverted_cache.as_ref().map(Arc::clone),
-            self.bloom_cache.as_ref().map(Arc::clone),
-            self.range_cache.as_ref().map(Arc::clone),
-            seg.parquet_location.clone(),
-            seg.size_bytes,
+    let mut segments: Vec<Arc<dyn Segment>> = snapshot
+        .sealed_segments()
+        .into_iter()
+        .map(|segment| segment as Arc<dyn Segment>)
+        .collect();
+    for view in snapshot.mutable() {
+        segments.push(
+            view.segment()
+                .published_snapshot_at(request, view.visible_rows(), view.validity())
+                .map_err(|error| DataFusionError::External(error.into()))?,
         );
-        let ps = ps.with_metadata_cache(Arc::clone(&self.metadata_cache));
-        let ps = match &self.column_cache {
-            Some(cache) => ps.with_column_cache(Arc::clone(cache)),
-            None => ps,
-        };
-        // Wire in the S3 config for segments with remote Parquet locations
-        // so query_via_scan_async can register the object store on its
-        // ephemeral SessionContext. Fail early if the config is missing —
-        // a late failure at query time produces a confusing error message.
-        let ps = if seg.parquet_location.starts_with("s3://") {
-            let osc = self.object_store_config.as_ref().ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "segment '{}' in table '{table_name}' has a remote parquet_location \
-                         but no S3 config is available — restart FlareDB with \
-                         --s3-endpoint and --s3-bucket",
-                    seg.id
-                ))
-            })?;
-            ps.with_object_store_config(Arc::clone(osc))
-        } else {
-            ps
-        };
-        // Carry the catalog's indexed-column sets so can_prune() can gate
-        // inverted/bloom index-file loads on column membership (FLA-119).
-        let ps = ps.with_index_columns(inverted_columns.cloned(), bloom_columns.cloned());
-        // Route index artifact resolution through the shared index catalog
-        // seam (FLA Phase 1).
-        let ps = ps.with_index_catalog(
-            Arc::clone(index_catalog),
-            table_name,
-            seg.indexes.clone(),
-            star_tree_hash,
-        );
-        Ok(ps)
     }
+    Ok(segments)
 }
 
 /// If `table_ref` is a fully-qualified `catalog.namespace.table` whose catalog
@@ -2861,263 +2543,6 @@ mod tests {
         assert_eq!(batches[0].num_rows(), 1, "should have 1 row in result");
     }
 
-    // ─── Segment cache tests ─────────────────────────────────────────
-
-    #[test]
-    fn segment_cache_reuses_parquet_segments() {
-        use crate::catalog::{Catalog, SegmentMetadata};
-
-        let tmp = tempfile::tempdir().expect("should create temp dir");
-        let data_dir = tmp.path().to_path_buf();
-
-        // Create a catalog with one table and one segment.
-        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-        let mut catalog = Catalog::new(&data_dir);
-        catalog
-            .create_table("test_table", Arc::clone(&schema))
-            .expect("should create table");
-        catalog
-            .add_segment(
-                "test_table",
-                SegmentMetadata {
-                    id: "seg_001".to_owned(),
-                    row_count: 3,
-                    size_bytes: 100,
-                    parquet_location: data_dir
-                        .join("tables/test_table/seg_001/data.parquet")
-                        .to_string_lossy()
-                        .into_owned(),
-                    indexes: Default::default(),
-                },
-            )
-            .expect("should add segment");
-
-        // Write a valid parquet file in the segment directory.
-        let seg_dir = data_dir.join("tables").join("test_table").join("seg_001");
-        crate::test_utils::write_valid_parquet(&seg_dir.join("data.parquet"));
-
-        // Create the planner over the catalog.
-        let catalog = Arc::new(std::sync::RwLock::new(catalog));
-        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
-            256 * 1024 * 1024,
-        ));
-        let planner =
-            SegmentQueryPlanner::new(catalog, data_dir.clone(), index_cache, None, None, None);
-
-        // Verify cache starts empty.
-        assert!(
-            planner.segment_cache.read().expect("read lock").is_empty(),
-            "cache should start empty"
-        );
-
-        // First call to build_cached_segments — triggers cache miss.
-        let segment_metas = vec![SegmentMetadata {
-            id: "seg_001".to_owned(),
-            row_count: 3,
-            size_bytes: 100,
-            parquet_location: data_dir
-                .join("tables/test_table/seg_001/data.parquet")
-                .to_string_lossy()
-                .into_owned(),
-            indexes: Default::default(),
-        }];
-        let test_index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> =
-            Arc::new(crate::index_catalog::ManifestIndexCatalog::empty());
-        let test_index_inputs = TableIndexInputs {
-            star_tree_config: None,
-            inverted_columns: None,
-            bloom_columns: None,
-            index_catalog: &test_index_catalog,
-        };
-        let first_segments = planner
-            .build_cached_segments(
-                "test_table",
-                &segment_metas,
-                &schema,
-                &test_index_inputs,
-                None,
-            )
-            .expect("first build_cached_segments should succeed");
-        assert_eq!(first_segments.len(), 1, "should return one segment");
-
-        // Verify cache now has one entry.
-        assert_eq!(
-            planner.segment_cache.read().expect("read lock").len(),
-            1,
-            "cache should have one entry after first call"
-        );
-
-        // Second call — should be a cache hit (same Arc returned).
-        let second_segments = planner
-            .build_cached_segments(
-                "test_table",
-                &segment_metas,
-                &schema,
-                &test_index_inputs,
-                None,
-            )
-            .expect("second build_cached_segments should succeed");
-        assert_eq!(second_segments.len(), 1, "should return one segment");
-
-        // Prove pointer equality — the second call reused the cached Arc.
-        let first_ptr = &first_segments[0] as *const Arc<dyn Segment> as *const u8;
-        let second_ptr = &second_segments[0] as *const Arc<dyn Segment> as *const u8;
-
-        // We can't use Arc::ptr_eq directly on Arc<dyn Segment> vs Arc<ParquetSegment>,
-        // but we can compare the data pointers via Arc::as_ptr on the trait object.
-        let first_data = Arc::as_ptr(&first_segments[0]);
-        let second_data = Arc::as_ptr(&second_segments[0]);
-        assert_eq!(
-            first_data, second_data,
-            "second call should return the same Arc (cache hit), \
-             but got different pointers: first={first_ptr:?}, second={second_ptr:?}"
-        );
-    }
-
-    // ─── Planner snapshot tests ──────────────────────────────────────
-
-    /// A minimal planner rooted at `data_dir`, with an empty catalog and no
-    /// caches beyond a small star-tree cache.
-    fn planner_at(data_dir: std::path::PathBuf) -> SegmentQueryPlanner {
-        let catalog = Arc::new(std::sync::RwLock::new(crate::catalog::Catalog::new(
-            &data_dir,
-        )));
-        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(1024));
-        SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None)
-    }
-
-    /// One catalog capture built through the production snapshot API.
-    pub(super) fn captured_snapshot(
-        planner: &SegmentQueryPlanner,
-        name: &str,
-    ) -> Arc<crate::table_snapshot::TableSnapshot> {
-        let star_tree_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
-        Arc::new(
-            crate::table_snapshot::TableSnapshot::capture_catalog(
-                &crate::table_snapshot::SnapshotCatalog {
-                    catalog: &planner.catalog,
-                    bitmaps: planner.bitmap_registry.as_ref(),
-                    table_name: name,
-                    star_tree_cache: &star_tree_cache,
-                    inverted_cache: None,
-                    bloom_cache: None,
-                    range_cache: None,
-                    metadata_cache: &planner.metadata_cache,
-                    object_store: None,
-                },
-            )
-            .unwrap()
-            .into_metadata_snapshot(),
-        )
-    }
-
-    fn seg_meta(id: &str) -> crate::catalog::SegmentMetadata {
-        crate::catalog::SegmentMetadata {
-            id: id.to_owned(),
-            row_count: 1,
-            size_bytes: 1,
-            // Single-copy committed segment: data lives in Iceberg (S3 URL).
-            parquet_location: "s3://warehouse/wh/events/data-0.parquet".to_owned(),
-            indexes: Default::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn optimized_local_committed_scan_reuses_cached_segment_without_s3() {
-        let directory = tempfile::tempdir().unwrap();
-        let physical = directory.path().join("committed.parquet");
-        let schema = raw_table_schema();
-        let batch = make_raw_batch(&["a", "b"], &[10, 20]);
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&physical).unwrap(),
-            Arc::clone(&schema),
-            None,
-        )
-        .unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let mut metadata = seg_meta("committed");
-        metadata.parquet_location = physical.to_string_lossy().into_owned();
-        metadata.row_count = 2;
-        metadata.size_bytes = std::fs::metadata(&physical).unwrap().len();
-        let planner = planner_at(directory.path().to_path_buf());
-        {
-            let mut catalog = planner.catalog.write().unwrap();
-            catalog.create_table("events", Arc::clone(&schema)).unwrap();
-            catalog.add_segment("events", metadata.clone()).unwrap();
-        }
-        let indexes: Arc<dyn crate::index_catalog::IndexCatalog> =
-            Arc::new(crate::index_catalog::ManifestIndexCatalog::empty());
-        let segments = planner
-            .build_cached_segments(
-                "events",
-                &[metadata],
-                &schema,
-                &TableIndexInputs {
-                    star_tree_config: None,
-                    inverted_columns: None,
-                    bloom_columns: None,
-                    index_catalog: &indexes,
-                },
-                None,
-            )
-            .unwrap();
-        assert_eq!(planner.segment_cache.read().unwrap().len(), 1);
-        let result = segments[0]
-            .query_async(&AggregationRequest {
-                group_by: vec![],
-                aggregates: vec![AggregateExpr {
-                    column: "population".into(),
-                    function: AggFunction::Sum,
-                }],
-                predicates: vec![],
-                range_predicates: vec![],
-                exclusion_predicates: vec![],
-                in_predicates: vec![],
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            result
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
-            30
-        );
-    }
-
-    #[tokio::test]
-    async fn catalog_snapshot_is_fixed_at_capture() {
-        let tmp = tempfile::tempdir().unwrap();
-        let planner = planner_at(tmp.path().to_path_buf());
-        let old = seg_meta("cold_old");
-        {
-            let mut catalog = planner.catalog.write().unwrap();
-            catalog
-                .create_table(
-                    "events",
-                    Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-                )
-                .unwrap();
-            catalog.add_segment("events", old.clone()).unwrap();
-        }
-        let snapshot = super::tests::captured_snapshot(&planner, "events");
-        assert_eq!(snapshot.sealed_metadata(), std::slice::from_ref(&old));
-        // A publication after the capture cannot change what this reader plans,
-        // and a fresh capture sees it.
-        planner
-            .catalog
-            .write()
-            .unwrap()
-            .add_segment("events", seg_meta("cold_new"))
-            .unwrap();
-        assert_eq!(snapshot.sealed_metadata(), std::slice::from_ref(&old));
-        let fresh = captured_snapshot(&planner, "events");
-        assert_eq!(fresh.sealed_metadata().len(), 2);
-    }
-
     // ─── Metadata-only COUNT(*) tests ────────────────────────────────
 
     fn count_star_schema() -> SchemaRef {
@@ -3425,13 +2850,13 @@ mod tests {
         };
         let make = |rows, validity| {
             Arc::new(
-                ParquetSegment::with_index_cache_and_location(
+                crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     directory.clone(),
                     Arc::clone(&schema),
                     None,
                     Some(Arc::new(validity)),
                     rows,
-                    Arc::new(StarTreeIndexCache::new(1 << 20)),
+                    Arc::new(crate::index_cache::StarTreeIndexCache::new(1 << 20)),
                     Some(Arc::clone(&inverted)),
                     None,
                     None,
@@ -3726,15 +3151,7 @@ mod mutable_gap_regression {
             ),
         );
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.to_path_buf(),
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-            None,
-            None,
-            None,
-        )
-        .with_bitmap_registry(Arc::clone(&bitmaps));
+        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
@@ -3851,15 +3268,7 @@ mod mutable_gap_regression {
             .refresh_from_catalog(&catalog, "gap_non_admitted")
             .unwrap();
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.to_path_buf(),
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-            None,
-            None,
-            None,
-        )
-        .with_bitmap_registry(Arc::clone(&bitmaps));
+        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
@@ -4018,14 +3427,7 @@ mod mutable_gap_regression {
             1,
         )
         .await;
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.to_path_buf(),
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-            None,
-            None,
-            None,
-        );
+        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
@@ -4170,15 +3572,7 @@ mod mutable_gap_regression {
         )
         .unwrap();
 
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.to_path_buf(),
-            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-            None,
-            None,
-            None,
-        )
-        .with_bitmap_registry(Arc::clone(&bitmaps));
+        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
         let optimizer = crate::star_tree::optimizer::StarTreeOptimizer::new(Arc::clone(&catalog));
         let query_planner = crate::star_tree::optimizer::StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],

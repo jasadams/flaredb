@@ -28,6 +28,7 @@ use datafusion::physical_plan::union::UnionExec;
 
 use super::mutable_segment::MutableSegment;
 use crate::catalog::Catalog;
+use crate::column_cache::DecodedColumnCache;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
@@ -113,6 +114,8 @@ pub struct MutableTableProvider {
     bloom_cache: Option<Arc<BloomFilterCache>>,
     /// Shared LRU cache for range indexes (see `star_tree_cache`).
     range_cache: Option<Arc<RangeIndexCache>>,
+    /// Decoded columns shared by every reader of the sealed segments.
+    column_cache: Option<Arc<DecodedColumnCache>>,
     /// Per-segment upsert validity bitmaps (the SAME shared registry the writer
     /// hydrates at startup). The snapshot binds the generation captured when it
     /// was published. `None` for append-only deployments.
@@ -162,6 +165,7 @@ impl MutableTableProvider {
             inverted_cache: None,
             bloom_cache: None,
             range_cache: None,
+            column_cache: None,
             bitmap_registry: None,
         })
     }
@@ -358,7 +362,7 @@ impl MutableTableProvider {
         // after releasing it: a table with no live writer must not parse every
         // footer while holding the catalog read lock.
         let capture = TableSnapshot::capture_catalog(&self.catalog_inputs(catalog, table_name))?;
-        let snapshot = capture.into_snapshot();
+        let snapshot = capture.into_snapshot(self.snapshot()?.sealed_handles().as_ref());
         let mutable = Self::mutable_views(&self.mutable_segments)?;
         self.publish(snapshot.with_mutable(mutable))
     }
@@ -377,6 +381,7 @@ impl MutableTableProvider {
             bloom_cache: self.bloom_cache.as_ref(),
             range_cache: self.range_cache.as_ref(),
             metadata_cache: &self.parquet_metadata_cache,
+            column_cache: self.column_cache.as_ref(),
             object_store: self.object_store_config.as_ref(),
         }
     }
@@ -499,6 +504,13 @@ impl MutableTableProvider {
         self.inverted_cache = inverted_cache;
         self.bloom_cache = bloom_cache;
         self.range_cache = range_cache;
+        self
+    }
+
+    /// Attach the decoded column cache the sealed segments read through.
+    #[must_use]
+    pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
+        self.column_cache = Some(cache);
         self
     }
 

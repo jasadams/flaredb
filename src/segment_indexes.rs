@@ -539,12 +539,6 @@ impl SegmentIndexes {
             .is_some_and(|path| path.is_file())
     }
 
-    /// The segment's recorded index files (the data binding's record).
-    #[must_use]
-    pub(crate) const fn index_record(&self) -> &crate::index_state::SegmentIndexes {
-        &self.binding.indexes
-    }
-
     /// The resolved star-tree sidecar path of the recorded generation.
     pub fn star_tree_path(&self) -> Result<Option<PathBuf>> {
         self.resolve_local(IndexKind::StarTree, None)

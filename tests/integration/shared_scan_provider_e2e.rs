@@ -377,16 +377,7 @@ async fn mixed_index_fixture() -> (
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &indexed, (0u32..2).collect()).unwrap();
     let planner_sink = common::planner_sink(&root);
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        root.to_owned(),
-        Arc::new(StarTreeIndexCache::new(1 << 20)),
-        None,
-        None,
-        None,
-    )
-    .with_bitmap_registry(Arc::clone(&registry))
-    .with_column_cache(Arc::clone(&cache));
+    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
@@ -765,17 +756,8 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         4 * 1024 * 1024,
     ));
     let planner_sink = common::planner_sink(&root);
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        root.to_owned(),
-        Arc::new(StarTreeIndexCache::new(1 << 20)),
-        None,
-        None,
-        None,
-    )
-    .with_bitmap_registry(Arc::clone(&registry))
-    .with_column_cache(Arc::clone(&decoded))
-    .with_object_store_config(Arc::clone(&config));
+    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog))
+        .with_object_store_config(Arc::clone(&config));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
@@ -1032,15 +1014,7 @@ async fn mutable_sealed_upsert_fixture() -> (
         Arc::clone(&list),
     )])));
     let planner_sink = common::planner_sink(&temporary.path());
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        temporary.path().to_owned(),
-        Arc::new(StarTreeIndexCache::new(0)),
-        None,
-        None,
-        None,
-    )
-    .with_bitmap_registry(Arc::clone(&registry));
+    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
     let parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {

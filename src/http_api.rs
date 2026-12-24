@@ -1026,16 +1026,7 @@ mod tests {
             .await
             .expect("open sink"),
         );
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog_arc),
-            data_dir.clone(),
-            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-                256 * 1024 * 1024,
-            )),
-            Some(Arc::clone(&inverted_cache)),
-            Some(Arc::clone(&bloom_cache)),
-            None,
-        );
+        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog_arc));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };

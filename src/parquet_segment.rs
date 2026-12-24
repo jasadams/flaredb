@@ -1,6 +1,6 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -74,10 +74,7 @@ pub struct ParquetSegment {
     ///
     /// Local readers use the actual filesystem size captured at construction;
     /// remote readers start with the catalog size and validate through storage.
-    /// The catalog tuple is retained separately for segment-handle reuse.
     parquet_size_bytes_cached: u64,
-    /// Catalog tuple identity is distinct from the actual reader file size.
-    catalog_size_bytes: u64,
     /// Remote backend configuration for standalone scans. Worker scans retain
     /// the invoking execution context's registered storage and resources.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
@@ -227,7 +224,6 @@ impl ParquetSegment {
             catalog_row_count,
             parquet_location,
             parquet_size_bytes_cached,
-            catalog_size_bytes: parquet_size_bytes_cached,
             object_store_config: None,
             scan_store: None,
             column_cache: None,
@@ -310,7 +306,6 @@ impl ParquetSegment {
             catalog_row_count,
             parquet_location,
             parquet_size_bytes_cached,
-            catalog_size_bytes: size_bytes,
             object_store_config: None,
             scan_store: None,
             column_cache: None,
@@ -602,22 +597,6 @@ impl ParquetSegment {
     /// its scan then uses predicates on raw rows instead of foreign row IDs.
     pub(crate) fn scan_index_bitmap(&self, request: &AggregationRequest) -> Option<RoaringBitmap> {
         self.scan_filter(request).and_then(|filter| filter.bitmap())
-    }
-
-    /// Whether a cached segment still describes the catalog's current data
-    /// file and recorded indexes. The index record must match too: a rebuild
-    /// changes no row count, size or location, only the recorded generation.
-    pub(crate) fn matches_catalog_file(
-        &self,
-        row_count: usize,
-        size: u64,
-        location: &str,
-        indexes: &crate::index_state::SegmentIndexes,
-    ) -> bool {
-        self.catalog_row_count == row_count
-            && self.catalog_size_bytes == size
-            && self.parquet_location == location
-            && self.indexes.index_record() == indexes
     }
 
     /// Number of native provider plans created for this shared segment handle.

@@ -183,7 +183,7 @@ async fn indexed_population_sum_plan(
     datafusion::prelude::SessionContext,
     Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) {
-    use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+    use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
     use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
     use rust_olap::query_exec::SegmentQueryPlanner;
     use rust_olap::query_path::{QueryPath, extract_query_path};
@@ -199,14 +199,7 @@ async fn indexed_population_sum_plan(
         Arc::new(ParquetMetadataCache::new(0)),
     );
     let planner_sink = common::planner_sink(&data_dir);
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        Arc::new(StarTreeIndexCache::new(1024 * 1024)),
-        Some(inverted),
-        Some(bloom),
-        None,
-    );
+    let planner = SegmentQueryPlanner::new(Arc::clone(catalog));
     let parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(catalog)),
         StarTreeQueryPlanner {

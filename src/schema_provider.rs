@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
 
 use crate::catalog::Catalog;
+use crate::column_cache::DecodedColumnCache;
 use crate::health::RecoveryRegistry;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use crate::parquet_metadata_cache::ParquetMetadataCache;
+use crate::table_snapshot::SealedHandles;
 
 /// A `DataFusion` [`SchemaProvider`] backed by the OLAP catalog.
 ///
@@ -27,6 +29,14 @@ use crate::parquet_metadata_cache::ParquetMetadataCache;
 pub struct OlapSchema {
     catalog: Arc<RwLock<Catalog>>,
     overrides: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
+    /// Each table's sealed segment handles from its last resolution, so what a
+    /// handle has loaded stays loaded between statements. Statements still
+    /// capture membership and validity afresh.
+    sealed_handles: Arc<Mutex<HashMap<String, SealedHandles>>>,
+    /// Star-tree indexes read through the handles.
+    star_tree_cache: Arc<StarTreeIndexCache>,
+    /// Decoded columns read through the handles.
+    column_cache: Option<Arc<DecodedColumnCache>>,
     /// LRU cache for deserialized inverted indexes, keyed by `inverted.idx`
     /// file path. Indexes are loaded lazily on first query and evicted under
     /// memory pressure (least-recently-used first).
@@ -181,6 +191,9 @@ impl OlapSchema {
         Self {
             catalog,
             overrides: RwLock::new(HashMap::new()),
+            sealed_handles: Arc::default(),
+            star_tree_cache: Arc::new(StarTreeIndexCache::new(0)),
+            column_cache: None,
             inverted_cache,
             bloom_cache,
             range_cache,
@@ -189,6 +202,20 @@ impl OlapSchema {
             recovery_registry: None,
             bitmap_registry: None,
         }
+    }
+
+    /// Attach the cache the segment handles load star-tree indexes through.
+    #[must_use]
+    pub fn with_star_tree_cache(mut self, cache: Arc<StarTreeIndexCache>) -> Self {
+        self.star_tree_cache = cache;
+        self
+    }
+
+    /// Attach the decoded column cache the segment handles read through.
+    #[must_use]
+    pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
+        self.column_cache = Some(cache);
+        self
     }
 
     /// Attach the per-segment upsert validity-bitmap registry so the native scan
@@ -302,6 +329,9 @@ impl SchemaProvider for OlapSchema {
         let storage = Self {
             catalog: Arc::clone(&self.catalog),
             overrides: RwLock::new(HashMap::new()),
+            sealed_handles: Arc::clone(&self.sealed_handles),
+            star_tree_cache: Arc::clone(&self.star_tree_cache),
+            column_cache: self.column_cache.as_ref().map(Arc::clone),
             inverted_cache: Arc::clone(&self.inverted_cache),
             bloom_cache: Arc::clone(&self.bloom_cache),
             range_cache: self.range_cache.as_ref().map(Arc::clone),
@@ -338,6 +368,7 @@ impl SchemaProvider for OlapSchema {
             .overrides
             .write()
             .map_err(|e| DataFusionError::Internal(format!("overrides lock poisoned: {e}")))?;
+        self.sealed_handles()?.remove(name);
         Ok(overrides.remove(name))
     }
 
@@ -373,16 +404,22 @@ impl OlapSchema {
             .map_err(|error| DataFusionError::Internal(format!("catalog lock poisoned: {error}")))
     }
 
+    fn sealed_handles(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, SealedHandles>>, DataFusionError> {
+        self.sealed_handles.lock().map_err(|error| {
+            DataFusionError::Internal(format!("segment handle lock poisoned: {error}"))
+        })
+    }
+
     fn build_native_table(
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
         if self.read_catalog()?.get_table(name).is_none() {
+            self.sealed_handles()?.remove(name);
             return Ok(None);
         }
-        // Star-tree is not used via the SegmentTable path (the optimizer handles
-        // it), so pass a zero-budget dummy cache.
-        let star_tree_cache = Arc::new(StarTreeIndexCache::new(0));
         // One catalog capture: its sealed membership and validity feed both the
         // `DataFusionScan` provider and the extension planner of the statement.
         let capture = crate::table_snapshot::TableSnapshot::capture_catalog(
@@ -390,11 +427,12 @@ impl OlapSchema {
                 catalog: &self.catalog,
                 bitmaps: self.bitmap_registry.as_ref(),
                 table_name: name,
-                star_tree_cache: &star_tree_cache,
+                star_tree_cache: &self.star_tree_cache,
                 inverted_cache: Some(&self.inverted_cache),
                 bloom_cache: Some(&self.bloom_cache),
                 range_cache: self.range_cache.as_ref(),
                 metadata_cache: &self.parquet_metadata_cache,
+                column_cache: self.column_cache.as_ref(),
                 object_store: self.object_store_config.as_ref(),
             },
         )
@@ -404,7 +442,15 @@ impl OlapSchema {
         capture.ensure_upsert_validity().map_err(|error| {
             DataFusionError::Internal(format!("native table capture failed: {error:#}"))
         })?;
-        let snapshot = Arc::new(capture.into_snapshot());
+        let previous = self.sealed_handles()?.get(name).cloned();
+        let snapshot = Arc::new(capture.into_snapshot(previous.as_ref()));
+        if let Some(handles) = snapshot.sealed_handles() {
+            let catalog = self.read_catalog()?;
+            let mut kept = self.sealed_handles()?;
+            // A dropped table's handles go at the next resolution.
+            kept.retain(|table, _| catalog.get_table(table).is_some());
+            kept.insert(name.to_owned(), handles);
+        }
         let provider = snapshot.sealed_table(
             Arc::clone(snapshot.schema()),
             Arc::clone(&self.parquet_metadata_cache),
@@ -518,6 +564,7 @@ mod tests {
                 bloom_cache: None,
                 range_cache: None,
                 metadata_cache: &no_cache(),
+                column_cache: None,
                 object_store: None,
             },
         )

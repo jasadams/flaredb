@@ -1245,13 +1245,9 @@ pub fn create_test_session_with_metadata_cache(
         catalog: Arc::clone(catalog),
         data_dir: data_dir.to_path_buf(),
         index_cache,
-        inverted_cache: Arc::clone(&inverted_cache),
-        bloom_cache,
-        range_cache,
         column_cache,
         metadata_cache,
         sink,
-        bitmap_registry,
         iceberg_registry: Arc::new(rust_olap::iceberg_startree::IcebergStarTreeRegistry::new()),
         object_store: s3_config,
     })
