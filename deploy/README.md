@@ -100,6 +100,14 @@ Per table: records ingested, records rejected and segments saved since this star
 partition the last Kafka offset read and the last one saved. The offsets carry over
 a stop or restart.
 
+```
+.describe events
+```
+
+One table's size, rows, columns, indexes, data file location, and ingestion state
+(including a stopped one) with its last error. The saved data size leaves out the
+delete files of an upsert table. `.tables` shows each table's saved data size.
+
 ## Teardown
 
 ```

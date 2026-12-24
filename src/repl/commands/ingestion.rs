@@ -209,12 +209,11 @@ fn capture_health(
     registry: &rust_olap::health::HealthRegistry,
     table: &str,
 ) -> Result<impl FnOnce() -> Result<()> + use<>> {
-    let prefix = format!("{table}:p");
     let previous: Vec<_> = registry
         .read()
         .map_err(|e| anyhow::anyhow!("ingestion health snapshot poisoned: {e}"))?
         .iter()
-        .filter(|(name, _)| name.as_str() == table || name.starts_with(&prefix))
+        .filter(|(name, _)| rust_olap::health::is_table_entry(name, table))
         .map(|(name, health)| (name.clone(), health.clone()))
         .collect();
     let table = table.to_owned();
@@ -223,7 +222,7 @@ fn capture_health(
         let mut registry = registry
             .write()
             .map_err(|e| anyhow::anyhow!("ingestion health rollback poisoned: {e}"))?;
-        registry.retain(|name, _| name != &table && !name.starts_with(&prefix));
+        registry.retain(|name, _| !rust_olap::health::is_table_entry(name, &table));
         registry.extend(previous);
         drop(registry);
         Ok(())

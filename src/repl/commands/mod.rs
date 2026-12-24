@@ -1,4 +1,5 @@
 pub mod bloom;
+pub mod describe;
 pub mod index;
 pub mod ingestion;
 pub mod inverted;

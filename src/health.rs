@@ -1,7 +1,7 @@
 // Per-table ingestion health tracking, shared between the ingestion layer
 // (writer) and the HTTP API (reader).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -32,6 +32,27 @@ pub struct TableHealth {
 /// Shared registry of per-table ingestion health, written by ingestion tasks
 /// and read by the health endpoint.
 pub type HealthRegistry = Arc<RwLock<HashMap<String, TableHealth>>>;
+
+/// Whether the health entry named `entry` belongs to `table`: its own entry
+/// (`<table>`) or a partition's (`<table>:p<partition>`).
+#[must_use]
+pub fn is_table_entry(entry: &str, table: &str) -> bool {
+    entry
+        .strip_prefix(table)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(":p"))
+}
+
+/// Forget a table's ingestion health entries.
+///
+/// # Errors
+/// Returns an error if the registry `RwLock` is poisoned.
+pub fn clear_table_health(registry: &HealthRegistry, table: &str) -> anyhow::Result<()> {
+    registry
+        .write()
+        .map_err(|error| anyhow::anyhow!("ingestion health registry poisoned: {error}"))?
+        .retain(|entry, _| !is_table_entry(entry, table));
+    Ok(())
+}
 
 /// Health snapshot for a single background task (indexer, ingestion).
 ///
@@ -74,7 +95,7 @@ pub enum RecoveryStatus {
     Failed,
     /// The table's committed state could not be rebuilt from Iceberg (at startup,
     /// or after a failed stop), so its data is not known. Queries against it are refused with the cause
-    /// (see [`unavailable_cause_nonblocking`]) instead of answering from stale or
+    /// (see [`query_gate_nonblocking`]) instead of answering from stale or
     /// empty state.
     Unavailable,
 }
@@ -232,14 +253,23 @@ pub fn query_gate_nonblocking(registry: &RecoveryRegistry, table: &str) -> Query
         })
 }
 
-/// Why `table` is [`RecoveryStatus::Unavailable`], without blocking on the lock.
-#[must_use]
-pub fn unavailable_cause_nonblocking(registry: &RecoveryRegistry, table: &str) -> Option<String> {
-    registry.try_read().ok().and_then(|g| {
-        g.get(table)
-            .filter(|entry| entry.status == RecoveryStatus::Unavailable)
-            .and_then(|entry| entry.cause.as_deref().map(str::to_owned))
-    })
+/// Every [`RecoveryStatus::Unavailable`] table and its cause, in name order.
+///
+/// # Errors
+/// Returns an error if the registry `RwLock` is poisoned.
+pub fn unavailable_tables(registry: &RecoveryRegistry) -> anyhow::Result<BTreeMap<String, String>> {
+    Ok(registry
+        .read()
+        .map_err(|e| anyhow::anyhow!("recovery registry lock poisoned: {e}"))?
+        .iter()
+        .filter(|(_, entry)| entry.status == RecoveryStatus::Unavailable)
+        .filter_map(|(table, entry)| {
+            entry
+                .cause
+                .as_deref()
+                .map(|cause| (table.clone(), cause.to_owned()))
+        })
+        .collect())
 }
 
 /// Snapshot the entire recovery registry without ever blocking on the lock.

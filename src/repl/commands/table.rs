@@ -1,16 +1,18 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
-use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
-use rust_olap::catalog::{Catalog, FieldDef};
-use rust_olap::health::unavailable_cause_nonblocking;
+use rust_olap::bitmap_registry::BitmapRegistry;
+use rust_olap::catalog::{Catalog, FieldDef, SegmentMetadata};
+use rust_olap::health::unavailable_tables;
 use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::ingestion::live_table::{LiveTableRegistry, get_live_table};
+use rust_olap::ingestion::live_table::LiveTableRegistry;
 use rust_olap::table_settings::TableSettings;
-use rust_olap::table_snapshot::RowCounts;
 use rust_olap::upsert::{PkIndexRegistry, UpsertConfig};
+
+use super::describe::{format_size, published_contents, saved_data_bytes};
 
 pub fn handle_tables(
     catalog: &Arc<RwLock<Catalog>>,
@@ -28,14 +30,15 @@ pub fn handle_tables(
     Ok(())
 }
 
-/// One `.tables` line per table, in name order. The row count is the rows a
-/// query sees; rows an upsert replaced that are still stored are named apart.
+/// One `.tables` line per table, in name order: the rows a query sees and the
+/// size of the saved data files. Rows an upsert replaced that are still stored
+/// are named apart.
 ///
 /// Counted from memory alone: the published snapshot of a table that has a live
 /// provider (one publication, so a seal in progress cannot mix two states),
 /// otherwise the catalog's segments and the validity bitmaps. A table that
 /// could not be rebuilt has no rows in memory, so its line gives the cause
-/// instead of a count.
+/// instead of a count, whether or not its definition could be read.
 fn table_lines(
     catalog: &Arc<RwLock<Catalog>>,
     providers: &LiveTableRegistry,
@@ -43,7 +46,7 @@ fn table_lines(
     recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<Vec<String>> {
     // Owned copies, so the catalog lock is not held while snapshots are read.
-    let mut tables: Vec<_> = {
+    let mut tables: BTreeMap<String, Vec<SegmentMetadata>> = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -55,28 +58,28 @@ fn table_lines(
             })
             .collect()
     };
-    tables.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let unavailable = unavailable_tables(recovery)?;
+    for name in unavailable.keys() {
+        tables.entry(name.clone()).or_default();
+    }
     tables
         .into_iter()
         .map(|(name, sealed)| {
-            if let Some(cause) = unavailable_cause_nonblocking(recovery, &name) {
+            if let Some(cause) = unavailable.get(&name) {
                 return Ok(format!("  {name}  (unavailable: {cause})"));
             }
-            let (segments, rows) = if let Some(provider) = get_live_table(providers, &name) {
-                let snapshot = provider.snapshot()?;
-                (snapshot.sealed_metadata().len(), snapshot.row_counts()?)
-            } else {
-                let validity = table_validity(bitmaps, &name)?;
-                (sealed.len(), RowCounts::sealed(&sealed, validity.as_ref())?)
-            };
+            let (segments, rows) = published_contents(&name, sealed, providers, bitmaps)?;
+            let rows = rows.counts;
             let superseded = if rows.superseded == 0 {
                 String::new()
             } else {
                 format!("; {} superseded rows still stored", rows.superseded)
             };
             Ok(format!(
-                "  {name}  ({segments} segments, {} rows{superseded})",
-                rows.live
+                "  {name}  ({} segments, {} rows, {}{superseded})",
+                segments.len(),
+                rows.live,
+                format_size(saved_data_bytes(&segments))
             ))
         })
         .collect()
@@ -414,6 +417,24 @@ mod drop_tests {
         Ok(())
     }
 
+    /// The size `.tables` should give for `u`, from its data files on disk.
+    fn size_of_u(catalog: &Arc<RwLock<Catalog>>) -> String {
+        let bytes = catalog
+            .read()
+            .expect("catalog")
+            .get_table("u")
+            .expect("u")
+            .segments()
+            .iter()
+            .map(|segment| {
+                std::fs::metadata(&segment.parquet_location)
+                    .expect("data file")
+                    .len()
+            })
+            .sum();
+        format_size(bytes)
+    }
+
     /// `.tables` counts what `COUNT(*)` returns, and names the replaced rows
     /// that are still stored.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -455,8 +476,11 @@ mod drop_tests {
         assert_eq!(
             lines,
             [
-                "  t  (0 segments, 0 rows)",
-                "  u  (2 segments, 4 rows; 2 superseded rows still stored)",
+                "  t  (0 segments, 0 rows, 0 B)".to_owned(),
+                format!(
+                    "  u  (2 segments, 4 rows, {}; 2 superseded rows still stored)",
+                    size_of_u(&catalog)
+                ),
             ]
         );
 
@@ -469,6 +493,16 @@ mod drop_tests {
             &recovery,
         )?;
         assert_eq!(lines[0], "  t  (unavailable: a data file is missing)");
+
+        // A table whose definition could not be read is still listed.
+        rust_olap::health::mark_unavailable(&recovery, "v", "bad metadata")?;
+        let lines = table_lines(
+            &catalog,
+            &registries.providers,
+            &registries.bitmaps,
+            &recovery,
+        )?;
+        assert_eq!(lines[2], "  v  (unavailable: bad metadata)");
         Ok(())
     }
 

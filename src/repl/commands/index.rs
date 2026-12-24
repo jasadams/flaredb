@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 
-use rust_olap::catalog::Catalog;
+use rust_olap::catalog::{Catalog, SegmentMetadata, TableMetadata};
 use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::index_state::SidecarKind;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
@@ -192,6 +192,32 @@ async fn handle_index_drop(
     Ok(())
 }
 
+/// The config hash a segment's index of `kind` must record to be the table's
+/// configured one, or `None` when the table has no such index.
+pub(super) fn configured_index_hash(table: &TableMetadata, kind: SidecarKind) -> Option<String> {
+    match kind {
+        SidecarKind::StarTree => table.star_tree_config().map(StarTreeConfig::config_hash),
+        SidecarKind::Inverted => table
+            .inverted_index_columns()
+            .map(rust_olap::catalog::compute_inverted_index_hash),
+        SidecarKind::Range => table
+            .range_index_columns()
+            .map(rust_olap::catalog::compute_range_index_hash),
+    }
+}
+
+/// How many of `segments` have the index of `kind` built from `config_hash`.
+pub(super) fn indexed_segments(
+    segments: &[SegmentMetadata],
+    kind: SidecarKind,
+    config_hash: &str,
+) -> usize {
+    segments
+        .iter()
+        .filter(|segment| segment.indexes.config_hash(kind) == Some(config_hash))
+        .count()
+}
+
 fn handle_index_status(
     catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
@@ -219,13 +245,6 @@ fn index_status_lines(
         .with_context(|| format!("table '{table_name}' not found"))?;
 
     let total_segments = table_meta.segments().len();
-    let segments_with = |kind: SidecarKind, config_hash: &str| {
-        table_meta
-            .segments()
-            .iter()
-            .filter(|seg| seg.indexes.config_hash(kind) == Some(config_hash))
-            .count()
-    };
     let mut lines = vec![format!("Index status for '{table_name}':")];
     // (label, segments that have the index)
     let mut kinds = Vec::new();
@@ -235,28 +254,15 @@ fn index_status_lines(
             config.dimensions_split_order.len(),
             config.metric_aggregations.len()
         ));
-        kinds.push((
-            "Star-tree",
-            segments_with(SidecarKind::StarTree, &config.config_hash()),
-        ));
     }
-    if let Some(columns) = table_meta.inverted_index_columns() {
-        kinds.push((
-            "Inverted",
-            segments_with(
-                SidecarKind::Inverted,
-                &rust_olap::catalog::compute_inverted_index_hash(columns),
-            ),
-        ));
-    }
-    if let Some(columns) = table_meta.range_index_columns() {
-        kinds.push((
-            "Range",
-            segments_with(
-                SidecarKind::Range,
-                &rust_olap::catalog::compute_range_index_hash(columns),
-            ),
-        ));
+    for (label, kind) in [
+        ("Star-tree", SidecarKind::StarTree),
+        ("Inverted", SidecarKind::Inverted),
+        ("Range", SidecarKind::Range),
+    ] {
+        if let Some(hash) = configured_index_hash(table_meta, kind) {
+            kinds.push((label, indexed_segments(table_meta.segments(), kind, &hash)));
+        }
     }
     drop(cat);
     anyhow::ensure!(!kinds.is_empty(), "no index configured for '{table_name}'");

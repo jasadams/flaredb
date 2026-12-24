@@ -18,6 +18,7 @@ use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
 use crate::table_config_loader::apply_table_config;
 use commands::bloom::handle_bloom;
+use commands::describe::handle_describe;
 use commands::index::handle_index;
 use commands::ingestion::{handle_flush, handle_ingest, handle_status, handle_stop};
 use commands::inverted::handle_inverted;
@@ -1080,6 +1081,16 @@ async fn run_input(
             return Ok(false);
         }
         handle_schema(catalog, table_name)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".describe") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .describe <table_name>");
+            return Ok(false);
+        }
+        handle_describe(table_name, data_dir, catalog, repl_state).await?;
         return Ok(false);
     }
 
