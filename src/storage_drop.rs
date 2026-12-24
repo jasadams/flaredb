@@ -254,13 +254,7 @@ fn release_in_memory_state(name: &str, registries: &DropRegistries<'_>) -> Resul
         .write()
         .map_err(|error| anyhow::anyhow!("mutable segments registry poisoned: {error}"))?
         .remove(name);
-    let prefix = format!("{name}:p");
-    registries
-        .health
-        .write()
-        .map_err(|error| anyhow::anyhow!("ingestion health registry poisoned: {error}"))?
-        .retain(|entry, _| entry != name && !entry.starts_with(&prefix));
-    Ok(())
+    crate::health::clear_table_health(registries.health, name)
 }
 
 async fn remove_local_directory(source: &Path) -> Result<()> {

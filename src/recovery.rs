@@ -527,6 +527,9 @@ pub fn start_ingestion_pipeline(
         repl_state.source_metadata_timeout,
     )?);
     let reservation = runtime.reserve_table(config)?;
+    // A new source reports its own health: what an earlier run of this table
+    // recorded is not about it.
+    rust_olap::health::clear_table_health(&repl_state.health_registry, table_name)?;
     let source = crate::table_source::LiveSource::new(
         crate::table_source::TableSource {
             config: config.clone(),

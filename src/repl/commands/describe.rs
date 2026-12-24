@@ -89,13 +89,7 @@ pub async fn describe_lines(
     column_lines(&mut lines, &table);
     upsert_lines(&mut lines, &table);
     index_lines(&mut lines, &table, &contents);
-    location_lines(
-        &mut lines,
-        table_name,
-        &repl_state.iceberg_sink,
-        cause.is_some(),
-    )
-    .await?;
+    location_lines(&mut lines, table_name, &repl_state.iceberg_sink).await;
     ingestion_lines(&mut lines, table_name, &table, repl_state)?;
     Ok(lines)
 }
@@ -432,13 +426,10 @@ fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Conten
     }
 }
 
-/// Where the table's data files are written, from its Iceberg metadata.
-async fn location_lines(
-    lines: &mut Vec<String>,
-    table_name: &str,
-    sink: &IcebergSink,
-    unavailable: bool,
-) -> Result<()> {
+/// Where the table's data files are written, from its Iceberg metadata. Metadata
+/// that cannot be read is named on the line: the rest of the report does not
+/// depend on it.
+async fn location_lines(lines: &mut Vec<String>, table_name: &str, sink: &IcebergSink) {
     let location = sink.load_owned_table(table_name).await.and_then(|table| {
         let file = DefaultLocationGenerator::new(table.metadata())
             .context("data file location")?
@@ -448,16 +439,10 @@ async fn location_lines(
             .context("data file location has no directory")?;
         Ok(directory.to_owned())
     });
-    let location = match location {
-        Ok(location) => location,
-        // What made the table unavailable may also keep its metadata unread.
-        Err(error) if unavailable => format!("not readable: {error:#}"),
-        Err(error) => return Err(error),
-    };
+    let location = location.unwrap_or_else(|error| format!("not readable: {error:#}"));
     lines.push(String::new());
     lines.push("Location".to_owned());
     lines.push(format!("  Data files:  {location}"));
-    Ok(())
 }
 
 fn ingestion_lines(
@@ -485,17 +470,14 @@ fn ingestion_lines(
     let state = if config.stopped {
         format!("stopped ({resume})")
     } else if let Some(active) = repl_state.active_ingestions.get(table_name) {
-        // A partition's health entry outlives the task that wrote it, so whether
-        // a partition has failed is read from the running tasks. The table's own
-        // entry is the source's, which clears it.
-        let source = health.iter().find(|health| health.partition.is_none());
-        let failed = source.is_some_and(|health| health.status == "error")
-            || active
-                .source
-                .tasks()
-                .iter()
-                .any(|task| task.stats().flush_failed());
-        let waiting = source.is_some_and(|health| health.status == WAITING_FOR_TOPIC);
+        // Every entry is this run's: a source starts with none. A partition is
+        // `consuming`, or names what stopped it.
+        let waiting = health
+            .iter()
+            .any(|health| health.status == WAITING_FOR_TOPIC);
+        let failed = health
+            .iter()
+            .any(|health| !matches!(health.status.as_str(), "consuming" | WAITING_FOR_TOPIC));
         if failed {
             "error".to_owned()
         } else if waiting {
@@ -794,6 +776,95 @@ mod tests {
         Ok(())
     }
 
+    /// Send one record per id to partition 0 of `profile-events`.
+    async fn produce(brokers: &str, ids: &[i64]) -> Result<()> {
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .create()?;
+        for id in ids {
+            let payload = format!(r#"{{"id":{id}}}"#);
+            producer
+                .send(
+                    FutureRecord::<(), _>::to("profile-events")
+                        .partition(0)
+                        .payload(&payload),
+                    Duration::from_secs(10),
+                )
+                .await
+                .map_err(|(error, _)| error)?;
+        }
+        Ok(())
+    }
+
+    /// Wait until the description of `profiles` contains `expected`.
+    async fn described(server: &Server, expected: &str) -> Result<String> {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let text = server.describe("profiles").await?;
+                if text.contains(expected) {
+                    return anyhow::Ok(text);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("never described with '{expected}'"))?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resumed_table_does_not_report_a_failed_partitions_old_error() -> Result<()> {
+        let cluster = MockCluster::new(1)?;
+        cluster.create_topic("profile-events", 1, 1)?;
+        let brokers = cluster.bootstrap_servers();
+        let mut server = Server::start().await?;
+        server
+            .run(r#".create profiles '[{"name":"id","type":"Int64","nullable":false}]'"#)
+            .await?;
+        server
+            .run(&format!(
+                ".ingest profile-events profiles --brokers {brokers}"
+            ))
+            .await?;
+        produce(&brokers, &[1]).await?;
+        described(&server, "Rows in memory:    1 rows").await?;
+
+        // A file where the data directory goes: the seal fails.
+        let data = server.data_dir.join("warehouse/flaredb/profiles/data");
+        std::fs::write(&data, "x")?;
+        server
+            .run(".flush profiles")
+            .await
+            .expect_err("the seal fails");
+        let failed = described(&server, "State:       error").await?;
+        assert!(failed.contains("Last error:  partition 0: "), "{failed}");
+
+        std::fs::remove_file(&data)?;
+        server
+            .run(".stop profiles")
+            .await
+            .expect_err("the failed partition is reported");
+        server.run(".ingest profile-events profiles").await?;
+        let resumed = server.describe("profiles").await?;
+        assert!(
+            resumed.contains("State:       running (1 partitions)"),
+            "{resumed}"
+        );
+        assert!(!resumed.contains("Last error"), "{resumed}");
+        assert!(
+            server
+                .state
+                .health_registry
+                .read()
+                .expect("health")
+                .get("profiles:p0")
+                .is_none_or(|health| health.error.is_none()),
+            "/health still reports the old error"
+        );
+        server.run(".stop profiles").await?;
+        server.state.indexer.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_streaming_table_is_described_while_running_and_once_stopped() -> Result<()> {
         let cluster = MockCluster::new(1)?;
@@ -812,18 +883,7 @@ mod tests {
         let producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", &brokers)
             .create()?;
-        for id in [1, 2, 1] {
-            let payload = format!(r#"{{"id":{id}}}"#);
-            producer
-                .send(
-                    FutureRecord::<(), _>::to("profile-events")
-                        .partition(0)
-                        .payload(&payload),
-                    Duration::from_secs(10),
-                )
-                .await
-                .map_err(|(error, _)| error)?;
-        }
+        produce(&brokers, &[1, 2, 1]).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let text = server.describe("profiles").await?;
@@ -860,6 +920,21 @@ mod tests {
             assert!(stopped.contains(expected), "{expected}: {stopped}");
         }
 
+        // Metadata that cannot be read costs the location line and no other.
+        let metadata = server.data_dir.join("warehouse/flaredb/profiles/metadata");
+        let moved = server.data_dir.join("moved-metadata");
+        std::fs::rename(&metadata, &moved)?;
+        let unread = server.describe("profiles").await?;
+        std::fs::rename(&moved, &metadata)?;
+        for expected in [
+            "Data files:  not readable: ",
+            "Saved segments:              1",
+            "Key columns:  id",
+            "State:       stopped",
+        ] {
+            assert!(unread.contains(expected), "{expected}: {unread}");
+        }
+
         // The command the line gives resumes it.
         server.run(".ingest profile-events profiles").await?;
         let resumed = server.describe("profiles").await?;
@@ -867,6 +942,7 @@ mod tests {
             resumed.contains("State:       running (2 partitions)"),
             "{resumed}"
         );
+
         server.run(".stop profiles").await?;
 
         // Brokers that cannot be reached give the state and the last error.
