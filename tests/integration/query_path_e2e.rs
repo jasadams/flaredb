@@ -3739,38 +3739,33 @@ async fn sum_min_max_merge_null_and_valued_segments() {
     }
 }
 
-/// Known limit (accepted 2026-12-24): `DataFusion`'s grouped `MIN` and `MAX` of
-/// a float column holding NaN or both zeros depend on row order, and a
-/// star-tree stores the state `DataFusion`'s grouped accumulator gives. So
-/// those two are not compared with a scan here; the index must still be used,
-/// hold every group, and sum what the scan sums.
-async fn assert_float_sums_from_the_index(segments: &[&str], keys: &[&str]) {
+/// Ungrouped, a scan orders floats by IEEE 754 total order, and so does the
+/// index. A grouped `MIN` or `MAX` of a float column holding NaN or both zeros
+/// depends on row order in this `DataFusion` version, so the grouped answer is
+/// only checked to come from the index and hold every group.
+async fn assert_floats_in_total_order(segments: &[&str], keys: &[&str]) {
+    const SELECT: &str = "SUM(f), MIN(f), MAX(f)";
     let (indexed, scanned) = with_and_without_index(segments).await;
     for (column, values) in [("k", keys), ("j", &["x", "y"][..])] {
-        let extremes = format!(
-            "SELECT {column}, SUM(f), MIN(f), MAX(f) FROM t GROUP BY {column} ORDER BY {column}"
-        );
-        indexed.assert_uses_index(&extremes).await;
+        let grouped =
+            format!("SELECT {column}, {SELECT} FROM t GROUP BY {column} ORDER BY {column}");
+        indexed.assert_uses_index(&grouped).await;
         assert_eq!(
-            unrecorded_rows(&indexed, &extremes).await.len(),
+            unrecorded_rows(&indexed, &grouped).await.len(),
             values.len(),
-            "{extremes}"
+            "{grouped}"
         );
         for value in values {
-            assert_index_matches_scan(
-                &indexed,
-                &scanned,
-                &format!("SELECT SUM(f) FROM t WHERE {column} = '{value}'"),
-            )
-            .await;
+            let sql = format!("SELECT {SELECT} FROM t WHERE {column} = '{value}'");
+            assert_index_matches_scan(&indexed, &scanned, &sql).await;
         }
     }
-    assert_index_matches_scan(&indexed, &scanned, "SELECT SUM(f) FROM t").await;
+    assert_index_matches_scan(&indexed, &scanned, &format!("SELECT {SELECT} FROM t")).await;
 }
 
 #[tokio::test]
-async fn float_nan_and_signed_zeros_are_summed_from_the_index() {
-    assert_float_sums_from_the_index(
+async fn float_min_max_of_nan_and_signed_zeros_use_total_order() {
+    assert_floats_in_total_order(
         &["k,j,v,f\n\
            nan_first,x,1,NaN\nnan_first,y,1,1.0\nnan_first,y,1,2.0\n\
            nan_last,x,1,1.0\nnan_last,x,1,2.0\nnan_last,y,1,NaN\n\
@@ -3791,8 +3786,8 @@ async fn float_nan_and_signed_zeros_are_summed_from_the_index() {
 }
 
 #[tokio::test]
-async fn float_nan_and_signed_zeros_merge_across_indexed_segments() {
-    assert_float_sums_from_the_index(
+async fn float_min_max_merge_nan_and_signed_zeros_across_segments() {
+    assert_floats_in_total_order(
         &[
             "k,j,v,f\na,x,1,NaN\nb,x,1,1.0\nc,y,1,-0.0\nd,y,1,0.0\n",
             "k,j,v,f\na,x,1,1.0\nb,x,1,NaN\nc,y,1,0.0\nd,y,1,-0.0\n",

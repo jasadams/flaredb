@@ -110,8 +110,14 @@ pub fn state_schema(metrics: &[Metric]) -> SchemaRef {
 
 /// `DataFusion`'s own accumulator of `expr`: the grouped one where the function
 /// has it, else the row one behind the adapter its aggregate uses.
+///
+/// Float `MIN` and `MAX` take the row one too: the grouped one's result depends
+/// on the order of rows holding `NaN`, while the row one orders floats totally,
+/// as an ungrouped scan does.
 pub(super) fn accumulator(expr: &Arc<AggregateFunctionExpr>) -> Result<Box<dyn GroupsAccumulator>> {
-    if expr.groups_accumulator_supported() {
+    let float_extreme =
+        matches!(expr.fun().name(), "min" | "max") && expr.field().data_type().is_floating();
+    if expr.groups_accumulator_supported() && !float_extreme {
         return Ok(expr.create_groups_accumulator()?);
     }
     let expr = Arc::clone(expr);

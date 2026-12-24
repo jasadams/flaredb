@@ -546,3 +546,106 @@ async fn average_uses_the_index_and_other_aggregate_forms_still_answer() {
         assert!(some.1.iter().all(|row| all.1.contains(row)), "{some:?}");
     }
 }
+
+fn floats_csv(rows: &[(&str, &str)]) -> String {
+    let mut csv = String::from("s,wide,narrow\n");
+    for (s, value) in rows {
+        writeln!(csv, "{s},{value},{value}").unwrap();
+    }
+    csv
+}
+
+/// Ungrouped `MIN` and `MAX` of floats order `NaN` and the two zeros totally in
+/// a scan, whatever the order of the rows, and so must what a star-tree stored.
+/// (Grouped answers are `DataFusion`'s grouped accumulator's, which depend on
+/// row order, so none is compared here.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ungrouped_float_extremes_of_nan_and_signed_zeros_match_a_scan() {
+    // NaN in the middle, last and first of its group's rows, and each zero first.
+    let first = [
+        ("g1", "1.0"),
+        ("g1", "NaN"),
+        ("g1", "5.0"),
+        ("g2", "5.0"),
+        ("g2", "1.0"),
+        ("g2", "NaN"),
+        ("g3", "NaN"),
+        ("g3", "5.0"),
+        ("g3", "1.0"),
+        ("z1", "0.0"),
+        ("z1", "-0.0"),
+        ("z2", "-0.0"),
+        ("z2", "0.0"),
+    ];
+    let second = [
+        ("g1", "7.0"),
+        ("g2", "NaN"),
+        ("g2", "0.5"),
+        ("g3", "3.0"),
+        ("z1", "-0.0"),
+        ("z1", "0.0"),
+        ("z2", "0.0"),
+    ];
+    let source = tempfile::TempDir::new().unwrap();
+    let path = source.path().join("rows.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8View, true),
+        Field::new("wide", DataType::Float64, true),
+        Field::new("narrow", DataType::Float32, true),
+    ]));
+    let batch = datafusion::arrow::csv::ReaderBuilder::new(Arc::clone(&schema))
+        .with_header(true)
+        .build(std::io::Cursor::new(floats_csv(&first)))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        schema,
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let config = StarTreeConfig {
+        dimensions_split_order: vec!["s".to_owned()],
+        metric_aggregations: ["wide", "narrow"]
+            .map(|column| MetricAggregation {
+                column: column.to_owned(),
+                functions: vec![AggregationFunction::Min, AggregationFunction::Max],
+            })
+            .to_vec(),
+        max_leaf_records: 1,
+    };
+    let mut tables = Vec::new();
+    for indexed in [true, false] {
+        let mut builder = OptimizationTestHarness::builder()
+            .table("t", "")
+            .source_file(path.clone())
+            .extra_segment(&floats_csv(&second));
+        if indexed {
+            builder = builder.star_tree_config(config.clone());
+        }
+        tables.push(builder.build().await);
+    }
+    let [indexed, scanned] = &tables[..] else {
+        unreachable!()
+    };
+    let select = "SELECT MIN(wide), MAX(wide), MIN(narrow), MAX(narrow) FROM t";
+    let filters = ["g1", "g2", "g3", "z1", "z2"]
+        .map(|group| format!(" WHERE s = '{group}'"))
+        .into_iter()
+        .chain([String::new(), " WHERE s IN ('z1', 'z2')".to_owned()]);
+    let mut wrong = Vec::new();
+    for filter in filters {
+        let sql = format!("{select}{filter}");
+        let (expected, _) = answer(&scanned.ctx, &sql).await;
+        let (actual, path) = answer(&indexed.ctx, &sql).await;
+        assert_eq!(path.indexed_segments, 2, "{sql}: {path:?}");
+        if actual != expected {
+            wrong.push(format!("{sql}: {:?} != {:?}", actual.1, expected.1));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
