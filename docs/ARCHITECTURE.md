@@ -25,6 +25,11 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   sizes, S3, `--iceberg-warehouse`, `--iceberg-sink-*`), startup wiring, recovery, and the
   interactive REPL (`src/repl/`, dot-commands such as `.table`, `.load`, `.index`,
   `.ingest`, plus SQL). It also starts the HTTP and Flight listeners and the background tasks.
+  `.describe <table>` (`src/repl/commands/describe.rs`) reports one table's size, rows,
+  columns, upsert key, indexes, data file location and ingestion state, from recorded
+  metadata, one local file stat per index file and one Iceberg metadata read. Its saved
+  data size is the sum of the recorded segment data files: an upsert table's delete files
+  are not recorded per segment and are left out.
 - `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
   `Cargo.toml` (`vendor/iceberg-rust/PATCHES.md`).
 - `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators with the joins patched to

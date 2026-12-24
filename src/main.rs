@@ -822,7 +822,7 @@ mod tests {
         panic!("server at {addr} did not become ready within the readiness window");
     }
 
-    async fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
+    pub async fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
         let data_dir_buf = data_dir.to_path_buf();
         let sink = rust_olap::iceberg_sink::IcebergSink::open_writer_warehouse(
             data_dir, None, "flaredb", None,

@@ -12,7 +12,8 @@ pub const HELP: &str = r#"Commands:
                                                  all three keys are required; type is an Arrow type name (Int64, Float64, Utf8, Boolean, ...) or List(item:Utf8:true)
                                                  upsert_json: {"mode":"FULL","primary_key_columns":["id"]}
                                                  makes a repeated primary key replace the earlier row
-  .tables                                      — list registered tables
+  .tables                                      — list registered tables, with the size of their saved data
+  .describe <table_name>                       — size, rows, columns, indexes, location and ingestion of a table
   .schema <table_name>                         — show table schema
   .drop <table_name>                           — drop a table and delete its local state
   .index <table> set '<json>'                  — set star-tree index config on a table

@@ -1,7 +1,7 @@
 // Per-table ingestion health tracking, shared between the ingestion layer
 // (writer) and the HTTP API (reader).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -240,6 +240,25 @@ pub fn unavailable_cause_nonblocking(registry: &RecoveryRegistry, table: &str) -
             .filter(|entry| entry.status == RecoveryStatus::Unavailable)
             .and_then(|entry| entry.cause.as_deref().map(str::to_owned))
     })
+}
+
+/// Every [`RecoveryStatus::Unavailable`] table and its cause, in name order.
+///
+/// # Errors
+/// Returns an error if the registry `RwLock` is poisoned.
+pub fn unavailable_tables(registry: &RecoveryRegistry) -> anyhow::Result<BTreeMap<String, String>> {
+    Ok(registry
+        .read()
+        .map_err(|e| anyhow::anyhow!("recovery registry lock poisoned: {e}"))?
+        .iter()
+        .filter(|(_, entry)| entry.status == RecoveryStatus::Unavailable)
+        .filter_map(|(table, entry)| {
+            entry
+                .cause
+                .as_deref()
+                .map(|cause| (table.clone(), cause.to_owned()))
+        })
+        .collect())
 }
 
 /// Snapshot the entire recovery registry without ever blocking on the lock.
