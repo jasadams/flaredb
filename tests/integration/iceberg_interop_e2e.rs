@@ -91,7 +91,10 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, T
 use datafusion::prelude::SessionContext;
 use tempfile::TempDir;
 
-use rust_olap::file_load::{LoadRegistries, load_file};
+use iceberg::{Catalog, CatalogBuilder};
+use iceberg_catalog_rest::RestCatalogBuilder;
+use iceberg_storage_opendal::OpenDalStorageFactory;
+use rust_olap::file_load::{LoadRegistries, load_file, load_files};
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 use rust_olap::iceberg_schema::{
     cast_batch_to_schema, normalize_arrow_schema_for_iceberg, normalize_scalar_types_for_iceberg,
@@ -165,6 +168,19 @@ async fn flaredb_sink(stack: &IcebergRestStack) -> IcebergSink {
 // ---------------------------------------------------------------------------
 // The interop dataset
 // ---------------------------------------------------------------------------
+
+/// The REST catalog a `FlareDB` sink writes through.
+async fn rest_catalog(stack: &IcebergRestStack) -> Arc<dyn Catalog> {
+    Arc::new(
+        RestCatalogBuilder::default()
+            .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
+                customized_credential_load: None,
+            }))
+            .load("flaredb", stack.catalog_props())
+            .await
+            .expect("load the REST catalog"),
+    )
+}
 
 /// The expected Iceberg schema, as the independent engine prints it: the
 /// documented storage mapping of the declared types (`src/iceberg_schema.rs`).
@@ -1211,6 +1227,17 @@ impl UpsertWriter {
     }
 
     fn admit(&mut self, partition: usize, rows: &[(i64, &str)]) {
+        self.offset += 1;
+        self.admission(partition, rows, self.offset)();
+    }
+
+    /// The admission of `rows`, as a step that can run while a load commits.
+    fn admission(
+        &self,
+        partition: usize,
+        rows: &[(i64, &str)],
+        offset: i64,
+    ) -> impl FnOnce() + Send + 'static {
         let batch = RecordBatch::try_new(
             Arc::clone(&self.schema),
             vec![
@@ -1219,20 +1246,72 @@ impl UpsertWriter {
             ],
         )
         .expect("upsert batch");
-        self.offset += 1;
         let manager = self
             .pk
             .shared_manager(UPSERT_TABLE)
             .expect("upsert manager");
-        Admission::new(
-            &self.provider,
-            &self.segments[partition],
-            Some(manager.as_ref()),
-            &self.bitmaps,
+        let provider = Arc::clone(&self.provider);
+        let segment = Arc::clone(&self.segments[partition]);
+        let bitmaps = Arc::clone(&self.bitmaps);
+        move || {
+            Admission::new(
+                &provider,
+                &segment,
+                Some(manager.as_ref()),
+                &bitmaps,
+                UPSERT_TABLE,
+            )
+            .append(&batch, offset)
+            .expect("admit the upsert batch");
+        }
+    }
+
+    /// `.load` of `path`, a file or a folder of CSV files, into the live table.
+    /// Returns the rows stored and the rows left out for a repeated key.
+    async fn load(&self, path: &Path) -> (usize, usize) {
+        let providers = rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
+        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+            &providers,
             UPSERT_TABLE,
+            Arc::clone(&self.provider),
         )
-        .append(&batch, self.offset)
-        .expect("admit the upsert batch");
+        .expect("register the live provider");
+        let mut left_out = 0;
+        let stored = load_files(
+            &self.catalog,
+            &self.data_dir,
+            path.to_str().expect("utf8 path"),
+            UPSERT_TABLE,
+            &self.sink,
+            &LoadRegistries {
+                pk_index: Arc::clone(&self.pk),
+                bitmaps: Arc::clone(&self.bitmaps),
+                providers,
+                memory_pool: Arc::clone(common::unbounded_pool()),
+                index_queue: rust_olap::indexer::IndexQueue::default(),
+            },
+            |file| left_out += file.repeated_keys_left_out,
+        )
+        .await
+        .expect("load");
+        (stored, left_out)
+    }
+
+    /// The table's rows as `FlareDB` answers them.
+    async fn rows(&self, stack: &IcebergRestStack) -> Vec<Vec<String>> {
+        let ctx = SessionContext::new();
+        rust_olap::register_s3_object_store(&ctx, &stack.object_store)
+            .expect("register the warehouse");
+        ctx.register_table(UPSERT_TABLE, Arc::clone(&self.provider) as _)
+            .expect("register the table");
+        let batches = ctx
+            .sql(&format!("SELECT id, v FROM {UPSERT_TABLE}"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("query");
+        canonical_rows(&batches)
     }
 
     fn table_uuid(&self) -> String {
@@ -1360,7 +1439,13 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
     };
-    let sink = Arc::new(flaredb_sink(&stack).await);
+    // The sink creates the namespace; the wrapped catalog is the one it writes.
+    flaredb_sink(&stack).await;
+    let commit_step = common::step_catalog::StepCatalog::new(rest_catalog(&stack).await);
+    let sink = Arc::new(IcebergSink::with_catalog(
+        Arc::clone(&commit_step) as _,
+        NAMESPACE,
+    ));
     let catalog = Arc::new(RwLock::new(rust_olap::catalog::Catalog::new(
         data_dir.path(),
     )));
@@ -1431,4 +1516,110 @@ async fn upsert_table_pyiceberg_sees_only_the_latest_version_per_key() {
         ],
     )
     .await;
+
+    loads_leave_one_row_per_key(writer, &commit_step, &python, &stack, data_dir.path()).await;
+}
+
+/// `.load` deletes the committed rows its rows replace in its own commit, as a
+/// seal does. Continues the history above: keys 1, 2 and 3 are saved.
+async fn loads_leave_one_row_per_key(
+    mut writer: UpsertWriter,
+    commit_step: &Arc<common::step_catalog::StepCatalog>,
+    python: &Path,
+    stack: &IcebergRestStack,
+    data_dir: &Path,
+) {
+    let csv = |name: &str, rows: &str| {
+        let path = data_dir.join(name);
+        std::fs::write(&path, format!("id,v\n{rows}")).expect("write the file");
+        path
+    };
+    let read = async |expected: &[(i64, &str)]| {
+        assert_pyiceberg_upsert_rows(python, stack, expected).await;
+    };
+
+    // Committed rows.
+    assert_eq!(
+        writer
+            .load(&csv("saved.csv", "1,one-load\n3,three-load\n"))
+            .await,
+        (2, 0)
+    );
+    read(&[(1, "one-load"), (2, "two-newest"), (3, "three-load")]).await;
+
+    // Unsaved streamed rows: key 1 over a saved row, key 4 with none. The
+    // segment that held them is sealed afterwards, with another row in it.
+    writer.admit(0, &[(1, "one-unsaved"), (4, "four-unsaved"), (5, "five")]);
+    writer
+        .load(&csv("unsaved.csv", "1,one-load2\n4,four-load\n"))
+        .await;
+    writer.seal(0).await;
+    read(&[
+        (1, "one-load2"),
+        (2, "two-newest"),
+        (3, "three-load"),
+        (4, "four-load"),
+        (5, "five"),
+    ])
+    .await;
+
+    // Rows streamed between the load's lookup and its publication, over a
+    // saved row (key 2) and with none (key 6). The loaded rows win.
+    writer.offset += 1;
+    commit_step.before_next_update(writer.admission(
+        0,
+        &[(2, "two-meanwhile"), (6, "six-meanwhile"), (7, "seven")],
+        writer.offset,
+    ));
+    writer
+        .load(&csv("meanwhile.csv", "2,two-load\n6,six-load\n"))
+        .await;
+    writer.seal(0).await;
+    read(&[
+        (1, "one-load2"),
+        (2, "two-load"),
+        (3, "three-load"),
+        (4, "four-load"),
+        (5, "five"),
+        (6, "six-load"),
+        (7, "seven"),
+    ])
+    .await;
+
+    // A key repeated within a file, and across the files of one load.
+    let folder = data_dir.join("folder");
+    std::fs::create_dir(&folder).expect("make the folder");
+    std::fs::write(
+        folder.join("a.csv"),
+        "id,v\n3,three-first\n3,three-a\n8,eight-a\n",
+    )
+    .expect("write a");
+    std::fs::write(folder.join("b.csv"), "id,v\n8,eight-first\n8,eight-b\n").expect("write b");
+    assert_eq!(
+        writer.load(&folder).await,
+        (3, 2),
+        "the rows stored, and those left out"
+    );
+    let latest = [
+        (1, "one-load2"),
+        (2, "two-load"),
+        (3, "three-a"),
+        (4, "four-load"),
+        (5, "five"),
+        (6, "six-load"),
+        (7, "seven"),
+        (8, "eight-b"),
+    ];
+    read(&latest).await;
+
+    // FlareDB's own answer, before and after a restart.
+    let expected: Vec<Vec<String>> = latest
+        .iter()
+        .map(|(id, v)| vec![format!("int:{id}"), format!("string:{v}")])
+        .collect();
+    assert_eq!(writer.rows(stack).await, expected);
+    let (sink, offset) = (Arc::clone(&writer.sink), writer.offset + 1);
+    drop(writer);
+    let writer = UpsertWriter::open(sink, data_dir, offset).await;
+    assert_eq!(writer.rows(stack).await, expected);
 }

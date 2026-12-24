@@ -359,9 +359,9 @@ async fn a_failing_job_does_not_block_other_tables_and_is_dropped_when_stale() {
     node.indexer.shutdown().await;
 }
 
-/// The keys of an upsert `.load` come from the seal, in the committed row order:
-/// a sorted table, with a key repeated inside one file and across two, answers
-/// the same as after a rebuild from Iceberg.
+/// The last row of a file wins its key, also on a sorted table: a key repeated
+/// inside one file and across two answers the same as after a rebuild from
+/// Iceberg.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upsert_load_whose_index_fails_shows_each_key_once_as_a_restart_does() {
     let mut node = Node::new().await;
@@ -377,14 +377,14 @@ async fn an_upsert_load_whose_index_fails_shows_each_key_once_as_a_restart_does(
     .await;
     let unblock = block_table_dir(&node.dir, "t");
 
-    // Sorted by `seq`, key 1's last row is `c`, not the file's last, `b`.
+    // The file's last row of key 1 is `b`, though `c` sorts after it by `seq`.
     let first = node.load("t", "1,c,30\n2,a,10\n1,b,20\n").await.unwrap();
-    assert_eq!(first, (3, vec![SidecarKind::Inverted]));
+    assert_eq!(first, (2, vec![SidecarKind::Inverted]));
     let second = node.load("t", "3,z,9\n2,y,7\n").await.unwrap();
     assert_eq!(second, (2, vec![SidecarKind::Inverted]));
 
     let all = "SELECT id, name, seq FROM t ORDER BY id";
-    let expected = ["1,c,30", "2,y,7", "3,z,9"];
+    let expected = ["1,b,20", "2,y,7", "3,z,9"];
     let count = "SELECT COUNT(*) FROM t WHERE name = 'a'";
     let (ctx, _) = node.session(None);
     assert_eq!(common::query_rows(&ctx, all).await, expected);

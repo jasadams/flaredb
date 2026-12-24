@@ -292,7 +292,7 @@ pub(crate) fn key_batch(
 
 /// One primary-key hash per row, over the key columns as reading the committed
 /// file back gives them, one batch at a time.
-fn row_key_hashes(
+pub(crate) fn row_key_hashes(
     batches: &[RecordBatch],
     schema: &SchemaRef,
     key_columns: &[String],

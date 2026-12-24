@@ -46,6 +46,7 @@
 pub mod iceberg_rest_stack;
 pub mod pyiceberg_interop;
 pub mod redpanda;
+pub mod step_catalog;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -873,6 +874,7 @@ pub async fn seal_test_segment(
             native_uuid: None,
             write_config,
             memory_pool: unbounded_pool(),
+            deletes: &[],
             key_columns: None,
         },
     )
