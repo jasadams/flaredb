@@ -52,9 +52,7 @@ type RemoteBloomColumns = Arc<
 #[derive(Clone)]
 pub struct ParquetSegment {
     segment_dir: PathBuf,
-    index_generation: Option<String>,
     /// Retain the directory inode so replacement sidecars cannot reuse its identity.
-    index_directory_handle: Option<Arc<std::fs::File>>,
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
     /// Per-segment handle for accessing all index types (star-tree,
@@ -194,8 +192,6 @@ impl ParquetSegment {
         valid_doc_ids: Option<RoaringBitmap>,
         catalog_row_count: usize,
     ) -> Self {
-        let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-
         // For the non-cache (test/eager) path, create unbounded caches
         // so indexes are loaded lazily on first query.
         let st_cache = if star_tree_config.is_some() {
@@ -223,8 +219,6 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
-            index_generation,
-            index_directory_handle,
             schema,
             star_tree_config,
             indexes,
@@ -274,7 +268,6 @@ impl ParquetSegment {
         parquet_location: String,
         size_bytes: u64,
     ) -> Self {
-        let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
         let location = DataLocation::of(&parquet_location);
         // The committed file's recorded size; there may be no local file to stat.
         let parquet_size_bytes_cached = size_bytes;
@@ -309,8 +302,6 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
-            index_generation,
-            index_directory_handle,
             schema,
             star_tree_config,
             indexes,
@@ -475,23 +466,9 @@ impl ParquetSegment {
             .ok_or_else(|| crate::segment_query::IndexSnapshotUnavailable.into())
     }
 
-    fn index_generation_matches(&self) -> bool {
-        let Some(expected) = self.index_generation.as_ref() else {
-            return false;
-        };
-        self.index_directory_handle.as_ref().is_some_and(|handle| {
-            handle
-                .metadata()
-                .ok()
-                .and_then(|metadata| index_metadata_generation(&metadata))
-                .as_ref()
-                == Some(expected)
-                && index_directory_generation(&self.segment_dir).as_ref() == Some(expected)
-        })
-    }
-
-    fn validate_index_generation(&self) -> Result<()> {
-        if !self.index_generation_matches() || self.has_invalidated_rows() {
+    /// Upsert rows have been replaced, which the star-tree's totals include.
+    fn require_no_invalidated_rows(&self) -> Result<()> {
+        if self.has_invalidated_rows() {
             return Err(crate::segment_query::IndexSnapshotUnavailable.into());
         }
         Ok(())
@@ -504,7 +481,7 @@ impl ParquetSegment {
     /// tracing target. Enable with `RUST_LOG=query_profile=debug`.
     fn query_star_tree(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_load = std::time::Instant::now();
-        self.validate_index_generation()?;
+        self.require_no_invalidated_rows()?;
         let index = self.get_star_tree_index()?;
         let load_us = t_load.elapsed().as_micros();
 
@@ -624,12 +601,6 @@ impl ParquetSegment {
     /// A remote object remains readable after its local sidecars are replaced;
     /// its scan then uses predicates on raw rows instead of foreign row IDs.
     pub(crate) fn scan_index_bitmap(&self, request: &AggregationRequest) -> Option<RoaringBitmap> {
-        if self.footer_proves_no_match(request) {
-            return Some(RoaringBitmap::new());
-        }
-        if !self.index_generation_matches() {
-            return None;
-        }
         self.scan_filter(request).and_then(|filter| filter.bitmap())
     }
 
@@ -1005,7 +976,6 @@ impl Segment for ParquetSegment {
 
     fn index_storage_available(&self, request: &AggregationRequest) -> bool {
         !self.has_invalidated_rows()
-            && self.index_generation_matches()
             && self.star_tree_request(request).is_some()
             && self.indexes.star_tree_file_is_present()
     }
@@ -1340,46 +1310,6 @@ impl ParquetSegment {
     }
 }
 
-fn capture_index_directory(directory: &Path) -> (Option<String>, Option<Arc<std::fs::File>>) {
-    let captured = (|| {
-        let handle = std::fs::File::open(directory).ok()?;
-        let metadata = handle.metadata().ok()?;
-        let generation = index_metadata_generation(&metadata)?;
-        if index_directory_generation(directory).as_ref() != Some(&generation) {
-            return None;
-        }
-        Some((generation, Arc::new(handle)))
-    })();
-    captured.map_or((None, None), |(generation, handle)| {
-        (Some(generation), Some(handle))
-    })
-}
-
-fn index_directory_generation(directory: &Path) -> Option<String> {
-    index_metadata_generation(&std::fs::metadata(directory).ok()?)
-}
-
-fn index_metadata_generation(metadata: &std::fs::Metadata) -> Option<String> {
-    if !metadata.is_dir() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        // The retained directory handle prevents inode reuse. Directory
-        // timestamps change when sidecars are published or the generation is
-        // renamed; individual index caches validate their own file identities.
-        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        metadata
-            .created()
-            .ok()
-            .map(|created| format!("{created:?}"))
-    }
-}
-
 impl ParquetSegment {
     fn footer_proves_no_match(&self, request: &AggregationRequest) -> bool {
         // Footer-derived metadata belongs to the immutable remote object even
@@ -1430,9 +1360,6 @@ impl ParquetSegment {
         if self.footer_proves_no_match(request) {
             return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
         }
-        if !self.index_generation_matches() {
-            return None;
-        }
 
         let bloom = self.bloom_for(request);
         let bloom_was_available = self.bloom_was_available(request);
@@ -1462,7 +1389,7 @@ impl ParquetSegment {
         if self.footer_proves_no_match(request) {
             return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
         }
-        if !self.index_generation_matches() || !request.exclusion_predicates.is_empty() {
+        if !request.exclusion_predicates.is_empty() {
             return None;
         }
 
@@ -1506,10 +1433,6 @@ impl ParquetSegment {
         //    how the request is served).
         if self.footer_proves_no_match(request) {
             return true;
-        }
-
-        if !self.index_generation_matches() {
-            return false;
         }
 
         // FLA-119 Fix C: when this segment can serve the request via its
@@ -1574,62 +1497,6 @@ mod tests {
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
     #[cfg(unix)]
-    #[test]
-    fn retained_index_directory_handle_rejects_replacement_and_survives_clone() {
-        let temporary = TempDir::new().expect("temporary directory");
-        let directory = temporary.path().join("segment");
-        std::fs::create_dir(&directory).expect("create sidecar directory");
-        let segment = ParquetSegment::new(
-            directory.clone(),
-            directory
-                .join("data.parquet")
-                .to_string_lossy()
-                .into_owned(),
-            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            None,
-            None,
-            0,
-        );
-        assert!(segment.index_generation_matches());
-        let captured = segment.index_generation.clone();
-        let cloned = segment.clone();
-        assert!(Arc::ptr_eq(
-            segment
-                .index_directory_handle
-                .as_ref()
-                .expect("captured handle"),
-            cloned
-                .index_directory_handle
-                .as_ref()
-                .expect("cloned handle"),
-        ));
-
-        let retired = temporary.path().join("retired");
-        std::fs::rename(&directory, &retired).expect("retire directory");
-        std::fs::remove_dir(&retired).expect("remove retired directory");
-        std::fs::create_dir(&directory).expect("replace sidecar directory");
-        drop(segment);
-
-        let metadata = cloned
-            .index_directory_handle
-            .as_ref()
-            .expect("retained directory handle")
-            .metadata()
-            .expect("read unlinked directory identity");
-        assert_eq!(index_metadata_generation(&metadata), captured);
-        assert_ne!(index_directory_generation(&directory), captured);
-        assert!(!cloned.index_generation_matches());
-        assert!(cloned.validate_index_generation().is_err());
-    }
-
-    #[test]
-    fn absent_sidecar_directory_has_no_generation_handle() {
-        let temporary = TempDir::new().expect("temporary directory");
-        let (generation, handle) = capture_index_directory(&temporary.path().join("absent"));
-        assert!(generation.is_none());
-        assert!(handle.is_none());
-    }
-
     async fn assert_s3_footer_reused(
         segment: &ParquetSegment,
         s3_url: &str,

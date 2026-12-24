@@ -541,11 +541,14 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
     );
     std::fs::rename(&directory, directory.with_extension("old")).unwrap();
     std::fs::create_dir_all(&directory).unwrap();
+    // The replacement is built under its own generation, as every index is.
+    let replacement = rust_olap::index_state::SidecarKind::Inverted
+        .file_name(None, rust_olap::index_state::fresh_generation());
     build_and_write(
         &directory,
         &[batch(vec![2, 1], vec![200, 100])],
         &["id".to_owned()],
-        &filename,
+        &replacement,
     )
     .unwrap();
     ctx.register_table("events", segment.scan_provider())

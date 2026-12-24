@@ -53,6 +53,15 @@ use rust_olap::table_provider::SegmentTable;
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The generation of the star-tree the segment in `segment_dir` records.
+fn star_tree_generation(segment_dir: &Path) -> u64 {
+    IndexRecord::read(segment_dir)
+        .expect("read the segment index record")
+        .and_then(|record| record.indexes.star_tree)
+        .expect("the segment records a star-tree")
+        .generation
+}
+
 fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, content).expect("failed to write CSV file");
@@ -442,6 +451,7 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
             .unwrap();
+        let generation = star_tree_generation(&data_dir.join("tables/cities").join(&segment));
         cat.set_segment_index(
             "cities",
             &segment,
@@ -449,8 +459,8 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
             Some(IndexState::built_now(
                 (hash).to_owned(),
                 Some(size),
-                1,
-                vec![SidecarKind::StarTree.file_name(None, 1)],
+                generation,
+                vec![SidecarKind::StarTree.file_name(None, generation)],
             )),
         )
         .unwrap();
@@ -527,6 +537,7 @@ async fn background_indexer_rebuilds_with_new_config() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_a.clone()))
             .unwrap();
+        let generation = star_tree_generation(&data_dir.join("tables/cities").join(&seg1_id));
         cat.set_segment_index(
             "cities",
             &seg1_id,
@@ -534,13 +545,14 @@ async fn background_indexer_rebuilds_with_new_config() {
             Some(IndexState::built_now(
                 (hash_a).to_owned(),
                 Some(idx_size),
-                1,
-                vec![SidecarKind::StarTree.file_name(None, 1)],
+                generation,
+                vec![SidecarKind::StarTree.file_name(None, generation)],
             )),
         )
         .unwrap();
     }
 
+    let sealed_generation = star_tree_generation(&seg_dir);
     let old_size = std::fs::metadata(recorded_sidecar(&seg_dir, SidecarKind::StarTree, None))
         .unwrap()
         .len();
@@ -574,8 +586,8 @@ async fn background_indexer_rebuilds_with_new_config() {
     let rebuilt_path = recorded_sidecar(&seg_dir, SidecarKind::StarTree, None);
     assert!(rebuilt_path.exists());
     assert!(
-        rebuilt_path.to_string_lossy().contains(".2.idx"),
-        "the rebuild records the next generation: {}",
+        star_tree_generation(&seg_dir) > sealed_generation,
+        "the rebuild records a later generation: {}",
         rebuilt_path.display()
     );
 
@@ -650,6 +662,7 @@ async fn catalog_segment_index_metadata_persists_across_restart() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
+        let generation = rust_olap::index_state::fresh_generation();
         cat.set_segment_index(
             "cities",
             &seg1_id,
@@ -658,8 +671,8 @@ async fn catalog_segment_index_metadata_persists_across_restart() {
                 config_hash: hash.clone(),
                 size_bytes: Some(12345),
                 built_at,
-                generation: 1,
-                files: vec![SidecarKind::StarTree.file_name(None, 1)],
+                generation,
+                files: vec![SidecarKind::StarTree.file_name(None, generation)],
             }),
         )
         .unwrap();
@@ -698,6 +711,7 @@ async fn catalog_clear_segment_index_resets_fields() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config))
             .unwrap();
+        let generation = rust_olap::index_state::fresh_generation();
         cat.set_segment_index(
             "cities",
             &seg1_id,
@@ -705,8 +719,8 @@ async fn catalog_clear_segment_index_resets_fields() {
             Some(IndexState::built_now(
                 hash.clone(),
                 Some(9999),
-                1,
-                vec![SidecarKind::StarTree.file_name(None, 1)],
+                generation,
+                vec![SidecarKind::StarTree.file_name(None, generation)],
             )),
         )
         .unwrap();
@@ -924,6 +938,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config_b.clone()))
             .unwrap();
+        let generation = rust_olap::index_state::fresh_generation();
         cat.set_segment_index(
             "cities",
             &seg1_id,
@@ -931,8 +946,8 @@ async fn stale_index_is_detected_by_hash_mismatch() {
             Some(IndexState::built_now(
                 (config_a.config_hash()).to_owned(),
                 Some(5000),
-                1,
-                vec![SidecarKind::StarTree.file_name(None, 1)],
+                generation,
+                vec![SidecarKind::StarTree.file_name(None, generation)],
             )),
         )
         .unwrap();

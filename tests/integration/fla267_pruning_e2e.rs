@@ -1,11 +1,23 @@
 //! FLA-267: `=` and `IN` prune the same segments, on idle and streaming tables.
 
+use std::sync::Arc;
+
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::{ExecutionPlan, collect};
+use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};
+use rust_olap::index_catalog::ManifestIndexCatalog;
+use rust_olap::ingestion::flush::SealIndexConfig;
+use rust_olap::parquet_segment::ParquetSegment;
+use rust_olap::segment_query::{
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment as _,
+};
+use tempfile::TempDir;
 
-use crate::common::{HarnessBuilder, OptimizationTestHarness};
+use crate::common::{
+    HarnessBuilder, OptimizationTestHarness, local_warehouse_sink, seal_test_segment, write_csv,
+};
 
 // Segments 1 and 2 have overlapping ids and cities, so only an index can tell
 // which of them holds a value; segment 3 lies apart from both.
@@ -183,4 +195,77 @@ async fn a_bound_between_milliseconds_does_not_prune_the_matching_row() {
         let count = format!("SELECT COUNT(*) FROM t WHERE {condition}");
         assert_eq!(run(&h, &count).await.1, ["1"], "{count}");
     }
+}
+
+/// A segment id can repeat after a drop and re-create, so the index files carry
+/// generations that never do: a query still holding the old segment, with no
+/// index loaded yet, finds its file gone and never opens the new table's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_segment_handle_never_reads_a_recreated_tables_index() {
+    let tmp = TempDir::new().expect("temp dir");
+    let columns = ["city".to_owned()];
+    let seal = async |name: &str, csv: &str| {
+        let data_dir = tmp.path().join(name);
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let source = write_csv(&data_dir, "rows.csv", csv);
+        let sink = local_warehouse_sink(&data_dir).await;
+        let (schema, meta) = seal_test_segment(
+            &sink,
+            &data_dir,
+            "t",
+            &source,
+            None,
+            SealIndexConfig {
+                inverted_index_columns: Some(&columns),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
+        (schema, data_dir.join("tables/t").join(&meta.id), meta)
+    };
+    let (schema, directory, old) = seal("old", "id,city\n1,tokyo\n").await;
+    let held = ParquetSegment::with_index_cache_and_location(
+        directory.clone(),
+        schema,
+        None,
+        None,
+        old.row_count,
+        Arc::new(StarTreeIndexCache::new(0)),
+        Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+        None,
+        None,
+        old.parquet_location.clone(),
+        old.size_bytes,
+    )
+    .with_index_catalog(
+        Arc::new(ManifestIndexCatalog::empty()),
+        "t",
+        old.indexes.clone(),
+        None,
+    );
+
+    let (_, rebuilt, new) = seal("new", "id,city\n7,tokyo\n8,tokyo\n9,tokyo\n").await;
+    std::fs::remove_dir_all(&directory).expect("drop the old segment");
+    std::fs::rename(&rebuilt, &directory).expect("the new table takes its path");
+
+    let count = AggregationRequest {
+        group_by: vec![],
+        aggregates: vec![AggregateExpr {
+            column: "*".to_owned(),
+            function: AggFunction::Count,
+        }],
+        predicates: vec![EqualityPredicate {
+            column: "city".to_owned(),
+            value: "tokyo".to_owned(),
+        }],
+        range_predicates: vec![],
+        in_predicates: vec![],
+        exclusion_predicates: vec![],
+    };
+    assert_ne!(
+        old.indexes.inverted.as_ref().map(|state| &state.files),
+        new.indexes.inverted.as_ref().map(|state| &state.files),
+    );
+    assert!(held.build_filter(&count).is_none());
 }

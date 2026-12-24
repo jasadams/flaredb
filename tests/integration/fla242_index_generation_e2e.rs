@@ -116,10 +116,9 @@ async fn a_running_query_keeps_the_old_index_and_the_next_query_uses_the_new_gen
         .expect("the rebuild records its star-tree");
     let after_star = after.indexes.star_tree.clone().expect("star-tree state");
     let after_file = segment_dir.join(&after_star.files[0]);
-    assert_eq!(
-        after_star.generation,
-        before_star.generation + 1,
-        "a rebuild publishes the next generation"
+    assert!(
+        after_star.generation > before_star.generation,
+        "a rebuild publishes a later generation"
     );
     assert_ne!(after_file, before_file, "the rebuild uses a new file name");
     assert!(before_file.exists(), "the old generation is not replaced");
