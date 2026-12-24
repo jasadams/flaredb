@@ -686,14 +686,10 @@ decision 7, and a bare replacement would ship them. Steps:
 ## FLA-254 spike: position deletes for replaced upsert rows
 
 Spike branch `chore/fla-254-delete-files-spike` at base `b339cf8` (2026-12-13).
-It changes no production behaviour. The evidence is the ignored test
-`tests/integration/iceberg_position_delete_spike.rs` plus a prototype fork change in its own
-commit (`FLA-254 spike: prototype row delta commit for data and delete files`).
-Run the prototype with:
-
-```bash
-scripts/dev-build cargo test --locked --test integration iceberg_position_delete_spike:: -- --ignored --nocapture
-```
+It changes no production behaviour. The evidence was an ignored test and a prototype fork
+change (`FLA-254 spike: prototype row delta commit for data and delete files`). FLA-270
+built the design on that row delta and replaced the test with production tests
+(`ingest_crash_restart_e2e`, `iceberg_interop_e2e`).
 
 The question: an upsert table's replaced rows are invalidated only in FlareDB's
 in-memory validity registry, so every other Iceberg engine reads every version of
