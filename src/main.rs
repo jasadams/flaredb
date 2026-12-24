@@ -185,6 +185,20 @@ async fn main() -> Result<()> {
     // half-configured (no degraded mode).
     let iceberg_sink = build_iceberg_sink(&cli, &data_dir, object_store_config.as_deref()).await?;
 
+    let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
+        format!(
+            "invalid --index-cache-size value: '{}'",
+            cli.index_cache_size
+        )
+    })?;
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        index_cache_bytes,
+    ));
+    tracing::info!(
+        index_cache_mb = index_cache_bytes / (1024 * 1024),
+        "Star-tree index LRU cache configured"
+    );
+
     let mut repl_state = ReplState::new(
         &catalog_arc,
         &data_dir,
@@ -198,11 +212,9 @@ async fn main() -> Result<()> {
             memory_pool: Arc::clone(&memory_pool) as Arc<dyn MemoryPool>,
         },
         crate::repl::IndexCaches {
-            // Zero budget: the SegmentTable native-scan path threaded through
-            // ReplState does not consult star-tree indexes (the non-zero
-            // star-tree budget lives only on the SegmentQueryPlanner path),
-            // mirroring OlapSchema::table.
-            star_tree: Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+            // A live table's segment handles serve both its scans and its
+            // index-answered queries.
+            star_tree: Arc::clone(&index_cache),
             inverted: Arc::clone(&inverted_cache),
             bloom: Arc::clone(&bloom_cache),
             range: Some(Arc::clone(&range_cache)),
@@ -225,20 +237,6 @@ async fn main() -> Result<()> {
     // recovery) with the native-scan provider so a bare `SELECT *` on an upsert
     // table excludes invalidated (dead) rows, not just predicated queries.
     let olap_schema = olap_schema.with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
-
-    let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
-        format!(
-            "invalid --index-cache-size value: '{}'",
-            cli.index_cache_size
-        )
-    })?;
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-        index_cache_bytes,
-    ));
-    tracing::info!(
-        index_cache_mb = index_cache_bytes / (1024 * 1024),
-        "Star-tree index LRU cache configured"
-    );
 
     repl_state.recovery = Arc::clone(&recovery_registry);
 
@@ -274,8 +272,11 @@ async fn main() -> Result<()> {
             .set_index_store(std::sync::Arc::clone(s3_config), &prefix)
             .context("failed to configure Iceberg star-tree index store")?;
     }
+    // Spilled query files stay inside the data directory, whose lock the upsert
+    // key store above holds: what a killed server left there is removed now.
     let runtime_env = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&memory_pool) as Arc<dyn MemoryPool>)
+        .with_disk_manager_builder(rust_olap::query_tmp::prepare(&data_dir)?)
         .build_arc()
         .context("failed to build DataFusion RuntimeEnv")?;
     let ctx = rust_olap::session::build_server_session(rust_olap::session::ServerSessionParts {
@@ -285,13 +286,9 @@ async fn main() -> Result<()> {
         catalog: Arc::clone(&catalog_arc),
         data_dir: data_dir.clone(),
         index_cache,
-        inverted_cache: Arc::clone(&inverted_cache),
-        bloom_cache: Arc::clone(&bloom_cache),
-        range_cache: Arc::clone(&range_cache),
         column_cache: Arc::clone(&column_cache),
         metadata_cache: Arc::clone(&parquet_metadata_cache),
         sink: Arc::clone(&repl_state.iceberg_sink),
-        bitmap_registry: Arc::clone(&repl_state.bitmap_registry),
         iceberg_registry,
         object_store: object_store_config.clone(),
     })?;
@@ -848,8 +845,7 @@ mod tests {
                 memory_pool,
             },
             crate::repl::IndexCaches {
-                // Zero budget mirrors OlapSchema::table — the SegmentTable path
-                // does not use star-tree indexes.
+                // No query here is answered from a star-tree.
                 star_tree: Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
                 inverted: Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
                 bloom: Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
@@ -1541,15 +1537,9 @@ mod tests {
         let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
+        let olap_schema = olap_schema.with_star_tree_cache(index_cache);
         let sink = planner_sink(data_dir);
-        let segment_query_planner = SegmentQueryPlanner::new(
-            Arc::clone(catalog),
-            data_dir.to_path_buf(),
-            index_cache,
-            Some(inverted_cache),
-            Some(bloom_cache),
-            None,
-        );
+        let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(catalog));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
@@ -2066,16 +2056,7 @@ mod tests {
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
         let sink = planner_sink(&data_dir);
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog_arc),
-            data_dir.clone(),
-            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-                256 * 1024 * 1024,
-            )),
-            Some(Arc::clone(&inverted_cache)),
-            Some(Arc::clone(&bloom_cache)),
-            None,
-        );
+        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog_arc));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };

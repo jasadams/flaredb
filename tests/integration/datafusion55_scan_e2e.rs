@@ -16,7 +16,7 @@ use rust_olap::column_cache::DecodedColumnCache;
 use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 const ROW_GROUPS: usize = 64;
 const ROWS_PER_GROUP: usize = 128;
@@ -111,7 +111,7 @@ fn context(
     let ctx = SessionContext::new_with_config(config);
     ctx.register_table(
         "events",
-        Arc::new(SegmentTable::new(
+        Arc::new(FlareTable::new(
             schema(),
             segments.to_vec(),
             Arc::new(ParquetMetadataCache::new(64)),
@@ -267,7 +267,7 @@ fn assert_parquet_filter_options(plan: &dyn ExecutionPlan, reorder: bool) -> usi
     if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
         // Sort negotiation keeps the actual inner Parquet source (behind the
         // adapter that reserves its reads), retaining the options from
-        // SegmentTable and physical filter pushdown.
+        // FlareTable and physical filter pushdown.
         let (_, adapter) = exec
             .downcast_to_file_source::<CachedParquetSource>()
             .expect("sorted fixture must expose its adapter");
@@ -306,7 +306,7 @@ async fn segment_scan_reorders_multiple_filters_from_session() {
         );
         ctx.register_table(
             "events",
-            Arc::new(SegmentTable::new(
+            Arc::new(FlareTable::new(
                 schema(),
                 segments.clone(),
                 Arc::new(ParquetMetadataCache::new(64)),

@@ -1,32 +1,48 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 
 use crate::catalog::Catalog;
+use crate::column_cache::DecodedColumnCache;
 use crate::health::RecoveryRegistry;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
+use crate::ingestion::live_table::LiveTable;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
+use crate::table_provider::FlareTable;
+use crate::table_snapshot::SEGMENT_HANDLE_CONSUMER;
+use crate::table_snapshot::SealedHandles;
 
 /// A `DataFusion` [`SchemaProvider`] backed by the OLAP catalog.
 ///
-/// `OlapSchema` resolves table names to [`SegmentTable`] instances by reading
+/// `OlapSchema` resolves table names to [`FlareTable`] instances by reading
 /// metadata from the shared [`Catalog`]. This is the glue that lets `DataFusion`'s
 /// SQL engine query tables managed by rust-olap without manual per-table
 /// registration.
 ///
 /// The `overrides` map holds table providers that were explicitly registered
-/// via [`SchemaProvider::register_table`] (e.g., a [`MutableTableProvider`]
+/// via [`SchemaProvider::register_table`] (e.g., a live [`FlareTable`]
 /// during streaming ingestion). When a table name appears in `overrides`, the
-/// override takes precedence over the catalog-backed `SegmentTable`.
+/// override takes precedence over the catalog-backed `FlareTable`.
 pub struct OlapSchema {
     catalog: Arc<RwLock<Catalog>>,
     overrides: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
+    /// Each table's sealed segment handles from its last resolution, so what a
+    /// handle has loaded stays loaded between statements. Statements still
+    /// capture membership and validity afresh.
+    sealed_handles: Arc<Mutex<HashMap<String, SealedHandles>>>,
+    /// Star-tree indexes read through the handles.
+    star_tree_cache: Arc<StarTreeIndexCache>,
+    /// Decoded columns read through the handles.
+    column_cache: Option<Arc<DecodedColumnCache>>,
+    /// What the kept handles hold is counted here.
+    handle_account: Option<Arc<MemoryReservation>>,
     /// LRU cache for deserialized inverted indexes, keyed by `inverted.idx`
     /// file path. Indexes are loaded lazily on first query and evicted under
     /// memory pressure (least-recently-used first).
@@ -63,94 +79,23 @@ impl fmt::Debug for OlapSchema {
     }
 }
 
-/// A provider together with the one [`crate::table_snapshot::TableSnapshot`]
-/// that resolution captured for this query statement.
-///
-/// `DataFusion` resolves each distinct table reference once per statement, so the
-/// provider and the extension planner both receive this same capture: a writer
-/// publication that lands after resolution cannot give the scan and the
-/// aggregate different views of one table. `scan` delegates unchanged, so the
-/// physical plan is the delegate's.
-#[derive(Debug)]
-pub(crate) struct CapturedProvider {
-    inner: Arc<dyn TableProvider>,
-    snapshot: Arc<crate::table_snapshot::TableSnapshot>,
-}
-
-impl CapturedProvider {
-    #[must_use]
-    pub(crate) const fn new(
-        inner: Arc<dyn TableProvider>,
-        snapshot: Arc<crate::table_snapshot::TableSnapshot>,
-    ) -> Self {
-        Self { inner, snapshot }
-    }
-
-    #[must_use]
-    pub(crate) const fn snapshot(&self) -> &Arc<crate::table_snapshot::TableSnapshot> {
-        &self.snapshot
-    }
-}
-
-#[async_trait]
-impl TableProvider for CapturedProvider {
-    fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
-        self.inner.schema()
-    }
-
-    fn table_type(&self) -> datafusion::logical_expr::TableType {
-        self.inner.table_type()
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&datafusion::logical_expr::Expr],
-    ) -> datafusion::common::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>>
-    {
-        self.inner.supports_filters_pushdown(filters)
-    }
-
-    fn statistics(&self) -> Option<datafusion::common::Statistics> {
-        self.inner.statistics()
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[datafusion::logical_expr::Expr],
-        limit: Option<usize>,
-    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.inner.scan(state, projection, filters, limit).await
-    }
-}
-
-/// Freeze the published snapshot of a live streaming provider into one provider
-/// that both scans of a query statement share. The capture runs off the async
-/// workers.
-async fn freeze_live_provider(
-    provider: Arc<dyn TableProvider>,
+/// Bind a live table to the snapshot it has published now, so both scans of a
+/// query statement read the same rows. No row is read here.
+fn freeze_live_table(
+    live: &LiveTable,
     metadata_cache: Arc<ParquetMetadataCache>,
     upsert: bool,
-) -> Result<CapturedProvider, DataFusionError> {
-    tokio::task::spawn_blocking(move || -> anyhow::Result<CapturedProvider> {
-        let mutable = provider
-            .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
-            .ok_or_else(|| anyhow::anyhow!("live table provider changed type during capture"))?;
-        let snapshot = mutable.snapshot()?;
+) -> Result<FlareTable, DataFusionError> {
+    let capture = || -> anyhow::Result<FlareTable> {
+        let snapshot = live.snapshot()?;
         crate::table_snapshot::ensure_upsert_validity(
             upsert,
             snapshot.sealed_metadata(),
             snapshot.validity(),
         )?;
-        let immutable = snapshot.sealed_table(mutable.schema(), metadata_cache);
-        let hot = snapshot.materialize_mutable(None)?;
-        let inner = mutable.admit_with_immutable(Arc::new(immutable), hot)?;
-        Ok(CapturedProvider::new(inner, snapshot))
-    })
-    .await
-    .map_err(|error| DataFusionError::Execution(format!("table snapshot capture failed: {error}")))?
-    .map_err(|error| DataFusionError::External(error.into()))
+        Ok(FlareTable::over(snapshot, metadata_cache))
+    };
+    capture().map_err(|error| DataFusionError::External(error.into()))
 }
 
 /// The refusal a query against a gated table gets, or `None` when it may proceed.
@@ -181,6 +126,10 @@ impl OlapSchema {
         Self {
             catalog,
             overrides: RwLock::new(HashMap::new()),
+            sealed_handles: Arc::default(),
+            star_tree_cache: Arc::new(StarTreeIndexCache::new(0)),
+            column_cache: None,
+            handle_account: None,
             inverted_cache,
             bloom_cache,
             range_cache,
@@ -189,6 +138,29 @@ impl OlapSchema {
             recovery_registry: None,
             bitmap_registry: None,
         }
+    }
+
+    /// Attach the cache the segment handles load star-tree indexes through.
+    #[must_use]
+    pub fn with_star_tree_cache(mut self, cache: Arc<StarTreeIndexCache>) -> Self {
+        self.star_tree_cache = cache;
+        self
+    }
+
+    /// Count what the kept segment handles hold against `pool`.
+    #[must_use]
+    pub fn with_memory_pool(mut self, pool: &Arc<dyn MemoryPool>) -> Self {
+        self.handle_account = Some(Arc::new(
+            MemoryConsumer::new(SEGMENT_HANDLE_CONSUMER).register(pool),
+        ));
+        self
+    }
+
+    /// Attach the decoded column cache the segment handles read through.
+    #[must_use]
+    pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
+        self.column_cache = Some(cache);
+        self
     }
 
     /// Attach the per-segment upsert validity-bitmap registry so the native scan
@@ -265,8 +237,8 @@ impl SchemaProvider for OlapSchema {
         }
 
         // Check overrides first — an explicitly registered provider (e.g. a
-        // MutableTableProvider during streaming ingestion) takes precedence
-        // over the catalog-backed SegmentTable.
+        // LiveTable during streaming ingestion) takes precedence
+        // over the catalog-backed FlareTable.
         let override_provider = self
             .overrides
             .read()
@@ -276,24 +248,18 @@ impl SchemaProvider for OlapSchema {
             .get(name)
             .cloned();
         if let Some(provider) = override_provider {
-            // A live streaming provider is resolved once per query statement
-            // (DataFusion resolves each distinct table reference once), so freeze
-            // the snapshot it has published now: both references of a self-join
-            // read exactly these sealed segments, hot rows and validity.
-            if provider
-                .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
-                .is_some()
+            // A live table is resolved once per query statement (DataFusion
+            // resolves each distinct table reference once).
+            if let Some(live) = provider
+                .downcast_ref::<FlareTable>()
+                .and_then(FlareTable::live_table)
             {
                 let upsert = self
                     .read_catalog()?
                     .get_table(name)
                     .is_some_and(|table| table.upsert_config().is_some());
-                let captured = freeze_live_provider(
-                    provider,
-                    Arc::clone(&self.parquet_metadata_cache),
-                    upsert,
-                )
-                .await?;
+                let captured =
+                    freeze_live_table(live, Arc::clone(&self.parquet_metadata_cache), upsert)?;
                 return Ok(Some(Arc::new(captured)));
             }
             return Ok(Some(provider));
@@ -302,6 +268,10 @@ impl SchemaProvider for OlapSchema {
         let storage = Self {
             catalog: Arc::clone(&self.catalog),
             overrides: RwLock::new(HashMap::new()),
+            sealed_handles: Arc::clone(&self.sealed_handles),
+            star_tree_cache: Arc::clone(&self.star_tree_cache),
+            column_cache: self.column_cache.as_ref().map(Arc::clone),
+            handle_account: self.handle_account.as_ref().map(Arc::clone),
             inverted_cache: Arc::clone(&self.inverted_cache),
             bloom_cache: Arc::clone(&self.bloom_cache),
             range_cache: self.range_cache.as_ref().map(Arc::clone),
@@ -338,6 +308,7 @@ impl SchemaProvider for OlapSchema {
             .overrides
             .write()
             .map_err(|e| DataFusionError::Internal(format!("overrides lock poisoned: {e}")))?;
+        self.sealed_handles()?.remove(name);
         Ok(overrides.remove(name))
     }
 
@@ -373,16 +344,40 @@ impl OlapSchema {
             .map_err(|error| DataFusionError::Internal(format!("catalog lock poisoned: {error}")))
     }
 
+    fn sealed_handles(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, SealedHandles>>, DataFusionError> {
+        self.sealed_handles.lock().map_err(|error| {
+            DataFusionError::Internal(format!("segment handle lock poisoned: {error}"))
+        })
+    }
+
+    /// Keep a statement's handles for the next one, unless their table has
+    /// been dropped or replaced since the statement captured it.
+    fn keep_handles(&self, name: &str, handles: SealedHandles) -> Result<(), DataFusionError> {
+        let catalog = self.read_catalog()?;
+        let mut kept = self.sealed_handles()?;
+        // A dropped table's handles go at the next resolution.
+        kept.retain(|table, _| catalog.get_table(table).is_some());
+        if catalog
+            .get_table(name)
+            .is_some_and(|table| table.table_uuid() == handles.table_uuid())
+        {
+            kept.insert(name.to_owned(), handles);
+        }
+        drop(kept);
+        drop(catalog);
+        Ok(())
+    }
+
     fn build_native_table(
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
         if self.read_catalog()?.get_table(name).is_none() {
+            self.sealed_handles()?.remove(name);
             return Ok(None);
         }
-        // Star-tree is not used via the SegmentTable path (the optimizer handles
-        // it), so pass a zero-budget dummy cache.
-        let star_tree_cache = Arc::new(StarTreeIndexCache::new(0));
         // One catalog capture: its sealed membership and validity feed both the
         // `DataFusionScan` provider and the extension planner of the statement.
         let capture = crate::table_snapshot::TableSnapshot::capture_catalog(
@@ -390,11 +385,13 @@ impl OlapSchema {
                 catalog: &self.catalog,
                 bitmaps: self.bitmap_registry.as_ref(),
                 table_name: name,
-                star_tree_cache: &star_tree_cache,
+                star_tree_cache: &self.star_tree_cache,
                 inverted_cache: Some(&self.inverted_cache),
                 bloom_cache: Some(&self.bloom_cache),
                 range_cache: self.range_cache.as_ref(),
                 metadata_cache: &self.parquet_metadata_cache,
+                column_cache: self.column_cache.as_ref(),
+                handle_account: self.handle_account.as_ref(),
                 object_store: self.object_store_config.as_ref(),
             },
         )
@@ -404,14 +401,14 @@ impl OlapSchema {
         capture.ensure_upsert_validity().map_err(|error| {
             DataFusionError::Internal(format!("native table capture failed: {error:#}"))
         })?;
-        let snapshot = Arc::new(capture.into_snapshot());
-        let provider = snapshot.sealed_table(
-            Arc::clone(snapshot.schema()),
-            Arc::clone(&self.parquet_metadata_cache),
-        );
-        Ok(Some(Arc::new(CapturedProvider::new(
-            Arc::new(provider),
+        let previous = self.sealed_handles()?.get(name).cloned();
+        let snapshot = Arc::new(capture.into_snapshot(previous.as_ref()));
+        if let Some(handles) = snapshot.sealed_handles() {
+            self.keep_handles(name, handles)?;
+        }
+        Ok(Some(Arc::new(FlareTable::over(
             snapshot,
+            Arc::clone(&self.parquet_metadata_cache),
         ))))
     }
 }
@@ -423,6 +420,7 @@ mod tests {
     use crate::health::RecoveryStatus;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
     use crate::parquet_metadata_cache::ParquetMetadataCache;
+    use crate::table_provider::FlareTable;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::prelude::SessionContext;
     use std::path::PathBuf;
@@ -518,6 +516,8 @@ mod tests {
                 bloom_cache: None,
                 range_cache: None,
                 metadata_cache: &no_cache(),
+                column_cache: None,
+                handle_account: None,
                 object_store: None,
             },
         )
@@ -585,13 +585,9 @@ mod tests {
                 metadata.size_bytes,
             ),
         );
-        let provider = crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+        let provider = crate::ingestion::live_table::LiveTable::new(
             Arc::clone(&arrow_schema),
-            Arc::new(crate::table_provider::SegmentTable::new(
-                Arc::clone(&arrow_schema),
-                vec![segment],
-                Arc::clone(&cache),
-            )),
+            vec![segment],
             Arc::new(RwLock::new(Vec::new())),
             Arc::clone(&cache),
         )
@@ -604,7 +600,10 @@ mod tests {
             Arc::clone(&cache),
         );
         schema
-            .register_table("items".into(), Arc::new(provider))
+            .register_table(
+                "items".into(),
+                Arc::new(FlareTable::live(Arc::new(provider))),
+            )
             .unwrap();
         let error = schema
             .table("items")
@@ -954,5 +953,29 @@ mod tests {
             .downcast_ref::<datafusion::arrow::array::StringArray>()
             .expect("city column should be StringArray");
         assert_eq!(city_col.value(0), "Tokyo");
+    }
+
+    /// A statement can finish its capture after its table was dropped.
+    #[tokio::test]
+    async fn handles_of_a_dropped_table_are_not_kept() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::new(directory.path());
+        catalog.create_table("items", test_schema()).unwrap();
+        catalog.add_segment("items", test_segment("one")).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let schema = OlapSchema::new(
+            Arc::clone(&catalog),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        schema.table("items").await.unwrap().expect("table");
+        let handles = schema.sealed_handles().unwrap().remove("items").unwrap();
+
+        catalog.write().unwrap().drop_table("items").unwrap();
+        schema.keep_handles("items", handles).unwrap();
+
+        assert!(schema.sealed_handles().unwrap().is_empty());
     }
 }

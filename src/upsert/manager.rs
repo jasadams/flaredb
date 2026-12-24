@@ -827,7 +827,7 @@ fn append_timestamp(
 /// key index (`None` for an append-only table), the validity registry, and the
 /// provider whose snapshot this batch publishes.
 pub struct Admission<'a> {
-    provider: &'a crate::ingestion::mutable_table_provider::MutableTableProvider,
+    provider: &'a crate::ingestion::live_table::LiveTable,
     segment: &'a Arc<MutableSegment>,
     manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
     bitmaps: &'a crate::bitmap_registry::BitmapRegistry,
@@ -861,7 +861,7 @@ pub(crate) fn push_hot_invalidation(
 
 impl<'a> Admission<'a> {
     pub const fn new(
-        provider: &'a crate::ingestion::mutable_table_provider::MutableTableProvider,
+        provider: &'a crate::ingestion::live_table::LiveTable,
         segment: &'a Arc<MutableSegment>,
         manager: Option<&'a std::sync::Mutex<PartitionUpsertManager>>,
         bitmaps: &'a crate::bitmap_registry::BitmapRegistry,

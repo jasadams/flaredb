@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! FLA-127 regression test: a `MutableTableProvider` serving an upsert table's
+//! FLA-127 regression test: a `LiveTable` serving an upsert table's
 //! committed cold segments must apply the upsert validity bitmap from the shared
 //! `BitmapRegistry` so it returns the *valid* latest-per-PK row count, not the
 //! *physical* row count (all superseded versions).
@@ -11,10 +11,10 @@
 //! ## The bug
 //!
 //! For a streaming upsert table (e.g. `profiles`), ingestion registers a
-//! `MutableTableProvider` as the `public.<table>` override, so it — not
-//! `OlapSchema`'s `SegmentTable` — serves the query. `OlapSchema` resolves each
+//! `LiveTable` as the `public.<table>` override, so it — not
+//! `OlapSchema`'s `FlareTable` — serves the query. `OlapSchema` resolves each
 //! committed segment's `valid_doc_ids` from the registry, but
-//! `MutableTableProvider::refresh_from_catalog` used to build every immutable `ParquetSegment` with
+//! `LiveTable::refresh_from_catalog` used to build every immutable `ParquetSegment` with
 //! `valid_doc_ids = None` and held no registry. On a fresh node
 //! (validity lives in the hydrated in-memory registry), committed upsert segments
 //! therefore served with no validity → `SELECT COUNT(*) WHERE first_seen IS NOT NULL` returned the
@@ -42,10 +42,10 @@ use tempfile::TempDir;
 
 use rust_olap::bitmap_registry::{new_bitmap_registry, register_bitmap};
 use rust_olap::catalog::{Catalog, SegmentMetadata};
+use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 const TABLE: &str = "profiles";
 
@@ -118,7 +118,7 @@ fn write_committed_segment(data_dir: &Path, segment_id: &str) -> (SchemaRef, u64
 }
 
 /// Build a catalog that knows about the committed segment so
-/// `refresh_from_catalog` can rebuild the immutable `SegmentTable`.
+/// `refresh_from_catalog` can rebuild the immutable `FlareTable`.
 fn build_catalog(
     data_dir: &Path,
     schema: &SchemaRef,
@@ -148,7 +148,7 @@ fn build_catalog(
     Arc::new(RwLock::new(cat))
 }
 
-/// Build a `MutableTableProvider` over the committed segment WITH the shared
+/// Build a `LiveTable` over the committed segment WITH the shared
 /// bitmap registry, refresh its immutable snapshot from the catalog, and return
 /// it. Mirrors `start_ingestion_pipeline`: an empty mutable segment list plus a
 /// committed cold segment, validity sourced only from the registry.
@@ -156,18 +156,14 @@ fn build_provider(
     schema: &SchemaRef,
     catalog: &Arc<RwLock<Catalog>>,
     registry: &rust_olap::bitmap_registry::BitmapRegistry,
-) -> Arc<MutableTableProvider> {
+) -> Arc<LiveTable> {
     // Initial immutable table is irrelevant — refresh rebuilds it from catalog.
-    let initial_immutable: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-        Arc::clone(schema),
-        vec![],
-        Arc::new(ParquetMetadataCache::new(0)),
-    ));
+    let initial_immutable = vec![];
     // No mutable rows: all data is committed cold data.
     let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
     let provider = Arc::new(
-        MutableTableProvider::new(
+        LiveTable::new(
             Arc::clone(schema),
             initial_immutable,
             mutable_segments,
@@ -182,10 +178,13 @@ fn build_provider(
     provider
 }
 
-async fn count_non_null_first_seen(provider: &Arc<MutableTableProvider>) -> i64 {
+async fn count_non_null_first_seen(provider: &Arc<LiveTable>) -> i64 {
     let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
-    ctx.register_table(TABLE, Arc::clone(provider) as Arc<dyn TableProvider>)
-        .expect("register_table");
+    ctx.register_table(
+        TABLE,
+        Arc::new(FlareTable::live(Arc::clone(provider))) as Arc<dyn TableProvider>,
+    )
+    .expect("register_table");
     let df = ctx
         .sql(&format!(
             "SELECT COUNT(*) AS cnt FROM {TABLE} WHERE first_seen IS NOT NULL"
@@ -202,10 +201,13 @@ async fn count_non_null_first_seen(provider: &Arc<MutableTableProvider>) -> i64 
 }
 
 /// Returns the (visible row count, distinct id count) pair from `SELECT id`.
-async fn select_ids(provider: &Arc<MutableTableProvider>) -> (usize, usize) {
+async fn select_ids(provider: &Arc<LiveTable>) -> (usize, usize) {
     let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
-    ctx.register_table(TABLE, Arc::clone(provider) as Arc<dyn TableProvider>)
-        .expect("register_table");
+    ctx.register_table(
+        TABLE,
+        Arc::new(FlareTable::live(Arc::clone(provider))) as Arc<dyn TableProvider>,
+    )
+    .expect("register_table");
     let df = ctx
         .sql(&format!("SELECT id FROM {TABLE}"))
         .await

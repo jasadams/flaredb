@@ -487,7 +487,7 @@ pub struct IndexerStatus {
 #[derive(Debug)]
 pub struct BackgroundIndexer {
     catalog: Arc<RwLock<Catalog>>,
-    provider_registry: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+    provider_registry: Option<crate::ingestion::live_table::LiveTableRegistry>,
     data_dir: PathBuf,
     queue: IndexQueue,
     shutdown: Arc<AtomicBool>,
@@ -507,7 +507,7 @@ impl BackgroundIndexer {
     #[must_use]
     pub fn with_provider_registry(
         mut self,
-        registry: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+        registry: crate::ingestion::live_table::LiveTableRegistry,
     ) -> Self {
         self.provider_registry = Some(registry);
         self
@@ -812,7 +812,7 @@ async fn run_index_job(
     data_dir: &Path,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     job: &IndexJob,
-    provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+    provider_registry: Option<&crate::ingestion::live_table::LiveTableRegistry>,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> anyhow::Result<()> {
     if matches!(job.action, IndexAction::DeleteStarTree) {
@@ -900,10 +900,10 @@ async fn run_index_job(
 fn clear_deleted_star_tree(
     catalog: &Arc<RwLock<Catalog>>,
     job: &IndexJob,
-    providers: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+    providers: Option<&crate::ingestion::live_table::LiveTableRegistry>,
 ) -> anyhow::Result<()> {
     let provider = providers.and_then(|registry| {
-        crate::ingestion::mutable_table_provider::get_table_provider(registry, &job.table_name)
+        crate::ingestion::live_table::get_live_table(registry, &job.table_name)
     });
     let change = || -> anyhow::Result<()> {
         let mut cat = catalog
@@ -1158,7 +1158,7 @@ fn promote_index_files(
 struct IndexAttachOptions<'a> {
     index_size: Option<u64>,
     generation: u64,
-    provider_registry: Option<&'a crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+    provider_registry: Option<&'a crate::ingestion::live_table::LiveTableRegistry>,
 }
 
 fn attach_staged_index(
@@ -1175,7 +1175,7 @@ fn attach_staged_index(
         provider_registry,
     } = options;
     let provider = provider_registry.and_then(|registry| {
-        crate::ingestion::mutable_table_provider::get_table_provider(registry, &job.table_name)
+        crate::ingestion::live_table::get_live_table(registry, &job.table_name)
     });
     let change = || -> anyhow::Result<bool> {
         let mut cat = catalog

@@ -7,14 +7,14 @@ use rust_olap::bitmap_registry::{BitmapRegistry, table_validity};
 use rust_olap::catalog::{Catalog, FieldDef};
 use rust_olap::health::unavailable_cause_nonblocking;
 use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::ingestion::mutable_table_provider::{TableProviderRegistry, get_table_provider};
+use rust_olap::ingestion::live_table::{LiveTableRegistry, get_live_table};
 use rust_olap::table_settings::TableSettings;
 use rust_olap::table_snapshot::RowCounts;
 use rust_olap::upsert::{PkIndexRegistry, UpsertConfig};
 
 pub fn handle_tables(
     catalog: &Arc<RwLock<Catalog>>,
-    providers: &TableProviderRegistry,
+    providers: &LiveTableRegistry,
     bitmaps: &BitmapRegistry,
     recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
@@ -38,7 +38,7 @@ pub fn handle_tables(
 /// instead of a count.
 fn table_lines(
     catalog: &Arc<RwLock<Catalog>>,
-    providers: &TableProviderRegistry,
+    providers: &LiveTableRegistry,
     bitmaps: &BitmapRegistry,
     recovery: &rust_olap::health::RecoveryRegistry,
 ) -> Result<Vec<String>> {
@@ -62,7 +62,7 @@ fn table_lines(
             if let Some(cause) = unavailable_cause_nonblocking(recovery, &name) {
                 return Ok(format!("  {name}  (unavailable: {cause})"));
             }
-            let (segments, rows) = if let Some(provider) = get_table_provider(providers, &name) {
+            let (segments, rows) = if let Some(provider) = get_live_table(providers, &name) {
                 let snapshot = provider.snapshot()?;
                 (snapshot.sealed_metadata().len(), snapshot.row_counts()?)
             } else {
@@ -278,13 +278,12 @@ mod drop_tests {
     use futures::StreamExt as _;
     use rust_olap::catalog::Catalog;
     use rust_olap::iceberg_sink::IcebergSink;
-    use rust_olap::ingestion::mutable_table_provider::{
-        MutableTableProvider, get_table_provider, new_table_provider_registry,
-        register_table_provider,
+    use rust_olap::ingestion::live_table::{
+        LiveTable, get_live_table, new_live_table_registry, register_live_table,
     };
     use rust_olap::query_exec::MutableSegmentsRegistry;
     use rust_olap::storage_drop::DropRegistries;
-    use rust_olap::table_provider::SegmentTable;
+    use rust_olap::table_provider::FlareTable;
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]))
@@ -294,7 +293,7 @@ mod drop_tests {
     struct TestRegistries {
         bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
         pk_index: rust_olap::upsert::PkIndexRegistry,
-        table_providers: rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+        table_providers: rust_olap::ingestion::live_table::LiveTableRegistry,
         mutable_segments: MutableSegmentsRegistry,
         health: rust_olap::health::HealthRegistry,
     }
@@ -305,7 +304,7 @@ mod drop_tests {
                 bitmaps: rust_olap::bitmap_registry::new_bitmap_registry(),
                 pk_index: rust_olap::upsert::new_temporary_pk_index_registry()
                     .expect("temporary key store"),
-                table_providers: new_table_provider_registry(),
+                table_providers: new_live_table_registry(),
                 mutable_segments: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 health: Arc::new(RwLock::new(std::collections::HashMap::new())),
             }
@@ -504,16 +503,11 @@ mod drop_tests {
         )?;
         let store = Arc::clone(pk_index.store());
         assert_eq!(store.keyspace_count(), 2);
-        let providers = new_table_provider_registry();
+        let providers = new_live_table_registry();
         let mutable_segments = Arc::new(RwLock::new(Vec::new()));
         let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
-        let provider = MutableTableProvider::new(
-            schema(),
-            Arc::new(SegmentTable::new(schema(), Vec::new(), Arc::clone(&cache))),
-            Arc::clone(&mutable_segments),
-            cache,
-        )?;
-        register_table_provider(&providers, "t", Arc::new(provider))?;
+        let provider = LiveTable::new(schema(), Vec::new(), Arc::clone(&mutable_segments), cache)?;
+        register_live_table(&providers, "t", Arc::new(provider))?;
         let mutable_registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
             std::collections::HashMap::from([("t".to_owned(), mutable_segments)]),
         ));
@@ -556,7 +550,7 @@ mod drop_tests {
         );
         assert_eq!(store.keyspace_count(), 1, "the table's keyspace is deleted");
         assert!(
-            get_table_provider(&providers, "t").is_none(),
+            get_live_table(&providers, "t").is_none(),
             "the published provider and its snapshot cell must be released"
         );
         assert!(
@@ -790,7 +784,7 @@ mod drop_tests {
         let ctx = SessionContext::new_with_config(SessionConfig::new());
         ctx.register_table(
             "t",
-            Arc::new(SegmentTable::new(
+            Arc::new(FlareTable::new(
                 schema(),
                 vec![parquet],
                 Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(16)),

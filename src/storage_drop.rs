@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::Catalog;
 use crate::iceberg_sink::IcebergSink;
-use crate::ingestion::mutable_table_provider::TableProviderRegistry;
+use crate::ingestion::live_table::LiveTableRegistry;
 use crate::query_exec::MutableSegmentsRegistry;
 use crate::upsert::PkIndexRegistry;
 
@@ -87,8 +87,8 @@ pub struct DropRegistries<'a> {
     pub bitmaps: &'a BitmapRegistry,
     /// The upsert primary-key index / manager.
     pub pk_index: &'a PkIndexRegistry,
-    /// The published `MutableTableProvider`, including its snapshot cell.
-    pub table_providers: &'a TableProviderRegistry,
+    /// The published `LiveTable`, including its snapshot cell.
+    pub table_providers: &'a LiveTableRegistry,
     /// The partition-keyed mutable segment lists.
     pub mutable_segments: &'a MutableSegmentsRegistry,
     /// Ingestion health entries (`<table>` and `<table>:p<partition>`).
@@ -248,10 +248,7 @@ fn release_in_memory_state(name: &str, registries: &DropRegistries<'_>) -> Resul
     crate::bitmap_registry::remove_table_bitmaps(registries.bitmaps, name)?;
     // Deletes the table's keyspace.
     registries.pk_index.release_table(name)?;
-    crate::ingestion::mutable_table_provider::deregister_table_provider(
-        registries.table_providers,
-        name,
-    )?;
+    crate::ingestion::live_table::deregister_live_table(registries.table_providers, name)?;
     registries
         .mutable_segments
         .write()

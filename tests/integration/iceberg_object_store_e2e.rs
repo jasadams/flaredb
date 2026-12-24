@@ -5,7 +5,7 @@
 //! [`ObjectStoreStorageFactory`] commits segments into the in-memory object
 //! store. Data files and every Iceberg metadata file land there; only the
 //! catalog's pointer and lock files stay in the local catalog directory. The
-//! normal `SegmentTable` scan reads the rows back, and reopening the catalog over
+//! normal `FlareTable` scan reads the rows back, and reopening the catalog over
 //! the same store sees the same files.
 
 use std::path::Path;
@@ -23,7 +23,7 @@ use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::object_storage::{ObjectStorageConfig, build_object_store};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
 
 use crate::common;
@@ -132,7 +132,7 @@ async fn scan_ids(
             ))
         })
         .collect();
-    let table = SegmentTable::new(schema(), segments, Arc::new(ParquetMetadataCache::new(0)));
+    let table = FlareTable::new(schema(), segments, Arc::new(ParquetMetadataCache::new(0)));
     let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
     ctx.runtime_env().register_object_store(
         &url::Url::parse(&format!("s3://{bucket}/")).expect("url"),

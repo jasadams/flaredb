@@ -2694,14 +2694,14 @@ mod tests {
             .clone();
         assert_eq!(indexes.config_hash(SidecarKind::StarTree), None);
         assert_eq!(indexes.high_water.get(SidecarKind::StarTree), 4);
-        assert_eq!(
+        assert!(
             crate::index_state::next_generation(
                 &directory.path().join("tables/events/seg-1"),
                 SidecarKind::StarTree,
                 &indexes,
             )
-            .unwrap(),
-            5,
+            .unwrap()
+                > 4,
             "a delete followed by a build never reuses generation 4"
         );
         let record = IndexRecord::read(&directory.path().join("tables/events/seg-1"))

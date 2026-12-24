@@ -23,7 +23,7 @@ use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate, Segment,
 };
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -107,7 +107,7 @@ fn context_with_partitions(
     );
     ctx.register_table(
         "events",
-        Arc::new(SegmentTable::new(
+        Arc::new(FlareTable::new(
             schema(),
             segments,
             Arc::new(ParquetMetadataCache::new(64)),
@@ -1413,7 +1413,7 @@ fn fla202_context_with_partitions(
     for (name, segments) in tables {
         ctx.register_table(
             name,
-            Arc::new(SegmentTable::new(
+            Arc::new(FlareTable::new(
                 schema(),
                 segments,
                 Arc::new(ParquetMetadataCache::new(64)),

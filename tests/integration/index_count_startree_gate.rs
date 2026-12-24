@@ -254,17 +254,11 @@ fn build_session(
         Arc::clone(&caches.bloom),
         Some(Arc::clone(&caches.range)),
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
+    )
+    .with_star_tree_cache(Arc::clone(&caches.star_tree));
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        Arc::clone(&caches.star_tree),
-        Some(Arc::clone(&caches.inverted)),
-        Some(Arc::clone(&caches.bloom)),
-        Some(Arc::clone(&caches.range)),
-    );
+    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(catalog));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };

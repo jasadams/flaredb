@@ -493,16 +493,9 @@ impl Engine {
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog))
             .with_iceberg_registry(Arc::clone(&registry));
         let planner_sink = common::planner_sink(&tempfile::tempdir().expect("tmp").keep());
-        let planner = SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            tempfile::tempdir().expect("tmp").keep(),
-            index_cache,
-            None,
-            None,
-            None,
-        )
-        .with_object_store_config(Arc::clone(&s3))
-        .with_iceberg_segment_source(Arc::clone(&source));
+        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog))
+            .with_object_store_config(Arc::clone(&s3))
+            .with_iceberg_segment_source(Arc::clone(&source));
 
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],

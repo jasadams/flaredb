@@ -29,16 +29,14 @@ use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::index_state::SidecarKind;
 use rust_olap::indexer::{BackgroundIndexer, IndexQueue};
 use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::live_table::{LiveTable, new_live_table_registry};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::{
-    MutableTableProvider, new_table_provider_registry,
-};
 use rust_olap::ingestion::task::{IngestionRuntime, IngestionTask};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::PartitionUpsertManager;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
@@ -113,7 +111,7 @@ impl Warehouse {
 /// One table's ingestion: its sealed and mutable data behind one provider, and a
 /// task per partition.
 struct Source {
-    provider: Arc<MutableTableProvider>,
+    provider: Arc<LiveTable>,
     bitmaps: BitmapRegistry,
     segments: Vec<Arc<MutableSegment>>,
     tasks: Vec<IngestionTask>,
@@ -128,8 +126,11 @@ impl Source {
 
     async fn count(&self) -> i64 {
         let ctx = SessionContext::new();
-        ctx.register_table("t", Arc::clone(&self.provider) as _)
-            .unwrap();
+        ctx.register_table(
+            "t",
+            Arc::new(FlareTable::live(Arc::clone(&self.provider))) as _,
+        )
+        .unwrap();
         let batches = ctx
             .sql("SELECT COUNT(*) FROM t")
             .await
@@ -220,13 +221,9 @@ async fn register(
     let cache = Arc::new(ParquetMetadataCache::new(16));
     let bitmaps: BitmapRegistry = new_bitmap_registry();
     let provider = Arc::new(
-        MutableTableProvider::new(
+        LiveTable::new(
             Arc::clone(&schema),
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                Vec::new(),
-                Arc::clone(&cache),
-            )),
+            Vec::new(),
             Arc::new(RwLock::new(segments.clone())),
             cache,
         )
@@ -313,8 +310,11 @@ fn unused_brokers() -> &'static str {
 /// Rows of the table as `city` sorted, read through a plain session.
 async fn cities(source: &Source) -> Vec<String> {
     let ctx = SessionContext::new();
-    ctx.register_table("t", Arc::clone(&source.provider) as _)
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(FlareTable::live(Arc::clone(&source.provider))) as _,
+    )
+    .unwrap();
     let batches: Vec<RecordBatch> = ctx
         .sql("SELECT city FROM t ORDER BY city")
         .await
@@ -434,13 +434,9 @@ async fn an_active_partition_cannot_be_registered_again() {
     let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
     let cache = Arc::new(ParquetMetadataCache::new(16));
     let provider = Arc::new(
-        MutableTableProvider::new(
+        LiveTable::new(
             Arc::clone(&schema),
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                Vec::new(),
-                Arc::clone(&cache),
-            )),
+            Vec::new(),
             Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
             cache,
         )
@@ -874,14 +870,16 @@ async fn a_held_partition_whose_seal_fails_stops_the_table() {
         .unwrap();
 
     drop(seal);
+    // The health status is written after the flush's own failure flag.
     wait_until("the failed seal to stop the table", || {
-        held.stats(0).flush_failed()
+        held.health("held_fail", 0)
+            .is_some_and(|(status, _)| status == "persistence_failed")
     })
     .await;
-    let (status, error) = held
+    assert!(held.stats(0).flush_failed());
+    let (_, error) = held
         .health("held_fail", 0)
         .expect("the table reports health");
-    assert_eq!(status, "persistence_failed");
     assert!(error.is_some_and(|error| !error.is_empty()));
     assert_eq!(warehouse.committed("held_fail", 0).await, None);
     let before = held.stats(0).rows_ingested();
@@ -1122,7 +1120,10 @@ async fn continuous_ingest_stays_in_its_share_and_reserving_queries_succeed() {
         .unwrap();
     let query = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
     query
-        .register_table("continuous", Arc::clone(&source.provider) as _)
+        .register_table(
+            "continuous",
+            Arc::new(FlareTable::live(Arc::clone(&source.provider))) as _,
+        )
         .unwrap();
     runtime.start_source(&source.config).unwrap();
 
@@ -1262,8 +1263,11 @@ async fn older_records_never_overtake_newer_ones_of_the_same_key() {
     source.tasks[0].flush().await.unwrap();
 
     let ctx = SessionContext::new();
-    ctx.register_table("native_ordering", Arc::clone(&source.provider) as _)
-        .unwrap();
+    ctx.register_table(
+        "native_ordering",
+        Arc::new(FlareTable::live(Arc::clone(&source.provider))) as _,
+    )
+    .unwrap();
     let batches = ctx
         .sql("SELECT population FROM native_ordering")
         .await
@@ -1625,8 +1629,11 @@ fn sealed_session(warehouse: &Warehouse, source: &Source) -> SessionContext {
 
 fn live_session(source: &Source) -> SessionContext {
     let ctx = SessionContext::new();
-    ctx.register_table("t", Arc::clone(&source.provider) as _)
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(FlareTable::live(Arc::clone(&source.provider))) as _,
+    )
+    .unwrap();
     ctx
 }
 
@@ -1658,7 +1665,7 @@ async fn seal_twice_with_blocked_indexes(
 
     let broker = redpanda::Broker::start().await;
     let warehouse = Warehouse::new().await;
-    let registry = new_table_provider_registry();
+    let registry = new_live_table_registry();
     let mut indexer = BackgroundIndexer::new(Arc::clone(&warehouse.catalog), warehouse.dir.clone())
         .with_provider_registry(Arc::clone(&registry));
     let runtime = runtime_queueing_to(8 * 1024 * 1024, indexer.queue());
@@ -1826,7 +1833,7 @@ async fn an_upsert_seal_whose_indexes_fail_shows_each_key_once_with_its_latest_r
 fn drop_registries() -> (
     rust_olap::bitmap_registry::BitmapRegistry,
     rust_olap::upsert::PkIndexRegistry,
-    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::ingestion::live_table::LiveTableRegistry,
     rust_olap::query_exec::MutableSegmentsRegistry,
     HealthRegistry,
 ) {

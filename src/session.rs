@@ -13,14 +13,11 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
-use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::Catalog;
 use crate::column_cache::DecodedColumnCache;
 use crate::iceberg_sink::IcebergSink;
 use crate::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
-use crate::index_cache::{
-    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
-};
+use crate::index_cache::StarTreeIndexCache;
 use crate::object_storage::ObjectStorageConfig;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::query_exec::SegmentQueryPlanner;
@@ -112,13 +109,9 @@ pub struct ServerSessionParts {
     pub catalog: Arc<RwLock<Catalog>>,
     pub data_dir: PathBuf,
     pub index_cache: Arc<StarTreeIndexCache>,
-    pub inverted_cache: Arc<InvertedIndexCache>,
-    pub bloom_cache: Arc<BloomFilterCache>,
-    pub range_cache: Arc<RangeIndexCache>,
     pub column_cache: Arc<DecodedColumnCache>,
     pub metadata_cache: Arc<ParquetMetadataCache>,
     pub sink: Arc<IcebergSink>,
-    pub bitmap_registry: BitmapRegistry,
     /// Attached foreign catalogs and their star-trees.
     pub iceberg_registry: Arc<IcebergStarTreeRegistry>,
     pub object_store: Option<Arc<ObjectStorageConfig>>,
@@ -149,16 +142,17 @@ pub fn build_server_session(parts: ServerSessionParts) -> anyhow::Result<Session
         catalog,
         data_dir,
         index_cache,
-        inverted_cache,
-        bloom_cache,
-        range_cache,
         column_cache,
         metadata_cache,
         sink,
-        bitmap_registry,
         iceberg_registry,
         object_store,
     } = parts;
+    let shared_columns = Arc::clone(&column_cache);
+    let schema = match &runtime_env {
+        Some(runtime) => schema.with_memory_pool(&runtime.memory_pool),
+        None => schema,
+    };
     let iceberg_source = Arc::new(IcebergSegmentSource::new(
         Arc::clone(&iceberg_registry),
         Arc::clone(&index_cache),
@@ -166,18 +160,7 @@ pub fn build_server_session(parts: ServerSessionParts) -> anyhow::Result<Session
     ));
     let optimizer =
         StarTreeOptimizer::new(Arc::clone(&catalog)).with_iceberg_registry(iceberg_registry);
-    let mut planner = SegmentQueryPlanner::new(
-        catalog,
-        data_dir,
-        index_cache,
-        Some(inverted_cache),
-        Some(bloom_cache),
-        Some(range_cache),
-    )
-    .with_column_cache(Arc::clone(&column_cache))
-    .with_metadata_cache(Arc::clone(&metadata_cache))
-    .with_bitmap_registry(bitmap_registry)
-    .with_iceberg_segment_source(iceberg_source);
+    let mut planner = SegmentQueryPlanner::new(catalog).with_iceberg_segment_source(iceberg_source);
     if let Some(store) = &object_store {
         planner = planner.with_object_store_config(Arc::clone(store));
     }
@@ -201,7 +184,14 @@ pub fn build_server_session(parts: ServerSessionParts) -> anyhow::Result<Session
     })?;
     ctx.catalog("datafusion")
         .context("default catalog not found")?
-        .register_schema("public", Arc::new(schema))
+        .register_schema(
+            "public",
+            Arc::new(
+                schema
+                    .with_star_tree_cache(index_cache)
+                    .with_column_cache(shared_columns),
+            ),
+        )
         .context("failed to register OLAP schema")?;
     Ok(ctx)
 }

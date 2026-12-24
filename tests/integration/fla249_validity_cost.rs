@@ -14,7 +14,7 @@
 //!
 //! - **capture** — a reader takes the current generation
 //!   (`bitmap_registry::current_table_validity` then `Arc::new`, which is what
-//!   `TableSnapshot::capture_catalog` and `MutableTableProvider::capture_validity`
+//!   `TableSnapshot::capture_catalog` and `LiveTable::capture_validity`
 //!   do), looks one segment up, and drops it.
 //! - **publish** — a writer invalidates a batch touching sealed segments
 //!   (`bitmap_registry::invalidate_rows`) and captures the next generation for

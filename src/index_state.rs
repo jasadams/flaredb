@@ -15,6 +15,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -258,14 +260,41 @@ impl std::fmt::Display for UnindexableData {
 
 impl std::error::Error for UnindexableData {}
 
-/// The next unused generation for `kind` in `segment_dir`.
+/// A generation higher than any this process has handed out.
 ///
-/// The recorded high-water mark, the kind's current generation and any file left
-/// by a crashed build all count, so a rebuild never chooses a name that was
-/// already consumed (even one whose files were removed by a startup sweep).
+/// An index file's name carries its generation, so no two files built by one
+/// server share a path, even in a table that was dropped and created again
+/// with the same segment ids. A query still holding the dropped table's
+/// segment can then never open the new table's index. Microseconds since the
+/// epoch are a whole number that JSON keeps exactly.
+#[must_use]
+pub fn fresh_generation() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_micros()).ok())
+        .unwrap_or_default();
+    let following = |last: u64| now.max(last.saturating_add(1));
+    following(
+        LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            Some(following(last))
+        })
+        // The update never declines, so both arms hold the previous value.
+        .unwrap_or_else(|last| last),
+    )
+}
+
+/// The next generation for `kind` in `segment_dir`.
+///
+/// It is a [`fresh_generation`] that is also higher than the recorded high-water
+/// mark, the kind's current generation and any file left by a crashed build, so a
+/// rebuild never chooses a name that was already consumed (even one whose files
+/// were removed by a startup sweep).
 ///
 /// # Errors
-/// The segment directory exists and cannot be listed.
+/// The segment directory exists and cannot be listed, or a generation in it is
+/// the highest there can be.
 pub fn next_generation(
     segment_dir: &Path,
     kind: SidecarKind,
@@ -278,7 +307,7 @@ pub fn next_generation(
     let entries = match std::fs::read_dir(segment_dir) {
         Ok(entries) => entries,
         // A seal could not create it: no file of any generation is there.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(highest + 1),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return following(highest),
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("list segment sidecars in {}", segment_dir.display()));
@@ -295,7 +324,14 @@ pub fn next_generation(
         };
         highest = highest.max(generation);
     }
-    Ok(highest + 1)
+    following(highest)
+}
+
+fn following(highest: u64) -> Result<u64> {
+    let next = highest
+        .checked_add(1)
+        .context("the segment's index generations are exhausted")?;
+    Ok(next.max(fresh_generation()))
 }
 
 /// Parse the generation of a sidecar file name of `kind`, if it names one.
@@ -629,27 +665,25 @@ mod tests {
             b"partial",
         )
         .unwrap();
-        assert_eq!(
-            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
-            6,
+        assert!(
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap() > 5,
             "an unreferenced file still occupies its generation"
         );
-        assert_eq!(
-            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
-            6,
+        assert!(
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap() > 5,
             "a stale file is never overwritten"
         );
-        assert_eq!(
-            next_generation(directory.path(), SidecarKind::Inverted, &indexes).unwrap(),
-            1
+        let first = next_generation(directory.path(), SidecarKind::Inverted, &indexes).unwrap();
+        assert!(
+            next_generation(directory.path(), SidecarKind::Inverted, &indexes).unwrap() > first,
+            "no two builds share a generation, whatever their segments hold"
         );
 
         // (a) Clearing a kind keeps its consumed generation.
         indexes.set(SidecarKind::StarTree, None);
         indexes.advance_generation(SidecarKind::StarTree, 5);
-        assert_eq!(
-            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
-            6,
+        assert!(
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap() > 5,
             "a delete followed by a build never reuses a generation"
         );
     }
@@ -676,9 +710,8 @@ mod tests {
                 .exists(),
             "the crashed build's file is gone after the sweep"
         );
-        assert_eq!(
-            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap(),
-            4,
+        assert!(
+            next_generation(directory.path(), SidecarKind::StarTree, &indexes).unwrap() > 3,
             "the consumed number is not reused after its file is swept"
         );
     }

@@ -63,25 +63,45 @@ appears as another DataFusion catalog (section 8).
 
 1. rejects a table still being recovered (upsert tables are not served until their primary-key
    index is rebuilt);
-2. returns an override provider if one is registered, which is how a streaming table's
-   `MutableTableProvider` replaces the sealed-only view;
-3. otherwise builds a provider over the table's sealed segments from the catalog
-   (`BoundNativeProvider` wrapping `SegmentTable`).
+2. for a table that is ingesting, returns the registered provider over its live state;
+3. otherwise captures the table's sealed segments from the catalog and returns a provider
+   over that capture.
 
-There are two scan providers today, to be merged in
-[Phase 4](plans/2026-12-05-back-to-basics-design.md#phase-4-one-query-path):
+There is one scan provider, **`FlareTable`** (`src/table_provider.rs`). It scans one
+`TableSnapshot` (`src/table_snapshot.rs`): the sealed segments, the rows in memory and the
+upsert validity that goes with them. An idle table's snapshot is taken from the catalog; a
+table that is ingesting publishes a new one as it changes (`LiveTable`,
+`src/ingestion/live_table.rs`), and each statement pins the one it resolved.
 
-- **`SegmentTable`** (`src/table_provider.rs`): sealed Parquet segments. It groups segments
-  by storage, prunes with per-segment statistics, bloom filters and inverted indexes
-  (through each `ParquetSegment`), turns the inverted-index and upsert-validity bitmaps into
-  a Parquet `RowSelection`, and returns DataFusion's own Parquet scan. The scan source is
-  `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps DataFusion's plan shape
-  and adds the decoded-column cache. Footers come from `src/parquet_metadata_cache.rs`.
-- **`MutableTableProvider`** (`src/ingestion/mutable_table_provider.rs`): a union of the
-  table's sealed segments and its in-memory mutable segments, for tables that are ingesting.
+- **Sealed segments.** It groups them by storage, prunes (below), turns the inverted-index and
+  upsert-validity bitmaps into a Parquet `RowSelection`, and returns DataFusion's own Parquet
+  scan. The scan source is `CachedParquetSource` (`src/cached_parquet_source.rs`), which keeps
+  DataFusion's plan shape and adds the decoded-column cache. Footers come from
+  `src/parquet_metadata_cache.rs`.
+- **Rows in memory.** Only the columns the scan asks for are read and cast to the table's
+  types, and each column is kept until the segment next changes. A partition whose statistics
+  or dictionaries rule the filters out is not read.
+
+**Segment handles** (`ParquetSegment`) are kept from one statement to the next, so what a
+handle has read of its column statistics is not read again. A handle keeps no footer: footers
+stay in the shared footer cache, which has a limit. A handle is kept while
+the table's UUID, schema and index settings are unchanged, and is dropped with the table.
+What handles keep is reserved from the shared memory pool until the last holder drops them.
 
 Non-aggregate queries (and aggregates the optimizer does not rewrite) take these providers
 and DataFusion's normal planning, joins, sort and aggregation.
+
+Index pruning is in one place, `src/segment_index.rs`, and scans, filtered counts and
+aggregates all use it. Each index (statistics, bloom, inverted, range, and an in-memory
+segment's dictionaries) implements `SegmentIndex`: asked about one predicate, it answers that
+the segment holds no match, that exactly these rows match, or nothing. They are asked
+cheapest first. `=` and `IN` take the same path, for any list length: statistics look up the
+values inside the segment's `[min, max]` (the list is sorted once per query), bloom filters
+stop at the first value that may be present, and the inverted index unions the values' rows.
+The range index answers range conditions only, not `=` or `IN`. A scan's predicates are taken from
+each conjunct of the `WHERE` clause separately, so one that no index understands does not
+stop the others. A NULL in an `IN` list is ignored; `NOT IN` prunes nothing. A timestamp bound
+between two milliseconds is rounded away from the range for pruning, and refused for counts.
 
 ## 5. The star-tree optimizer and the aggregate path
 
@@ -99,8 +119,9 @@ DataFusion, as does a named subquery or CTE. The node keeps the replaced aggrega
 a star-tree config, tables get four
 narrower rewrites to the same node: upsert `COUNT(*)`, any upsert aggregate (so validity
 bitmaps apply), inverted-index `COUNT(*)`, and range-index `COUNT(*)`. A filtered count reads
-no data only when every segment's indexes answer every predicate exactly (equality from the
-inverted index, or a bloom filter proving the value absent; ranges from the range index);
+no data only when every segment's indexes answer every predicate exactly (`=` and `IN` from the
+inverted index, or statistics or a bloom filter proving the values absent; ranges
+from the range index);
 otherwise the segments are scanned. A raw scan, by contrast, may use whichever indexes it has to
 skip rows, because it applies the whole `WHERE` clause afterwards. Foreign Iceberg tables
 resolve a star-tree config from the Iceberg registry instead (section 8).
@@ -429,8 +450,8 @@ resolved. The superseded index files are removed at startup, when no query can b
 A query has one timeout at each entry point (section 11): `tokio::time::timeout` over the
 one session's planning and execution, or over the whole Flight stream; dropping the future
 or stream cancels DataFusion's work. A native table is captured once per SQL statement
-(`CapturedProvider`, `OlapSchema::table`), and the same `TableSnapshot` feeds the
-`DataFusionScan` provider and the extension planner; a foreign Iceberg table is pinned to its
+(`OlapSchema::table`), and the same `TableSnapshot` feeds the `FlareTable` scan and the
+extension planner; a foreign Iceberg table is pinned to its
 snapshot when the statement resolves it (`IcebergStaticTableProvider`). Nothing in production
 expires an Iceberg snapshot or deletes a committed data file: snapshot expiry and physical
 cleanup on Iceberg's model are Phase 5.
@@ -486,7 +507,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
 
 - **Index caches** (`src/index_cache.rs`): byte-bounded LRUs for star-tree, inverted, bloom
   and range indexes (`--index-cache-size`, `--inverted-index-cache-size`,
-  `--bloom-filter-cache-size`).
+  `--bloom-filter-cache-size`). The bloom cache also holds the filters read from data files in
+  object storage, one entry per file and column.
 - **Decoded column cache** (`src/column_cache.rs`, `docs/decoded-column-cache.md`): whole
   decoded Parquet columns, keyed by immutable file identity; filters and validity apply after.
   `--column-cache-size` (default `auto`, 20% of `--memory-limit`, as StarRocks sizes its data cache).
@@ -509,6 +531,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
   bytes wanted, the pool size and `--memory-limit`. The reservation comes from the query
   runtime's pool, so it applies with `--column-cache-size 0` too. Decoded batches handed downstream are the
   consumer's to account, as any other Arrow batch in a DataFusion plan.
+- **Temporary query files** (`src/query_tmp.rs`): a sort, join or aggregate that does not fit
+  the pool spills to `<data-dir>/.query-tmp/`, not the system temporary folder, so the data
+  directory's disk must have room for large queries. Startup removes what a killed server left
+  there, after taking the data directory's lock. The folder must be a real directory: a
+  symbolic link stops the start.
 - **Ingestion reservation** (`src/ingestion/reservation.rs`): each ingesting table reserves
   `partitions × (2 × max_segment_bytes)` from the shared pool
   once, when it starts, and grows the reservation by one partition's share when the metadata
@@ -557,9 +584,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
     fjall holds a writer after its batch, for the table it wrote only, while that table has 4
     sealed memtables or 30 level-0 runs (slowing it from 20). The limit is not
     exact: each writer already past the check adds its batch, and the flushed copies fjall
-    keeps until the next rotation can hold memtables above their share. Measured at 64 MiB with
+    keeps until the next rotation can hold memtables above their share: with one table being
+    written, up to the limit plus two batches, because the active memtable and the kept copy can
+    each pass half the share by the batch written after the check. Measured at 64 MiB with
     32 writers of 5,000 keys, memtables peak at 51 to 58 MB, and memtables plus a full block
-    cache at 81 to 88 MB; one and eight writers stay inside the limit. The server writes keys
+    cache at 81 to 88 MB; one and eight writers stayed inside the limit. The server writes keys
     from its one ingestion lane and from `.load`, so only a few write at once; while the lane
     waits, no table ingests.
   - The charge is measured at each write, table creation, drop and bulk load. Pinned blocks

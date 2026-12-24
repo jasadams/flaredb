@@ -479,8 +479,9 @@ async fn build_sidecars(
         .map(<[String]>::to_vec);
 
     tokio::task::spawn_blocking(move || {
-        // A seal creates a fresh segment directory: its first generation is 1.
-        const GENERATION: u64 = 1;
+        // Not a constant: a segment id repeats after a drop and re-create, and
+        // its index files must not take the old names.
+        let generation = crate::index_state::fresh_generation();
         let mut indexes = SegmentIndexes::default();
         let mut failures = Vec::new();
         // `set` raises each kind's high-water mark to the generation the seal
@@ -501,7 +502,7 @@ async fn build_sidecars(
             }
         };
         if let Some(config) = &star_tree {
-            let filename = SidecarKind::StarTree.file_name(None, GENERATION);
+            let filename = SidecarKind::StarTree.file_name(None, generation);
             let built = StarTreeBuilder::build_file(
                 &merged,
                 config,
@@ -514,7 +515,7 @@ async fn build_sidecars(
                 IndexState::built_now(
                     config.config_hash(),
                     Some(size),
-                    GENERATION,
+                    generation,
                     vec![filename.clone()],
                 )
             });
@@ -526,14 +527,14 @@ async fn build_sidecars(
             );
         }
         if let Some(columns) = &inverted {
-            let filename = SidecarKind::Inverted.file_name(None, GENERATION);
+            let filename = SidecarKind::Inverted.file_name(None, generation);
             let built = inverted_index::build_and_write(&segment_dir, &merged, columns, &filename)
                 .context("failed to build inverted index")
                 .map(|()| {
                     IndexState::built_now(
                         crate::catalog::compute_inverted_index_hash(columns),
                         None,
-                        GENERATION,
+                        generation,
                         vec![filename.clone()],
                     )
                 });
@@ -545,15 +546,15 @@ async fn build_sidecars(
             );
         }
         if let Some(columns) = &range {
-            let files = SidecarKind::Range.file_names(columns, GENERATION);
+            let files = SidecarKind::Range.file_names(columns, generation);
             let built =
-                build_range_indexes_from_batches(&merged, &segment_dir, columns, GENERATION)
+                build_range_indexes_from_batches(&merged, &segment_dir, columns, generation)
                     .context("failed to build range index")
                     .map(|()| {
                         IndexState::built_now(
                             crate::catalog::compute_range_index_hash(columns),
                             None,
-                            GENERATION,
+                            generation,
                             files.clone(),
                         )
                     });

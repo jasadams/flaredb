@@ -46,11 +46,11 @@ use rust_olap::bitmap_registry::BitmapRegistry;
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark, PositionDeletes, SegmentWriteConfig};
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
+use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::ingestion::publish::SealedPublication;
 use rust_olap::query_exec::MutableSegmentsRegistry;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use rust_olap::upsert::manager::{Admission, PartitionUpsertManager};
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 use tempfile::TempDir;
@@ -98,7 +98,7 @@ struct Rig {
     bitmaps: BitmapRegistry,
     ctx: datafusion::prelude::SessionContext,
     pk: rust_olap::upsert::PkIndexRegistry,
-    provider: Arc<MutableTableProvider>,
+    provider: Arc<LiveTable>,
     /// The live mutable segment of each partition, by partition number.
     segments: Vec<(i32, Mutex<Arc<MutableSegment>>)>,
     manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
@@ -202,13 +202,9 @@ impl Rig {
             Arc::clone(&recovered.bitmaps),
         );
         let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
-        let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            Vec::new(),
-            Arc::clone(&cache),
-        ));
+        let empty = Vec::new();
         let provider = Arc::new(
-            MutableTableProvider::new(Arc::clone(&schema), empty, Arc::clone(&list), cache)
+            LiveTable::new(Arc::clone(&schema), empty, Arc::clone(&list), cache)
                 .expect("mutable table provider")
                 .with_bitmap_registry(Arc::clone(&recovered.bitmaps)),
         );
@@ -217,10 +213,11 @@ impl Rig {
             .expect("refresh immutable snapshot");
         ctx.register_table(
             format!("public.{TABLE}"),
-            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+            Arc::new(FlareTable::live(Arc::clone(&provider)))
+                as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .expect("register mutable table provider");
-        register_table_provider(&table_providers, TABLE, Arc::clone(&provider))
+        register_live_table(&table_providers, TABLE, Arc::clone(&provider))
             .expect("register provider in the planner registry");
         Self {
             data_dir: data_dir.to_owned(),
@@ -449,8 +446,11 @@ impl Rig {
     /// answers while the catalog is locked.
     async fn rows_from_snapshot(&self) -> Vec<String> {
         let ctx = datafusion::prelude::SessionContext::new();
-        ctx.register_table(TABLE, Arc::clone(&self.provider) as _)
-            .expect("register the provider");
+        ctx.register_table(
+            TABLE,
+            Arc::new(FlareTable::live(Arc::clone(&self.provider))) as _,
+        )
+        .expect("register the provider");
         self.rows_in(&ctx).await
     }
 
@@ -847,7 +847,7 @@ impl Rig {
             pk_index: Arc::clone(&self.pk),
             ..rust_olap::file_load::LoadRegistries::temporary().unwrap()
         };
-        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        rust_olap::ingestion::live_table::register_live_table(
             &registries.providers,
             TABLE,
             Arc::clone(&self.provider),
@@ -1118,9 +1118,10 @@ async fn upsert_validity_is_never_written_to_disk_and_a_restart_rebuilds_the_win
 mod key_store {
     use super::*;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use rust_olap::ingestion::flush::streaming_segment_id;
     use rust_olap::upsert::key_store::{
-        DEFAULT_MEMTABLE_HEADROOM_BYTES, StoredLocation, TableKeys, UpsertKeyStore, available_cpus,
-        cache_need_bytes, encode_key,
+        CommittedRow, DEFAULT_MEMTABLE_HEADROOM_BYTES, StoredLocation, TableKeys, UpsertKeyStore,
+        available_cpus, cache_need_bytes, encode_key,
     };
 
     /// A small limit: its memtables hold a few tens of thousands of keys, so
@@ -1179,9 +1180,39 @@ mod key_store {
     const KEYS: i64 = 100_000;
     const CHUNK: i64 = 5_000;
 
+    /// What one admitted batch adds to the memtables at most: `CHUNK` keys
+    /// whose unsaved rows each replace a row of a sealed segment, the largest
+    /// location the store holds, measured in an otherwise empty store.
+    fn batch_heap(dir: &Path) -> u64 {
+        let (_pool, store) = small_store(dir);
+        let table = store.open_table().expect("table");
+        let segment_id = streaming_segment_id(TABLE, 0, KEYS / CHUNK - 1);
+        let mut batch = store.batch();
+        for row in 0..u32::try_from(CHUNK).expect("chunk") {
+            let location = StoredLocation::Mutable {
+                segment: 0,
+                doc_id: row,
+                replaced: Some(CommittedRow {
+                    segment_id: segment_id.clone(),
+                    doc_id: row,
+                }),
+            };
+            batch.insert(
+                table.keyspace(),
+                encode_key(u64::from(row)),
+                location.encode(),
+            );
+        }
+        store.commit(batch).expect("write one batch");
+        store.charge().expect("measure").memtables
+    }
+
     /// A table with far more keys than its budget keeps ingesting correctly:
     /// old and new keys are updated across a seal, `COUNT(*)` and the latest
     /// values are right, most keys are on disk, and the pool never goes over.
+    /// The key store stays within its budget plus two batches: a write is
+    /// checked before it is added, so both the active memtable and the flushed
+    /// copy fjall keeps can pass half the memtable share by a batch.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_upsert_table_with_more_keys_than_its_budget_stays_correct_and_inside_the_pool() {
         let tmp = TempDir::new().unwrap();
@@ -1189,6 +1220,7 @@ mod key_store {
         drop(Rig::create(&dir, Kind::Upsert).await);
         let (pool, store) = small_store(&dir);
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
+        let bound = SMALL_BUDGET as u64 + 2 * batch_heap(&tmp.path().join("one-batch"));
         let mut offset = 0;
         let mut peak = 0;
         let admit = |rig: &Rig, ids: Vec<i64>, value: i64, offset: &mut i64, peak: &mut usize| {
@@ -1201,12 +1233,12 @@ mod key_store {
                     pool.reserved() <= POOL_LIMIT,
                     "the pool is never over its limit"
                 );
-                // Memtables and cache stay inside the limit; the pool is
-                // charged what is held.
+                // Memtables and cache stay inside the limit and two batches;
+                // the pool is charged what is held.
                 let held = store.charge().expect("measure");
                 assert!(
-                    held.memtables + held.cache <= SMALL_BUDGET as u64,
-                    "{held:?} against a {SMALL_BUDGET}-byte limit"
+                    held.memtables + held.cache <= bound,
+                    "{held:?} against {bound} bytes"
                 );
                 let charged = store.charged_bytes().expect("charge");
                 assert_eq!(charged as u64, held.charged());

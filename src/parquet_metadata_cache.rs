@@ -487,7 +487,7 @@ pub struct CachedParquetFileReaderFactory {
     mode: ReaderMode,
     /// The store-authority string (e.g. `s3://bucket-name/`) used to make the
     /// immutable cache key globally unique across buckets. The `cache` is
-    /// shared across every per-store group in a `SegmentTable`, and the
+    /// shared across every per-store group in a `FlareTable`, and the
     /// bucket-relative object path is NOT unique across buckets — two buckets
     /// can each hold a segment at the same relative path. Composing the
     /// authority into the cache key prevents one bucket's footer from being
@@ -1381,7 +1381,7 @@ mod tests {
         ));
 
         let table =
-            crate::table_provider::SegmentTable::new(schema, vec![seg1, seg2], Arc::clone(&cache));
+            crate::table_provider::FlareTable::new(schema, vec![seg1, seg2], Arc::clone(&cache));
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("cities", Arc::new(table))
             .expect("register_table");
@@ -1461,7 +1461,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let table = crate::table_provider::SegmentTable::new(
+        let table = crate::table_provider::FlareTable::new(
             Arc::clone(&schema),
             vec![seg],
             Arc::clone(&cache),
@@ -1531,7 +1531,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let table = crate::table_provider::SegmentTable::new(
+        let table = crate::table_provider::FlareTable::new(
             Arc::clone(&schema),
             vec![seg],
             Arc::clone(&cache),
@@ -1578,7 +1578,7 @@ mod tests {
         cache.invalidate(&parquet_path);
         assert_eq!(cache.entry_count(), 0, "invalidate must clear entry");
 
-        // Build a new SegmentTable pointing at the same (now replaced) path.
+        // Build a new FlareTable pointing at the same (now replaced) path.
         // The replaced segment keeps the old location; only its rows and size
         // are the new file's.
         let mut replaced_meta = meta.clone();
@@ -1591,7 +1591,7 @@ mod tests {
             Arc::clone(&schema),
             &replaced_meta,
         ));
-        let table_new = crate::table_provider::SegmentTable::new(
+        let table_new = crate::table_provider::FlareTable::new(
             Arc::clone(&schema),
             vec![seg_new],
             Arc::clone(&cache),
@@ -2336,7 +2336,7 @@ mod versioned_footer_tests {
             .register_object_store(store_url.as_ref(), Arc::clone(store));
         ctx.register_table(
             "events",
-            Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::new(crate::table_provider::FlareTable::new(
                 schema,
                 vec![Arc::clone(&segment)],
                 Arc::clone(cache),
@@ -2413,7 +2413,7 @@ mod versioned_footer_tests {
                 assert_eq!(values, vec![1]);
                 assert!(
                     pruned > 0,
-                    "actual SegmentTable SQL must use page-index pruning"
+                    "actual FlareTable SQL must use page-index pruning"
                 );
                 let reads = take_reads(&recording);
                 let index_reads = reads
@@ -2423,13 +2423,13 @@ mod versioned_footer_tests {
                 if execution == 0 {
                     assert!(
                         index_reads > 0,
-                        "cold SegmentTable SQL must load actual indexes: {reads:?}"
+                        "cold FlareTable SQL must load actual indexes: {reads:?}"
                     );
                     cold_misses = cache.miss_count();
                 } else {
                     assert_eq!(
                         index_reads, 0,
-                        "warm SegmentTable SQL must retain indexes: {reads:?}"
+                        "warm FlareTable SQL must retain indexes: {reads:?}"
                     );
                     assert_eq!(cache.miss_count(), cold_misses);
                 }
@@ -2467,7 +2467,7 @@ mod versioned_footer_tests {
                 reads
                     .iter()
                     .all(|read| read.end <= indexes.start || indexes.end <= read.start),
-                "unfiltered or disabled actual SegmentTable SQL must not read page indexes: {reads:?}"
+                "unfiltered or disabled actual FlareTable SQL must not read page indexes: {reads:?}"
             );
         }
     }

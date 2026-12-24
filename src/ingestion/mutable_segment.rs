@@ -83,6 +83,9 @@ impl PrimitiveBuilder {
     }
 }
 
+use crate::segment_index::{
+    self, Predicate, Pruned, SegmentIndex, SegmentPruning, StatisticsIndex,
+};
 use crate::segment_indexes::{ColumnStatValue, ColumnStats};
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
@@ -371,14 +374,10 @@ fn array_min_max(array: &dyn Array) -> Option<(ColumnStatValue, ColumnStatValue)
             ))
         }
         DataType::Float32 => {
-            // A predicate bound is parsed as an f64 but compared to the column
-            // in f32, so it can land up to half an f32 step away from the
-            // stored value. Widening the range by one step each way keeps
-            // pruning sound; it can only keep more segments.
             let arr = array.as_any().downcast_ref::<Float32Array>()?;
             Some((
-                ColumnStatValue::Double(f64::from(compute::min(arr)?.next_down())),
-                ColumnStatValue::Double(f64::from(compute::max(arr)?.next_up())),
+                ColumnStatValue::Float32(compute::min(arr)?),
+                ColumnStatValue::Float32(compute::max(arr)?),
             ))
         }
         DataType::Timestamp(unit, _) => {
@@ -438,8 +437,8 @@ impl MutableStats {
     fn clear(&mut self) {
         self.0.clear();
     }
-    fn proves_no_match(&self, request: &AggregationRequest) -> bool {
-        crate::segment_indexes::stats_prove_no_match_with(request, |column| self.get(column))
+    fn index<'a>(&'a self) -> StatisticsIndex<impl Fn(&str) -> Option<&'a ColumnStats>> {
+        StatisticsIndex(move |column: &str| self.get(column))
     }
 }
 impl std::ops::Index<&str> for MutableStats {
@@ -450,6 +449,9 @@ impl std::ops::Index<&str> for MutableStats {
 }
 
 /// Widen the stats entry for `column` to cover a new batch's min/max.
+///
+/// A `NaN` bound is kept once seen: the query's filter sorts `NaN` beyond every
+/// number, so a range that lost it would rule out a row that matches.
 fn merge_column_stats(
     stats: &mut MutableStats,
     column: &str,
@@ -458,10 +460,10 @@ fn merge_column_stats(
 ) {
     use std::cmp::Ordering;
     if let Some(entry) = stats.get_mut(column) {
-        if batch_min.partial_cmp(&entry.min) == Some(Ordering::Less) {
+        if batch_min.is_nan() || batch_min.partial_cmp(&entry.min) == Some(Ordering::Less) {
             entry.min = batch_min;
         }
-        if batch_max.partial_cmp(&entry.max) == Some(Ordering::Greater) {
+        if batch_max.is_nan() || batch_max.partial_cmp(&entry.max) == Some(Ordering::Greater) {
             entry.max = batch_max;
         }
     } else {
@@ -472,12 +474,42 @@ fn merge_column_stats(
                 max: batch_max,
                 // The mutable segment does not track null counts: `None`
                 // means unknown, which is accurate. Its stats feed pruning
-                // only (`stats_prove_no_match`, null-agnostic) — vacuous
+                // only (statistics pruning, null-agnostic) — vacuous
                 // -predicate elision (FLA-106) never applies here because
                 // `MutableSegment::can_use_index` is unconditionally false.
                 null_count: None,
             },
         );
+    }
+}
+
+/// The dictionary columns' forward indexes, which list the rows holding a
+/// value. One pass over the column answers a whole `IN` list.
+struct DictionaryIndex<'a>(&'a SegmentBuffer);
+
+impl SegmentIndex for DictionaryIndex<'_> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        let values: &[String] = match predicate {
+            Predicate::Equals(equality) => std::slice::from_ref(&equality.value),
+            Predicate::In(list) => &list.values,
+            Predicate::Range(_) => return Pruned::NoOpinion,
+        };
+        let buffer = self.0;
+        let Ok(column) = buffer.output_schema.index_of(predicate.column()) else {
+            return Pruned::NoOpinion;
+        };
+        let ColSource::Dict(dictionary) = buffer.sources[column] else {
+            return Pruned::NoOpinion;
+        };
+        let dictionary = &buffer.dicts[dictionary];
+        let ids: HashSet<i32> = values
+            .iter()
+            .filter_map(|value| dictionary.lookup_id(value))
+            .collect();
+        if ids.is_empty() {
+            return Pruned::Skip;
+        }
+        Pruned::rows(dictionary.matching_row_ids(&ids))
     }
 }
 
@@ -798,29 +830,86 @@ impl SegmentBuffer {
         Ok(())
     }
 
-    /// Assemble one internal-schema batch for rows `[start, start+len)`, weaving
-    /// non-string columns (`ns_cols`) with dict slices in output-column order.
-    ///
-    /// `dict_values` contains the pre-built values array for each dict column
-    /// (indexed by the dict-column ordinal in `self.dicts`). Pre-building these
-    /// once avoids rebuilding the `O(cardinality)` `StringArray` per batch.
-    fn assemble(
-        &self,
-        ns_cols: &[ArrayRef],
-        start: usize,
-        len: usize,
-        dict_values: &[ArrayRef],
-    ) -> Result<RecordBatch> {
-        let mut cols: Vec<ArrayRef> = Vec::with_capacity(self.sources.len());
-        for source in &self.sources {
-            match *source {
-                ColSource::Primitive(ns_idx) => cols.push(Arc::clone(&ns_cols[ns_idx])),
-                ColSource::Dict(d) => cols.push(Arc::new(
-                    self.dicts[d].dictionary_slice_with_values(start, len, &dict_values[d])?,
-                )),
+    /// What reading `columns` (all when `None`) needs: their schema, and the
+    /// values array of each dictionary among them, built once and shared by
+    /// every batch.
+    fn select(&self, columns: Option<&[usize]>) -> Result<Selection> {
+        let columns = columns.map_or_else(|| (0..self.sources.len()).collect(), <[usize]>::to_vec);
+        let schema = Arc::new(
+            self.output_schema
+                .project(&columns)
+                .context("failed to project mutable segment schema")?,
+        );
+        let mut dict_values: Vec<Option<ArrayRef>> = vec![None; self.dicts.len()];
+        for &column in &columns {
+            if let ColSource::Dict(d) = self.sources[column] {
+                dict_values[d] = Some(self.dicts[d].values_array());
             }
         }
-        RecordBatch::try_new(Arc::clone(&self.output_schema), cols)
+        Ok(Selection {
+            columns,
+            schema,
+            dict_values,
+        })
+    }
+
+    /// The selected non-string columns of the active builders, by builder
+    /// position; a snapshot copies, so the others are not taken.
+    fn active_columns(&self, selection: &Selection) -> Vec<Option<ArrayRef>> {
+        let mut columns = vec![None; self.ns_builders.len()];
+        for &column in &selection.columns {
+            if let ColSource::Primitive(ns_idx) = self.sources[column] {
+                columns[ns_idx] = Some(self.ns_builders[ns_idx].snapshot());
+            }
+        }
+        columns
+    }
+
+    /// The non-string columns of frozen chunk `index`, by builder position.
+    fn frozen_columns(&self, index: usize) -> Result<Vec<Option<ArrayRef>>> {
+        if self.ns_builders.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .ns_frozen
+            .get(index)
+            .context("missing frozen primitive chunk in mutable snapshot")?
+            .columns()
+            .iter()
+            .map(|column| Some(Arc::clone(column)))
+            .collect())
+    }
+
+    /// Assemble one internal-schema batch for rows `[start, start+len)`, weaving
+    /// non-string columns (`ns_cols`) with dict slices in the selected order.
+    fn assemble(
+        &self,
+        selection: &Selection,
+        ns_cols: &[Option<ArrayRef>],
+        start: usize,
+        len: usize,
+    ) -> Result<RecordBatch> {
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(selection.columns.len());
+        for &column in &selection.columns {
+            match self.sources[column] {
+                ColSource::Primitive(ns_idx) => cols.push(Arc::clone(
+                    ns_cols[ns_idx]
+                        .as_ref()
+                        .context("selected column was not read")?,
+                )),
+                ColSource::Dict(d) => {
+                    let values = selection.dict_values[d]
+                        .as_ref()
+                        .context("selected dictionary was not read")?;
+                    cols.push(Arc::new(
+                        self.dicts[d].dictionary_slice_with_values(start, len, values)?,
+                    ));
+                }
+            }
+        }
+        // `COUNT(*)` reads no columns, so the row count is carried explicitly.
+        let options = datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(len));
+        RecordBatch::try_new_with_options(Arc::clone(&selection.schema), cols, &options)
             .context("failed to assemble mutable segment batch")
     }
 
@@ -830,36 +919,21 @@ impl SegmentBuffer {
     /// Dictionary values are built once and shared across all batches,
     /// reducing the cost from `O(B × C)` to `O(B + C)` where B is batch
     /// count and C is cardinality.
-    fn raw_batches(&self) -> Result<Vec<RecordBatch>> {
+    fn raw_batches(&self, columns: Option<&[usize]>) -> Result<Vec<RecordBatch>> {
         if self.is_empty() {
             return Ok(Vec::new());
         }
-        // Build dictionary values once, shared across all batches.
-        let dict_values: Vec<ArrayRef> = self
-            .dicts
-            .iter()
-            .map(DictColumn::values_array)
-            .collect::<Vec<_>>();
+        let selection = self.select(columns)?;
 
         let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
         let mut offset = 0usize;
         for (i, &len) in self.frozen_lens.iter().enumerate() {
-            let empty: Vec<ArrayRef> = Vec::new();
-            let ns_cols: &[ArrayRef] = if self.ns_builders.is_empty() {
-                &empty
-            } else {
-                self.ns_frozen[i].columns()
-            };
-            out.push(self.assemble(ns_cols, offset, len, &dict_values)?);
+            out.push(self.assemble(&selection, &self.frozen_columns(i)?, offset, len)?);
             offset += len;
         }
         if self.active_rows > 0 {
-            let ns_cols: Vec<ArrayRef> = self
-                .ns_builders
-                .iter()
-                .map(PrimitiveBuilder::snapshot)
-                .collect();
-            out.push(self.assemble(&ns_cols, offset, self.active_rows, &dict_values)?);
+            let ns_cols = self.active_columns(&selection);
+            out.push(self.assemble(&selection, &ns_cols, offset, self.active_rows)?);
         }
         Ok(out)
     }
@@ -867,28 +941,21 @@ impl SegmentBuffer {
     /// Reconstruct only the rows `bitmap` marks valid within each frozen chunk
     /// and the active builder, so a snapshot view never assembles dead chunks
     /// or dead prefix/suffix rows.
-    fn raw_live_batches(&self, bitmap: &RoaringBitmap) -> Result<Vec<RecordBatch>> {
+    fn raw_live_batches(
+        &self,
+        bitmap: &RoaringBitmap,
+        columns: Option<&[usize]>,
+    ) -> Result<Vec<RecordBatch>> {
         if bitmap.is_empty() || self.is_empty() {
             return Ok(Vec::new());
         }
-        let dict_values: Vec<ArrayRef> = self
-            .dicts
-            .iter()
-            .map(DictColumn::values_array)
-            .collect::<Vec<_>>();
+        let selection = self.select(columns)?;
         let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
         let mut offset = 0usize;
         for (index, &len) in self.frozen_lens.iter().enumerate() {
-            let ns_cols: &[ArrayRef] = if self.ns_builders.is_empty() {
-                &[]
-            } else {
-                self.ns_frozen
-                    .get(index)
-                    .context("missing frozen primitive chunk in mutable snapshot")?
-                    .columns()
-            };
+            let ns_cols = self.frozen_columns(index)?;
             if let Some(batch) =
-                self.assemble_live_window(ns_cols, offset, len, bitmap, &dict_values)?
+                self.assemble_live_window(&selection, &ns_cols, offset, len, bitmap)?
             {
                 out.push(batch);
             }
@@ -899,17 +966,13 @@ impl SegmentBuffer {
                 u32::try_from(offset + self.active_rows).context("mutable row count overflow")?;
             let start = u32::try_from(offset).context("mutable row offset overflow")?;
             if bitmap.range_cardinality(start..end) > 0 {
-                let ns_cols: Vec<ArrayRef> = self
-                    .ns_builders
-                    .iter()
-                    .map(PrimitiveBuilder::snapshot)
-                    .collect();
+                let ns_cols = self.active_columns(&selection);
                 if let Some(batch) = self.assemble_live_window(
+                    &selection,
                     &ns_cols,
                     offset,
                     self.active_rows,
                     bitmap,
-                    &dict_values,
                 )? {
                     out.push(batch);
                 }
@@ -922,11 +985,11 @@ impl SegmentBuffer {
     /// `[offset, offset + len)`, then drop the dead rows inside it when needed.
     fn assemble_live_window(
         &self,
-        ns_cols: &[ArrayRef],
+        selection: &Selection,
+        ns_cols: &[Option<ArrayRef>],
         offset: usize,
         len: usize,
         bitmap: &RoaringBitmap,
-        dict_values: &[ArrayRef],
     ) -> Result<Option<RecordBatch>> {
         let start = u32::try_from(offset).context("mutable row offset overflow")?;
         let end = u32::try_from(offset + len).context("mutable row count overflow")?;
@@ -940,15 +1003,19 @@ impl SegmentBuffer {
         self.snapshot_live_rows
             .fetch_add(window_len, Ordering::Relaxed);
         let local_offset = usize::try_from(first - start).context("live window offset overflow")?;
-        let columns: Vec<ArrayRef> = ns_cols
+        let columns: Vec<Option<ArrayRef>> = ns_cols
             .iter()
-            .map(|column| column.slice(local_offset, window_len))
+            .map(|column| {
+                column
+                    .as_ref()
+                    .map(|column| column.slice(local_offset, window_len))
+            })
             .collect();
         let batch = self.assemble(
+            selection,
             &columns,
             usize::try_from(first).context("live doc ID overflow")?,
             window_len,
-            dict_values,
         )?;
         if bitmap.range_cardinality(first..=last) == u64::try_from(window_len)? {
             return Ok(Some(batch));
@@ -1102,36 +1169,28 @@ impl SegmentBuffer {
         if doc_id >= self.total_rows() {
             return Ok(None);
         }
-        let dict_values: Vec<ArrayRef> = self
-            .dicts
-            .iter()
-            .map(DictColumn::values_array)
-            .collect::<Vec<_>>();
+        let selection = self.select(None)?;
         let mut offset = 0usize;
         for (i, &len) in self.frozen_lens.iter().enumerate() {
             if doc_id < offset + len {
                 let local = doc_id - offset;
-                let ns_cols: Vec<ArrayRef> = if self.ns_builders.is_empty() {
-                    Vec::new()
-                } else {
-                    self.ns_frozen[i]
-                        .columns()
-                        .iter()
-                        .map(|c| c.slice(local, 1))
-                        .collect()
-                };
-                return self.assemble(&ns_cols, doc_id, 1, &dict_values).map(Some);
+                let ns_cols: Vec<Option<ArrayRef>> = self
+                    .frozen_columns(i)?
+                    .into_iter()
+                    .map(|column| column.map(|column| column.slice(local, 1)))
+                    .collect();
+                return self.assemble(&selection, &ns_cols, doc_id, 1).map(Some);
             }
             offset += len;
         }
         // Active (in-flight) tail.
         let local = doc_id - offset;
-        let ns_cols: Vec<ArrayRef> = self
-            .ns_builders
-            .iter()
-            .map(|b| b.snapshot().slice(local, 1))
+        let ns_cols: Vec<Option<ArrayRef>> = self
+            .active_columns(&selection)
+            .into_iter()
+            .map(|column| column.map(|column| column.slice(local, 1)))
             .collect();
-        self.assemble(&ns_cols, doc_id, 1, &dict_values).map(Some)
+        self.assemble(&selection, &ns_cols, doc_id, 1).map(Some)
     }
 
     /// Reset to empty after a freeze/flush.
@@ -1191,6 +1250,27 @@ struct AggSnapshot {
     values_map: Vec<(String, ArrayRef)>,
 }
 
+/// One table-schema column of a snapshot: its array in each batch.
+type ColumnArrays = Arc<Vec<ArrayRef>>;
+
+/// The columns built so far for one generation. Every column is split into
+/// the same batches, so any set of them can be put together.
+struct ColumnMemo {
+    batch_rows: Vec<usize>,
+    /// By table-schema position.
+    columns: Vec<Option<ColumnArrays>>,
+}
+
+/// The columns one read of the buffer assembles.
+struct Selection {
+    /// Table-schema positions, in output order.
+    columns: Vec<usize>,
+    /// The buffer's internal schema, projected to `columns`.
+    schema: SchemaRef,
+    /// By dictionary ordinal; built only for the selected columns.
+    dict_values: Vec<Option<ArrayRef>>,
+}
+
 /// Cached snapshots tied to a specific segment generation.
 ///
 /// The generation is incremented on every mutation (append, invalidate,
@@ -1200,13 +1280,13 @@ struct AggSnapshot {
 /// diverge the whole entry is stale and the next caller rebuilds.
 ///
 /// Two variants share the one generation key:
-/// - `full`: the full-schema snapshot served by `snapshot_projected()`
-///   (the `TableProvider::scan` path, FLA-97).
+/// - `columns`: the table-schema columns served by `snapshot_projected()`
+///   (the scan path, FLA-97), each built when a scan first asks for it.
 /// - `agg`: aggregation-shaped snapshots served by `aggregation_snapshot()`
 ///   (the `SegmentQueryExec` fan-out path, FLA-103), keyed by emit plan.
 struct SnapshotCache {
     generation: u64,
-    full: Option<CapturedInput>,
+    columns: Option<ColumnMemo>,
     /// Insertion-ordered shape → snapshot pairs; linear scan is faster than
     /// hashing at this size (≤ `MAX_AGG_SNAPSHOT_SHAPES` entries).
     agg: Vec<(Vec<AggColEmit>, Arc<AggSnapshot>)>,
@@ -1216,7 +1296,7 @@ impl SnapshotCache {
     const fn new(generation: u64) -> Self {
         Self {
             generation,
-            full: None,
+            columns: None,
             agg: Vec::new(),
         }
     }
@@ -1320,10 +1400,6 @@ impl std::fmt::Debug for MutableSegment {
 }
 
 impl MutableSegment {
-    fn retain_snapshot_batches(batches: Vec<RecordBatch>) -> CapturedInput {
-        CapturedInput(Arc::new(batches))
-    }
-
     /// Undo the tail of an unpublished append.
     ///
     /// An Arrow builder cannot drop its tail in place, so the buffer is
@@ -1338,14 +1414,16 @@ impl MutableSegment {
                 .read()
                 .map_err(|e| anyhow::anyhow!("rollback buffer poisoned: {e}"))?;
             anyhow::ensure!(rows <= guard.total_rows(), "rollback row beyond source");
-            Self::truncate_batches(guard.raw_batches()?, rows)
+            Self::truncate_batches(guard.raw_batches(None)?, rows)
         };
+        // Freeze after each batch, so the rebuilt buffer is cut where this one
+        // was: a query may already hold columns of the retained rows.
         let mut buffer = SegmentBuffer::new(&self.schema)?;
         for batch in &retained {
             let batch = cast_to_table_schema(batch, &self.schema)?;
             buffer.append_batch(&batch)?;
+            buffer.maybe_freeze_active()?;
         }
-        buffer.maybe_freeze_active()?;
         let retained_bytes = buffer.storage_bytes();
         *self
             .buffer
@@ -1777,7 +1855,18 @@ impl MutableSegment {
         };
         let at_live_edge = is_current && rows == self.num_rows.load(Ordering::Acquire);
 
-        // Fast path: check cache without touching the buffer.
+        let width = self.schema.fields().len();
+        let requested: Vec<usize> =
+            projection.map_or_else(|| (0..width).collect(), <[usize]>::to_vec);
+        let schema = Arc::new(
+            self.schema
+                .project(&requested)
+                .context("failed to project schema")?,
+        );
+
+        // Fast path: take what is cached without touching the buffer.
+        let mut columns: Vec<Option<ColumnArrays>> = vec![None; width];
+        let mut batch_rows = None;
         if at_live_edge {
             let cache = self
                 .snapshot_cache
@@ -1785,14 +1874,88 @@ impl MutableSegment {
                 .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on read: {e}"))?;
             if let Some(ref cached) = *cache
                 && cached.generation == gen_before
-                && let Some(batches) = cached.full.clone()
+                && let Some(ref memo) = cached.columns
             {
-                drop(cache);
-                return Self::project_from_full_schema(&batches, projection, &self.schema);
+                for &column in &requested {
+                    columns[column].clone_from(&memo.columns[column]);
+                }
+                batch_rows = Some(memo.batch_rows.clone());
             }
         }
 
-        // Cache miss: build the snapshot from the captured validity.
+        let missing: Vec<usize> = requested
+            .iter()
+            .copied()
+            .filter(|&column| columns[column].is_none())
+            .collect();
+        // With nothing cached the batches are still needed, even for no columns:
+        // they say how many rows there are.
+        if batch_rows.is_none() || !missing.is_empty() {
+            let built = self.build_columns(&missing, rows, validity)?;
+            let built_rows: Vec<usize> = built.iter().map(RecordBatch::num_rows).collect();
+            // Batches are cut where the builders froze, which neither later
+            // appends nor a rollback move, so columns of one view line up.
+            anyhow::ensure!(
+                batch_rows
+                    .as_ref()
+                    .is_none_or(|cached| *cached == built_rows),
+                "mutable snapshot columns were cut into different batches"
+            );
+            for (position, &column) in missing.iter().enumerate() {
+                columns[column] = Some(Arc::new(
+                    built
+                        .iter()
+                        .map(|batch| Arc::clone(batch.column(position)))
+                        .collect(),
+                ));
+            }
+            if at_live_edge {
+                // Store with the generation read BEFORE the build — a concurrent
+                // mutation during build makes this entry immediately stale, and
+                // the next caller will correctly miss and rebuild.
+                self.with_cache_entry(gen_before, |entry| {
+                    let memo = entry.columns.get_or_insert_with(|| ColumnMemo {
+                        batch_rows: built_rows.clone(),
+                        columns: vec![None; width],
+                    });
+                    for &column in &missing {
+                        memo.columns[column].clone_from(&columns[column]);
+                    }
+                    Ok(())
+                })?;
+            }
+            batch_rows = Some(built_rows);
+        }
+
+        batch_rows
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(batch, num_rows)| {
+                let arrays = requested
+                    .iter()
+                    .map(|&column| {
+                        columns[column]
+                            .as_ref()
+                            .map(|arrays| Arc::clone(&arrays[batch]))
+                            .context("snapshot column was not built")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let options = datafusion::arrow::array::RecordBatchOptions::new()
+                    .with_row_count(Some(num_rows));
+                RecordBatch::try_new_with_options(Arc::clone(&schema), arrays, &options)
+                    .context("failed to put a snapshot batch together")
+            })
+            .collect()
+    }
+
+    /// Read `columns` of the rows one view sees, cast to the table schema.
+    fn build_columns(
+        &self,
+        columns: &[usize],
+        rows: usize,
+        validity: Option<&Arc<RoaringBitmap>>,
+    ) -> Result<Vec<RecordBatch>> {
         #[cfg(test)]
         self.snapshot_build_counter.fetch_add(1, Ordering::Relaxed);
 
@@ -1806,27 +1969,14 @@ impl MutableSegment {
                 // by this view's visible rows.
                 Some(validity) => {
                     let bounded = Self::bounded_validity(validity, rows)?;
-                    guard.raw_live_batches(bounded.as_ref())?
+                    guard.raw_live_batches(bounded.as_ref(), Some(columns))?
                 }
                 // An append-only segment has no bitmap: take the first `rows`
                 // doc ids, truncating before any filtering.
-                None => Self::truncate_batches(guard.raw_batches()?, rows),
+                None => Self::truncate_batches(guard.raw_batches(Some(columns))?, rows),
             }
         };
-        let full_batches = self.cast_full_schema(filtered_batches)?;
-
-        if at_live_edge {
-            let arc_batches = Self::retain_snapshot_batches(full_batches);
-            // Store with the generation read BEFORE the build — a concurrent
-            // mutation during build makes this entry immediately stale, and the
-            // next caller will correctly miss and rebuild.
-            self.with_cache_entry(gen_before, |entry| {
-                entry.full = Some(arc_batches.clone());
-                Ok(())
-            })?;
-            return Self::project_from_full_schema(&arc_batches, projection, &self.schema);
-        }
-        Self::project_from_full_schema(&full_batches, projection, &self.schema)
+        self.cast_batches(filtered_batches, columns)
     }
 
     /// The captured bitmap restricted to doc ids `[0, rows)`.
@@ -1862,15 +2012,24 @@ impl MutableSegment {
         out
     }
 
-    /// Build full-schema snapshot batches (all columns cast to table types).
-    fn cast_full_schema(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    /// Cast assembled batches of `columns` to their table types.
+    fn cast_batches(
+        &self,
+        batches: Vec<RecordBatch>,
+        columns: &[usize],
+    ) -> Result<Vec<RecordBatch>> {
+        let schema = Arc::new(
+            self.schema
+                .project(columns)
+                .context("failed to project schema")?,
+        );
         batches
             .into_iter()
             .map(|batch| {
                 #[cfg(test)]
                 self.snapshot_cast_row_counter
                     .fetch_add(batch.num_rows(), Ordering::Relaxed);
-                cast_to_table_schema(&batch, &self.schema)
+                cast_to_table_schema(&batch, &schema)
             })
             .collect()
     }
@@ -1895,7 +2054,7 @@ impl MutableSegment {
             .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on write: {e}"))?;
         let entry = cache.get_or_insert_with(|| SnapshotCache::new(gen_before));
         if entry.generation < gen_before {
-            entry.full = None;
+            entry.columns = None;
             entry.agg.clear();
             entry.generation = gen_before;
         }
@@ -1904,35 +2063,6 @@ impl MutableSegment {
         }
         drop(cache);
         Ok(())
-    }
-
-    /// Project columns from a pre-built full-schema snapshot. Arrow projection
-    /// is zero-copy (Arc-clones the selected column arrays).
-    fn project_from_full_schema(
-        batches: &[RecordBatch],
-        projection: Option<&[usize]>,
-        schema: &SchemaRef,
-    ) -> Result<Vec<RecordBatch>> {
-        if let Some(indices) = projection {
-            let projected_schema = Arc::new(
-                schema
-                    .project(indices)
-                    .context("failed to project schema")?,
-            );
-            batches
-                .iter()
-                .map(|batch| {
-                    let columns: Vec<ArrayRef> = indices
-                        .iter()
-                        .map(|&i| Arc::clone(batch.column(i)))
-                        .collect();
-                    RecordBatch::try_new(Arc::clone(&projected_schema), columns)
-                        .context("failed to project batch")
-                })
-                .collect()
-        } else {
-            Ok(batches.to_vec())
-        }
     }
 
     /// Freeze the segment: capture all frozen batches, then drop them, in one
@@ -2005,7 +2135,7 @@ impl MutableSegment {
                 .lock()
                 .map_err(|e| anyhow::anyhow!("captured validity lock poisoned: {e}"))?
                 .clone_from(&bitmap);
-            let batches = guard.raw_batches()?;
+            let batches = guard.raw_batches(None)?;
             drop(guard);
             (batches, offset, bitmap)
         };
@@ -2054,7 +2184,7 @@ impl MutableSegment {
             .write()
             .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on drop: {e}"))?;
         if let Some(entry) = cache.as_mut() {
-            entry.full = None;
+            entry.columns = None;
             entry.agg.clear();
         }
         drop(cache);
@@ -2238,65 +2368,35 @@ impl Segment for MutableSegment {
                     return None;
                 }
             };
-            if buffer.is_empty() || buffer.stats.proves_no_match(request) {
+            if buffer.is_empty()
+                || segment_index::prune(&[&buffer.stats.index()], request).is_none()
+            {
                 return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
             }
         }
 
-        // 2. Dictionary bitmap filtering — only for pure equality
-        //    predicates; ranges and exclusions fall through to the scan.
-        if request.predicates.is_empty() {
-            return None;
-        }
-        if !request.range_predicates.is_empty()
-            || !request.in_predicates.is_empty()
-            || !request.exclusion_predicates.is_empty()
-        {
+        // 2. A count can be read off the dictionary columns' forward indexes
+        //    when they answer every predicate.
+        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
             return None;
         }
 
-        let buffer = match self.buffer.read() {
-            Ok(guard) => guard,
+        let pruning = match self.buffer.read() {
+            Ok(buffer) => segment_index::prune(&[&DictionaryIndex(&buffer)], request),
             Err(e) => {
                 tracing::error!("buffer lock poisoned in MutableSegment::build_filter: {e}");
                 return None;
             }
         };
 
-        // Build a bitmap of rows matching ALL equality predicates by scanning
-        // dict-encoded forward indexes. Each predicate's matching rows are
-        // intersected to produce the final bitmap.
-        let mut result_bitmap: Option<RoaringBitmap> = None;
-
-        for pred in &request.predicates {
-            // Find the column index in the internal schema.
-            let col_idx = buffer.output_schema.index_of(&pred.column).ok()?;
-
-            // Only dict-encoded (string) columns can be filtered via dict IDs.
-            let dict_idx = match buffer.sources[col_idx] {
-                ColSource::Dict(d) => d,
-                ColSource::Primitive(_) => return None,
-            };
-
-            // Look up the predicate value's dict ID.
-            let dict_id = buffer.dicts[dict_idx].lookup_id(&pred.value).unwrap_or(-1);
-
-            let pred_bitmap = if dict_id < 0 {
-                // Value not in dictionary — zero rows match this predicate.
-                RoaringBitmap::new()
-            } else {
-                // Scan the forward index for rows with this dict ID.
-                buffer.dicts[dict_idx].matching_row_ids(dict_id)
-            };
-
-            // Intersect with running result.
-            result_bitmap = Some(match result_bitmap {
-                None => pred_bitmap,
-                Some(existing) => existing & pred_bitmap,
-            });
-        }
-
-        let match_bitmap = result_bitmap?;
+        let match_bitmap = match pruning {
+            None => return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new()))),
+            Some(SegmentPruning {
+                rows: Some(rows),
+                exact: true,
+            }) => rows,
+            Some(_) => return None,
+        };
         let inverted_filter: Box<dyn crate::index_filter::IndexFilter> =
             Box::new(InvertedIndexFilter::new(match_bitmap));
 
@@ -2329,58 +2429,12 @@ impl Segment for MutableSegment {
             return false;
         };
 
-        // 2. Empty buffer or stats prove no match → prune.
-        if buffer.is_empty() || buffer.stats.proves_no_match(request) {
-            return true;
-        }
-
-        // 3. Dictionary bitmap filtering — only for pure equality
-        //    predicates; ranges and exclusions fall through (can't prune).
-        if request.predicates.is_empty()
-            || !request.range_predicates.is_empty()
-            || !request.in_predicates.is_empty()
-            || !request.exclusion_predicates.is_empty()
-        {
-            return false;
-        }
-
-        // Check each equality predicate against the dictionary. If ANY
-        // predicate value is absent from the dictionary, zero rows match.
-        // If all values are present, intersect matching row bitmaps.
-        // Does NOT intersect with the validity bitmap — intentionally
-        // less precise but avoids O(dead-rows) cost.
-        let mut result_bitmap: Option<RoaringBitmap> = None;
-
-        for pred in &request.predicates {
-            let Some(col_idx) = buffer.output_schema.index_of(&pred.column).ok() else {
-                return false;
-            };
-
-            let dict_idx = match buffer.sources[col_idx] {
-                ColSource::Dict(d) => d,
-                ColSource::Primitive(_) => return false,
-            };
-
-            let dict_id = buffer.dicts[dict_idx].lookup_id(&pred.value).unwrap_or(-1);
-
-            let pred_bitmap = if dict_id < 0 {
-                // Value not in dictionary. Because predicates are
-                // AND-conjuncted, one absent value makes the entire
-                // conjunction empty — no row can satisfy all predicates.
-                // We can prune immediately without checking the
-                // remaining predicates.
-                return true;
-            } else {
-                buffer.dicts[dict_idx].matching_row_ids(dict_id)
-            };
-
-            result_bitmap = Some(match result_bitmap {
-                None => pred_bitmap,
-                Some(existing) => existing & pred_bitmap,
-            });
-        }
-
-        result_bitmap.is_some_and(|bm| bm.is_empty())
+        // 2. Statistics, then dictionary columns: prune when no row can hold
+        //    the values asked for. Does NOT intersect with the validity bitmap
+        //    — intentionally less precise but avoids O(dead-rows) cost.
+        buffer.is_empty()
+            || segment_index::prune(&[&buffer.stats.index(), &DictionaryIndex(&buffer)], request)
+                .is_none()
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
@@ -2645,7 +2699,7 @@ impl MutableSegment {
             return Ok((filtered, values_map));
         }
 
-        let batches = Self::retain_snapshot_batches(filtered);
+        let batches = CapturedInput(Arc::new(filtered));
         let snapshot = Arc::new(AggSnapshot {
             batches,
             values_map: values_map.into_iter().collect(),
@@ -5111,6 +5165,35 @@ mod tests {
         );
     }
 
+    /// A query may hold some columns of the retained rows when a failed append
+    /// is undone, so the columns it reads afterwards must be cut the same way.
+    #[test]
+    fn a_rollback_keeps_the_batch_boundaries() {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let segment = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        let append = |rows: usize, offset: i64| {
+            let values = Int64Array::from_iter_values((0_i64..).take(rows));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)]).expect("batch");
+            segment.append(batch, offset).expect("append");
+        };
+        let cuts = || -> Vec<usize> {
+            let batches = segment.snapshot().expect("snapshot");
+            batches.iter().map(RecordBatch::num_rows).collect()
+        };
+        for offset in 0..3 {
+            append(BUILDER_FLUSH_THRESHOLD, offset);
+        }
+        append(5, 3);
+        let before = cuts();
+
+        let start = u32::try_from(segment.num_rows()).expect("rows");
+        append(BUILDER_FLUSH_THRESHOLD, 4);
+        segment.rollback_append(start, 3).expect("rollback");
+
+        assert_eq!(cuts(), before);
+    }
+
     #[test]
     fn can_prune_stats_prove_no_match() {
         use crate::segment_query::Segment;
@@ -5347,6 +5430,64 @@ mod tests {
         assert_eq!(projected[0].num_columns(), 2);
         assert_eq!(projected[0].schema().field(0).name(), "city");
         assert_eq!(projected[0].schema().field(1).name(), "population");
+    }
+
+    /// A scan builds the columns it asks for and no others, keeps them, and
+    /// puts later requests together from what is kept.
+    #[test]
+    fn a_snapshot_reads_only_the_columns_asked_for() {
+        let schema = segment_test_schema();
+        for upsert in [false, true] {
+            let seg = if upsert {
+                MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0)
+            } else {
+                MutableSegment::new(Arc::clone(&schema), 0, 0)
+            };
+            seg.append(
+                make_city_batch(
+                    &schema,
+                    &["NYC", "LA", "CHI"],
+                    &["US", "US", "US"],
+                    &[8, 4, 2],
+                ),
+                1,
+            )
+            .unwrap();
+            if upsert {
+                seg.invalidate_row(1).unwrap();
+            }
+            let rows = if upsert { 2 } else { 3 };
+            let names = |batches: &[RecordBatch]| -> Vec<String> {
+                batches[0]
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .collect()
+            };
+            let count =
+                |batches: &[RecordBatch]| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+
+            // `COUNT(*)`: no columns, still every visible row.
+            let none = seg.snapshot_projected(Some(&[])).unwrap();
+            assert_eq!((none[0].num_columns(), count(&none)), (0, rows));
+            let population = seg.snapshot_projected(Some(&[2])).unwrap();
+            assert_eq!(names(&population), ["population"]);
+            assert_eq!(count(&population), rows);
+            // One kept column and one new one, in the order asked for.
+            let two = seg.snapshot_projected(Some(&[2, 0])).unwrap();
+            assert_eq!(names(&two), ["population", "city"]);
+            assert_eq!(seg.snapshot_build_count(), 3);
+            // Both are kept now.
+            let again = seg.snapshot_projected(Some(&[0, 2])).unwrap();
+            assert_eq!(names(&again), ["city", "population"]);
+            assert!(Arc::ptr_eq(again[0].column(1), two[0].column(0)));
+            assert_eq!(seg.snapshot_build_count(), 3);
+            let all = seg.snapshot_projected(None).unwrap();
+            assert_eq!(all[0].num_columns(), 3);
+            assert_eq!(count(&all), rows);
+            assert_eq!(seg.snapshot_build_count(), 4);
+        }
     }
 
     /// Concurrent readers and a writer must not cause panics, and every
@@ -5807,7 +5948,10 @@ mod scalar_type_tests {
             (
                 "f32",
                 cycle::<Float32Array, _>([Some(f32::MIN), Some(f32::MAX), None, Some(-0.5)], rows),
-                None,
+                Some((
+                    ColumnStatValue::Float32(f32::MIN),
+                    ColumnStatValue::Float32(f32::MAX),
+                )),
             ),
             (
                 "f64",
@@ -5895,19 +6039,9 @@ mod scalar_type_tests {
         let buffer = segment.buffer.read().unwrap();
         for (name, _, expected) in &columns {
             let stats = &buffer.stats[name];
-            match expected {
-                Some((min, max)) => {
-                    assert_eq!(&stats.min, min, "{name} min");
-                    assert_eq!(&stats.max, max, "{name} max");
-                }
-                None => {
-                    // Float32: the range covers the data and is widened by
-                    // one f32 step so a predicate bound parsed as f64 can
-                    // never be pruned wrongly.
-                    assert!(stats.min <= ColumnStatValue::Double(f64::from(f32::MIN)));
-                    assert!(stats.max >= ColumnStatValue::Double(f64::from(f32::MAX)));
-                }
-            }
+            let (min, max) = expected.as_ref().unwrap();
+            assert_eq!(&stats.min, min, "{name} min");
+            assert_eq!(&stats.max, max, "{name} max");
         }
     }
 

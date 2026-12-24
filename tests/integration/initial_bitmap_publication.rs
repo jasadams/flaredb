@@ -14,7 +14,7 @@ use roaring::RoaringBitmap;
 use rust_olap::bitmap_registry::{get_bitmap, new_bitmap_registry, publish_segment};
 use rust_olap::catalog::{Catalog, SegmentMetadata};
 use rust_olap::column_cache::DecodedColumnCache;
-use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, extract_query_path};
@@ -100,16 +100,7 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     )
     .with_bitmap_registry(Arc::clone(&registry));
     let planner_sink = common::planner_sink(root.path());
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        root.path().into(),
-        Arc::new(StarTreeIndexCache::new(0)),
-        None,
-        None,
-        None,
-    )
-    .with_bitmap_registry(Arc::clone(&registry))
-    .with_column_cache(Arc::clone(&cache));
+    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
@@ -392,16 +383,7 @@ async fn concurrent_load_never_shows_a_superseded_key_twice() -> Result<()> {
         Arc::new(ParquetMetadataCache::new(16)),
     )
     .with_bitmap_registry(Arc::clone(&registry));
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        root.path().into(),
-        Arc::new(StarTreeIndexCache::new(0)),
-        None,
-        None,
-        None,
-    )
-    .with_bitmap_registry(Arc::clone(&registry))
-    .with_column_cache(Arc::clone(&cache));
+    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {

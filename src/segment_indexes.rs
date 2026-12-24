@@ -29,6 +29,7 @@ use crate::index_catalog::{
 };
 use crate::inverted_index::InvertedIndex;
 use crate::range_bitmap::RangeBitmap;
+use crate::segment_index::Predicate;
 use crate::star_tree::builder::StarTreeIndex;
 
 // ─── Column statistics types ───────────────────────────────────────────
@@ -40,6 +41,9 @@ pub enum ColumnStatValue {
     /// `UINT_64` columns: values above `i64::MAX` have no `Int64` form, and a
     /// signed read would turn `u64::MAX` into -1 and invert the [min, max].
     UInt64(u64),
+    /// `Float32` columns. A literal is compared in the column's own width: the
+    /// `f32` written as `0.1` is not the `f64` written as `0.1`.
+    Float32(f32),
     Double(f64),
     Bytes(Vec<u8>),
     /// Immutable managed dictionary backing; stats retain its owner.
@@ -56,6 +60,7 @@ impl PartialOrd for ColumnStatValue {
         match (self, other) {
             (Self::Int64(a), Self::Int64(b)) => a.partial_cmp(b),
             (Self::UInt64(a), Self::UInt64(b)) => a.partial_cmp(b),
+            (Self::Float32(a), Self::Float32(b)) => a.partial_cmp(b),
             (Self::Double(a), Self::Double(b)) => a.partial_cmp(b),
             (Self::Bytes(a), Self::Bytes(b)) => a.partial_cmp(b),
             (Self::SharedBytes(a), Self::SharedBytes(b)) => a.partial_cmp(b),
@@ -67,11 +72,29 @@ impl PartialOrd for ColumnStatValue {
 }
 
 impl ColumnStatValue {
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(value) => Some(value),
+            Self::SharedBytes(value) => Some(value),
+            Self::Int64(_) | Self::UInt64(_) | Self::Float32(_) | Self::Double(_) => None,
+        }
+    }
+
+    /// A `NaN` bound, which orders against no value and so proves nothing.
+    pub(crate) const fn is_nan(&self) -> bool {
+        match self {
+            Self::Float32(value) => value.is_nan(),
+            Self::Double(value) => value.is_nan(),
+            _ => false,
+        }
+    }
+
     pub fn parse_predicate(&self, value: &str) -> Option<Self> {
         match self {
             Self::Int64(_) => value.parse::<i64>().ok().map(Self::Int64),
             // A negative or non-numeric literal does not parse: no pruning.
             Self::UInt64(_) => value.parse::<u64>().ok().map(Self::UInt64),
+            Self::Float32(_) => value.parse::<f32>().ok().map(Self::Float32),
             Self::Double(_) => value.parse::<f64>().ok().map(Self::Double),
             Self::Bytes(_) | Self::SharedBytes(_) => Some(Self::Bytes(value.as_bytes().to_vec())),
         }
@@ -82,6 +105,7 @@ impl ColumnStatValue {
         match self {
             Self::Int64(_) => "Int64",
             Self::UInt64(_) => "UInt64",
+            Self::Float32(_) => "Float32",
             Self::Double(_) => "Double",
             Self::Bytes(_) | Self::SharedBytes(_) => "Bytes",
         }
@@ -109,102 +133,72 @@ pub struct ColumnStats {
     pub null_count: Option<u64>,
 }
 
-/// Returns `true` if the column statistics prove that no rows can match the
-/// request's predicates (equality and range).
+/// Whether a column's `[min, max]` proves that no value of it matches.
 ///
-/// Shared by [`crate::parquet_segment::ParquetSegment`] (Parquet footer
-/// min/max stats) and [`crate::ingestion::mutable_segment::MutableSegment`]
-/// (in-memory min/max tracked on append) so both segment types prune with
-/// identical semantics.
-///
-/// Timestamp values on BOTH sides are epoch milliseconds: the optimizer
-/// normalizes Timestamp predicate literals to millis
-/// (`extract_literal_as_string`) and stats loaders normalize stored
-/// Timestamp stats to millis. A predicate value that does not parse as the
-/// column's stat type indicates a stats/predicate type mismatch — that is
-/// logged loudly (never silently skipped) and the column is not pruned.
-pub fn stats_prove_no_match<S: std::hash::BuildHasher>(
-    stats: &HashMap<String, ColumnStats, S>,
-    request: &crate::segment_query::AggregationRequest,
-) -> bool {
-    stats_prove_no_match_with(request, |column| stats.get(column))
+/// Sealed and in-memory segments both prune with this. Timestamp values on
+/// both sides are epoch milliseconds: the predicate extractor and the
+/// statistics loaders both normalize to millis. A value that does not parse as
+/// the statistics' type is logged and prunes nothing.
+pub(crate) fn stats_rule_out(stats: &ColumnStats, predicate: &Predicate<'_>) -> bool {
+    match predicate {
+        // Equality: value outside [min, max].
+        Predicate::Equals(pred) => {
+            let Some(pred_val) = stats.min.parse_predicate(&pred.value) else {
+                tracing::warn!(
+                    column = %pred.column,
+                    value = %pred.value,
+                    stat_type = stats.min.type_name(),
+                    "stats pruning skipped: equality predicate value does not \
+                     parse as the column's stat type — stats/predicate mismatch"
+                );
+                return false;
+            };
+            pred_val < stats.min || pred_val > stats.max
+        }
+        // IN: every value outside [min, max].
+        Predicate::In(pred) => pred.values.within(stats).is_empty(),
+        // Range: no overlap with [min, max].
+        Predicate::Range(rp) => {
+            range_bound_rules_out(stats, rp, rp.lower.as_deref(), Bound::Lower)
+                || range_bound_rules_out(stats, rp, rp.upper.as_deref(), Bound::Upper)
+        }
+    }
 }
 
-/// Shared pruning algorithm over a storage-owned statistics directory.
-pub(crate) fn stats_prove_no_match_with<'a>(
-    request: &crate::segment_query::AggregationRequest,
-    lookup: impl Fn(&str) -> Option<&'a ColumnStats>,
+#[derive(Debug, Clone, Copy)]
+enum Bound {
+    Lower,
+    Upper,
+}
+
+fn range_bound_rules_out(
+    stats: &ColumnStats,
+    rp: &crate::segment_query::RangePredicate,
+    value: Option<&str>,
+    bound: Bound,
 ) -> bool {
-    // Equality predicates: value outside [min, max] → prune
-    for pred in &request.predicates {
-        let Some(col_stats) = lookup(&pred.column) else {
-            continue;
-        };
-        let Some(pred_val) = col_stats.min.parse_predicate(&pred.value) else {
-            tracing::warn!(
-                column = %pred.column,
-                value = %pred.value,
-                stat_type = col_stats.min.type_name(),
-                "stats pruning skipped: equality predicate value does not \
-                 parse as the column's stat type — stats/predicate mismatch"
-            );
-            continue;
-        };
-        if pred_val < col_stats.min || pred_val > col_stats.max {
-            return true;
-        }
+    let Some(value) = value else {
+        return false;
+    };
+    let Some(parsed) = stats.min.parse_predicate(value) else {
+        tracing::warn!(
+            column = %rp.column,
+            value = %value,
+            stat_type = stats.min.type_name(),
+            ?bound,
+            "stats pruning skipped: range bound does not parse as the \
+             column's stat type — stats/predicate mismatch"
+        );
+        return false;
+    };
+    match bound {
+        // Query's lower bound > segment's max.
+        Bound::Lower if rp.lower_inclusive => parsed > stats.max,
+        Bound::Lower => parsed >= stats.max,
+        // Query's upper bound < segment's min.
+        Bound::Upper if rp.upper_inclusive => parsed < stats.min,
+        Bound::Upper => parsed <= stats.min,
     }
-
-    // Range predicates: no overlap with [min, max] → prune
-    for rp in &request.range_predicates {
-        let Some(col_stats) = lookup(&rp.column) else {
-            continue;
-        };
-        // Query's lower bound > segment's max → no overlap
-        if let Some(ref lower) = rp.lower {
-            if let Some(lower_val) = col_stats.min.parse_predicate(lower) {
-                let prune = if rp.lower_inclusive {
-                    lower_val > col_stats.max
-                } else {
-                    lower_val >= col_stats.max
-                };
-                if prune {
-                    return true;
-                }
-            } else {
-                tracing::warn!(
-                    column = %rp.column,
-                    value = %lower,
-                    stat_type = col_stats.min.type_name(),
-                    "stats pruning skipped: range lower bound does not parse \
-                     as the column's stat type — stats/predicate mismatch"
-                );
-            }
-        }
-        // Query's upper bound < segment's min → no overlap
-        if let Some(ref upper) = rp.upper {
-            if let Some(upper_val) = col_stats.min.parse_predicate(upper) {
-                let prune = if rp.upper_inclusive {
-                    upper_val < col_stats.min
-                } else {
-                    upper_val <= col_stats.min
-                };
-                if prune {
-                    return true;
-                }
-            } else {
-                tracing::warn!(
-                    column = %rp.column,
-                    value = %upper,
-                    stat_type = col_stats.min.type_name(),
-                    "stats pruning skipped: range upper bound does not parse \
-                     as the column's stat type — stats/predicate mismatch"
-                );
-            }
-        }
-    }
-
-    false
 }
 
 /// Returns `true` if the column statistics PROVE that every row in the
@@ -213,7 +207,7 @@ pub(crate) fn stats_prove_no_match_with<'a>(
 /// A proven-vacuous predicate may be dropped from a per-segment request
 /// (FLA-106 vacuous-predicate elision).
 ///
-/// Mirror image of [`stats_prove_no_match`], with a stricter posture:
+/// Mirror image of [`stats_rule_out`], with a stricter posture:
 /// elision promotes stats from a pruning hint (wrong ⇒ slow) to a
 /// row-filter substitute (wrong ⇒ wrong results). Any doubt returns
 /// `false` (keep the raw predicate — status quo):
@@ -222,7 +216,7 @@ pub(crate) fn stats_prove_no_match_with<'a>(
 ///   range bound but are invisible to min/max stats; `Some(0)` also proves
 ///   every row group contributed stats, per [`ColumnStats::null_count`]),
 /// - a bound does not parse as the column's stat type (logged loudly,
-///   matching the [`stats_prove_no_match`] refusal posture),
+///   matching the statistics pruning refusal posture),
 /// - the values are incomparable (e.g. NaN).
 ///
 /// Vacuity per bound (timestamp bounds and stats are both normalized to
@@ -534,12 +528,6 @@ impl SegmentIndexes {
             .is_some_and(|path| path.is_file())
     }
 
-    /// The segment's recorded index files (the data binding's record).
-    #[must_use]
-    pub(crate) const fn index_record(&self) -> &crate::index_state::SegmentIndexes {
-        &self.binding.indexes
-    }
-
     /// The resolved star-tree sidecar path of the recorded generation.
     pub fn star_tree_path(&self) -> Result<Option<PathBuf>> {
         self.resolve_local(IndexKind::StarTree, None)
@@ -564,6 +552,11 @@ impl SegmentIndexes {
             .context("failed to load inverted index through cache")?;
 
         Ok(Some(index))
+    }
+
+    /// The bloom filter cache, which also holds those read from object storage.
+    pub(crate) fn bloom_cache(&self) -> Option<&BloomFilterCache> {
+        self.bloom_cache.as_deref()
     }
 
     /// Return the bloom filter set for this segment, loading it through the
@@ -666,6 +659,19 @@ impl SegmentIndexes {
                 _ => false,
             }
         });
+        // A column widened to `Float64` since its file was written is compared
+        // as `f64`, like its values.
+        for (name, column) in &mut stats {
+            if declared.field_with_name(name).is_ok_and(|field| {
+                *field.data_type() == datafusion::arrow::datatypes::DataType::Float64
+            }) {
+                for bound in [&mut column.min, &mut column.max] {
+                    if let ColumnStatValue::Float32(value) = *bound {
+                        *bound = ColumnStatValue::Double(f64::from(value));
+                    }
+                }
+            }
+        }
         (!stats.is_empty()).then_some(stats)
     }
 
@@ -865,8 +871,9 @@ fn decimal_bytes_as_u64(bytes: &[u8]) -> Option<u64> {
 /// Whether min/max statistics of a column stored as `file` compare correctly
 /// with a literal of the `declared` type: the same type, integers of any width
 /// (statistics are widened to Int64), a `UInt64` stored as a scale-0 decimal
-/// (statistics are read as `u64`), strings, floats, or timestamps (the file's unit is converted to
-/// milliseconds when the statistics are read).
+/// (statistics are read as `u64`), strings, a `Float32` file column declared
+/// `Float64`, or timestamps (the file's unit is converted to milliseconds when
+/// the statistics are read).
 fn stats_domain_matches(
     declared: &datafusion::arrow::datatypes::DataType,
     file: &datafusion::arrow::datatypes::DataType,
@@ -886,7 +893,7 @@ fn stats_domain_matches(
     (integer(declared) && integer(file))
         || (matches!(declared, UInt64) && matches!(file, Decimal128(_, 0)))
         || (string(declared) && string(file))
-        || (matches!(declared, Float32 | Float64) && matches!(file, Float32 | Float64))
+        || (matches!(declared, Float64) && matches!(file, Float32))
         || (matches!(declared, Timestamp(..)) && matches!(file, Timestamp(..)))
 }
 
@@ -975,8 +982,8 @@ fn extract_min_max(
             }),
         ),
         Statistics::Float(s) => (
-            s.min_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),
-            s.max_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),
+            s.min_opt().map(|v| ColumnStatValue::Float32(*v)),
+            s.max_opt().map(|v| ColumnStatValue::Float32(*v)),
         ),
         Statistics::Double(s) => (
             s.min_opt().map(|v| ColumnStatValue::Double(*v)),

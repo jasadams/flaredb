@@ -18,7 +18,7 @@
 //!
 //! # How the two arms are configured and measured
 //!
-//! Both arms run the **real production provider** (`SegmentTable`), and differ
+//! Both arms run the **real production provider** (`FlareTable`), and differ
 //! in exactly two session fields, carried by
 //! `rust_olap::scan_bloom_policy::ScanBloomPolicy`:
 //!
@@ -30,7 +30,7 @@
 //! Because both arms are the same provider, **one counting `ObjectStore`
 //! registered on the session sees every read on both**: plan-time footers,
 //! plan-time bloom loads and execution reads. Plan-time I/O reaches that store
-//! because `SegmentTable::scan` resolves the store from the session `RuntimeEnv`
+//! because `FlareTable::scan` resolves the store from the session `RuntimeEnv`
 //! (the FLA-198 seam) and hands it to each segment, instead of resolving its own
 //! through the process-global store cache. The tables below are therefore
 //! directly comparable; no figure is estimated or borrowed from another
@@ -75,7 +75,7 @@ use rust_olap::index_cache::BloomFilterCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::scan_bloom_policy::ScanBloomPolicy;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 
 use crate::common;
 
@@ -373,7 +373,7 @@ fn probe_bucket(tag: &str) -> String {
 // The provider both arms run
 // ---------------------------------------------------------------------------
 
-/// A `SegmentTable` over the fixture objects, wired as production does when S3 is
+/// A `FlareTable` over the fixture objects, wired as production does when S3 is
 /// configured: `ParquetSegment`s carry the object-store config and the shared
 /// bloom cache, and the session is built from `default_session_config()`.
 ///
@@ -386,7 +386,7 @@ fn provider_table(
     bloom_cache: &Arc<BloomFilterCache>,
     metadata_cache: &Arc<ParquetMetadataCache>,
     files: &[(String, u64)],
-) -> Arc<SegmentTable> {
+) -> Arc<FlareTable> {
     use rust_olap::index_cache::{InvertedIndexCache, RangeIndexCache, StarTreeIndexCache};
 
     let schema = fixture_schema();
@@ -419,7 +419,7 @@ fn provider_table(
         segments.push(Arc::new(segment));
     }
 
-    Arc::new(SegmentTable::new(
+    Arc::new(FlareTable::new(
         schema,
         segments,
         Arc::clone(metadata_cache),
@@ -462,7 +462,7 @@ struct Fixture {
 /// policy, and return its cold and warm cost.
 ///
 /// Both bloom sources are session-scoped now (FLA-198), so this is the real
-/// `SegmentTable` path with the strategy chosen by session configuration rather
+/// `FlareTable` path with the strategy chosen by session configuration rather
 /// than by editing src/. One counting store is registered on the session, and
 /// because plan-time and execution reads both travel the session's store they
 /// are counted by the same instrument — that is the point of the (C) seam.
@@ -638,29 +638,18 @@ fn assert_findings(
         today_absent.segments_opened
     );
 
-    // FINDING 2: plan-time pruning cannot see an IN list, so the same values as
-    // an IN cost it every segment...
+    // FINDING 2: plan-time pruning sees an IN list as it sees an equality
+    // (FLA-267), so it reads no bitset warm and opens fewer segments than
+    // on-read bloom, which has to fetch every file's filters to prune it.
     let today_in = get(warm, Lookup::InList, "today");
-    assert!(
-        today_in.segments_opened > 0,
-        "FLA-198: plan-time pruning cannot see an IN list, so it must open segments for \
-         values absent from every bloom filter; opened {}",
-        today_in.segments_opened
-    );
-    assert!(
-        today_in.bytes > today_absent.bytes,
-        "the unpruned IN list must cost more bytes than the pruned equality: {} vs {}",
-        today_in.bytes,
-        today_absent.bytes
-    );
-
-    // ...while on-read bloom DOES prune it, from the same in-file filters.
     let native_in = get(warm, Lookup::InList, "native");
     assert!(
-        native_in.bytes < today_in.bytes,
-        "FLA-198: on-read bloom must prune the IN list that plan-time pruning cannot, and so \
-         read fewer bytes: today {} vs native {}",
+        today_in.segments_opened < native_in.segments_opened && today_in.bytes < native_in.bytes,
+        "FLA-267: plan-time pruning must prune an IN list: opened {} segments for {} bytes, \
+         on-read bloom {} for {}",
+        today_in.segments_opened,
         today_in.bytes,
+        native_in.segments_opened,
         native_in.bytes
     );
 
@@ -685,12 +674,10 @@ fn assert_findings(
     // THE DECIDING COLD FINDING: on a first (cold) query, our plan-time bloom load
     // issues one bounded read per (row group, column) where DataFusion's opener
     // coalesces a file's bitsets into one, so pruning the SAME equality costs
-    // today's arm strictly more bloom requests. The comparison is per equality
-    // only: an `IN` list never reaches our bloom loader at all (finding 2), so its
-    // bloom count is zero by definition, not by being cheaper. Assertions are
-    // strict with a wide margin, so the documented ~2% cold jitter cannot flip
-    // them.
-    for lookup in [Lookup::Present, Lookup::Absent] {
+    // today's arm strictly more bloom requests, for an `IN` list as for an
+    // equality. Assertions are strict with a wide margin, so the documented ~2%
+    // cold jitter cannot flip them.
+    for lookup in Lookup::ALL {
         let ours = get(cold, lookup, "today");
         let theirs = get(cold, lookup, "native");
         assert!(
@@ -703,22 +690,6 @@ fn assert_findings(
             theirs.bloom_requests
         );
     }
-
-    // Finding 2 restated as a measurement: our bloom loader is never invoked for an
-    // `IN` list, so it issues no bloom requests and pays for a full scan instead,
-    // while the opener prunes the same list from the same in-file filters.
-    let today_in_cold = get(cold, Lookup::InList, "today");
-    let native_in_cold = get(cold, Lookup::InList, "native");
-    assert_eq!(
-        today_in_cold.bloom_requests, 0,
-        "FLA-198: plan-time pruning must not load bloom for an IN list, because \
-         collect_equality_predicates never extracts one; got {} bloom requests",
-        today_in_cold.bloom_requests
-    );
-    assert!(
-        native_in_cold.bloom_requests > 0,
-        "the opener must prune the same IN list from the embedded bitsets"
-    );
 
     // On every shape, a cold native query reads fewer total bytes than a cold
     // plan-time one. This is the claim the "replace" recommendation rests on.

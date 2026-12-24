@@ -3,11 +3,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! FLA-113: the live `MutableTableProvider` native-scan path must share the
+//! FLA-113: the live `LiveTable` native-scan path must share the
 //! process-wide index LRU caches with `OlapSchema` and the `SegmentQuery` path.
 //!
-//! These tests exercise the DataFusion-native scan path (`SegmentTable::scan`
-//! → `ParquetSegment::build_filter`) through a `MutableTableProvider` and assert
+//! These tests exercise the DataFusion-native scan path (`FlareTable::scan`
+//! → `ParquetSegment::build_filter`) through a `LiveTable` and assert
 //! that a filtered equality query populates the shared `InvertedIndexCache`.
 //! A test that asserted only result correctness would pass identically with or
 //! without the cache wiring — these assert the cache state, per the index-path
@@ -24,8 +24,8 @@ use crate::common;
 
 use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};
+use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 
 /// 64 MB budget — large enough that nothing is evicted during the test.
@@ -95,21 +95,17 @@ async fn setup_indexed_catalog() -> (
     (Arc::new(RwLock::new(catalog)), schema, tmp)
 }
 
-/// Build a `MutableTableProvider` whose immutable snapshot is rebuilt from the
+/// Build a `LiveTable` whose immutable snapshot is rebuilt from the
 /// catalog (the production path) with the given inverted cache wired in. The
 /// mutable side holds one in-memory row so the union path is also exercised.
 fn build_provider(
     catalog: &Arc<RwLock<Catalog>>,
     schema: &datafusion::arrow::datatypes::SchemaRef,
     inverted_cache: Option<Arc<InvertedIndexCache>>,
-) -> Arc<MutableTableProvider> {
+) -> Arc<LiveTable> {
     // Empty initial immutable table — refresh_from_catalog rebuilds it
     // from the catalog using the wired-in caches, exactly like production.
-    let immutable: Arc<dyn TableProvider> = Arc::new(rust_olap::table_provider::SegmentTable::new(
-        Arc::clone(schema),
-        vec![],
-        Arc::new(ParquetMetadataCache::new(0)),
-    ));
+    let immutable = vec![];
 
     let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(schema), 0, 0));
     mutable_seg
@@ -127,7 +123,7 @@ fn build_provider(
         )
         .expect("append to mutable segment");
 
-    let provider = MutableTableProvider::new(
+    let provider = LiveTable::new(
         Arc::clone(schema),
         immutable,
         Arc::new(RwLock::new(vec![mutable_seg])),
@@ -148,15 +144,18 @@ fn build_provider(
     Arc::new(provider)
 }
 
-/// Run an equality-filtered query through a registered `MutableTableProvider`
+/// Run an equality-filtered query through a registered `LiveTable`
 /// and return the total matching row count.
-async fn run_equality_query(provider: Arc<MutableTableProvider>) -> usize {
+async fn run_equality_query(provider: Arc<LiveTable>) -> usize {
     let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
-    ctx.register_table("cities", provider as Arc<dyn TableProvider>)
-        .expect("register table");
+    ctx.register_table(
+        "cities",
+        Arc::new(rust_olap::table_provider::FlareTable::live(provider)) as Arc<dyn TableProvider>,
+    )
+    .expect("register table");
 
     // Equality predicate on `country` triggers inverted-index pruning on the
-    // native SegmentTable scan path (NOT star-tree, NOT rewritten to
+    // native FlareTable scan path (NOT star-tree, NOT rewritten to
     // SegmentQuery — no optimizer is registered on this SessionContext).
     let df = ctx
         .sql("SELECT city FROM cities WHERE country = 'Japan'")
@@ -169,7 +168,7 @@ async fn run_equality_query(provider: Arc<MutableTableProvider>) -> usize {
         .sum()
 }
 
-/// PRIMARY (required): a filtered query through a `MutableTableProvider` whose
+/// PRIMARY (required): a filtered query through a `LiveTable` whose
 /// immutable segment carries an inverted index populates the SHARED cache.
 #[tokio::test]
 async fn shared_inverted_cache_is_populated_by_native_scan() {
@@ -269,7 +268,11 @@ async fn union_results_identical_with_and_without_cache() {
     let provider_a = build_provider(&catalog_a, &schema_a, Some(cache));
     let ctx_a = SessionContext::new_with_config(rust_olap::default_session_config());
     ctx_a
-        .register_table("cities", provider_a as Arc<dyn TableProvider>)
+        .register_table(
+            "cities",
+            Arc::new(rust_olap::table_provider::FlareTable::live(provider_a))
+                as Arc<dyn TableProvider>,
+        )
         .expect("register a");
     let total_a: i64 = {
         let batches = ctx_a
@@ -292,7 +295,10 @@ async fn union_results_identical_with_and_without_cache() {
     let provider_b = build_provider(&catalog_b, &schema_b, None);
     let ctx_b = SessionContext::new_with_config(rust_olap::default_session_config());
     ctx_b
-        .register_table("cities", provider_b as Arc<dyn TableProvider>)
+        .register_table(
+            "cities",
+            Arc::new(rust_olap::table_provider::FlareTable::live(provider_b)),
+        )
         .expect("register b");
     let total_b: i64 = {
         let batches = ctx_b

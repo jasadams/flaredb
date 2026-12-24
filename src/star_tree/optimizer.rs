@@ -6,6 +6,7 @@ use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, ExprSchema as _, Result, ScalarValue};
 use datafusion::logical_expr::expr::AggregateFunction as AggFuncExpr;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
     Aggregate, AggregateUDF, Cast, Expr, Extension, LogicalPlan, Operator, TableScan,
 };
@@ -196,6 +197,39 @@ impl ExtractedPredicates {
     }
 }
 
+/// What the extracted predicates are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extraction {
+    /// They replace the WHERE clause, as when an index or the star-tree answers
+    /// an aggregate, so they must mean exactly what it means.
+    Exact,
+    /// They only rule out data that cannot match, and the clause is applied to
+    /// what is left, so they may admit more rows than it does but never fewer.
+    Pruning,
+}
+
+/// The predicates of `filters` that indexes can prune with, one conjunct at a
+/// time: a conjunct that cannot be extracted leaves the others standing.
+/// Exclusions prune nothing and are left out.
+pub(crate) fn pruning_request(filters: &[Expr]) -> AggregationRequest {
+    let mut extracted = ExtractedPredicates::default();
+    let mut range_predicates = Vec::new();
+    for conjunct in filters.iter().flat_map(split_conjunction) {
+        let Some(mut predicates) = predicates_for(conjunct, Extraction::Pruning) else {
+            continue;
+        };
+        range_predicates.extend(
+            predicates
+                .range
+                .drain(..)
+                .filter_map(|expr| range_predicate(&expr, Extraction::Pruning)),
+        );
+        extracted.merge(predicates);
+    }
+    extracted.exclusion.clear();
+    build_star_tree_request(Vec::new(), &[], &extracted, range_predicates)
+}
+
 /// Recursively extract predicates from a filter expression, separating
 /// equality predicates (for star-tree traversal) from range predicates
 /// (for post-filtering).
@@ -209,13 +243,17 @@ impl ExtractedPredicates {
 ///
 /// Returns `None` for `OR` or unsupported expression types.
 fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
+    predicates_for(expr, Extraction::Exact)
+}
+
+fn predicates_for(expr: &Expr, extraction: Extraction) -> Option<ExtractedPredicates> {
+    let literal = |expr: &Expr| extract_literal_text(expr, extraction);
     match expr {
         Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
             // Try both orderings: `col = literal` and `literal = col`.
-            if let (Some(col_name), Some(value)) = (
-                extract_column_name(&binary.left),
-                extract_literal_text(&binary.right),
-            ) {
+            if let (Some(col_name), Some(value)) =
+                (extract_column_name(&binary.left), literal(&binary.right))
+            {
                 Some(ExtractedPredicates {
                     equality: vec![ExtractedPredicate {
                         column: col_name,
@@ -223,10 +261,9 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                     }],
                     ..ExtractedPredicates::default()
                 })
-            } else if let (Some(col_name), Some(value)) = (
-                extract_column_name(&binary.right),
-                extract_literal_text(&binary.left),
-            ) {
+            } else if let (Some(col_name), Some(value)) =
+                (extract_column_name(&binary.right), literal(&binary.left))
+            {
                 Some(ExtractedPredicates {
                     equality: vec![ExtractedPredicate {
                         column: col_name,
@@ -240,10 +277,9 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
         }
         Expr::BinaryExpr(binary) if binary.op == Operator::NotEq => {
             // Try both orderings: `col != literal` and `literal != col`.
-            if let (Some(col_name), Some(value)) = (
-                extract_column_name(&binary.left),
-                extract_literal_text(&binary.right),
-            ) {
+            if let (Some(col_name), Some(value)) =
+                (extract_column_name(&binary.left), literal(&binary.right))
+            {
                 Some(ExtractedPredicates {
                     exclusion: vec![ExtractedExclusionPredicate {
                         column: col_name,
@@ -251,10 +287,9 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                     }],
                     ..ExtractedPredicates::default()
                 })
-            } else if let (Some(col_name), Some(value)) = (
-                extract_column_name(&binary.right),
-                extract_literal_text(&binary.left),
-            ) {
+            } else if let (Some(col_name), Some(value)) =
+                (extract_column_name(&binary.right), literal(&binary.left))
+            {
                 Some(ExtractedPredicates {
                     exclusion: vec![ExtractedExclusionPredicate {
                         column: col_name,
@@ -277,7 +312,7 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                 ..ExtractedPredicates::default()
             })
         }
-        Expr::InList(in_list) => extract_in_list(in_list),
+        Expr::InList(in_list) => extract_in_list(in_list, extraction),
         // A bare boolean column (`WHERE flag`, which DataFusion also produces
         // for `flag = true`) is `flag = true`; `NOT flag` (and `flag = false`)
         // is `flag = false`. NULL satisfies neither, matching SQL.
@@ -286,10 +321,12 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
             Expr::Column(col) => Some(boolean_equality(&col.name, false)),
             _ => None,
         },
-        Expr::BinaryExpr(binary) if binary.op == Operator::Or => extract_or_as_in(binary),
+        Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
+            extract_or_as_in(binary, extraction)
+        }
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
-            let mut left = extract_predicates(&binary.left)?;
-            let right = extract_predicates(&binary.right)?;
+            let mut left = predicates_for(&binary.left, extraction)?;
+            let right = predicates_for(&binary.right, extraction)?;
             left.merge(right);
             Some(left)
         }
@@ -298,14 +335,21 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
 }
 
 /// `col [NOT] IN ('v1', 'v2', ...)`: every list item must be a literal.
+///
+/// A NULL item equals nothing, so pruning an `IN` leaves it out. In `NOT IN`
+/// it makes the condition match no row at all, so such a list is never read as
+/// the list without it.
 fn extract_in_list(
     in_list: &datafusion::logical_expr::expr::InList,
+    extraction: Extraction,
 ) -> Option<ExtractedPredicates> {
     let column = extract_column_name(&in_list.expr)?;
+    let drop_nulls = extraction == Extraction::Pruning && !in_list.negated;
     let values = in_list
         .list
         .iter()
-        .map(extract_literal_text)
+        .filter(|item| !(drop_nulls && is_null_literal(item)))
+        .map(|item| extract_literal_text(item, extraction))
         .collect::<Option<Vec<String>>>()?;
     Some(if in_list.negated {
         ExtractedPredicates {
@@ -333,9 +377,30 @@ fn boolean_equality(column: &str, value: bool) -> ExtractedPredicates {
 
 /// `col = a OR col = b OR ...` (how `DataFusion` rewrites a short
 /// `col IN (a, b, ...)`), served as an IN list: one column, equality terms only.
-fn extract_or_as_in(binary: &datafusion::logical_expr::BinaryExpr) -> Option<ExtractedPredicates> {
-    let left = single_column_values(&extract_predicates(&binary.left)?)?;
-    let right = single_column_values(&extract_predicates(&binary.right)?)?;
+fn extract_or_as_in(
+    binary: &datafusion::logical_expr::BinaryExpr,
+    extraction: Extraction,
+) -> Option<ExtractedPredicates> {
+    let side = |expr: &Expr| {
+        // A side that can match nothing adds no value to the list.
+        if extraction == Extraction::Pruning && is_never_true(expr) {
+            return Some(None);
+        }
+        single_column_values(&predicates_for(expr, extraction)?).map(Some)
+    };
+    let (left, right) = match (side(&binary.left)?, side(&binary.right)?) {
+        (Some(left), Some(right)) => (left, right),
+        (Some(only), None) | (None, Some(only)) => {
+            return Some(ExtractedPredicates {
+                in_list: vec![ExtractedInPredicate {
+                    column: only.0,
+                    values: only.1,
+                }],
+                ..ExtractedPredicates::default()
+            });
+        }
+        (None, None) => return None,
+    };
     if left.0 != right.0 {
         return None;
     }
@@ -371,16 +436,40 @@ fn extract_column_name(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Whether `expr` is a NULL literal.
+fn is_null_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(scalar, _) if scalar.is_null())
+}
+
+/// Whether `expr` is true of no row: a NULL, or a comparison with one.
+fn is_never_true(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
+            is_null_literal(&binary.left) || is_null_literal(&binary.right)
+        }
+        _ => is_null_literal(expr),
+    }
+}
+
 /// Extract the text form of an equality / IN / exclusion literal.
 ///
 /// Strings are kept as is; integers, dates and booleans use their canonical
 /// text (decimal integer, days or milliseconds since the epoch, `true` /
 /// `false`), which the star-tree and the scan path both parse against the
-/// column's real type. Anything else (floats, NULL, timestamps) is `None`.
-fn extract_literal_text(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Literal(scalar, _) => scalar_text(scalar),
-        _ => None,
+/// column's real type. Floats are compared only for pruning, in the form the
+/// inverted index keys them by. Anything else (NULL, timestamps) is `None`.
+fn extract_literal_text(expr: &Expr, extraction: Extraction) -> Option<String> {
+    let Expr::Literal(scalar, _) = expr else {
+        return None;
+    };
+    match scalar {
+        ScalarValue::Float32(Some(v)) if extraction == Extraction::Pruning => {
+            Some(crate::inverted_index::float_key(*v))
+        }
+        ScalarValue::Float64(Some(v)) if extraction == Extraction::Pruning => {
+            Some(crate::inverted_index::float_key(*v))
+        }
+        other => scalar_text(other),
     }
 }
 
@@ -404,22 +493,41 @@ fn scalar_text(scalar: &ScalarValue) -> Option<String> {
     }
 }
 
-/// Extract a literal value from an expression and convert it to a string
-/// representation suitable for dictionary comparison.
+/// Which bound of a range a literal is.
+#[derive(Debug, Clone, Copy)]
+enum RangeSide {
+    Lower,
+    Upper,
+}
+
+/// The text of a range bound: as [`scalar_text`], with floats and timestamps
+/// (in epoch milliseconds, the unit statistics are kept in).
 ///
-/// Handles `Utf8`, `Int64`, `Int32`, `Float64`, and all `Timestamp*`
-/// scalar types (converted to epoch-millisecond strings).
-fn extract_literal_as_string(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Literal(scalar, _) => match scalar {
-            ScalarValue::Float64(Some(v)) => Some(crate::inverted_index::float_key(*v)),
-            ScalarValue::TimestampMillisecond(Some(ms), _) => Some(ms.to_string()),
-            ScalarValue::TimestampMicrosecond(Some(us), _) => Some((us / 1000).to_string()),
-            ScalarValue::TimestampSecond(Some(s), _) => Some((s * 1000).to_string()),
-            ScalarValue::TimestampNanosecond(Some(ns), _) => Some((ns / 1_000_000).to_string()),
-            other => scalar_text(other),
-        },
-        _ => None,
+/// A timestamp between two milliseconds has no exact form. For pruning it is
+/// rounded away from the range, down for a lower bound and up for an upper one,
+/// so no row inside the range is ruled out; otherwise it is `None`.
+fn range_bound_text(expr: &Expr, side: RangeSide, extraction: Extraction) -> Option<String> {
+    let Expr::Literal(scalar, _) = expr else {
+        return None;
+    };
+    let millis = |value: i64, per_milli: i64| {
+        let floor = value.div_euclid(per_milli);
+        if value.rem_euclid(per_milli) == 0 {
+            return Some(floor.to_string());
+        }
+        match (extraction, side) {
+            (Extraction::Exact, _) => None,
+            (Extraction::Pruning, RangeSide::Lower) => Some(floor.to_string()),
+            (Extraction::Pruning, RangeSide::Upper) => Some((floor + 1).to_string()),
+        }
+    };
+    match scalar {
+        ScalarValue::Float64(Some(v)) => Some(crate::inverted_index::float_key(*v)),
+        ScalarValue::TimestampSecond(Some(s), _) => s.checked_mul(1000).map(|ms| ms.to_string()),
+        ScalarValue::TimestampMillisecond(Some(ms), _) => Some(ms.to_string()),
+        ScalarValue::TimestampMicrosecond(Some(us), _) => millis(*us, 1_000),
+        ScalarValue::TimestampNanosecond(Some(ns), _) => millis(*ns, 1_000_000),
+        other => scalar_text(other),
     }
 }
 
@@ -428,89 +536,48 @@ fn extract_literal_as_string(expr: &Expr) -> Option<String> {
 /// Supports `col op literal` and `literal op col` forms for `>`, `>=`,
 /// `<`, and `<=` operators. The reversed form (`literal op col`) is
 /// normalised to the `col op literal` equivalent.
-pub(crate) fn extract_range_predicate(expr: &Expr) -> Option<RangePredicate> {
+fn extract_range_predicate(expr: &Expr) -> Option<RangePredicate> {
+    range_predicate(expr, Extraction::Exact)
+}
+
+fn range_predicate(expr: &Expr, extraction: Extraction) -> Option<RangePredicate> {
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };
 
-    // Try col op literal (normal form).
-    if let (Some(col_name), Some(value)) = (
-        extract_column_name(&binary.left),
-        extract_literal_as_string(&binary.right),
-    ) {
-        return Some(match binary.op {
-            Operator::Gt => RangePredicate {
-                column: col_name,
-                lower: Some(value),
-                lower_inclusive: false,
-                upper: None,
-                upper_inclusive: false,
-            },
-            Operator::GtEq => RangePredicate {
-                column: col_name,
-                lower: Some(value),
-                lower_inclusive: true,
-                upper: None,
-                upper_inclusive: false,
-            },
-            Operator::Lt => RangePredicate {
-                column: col_name,
-                lower: None,
-                lower_inclusive: false,
-                upper: Some(value),
-                upper_inclusive: false,
-            },
-            Operator::LtEq => RangePredicate {
-                column: col_name,
-                lower: None,
-                lower_inclusive: false,
-                upper: Some(value),
-                upper_inclusive: true,
-            },
-            _ => return None,
-        });
-    }
-
-    // Try literal op col (reversed form).
-    if let (Some(value), Some(col_name)) = (
-        extract_literal_as_string(&binary.left),
-        extract_column_name(&binary.right),
-    ) {
+    let bound = |literal: &Expr, side| range_bound_text(literal, side, extraction);
+    // The side of the range the literal bounds, with the column on the left.
+    let (column, literal, op) = if let Some(column) = extract_column_name(&binary.left) {
+        (column, &binary.right, binary.op)
+    } else {
         // Flip the operator: `val < col` becomes `col > val`, etc.
-        return Some(match binary.op {
-            Operator::Lt => RangePredicate {
-                column: col_name,
-                lower: Some(value),
-                lower_inclusive: false,
-                upper: None,
-                upper_inclusive: false,
-            },
-            Operator::LtEq => RangePredicate {
-                column: col_name,
-                lower: Some(value),
-                lower_inclusive: true,
-                upper: None,
-                upper_inclusive: false,
-            },
-            Operator::Gt => RangePredicate {
-                column: col_name,
-                lower: None,
-                lower_inclusive: false,
-                upper: Some(value),
-                upper_inclusive: false,
-            },
-            Operator::GtEq => RangePredicate {
-                column: col_name,
-                lower: None,
-                lower_inclusive: false,
-                upper: Some(value),
-                upper_inclusive: true,
-            },
-            _ => return None,
-        });
-    }
-
-    None
+        let op = binary.op.swap()?;
+        (extract_column_name(&binary.right)?, &binary.left, op)
+    };
+    let (side, inclusive) = match op {
+        Operator::Gt => (RangeSide::Lower, false),
+        Operator::GtEq => (RangeSide::Lower, true),
+        Operator::Lt => (RangeSide::Upper, false),
+        Operator::LtEq => (RangeSide::Upper, true),
+        _ => return None,
+    };
+    let value = Some(bound(literal, side)?);
+    Some(match side {
+        RangeSide::Lower => RangePredicate {
+            column,
+            lower: value,
+            lower_inclusive: inclusive,
+            upper: None,
+            upper_inclusive: false,
+        },
+        RangeSide::Upper => RangePredicate {
+            column,
+            lower: None,
+            lower_inclusive: false,
+            upper: value,
+            upper_inclusive: inclusive,
+        },
+    })
 }
 
 /// Merge a new [`RangePredicate`] into an existing list, combining bounds
@@ -778,8 +845,9 @@ fn table_capture(table_scan: &TableScan) -> Option<Arc<crate::table_snapshot::Ta
         .ok()
         .and_then(|provider| {
             provider
-                .downcast_ref::<crate::schema_provider::CapturedProvider>()
-                .map(|captured| Arc::clone(captured.snapshot()))
+                .downcast_ref::<crate::table_provider::FlareTable>()
+                .and_then(crate::table_provider::FlareTable::snapshot)
+                .map(Arc::clone)
         })
 }
 
@@ -901,7 +969,27 @@ fn all_exclusion_predicates_covered(
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
 }
 
-/// The pushed-down request for a star-tree-eligible aggregate.
+fn in_predicates(extracted: &ExtractedPredicates) -> Vec<InPredicate> {
+    extracted
+        .in_list
+        .iter()
+        .map(|p| InPredicate {
+            column: p.column.clone(),
+            values: p.values.clone().into(),
+        })
+        .collect()
+}
+
+/// The columns asked for particular values (`=` or `IN`).
+fn value_columns(extracted: &ExtractedPredicates) -> impl Iterator<Item = &str> {
+    extracted
+        .equality
+        .iter()
+        .map(|p| p.column.as_str())
+        .chain(extracted.in_list.iter().map(|p| p.column.as_str()))
+}
+
+/// The pushed-down request for `extracted` predicates and aggregates.
 fn build_star_tree_request(
     group_by: Vec<String>,
     agg_funcs: &[ExtractedAgg],
@@ -926,14 +1014,7 @@ fn build_star_tree_request(
             })
             .collect(),
         range_predicates,
-        in_predicates: extracted
-            .in_list
-            .iter()
-            .map(|p| InPredicate {
-                column: p.column.clone(),
-                values: p.values.clone(),
-            })
-            .collect(),
+        in_predicates: in_predicates(extracted),
         exclusion_predicates: extracted
             .exclusion
             .iter()
@@ -1173,10 +1254,6 @@ impl StarTreeOptimizer {
                 capture,
             } => (config, transforms, table_ref, capture),
             ResolvedRewrite::NonStarTree { is_upsert, capture } => {
-                // The non-star-tree rewrites have no IN support.
-                if !extracted.in_list.is_empty() {
-                    return Ok(None);
-                }
                 let request = NonStarTreeRewrite {
                     table_name,
                     is_upsert,
@@ -1323,6 +1400,7 @@ impl StarTreeOptimizer {
             && matches!(agg_funcs[0].function, AggregationFunction::Count)
             && group_by.is_empty()
             && extracted.equality.is_empty()
+            && extracted.in_list.is_empty()
             && extracted.range.is_empty()
             && extracted.exclusion.is_empty();
 
@@ -1425,13 +1503,13 @@ impl StarTreeOptimizer {
         schema: &datafusion::common::DFSchemaRef,
         capture: Arc<crate::table_snapshot::TableSnapshot>,
     ) -> Option<LogicalPlan> {
-        // Must be COUNT(*) with no GROUP BY, with equality predicates,
+        // Must be COUNT(*) with no GROUP BY, with `=` or `IN` predicates,
         // no range/exclusion.
         let is_filtered_count = agg_funcs.len() == 1
             && agg_funcs[0].column == "*"
             && matches!(agg_funcs[0].function, AggregationFunction::Count)
             && group_by.is_empty()
-            && !extracted.equality.is_empty()
+            && (!extracted.equality.is_empty() || !extracted.in_list.is_empty())
             && extracted.range.is_empty()
             && extracted.exclusion.is_empty();
 
@@ -1444,16 +1522,15 @@ impl StarTreeOptimizer {
         let table_meta = catalog.get_table(table_name)?;
         let inverted_cols = table_meta.inverted_index_columns()?;
 
-        for pred in &extracted.equality {
-            if !inverted_cols.iter().any(|c| c == &pred.column) {
-                return None;
-            }
+        if !value_columns(extracted).all(|column| inverted_cols.iter().any(|c| c == column)) {
+            return None;
         }
         drop(catalog);
 
         tracing::debug!(
             table = table_name,
             predicates = extracted.equality.len(),
+            in_lists = extracted.in_list.len(),
             "filtered COUNT(*) rewritten to inverted index path"
         );
 
@@ -1473,7 +1550,7 @@ impl StarTreeOptimizer {
                 .collect(),
             range_predicates: vec![],
             exclusion_predicates: vec![],
-            in_predicates: vec![],
+            in_predicates: in_predicates(extracted),
         };
 
         let node = SegmentQueryNode::new(
@@ -1514,11 +1591,8 @@ impl StarTreeOptimizer {
         }
 
         // Must have at least one range predicate, and nothing this rewrite
-        // would drop: it builds its request from range and equality only.
-        if extracted.range.is_empty()
-            || !extracted.exclusion.is_empty()
-            || !extracted.in_list.is_empty()
-        {
+        // would drop: it builds its request from range, equality and IN.
+        if extracted.range.is_empty() || !extracted.exclusion.is_empty() {
             return None;
         }
 
@@ -1534,14 +1608,10 @@ impl StarTreeOptimizer {
             }
         }
 
-        // If there are equality predicates, check that they have inverted indexes.
-        if !extracted.equality.is_empty() {
-            let inverted_cols = table_meta.inverted_index_columns().unwrap_or(&[]);
-            for pred in &extracted.equality {
-                if !inverted_cols.iter().any(|c| c == &pred.column) {
-                    return None;
-                }
-            }
+        // Columns asked for values need inverted indexes.
+        let inverted_cols = table_meta.inverted_index_columns().unwrap_or(&[]);
+        if !value_columns(extracted).all(|column| inverted_cols.iter().any(|c| c == column)) {
+            return None;
         }
         drop(catalog);
 
@@ -1575,7 +1645,7 @@ impl StarTreeOptimizer {
                 .collect(),
             range_predicates,
             exclusion_predicates: vec![],
-            in_predicates: vec![],
+            in_predicates: in_predicates(extracted),
         };
 
         let node = SegmentQueryNode::new(
@@ -2349,18 +2419,9 @@ mod tests {
 
         // Build a SessionContext with our optimizer and SegmentQueryPlanner.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
-        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
-            256 * 1024 * 1024,
-        ));
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        let segment_query_planner = crate::query_exec::SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.clone(),
-            index_cache,
-            None,
-            None,
-            None,
-        );
+        let segment_query_planner =
+            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog));
 
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
@@ -2369,7 +2430,7 @@ mod tests {
         let parts = crate::session::SessionParts::new(optimizer, query_planner, sink);
         let ctx = crate::session::build_session(parts).expect("build FlareDB session");
 
-        // Register the table using our SegmentTable provider.
+        // Register the table using our FlareTable provider.
         let cat = catalog.read().expect("read catalog");
         let table_meta = cat.get_table("cities").expect("table should exist");
         let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = table_meta
@@ -2386,7 +2447,7 @@ mod tests {
             .collect();
         drop(cat);
 
-        let table = crate::table_provider::SegmentTable::new(
+        let table = crate::table_provider::FlareTable::new(
             schema,
             segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
@@ -2848,18 +2909,8 @@ mod tests {
 
         // Build SessionContext with optimizer and planner.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
-        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
-            256 * 1024 * 1024,
-        ));
         let (_sink_dir, sink) = crate::test_utils::file_catalog_sink_blocking();
-        let planner = crate::query_exec::SegmentQueryPlanner::new(
-            Arc::clone(&catalog),
-            data_dir.clone(),
-            index_cache,
-            None,
-            None,
-            None,
-        );
+        let planner = crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
@@ -2885,7 +2936,7 @@ mod tests {
             })
             .collect();
         drop(cat);
-        let table = crate::table_provider::SegmentTable::new(
+        let table = crate::table_provider::FlareTable::new(
             schema,
             segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),

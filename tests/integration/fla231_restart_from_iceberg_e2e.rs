@@ -1008,13 +1008,13 @@ async fn a_seal_raises_the_high_water_so_a_delete_then_rebuild_uses_the_next_gen
         .unwrap()
         .expect("the seal records its indexes");
     let star = seeded.indexes.star_tree.as_ref().expect("star-tree state");
-    assert_eq!(star.generation, 1);
+    let sealed_generation = star.generation;
     assert_eq!(
         seeded.indexes.high_water.get(SidecarKind::StarTree),
-        1,
-        "the seal's set() consumed generation 1"
+        sealed_generation,
+        "the seal's set() consumed its generation"
     );
-    let generation_one = directory.join(&star.files[0]);
+    let sealed_file = directory.join(&star.files[0]);
 
     // Delete the star-tree record through the writer path.
     let restarted = restart(&data_dir).await;
@@ -1029,7 +1029,7 @@ async fn a_seal_raises_the_high_water_so_a_delete_then_rebuild_uses_the_next_gen
     // Restart: the sweep removes the unrecorded file, the mark survives.
     let restarted = restart(&data_dir).await;
     assert!(
-        !generation_one.exists(),
+        !sealed_file.exists(),
         "the startup sweep removed the cleared generation"
     );
     {
@@ -1038,18 +1038,21 @@ async fn a_seal_raises_the_high_water_so_a_delete_then_rebuild_uses_the_next_gen
         assert!(cleared.indexes.star_tree.is_none());
         assert_eq!(
             cleared.indexes.high_water.get(SidecarKind::StarTree),
-            1,
+            sealed_generation,
             "the consumed generation survives the delete and restart"
         );
     }
 
-    // The startup index plan rebuilds it as generation 2.
+    // The startup index plan rebuilds it under a later generation.
     let harness = serve(&restarted, &data_dir, sealed.tmp, 1).await;
     let rebuilt = IndexRecord::read(&directory)
         .unwrap()
         .expect("the rebuild records its indexes");
     let rebuilt = rebuilt.indexes.star_tree.as_ref().expect("star-tree state");
-    assert_eq!(rebuilt.generation, 2, "generation 1 is never reused");
+    assert!(
+        rebuilt.generation > sealed_generation,
+        "a consumed generation is never reused"
+    );
     assert!(directory.join(&rebuilt.files[0]).exists());
     harness
         .assert_uses_index("SELECT country, SUM(amount) FROM sales GROUP BY country")
@@ -1134,7 +1137,7 @@ async fn a_pre_generation_index_record_is_rebuilt_instead_of_read() {
         .unwrap()
         .expect("the rebuild records its indexes");
     let rebuilt = rebuilt.indexes.star_tree.as_ref().expect("star-tree state");
-    assert_eq!(rebuilt.generation, 1);
+    assert!(rebuilt.generation > 0, "the rebuild records a generation");
     for file in &rebuilt.files {
         assert!(directory.join(file).exists(), "rebuilt file {file} exists");
     }

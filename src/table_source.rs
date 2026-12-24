@@ -21,8 +21,8 @@ use rust_olap::catalog::Catalog;
 use rust_olap::health::{HealthRegistry, TableHealth};
 use rust_olap::iceberg_sink::{IcebergSink, OffsetWatermark};
 use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::ingestion::reservation::{IngestMemoryReservation, IngestReservationError};
 use rust_olap::ingestion::task::{IngestionRuntime, IngestionTask, TopicMetadata};
 use rust_olap::ingestion::transform::TransformConfig;
@@ -39,7 +39,7 @@ pub struct TableSource {
     pub transforms: Option<Vec<TransformConfig>>,
     pub catalog: Arc<RwLock<Catalog>>,
     pub data_dir: PathBuf,
-    pub provider: Arc<MutableTableProvider>,
+    pub provider: Arc<LiveTable>,
     pub upsert_manager: Option<Arc<Mutex<PartitionUpsertManager>>>,
     pub health_registry: HealthRegistry,
     pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,

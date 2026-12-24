@@ -806,16 +806,9 @@ async fn bitmap_registry_invalidation_across_segments() {
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
+    let olap_schema = olap_schema.with_star_tree_cache(index_cache);
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        data_dir.to_path_buf(),
-        index_cache,
-        Some(inverted_cache),
-        Some(bloom_cache),
-        None,
-    )
-    .with_bitmap_registry(bitmap_registry.clone());
+    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
@@ -1025,16 +1018,9 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
+    let olap_schema = olap_schema.with_star_tree_cache(index_cache);
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog),
-        data_dir.to_path_buf(),
-        index_cache,
-        Some(inverted_cache),
-        Some(bloom_cache),
-        None,
-    )
-    .with_bitmap_registry(bitmap_registry.clone());
+    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],

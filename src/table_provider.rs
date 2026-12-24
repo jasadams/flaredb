@@ -9,47 +9,83 @@ use datafusion::common::Statistics;
 use datafusion::common::ToDFSchema;
 use datafusion::common::stats::Precision;
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::scalar::ScalarValue;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
 use roaring::RoaringBitmap;
 
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
 
+use crate::ingestion::live_table::LiveTable;
 use crate::parquet_metadata_cache::{CachedParquetFileReaderFactory, ParquetMetadataCache};
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::Segment;
+use crate::table_snapshot::TableSnapshot;
 
-/// A `DataFusion` [`TableProvider`] backed by one or more Parquet segment files.
+/// The one [`TableProvider`] of a `FlareDB` table: its sealed Parquet segments
+/// and, for a table being ingested into, the rows still in memory.
 ///
-/// Each segment is an immutable Parquet file produced by the segment writer.
-/// `SegmentTable` presents all segments as a single logical table, with
-/// `DataFusion` handling projection pushdown, filter pushdown, and parallel
-/// scanning across segments.
-///
-/// Index-based pruning (bloom filters, inverted indexes) is delegated to
-/// each segment's own [`Segment`] trait methods, keeping the table provider
-/// free from standalone pruning logic.
-pub struct SegmentTable {
+/// A statement reads one [`TableSnapshot`]. The provider a session resolves for
+/// a statement is bound to it, so both scans of a self-join and an
+/// index-answered aggregate see the same rows. A provider registered for a live
+/// table takes the published snapshot at each scan.
+pub struct FlareTable {
     schema: SchemaRef,
-    segments: Vec<Arc<ParquetSegment>>,
+    rows: TableRows,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
     index_pushdown: bool,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
-    /// Live validity source for a provider that outlives writer batches (the
-    /// streaming `MutableTableProvider`'s immutable snapshot). Only
-    /// [`Self::publication_snapshot`] resolves a [`TableValidity`] generation
-    /// from it and binds every segment to that generation; that snapshot is the
-    /// only table safe to scan. `None` keeps the validity the segments were
-    /// built with (the admitted/frozen view).
-    validity_source: Option<(crate::bitmap_registry::BitmapRegistry, String)>,
+}
+
+/// Where a provider's rows come from.
+enum TableRows {
+    /// Fixed for the provider's lifetime.
+    Captured {
+        sealed: Vec<Arc<ParquetSegment>>,
+        /// The capture the segments came from, with its in-memory rows. `None`
+        /// for a provider over segments alone.
+        snapshot: Option<Arc<TableSnapshot>>,
+    },
+    /// Whatever the table has published when it is scanned.
+    Live(Arc<LiveTable>),
+}
+
+/// Resolve, per segment, the object store its plan-time reads should use.
+///
+/// This is the same resolution the execution scan performs
+/// (`RuntimeEnv::object_store` for the segment's store URL), deliberately: two
+/// different store sources meant a test could account for execution reads and
+/// silently miss plan-time ones (FLA-198). Storage access still owns the reads;
+/// this only decides which handle serves them.
+///
+/// Returns one entry per segment, `None` where the segment has no remote
+/// location. A remote segment whose store is not registered on the session is an
+/// error: the execution scan resolves the same URL through this same registry
+/// and would fail anyway.
+fn resolve_plan_stores(
+    segments: &[Arc<ParquetSegment>],
+    state: &dyn Session,
+) -> datafusion::common::Result<Vec<Option<Arc<dyn object_store::ObjectStore>>>> {
+    segments
+        .iter()
+        .map(|segment| {
+            let Some(url) = segment.parquet_path() else {
+                return Ok(None);
+            };
+            if !url.starts_with("s3://") {
+                return Ok(None);
+            }
+            let store_url = object_store_url_for_url(&url)?;
+            Ok(Some(state.runtime_env().object_store(store_url)?))
+        })
+        .collect()
 }
 
 /// Query options shared by each homogeneous storage group.
@@ -62,84 +98,88 @@ struct GroupScanOptions<'a> {
     bloom_policy: crate::scan_bloom_policy::ScanBloomPolicy,
 }
 
-impl fmt::Debug for SegmentTable {
+impl fmt::Debug for FlareTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SegmentTable")
-            .field("schema", &self.schema)
-            .field("segment_count", &self.segments.len())
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("FlareTable");
+        debug.field("schema", &self.schema);
+        match &self.rows {
+            TableRows::Captured { sealed, .. } => debug.field("segment_count", &sealed.len()),
+            TableRows::Live(live) => debug.field("live", live),
+        };
+        debug.finish_non_exhaustive()
     }
 }
 
-impl SegmentTable {
-    /// Create a new `SegmentTable` from the table schema, a list of
-    /// `ParquetSegment`s, and a shared Parquet metadata cache.
+impl FlareTable {
+    /// A provider over sealed segments alone.
     pub const fn new(
         schema: SchemaRef,
         segments: Vec<Arc<ParquetSegment>>,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
+        Self::with_rows(
+            schema,
+            TableRows::Captured {
+                sealed: segments,
+                snapshot: None,
+            },
+            parquet_metadata_cache,
+        )
+    }
+
+    /// A provider bound to one capture of a table.
+    #[must_use]
+    pub fn over(
+        snapshot: Arc<TableSnapshot>,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    ) -> Self {
+        Self::with_rows(
+            Arc::clone(snapshot.schema()),
+            TableRows::Captured {
+                sealed: snapshot.sealed_segments(),
+                snapshot: Some(snapshot),
+            },
+            parquet_metadata_cache,
+        )
+    }
+
+    /// The provider registered for a table being ingested into.
+    #[must_use]
+    pub fn live(table: Arc<LiveTable>) -> Self {
+        let cache = Arc::clone(table.parquet_metadata_cache());
+        Self::with_rows(Arc::clone(table.schema()), TableRows::Live(table), cache)
+    }
+
+    const fn with_rows(
+        schema: SchemaRef,
+        rows: TableRows,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    ) -> Self {
         Self {
             schema,
-            segments,
+            rows,
             parquet_metadata_cache,
             index_pushdown: true,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
-            validity_source: None,
         }
     }
 
-    /// Tag this table with its live validity source, e.g. the streaming provider
-    /// whose immutable segments outlive batches. Only `publication_snapshot`
-    /// binds a generation; scanning this table directly is refused so a stale
-    /// source can never read as all-valid.
+    /// The capture this provider is bound to, if it has one.
     #[must_use]
-    pub fn with_validity_source(
-        mut self,
-        registry: crate::bitmap_registry::BitmapRegistry,
-        table_name: String,
-    ) -> Self {
-        self.validity_source = Some((registry, table_name));
-        self
-    }
-
-    /// The table's validity generation right now, when this provider has a live
-    /// source. `None` means the segments' bound validity is authoritative.
-    fn current_validity(&self) -> anyhow::Result<Option<crate::bitmap_registry::TableValidity>> {
-        match &self.validity_source {
-            Some((registry, table_name)) => {
-                crate::bitmap_registry::current_table_validity(Some(registry), table_name)
-            }
-            None => Ok(None),
+    pub const fn snapshot(&self) -> Option<&Arc<TableSnapshot>> {
+        match &self.rows {
+            TableRows::Captured { snapshot, .. } => snapshot.as_ref(),
+            TableRows::Live(_) => None,
         }
     }
 
-    /// Whether each segment currently has a validity bitmap: from the live
-    /// generation when this provider has a source, otherwise from the validity
-    /// bound to the segments at construction.
-    ///
-    /// # Errors
-    /// The registry lock is poisoned.
-    pub fn validity_flags(&self) -> anyhow::Result<Vec<bool>> {
-        let flags = self.current_validity()?.map_or_else(
-            || {
-                self.segments
-                    .iter()
-                    .map(|segment| segment.valid_doc_ids_snapshot().is_some())
-                    .collect()
-            },
-            |validity| {
-                self.segments
-                    .iter()
-                    .map(|segment| {
-                        segment
-                            .catalog_segment_id()
-                            .is_some_and(|id| validity.segment(id).is_some())
-                    })
-                    .collect()
-            },
-        );
-        Ok(flags)
+    /// The live table this provider reads at each scan, if it is one.
+    #[must_use]
+    pub const fn live_table(&self) -> Option<&Arc<LiveTable>> {
+        match &self.rows {
+            TableRows::Live(live) => Some(live),
+            TableRows::Captured { .. } => None,
+        }
     }
 
     pub(crate) const fn with_index_pushdown(mut self, enabled: bool) -> Self {
@@ -155,55 +195,19 @@ impl SegmentTable {
         self
     }
 
-    /// Capture the validity generation of every segment under the caller's table
-    /// fence. The bitmaps are shared `Arc`s; nothing is copied. The result is
-    /// frozen: it keeps no live validity source.
-    pub fn publication_snapshot(&self) -> anyhow::Result<Self> {
-        let validity = self.current_validity()?;
-        let segments = self
-            .segments
-            .iter()
-            .map(|segment| {
-                let mut snapshot = segment.publication_snapshot();
-                if let Some(validity) = &validity {
-                    snapshot = snapshot.with_validity(
-                        segment
-                            .catalog_segment_id()
-                            .and_then(|id| validity.segment(id)),
-                    );
-                }
-                Arc::new(snapshot)
-            })
-            .collect::<Vec<_>>();
-        Ok(Self {
-            schema: Arc::clone(&self.schema),
-            segments,
-            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
-            index_pushdown: self.index_pushdown,
-            scan_policy: self.scan_policy,
-            validity_source: None,
-        })
-    }
-
-    /// The immutable segments backing this table. Exposed so callers (and tests)
-    /// can inspect per-segment state such as upsert validity bitmaps without
-    /// going through the scan path.
+    /// The sealed segments of a captured provider; a live one has none of its
+    /// own.
     #[must_use]
     pub fn segments(&self) -> &[Arc<ParquetSegment>] {
-        &self.segments
-    }
-
-    /// The validity generation this table's live source currently holds.
-    pub(crate) fn validity_generation(
-        &self,
-    ) -> anyhow::Result<Option<crate::bitmap_registry::TableValidity>> {
-        self.current_validity()
+        match &self.rows {
+            TableRows::Captured { sealed, .. } => sealed,
+            TableRows::Live(_) => &[],
+        }
     }
 }
 
-#[allow(clippy::too_many_lines)]
 #[async_trait]
-impl TableProvider for SegmentTable {
+impl TableProvider for FlareTable {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -216,11 +220,19 @@ impl TableProvider for SegmentTable {
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        // Parquet's row-group and page-level statistics allow inexact pruning
-        // of data that does not match filter predicates. We report `Inexact`
-        // so DataFusion still applies a final filter operator above the scan,
-        // but passes the predicates down to enable row-group/page skipping.
-        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+        // Pruning skips whole segments and partitions, and only sealed files
+        // filter rows, so DataFusion keeps the exact filter above the scan. A
+        // volatile predicate is evaluated only there.
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if filter.is_volatile() {
+                    TableProviderFilterPushDown::Unsupported
+                } else {
+                    TableProviderFilterPushDown::Inexact
+                }
+            })
+            .collect())
     }
 
     async fn scan(
@@ -230,28 +242,113 @@ impl TableProvider for SegmentTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        if self.validity_source.is_some() {
-            return Err(datafusion::common::DataFusionError::Internal(
-                "a SegmentTable with a live validity source must be captured with \
-                 publication_snapshot before it is scanned"
-                    .to_owned(),
-            ));
+        match &self.rows {
+            TableRows::Captured { sealed, snapshot } => {
+                self.scan_rows(sealed, snapshot.as_ref(), state, projection, filters, limit)
+                    .await
+            }
+            TableRows::Live(live) => {
+                let snapshot = live.snapshot().map_err(|error| {
+                    datafusion::common::DataFusionError::Execution(error.to_string())
+                })?;
+                let sealed = snapshot.sealed_segments();
+                self.scan_rows(&sealed, Some(&snapshot), state, projection, filters, limit)
+                    .await
+            }
         }
+    }
+}
+
+impl FlareTable {
+    async fn scan_rows(
+        &self,
+        sealed: &[Arc<ParquetSegment>],
+        snapshot: Option<&Arc<TableSnapshot>>,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        // A limit applies after the filter kept above the scan, so a filtered
+        // source must not stop early.
+        let limit = limit.filter(|_| filters.is_empty());
+        let filters: Vec<Expr> = filters
+            .iter()
+            .filter(|filter| !filter.is_volatile())
+            .cloned()
+            .collect();
+        let cold = self
+            .scan_sealed(sealed, state, projection, &filters, limit)
+            .await?;
+        let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.mutable().is_empty()) else {
+            return Ok(cold);
+        };
+        let Some(hot) = self
+            .scan_memory(snapshot, projection, &filters, limit)
+            .await?
+        else {
+            return Ok(cold);
+        };
+        if cold.downcast_ref::<EmptyExec>().is_some() {
+            return Ok(hot);
+        }
+        datafusion::physical_plan::union::UnionExec::try_new(vec![cold, hot])
+    }
+
+    /// The scan of the rows in memory that can match `filters`, or `None` when
+    /// there are none.
+    async fn scan_memory(
+        &self,
+        snapshot: &Arc<TableSnapshot>,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Option<Arc<dyn ExecutionPlan>>> {
+        let captured = Arc::clone(snapshot);
+        let columns = projection.cloned();
+        let request = crate::star_tree::optimizer::pruning_request(filters);
+        let batches = tokio::task::spawn_blocking(move || {
+            captured.materialize_matching(columns.as_deref(), &request)
+        })
+        .await
+        .map_err(|error| {
+            datafusion::common::DataFusionError::Execution(format!(
+                "reading rows in memory failed: {error}"
+            ))
+        })?
+        .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
+        let Some(first) = batches.first() else {
+            return Ok(None);
+        };
+        let schema = first.schema();
+        let source = MemorySourceConfig::try_new(&[batches], schema, None)?.with_limit(limit);
+        Ok(Some(DataSourceExec::from_data_source(source)))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn scan_sealed(
+        &self,
+        segments: &[Arc<ParquetSegment>],
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let t_scan_total = std::time::Instant::now();
-        for segment in &self.segments {
+        for segment in segments {
             segment.record_native_scan();
         }
 
         tracing::debug!(
             target: "query_profile",
-            segments = self.segments.len(),
+            segments = segments.len(),
             filters = filters.len(),
             ?limit,
-            "SegmentTable::scan",
+            "FlareTable::scan",
         );
 
         // If there are no segments, return an empty plan with the projected schema.
-        if self.segments.is_empty() {
+        if segments.is_empty() {
             let projected_schema = match projection {
                 Some(indices) => Arc::new(self.schema.project(indices)?),
                 None => Arc::clone(&self.schema),
@@ -259,27 +356,9 @@ impl TableProvider for SegmentTable {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
 
-        // Extract equality predicates (column = 'literal') from the filters
-        // for index-based segment pruning via scan_index_bitmap().
-        let equality_predicates = extract_equality_predicates(filters);
-
-        // Build a minimal AggregationRequest from the equality predicates so
-        // we can route all index checks through scan_index_bitmap(). Stats,
-        // bloom, and inverted index pruning all happen inside it.
-        let filter_request = crate::segment_query::AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![],
-            predicates: equality_predicates
-                .iter()
-                .map(|(c, v)| crate::segment_query::EqualityPredicate {
-                    column: c.clone(),
-                    value: v.clone(),
-                })
-                .collect(),
-            range_predicates: collect_range_predicates(filters),
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        };
+        // What the indexes can prune with: `=`, `IN` and ranges, taken from
+        // each conjunct that has a form they understand.
+        let filter_request = crate::star_tree::optimizer::pruning_request(filters);
 
         // FLA-198: both bloom strategies are session-scoped so a measurement can
         // compare them. Defaults are exactly today's values (on-read off,
@@ -298,9 +377,8 @@ impl TableProvider for SegmentTable {
         // reads themselves stay in the storage layer. A segment whose store is
         // not registered fails here rather than falling back, because the scan
         // config built below resolves the same URL from the same registry.
-        let plan_stores = self.resolve_plan_stores(state)?;
-        let acquisitions: Vec<_> = self
-            .segments
+        let plan_stores = resolve_plan_stores(segments, state)?;
+        let acquisitions: Vec<_> = segments
             .iter()
             .zip(plan_stores)
             .map(|(segment, plan_store)| {
@@ -332,9 +410,9 @@ impl TableProvider for SegmentTable {
         // Each surviving segment carries an optional bitmap of matching row
         // positions from the inverted index.
         let t_prune = std::time::Instant::now();
-        let total_segments = self.segments.len();
+        let total_segments = segments.len();
         // (url_or_path, size_bytes, bitmap)
-        let mut surviving = Vec::with_capacity(self.segments.len());
+        let mut surviving = Vec::with_capacity(segments.len());
         let mut total_rows = Some(0usize);
         for (segment, validity, match_bitmap, url) in snapshots {
             let size = segment.parquet_size_bytes().ok_or_else(|| {
@@ -457,7 +535,8 @@ impl TableProvider for SegmentTable {
             plan_us,
             store_groups = groups.len(),
             total_us = t_scan_total.elapsed().as_micros(),
-            predicates = equality_predicates.len(),
+            predicates = filter_request.predicates.len(),
+            in_lists = filter_request.in_predicates.len(),
             "TableProvider::scan pruning",
         );
 
@@ -470,9 +549,7 @@ impl TableProvider for SegmentTable {
         };
         Ok(plan)
     }
-}
 
-impl SegmentTable {
     /// Build the footer-cache reader factory for one homogeneous file group.
     fn metadata_reader_factory(
         &self,
@@ -506,43 +583,11 @@ impl SegmentTable {
             .config()
             .get_extension::<crate::column_cache::DecodedColumnCache>()
             .or_else(|| {
-                self.segments
+                self.segments()
                     .iter()
                     .find_map(|segment| segment.column_cache())
             })
             .filter(|cache| cache.budget_bytes() > 0)
-    }
-
-    /// Resolve, per segment, the object store its plan-time reads should use.
-    ///
-    /// This is the same resolution the execution scan performs a few lines below
-    /// (`RuntimeEnv::object_store` for the segment's store URL), deliberately: two
-    /// different store sources meant a test could account for execution reads and
-    /// silently miss plan-time ones (FLA-198). Storage access still owns the
-    /// reads; this only decides which handle serves them.
-    ///
-    /// Returns one entry per segment, `None` where the segment has no remote
-    /// location. A remote segment whose store is not registered on the session is
-    /// an error, not a silent fallback: the execution scan a few lines later
-    /// resolves the same URL through this same registry and would fail anyway, so
-    /// surfacing it here keeps one failure mode and one message.
-    fn resolve_plan_stores(
-        &self,
-        state: &dyn Session,
-    ) -> datafusion::common::Result<Vec<Option<Arc<dyn object_store::ObjectStore>>>> {
-        self.segments
-            .iter()
-            .map(|segment| {
-                let Some(url) = segment.parquet_path() else {
-                    return Ok(None);
-                };
-                if !url.starts_with("s3://") {
-                    return Ok(None);
-                }
-                let store_url = object_store_url_for_url(&url)?;
-                Ok(Some(state.runtime_env().object_store(store_url)?))
-            })
-            .collect()
     }
 
     async fn load_scan_footer(
@@ -764,88 +809,6 @@ fn checked_bitmap_access_plan(
             "invalid row selection metadata for {location}"
         ))
     })
-}
-
-fn collect_range_predicates(filters: &[Expr]) -> Vec<crate::segment_query::RangePredicate> {
-    fn visit(expr: &Expr, out: &mut Vec<crate::segment_query::RangePredicate>) {
-        if let Expr::BinaryExpr(binary) = expr
-            && binary.op == Operator::And
-        {
-            visit(&binary.left, out);
-            visit(&binary.right, out);
-        } else if let Some(predicate) = crate::star_tree::optimizer::extract_range_predicate(expr) {
-            out.push(predicate);
-        }
-    }
-    let mut predicates = Vec::new();
-    for filter in filters {
-        visit(filter, &mut predicates);
-    }
-    predicates
-}
-
-/// Extract equality predicates (`column = 'literal'`) from `DataFusion` filter
-/// expressions. Only simple `col = scalar_string` patterns are recognized.
-///
-/// Returns a list of `(column_name, literal_value)` pairs.
-fn extract_equality_predicates(filters: &[Expr]) -> Vec<(String, String)> {
-    let mut predicates = Vec::new();
-    for filter in filters {
-        collect_equality_predicates(filter, &mut predicates);
-    }
-    predicates
-}
-
-/// Recursively walk an expression tree collecting `column = literal` pairs.
-///
-/// Handles AND conjunctions (both explicit `BinaryExpr { op: And }` and
-/// `DataFusion`'s `Expr::and()` flattening), so that compound predicates like
-/// `country = 'US' AND city = 'NYC'` produce two entries.
-fn collect_equality_predicates(expr: &Expr, out: &mut Vec<(String, String)>) {
-    match expr {
-        Expr::BinaryExpr(binary) if binary.op == Operator::And => {
-            collect_equality_predicates(&binary.left, out);
-            collect_equality_predicates(&binary.right, out);
-        }
-        Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
-            // column = literal
-            if let (Expr::Column(col), Expr::Literal(scalar, _)) =
-                (binary.left.as_ref(), binary.right.as_ref())
-                && let Some(s) = scalar_to_string(scalar)
-            {
-                out.push((col.name().to_owned(), s));
-            }
-            // literal = column (commutative)
-            if let (Expr::Literal(scalar, _), Expr::Column(col)) =
-                (binary.left.as_ref(), binary.right.as_ref())
-                && let Some(s) = scalar_to_string(scalar)
-            {
-                out.push((col.name().to_owned(), s));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Convert a `ScalarValue` to its string representation for inverted index
-/// lookup. Returns `None` for null values or unsupported types.
-fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
-    match scalar {
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::Utf8View(Some(s))
-        | ScalarValue::LargeUtf8(Some(s)) => Some(s.clone()),
-        ScalarValue::Int8(Some(v)) => Some(v.to_string()),
-        ScalarValue::Int16(Some(v)) => Some(v.to_string()),
-        ScalarValue::Int32(Some(v)) => Some(v.to_string()),
-        ScalarValue::Int64(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt8(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt16(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt32(Some(v)) => Some(v.to_string()),
-        ScalarValue::UInt64(Some(v)) => Some(v.to_string()),
-        ScalarValue::Float32(Some(v)) => Some(crate::inverted_index::float_key(*v)),
-        ScalarValue::Float64(Some(v)) => Some(crate::inverted_index::float_key(*v)),
-        _ => None,
-    }
 }
 
 /// Build a [`ParquetAccessPlan`] from a bitmap of global row positions
@@ -1119,21 +1082,21 @@ async fn acquire_scan_snapshot(
     })
     .await
     .map_err(|error| anyhow::anyhow!("native snapshot acquisition task failed: {error}"))??;
-    let Some((indexes, validity, bitmap, location)) = captured else {
+    let Some((mut indexes, validity, bitmap, location)) = captured else {
         return Ok(None);
     };
     if !index_pushdown
         || !location.starts_with("s3://")
         || (request.predicates.is_empty()
-            && request.range_predicates.is_empty()
-            && request.exclusion_predicates.is_empty())
+            && request.in_predicates.is_empty()
+            && request.range_predicates.is_empty())
     {
         return Ok(Some((indexes, validity, bitmap, location)));
     }
     // Footer pruning can await IO before the sidecar row positions are captured.
     indexes.ensure_column_stats().await?;
     if plan_time_bloom {
-        indexes.ensure_bloom(&request.predicates).await?;
+        indexes.ensure_bloom(&request).await?;
     }
     tokio::task::spawn_blocking(move || {
         let bitmap = indexes.scan_index_bitmap(&request);
@@ -1210,7 +1173,7 @@ mod tests {
         let seg1_dir = data_dir.join("tables").join("test_table").join(&meta1.id);
         let seg2_dir = data_dir.join("tables").join("test_table").join(&meta2.id);
 
-        // Create ParquetSegments and wrap in a SegmentTable.
+        // Create ParquetSegments and wrap in a FlareTable.
         let seg1 = Arc::new(crate::test_utils::sealed_parquet_segment(
             seg1_dir,
             Arc::clone(&schema1),
@@ -1221,7 +1184,7 @@ mod tests {
             Arc::clone(&schema1),
             &meta2,
         ));
-        let segment_table = SegmentTable::new(schema1, vec![seg1, seg2], no_cache());
+        let segment_table = FlareTable::new(schema1, vec![seg1, seg2], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("test_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1289,7 +1252,7 @@ mod tests {
             meta.parquet_location.clone(),
             meta.size_bytes,
         ));
-        let segment_table = SegmentTable::new(Arc::clone(&schema), vec![seg], no_cache());
+        let segment_table = FlareTable::new(Arc::clone(&schema), vec![seg], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("t", Arc::new(segment_table))
             .expect("register_table");
@@ -1368,7 +1331,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let segment_table = SegmentTable::new(schema, vec![seg], no_cache());
+        let segment_table = FlareTable::new(schema, vec![seg], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("proj_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1426,7 +1389,7 @@ mod tests {
             Arc::clone(&schema),
             &meta,
         ));
-        let segment_table = SegmentTable::new(schema, vec![seg], no_cache());
+        let segment_table = FlareTable::new(schema, vec![seg], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("filter_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1446,29 +1409,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_refuses_a_live_validity_source_without_publication_snapshot() {
-        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new(
-                "id",
-                datafusion::arrow::datatypes::DataType::Int64,
-                false,
-            ),
-        ]));
-        let registry = crate::bitmap_registry::new_bitmap_registry();
-        let table = SegmentTable::new(schema, vec![], no_cache())
-            .with_validity_source(registry, "events".to_owned());
-        let ctx = SessionContext::new_with_config(crate::default_session_config());
-        let error = table
-            .scan(&ctx.state(), None, &[], None)
-            .await
-            .expect_err("a live-source table must not scan without a capture");
-        assert!(
-            error.to_string().contains("publication_snapshot"),
-            "the refusal must name the required capture: {error}"
-        );
-    }
-
-    #[tokio::test]
     async fn scan_empty_segments_returns_empty() {
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
             datafusion::arrow::datatypes::Field::new(
@@ -1478,7 +1418,7 @@ mod tests {
             ),
         ]));
 
-        let segment_table = SegmentTable::new(schema, vec![], no_cache());
+        let segment_table = FlareTable::new(schema, vec![], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("empty_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1548,7 +1488,7 @@ mod tests {
             Arc::clone(&schema),
             &meta2,
         ));
-        let segment_table = SegmentTable::new(schema, vec![seg1, seg2], no_cache());
+        let segment_table = FlareTable::new(schema, vec![seg1, seg2], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("multi_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -1916,7 +1856,7 @@ mod tests {
         );
 
         let segment_table =
-            SegmentTable::new(Arc::clone(&schema), vec![local_seg, s3_seg], no_cache());
+            FlareTable::new(Arc::clone(&schema), vec![local_seg, s3_seg], no_cache());
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.runtime_env().register_object_store(
             &url::Url::parse("s3://test-bucket/").unwrap(),
@@ -1988,7 +1928,7 @@ mod tests {
         );
     }
 
-    /// FLA-112 Gap #2: a `SegmentTable` over an S3-backed segment must serve
+    /// FLA-112 Gap #2: a `FlareTable` over an S3-backed segment must serve
     /// the Parquet footer from the shared metadata cache on the second query
     /// instead of re-reading it from object storage. The immutable reader
     /// factory keys by the object URL and increments `miss_count` only on the
@@ -2053,8 +1993,7 @@ mod tests {
 
         // Shared cache with a non-zero budget so footer metadata is retained.
         let cache = Arc::new(ParquetMetadataCache::new(1024));
-        let segment_table =
-            SegmentTable::new(Arc::clone(&schema), vec![s3_seg], Arc::clone(&cache));
+        let segment_table = FlareTable::new(Arc::clone(&schema), vec![s3_seg], Arc::clone(&cache));
 
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.runtime_env().register_object_store(
@@ -2208,7 +2147,7 @@ mod tests {
         // ONE shared cache across both per-bucket groups.
         let cache = Arc::new(ParquetMetadataCache::new(1024));
         let segment_table =
-            SegmentTable::new(Arc::clone(&schema), vec![seg_a, seg_b], Arc::clone(&cache));
+            FlareTable::new(Arc::clone(&schema), vec![seg_a, seg_b], Arc::clone(&cache));
         ctx.register_table("orders", Arc::new(segment_table))
             .expect("register_table should succeed");
 

@@ -11,16 +11,19 @@
 //! segment by publishing a list without it; readers of older snapshots keep the
 //! old segment's `Arc` (and its rows) alive until they drop it.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use anyhow::Context as _;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::MemoryReservation;
 use roaring::RoaringBitmap;
 
 use crate::bitmap_registry::TableValidity;
 use crate::catalog::SegmentMetadata;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
+use crate::segment_query::{AggregationRequest, Segment as _};
 
 /// One mutable segment as a snapshot saw it.
 ///
@@ -83,12 +86,53 @@ impl std::fmt::Debug for MutableSegmentView {
     }
 }
 
+/// The memory pool consumer kept segment handles are counted under.
+pub const SEGMENT_HANDLE_CONSUMER: &str = "segment-handles";
+
+/// The table and settings a segment handle was built for. A handle is kept
+/// from one capture to the next only while these are unchanged.
+#[derive(PartialEq)]
+struct ReaderConfig {
+    table_uuid: String,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    star_tree: Option<crate::star_tree::config::StarTreeConfig>,
+    inverted_columns: Option<Arc<[String]>>,
+    bloom_columns: Arc<[String]>,
+    range_columns: Option<Arc<[String]>>,
+}
+
+/// The sealed segment handles of one capture, kept so the next capture of the
+/// same table reuses what they have loaded. It holds no rows and no validity.
+#[derive(Clone)]
+pub struct SealedHandles {
+    reader: Arc<ReaderConfig>,
+    metadata: Arc<[SegmentMetadata]>,
+    handles: Arc<[Arc<ParquetSegment>]>,
+}
+
+impl SealedHandles {
+    /// The table the handles were built for.
+    pub(crate) fn table_uuid(&self) -> &str {
+        &self.reader.table_uuid
+    }
+}
+
+impl std::fmt::Debug for SealedHandles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedHandles")
+            .field("segments", &self.handles.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// An immutable view of one table at one publication point.
 ///
 /// Cheap to clone: every list is shared through an `Arc` and the validity
 /// bitmaps are the copy-on-write `Arc`s from [`crate::bitmap_registry`].
 #[derive(Clone)]
 pub struct TableSnapshot {
+    /// Set when `sealed` holds handles built from a catalog capture.
+    reader: Option<Arc<ReaderConfig>>,
     table_uuid: Option<String>,
     schema: datafusion::arrow::datatypes::SchemaRef,
     sealed_metadata: Arc<[SegmentMetadata]>,
@@ -121,6 +165,7 @@ impl TableSnapshot {
         validity: Option<Arc<TableValidity>>,
     ) -> Self {
         Self {
+            reader: None,
             table_uuid,
             schema,
             sealed_metadata,
@@ -181,28 +226,35 @@ impl TableSnapshot {
         self.validity.as_ref().map(Arc::clone)
     }
 
-    /// The sealed segments bound to this snapshot's validity generation.
-    pub fn sealed_table(
-        &self,
-        schema: datafusion::arrow::datatypes::SchemaRef,
-        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
-    ) -> crate::table_provider::SegmentTable {
-        let segments = self
-            .sealed
+    /// The sealed segment handles, for the next capture of this table.
+    #[must_use]
+    pub fn sealed_handles(&self) -> Option<SealedHandles> {
+        self.reader.as_ref().map(|reader| SealedHandles {
+            reader: Arc::clone(reader),
+            metadata: Arc::clone(&self.sealed_metadata),
+            handles: Arc::clone(&self.sealed),
+        })
+    }
+
+    /// The sealed segments bound to this snapshot's validity generation. A
+    /// segment with no bitmap is the shared handle itself.
+    #[must_use]
+    pub fn sealed_segments(&self) -> Vec<Arc<ParquetSegment>> {
+        self.sealed
             .iter()
             .map(|segment| {
-                let mut bound = segment.publication_snapshot();
-                if let Some(validity) = &self.validity {
-                    bound = bound.with_validity(
-                        segment
-                            .catalog_segment_id()
-                            .and_then(|id| validity.segment(id)),
-                    );
-                }
-                Arc::new(bound)
+                self.validity
+                    .as_ref()
+                    .zip(segment.catalog_segment_id())
+                    .and_then(|(validity, id)| validity.segment(id))
+                    .map_or_else(
+                        || Arc::clone(segment),
+                        |bitmap| {
+                            Arc::new(segment.publication_snapshot().with_validity(Some(bitmap)))
+                        },
+                    )
             })
-            .collect();
-        crate::table_provider::SegmentTable::new(schema, segments, cache)
+            .collect()
     }
 
     /// Every mutable view's rows in the table schema, projected.
@@ -216,6 +268,26 @@ impl TableSnapshot {
         let mut batches = Vec::new();
         for view in self.mutable.iter() {
             batches.extend(view.materialize(projection)?);
+        }
+        Ok(batches)
+    }
+
+    /// [`Self::materialize_mutable`] for the partitions that can hold rows
+    /// `request` matches. A partition whose statistics or dictionaries rule it
+    /// out is not read; both cover every row it holds, so more than the view.
+    ///
+    /// # Errors
+    /// As [`Self::materialize_mutable`].
+    pub(crate) fn materialize_matching(
+        &self,
+        projection: Option<&[usize]>,
+        request: &AggregationRequest,
+    ) -> anyhow::Result<Vec<RecordBatch>> {
+        let mut batches = Vec::new();
+        for view in self.mutable.iter() {
+            if !view.segment.can_prune(request) {
+                batches.extend(view.materialize(projection)?);
+            }
         }
         Ok(batches)
     }
@@ -267,6 +339,9 @@ pub struct SnapshotCatalog<'a> {
     pub bloom_cache: Option<&'a Arc<crate::index_cache::BloomFilterCache>>,
     pub range_cache: Option<&'a Arc<crate::index_cache::RangeIndexCache>>,
     pub metadata_cache: &'a Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    pub column_cache: Option<&'a Arc<crate::column_cache::DecodedColumnCache>>,
+    /// The consumer the segment handles count what they hold against.
+    pub handle_account: Option<&'a Arc<MemoryReservation>>,
     pub object_store: Option<&'a Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
@@ -311,14 +386,11 @@ pub(crate) fn ensure_upsert_validity(
 /// index directory or parses a footer happens while the guard is held.
 pub struct CatalogCapture {
     table_name: String,
-    table_uuid: Option<String>,
+    reader: Arc<ReaderConfig>,
     /// Whether the table's settings make it an upsert table.
     upsert: bool,
-    schema: datafusion::arrow::datatypes::SchemaRef,
     sealed_metadata: Vec<SegmentMetadata>,
     data_dir: std::path::PathBuf,
-    inverted_columns: Option<Arc<[String]>>,
-    bloom_columns: Arc<[String]>,
     index_catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
     validity: Option<Arc<TableValidity>>,
     star_tree_cache: Arc<crate::index_cache::StarTreeIndexCache>,
@@ -326,13 +398,15 @@ pub struct CatalogCapture {
     bloom_cache: Option<Arc<crate::index_cache::BloomFilterCache>>,
     range_cache: Option<Arc<crate::index_cache::RangeIndexCache>>,
     metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    column_cache: Option<Arc<crate::column_cache::DecodedColumnCache>>,
+    handle_account: Option<Arc<MemoryReservation>>,
     object_store: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
 impl std::fmt::Debug for CatalogCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CatalogCapture")
-            .field("table_uuid", &self.table_uuid)
+            .field("table_uuid", &self.reader.table_uuid)
             .field("sealed_segments", &self.sealed_metadata.len())
             .field("validity_segments", &self.validity.is_some())
             .finish_non_exhaustive()
@@ -346,83 +420,103 @@ impl CatalogCapture {
         ensure_upsert_validity(self.upsert, &self.sealed_metadata, self.validity.as_deref())
     }
 
-    /// A snapshot for a reader that only needs membership and validity.
-    ///
-    /// Its sealed segment list is empty; it must not be used to scan sealed
-    /// data. The provider builds the scan-capable snapshot with
-    /// [`Self::into_snapshot`] after releasing the catalog guard.
-    #[must_use]
-    pub fn into_metadata_snapshot(self) -> TableSnapshot {
-        TableSnapshot::new(
-            self.table_uuid,
-            self.schema,
-            Arc::from(self.sealed_metadata),
-            Arc::from(Vec::new()),
-            Arc::from(Vec::new()),
-            self.validity,
-        )
-    }
-
-    /// Build the sealed generation and its [`ParquetSegment`] handles.
+    /// Build the sealed generation and its [`ParquetSegment`] handles, keeping
+    /// every handle of `previous` whose segment and table settings are
+    /// unchanged, with whatever it has loaded.
     ///
     /// Call this after the catalog guard is released: constructing a segment
-    /// opens its index directory, reads the generation and parses its footer.
+    /// checks its index files on disk.
     #[must_use]
-    pub fn into_snapshot(self) -> TableSnapshot {
-        let schema = Arc::clone(&self.schema);
-        let sealed: Vec<Arc<ParquetSegment>> = self
-            .sealed_metadata
-            .iter()
-            .map(|segment| {
-                let seg_dir = self
-                    .data_dir
-                    .join("tables")
-                    .join(&self.table_name)
-                    .join(&segment.id);
-                let ps = ParquetSegment::with_index_cache_and_location(
-                    seg_dir,
-                    Arc::clone(&schema),
-                    None,
-                    None,
-                    segment.row_count,
-                    Arc::clone(&self.star_tree_cache),
-                    self.inverted_cache.as_ref().map(Arc::clone),
-                    self.bloom_cache.as_ref().map(Arc::clone),
-                    self.range_cache.as_ref().map(Arc::clone),
-                    segment.parquet_location.clone(),
-                    segment.size_bytes,
-                );
-                let ps = if segment.parquet_location.starts_with("s3://") {
-                    if let Some(object_store) = &self.object_store {
-                        ps.with_object_store_config(Arc::clone(object_store))
-                    } else {
-                        ps
-                    }
-                } else {
-                    ps
-                };
-                let ps = ps.with_metadata_cache(Arc::clone(&self.metadata_cache));
-                let ps = ps.with_index_columns(
-                    self.inverted_columns.clone(),
-                    Some(Arc::clone(&self.bloom_columns)),
-                );
-                let ps = ps.with_index_catalog(
-                    Arc::clone(&self.index_catalog),
-                    &self.table_name,
-                    segment.indexes.clone(),
-                    None,
-                );
-                Arc::new(ps)
-            })
-            .collect();
-        TableSnapshot::new(
-            self.table_uuid,
-            self.schema,
-            Arc::from(self.sealed_metadata),
-            Arc::from(sealed),
+    pub fn into_snapshot(self, previous: Option<&SealedHandles>) -> TableSnapshot {
+        let previous = previous.filter(|previous| previous.reader == self.reader);
+        let (metadata, handles) = match previous {
+            Some(previous) if *previous.metadata == *self.sealed_metadata => (
+                Arc::clone(&previous.metadata),
+                Arc::clone(&previous.handles),
+            ),
+            _ => {
+                let kept: HashMap<&str, (&SegmentMetadata, &Arc<ParquetSegment>)> = previous
+                    .map(|previous| {
+                        previous
+                            .metadata
+                            .iter()
+                            .zip(previous.handles.iter())
+                            .map(|(metadata, handle)| (metadata.id.as_str(), (metadata, handle)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let handles: Vec<Arc<ParquetSegment>> = self
+                    .sealed_metadata
+                    .iter()
+                    .map(|segment| match kept.get(segment.id.as_str()) {
+                        Some((metadata, handle)) if *metadata == segment => Arc::clone(handle),
+                        _ => Arc::new(self.open_segment(segment)),
+                    })
+                    .collect();
+                (Arc::from(self.sealed_metadata), Arc::from(handles))
+            }
+        };
+        let mut snapshot = TableSnapshot::new(
+            Some(self.reader.table_uuid.clone()),
+            Arc::clone(&self.reader.schema),
+            metadata,
+            handles,
             Arc::from(Vec::new()),
             self.validity,
+        );
+        snapshot.reader = Some(self.reader);
+        snapshot
+    }
+
+    fn open_segment(&self, segment: &SegmentMetadata) -> ParquetSegment {
+        let reader = &self.reader;
+        let seg_dir = self
+            .data_dir
+            .join("tables")
+            .join(&self.table_name)
+            .join(&segment.id);
+        let mut handle = ParquetSegment::with_index_cache_and_location(
+            seg_dir,
+            Arc::clone(&reader.schema),
+            reader.star_tree.clone(),
+            None,
+            segment.row_count,
+            Arc::clone(&self.star_tree_cache),
+            self.inverted_cache.as_ref().map(Arc::clone),
+            self.bloom_cache.as_ref().map(Arc::clone),
+            self.range_cache.as_ref().map(Arc::clone),
+            segment.parquet_location.clone(),
+            segment.size_bytes,
         )
+        .with_metadata_cache(Arc::clone(&self.metadata_cache));
+        if let Some(column_cache) = &self.column_cache {
+            handle = handle.with_column_cache(Arc::clone(column_cache));
+        }
+        if segment.parquet_location.starts_with("s3://")
+            && let Some(object_store) = &self.object_store
+        {
+            handle = handle.with_object_store_config(Arc::clone(object_store));
+        }
+        let star_tree_hash = reader
+            .star_tree
+            .as_ref()
+            .map(crate::star_tree::config::StarTreeConfig::config_hash);
+        let handle = handle
+            .with_index_columns(
+                reader.inverted_columns.clone(),
+                Some(Arc::clone(&reader.bloom_columns)),
+            )
+            .with_index_catalog(
+                Arc::clone(&self.index_catalog),
+                &self.table_name,
+                segment.indexes.clone(),
+                star_tree_hash.as_deref(),
+            );
+        match &self.handle_account {
+            // After the index record is attached, which the count includes.
+            Some(account) => handle.with_memory_account(account),
+            None => handle,
+        }
     }
 }
 
@@ -450,13 +544,17 @@ impl TableSnapshot {
         let sealed_metadata = table.segments().to_vec();
         let capture = CatalogCapture {
             table_name: input.table_name.to_owned(),
-            table_uuid: Some(table.table_uuid().to_owned()),
+            reader: Arc::new(ReaderConfig {
+                table_uuid: table.table_uuid().to_owned(),
+                schema: Arc::clone(table.schema()),
+                star_tree: table.star_tree_config().cloned(),
+                inverted_columns: table.inverted_index_columns().map(Arc::<[String]>::from),
+                bloom_columns: Arc::from(table.bloom_filter_column_names()),
+                range_columns: table.range_index_columns().map(Arc::<[String]>::from),
+            }),
             upsert: table.upsert_config().is_some(),
-            schema: Arc::clone(table.schema()),
             sealed_metadata,
             data_dir: catalog.data_dir().to_path_buf(),
-            inverted_columns: table.inverted_index_columns().map(Arc::<[String]>::from),
-            bloom_columns: Arc::from(table.bloom_filter_column_names()),
             index_catalog: Arc::new(crate::index_catalog::ManifestIndexCatalog::from_table(
                 input.table_name,
                 table,
@@ -467,6 +565,8 @@ impl TableSnapshot {
             bloom_cache: input.bloom_cache.map(Arc::clone),
             range_cache: input.range_cache.map(Arc::clone),
             metadata_cache: Arc::clone(input.metadata_cache),
+            column_cache: input.column_cache.map(Arc::clone),
+            handle_account: input.handle_account.map(Arc::clone),
             object_store: input.object_store.map(Arc::clone),
         };
         drop(catalog);
@@ -490,14 +590,11 @@ pub(crate) fn next_mutable_snapshot(
     mutable: Arc<[MutableSegmentView]>,
     validity: Option<Arc<TableValidity>>,
 ) -> TableSnapshot {
-    TableSnapshot::new(
-        current.table_uuid.clone(),
-        Arc::clone(&current.schema),
-        Arc::clone(&current.sealed_metadata),
-        Arc::clone(&current.sealed),
+    TableSnapshot {
         mutable,
         validity,
-    )
+        ..current.clone()
+    }
 }
 
 #[cfg(test)]
@@ -512,6 +609,132 @@ mod tests {
 
     fn batch(ids: &[i64]) -> RecordBatch {
         RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from(ids.to_vec()))]).unwrap()
+    }
+
+    fn sealed_metadata(id: &str) -> SegmentMetadata {
+        SegmentMetadata {
+            id: id.to_owned(),
+            row_count: 3,
+            size_bytes: 100,
+            parquet_location: format!("/data/tables/events/{id}/data.parquet"),
+            indexes: crate::index_state::SegmentIndexes::default(),
+        }
+    }
+
+    fn capture_events(
+        catalog: &Arc<RwLock<crate::catalog::Catalog>>,
+        previous: Option<&SealedHandles>,
+    ) -> TableSnapshot {
+        let star_tree_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
+        let metadata_cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        TableSnapshot::capture_catalog(&SnapshotCatalog {
+            catalog,
+            bitmaps: None,
+            table_name: "events",
+            star_tree_cache: &star_tree_cache,
+            inverted_cache: None,
+            bloom_cache: None,
+            range_cache: None,
+            metadata_cache: &metadata_cache,
+            column_cache: None,
+            handle_account: None,
+            object_store: None,
+        })
+        .unwrap()
+        .into_snapshot(previous)
+    }
+
+    #[test]
+    fn a_capture_keeps_the_handles_of_unchanged_segments() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = crate::catalog::Catalog::new(directory.path());
+        catalog.create_table("events", schema()).unwrap();
+        catalog
+            .add_segment("events", sealed_metadata("first"))
+            .unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let first = capture_events(&catalog, None);
+        let kept = first.sealed_handles().unwrap();
+
+        let unchanged = capture_events(&catalog, Some(&kept));
+        assert!(
+            Arc::ptr_eq(&unchanged.sealed, &first.sealed),
+            "an idle table reuses the whole list"
+        );
+
+        catalog
+            .write()
+            .unwrap()
+            .add_segment("events", sealed_metadata("second"))
+            .unwrap();
+        let grown = capture_events(&catalog, Some(&kept));
+        assert_eq!(grown.sealed.len(), 2);
+        assert!(Arc::ptr_eq(&grown.sealed[0], &first.sealed[0]));
+        assert_eq!(
+            first.sealed_metadata().len(),
+            1,
+            "an earlier capture does not see a later publication"
+        );
+    }
+
+    #[test]
+    fn a_dropped_and_recreated_table_gets_new_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = crate::catalog::Catalog::new(directory.path());
+        catalog.create_table("events", schema()).unwrap();
+        catalog
+            .add_segment("events", sealed_metadata("first"))
+            .unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let first = capture_events(&catalog, None);
+        {
+            let mut catalog = catalog.write().unwrap();
+            catalog.drop_table("events").unwrap();
+            catalog.create_table("events", schema()).unwrap();
+            catalog
+                .add_segment("events", sealed_metadata("first"))
+                .unwrap();
+        }
+        let recreated = capture_events(&catalog, first.sealed_handles().as_ref());
+        assert!(!Arc::ptr_eq(&recreated.sealed[0], &first.sealed[0]));
+    }
+
+    #[test]
+    fn handles_are_counted_until_the_last_one_using_them_is_dropped() {
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let account = Arc::new(MemoryConsumer::new(SEGMENT_HANDLE_CONSUMER).register(&pool));
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = crate::catalog::Catalog::new(directory.path());
+        catalog.create_table("events", schema()).unwrap();
+        for id in ["first", "second"] {
+            catalog.add_segment("events", sealed_metadata(id)).unwrap();
+        }
+        let catalog = Arc::new(RwLock::new(catalog));
+        let star_tree_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(0));
+        let metadata_cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let snapshot = TableSnapshot::capture_catalog(&SnapshotCatalog {
+            catalog: &catalog,
+            bitmaps: None,
+            table_name: "events",
+            star_tree_cache: &star_tree_cache,
+            inverted_cache: None,
+            bloom_cache: None,
+            range_cache: None,
+            metadata_cache: &metadata_cache,
+            column_cache: None,
+            handle_account: Some(&account),
+            object_store: None,
+        })
+        .unwrap()
+        .into_snapshot(None);
+        let held = pool.reserved();
+        assert!(held > 0, "two handles are counted");
+        let reader = snapshot.sealed_segments();
+        drop(snapshot);
+        assert_eq!(pool.reserved(), held, "a reader still uses them");
+        drop(reader);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]

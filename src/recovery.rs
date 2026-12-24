@@ -12,9 +12,8 @@ pub use rust_olap::indexer::{
     TableIndexInfo, collect_inverted_index_jobs, collect_range_index_jobs, collect_star_tree_jobs,
 };
 use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
-use rust_olap::table_provider::SegmentTable;
 use rust_olap::upsert::manager::PartitionUpsertManager;
 
 use crate::repl::{ActiveIngestion, ReplState};
@@ -448,7 +447,7 @@ fn unregister_started_table(ctx: &SessionContext, repl_state: &ReplState, table_
     if let Err(error) = ctx.deregister_table(format!("public.{table_name}")) {
         tracing::warn!(table = %table_name, "failed to deregister table after failed start: {error:#}");
     }
-    if let Err(error) = rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+    if let Err(error) = rust_olap::ingestion::live_table::deregister_live_table(
         &repl_state.table_provider_registry,
         table_name,
     ) {
@@ -561,14 +560,16 @@ pub fn start_ingestion_pipeline(
         }
         ctx.register_table(
             table_ref,
-            Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
+            Arc::new(rust_olap::table_provider::FlareTable::live(Arc::clone(
+                &mutable_provider,
+            ))),
         )
-        .context("failed to register MutableTableProvider with DataFusion")?;
+        .context("failed to register the live table with DataFusion")?;
 
         // Register the live provider so background tasks (index builds) can
         // refresh its immutable snapshot when the segment set changes outside
         // the flush path.
-        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        rust_olap::ingestion::live_table::register_live_table(
             &repl_state.table_provider_registry,
             table_name,
             Arc::clone(&mutable_provider),
@@ -706,26 +707,17 @@ fn live_provider(
     table_name: &str,
     schema: &SchemaRef,
     mutable_segments: &Arc<RwLock<Vec<Arc<MutableSegment>>>>,
-) -> Result<Arc<MutableTableProvider>> {
-    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
-        Arc::clone(schema),
-        Vec::new(),
-        Arc::clone(&repl_state.parquet_metadata_cache),
-    ));
-    let provider = Arc::new(
-        MutableTableProvider::new(
+) -> Result<Arc<LiveTable>> {
+    let provider = LiveTable::new(
             Arc::clone(schema),
-            immutable_table,
+            Vec::new(),
             Arc::clone(mutable_segments),
             Arc::clone(&repl_state.parquet_metadata_cache),
         )?
         .with_object_store_config(repl_state.object_store_config.clone())
-        // Share the process-wide index LRU caches so the live native-scan path's
-        // immutable segments use the same caches as OlapSchema / SegmentQuery
-        // (FLA-113). All four caches are shared Arcs threaded from ReplState; the
-        // star-tree one is zero-budget (constructed once in main.rs) because the
-        // native-scan path does not consult star-tree indexes (mirrors
-        // OlapSchema::table).
+        // The process-wide index LRU caches, as OlapSchema's tables use: a live
+        // table's segment handles serve both its scans and its index-answered
+        // queries (FLA-113).
         .with_index_caches(
             Arc::clone(&repl_state.star_tree_cache),
             Some(Arc::clone(&repl_state.inverted_cache)),
@@ -735,8 +727,16 @@ fn live_provider(
         // Share the SAME validity-bitmap registry the startup step filled and
         // that OlapSchema uses, so the immutable snapshot carries each committed
         // upsert segment's valid_doc_ids and excludes invalidated rows (FLA-127).
-        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry)),
-    );
+        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
+    let provider = match &repl_state.decoded_column_cache {
+        Some(cache) => provider.with_column_cache(Arc::clone(cache)),
+        None => provider,
+    };
+    let provider = match &repl_state.ingestion_memory_pool {
+        Some(pool) => provider.with_memory_pool(pool),
+        None => provider,
+    };
+    let provider = Arc::new(provider);
     provider
         .refresh_from_catalog(catalog, table_name)
         .context("failed to build immutable snapshot for live provider")?;

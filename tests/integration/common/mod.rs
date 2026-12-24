@@ -112,7 +112,7 @@ pub fn render_plan(plan: &dyn ExecutionPlan) -> String {
 ///
 /// A `DataSourceExec`'s `file_groups={N groups: [...]}` becomes
 /// `file_groups={N groups: [<files>]}`. Both the *order* of the groups and
-/// which files land in which group come from `SegmentTable::scan`'s
+/// which files land in which group come from `FlareTable::scan`'s
 /// `buffer_unordered` segment acquisition (`src/table_provider.rs`) plus
 /// `repartition_file_scans`, so the same session can render a different
 /// grouping on two runs.
@@ -141,7 +141,7 @@ fn normalise_plan_text(text: &str) -> String {
 /// it are decided outside any physical rule:
 ///
 /// - the *order* of the groups and which files land in which group, from
-///   `SegmentTable::scan`'s `buffer_unordered` segment acquisition; and
+///   `FlareTable::scan`'s `buffer_unordered` segment acquisition; and
 /// - *which* file gets split into byte ranges, because
 ///   `FileGroupPartitioner::repartition_evenly_by_size`
 ///   (`datafusion-datasource-55.1.0/src/file_groups.rs:204-267`) walks the
@@ -308,8 +308,7 @@ pub fn explain_output_text(batches: &[datafusion::arrow::record_batch::RecordBat
 pub struct OptimizationTestHarness {
     pub ctx: SessionContext,
     pub catalog: Arc<RwLock<Catalog>>,
-    pub mutable_provider:
-        Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
+    pub mutable_provider: Option<Arc<rust_olap::ingestion::live_table::LiveTable>>,
     /// Handle to the registered live mutable segment (when the harness was
     /// built with one), so tests can assert fan-out snapshot cache behavior.
     pub mutable_segment: Option<Arc<MutableSegment>>,
@@ -776,15 +775,15 @@ impl HarnessBuilder {
             Arc::clone(&bitmaps),
         );
 
-        // Mirror production (recovery.rs): register a MutableTableProvider
+        // Mirror production (recovery.rs): register a LiveTable
         // override for the table so optimizer-BYPASSED queries
         // (COUNT(DISTINCT), AVG, SELECT *) also see mutable rows. The
         // SegmentQueryPlanner wiring inside create_test_session only covers
         // the rewritten SegmentQuery path.
         let mut mutable_provider = None;
         if let Some(list) = mutable_table_list {
-            use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
-            use rust_olap::table_provider::SegmentTable;
+            use rust_olap::ingestion::live_table::LiveTable;
+            use rust_olap::table_provider::FlareTable;
 
             let full_schema = {
                 let cat = catalog.read().unwrap();
@@ -796,13 +795,12 @@ impl HarnessBuilder {
             };
             let pq_cache =
                 Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
-            let empty_immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(
-                SegmentTable::new(Arc::clone(&full_schema), Vec::new(), Arc::clone(&pq_cache)),
-            );
+            let empty_immutable = Vec::new();
             let provider = Arc::new(
-                MutableTableProvider::new(full_schema, empty_immutable, list, pq_cache)
+                LiveTable::new(full_schema, empty_immutable, list, pq_cache)
                     .unwrap()
-                    .with_bitmap_registry(Arc::clone(&bitmaps)),
+                    .with_bitmap_registry(Arc::clone(&bitmaps))
+                    .with_live_index_caches(&inverted_cache),
             );
             provider
                 .refresh_from_catalog(&catalog, &self.table_name)
@@ -810,13 +808,14 @@ impl HarnessBuilder {
             mutable_provider = Some(Arc::clone(&provider));
             ctx.register_table(
                 format!("public.{}", self.table_name),
-                Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+                Arc::new(FlareTable::live(Arc::clone(&provider)))
+                    as Arc<dyn datafusion::catalog::TableProvider>,
             )
             .expect("register mutable table provider override");
             // Mirror recovery.rs: keep the live provider in the shared
             // table-provider registry other components (ingestion, file load,
             // indexer) consult.
-            rust_olap::ingestion::mutable_table_provider::register_table_provider(
+            rust_olap::ingestion::live_table::register_live_table(
                 &table_providers,
                 &self.table_name,
                 Arc::clone(&provider),
@@ -1071,7 +1070,7 @@ pub fn oracle_session() -> SessionContext {
 /// Returns the session, the shared inverted-index cache (so tests can assert
 /// how many inverted-index loads a query triggers on the `SegmentQuery`
 /// path, FLA-119), and the mutable-table-provider registry `main.rs` shares
-/// with ingestion. Harnesses that register a `MutableTableProvider`
+/// with ingestion. Harnesses that register a `LiveTable`
 /// (mirroring recovery) register it on the session override, which is the
 /// statement's capture point, and in this registry for the other consumers.
 pub fn create_test_session(
@@ -1084,7 +1083,7 @@ pub fn create_test_session(
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::ingestion::live_table::LiveTableRegistry,
 ) {
     create_test_session_with_bitmaps(
         catalog,
@@ -1110,7 +1109,7 @@ pub fn create_test_session_with_bitmaps(
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::ingestion::live_table::LiveTableRegistry,
 ) {
     create_test_session_with_bitmaps_and_runtime(
         catalog,
@@ -1139,7 +1138,7 @@ pub fn create_test_session_with_bitmaps_and_runtime(
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::ingestion::live_table::LiveTableRegistry,
 ) {
     create_test_session_with_metadata_cache(
         catalog,
@@ -1156,6 +1155,32 @@ pub fn create_test_session_with_bitmaps_and_runtime(
     )
 }
 
+/// Attach index caches to a live provider, as `recovery.rs` does.
+pub trait WithLiveIndexCaches {
+    fn with_live_index_caches(
+        self,
+        inverted_cache: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+    ) -> Self;
+}
+
+impl WithLiveIndexCaches for rust_olap::ingestion::live_table::LiveTable {
+    fn with_live_index_caches(
+        self,
+        inverted_cache: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+    ) -> Self {
+        self.with_index_caches(
+            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+            Some(Arc::clone(inverted_cache)),
+            Some(Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+                64 * 1024 * 1024,
+            ))),
+            Some(Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+                256 * 1024 * 1024,
+            ))),
+        )
+    }
+}
+
 /// [`create_test_session_with_bitmaps`] over a caller-supplied footer cache.
 pub fn create_test_session_with_metadata_cache(
     catalog: &Arc<RwLock<Catalog>>,
@@ -1170,7 +1195,7 @@ pub fn create_test_session_with_metadata_cache(
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
-    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::ingestion::live_table::LiveTableRegistry,
 ) {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
@@ -1188,8 +1213,7 @@ pub fn create_test_session_with_metadata_cache(
     let column_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
         256 * 1024 * 1024,
     ));
-    let table_providers =
-        rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
+    let table_providers = rust_olap::ingestion::live_table::new_live_table_registry();
 
     let olap_schema = OlapSchema::new(
         Arc::clone(catalog),
@@ -1218,13 +1242,9 @@ pub fn create_test_session_with_metadata_cache(
         catalog: Arc::clone(catalog),
         data_dir: data_dir.to_path_buf(),
         index_cache,
-        inverted_cache: Arc::clone(&inverted_cache),
-        bloom_cache,
-        range_cache,
         column_cache,
         metadata_cache,
         sink,
-        bitmap_registry,
         iceberg_registry: Arc::new(rust_olap::iceberg_startree::IcebergStarTreeRegistry::new()),
         object_store: s3_config,
     })
@@ -1695,18 +1715,15 @@ pub async fn build_sealed_fixture(
     );
     let mut mutable_provider = None;
     if let Some(list) = mutable_list {
-        use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
-        use rust_olap::table_provider::SegmentTable;
+        use rust_olap::ingestion::live_table::LiveTable;
+        use rust_olap::table_provider::FlareTable;
         let cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
-        let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            Vec::new(),
-            Arc::clone(&cache),
-        ));
+        let empty = Vec::new();
         let provider = Arc::new(
-            MutableTableProvider::new(Arc::clone(&schema), empty, list, cache)
+            LiveTable::new(Arc::clone(&schema), empty, list, cache)
                 .unwrap()
-                .with_bitmap_registry(Arc::clone(&bitmaps)),
+                .with_bitmap_registry(Arc::clone(&bitmaps))
+                .with_live_index_caches(&inverted_cache),
         );
         provider
             .refresh_from_catalog(&catalog, table)
@@ -1714,15 +1731,12 @@ pub async fn build_sealed_fixture(
         mutable_provider = Some(Arc::clone(&provider));
         ctx.register_table(
             format!("public.{table}"),
-            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+            Arc::new(FlareTable::live(Arc::clone(&provider)))
+                as Arc<dyn datafusion::catalog::TableProvider>,
         )
         .expect("register mutable table provider override");
-        rust_olap::ingestion::mutable_table_provider::register_table_provider(
-            &table_providers,
-            table,
-            provider,
-        )
-        .expect("register mutable table provider in planner registry");
+        rust_olap::ingestion::live_table::register_live_table(&table_providers, table, provider)
+            .expect("register mutable table provider in planner registry");
     }
     SealedFixture {
         harness: OptimizationTestHarness {

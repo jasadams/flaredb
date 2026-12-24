@@ -125,7 +125,9 @@ struct LruCacheInner<T> {
 struct LruEntry<T> {
     value: Arc<T>,
     byte_size: usize,
-    generation: IndexFileGeneration,
+    /// The local file the value was decoded from. `None` for a value read from
+    /// an immutable object, whose key names its one version.
+    generation: Option<IndexFileGeneration>,
 }
 
 /// Identity of the immutable file backing a decoded index. Path reuse after
@@ -204,7 +206,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             let lock_wait_us = t_lock.elapsed().as_micros();
 
             if let Some(entry) = inner.entries.get(idx_path)
-                && entry.generation == generation
+                && entry.generation.as_ref() == Some(&generation)
             {
                 let arc = Arc::clone(&entry.value);
                 touch_access_order(&mut inner.access_order, idx_path);
@@ -283,46 +285,49 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         );
         // Another thread may have loaded this exact generation while we read.
         if let Some(entry) = inner.entries.get(idx_path)
-            && entry.generation == generation
+            && entry.generation.as_ref() == Some(&generation)
         {
             let existing = Arc::clone(&entry.value);
             touch_access_order(&mut inner.access_order, idx_path);
             drop(inner);
             return Ok(existing);
         }
-        remove_cached_entry(&mut inner, idx_path);
-
-        // Evict LRU entries until there is room for the new entry.
-        while inner.current_bytes + byte_size > inner.max_bytes && !inner.access_order.is_empty() {
-            if let Some(evict_key) = inner.access_order.pop_front()
-                && let Some(evicted) = inner.entries.remove(&evict_key)
-            {
-                inner.current_bytes -= evicted.byte_size;
-                tracing::debug!(
-                    path = %evict_key.display(),
-                    freed_bytes = evicted.byte_size,
-                    "evicted {cache_name} index from cache"
-                );
-            }
-        }
-
-        // Only insert if the entry fits within the budget (it may not if
-        // the single entry exceeds max_bytes, e.g. max_bytes=0).
-        if inner.current_bytes + byte_size <= inner.max_bytes {
-            inner.current_bytes += byte_size;
-            inner.access_order.push_back(idx_path.to_path_buf());
-            inner.entries.insert(
-                idx_path.to_path_buf(),
-                LruEntry {
-                    value: Arc::clone(&arc),
-                    byte_size,
-                    generation,
-                },
-            );
-        }
+        admit(
+            &mut inner,
+            idx_path,
+            LruEntry {
+                value: Arc::clone(&arc),
+                byte_size,
+                generation: Some(generation),
+            },
+        );
         drop(inner);
 
         Ok(arc)
+    }
+
+    /// The value resident under `key`, which names one immutable object.
+    pub(crate) fn get_immutable(&self, key: &Path) -> Option<Arc<T>> {
+        let mut inner = self.inner.lock().ok()?;
+        let value = Arc::clone(&inner.entries.get(key)?.value);
+        touch_access_order(&mut inner.access_order, key);
+        drop(inner);
+        Some(value)
+    }
+
+    /// Keep a value just read from the immutable object `key` names.
+    pub(crate) fn insert_immutable(&self, key: &Path, value: &Arc<T>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            admit(
+                &mut inner,
+                key,
+                LruEntry {
+                    value: Arc::clone(value),
+                    byte_size: value.estimated_byte_size(),
+                    generation: None,
+                },
+            );
+        }
     }
 
     /// Remove a cached entry, forcing re-load on next access.
@@ -354,6 +359,31 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     /// query without new disk loads (no new misses).
     pub fn miss_count(&self) -> u64 {
         self.miss_count.load(Ordering::Relaxed)
+    }
+}
+
+/// Replace the entry under `key`, evicting least recently used entries until the
+/// new one fits. A value larger than the whole budget is not kept.
+fn admit<T: CacheableIndex>(inner: &mut LruCacheInner<T>, key: &Path, entry: LruEntry<T>) {
+    remove_cached_entry(inner, key);
+    while inner.current_bytes + entry.byte_size > inner.max_bytes && !inner.access_order.is_empty()
+    {
+        if let Some(evict_key) = inner.access_order.pop_front()
+            && let Some(evicted) = inner.entries.remove(&evict_key)
+        {
+            inner.current_bytes -= evicted.byte_size;
+            tracing::debug!(
+                path = %evict_key.display(),
+                freed_bytes = evicted.byte_size,
+                "evicted {} index from cache",
+                T::cache_name()
+            );
+        }
+    }
+    if inner.current_bytes + entry.byte_size <= inner.max_bytes {
+        inner.current_bytes += entry.byte_size;
+        inner.access_order.push_back(key.to_path_buf());
+        inner.entries.insert(key.to_path_buf(), entry);
     }
 }
 

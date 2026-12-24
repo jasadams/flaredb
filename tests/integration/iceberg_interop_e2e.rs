@@ -103,11 +103,11 @@ use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OffsetWatermark, SegmentCommit, SegmentWriteConfig,
 };
 use rust_olap::ingestion::flush::{SealIndexConfig, SealInput, seal_segment, streaming_segment_id};
+use rust_olap::ingestion::live_table::LiveTable;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::ingestion::publish::SealedPublication;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::manager::Admission;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
@@ -1164,7 +1164,7 @@ struct UpsertWriter {
     catalog: Arc<RwLock<rust_olap::catalog::Catalog>>,
     bitmaps: rust_olap::bitmap_registry::BitmapRegistry,
     pk: rust_olap::upsert::PkIndexRegistry,
-    provider: Arc<MutableTableProvider>,
+    provider: Arc<LiveTable>,
     schema: SchemaRef,
     segments: [Arc<MutableSegment>; 2],
     offset: i64,
@@ -1195,13 +1195,9 @@ impl UpsertWriter {
             ))
         });
         let cache = Arc::new(ParquetMetadataCache::new(0));
-        let empty: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            Vec::new(),
-            Arc::clone(&cache),
-        ));
+        let empty = Vec::new();
         let provider = Arc::new(
-            MutableTableProvider::new(
+            LiveTable::new(
                 Arc::clone(&schema),
                 empty,
                 Arc::new(RwLock::new(segments.to_vec())),
@@ -1269,8 +1265,8 @@ impl UpsertWriter {
     /// `.load` of `path`, a file or a folder of CSV files, into the live table.
     /// Returns the rows stored and the rows left out for a repeated key.
     async fn load(&self, path: &Path) -> (usize, usize) {
-        let providers = rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
-        rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        let providers = rust_olap::ingestion::live_table::new_live_table_registry();
+        rust_olap::ingestion::live_table::register_live_table(
             &providers,
             UPSERT_TABLE,
             Arc::clone(&self.provider),
@@ -1302,8 +1298,11 @@ impl UpsertWriter {
         let ctx = SessionContext::new();
         rust_olap::register_s3_object_store(&ctx, &stack.object_store)
             .expect("register the warehouse");
-        ctx.register_table(UPSERT_TABLE, Arc::clone(&self.provider) as _)
-            .expect("register the table");
+        ctx.register_table(
+            UPSERT_TABLE,
+            Arc::new(FlareTable::live(Arc::clone(&self.provider))) as _,
+        )
+        .expect("register the table");
         let batches = ctx
             .sql(&format!("SELECT id, v FROM {UPSERT_TABLE}"))
             .await

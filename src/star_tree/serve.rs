@@ -170,7 +170,7 @@ pub fn query_star_tree_index(
         .iter()
         .map(|ip| DimensionInPredicate {
             dimension: ip.column.clone(),
-            values: ip.values.clone(),
+            values: ip.values.to_vec(),
         })
         .collect();
 

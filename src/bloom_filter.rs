@@ -962,30 +962,31 @@ mod tests {
                 .await
                 .unwrap();
             let location = format!("s3://{}/immutable.parquet", config.bucket);
-            let segment = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
-                temporary.path().to_owned(),
-                schema,
-                None,
-                None,
-                4,
-                Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-                None,
-                None,
-                None,
-                location,
-                size,
-            )
-            .with_object_store_config(config);
+            let mut segment =
+                crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
+                    temporary.path().to_owned(),
+                    schema,
+                    None,
+                    None,
+                    4,
+                    Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+                    None,
+                    None,
+                    None,
+                    location,
+                    size,
+                )
+                .with_object_store_config(config);
             assert!(!temporary.path().join("data.parquet").exists());
             let a = absent_request("A");
             let b = absent_request("B");
-            segment.ensure_bloom(&a.predicates).await.unwrap();
+            segment.ensure_bloom(&a).await.unwrap();
             assert!(segment.can_prune(&a));
             assert!(!segment.can_prune(&b), "loading A must not mark B covered");
-            segment.ensure_bloom(&b.predicates).await.unwrap();
+            segment.ensure_bloom(&b).await.unwrap();
             assert!(segment.can_prune(&a));
             assert!(segment.can_prune(&b));
-            segment.ensure_bloom(&a.predicates).await.unwrap();
+            segment.ensure_bloom(&a).await.unwrap();
             assert!(segment.can_prune(&a));
             assert!(segment.can_prune(&b));
             let mut present = a;
@@ -1037,7 +1038,7 @@ mod tests {
                 region: "us-east-1".to_owned(),
                 allow_http: true,
             });
-            let old = publish_bloom_version(
+            let mut old = publish_bloom_version(
                 old_directory.path(),
                 &config,
                 "old.parquet",
@@ -1045,7 +1046,7 @@ mod tests {
                 Arc::clone(&schema),
             )
             .await;
-            let new = publish_bloom_version(
+            let mut new = publish_bloom_version(
                 new_directory.path(),
                 &config,
                 "new.parquet",
@@ -1054,12 +1055,12 @@ mod tests {
             )
             .await;
             let absent = absent_request("A");
-            new.ensure_bloom(&absent.predicates).await.unwrap();
+            new.ensure_bloom(&absent).await.unwrap();
             assert!(
                 !new.can_prune(&absent),
                 "new immutable generation contains m"
             );
-            old.ensure_bloom(&absent.predicates).await.unwrap();
+            old.ensure_bloom(&absent).await.unwrap();
             assert!(
                 old.can_prune(&absent),
                 "late old generation still proves m absent"

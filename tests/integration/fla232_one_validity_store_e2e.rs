@@ -17,12 +17,12 @@ use rust_olap::catalog::Catalog;
 use rust_olap::committed_recovery::{RecoveryTargets, recover_committed_tables};
 use rust_olap::file_load::{LoadRegistries, load_file};
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::MutableSegmentsRegistry;
 use rust_olap::query_path::{QueryPath, extract_query_path};
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::FlareTable;
 use rust_olap::upsert::{PkIndexRegistry, UpsertConfig, UpsertMode};
 use tempfile::TempDir;
 
@@ -61,6 +61,7 @@ struct Server {
     bitmaps: BitmapRegistry,
     pk: PkIndexRegistry,
     ctx: datafusion::prelude::SessionContext,
+    providers: rust_olap::ingestion::live_table::LiveTableRegistry,
 }
 
 async fn start(data_dir: &Path) -> Server {
@@ -92,7 +93,7 @@ async fn start(data_dir: &Path) -> Server {
     .await
     .unwrap();
     assert!(failures.is_empty(), "{failures:?}");
-    let (ctx, _inverted, _providers) = common::create_test_session_with_bitmaps(
+    let (ctx, _inverted, providers) = common::create_test_session_with_bitmaps(
         &catalog,
         data_dir,
         None,
@@ -107,6 +108,7 @@ async fn start(data_dir: &Path) -> Server {
         bitmaps,
         pk,
         ctx,
+        providers,
     }
 }
 
@@ -172,7 +174,7 @@ async fn assert_winners(
     );
 }
 
-/// The production session with the table's `MutableTableProvider` override
+/// The production session with the table's `LiveTable` override
 /// registered as `recovery.rs` wires it: sharing the key index and the validity
 /// registry, over the live mutable segment.
 fn live_session(
@@ -180,7 +182,7 @@ fn live_session(
     mutable: &Arc<MutableSegment>,
 ) -> (
     datafusion::prelude::SessionContext,
-    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    rust_olap::ingestion::live_table::LiveTableRegistry,
 ) {
     let list = Arc::new(RwLock::new(vec![Arc::clone(mutable)]));
     let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(std::collections::HashMap::from(
@@ -198,24 +200,20 @@ fn live_session(
     );
     let cache = Arc::new(ParquetMetadataCache::new(0));
     let provider = Arc::new(
-        MutableTableProvider::new(
-            schema(),
-            Arc::new(SegmentTable::new(schema(), Vec::new(), Arc::clone(&cache))),
-            list,
-            cache,
-        )
-        .unwrap()
-        .with_bitmap_registry(Arc::clone(&server.bitmaps)),
+        LiveTable::new(schema(), Vec::new(), list, cache)
+            .unwrap()
+            .with_bitmap_registry(Arc::clone(&server.bitmaps)),
     );
     provider
         .refresh_from_catalog(&server.catalog, "accounts")
         .unwrap();
     ctx.register_table(
         "public.accounts",
-        Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+        Arc::new(FlareTable::live(Arc::clone(&provider)))
+            as Arc<dyn datafusion::catalog::TableProvider>,
     )
     .unwrap();
-    register_table_provider(&providers, "accounts", provider).unwrap();
+    register_live_table(&providers, "accounts", provider).unwrap();
     (ctx, providers)
 }
 
@@ -310,9 +308,8 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     // empty mutable tier, before the load.
     let mutable = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 30));
     let (live, providers) = live_session(&server, &mutable);
-    let live_provider =
-        rust_olap::ingestion::mutable_table_provider::get_table_provider(&providers, "accounts")
-            .expect("the live provider is registered");
+    let live_provider = rust_olap::ingestion::live_table::get_live_table(&providers, "accounts")
+        .expect("the live provider is registered");
 
     // `.load` overwrites keys 1 and 4 and holds key 5 twice: the later row wins.
     let source = tmp.path().join("accounts.csv");
@@ -395,4 +392,105 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     let restarted = start(&data_dir).await;
     assert_winners(&restarted.ctx, &with_mutable, 4).await;
     assert_only_expected_files(&data_dir);
+}
+
+/// An idle table keeps its snapshot and segment handles between statements, so
+/// each statement must still read one segment list with the validity that goes
+/// with it. Every load replaces every key, so any mix of the two shows as extra
+/// rows, missing rows or two versions at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_racing_a_load_on_an_idle_upsert_table_see_one_version_of_each_key() {
+    const KEYS: usize = 500;
+    const LOADS: usize = 20;
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    {
+        let sink = common::local_warehouse_sink(&data_dir).await;
+        let catalog = std::sync::RwLock::new(Catalog::new(&data_dir));
+        sink.create_table(
+            &catalog,
+            "accounts",
+            &schema(),
+            rust_olap::table_settings::TableSettings {
+                upsert: Some(upsert()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let server = start(&data_dir).await;
+    let registries = LoadRegistries {
+        pk_index: Arc::clone(&server.pk),
+        bitmaps: Arc::clone(&server.bitmaps),
+        providers: Arc::clone(&server.providers),
+        memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
+        index_queue: rust_olap::indexer::IndexQueue::default(),
+    };
+    let source = tmp.path().join("accounts.csv");
+    let write_version = |version: usize| {
+        let mut csv = String::from("id,name\n");
+        for id in 0..KEYS {
+            csv.push_str(&format!("{id},v{version:03}\n"));
+        }
+        std::fs::write(&source, csv).unwrap();
+    };
+    let load = || async {
+        load_file(
+            &server.catalog,
+            &data_dir,
+            &source,
+            "accounts",
+            &server.sink,
+            &registries,
+        )
+        .await
+        .unwrap();
+    };
+    write_version(0);
+    load().await;
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let ctx = server.ctx.clone();
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                let mut statements = 0_usize;
+                let mut newest = String::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let (rows, _) = managed(
+                        &ctx,
+                        "SELECT COUNT(*), COUNT(DISTINCT id), MIN(name), MAX(name) FROM accounts",
+                    )
+                    .await;
+                    let fields: Vec<&str> = rows[0].split(',').collect();
+                    assert_eq!(
+                        fields[..2],
+                        [KEYS.to_string(), KEYS.to_string()],
+                        "{rows:?}"
+                    );
+                    assert_eq!(fields[2], fields[3], "two versions at once: {rows:?}");
+                    assert!(fields[2] >= newest.as_str(), "went back from {newest}");
+                    fields[2].clone_into(&mut newest);
+                    let (count, _) = managed(&ctx, "SELECT COUNT(*) FROM accounts").await;
+                    assert_eq!(count, [KEYS.to_string()]);
+                    let (point, _) = managed(&ctx, "SELECT id FROM accounts WHERE id = 7").await;
+                    assert_eq!(point, ["7"]);
+                    statements += 3;
+                }
+                statements
+            })
+        })
+        .collect();
+    for version in 1..=LOADS {
+        write_version(version);
+        load().await;
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    for reader in readers {
+        assert!(reader.await.unwrap() > 0, "a reader never ran");
+    }
+    let (rows, _) = managed(&server.ctx, "SELECT MIN(name) FROM accounts").await;
+    assert_eq!(rows, [format!("v{LOADS:03}")]);
 }
