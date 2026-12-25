@@ -40,7 +40,6 @@ pub struct FlareTable {
     schema: SchemaRef,
     rows: TableRows,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
-    index_pushdown: bool,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
 }
 
@@ -143,6 +142,47 @@ impl FlareTable {
         )
     }
 
+    /// A provider over some of the sealed segments of one capture, with all of
+    /// its rows in memory: what no index answers.
+    #[must_use]
+    pub(crate) fn part_of(
+        snapshot: Arc<TableSnapshot>,
+        sealed: Vec<Arc<ParquetSegment>>,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    ) -> Self {
+        Self::with_rows(
+            Arc::clone(snapshot.schema()),
+            TableRows::Captured {
+                sealed,
+                snapshot: Some(snapshot),
+            },
+            parquet_metadata_cache,
+        )
+    }
+
+    /// Like [`Self::part_of`], without the rows still in memory.
+    #[must_use]
+    pub(crate) fn sealed_part_of(
+        snapshot: &TableSnapshot,
+        sealed: Vec<Arc<ParquetSegment>>,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    ) -> Self {
+        Self::with_rows(
+            Arc::clone(snapshot.schema()),
+            TableRows::Captured {
+                sealed,
+                snapshot: None,
+            },
+            parquet_metadata_cache,
+        )
+    }
+
+    /// The footer cache this provider scans with.
+    #[must_use]
+    pub(crate) const fn metadata_cache(&self) -> &Arc<ParquetMetadataCache> {
+        &self.parquet_metadata_cache
+    }
+
     /// The provider registered for a table being ingested into.
     #[must_use]
     pub fn live(table: Arc<LiveTable>) -> Self {
@@ -159,7 +199,6 @@ impl FlareTable {
             schema,
             rows,
             parquet_metadata_cache,
-            index_pushdown: true,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
         }
     }
@@ -182,9 +221,14 @@ impl FlareTable {
         }
     }
 
-    pub(crate) const fn with_index_pushdown(mut self, enabled: bool) -> Self {
-        self.index_pushdown = enabled;
-        self
+    /// Scan as what no index covers is scanned under an index-answered
+    /// aggregate: whole physical columns are preferred for the decoded column
+    /// cache, so the next query over them does not decode again.
+    #[must_use]
+    pub const fn with_complete_column_scans(self) -> Self {
+        self.with_scan_policy(
+            crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns,
+        )
     }
 
     pub(crate) const fn with_scan_policy(
@@ -206,6 +250,23 @@ impl FlareTable {
     }
 }
 
+/// How a table's scan takes `filters`, and so how a plan made before the scan
+/// must treat them. Pruning skips whole segments and partitions, and only
+/// sealed files filter rows, so `DataFusion` keeps the exact filter above the
+/// scan. A volatile predicate is evaluated only there.
+pub(crate) fn filter_pushdown(filters: &[&Expr]) -> Vec<TableProviderFilterPushDown> {
+    filters
+        .iter()
+        .map(|filter| {
+            if filter.is_volatile() {
+                TableProviderFilterPushDown::Unsupported
+            } else {
+                TableProviderFilterPushDown::Inexact
+            }
+        })
+        .collect()
+}
+
 #[async_trait]
 impl TableProvider for FlareTable {
     fn schema(&self) -> SchemaRef {
@@ -220,19 +281,7 @@ impl TableProvider for FlareTable {
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        // Pruning skips whole segments and partitions, and only sealed files
-        // filter rows, so DataFusion keeps the exact filter above the scan. A
-        // volatile predicate is evaluated only there.
-        Ok(filters
-            .iter()
-            .map(|filter| {
-                if filter.is_volatile() {
-                    TableProviderFilterPushDown::Unsupported
-                } else {
-                    TableProviderFilterPushDown::Inexact
-                }
-            })
-            .collect())
+        Ok(filter_pushdown(filters))
     }
 
     async fn scan(
@@ -392,7 +441,6 @@ impl FlareTable {
                 acquire_scan_snapshot(
                     Arc::new(snapshot),
                     filter_request.clone(),
-                    self.index_pushdown,
                     bloom_policy.plan_time_pruning,
                 )
             })
@@ -1063,7 +1111,6 @@ type NativeScanSnapshot = (
 async fn acquire_scan_snapshot(
     segment: Arc<ParquetSegment>,
     request: crate::segment_query::AggregationRequest,
-    index_pushdown: bool,
     plan_time_bloom: bool,
 ) -> anyhow::Result<Option<NativeScanSnapshot>> {
     let initial_request = request.clone();
@@ -1073,7 +1120,7 @@ async fn acquire_scan_snapshot(
         };
         let remote = location.starts_with("s3://");
         let (indexes, validity) = segment.scan_visibility_snapshot();
-        let bitmap = if remote || !index_pushdown {
+        let bitmap = if remote {
             None
         } else {
             indexes.scan_index_bitmap(&initial_request)
@@ -1085,8 +1132,7 @@ async fn acquire_scan_snapshot(
     let Some((mut indexes, validity, bitmap, location)) = captured else {
         return Ok(None);
     };
-    if !index_pushdown
-        || !location.starts_with("s3://")
+    if !location.starts_with("s3://")
         || (request.predicates.is_empty()
             && request.in_predicates.is_empty()
             && request.range_predicates.is_empty())

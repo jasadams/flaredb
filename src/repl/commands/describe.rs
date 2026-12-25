@@ -139,7 +139,7 @@ pub async fn describe_lines(
     contents_lines(&mut lines, &table, &contents);
     column_lines(&mut lines, &table);
     upsert_lines(&mut lines, &table);
-    index_lines(&mut lines, &table, &contents);
+    index_lines(&mut lines, &table, &contents)?;
     location_lines(&mut lines, table_name, &repl_state.iceberg_sink).await;
     ingestion_lines(&mut lines, table_name, &table, cause.is_some(), repl_state)?;
     Ok(lines)
@@ -162,7 +162,7 @@ async fn size_lines(
         &data_dir.join("tables").join(table_name),
         table,
         &contents.segments,
-    );
+    )?;
     // File system calls block; no lock is held here.
     let index_bytes = tokio::task::spawn_blocking(move || total_file_size(&files))
         .await
@@ -194,15 +194,17 @@ fn index_files(
     table_dir: &Path,
     table: &TableMetadata,
     segments: &[SegmentMetadata],
-) -> Vec<PathBuf> {
-    let kinds: Vec<SidecarKind> = [
+) -> Result<Vec<PathBuf>> {
+    let mut kinds = Vec::new();
+    for kind in [
         SidecarKind::StarTree,
         SidecarKind::Inverted,
         SidecarKind::Range,
-    ]
-    .into_iter()
-    .filter(|kind| configured_index_hash(table, *kind).is_some())
-    .collect();
+    ] {
+        if configured_index_hash(table, kind)?.is_some() {
+            kinds.push(kind);
+        }
+    }
     let mut files = Vec::new();
     for segment in segments {
         for kind in &kinds {
@@ -212,7 +214,7 @@ fn index_files(
             }
         }
     }
-    files
+    Ok(files)
 }
 
 /// A file an index rebuild removed since its record was read is not counted.
@@ -330,28 +332,33 @@ fn upsert_lines(lines: &mut Vec<String>, table: &TableMetadata) {
 }
 
 /// Whether the index of `kind` is built in every saved segment.
-fn completeness(table: &TableMetadata, segments: &[SegmentMetadata], kind: SidecarKind) -> String {
+fn completeness(
+    table: &TableMetadata,
+    segments: &[SegmentMetadata],
+    kind: SidecarKind,
+) -> Result<String> {
     let total = segments.len();
     if total == 0 {
-        return "No saved segments yet".to_owned();
+        return Ok("No saved segments yet".to_owned());
     }
-    let built = configured_index_hash(table, kind)
+    let built = configured_index_hash(table, kind)?
         .map_or(0, |hash| indexed_segments(segments, kind, &hash));
     let state = if built == total {
         "Complete"
     } else {
         "Incomplete"
     };
-    format!("{state} ({built} of {total} segments)")
+    Ok(format!("{state} ({built} of {total} segments)"))
 }
 
-fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Contents) {
+fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Contents) -> Result<()> {
     // Which segments of an unavailable table have an index is not known.
     let built = |kind: SidecarKind| {
         contents
             .rows
             .as_ref()
             .map(|_| completeness(table, &contents.segments, kind))
+            .transpose()
     };
     let with_state = |settings: String, state: Option<String>| match state {
         Some(state) => format!("{settings}. {state}"),
@@ -369,6 +376,7 @@ fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Conten
                         AggregationFunction::Count => "COUNT",
                         AggregationFunction::Min => "MIN",
                         AggregationFunction::Max => "MAX",
+                        AggregationFunction::Avg => "AVG",
                         AggregationFunction::DistinctCountHll => "DISTINCT_COUNT_HLL",
                     };
                     format!("{function}({})", metric.column)
@@ -382,7 +390,7 @@ fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Conten
         );
         indexes.push(format!(
             "  Star-tree:      {}",
-            with_state(settings, built(SidecarKind::StarTree))
+            with_state(settings, built(SidecarKind::StarTree)?)
         ));
     }
     if let Some(columns) = table.inverted_index_columns() {
@@ -402,7 +410,7 @@ fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Conten
         let mut parts = Vec::new();
         if !covered.is_empty() {
             let names: Vec<&str> = covered.iter().map(|column| column.as_str()).collect();
-            parts.push(with_state(names.join(", "), built(SidecarKind::Inverted)));
+            parts.push(with_state(names.join(", "), built(SidecarKind::Inverted)?));
         }
         if !skipped.is_empty() {
             parts.push(format!(
@@ -416,7 +424,7 @@ fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Conten
     if let Some(columns) = table.range_index_columns() {
         indexes.push(format!(
             "  Range:          {}",
-            with_state(columns.join(", "), built(SidecarKind::Range))
+            with_state(columns.join(", "), built(SidecarKind::Range)?)
         ));
     }
     let bloom = table.bloom_filter_column_names();
@@ -431,6 +439,7 @@ fn index_lines(lines: &mut Vec<String>, table: &TableMetadata, contents: &Conten
         lines.push("Indexes".to_owned());
         lines.append(&mut indexes);
     }
+    Ok(())
 }
 
 /// Where the table's data files are written, from its Iceberg metadata. Metadata
@@ -595,10 +604,12 @@ mod tests {
                             [SidecarKind::StarTree, SidecarKind::Inverted]
                                 .into_iter()
                                 .all(|kind| {
-                                    configured_index_hash(table, kind).is_none_or(|hash| {
-                                        indexed_segments(table.segments(), kind, &hash)
-                                            == table.segments().len()
-                                    })
+                                    configured_index_hash(table, kind)
+                                        .expect("configured index hash")
+                                        .is_none_or(|hash| {
+                                            indexed_segments(table.segments(), kind, &hash)
+                                                == table.segments().len()
+                                        })
                                 })
                         });
                     if complete {
@@ -669,7 +680,7 @@ mod tests {
             .await?;
         server.run(".inverted events set city,ok").await?;
         server
-            .run(r#".index events set '{"dimensions_split_order":["city"],"metric_aggregations":[{"column":"amount","functions":["SUM"]}]}'"#)
+            .run(r#".index events set '{"dimensions_split_order":["city"],"metric_aggregations":[{"column":"amount","functions":["SUM","AVG"]}]}'"#)
             .await?;
         server.indexed("events").await?;
         // A second build leaves the first one's files on disk until a restart.
@@ -712,7 +723,7 @@ mod tests {
             format!("Index files:       {}", format_size(index)),
             "Rows a query sees:           3".to_owned(),
             "Saved segments:              2".to_owned(),
-            "Star-tree:      dimensions city; metrics SUM(amount). Complete (2 of 2 segments)"
+            "Star-tree:      dimensions city; metrics SUM(amount), AVG(amount). Complete (2 of 2 segments)"
                 .to_owned(),
             "Inverted:       city. Complete (2 of 2 segments). Not built, the type cannot be \
              indexed: ok (type Boolean)"

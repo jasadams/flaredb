@@ -1,8 +1,11 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT country, SUM(amount) FROM events GROUP BY country ORDER BY country"
 expression: text
 ---
-SortExec: expr=[country@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[country], aggregates=1
+SortPreservingMergeExec: [country@0 ASC NULLS LAST]
+  SortExec: expr=[country@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(events.amount)]
+      RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=2
+        StarTreeStatsExec
+          StarTreeStateExec: table=events, segments=2, indexed=2

@@ -1,7 +1,6 @@
 ---
-source: tests/plan_baseline.rs
+source: tests/integration/plan_baseline.rs
 expression: text
 ---
-ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=3, group_by=[], aggregates=1
+ProjectionExec: expr=[7 as count(*)]
+  PlaceholderRowExec

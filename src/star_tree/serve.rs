@@ -7,31 +7,28 @@
 //! AggregationRequest)` logic that decides serviceability and answers an
 //! aggregation from a resident in-memory [`StarTreeIndex`].
 //!
-//! **Why this module exists (DRY).** Both the owned
-//! [`crate::parquet_segment::ParquetSegment`] and the foreign-Iceberg
-//! [`crate::iceberg_startree::segment::IcebergStarTreeSegment`] must answer an
-//! `AggregationRequest` from a star-tree with *identical* semantics —
-//! provenance collapse: a star-tree is a star-tree regardless of where its data
-//! came from. These functions are the single source of that logic so the
-//! foreign path can never fork the owned star-tree query semantics.
+//! **Why this module exists (DRY).** The table's own segments and a foreign
+//! Iceberg snapshot's artifact must answer an `AggregationRequest` from a
+//! star-tree with *identical* semantics: a star-tree is a star-tree regardless
+//! of where its data came from. These functions are the single source of that
+//! logic so the foreign path can never fork the owned star-tree query semantics.
 //!
 //! Nothing here touches the segment, the catalog, an on-disk sidecar, or any
 //! object store: input is a resident `&StarTreeIndex` plus a request, output is
-//! a `RecordBatch`. Loading the index (cache/disk/object) and the upsert
-//! validity gate (`has_invalidated_rows`) stay with the caller, which knows its
-//! own provenance.
+//! the selection of its documents. Loading the index (cache/disk/object) and the
+//! upsert validity gate (`has_invalidated_rows`) stay with the caller, which
+//! knows its own provenance.
 
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use datafusion::arrow::record_batch::RecordBatch;
 
 use crate::segment_query::AggregationRequest;
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::query::{
     DimensionExclusionPredicate, DimensionInPredicate, DimensionPredicate, DimensionRangePredicate,
-    StarTreeQuerier,
+    Selection, StarTreeQuerier,
 };
 
 /// Whether `config` covers every aggregate function in `request`.
@@ -128,20 +125,15 @@ pub fn can_serve_star_tree(config: &StarTreeConfig, request: &AggregationRequest
         && all_exclusion_predicates_covered(request, config)
 }
 
-/// Answer `request` against a resident star-tree `index`.
+/// Find the documents of `index` whose states answer `request`.
 ///
-/// This is the exact owned execution path, factored out of
-/// `ParquetSegment::query_star_tree` so the foreign-Iceberg segment serves with
-/// identical semantics. The caller is responsible for having already confirmed
-/// serviceability (via [`can_serve_star_tree`]) and for loading `index`.
+/// The caller is responsible for having already confirmed serviceability (via
+/// [`can_serve_star_tree`]).
 ///
 /// # Errors
-/// Propagates any error from the underlying [`StarTreeQuerier::query`] (e.g. a
-/// predicate referencing a dimension or metric not present in the index).
-pub fn query_star_tree_index(
-    index: &StarTreeIndex,
-    request: &AggregationRequest,
-) -> Result<RecordBatch> {
+/// Propagates any error from [`StarTreeQuerier::select`] (e.g. a predicate
+/// referencing a dimension not present in the index).
+pub fn select_star_tree(index: &StarTreeIndex, request: &AggregationRequest) -> Result<Selection> {
     let querier = StarTreeQuerier::new(index);
 
     let predicates: Vec<DimensionPredicate> = request
@@ -183,20 +175,37 @@ pub fn query_star_tree_index(
         })
         .collect();
 
-    let agg_funcs: Vec<(String, AggregationFunction)> = request
-        .aggregates
-        .iter()
-        .map(|a| (a.column.clone(), a.function.into()))
-        .collect();
-
     querier
-        .query(
+        .select(
             &predicates,
             &range_predicates,
             &in_predicates,
             &exclusion_predicates,
             &request.group_by,
-            &agg_funcs,
         )
         .context("star-tree query failed")
+}
+
+/// Where each aggregate of `request` is in the metric specs of `index`.
+///
+/// # Errors
+/// The index does not hold one of them.
+pub fn metric_positions(index: &StarTreeIndex, request: &AggregationRequest) -> Result<Vec<usize>> {
+    request
+        .aggregates
+        .iter()
+        .map(|aggregate| {
+            let function: AggregationFunction = aggregate.function.into();
+            index
+                .metric_specs
+                .iter()
+                .position(|(column, f)| *column == aggregate.column && *f == function)
+                .with_context(|| {
+                    format!(
+                        "requested metric ({}, {function:?}) not found in index metric_specs",
+                        aggregate.column
+                    )
+                })
+        })
+        .collect()
 }

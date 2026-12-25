@@ -23,13 +23,6 @@ pub const STAR_VALUE: i32 = -1;
 /// Bit that turns an unsigned 64-bit value into an order-preserving signed key.
 const U64_ORDER_BIT: u64 = 1 << 63;
 
-/// Whether `data_type` is an integer, date or boolean type, whose predicate
-/// literals travel as canonical text and are parsed against the real type.
-#[must_use]
-pub const fn is_typed_dimension_type(data_type: &DataType) -> bool {
-    int_range(data_type).is_some()
-}
-
 /// Whether `data_type` can be a star-tree dimension.
 #[must_use]
 pub const fn is_supported_dimension_type(data_type: &DataType) -> bool {
@@ -770,7 +763,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{AsArray, Float64Array, Int64Array};
-    use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
 
     use super::*;
 

@@ -75,8 +75,8 @@ struct TableEntry {
     snapshots: HashMap<i64, SnapshotEntry>,
 }
 
-/// What SEAM 2 needs to build an [`crate::iceberg_startree::segment::IcebergStarTreeSegment`]
-/// for a resolved snapshot: the config and the artifact URL.
+/// What SEAM 2 needs to load the index
+/// of a resolved snapshot: the config and the artifact URL.
 #[derive(Clone, Debug)]
 pub(crate) struct ReadyArtifact {
     pub(crate) config: StarTreeConfig,
@@ -243,14 +243,14 @@ impl IcebergStarTreeRegistry {
     /// Publish `(qualified, snapshot_id)` as `Ready`, compare-and-set on the
     /// config the build started under.
     ///
-    /// Returns `false` without changing anything when `config_hash` no longer
+    /// Returns `false` without changing anything when `config` no longer
     /// matches the registered config: a CREATE/changed config while this build
     /// was running discards the build. The caller deletes its unique object.
     pub fn mark_ready(
         &self,
         qualified: &str,
         snapshot_id: i64,
-        config_hash: &str,
+        config: &StarTreeConfig,
         artifact_url: Arc<str>,
     ) -> bool {
         let Ok(mut tables) = self.tables.write() else {
@@ -259,7 +259,7 @@ impl IcebergStarTreeRegistry {
         let Some(entry) = tables.get_mut(qualified) else {
             return false;
         };
-        if entry.config.config_hash() != config_hash {
+        if &entry.config != config {
             return false;
         }
         entry.snapshots.insert(
@@ -348,12 +348,7 @@ mod tests {
     fn ready_artifact_is_bound_to_its_snapshot() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        assert!(reg.mark_ready(
-            "lake.demo.events",
-            100,
-            &cfg().config_hash(),
-            Arc::from("s3://idx/a.idx")
-        ));
+        assert!(reg.mark_ready("lake.demo.events", 100, &cfg(), Arc::from("s3://idx/a.idx")));
         assert!(reg.ready_artifact("lake.demo.events", 200).is_none());
         assert!(reg.ready_artifact("lake.demo.events", 100).is_some());
     }
@@ -362,12 +357,7 @@ mod tests {
     fn identical_config_reregistration_keeps_ready_artifacts() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        assert!(reg.mark_ready(
-            "lake.demo.events",
-            100,
-            &cfg().config_hash(),
-            Arc::from("s3://idx/a.idx")
-        ));
+        assert!(reg.mark_ready("lake.demo.events", 100, &cfg(), Arc::from("s3://idx/a.idx")));
         reg.register_config("lake.demo.events", cfg(), 100);
         assert!(reg.ready_artifact("lake.demo.events", 100).is_some());
     }
@@ -376,12 +366,7 @@ mod tests {
     fn changed_config_invalidates_ready_artifacts() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        assert!(reg.mark_ready(
-            "lake.demo.events",
-            100,
-            &cfg().config_hash(),
-            Arc::from("s3://idx/a.idx")
-        ));
+        assert!(reg.mark_ready("lake.demo.events", 100, &cfg(), Arc::from("s3://idx/a.idx")));
         let mut changed = cfg();
         changed.metric_aggregations[0]
             .functions
@@ -400,7 +385,7 @@ mod tests {
             !reg.mark_ready(
                 "lake.demo.events",
                 100,
-                &cfg().config_hash(),
+                &cfg(),
                 Arc::from("s3://idx/old.idx"),
             ),
             "a stale build must not become Ready"
@@ -410,7 +395,7 @@ mod tests {
         assert!(reg.mark_ready(
             "lake.demo.events",
             100,
-            &changed.config_hash(),
+            &changed,
             Arc::from("s3://idx/new.idx"),
         ));
         assert_eq!(
@@ -429,12 +414,7 @@ mod tests {
     fn drop_config_removes_table() {
         let reg = IcebergStarTreeRegistry::new();
         reg.register_config("lake.demo.events", cfg(), 100);
-        assert!(reg.mark_ready(
-            "lake.demo.events",
-            100,
-            &cfg().config_hash(),
-            Arc::from("s3://idx/a.idx")
-        ));
+        assert!(reg.mark_ready("lake.demo.events", 100, &cfg(), Arc::from("s3://idx/a.idx")));
         assert!(reg.ready_artifact("lake.demo.events", 100).is_some());
         reg.drop_config("lake.demo.events");
         assert!(reg.ready_artifact("lake.demo.events", 100).is_none());

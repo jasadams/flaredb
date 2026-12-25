@@ -53,6 +53,15 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use rust_olap::column_cache::DecodedColumnCache;
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+use rust_olap::parquet_segment::ParquetSegment;
+use rust_olap::segment_query::{AggFunction, AggregationRequest};
+use rust_olap::table_provider::FlareTable;
+
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::*;
 use tempfile::TempDir;
@@ -778,7 +787,7 @@ impl HarnessBuilder {
         // Mirror production (recovery.rs): register a LiveTable
         // override for the table so optimizer-BYPASSED queries
         // (COUNT(DISTINCT), AVG, SELECT *) also see mutable rows. The
-        // SegmentQueryPlanner wiring inside create_test_session only covers
+        // StarTreePlanner wiring inside create_test_session only covers
         // the rewritten SegmentQuery path.
         let mut mutable_provider = None;
         if let Some(list) = mutable_table_list {
@@ -954,6 +963,7 @@ pub async fn build_star_tree_for_sealed_segment(
         &rust_olap::star_tree::memory::BuildMemory::unbounded(),
     )
     .expect("star-tree build should succeed");
+    let config_hash = table_config_hash(catalog, table, config);
     // Record the generation exactly as the background indexer does, so catalog
     // resolution finds this file.
     catalog
@@ -964,7 +974,7 @@ pub async fn build_star_tree_for_sealed_segment(
             segment_id,
             SidecarKind::StarTree,
             Some(rust_olap::index_state::IndexState::built_now(
-                config.config_hash(),
+                config_hash,
                 Some(size),
                 generation,
                 vec![filename],
@@ -1586,7 +1596,9 @@ pub fn sealed_segment(
     use rust_olap::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
-    let star_tree_hash = star_tree_config.as_ref().map(StarTreeConfig::config_hash);
+    let star_tree_hash = star_tree_config
+        .as_ref()
+        .map(|config| config_hash(config, &schema));
     Arc::new(
         rust_olap::parquet_segment::ParquetSegment::with_index_cache_and_location(
             data_dir.join("tables").join(table).join(&meta.id),
@@ -3573,4 +3585,238 @@ pub async fn query_rows(ctx: &datafusion::prelude::SessionContext, sql: &str) ->
         }
     }
     rows
+}
+
+/// `request` as SQL over `table`.
+pub fn aggregation_sql(table: &str, request: &AggregationRequest) -> String {
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let list = |values: &[String]| {
+        values
+            .iter()
+            .map(|value| quote(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut select: Vec<String> = request.group_by.clone();
+    select.extend(request.aggregates.iter().map(|aggregate| {
+        let function = match aggregate.function {
+            AggFunction::Sum => "sum",
+            AggFunction::Count => "count",
+            AggFunction::Min => "min",
+            AggFunction::Max => "max",
+            AggFunction::Avg => "avg",
+            AggFunction::DistinctCountHll => "distinctcounthll",
+        };
+        format!("{function}({})", aggregate.column)
+    }));
+    let mut filters = Vec::new();
+    for predicate in &request.predicates {
+        filters.push(format!(
+            "{} = {}",
+            predicate.column,
+            quote(&predicate.value)
+        ));
+    }
+    for predicate in &request.in_predicates {
+        filters.push(format!(
+            "{} IN ({})",
+            predicate.column,
+            list(&predicate.values)
+        ));
+    }
+    for predicate in &request.exclusion_predicates {
+        filters.push(format!(
+            "{} NOT IN ({})",
+            predicate.column,
+            list(&predicate.values)
+        ));
+    }
+    for range in &request.range_predicates {
+        if let Some(lower) = &range.lower {
+            let op = if range.lower_inclusive { ">=" } else { ">" };
+            filters.push(format!("{} {op} {}", range.column, quote(lower)));
+        }
+        if let Some(upper) = &range.upper {
+            let op = if range.upper_inclusive { "<=" } else { "<" };
+            filters.push(format!("{} {op} {}", range.column, quote(upper)));
+        }
+    }
+    let mut sql = format!("SELECT {} FROM {table}", select.join(", "));
+    if !filters.is_empty() {
+        sql = format!("{sql} WHERE {}", filters.join(" AND "));
+    }
+    if !request.group_by.is_empty() {
+        sql = format!("{sql} GROUP BY {by}", by = request.group_by.join(", "));
+    }
+    sql
+}
+
+/// The answer of `request` over one segment, scanned as what no index covers is.
+pub async fn scan_aggregate(
+    segment: &ParquetSegment,
+    execution: Option<(SessionConfig, Arc<RuntimeEnv>)>,
+    cache: Option<&Arc<DecodedColumnCache>>,
+    metadata: Option<&Arc<ParquetMetadataCache>>,
+    request: &AggregationRequest,
+) -> datafusion::common::Result<RecordBatch> {
+    let (mut config, runtime) = match execution {
+        Some((config, runtime)) => (config, Some(runtime)),
+        None => (
+            rust_olap::default_session_config(),
+            cache
+                .and_then(|cache| cache.memory_pool())
+                .map(|pool| RuntimeEnvBuilder::new().with_memory_pool(pool).build_arc())
+                .transpose()?,
+        ),
+    };
+    if let Some(cache) = cache {
+        config = config.with_extension(Arc::clone(cache));
+    }
+    let ctx = match runtime {
+        Some(runtime) => SessionContext::new_with_config_rt(config, runtime),
+        None => SessionContext::new_with_config(config),
+    };
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    let metadata = metadata.map_or_else(|| Arc::new(ParquetMetadataCache::new(64)), Arc::clone);
+    let schema = segment.scan_provider().schema();
+    let table = FlareTable::new(schema, vec![Arc::new(segment.clone())], metadata)
+        .with_complete_column_scans();
+    ctx.register_table("segment_data", Arc::new(table))?;
+    let frame = ctx.sql(&aggregation_sql("segment_data", request)).await?;
+    let schema = Arc::new(frame.schema().as_arrow().clone());
+    let batches = frame.collect().await?;
+    let answer = concat_batches(&schema, &batches)?;
+    // Ordered here, outside the query, which may run under a small memory
+    // budget that a sort operator's reservation would not fit.
+    if request.group_by.is_empty() {
+        return Ok(answer);
+    }
+    let keys: Vec<_> = (0..request.group_by.len())
+        .map(|column| datafusion::arrow::compute::SortColumn {
+            values: Arc::clone(answer.column(column)),
+            options: None,
+        })
+        .collect();
+    let order = datafusion::arrow::compute::lexsort_to_indices(&keys, None)?;
+    Ok(datafusion::arrow::compute::take_record_batch(
+        &answer, &order,
+    )?)
+}
+
+/// The hash a star-tree built from `config` over `schema` is recorded under.
+pub fn config_hash(
+    config: &StarTreeConfig,
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+) -> String {
+    config.config_hash(schema).expect("config hash")
+}
+
+/// [`config_hash`] over the registered schema of `table`.
+pub fn table_config_hash(
+    catalog: &std::sync::RwLock<rust_olap::catalog::Catalog>,
+    table: &str,
+    config: &StarTreeConfig,
+) -> String {
+    let catalog = catalog.read().expect("catalog read");
+    config_hash(
+        config,
+        catalog.get_table(table).expect("table in catalog").schema(),
+    )
+}
+
+/// Every row a star-tree selects for a query, concatenated: the requested group
+/// columns, then the stored state columns of each metric in `metrics`. Several
+/// rows can belong to one group; `DataFusion`'s final aggregate merges them.
+pub fn star_tree_states(
+    index: &rust_olap::star_tree::builder::StarTreeIndex,
+    predicates: &[rust_olap::star_tree::query::DimensionPredicate],
+    group_by: &[String],
+    metrics: &[(String, rust_olap::star_tree::config::AggregationFunction)],
+) -> (
+    Vec<datafusion::arrow::array::ArrayRef>,
+    Vec<datafusion::arrow::array::ArrayRef>,
+) {
+    let positions: Vec<usize> = metrics
+        .iter()
+        .map(|(column, function)| {
+            index
+                .metric_specs
+                .iter()
+                .position(|(c, f)| c == column && f == function)
+                .unwrap_or_else(|| panic!("metric ({column}, {function:?}) is not in the index"))
+        })
+        .collect();
+    let mut selection = rust_olap::star_tree::query::StarTreeQuerier::new(index)
+        .select(predicates, &[], &[], &[], group_by)
+        .expect("select from the star-tree");
+    let mut parts = Vec::new();
+    while let Some(rows) = selection
+        .next_rows(index, &positions, 8192)
+        .expect("read the selected rows")
+    {
+        parts.push(rows);
+    }
+    assert!(!parts.is_empty(), "the query selects no rows");
+    let concat = |columns: Vec<&datafusion::arrow::array::ArrayRef>| {
+        let columns: Vec<&dyn datafusion::arrow::array::Array> =
+            columns.into_iter().map(AsRef::as_ref).collect();
+        datafusion::arrow::compute::concat(&columns).expect("concatenate selected rows")
+    };
+    let groups = (0..group_by.len())
+        .map(|column| concat(parts.iter().map(|part| &part.groups[column]).collect()))
+        .collect();
+    let states = (0..parts[0].states.len())
+        .map(|column| concat(parts.iter().map(|part| &part.states[column]).collect()))
+        .collect();
+    (groups, states)
+}
+
+/// `COUNT` per group answered by a star-tree alone: the requested group columns
+/// (strings), then one count per column of `columns`.
+pub fn star_tree_counts(
+    index: &rust_olap::star_tree::builder::StarTreeIndex,
+    predicates: &[rust_olap::star_tree::query::DimensionPredicate],
+    group_by: &[String],
+    columns: &[&str],
+) -> RecordBatch {
+    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+
+    let metrics: Vec<_> = columns
+        .iter()
+        .map(|column| {
+            (
+                (*column).to_owned(),
+                rust_olap::star_tree::config::AggregationFunction::Count,
+            )
+        })
+        .collect();
+    let (groups, states) = star_tree_states(index, predicates, group_by, &metrics);
+    let rows = states[0].len();
+    let mut merged = std::collections::BTreeMap::<Vec<String>, Vec<i64>>::new();
+    for row in 0..rows {
+        let key = groups
+            .iter()
+            .map(|group| group.as_string::<i32>().value(row).to_owned())
+            .collect();
+        let counts = merged.entry(key).or_insert_with(|| vec![0; columns.len()]);
+        for (count, state) in counts.iter_mut().zip(&states) {
+            *count += state.as_primitive::<Int64Type>().value(row);
+        }
+    }
+    let mut fields = Vec::new();
+    let mut output: Vec<ArrayRef> = Vec::new();
+    for (position, name) in group_by.iter().enumerate() {
+        fields.push(Field::new(name, DataType::Utf8, true));
+        output.push(Arc::new(StringArray::from_iter_values(
+            merged.keys().map(|key| key[position].as_str()),
+        )));
+    }
+    for (position, column) in columns.iter().enumerate() {
+        fields.push(Field::new(*column, DataType::Int64, false));
+        output.push(Arc::new(Int64Array::from_iter_values(
+            merged.values().map(|counts| counts[position]),
+        )));
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), output).expect("counts batch")
 }

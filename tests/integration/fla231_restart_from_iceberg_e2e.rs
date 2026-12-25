@@ -295,7 +295,7 @@ async fn index_recovery(
             .iter()
             .flat_map(|segment| {
                 let mut jobs = Vec::new();
-                let current = star.config_hash();
+                let current = crate::common::config_hash(&star, table.schema());
                 if segment
                     .indexes
                     .star_tree
@@ -307,7 +307,7 @@ async fn index_recovery(
                         segment_id: segment.id.clone(),
                         action: IndexAction::StarTree {
                             config: star.clone(),
-                            config_hash: star.config_hash(),
+                            config_hash: current.clone(),
                         },
                     });
                 }

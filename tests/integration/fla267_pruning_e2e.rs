@@ -13,7 +13,6 @@ use rust_olap::ingestion::flush::SealIndexConfig;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, InPredicate, RangePredicate,
-    Segment as _,
 };
 use tempfile::TempDir;
 
@@ -314,7 +313,7 @@ async fn a_segment_does_not_answer_an_in_count_from_its_range_index() {
         exclusion_predicates: vec![],
     };
     let filter = segment
-        .build_filter(&request)
+        .count_filter(&request)
         .expect("the range alone is read off the index");
     assert_eq!(filter.count(), Some(4));
 
@@ -322,7 +321,7 @@ async fn a_segment_does_not_answer_an_in_count_from_its_range_index() {
         column: "id".to_owned(),
         values: vec!["3".to_owned(), "4".to_owned()].into(),
     }];
-    assert!(segment.build_filter(&request).is_none());
+    assert!(segment.count_filter(&request).is_none());
 }
 
 /// A bound between two milliseconds used to be cut to the earlier one, which
@@ -415,5 +414,5 @@ async fn an_old_segment_handle_never_reads_a_recreated_tables_index() {
         old.indexes.inverted.as_ref().map(|state| &state.files),
         new.indexes.inverted.as_ref().map(|state| &state.files),
     );
-    assert!(held.build_filter(&count).is_none());
+    assert!(held.count_filter(&count).is_none());
 }

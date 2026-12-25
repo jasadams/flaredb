@@ -1,8 +1,10 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT country, SUM(duration_ms), COUNT(*) FROM t GROUP BY country"
 expression: text
 ---
 ProjectionExec: expr=[country@0 as country, sum(t.duration_ms)@1 as sum(t.duration_ms), count(Int64(1))@2 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[country], aggregates=2
+  AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(t.duration_ms), count(Int64(1))]
+    RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=1
+      StarTreeStatsExec
+        StarTreeStateExec: table=t, segments=1, indexed=1

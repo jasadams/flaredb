@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 
-use crate::query_exec::SegmentQueryExec;
+use crate::star_tree::scan::StarTreeStateExec;
 
 /// Which top-level execution path a query took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,13 +17,12 @@ pub enum QueryPath {
     /// normal execution path (Parquet scan, projection, etc.).
     DataFusionScan,
 
-    /// Unfiltered `COUNT(*)` answered from segment metadata alone — no
-    /// star-tree traversal, no Parquet scan. Sub-millisecond.
+    /// Answered from the table's row counts alone, without reading anything,
+    /// as an unfiltered `COUNT(*)` is.
     MetadataOnly,
 
-    /// Filtered `COUNT(*)` answered entirely from inverted indexes — no
-    /// star-tree traversal, no Parquet scan. Uses `build_filter()` →
-    /// `IndexFilter::count()` to compute the result.
+    /// Filtered `COUNT(*)` answered entirely from inverted or range indexes —
+    /// no star-tree traversal, no Parquet scan.
     InvertedCount,
 }
 
@@ -48,88 +49,69 @@ pub struct QueryPathInfo {
 
 /// Extract query path information from a physical execution plan.
 ///
-/// Walks the plan tree looking for `SegmentQueryExec` nodes. If found,
-/// reports how many segments will use an index vs scan. If not found,
-/// the query bypassed the optimizer and will use `DataFusion`'s normal
-/// scan path.
+/// Walks the plan tree looking for the source of star-tree states. If found,
+/// reports how many segments will use an index vs scan. If not found, the
+/// query bypassed the optimizer: `DataFusion` scans, or answers from the
+/// table's row counts without reading anything.
 ///
 /// This function inspects the plan without executing it.
 pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
-    let mut indexed = 0usize;
-    let mut total = 0usize;
-    let mut found = false;
-    let mut metadata_only_found = false;
-    let mut inverted_count_found = false;
+    let mut seen = Seen::default();
+    walk_plan(plan.as_ref(), &mut seen);
 
-    walk_plan(
-        plan.as_ref(),
-        &mut found,
-        &mut indexed,
-        &mut total,
-        &mut metadata_only_found,
-        &mut inverted_count_found,
+    let (path, indexed, total) = seen.coverage.map_or_else(
+        || {
+            let path = if seen.constant_rows && !seen.reads_data {
+                QueryPath::MetadataOnly
+            } else {
+                QueryPath::DataFusionScan
+            };
+            (path, 0, 0)
+        },
+        |(indexed, total, counts_only)| {
+            let path = if counts_only {
+                QueryPath::InvertedCount
+            } else {
+                QueryPath::SegmentQuery
+            };
+            (path, indexed, total)
+        },
     );
-
-    if metadata_only_found {
-        QueryPathInfo {
-            path: QueryPath::MetadataOnly,
-            indexed_segments: 0,
-            scan_segments: 0,
-            total_segments: total,
-        }
-    } else if inverted_count_found {
-        QueryPathInfo {
-            path: QueryPath::InvertedCount,
-            indexed_segments: total,
-            scan_segments: 0,
-            total_segments: total,
-        }
-    } else if found {
-        QueryPathInfo {
-            path: QueryPath::SegmentQuery,
-            indexed_segments: indexed,
-            scan_segments: total - indexed,
-            total_segments: total,
-        }
-    } else {
-        QueryPathInfo {
-            path: QueryPath::DataFusionScan,
-            indexed_segments: 0,
-            scan_segments: 0,
-            total_segments: 0,
-        }
+    QueryPathInfo {
+        path,
+        indexed_segments: indexed,
+        scan_segments: total - indexed,
+        total_segments: total,
     }
 }
 
-fn walk_plan(
-    plan: &dyn ExecutionPlan,
-    found: &mut bool,
-    indexed: &mut usize,
-    total: &mut usize,
-    metadata_only_found: &mut bool,
-    inverted_count_found: &mut bool,
-) {
-    if let Some(exec) = plan.downcast_ref::<SegmentQueryExec>() {
-        *found = true;
-        if exec.is_metadata_only() {
-            *metadata_only_found = true;
-        } else if exec.is_inverted_count() {
-            *inverted_count_found = true;
-        }
-        let (idx, tot) = exec.segment_index_counts();
-        *indexed += idx;
-        *total += tot;
+#[derive(Default)]
+struct Seen {
+    /// Indexed and total segments of the star-tree aggregates, and whether
+    /// every one of them was answered by counting.
+    coverage: Option<(usize, usize, bool)>,
+    /// Rows `DataFusion` made up from what it already knew.
+    constant_rows: bool,
+    reads_data: bool,
+}
+
+fn walk_plan(plan: &dyn ExecutionPlan, seen: &mut Seen) {
+    if let Some(exec) = plan.downcast_ref::<StarTreeStateExec>() {
+        let coverage = exec.coverage();
+        let (indexed, total, counts_only) = seen.coverage.unwrap_or((0, 0, true));
+        seen.coverage = Some((
+            indexed + coverage.indexed,
+            total + coverage.segments,
+            counts_only && coverage.counts_only,
+        ));
+    } else if plan.downcast_ref::<PlaceholderRowExec>().is_some() {
+        seen.constant_rows = true;
+    } else if plan.children().is_empty() && plan.downcast_ref::<EmptyExec>().is_none() {
+        seen.reads_data = true;
     }
 
     for child in plan.children() {
-        walk_plan(
-            child.as_ref(),
-            found,
-            indexed,
-            total,
-            metadata_only_found,
-            inverted_count_found,
-        );
+        walk_plan(child.as_ref(), seen);
     }
 }
 
@@ -137,99 +119,56 @@ fn walk_plan(
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
 
     use super::*;
-    use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
+    use crate::star_tree::scan::Coverage;
 
-    fn test_schema() -> SchemaRef {
-        Arc::new(Schema::new(vec![
-            Field::new("country", DataType::Utf8, true),
-            Field::new("sum(population)", DataType::Int64, true),
-        ]))
+    fn states(segments: usize, indexed: usize, counts_only: bool) -> Arc<dyn ExecutionPlan> {
+        Arc::new(StarTreeStateExec::new(
+            crate::star_tree::scan::Stored {
+                sources: Vec::new(),
+                count: None,
+                scan: None,
+            },
+            0,
+            Coverage {
+                table: "test".to_owned(),
+                segments,
+                indexed,
+                counts_only,
+            },
+            Arc::new(Schema::new(vec![Field::new(
+                "state",
+                DataType::Int64,
+                true,
+            )])),
+            1,
+        ))
     }
 
-    fn test_request() -> AggregationRequest {
-        AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-            in_predicates: vec![],
-        }
-    }
-
-    #[derive(Debug)]
-    struct StubSegment {
-        has_index: bool,
-    }
-
-    impl Segment for StubSegment {
-        fn query(&self, _request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
-            Ok(RecordBatch::try_new(
-                test_schema(),
-                vec![
-                    Arc::new(StringArray::from(vec!["US"])),
-                    Arc::new(Int64Array::from(vec![100])),
-                ],
-            )
-            .unwrap())
-        }
-
-        fn can_use_index(&self, _request: &AggregationRequest) -> bool {
-            self.has_index
-        }
-    }
-
-    #[tokio::test]
-    async fn extract_from_segment_query_exec_all_indexed() {
-        let segments: Vec<Arc<dyn Segment>> = vec![
-            Arc::new(StubSegment { has_index: true }),
-            Arc::new(StubSegment { has_index: true }),
-        ];
-        let exec = SegmentQueryExec::new(
-            "test".to_owned(),
-            segments,
-            test_request(),
-            test_schema(),
-            None,
-        )
-        .await;
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
-        let info = extract_query_path(&plan);
-
+    #[test]
+    fn extract_from_star_tree_states_all_indexed() {
+        let info = extract_query_path(&states(2, 2, false));
         assert_eq!(info.path, QueryPath::SegmentQuery);
         assert_eq!(info.indexed_segments, 2);
         assert_eq!(info.scan_segments, 0);
         assert_eq!(info.total_segments, 2);
     }
 
-    #[tokio::test]
-    async fn extract_from_segment_query_exec_partial() {
-        let segments: Vec<Arc<dyn Segment>> = vec![
-            Arc::new(StubSegment { has_index: true }),
-            Arc::new(StubSegment { has_index: false }),
-        ];
-        let exec = SegmentQueryExec::new(
-            "test".to_owned(),
-            segments,
-            test_request(),
-            test_schema(),
-            None,
-        )
-        .await;
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
-        let info = extract_query_path(&plan);
-
+    #[test]
+    fn extract_from_star_tree_states_partial() {
+        let info = extract_query_path(&states(2, 1, false));
         assert_eq!(info.path, QueryPath::SegmentQuery);
         assert_eq!(info.indexed_segments, 1);
         assert_eq!(info.scan_segments, 1);
         assert_eq!(info.total_segments, 2);
+    }
+
+    #[test]
+    fn extract_from_index_counts() {
+        let info = extract_query_path(&states(3, 3, true));
+        assert_eq!(info.path, QueryPath::InvertedCount);
+        assert_eq!(info.indexed_segments, 3);
     }
 }

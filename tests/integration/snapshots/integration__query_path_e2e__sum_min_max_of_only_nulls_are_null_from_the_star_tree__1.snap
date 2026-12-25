@@ -3,6 +3,9 @@ source: tests/integration/common/mod.rs
 description: "SELECT j, SUM(v), MIN(f) FROM t GROUP BY j ORDER BY j"
 expression: text
 ---
-SortExec: expr=[j@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[j], aggregates=2
+SortPreservingMergeExec: [j@0 ASC NULLS LAST]
+  SortExec: expr=[j@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[j@0 as j], aggr=[sum(t.v), min(t.f)]
+      RepartitionExec: partitioning=Hash([j@0], 4), input_partitions=1
+        StarTreeStatsExec
+          StarTreeStateExec: table=t, segments=1, indexed=1

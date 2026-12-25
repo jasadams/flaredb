@@ -418,6 +418,7 @@ impl IcebergStarTreeBuildJob {
 
         // 3. Build the star-tree off the async runtime (CPU-heavy), into a
         //    file under the data directory.
+        let schema = batches[0].schema();
         let config = self.config.clone();
         let staging = IndexStaging::new_in(&self.resources.data_dir.join(INDEX_BUILD_DIR))?;
         let memory = BuildMemory::limited(&self.resources.memory_pool);
@@ -431,7 +432,7 @@ impl IcebergStarTreeBuildJob {
         .with_context(|| format!("star-tree build failed for '{qualified}'"))?;
 
         // 4. Upload to the SEPARATE index store.
-        let config_hash = self.config.config_hash();
+        let config_hash = self.config.config_hash(&schema)?;
         let build_id = uuid::Uuid::new_v4().to_string();
         let key = artifact_key(
             &store.prefix,
@@ -454,7 +455,7 @@ impl IcebergStarTreeBuildJob {
         if !registry.mark_ready(
             &qualified,
             snapshot.snapshot_id,
-            &config_hash,
+            &self.config,
             Arc::from(url.as_str()),
         ) {
             crate::object_storage::delete_object(&store.config, &key)

@@ -5,11 +5,8 @@
 //!
 //! ```text
 //! [dimension dictionary ID: i32 LE] x dimensions
-//! per metric: [0 = NULL, 1: u8][i64 LE | f64 LE] | [length: u32 LE][bytes]
+//! [length: u32 LE][the state columns, in arrow's row format]
 //! ```
-//!
-//! A number is NULL when no row it was taken of had a value; its eight bytes
-//! are then zero.
 //!
 //! Rows vary in size (`serializeStarTreeRecord`). No position is kept per row:
 //! a node's rows are one contiguous byte range, and where each row starts is
@@ -20,64 +17,62 @@ use std::io::Write as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-
-use super::config::AggregationFunction;
-use super::fold::fold;
-use crate::hll::{self, HyperLogLog};
+use anyhow::{Context, Result};
+use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::row::{Row, RowConverter, SortField};
 
 /// Bytes buffered before they are written, and read at a time when streaming.
 pub(super) const BUFFER_BYTES: usize = 256 * 1024;
 
-/// The stored type of one metric.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MetricKind {
-    Int,
-    Float,
-    Sketch,
-}
-
-/// Bytes of a number in a row: its NULL flag and its value.
-const NUMBER_BYTES: usize = 9;
-
-/// One metric value, borrowed from a row. A number is `None` when NULL.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum MetricValue<'a> {
-    Int(Option<i64>),
-    Float(Option<f64>),
-    Sketch(&'a [u8]),
-}
-
 /// The shape of every row of one build.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct RecordLayout {
     pub dimensions: usize,
-    pub metrics: Vec<MetricKind>,
+    converter: RowConverter,
 }
 
 impl RecordLayout {
-    pub(super) fn encode_dimensions(&self, row: &mut Vec<u8>, dimensions: &[i32]) {
-        debug_assert_eq!(dimensions.len(), self.dimensions);
-        for id in dimensions {
-            row.extend_from_slice(&id.to_le_bytes());
-        }
+    pub(super) fn new(dimensions: usize, state: &SchemaRef) -> Result<Self> {
+        let fields = state
+            .fields()
+            .iter()
+            .map(|field| SortField::new(field.data_type().clone()))
+            .collect();
+        Ok(Self {
+            dimensions,
+            converter: RowConverter::new(fields).context("encode star-tree state columns")?,
+        })
     }
 
-    pub(super) fn encode_metric(row: &mut Vec<u8>, value: MetricValue<'_>) -> Result<()> {
-        match value {
-            MetricValue::Int(value) => {
-                row.push(u8::from(value.is_some()));
-                row.extend_from_slice(&value.unwrap_or(0).to_le_bytes());
+    /// Call `append` with one record per row of `states`, whose dimension IDs
+    /// are those `dimensions` gives for the row's number.
+    pub(super) fn encode<'a>(
+        &self,
+        states: &[ArrayRef],
+        dimensions: impl Fn(usize) -> &'a [i32],
+        record: &mut Vec<u8>,
+        mut append: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let rows = self
+            .converter
+            .convert_columns(states)
+            .context("encode star-tree states")?;
+        for (index, row) in rows.iter().enumerate() {
+            let ids = dimensions(index);
+            debug_assert_eq!(ids.len(), self.dimensions);
+            record.clear();
+            for id in ids {
+                record.extend_from_slice(&id.to_le_bytes());
             }
-            MetricValue::Float(value) => {
-                row.push(u8::from(value.is_some()));
-                row.extend_from_slice(&value.unwrap_or(0.0).to_le_bytes());
-            }
-            MetricValue::Sketch(bytes) => {
-                let length = u32::try_from(bytes.len()).context("sketch exceeds u32::MAX")?;
-                row.extend_from_slice(&length.to_le_bytes());
-                row.extend_from_slice(bytes);
-            }
+            let state: &[u8] = row.as_ref();
+            record.extend_from_slice(
+                &u32::try_from(state.len())
+                    .context("star-tree state exceeds u32::MAX")?
+                    .to_le_bytes(),
+            );
+            record.extend_from_slice(state);
+            append(record)?;
         }
         Ok(())
     }
@@ -85,17 +80,10 @@ impl RecordLayout {
     /// The length of the row `bytes` starts with, or `None` if `bytes` ends
     /// inside it.
     pub(super) fn row_length(&self, bytes: &[u8]) -> Option<usize> {
-        let mut at = self.dimensions * 4;
-        for kind in &self.metrics {
-            at += match kind {
-                MetricKind::Int | MetricKind::Float => NUMBER_BYTES,
-                MetricKind::Sketch => {
-                    let length = bytes.get(at..)?.first_chunk::<4>()?;
-                    4 + u32::from_le_bytes(*length) as usize
-                }
-            };
-        }
-        (at <= bytes.len()).then_some(at)
+        let at = self.dimensions * 4;
+        let length = bytes.get(at..)?.first_chunk::<4>()?;
+        let end = at + 4 + u32::from_le_bytes(*length) as usize;
+        (end <= bytes.len()).then_some(end)
     }
 
     /// The dictionary ID of dimension `dimension` in a whole row.
@@ -104,130 +92,24 @@ impl RecordLayout {
         i32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]])
     }
 
-    /// Call `visit` with each metric of a whole row, in order.
-    pub(super) fn for_each_metric(
+    /// The encoded state columns of a whole row.
+    pub(super) fn state_bytes<'a>(&self, row: &'a [u8]) -> &'a [u8] {
+        &row[self.dimensions * 4 + 4..]
+    }
+
+    /// The state columns of encoded states, as arrays.
+    pub(super) fn decode<'a>(
         &self,
-        row: &[u8],
-        mut visit: impl FnMut(usize, MetricValue<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let mut rest = row
-            .get(self.dimensions * 4..)
-            .context("star-tree row is truncated")?;
-        for (index, kind) in self.metrics.iter().enumerate() {
-            let value = match kind {
-                MetricKind::Int | MetricKind::Float => {
-                    let (number, tail) = rest
-                        .split_first_chunk::<NUMBER_BYTES>()
-                        .context("star-tree row is truncated")?;
-                    rest = tail;
-                    let [valid, bytes @ ..] = *number;
-                    if *kind == MetricKind::Int {
-                        MetricValue::Int((valid != 0).then(|| i64::from_le_bytes(bytes)))
-                    } else {
-                        MetricValue::Float((valid != 0).then(|| f64::from_le_bytes(bytes)))
-                    }
-                }
-                MetricKind::Sketch => {
-                    let (length, tail) = rest
-                        .split_first_chunk::<4>()
-                        .context("star-tree row is truncated")?;
-                    let (bytes, tail) = tail
-                        .split_at_checked(u32::from_le_bytes(*length) as usize)
-                        .context("star-tree row is truncated")?;
-                    rest = tail;
-                    MetricValue::Sketch(bytes)
-                }
-            };
-            visit(index, value)?;
-        }
-        Ok(())
-    }
-}
-
-/// The running aggregate of one metric.
-#[derive(Debug)]
-enum Aggregate {
-    Int(Option<i64>),
-    Float(Option<f64>),
-    Sketch(HyperLogLog),
-}
-
-impl Aggregate {
-    fn new(kind: MetricKind) -> Self {
-        match kind {
-            MetricKind::Sketch => Self::Sketch(HyperLogLog::new(hll::DEFAULT_LOG2M)),
-            MetricKind::Int => Self::Int(None),
-            MetricKind::Float => Self::Float(None),
-        }
-    }
-}
-
-/// Merges rows into one, a row at a time.
-#[derive(Debug)]
-pub(super) struct RowMerger {
-    layout: RecordLayout,
-    functions: Vec<AggregationFunction>,
-    states: Vec<Aggregate>,
-}
-
-impl RowMerger {
-    pub(super) fn new(layout: RecordLayout, functions: Vec<AggregationFunction>) -> Self {
-        let states = layout.metrics.iter().copied().map(Aggregate::new).collect();
-        Self {
-            layout,
-            functions,
-            states,
-        }
-    }
-
-    pub(super) fn reset(&mut self) {
-        for state in &mut self.states {
-            match state {
-                Aggregate::Sketch(sketch) => sketch.clear(),
-                Aggregate::Int(total) => *total = None,
-                Aggregate::Float(total) => *total = None,
-            }
-        }
-    }
-
-    pub(super) fn add(&mut self, row: &[u8]) -> Result<()> {
-        let states = &mut self.states;
-        let functions = &self.functions;
-        self.layout.for_each_metric(row, |index, value| {
-            match (&mut states[index], value) {
-                (Aggregate::Int(total), MetricValue::Int(value)) => {
-                    fold(total, value, functions[index]);
-                }
-                (Aggregate::Float(total), MetricValue::Float(value)) => {
-                    fold(total, value, functions[index]);
-                }
-                (Aggregate::Sketch(sketch), MetricValue::Sketch(bytes)) => {
-                    sketch.merge_serialized(bytes)?;
-                }
-                _ => bail!("metric type changed within a star-tree build"),
-            }
-            Ok(())
-        })
-    }
-
-    /// Write the merged row, with `dimensions`, into `row`.
-    pub(super) fn encode(&self, row: &mut Vec<u8>, dimensions: &[i32]) -> Result<()> {
-        row.clear();
-        self.layout.encode_dimensions(row, dimensions);
-        for state in &self.states {
-            match state {
-                Aggregate::Int(value) => {
-                    RecordLayout::encode_metric(row, MetricValue::Int(*value))?;
-                }
-                Aggregate::Float(value) => {
-                    RecordLayout::encode_metric(row, MetricValue::Float(*value))?;
-                }
-                Aggregate::Sketch(sketch) => {
-                    RecordLayout::encode_metric(row, MetricValue::Sketch(&sketch.serialize()))?;
-                }
-            }
-        }
-        Ok(())
+        states: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Vec<ArrayRef>> {
+        let parser = self.converter.parser();
+        let rows: Vec<Row<'_>> = states
+            .into_iter()
+            .map(|bytes| parser.parse(bytes))
+            .collect();
+        self.converter
+            .convert_rows(rows)
+            .context("decode star-tree states")
     }
 }
 

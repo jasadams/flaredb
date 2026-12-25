@@ -3,5 +3,7 @@ source: tests/integration/common/mod.rs
 description: "SELECT DISTINCTCOUNTHLL(c_i32) FROM t WHERE name = 'b' AND d = 0"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[], aggregates=1
+AggregateExec: mode=Final, gby=[], aggr=[distinctcounthll(t.c_i32)]
+  CoalescePartitionsExec
+    StarTreeStatsExec
+      StarTreeStateExec: table=t, segments=2, indexed=2

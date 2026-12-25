@@ -3,5 +3,7 @@ source: tests/integration/common/mod.rs
 description: "SELECT SUM(v), MIN(v), MAX(v) FROM t"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[], aggregates=3
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.v), min(t.v), max(t.v)]
+  CoalescePartitionsExec
+    StarTreeStatsExec
+      StarTreeStateExec: table=t, segments=2, indexed=2

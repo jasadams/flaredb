@@ -1,20 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{ArrayRef, BinaryArray, Float64Array, Int64Array};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::arrow::record_batch::RecordBatch;
+use anyhow::{Context, Result};
+use datafusion::arrow::array::{ArrayRef, UInt32Array};
+use datafusion::arrow::compute::{concat, take};
 
-use super::builder::{
-    DOCS_PER_CHUNK, FileMetricReader, METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64,
-    StarTreeIndex,
-};
-use super::config::AggregationFunction;
+use super::builder::{DOCS_PER_CHUNK, StarTreeIndex};
 use super::dictionary::STAR_VALUE;
-use super::fold::fold;
-use super::format::metric_column_name_for_spec;
-use crate::hll::{self, HyperLogLog};
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -83,7 +74,9 @@ impl<'a> StarTreeQuerier<'a> {
         Self { index }
     }
 
-    /// Execute a query against the star-tree index.
+    /// Find the documents that answer a query: rows of the tree, each holding
+    /// the partial state of the raw rows it stands for. Their states, merged
+    /// per group, are the query's aggregates over this index.
     ///
     /// # Arguments
     ///
@@ -92,46 +85,47 @@ impl<'a> StarTreeQuerier<'a> {
     /// - `in_predicates`: Inclusion filters (IN) on dimension columns.
     /// - `exclusion_predicates`: Exclusion filters (NOT IN / !=) on dimension columns.
     /// - `group_by`: Dimension columns to group results by.
-    /// - `agg_funcs`: `(column_name, function)` pairs specifying which
-    ///   pre-computed metrics to extract. Each pair must match an entry in
-    ///   the index's `metric_specs`.
-    ///
-    /// # Returns
-    ///
-    /// A `RecordBatch` with:
-    /// - One column per `group_by` dimension, in the dimension's own Arrow type
-    ///   (decoded from its dictionary)
-    /// - One metric column per `agg_funcs` entry (Int64 or Float64)
-    /// - If no `group_by`: a single row with just the metric columns
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - A predicate references a dimension not in the index
-    /// - A predicate value is not found in the dimension's dictionary
-    /// - A `group_by` dimension is not in the index
-    /// - A requested `(column, function)` pair is not in the index's `metric_specs`
-    #[allow(clippy::cast_sign_loss)]
-    pub fn query(
+    /// A predicate or `group_by` names a dimension not in the index, or a
+    /// literal is malformed for its dimension.
+    pub fn select(
         &self,
         predicates: &[DimensionPredicate],
         range_predicates: &[DimensionRangePredicate],
         in_predicates: &[DimensionInPredicate],
         exclusion_predicates: &[DimensionExclusionPredicate],
         group_by: &[String],
-        agg_funcs: &[(String, AggregationFunction)],
-    ) -> Result<RecordBatch> {
-        let t_total = std::time::Instant::now();
+    ) -> Result<Selection> {
         let num_dimensions = self.index.dictionaries.len();
+        // The tree yields group values in split order; the columns are put in
+        // the requested order when they are decoded.
+        let requested_group_by = self.resolve_group_by(group_by, num_dimensions)?;
+        let mut group_dims = requested_group_by.clone();
+        group_dims.sort_unstable();
+        group_dims.dedup();
+        let order = requested_group_by
+            .iter()
+            .map(|&dimension| group_dims.partition_point(|&candidate| candidate < dimension))
+            .collect();
 
         // Every predicate on a dimension is combined into ONE constraint
         // (equality, else IN/exclusion set, else range) before traversal,
         // because traversal applies a single constraint per dimension.
-        let Some(Constraints {
-            equalities: resolved_predicates,
-            ranges: resolved_ranges,
-            sets: resolved_sets,
-        }) = self.resolve_constraints(
+        let mut selection = Selection {
+            constraints: Constraints {
+                equalities: Vec::new(),
+                ranges: Vec::new(),
+                sets: Vec::new(),
+            },
+            group_dims,
+            order,
+            collected: Vec::new(),
+            item: 0,
+            row: 0,
+        };
+        let Some(constraints) = self.resolve_constraints(
             predicates,
             range_predicates,
             in_predicates,
@@ -139,26 +133,14 @@ impl<'a> StarTreeQuerier<'a> {
             num_dimensions,
         )?
         else {
-            return self.empty_result(group_by, agg_funcs);
+            return Ok(selection);
         };
 
-        // The tree yields group values in split order, so group in that order
-        // and put the columns in the requested order afterwards.
-        let requested_group_by = self.resolve_group_by(group_by, num_dimensions)?;
-        let mut resolved_group_by = requested_group_by.clone();
-        resolved_group_by.sort_unstable();
-        resolved_group_by.dedup();
-        let resolved_metrics = self.resolve_metrics(agg_funcs)?;
-
-        // Phase 1: traverse tree, collecting pre-aggregated row IDs and
-        // leaf ranges. No per-row iteration for leaf nodes — just record
-        // the (start, end) range with the key prefix from ancestor nodes.
-        let t0 = std::time::Instant::now();
         let ctx = TraversalContext {
-            predicates: &resolved_predicates,
-            range_predicates: &resolved_ranges,
-            set_predicates: &resolved_sets,
-            group_by_dims: &resolved_group_by,
+            predicates: &constraints.equalities,
+            range_predicates: &constraints.ranges,
+            set_predicates: &constraints.sets,
+            group_by_dims: &selection.group_dims,
         };
         let mut collected = Vec::new();
         self.traverse_node(
@@ -167,44 +149,9 @@ impl<'a> StarTreeQuerier<'a> {
             &mut Vec::with_capacity(num_dimensions),
             &mut collected,
         )?;
-        let traverse_us = t0.elapsed().as_micros();
-
-        // Phase 2: process collected items into final output.
-        let t0 = std::time::Instant::now();
-        let mut result =
-            self.aggregate_collected(&collected, &ctx, &resolved_group_by, &resolved_metrics)?;
-        if requested_group_by != resolved_group_by {
-            let group_columns = requested_group_by.iter().map(|&dimension| {
-                resolved_group_by.partition_point(|&candidate| candidate < dimension)
-            });
-            let metric_columns = resolved_group_by.len()..result.num_columns();
-            let columns: Vec<usize> = group_columns.chain(metric_columns).collect();
-            result = result
-                .project(&columns)
-                .context("failed to order the group columns")?;
-        }
-        let agg_us = t0.elapsed().as_micros();
-
-        let total_collected: usize = collected
-            .iter()
-            .map(|item| match item {
-                CollectedItem::PreAggregated { .. } => 1,
-                CollectedItem::LeafRange { start, end, .. } => (end - start) as usize,
-            })
-            .sum();
-
-        tracing::debug!(
-            target: "query_profile",
-            traverse_us,
-            agg_us,
-            collected = total_collected,
-            items = collected.len(),
-            output_rows = result.num_rows(),
-            total_us = t_total.elapsed().as_micros(),
-            "star-tree querier traverse+agg"
-        );
-
-        Ok(result)
+        selection.constraints = constraints;
+        selection.collected = collected;
+        Ok(selection)
     }
 
     /// Resolve predicate dimension names to dimension indices and
@@ -346,67 +293,11 @@ impl<'a> StarTreeQuerier<'a> {
     }
 
     /// Resolve group-by dimension names to dimension indices.
-    /// Build an empty `RecordBatch` with the correct output schema.
-    /// Used when a predicate value is absent from the dictionary.
-    fn empty_result(
-        &self,
-        group_by: &[String],
-        agg_funcs: &[(String, AggregationFunction)],
-    ) -> Result<RecordBatch> {
-        let num_dimensions = self.index.dictionaries.len();
-        let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
-        let resolved_metrics = self.resolve_metrics(agg_funcs)?;
-        self.build_single_row_output(&[], &resolved_group_by, &resolved_metrics)
-    }
-
     fn resolve_group_by(&self, group_by: &[String], num_dimensions: usize) -> Result<Vec<usize>> {
         group_by
             .iter()
             .map(|dim_name| self.find_dimension_index(dim_name, num_dimensions))
             .collect()
-    }
-
-    /// Resolve requested `(column, function)` pairs to metric column indices
-    /// and their data types.
-    fn resolve_metrics(
-        &self,
-        agg_funcs: &[(String, AggregationFunction)],
-    ) -> Result<Vec<ResolvedMetric>> {
-        agg_funcs
-            .iter()
-            .map(|(col_name, func)| {
-                let metric_offset = self
-                    .index
-                    .metric_specs
-                    .iter()
-                    .position(|(spec_col, spec_func)| spec_col == col_name && *spec_func == *func)
-                    .with_context(|| {
-                        format!(
-                            "requested metric ({col_name}, {func:?}) not found in index metric_specs"
-                        )
-                    })?;
-
-                // Determine data type from the metric store.
-                let data_type = self.metric_data_type(metric_offset)?;
-
-                Ok(ResolvedMetric {
-                    metric_col_idx: metric_offset,
-                    data_type,
-                    function: *func,
-                    col_name: col_name.clone(),
-                })
-            })
-            .collect()
-    }
-
-    /// Determine the data type of a metric column by index.
-    fn metric_data_type(&self, metric_col_idx: usize) -> Result<DataType> {
-        match self.index.metric_store.metric_tag(metric_col_idx)? {
-            METRIC_TAG_INT64 => Ok(DataType::Int64),
-            METRIC_TAG_FLOAT64 => Ok(DataType::Float64),
-            METRIC_TAG_BINARY => Ok(DataType::Binary),
-            other => bail!("unknown metric tag: {other}"),
-        }
     }
 
     /// Find the dimension index for a given dimension name.
@@ -684,83 +575,61 @@ impl<'a> StarTreeQuerier<'a> {
         }
         Ok(())
     }
+}
 
-    /// Process all collected items (pre-aggregated rows + leaf ranges) into
-    /// a final `RecordBatch`, aggregating inline. Up to four group columns make
-    /// a packed integer key with no allocation per row; more allocate the key.
-    #[allow(clippy::cast_sign_loss)]
-    fn aggregate_collected(
-        &self,
-        collected: &[CollectedItem],
-        ctx: &TraversalContext<'_>,
-        resolved_group_by: &[usize],
-        resolved_metrics: &[ResolvedMetric],
-    ) -> Result<RecordBatch> {
-        if collected.is_empty() {
-            return self.build_single_row_output(&[], resolved_group_by, resolved_metrics);
-        }
+// ─── Selected documents ──────────────────────────────────────────────────
 
-        // Fast path: all items are pre-aggregated with unique keys.
-        let has_leaf_ranges = collected
-            .iter()
-            .any(|item| matches!(item, CollectedItem::LeafRange { .. }));
+/// The documents [`StarTreeQuerier::select`] found, handed out a batch at a
+/// time.
+#[derive(Debug)]
+pub struct Selection {
+    constraints: Constraints,
+    /// The grouped dimensions, in split order.
+    group_dims: Vec<usize>,
+    /// For each requested group column, its place in `group_dims`.
+    order: Vec<usize>,
+    collected: Vec<CollectedItem>,
+    /// The next item, and the next document of it if it is a leaf range.
+    item: usize,
+    row: usize,
+}
 
-        if !has_leaf_ranges {
-            let pre_agg: Vec<(i32, &[i32])> = collected
-                .iter()
-                .map(|item| match item {
-                    CollectedItem::PreAggregated { row_id, group_key } => {
-                        (*row_id, group_key.as_slice())
-                    }
-                    CollectedItem::LeafRange { .. } => unreachable!(),
-                })
-                .collect();
+/// Selected documents: their group values and partial states.
+#[derive(Debug)]
+pub struct SelectedRows {
+    pub rows: usize,
+    /// One column per requested group column, in the dimension's own type.
+    pub groups: Vec<ArrayRef>,
+    /// The state columns of each requested metric, side by side.
+    pub states: Vec<ArrayRef>,
+}
 
-            let all_unique = pre_agg.len() <= 1 || pre_agg.windows(2).all(|w| w[0].1 != w[1].1);
-
-            if all_unique {
-                return self.build_output_from_rows(&pre_agg, resolved_group_by, resolved_metrics);
-            }
-        }
-
-        // General path: aggregate per group. Up to four group values pack into
-        // one integer; wider keys are compared value by value.
-        if resolved_group_by.len() <= 4 {
-            self.group_collected::<u128>(collected, ctx, resolved_group_by, resolved_metrics)
-        } else {
-            self.group_collected::<Box<[i32]>>(collected, ctx, resolved_group_by, resolved_metrics)
-        }
-    }
-
-    /// Merge the collected rows of each group, keyed by `K`.
-    fn group_collected<K: GroupKey>(
-        &self,
-        collected: &[CollectedItem],
-        ctx: &TraversalContext<'_>,
-        resolved_group_by: &[usize],
-        resolved_metrics: &[ResolvedMetric],
-    ) -> Result<RecordBatch> {
-        // Inline aggregation: accumulate metrics directly per group.
-        //
-        // Chunk-sweep optimization: pre-aggregated items are grouped by
-        // chunk index and metric chunks are fetched once per chunk, then
-        // values read directly from the buffer. This turns N per-item
-        // Mutex acquisitions into ~N/DOCS_PER_CHUNK chunk fetches.
-        let metric_tags: Vec<u8> = resolved_metrics
-            .iter()
-            .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
-            .collect::<Result<_>>()?;
-
-        let mut groups: HashMap<K, GroupAccumulator> = HashMap::new();
-
-        // Separate pre-aggregated items from leaf ranges.
-        let mut pre_agg_items: Vec<(i32, Vec<i32>)> = Vec::new();
-        let mut leaf_ranges: Vec<(i32, i32, Vec<i32>, usize)> = Vec::new();
-
-        for item in collected {
+impl Selection {
+    /// The next documents, at most `max_rows` of them, with the states of
+    /// `metrics` (positions in the index's metric specs). `None` when all have
+    /// been handed out.
+    ///
+    /// # Errors
+    ///
+    /// A metric chunk cannot be read.
+    pub fn next_rows(
+        &mut self,
+        index: &StarTreeIndex,
+        metrics: &[usize],
+        max_rows: usize,
+    ) -> Result<Option<SelectedRows>> {
+        let width = self.group_dims.len();
+        let mut docs: Vec<u32> = Vec::new();
+        // `keys[doc * width + group]`.
+        let mut keys: Vec<i32> = Vec::new();
+        while docs.len() < max_rows
+            && let Some(item) = self.collected.get(self.item)
+        {
             match item {
                 CollectedItem::PreAggregated { row_id, group_key } => {
-                    pre_agg_items.push((*row_id, group_key.clone()));
+                    docs.push(u32::try_from(*row_id).context("negative document ID")?);
+                    keys.extend_from_slice(group_key);
+                    self.item += 1;
                 }
                 CollectedItem::LeafRange {
                     start,
@@ -768,448 +637,113 @@ impl<'a> StarTreeQuerier<'a> {
                     key_prefix,
                     next_dim,
                 } => {
-                    leaf_ranges.push((*start, *end, key_prefix.clone(), *next_dim));
+                    let end = usize::try_from(*end)?;
+                    let mut row = self.row.max(usize::try_from(*start)?);
+                    while row < end && docs.len() < max_rows {
+                        if self.matches(index, row, *next_dim) {
+                            docs.push(u32::try_from(row)?);
+                            for (position, &dimension) in self.group_dims.iter().enumerate() {
+                                keys.push(if dimension < *next_dim {
+                                    key_prefix[position]
+                                } else {
+                                    index.dim_columns[dimension].value(row)
+                                });
+                            }
+                        }
+                        row += 1;
+                    }
+                    if row < end {
+                        self.row = row;
+                    } else {
+                        self.row = 0;
+                        self.item += 1;
+                    }
                 }
             }
         }
+        if docs.is_empty() {
+            return Ok(None);
+        }
 
-        // Process pre-aggregated items with chunk-sweep: sort by row_id so
-        // items in the same chunk are adjacent, then fetch each chunk once.
-        if !pre_agg_items.is_empty() {
-            pre_agg_items.sort_unstable_by_key(|(row_id, _)| *row_id);
+        // Documents are read chunk by chunk, so in document order.
+        let mut order: Vec<u32> = (0..u32::try_from(docs.len())?).collect();
+        order.sort_unstable_by_key(|&position| docs[position as usize]);
 
-            let mut chunk_idx = usize::MAX;
-            let mut metric_chunks: Vec<Arc<[u8]>> = Vec::new();
-
-            for (row_id, group_key) in &pre_agg_items {
-                #[allow(clippy::cast_sign_loss)]
-                let doc = *row_id as usize;
-                let this_chunk = doc / DOCS_PER_CHUNK;
-
-                if this_chunk != chunk_idx {
-                    chunk_idx = this_chunk;
-                    metric_chunks = resolved_metrics
+        let mut groups = Vec::with_capacity(self.order.len());
+        for &position in &self.order {
+            let dictionary = &index.dictionaries[self.group_dims[position]];
+            groups.push(
+                dictionary.decode_array(
+                    order
                         .iter()
-                        .map(|rm| {
-                            self.index
-                                .metric_store
-                                .get_chunk(rm.metric_col_idx, chunk_idx)
-                        })
-                        .collect::<Result<_>>()?;
-                }
+                        .map(|&doc| keys[doc as usize * width + position]),
+                )?,
+            );
+        }
 
-                let key = K::of(group_key.iter().copied());
-                let acc = groups.entry(key).or_insert_with(|| {
-                    GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
-                });
-                let doc_in_chunk = doc % DOCS_PER_CHUNK;
-                acc.add_row_from_chunks(
-                    doc_in_chunk,
-                    &metric_chunks,
-                    &metric_tags,
-                    resolved_metrics,
-                )?;
+        // Per state column, the pieces taken from each chunk.
+        let mut pieces: Vec<Vec<ArrayRef>> = Vec::new();
+        let sorted: Vec<u32> = order.iter().map(|&doc| docs[doc as usize]).collect();
+        for run in
+            sorted.chunk_by(|&a, &b| a as usize / DOCS_PER_CHUNK == b as usize / DOCS_PER_CHUNK)
+        {
+            let chunk = run[0] as usize / DOCS_PER_CHUNK;
+            let within = UInt32Array::from_iter_values(
+                run.iter()
+                    .map(|&doc| doc % u32::try_from(DOCS_PER_CHUNK).unwrap_or(u32::MAX)),
+            );
+            let mut column = 0;
+            for &metric in metrics {
+                let batch = index.metric_store.chunk(metric, chunk)?;
+                for array in batch.columns() {
+                    if pieces.len() == column {
+                        pieces.push(Vec::new());
+                    }
+                    pieces[column].push(take(array, &within, None)?);
+                    column += 1;
+                }
             }
         }
+        let states = pieces
+            .into_iter()
+            .map(|column| {
+                let column: Vec<&dyn datafusion::arrow::array::Array> =
+                    column.iter().map(AsRef::as_ref).collect();
+                Ok(concat(&column)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        // Process leaf ranges (already chunk-sweep optimized).
-        for (start, end, key_prefix, next_dim) in &leaf_ranges {
-            self.process_leaf_range(
-                *start,
-                *end,
-                key_prefix,
-                *next_dim,
-                ctx,
-                resolved_group_by,
-                resolved_metrics,
-                &mut groups,
-            )?;
-        }
-
-        self.build_output_from_accumulators(&groups, resolved_group_by, resolved_metrics)
+        Ok(Some(SelectedRows {
+            rows: docs.len(),
+            groups,
+            states,
+        }))
     }
 
-    /// Process a single `LeafRange` item by sweeping docs chunk-by-chunk.
-    ///
-    /// Instead of calling `store.read_*(col, doc_id)` per doc per metric
-    /// (which locks the cache and fetches the chunk on each call), this
-    /// method groups the doc range by chunk index, fetches each metric
-    /// column's chunk once, and reads values directly from the buffer.
-    #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
-    fn process_leaf_range<K: GroupKey>(
-        &self,
-        start: i32,
-        end: i32,
-        key_prefix: &[i32],
-        next_dim: usize,
-        ctx: &TraversalContext<'_>,
-        resolved_group_by: &[usize],
-        resolved_metrics: &[ResolvedMetric],
-        groups: &mut HashMap<K, GroupAccumulator>,
-    ) -> Result<()> {
-        let remaining_preds: Vec<&ResolvedPredicate> = ctx
-            .predicates
+    /// Whether document `row` of a leaf satisfies the constraints on the
+    /// dimensions the tree had not split on.
+    fn matches(&self, index: &StarTreeIndex, row: usize, next_dim: usize) -> bool {
+        let value = |dimension: usize| index.dim_columns[dimension].value(row);
+        self.constraints
+            .equalities
             .iter()
             .filter(|p| p.dimension_idx >= next_dim)
-            .collect();
-
-        let remaining_ranges: Vec<&ResolvedRangePredicate> = ctx
-            .range_predicates
-            .iter()
-            .filter(|rp| rp.dimension_idx >= next_dim)
-            .collect();
-
-        let remaining_exclusions: Vec<&ResolvedSetPredicate> = ctx
-            .set_predicates
-            .iter()
-            .filter(|ep| ep.dimension_idx >= next_dim)
-            .collect();
-
-        let remaining_gb_indices: Vec<usize> = resolved_group_by
-            .iter()
-            .enumerate()
-            .filter(|&(_, &dim_idx)| dim_idx >= next_dim)
-            .map(|(pos, _)| pos)
-            .collect();
-
-        let prefix_gb_count = resolved_group_by.len() - remaining_gb_indices.len();
-
-        let range_start = start as usize;
-        let range_end = end as usize;
-
-        if range_start >= range_end {
-            return Ok(());
-        }
-
-        // Pre-resolve metric tags so we don't look them up per chunk.
-        let metric_tags: Vec<u8> = resolved_metrics
-            .iter()
-            .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
-            .collect::<Result<_>>()?;
-
-        // Group docs by chunk index and sweep each chunk.
-        let first_chunk = range_start / DOCS_PER_CHUNK;
-        let last_chunk = (range_end - 1) / DOCS_PER_CHUNK;
-
-        for chunk_idx in first_chunk..=last_chunk {
-            // Fetch each metric column's chunk once.
-            let metric_chunks: Vec<Arc<[u8]>> = resolved_metrics
+            .all(|p| value(p.dimension_idx) == p.encoded_value)
+            && self
+                .constraints
+                .ranges
                 .iter()
-                .map(|rm| {
-                    self.index
-                        .metric_store
-                        .get_chunk(rm.metric_col_idx, chunk_idx)
+                .filter(|p| p.dimension_idx >= next_dim)
+                .all(|p| {
+                    let v = value(p.dimension_idx);
+                    v >= p.start_dict_id && v < p.end_dict_id
                 })
-                .collect::<Result<_>>()?;
-
-            // Determine the doc range within this chunk.
-            let chunk_start = chunk_idx * DOCS_PER_CHUNK;
-            let chunk_end = (chunk_idx + 1) * DOCS_PER_CHUNK;
-            let scan_start = range_start.max(chunk_start);
-            let scan_end = range_end.min(chunk_end);
-
-            for row in scan_start..scan_end {
-                // Check equality predicates using dim_columns.
-                if remaining_preds
-                    .iter()
-                    .any(|p| self.index.dim_columns[p.dimension_idx].value(row) != p.encoded_value)
-                {
-                    continue;
-                }
-                // Check range predicates.
-                if remaining_ranges.iter().any(|rp| {
-                    let v = self.index.dim_columns[rp.dimension_idx].value(row);
-                    v < rp.start_dict_id || v >= rp.end_dict_id
-                }) {
-                    continue;
-                }
-                // Check exclusion predicates.
-                if remaining_exclusions.iter().any(|ep| {
-                    let v = self.index.dim_columns[ep.dimension_idx].value(row);
-                    !ep.matching_dict_ids.contains(&v)
-                }) {
-                    continue;
-                }
-
-                let group_values = key_prefix[..prefix_gb_count].iter().copied().chain(
-                    remaining_gb_indices.iter().map(|&gb_pos| {
-                        self.index.dim_columns[resolved_group_by[gb_pos]].value(row)
-                    }),
-                );
-
-                let acc = groups.entry(K::of(group_values)).or_insert_with(|| {
-                    let mut key = Vec::with_capacity(resolved_group_by.len());
-                    key.extend_from_slice(&key_prefix[..prefix_gb_count]);
-                    for &gb_pos in &remaining_gb_indices {
-                        let dim_idx = resolved_group_by[gb_pos];
-                        key.push(self.index.dim_columns[dim_idx].value(row));
-                    }
-                    GroupAccumulator::new(key, resolved_metrics.len())
-                });
-
-                let doc_in_chunk = row % DOCS_PER_CHUNK;
-                acc.add_row_from_chunks(
-                    doc_in_chunk,
-                    &metric_chunks,
-                    &metric_tags,
-                    resolved_metrics,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Build output `RecordBatch` from accumulated groups.
-    #[allow(clippy::cast_sign_loss)]
-    fn build_output_from_accumulators<K>(
-        &self,
-        groups: &HashMap<K, GroupAccumulator>,
-        resolved_group_by: &[usize],
-        resolved_metrics: &[ResolvedMetric],
-    ) -> Result<RecordBatch> {
-        if groups.is_empty() {
-            return self.build_single_row_output(&[], resolved_group_by, resolved_metrics);
-        }
-
-        let mut sorted_groups: Vec<&GroupAccumulator> = groups.values().collect();
-        sorted_groups.sort_by(|a, b| a.dim_key.cmp(&b.dim_key));
-
-        let mut fields: Vec<Field> =
-            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
-        let mut columns: Vec<ArrayRef> =
-            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
-
-        for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
-            let dict = &self.index.dictionaries[dim_idx];
-            fields.push(Field::new(
-                dict.column_name(),
-                dict.data_type(),
-                dict.has_null(),
-            ));
-            columns.push(dict.decode_array(sorted_groups.iter().map(|acc| acc.dim_key[key_pos]))?);
-        }
-
-        for (m_idx, rm) in resolved_metrics.iter().enumerate() {
-            let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
-            fields.push(metric_field(field_name, rm));
-
-            let array: ArrayRef = match rm.data_type {
-                DataType::Int64 => {
-                    let values: Vec<Option<i64>> = sorted_groups
-                        .iter()
-                        .map(|acc| acc.i64_values[m_idx])
-                        .collect();
-                    Arc::new(Int64Array::from(values))
-                }
-                DataType::Float64 => {
-                    let values: Vec<Option<f64>> = sorted_groups
-                        .iter()
-                        .map(|acc| acc.f64_values[m_idx])
-                        .collect();
-                    Arc::new(Float64Array::from(values))
-                }
-                DataType::Binary => {
-                    let values: Vec<Vec<u8>> = sorted_groups
-                        .iter()
-                        .map(|acc| {
-                            acc.hll_values[m_idx].as_ref().map_or_else(
-                                || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
-                                HyperLogLog::serialize,
-                            )
-                        })
-                        .collect();
-                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-                    Arc::new(BinaryArray::from(refs))
-                }
-                ref other => bail!("unexpected metric data type: {other}"),
-            };
-            columns.push(array);
-        }
-
-        let schema = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, columns)
-            .context("failed to construct query output RecordBatch")
-    }
-
-    /// Build output directly from a list of `(row_id, group_key)` pairs
-    /// where every key is unique (no grouping needed).
-    #[allow(clippy::cast_sign_loss)]
-    fn build_output_from_rows(
-        &self,
-        rows: &[(i32, &[i32])],
-        resolved_group_by: &[usize],
-        resolved_metrics: &[ResolvedMetric],
-    ) -> Result<RecordBatch> {
-        let mut fields: Vec<Field> =
-            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
-        let mut columns: Vec<ArrayRef> =
-            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
-
-        for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
-            let dict = &self.index.dictionaries[dim_idx];
-            fields.push(Field::new(
-                dict.column_name(),
-                dict.data_type(),
-                dict.has_null(),
-            ));
-            columns.push(dict.decode_array(rows.iter().map(|&(_, key)| key[key_pos]))?);
-        }
-
-        for rm in resolved_metrics {
-            let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
-            fields.push(metric_field(field_name, rm));
-
-            let array: ArrayRef = match rm.data_type {
-                DataType::Int64 => {
-                    let values: Vec<Option<i64>> = rows
-                        .iter()
-                        .map(|&(row_id, _)| {
-                            self.index
-                                .metric_store
-                                .read_i64(rm.metric_col_idx, row_id as usize)
-                        })
-                        .collect::<Result<_>>()?;
-                    Arc::new(Int64Array::from(values))
-                }
-                DataType::Float64 => {
-                    let values: Vec<Option<f64>> = rows
-                        .iter()
-                        .map(|&(row_id, _)| {
-                            self.index
-                                .metric_store
-                                .read_f64(rm.metric_col_idx, row_id as usize)
-                        })
-                        .collect::<Result<_>>()?;
-                    Arc::new(Float64Array::from(values))
-                }
-                DataType::Binary => {
-                    let values: Vec<Vec<u8>> = rows
-                        .iter()
-                        .map(|&(row_id, _)| {
-                            self.index
-                                .metric_store
-                                .read_bytes(rm.metric_col_idx, row_id as usize)
-                                .expect("read binary metric")
-                        })
-                        .collect();
-                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-                    Arc::new(BinaryArray::from(refs))
-                }
-                ref other => bail!("unexpected metric data type: {other}"),
-            };
-            columns.push(array);
-        }
-
-        let schema = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, columns)
-            .context("failed to construct query output RecordBatch")
-    }
-
-    /// Build an empty or single-row output (used for empty results).
-    #[allow(clippy::cast_sign_loss)]
-    fn build_single_row_output(
-        &self,
-        rows: &[(i32, &[i32])],
-        resolved_group_by: &[usize],
-        resolved_metrics: &[ResolvedMetric],
-    ) -> Result<RecordBatch> {
-        self.build_output_from_rows(rows, resolved_group_by, resolved_metrics)
-    }
-}
-
-/// The output field of a metric. SUM, MIN and MAX of no values are NULL.
-fn metric_field(name: String, metric: &ResolvedMetric) -> Field {
-    let nullable = matches!(
-        metric.function,
-        AggregationFunction::Sum | AggregationFunction::Min | AggregationFunction::Max
-    );
-    Field::new(name, metric.data_type.clone(), nullable)
-}
-
-// ─── Group keys ─────────────────────────────────────────────────────────
-
-/// The map key of a group, made from its dictionary IDs. Two groups never have
-/// the same key.
-trait GroupKey: Eq + std::hash::Hash {
-    fn of(values: impl Iterator<Item = i32>) -> Self;
-}
-
-/// At most four IDs, 32 bits each.
-impl GroupKey for u128 {
-    #[inline]
-    fn of(values: impl Iterator<Item = i32>) -> Self {
-        let mut packed = 0;
-        let mut shift = 0;
-        for id in values {
-            packed |= Self::from(id.cast_unsigned()) << shift;
-            shift += 32;
-        }
-        packed
-    }
-}
-
-/// Any number of IDs.
-impl GroupKey for Box<[i32]> {
-    fn of(values: impl Iterator<Item = i32>) -> Self {
-        values.collect()
-    }
-}
-
-// ─── Inline accumulation ───────────────────────────────────────────────
-
-struct GroupAccumulator {
-    dim_key: Vec<i32>,
-    i64_values: Vec<Option<i64>>,
-    f64_values: Vec<Option<f64>>,
-    hll_values: Vec<Option<HyperLogLog>>,
-}
-
-impl GroupAccumulator {
-    fn new(dim_key: Vec<i32>, num_metrics: usize) -> Self {
-        Self {
-            dim_key,
-            i64_values: vec![None; num_metrics],
-            f64_values: vec![None; num_metrics],
-            hll_values: vec![None; num_metrics],
-        }
-    }
-
-    /// Accumulate metrics from pre-fetched chunk buffers. This avoids
-    /// per-row cache lookups by reading values directly from the chunk.
-    fn add_row_from_chunks(
-        &mut self,
-        doc_in_chunk: usize,
-        metric_chunks: &[Arc<[u8]>],
-        metric_tags: &[u8],
-        metrics: &[ResolvedMetric],
-    ) -> Result<()> {
-        for (i, rm) in metrics.iter().enumerate() {
-            let chunk = &metric_chunks[i];
-            match metric_tags[i] {
-                METRIC_TAG_INT64 => {
-                    let v = FileMetricReader::read_i64_from_chunk(chunk, doc_in_chunk)?;
-                    fold(&mut self.i64_values[i], v, rm.function);
-                }
-                METRIC_TAG_FLOAT64 => {
-                    let v = FileMetricReader::read_f64_from_chunk(chunk, doc_in_chunk)?;
-                    fold(&mut self.f64_values[i], v, rm.function);
-                }
-                METRIC_TAG_BINARY => {
-                    let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_binary(i, bytes)?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Accumulate a binary (HLL sketch) value for metric slot `i`.
-    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
-        self.hll_values[i]
-            .get_or_insert_with(|| HyperLogLog::new(hll::DEFAULT_LOG2M))
-            .merge_serialized(bytes)
-            .context("failed to read an HLL sketch from the star-tree")
+            && self
+                .constraints
+                .sets
+                .iter()
+                .filter(|p| p.dimension_idx >= next_dim)
+                .all(|p| p.matching_dict_ids.contains(&value(p.dimension_idx)))
     }
 }
 
@@ -1240,6 +774,7 @@ fn dict_ids(
 
 /// A query's constraints after combining all predicates on each dimension:
 /// every dimension has at most one equality, range or set.
+#[derive(Debug)]
 struct Constraints {
     equalities: Vec<ResolvedPredicate>,
     ranges: Vec<ResolvedRangePredicate>,
@@ -1342,6 +877,7 @@ impl Constraints {
 }
 
 /// A predicate resolved to dimension index and dictionary-encoded value.
+#[derive(Debug)]
 struct ResolvedPredicate {
     dimension_idx: usize,
     encoded_value: i32,
@@ -1350,6 +886,7 @@ struct ResolvedPredicate {
 /// A range predicate resolved to a contiguous range of dictionary IDs.
 /// Because dictionaries are sorted, a string range always maps to a
 /// contiguous range of IDs.
+#[derive(Debug)]
 struct ResolvedRangePredicate {
     dimension_idx: usize,
     /// Inclusive start of matching dict ID range.
@@ -1363,23 +900,15 @@ struct ResolvedRangePredicate {
 /// The "matching" set contains all dict IDs EXCEPT those corresponding
 /// to the excluded values. During traversal, only children whose dict
 /// ID is in this set are visited.
+#[derive(Debug)]
 struct ResolvedSetPredicate {
     dimension_idx: usize,
     /// Dict IDs that MATCH (i.e., all IDs minus excluded ones).
     matching_dict_ids: HashSet<i32>,
 }
 
-/// A resolved metric: metric column index in the `MetricStore`, its
-/// data type, the aggregation function for merging duplicates, and the
-/// original column name for output schema construction.
-struct ResolvedMetric {
-    metric_col_idx: usize,
-    data_type: DataType,
-    function: AggregationFunction,
-    col_name: String,
-}
-
 /// Items collected during tree traversal.
+#[derive(Debug)]
 enum CollectedItem {
     /// A pre-aggregated node where all group-by and predicate dimensions
     /// are resolved. Points to a single row in the records table.
@@ -1398,17 +927,198 @@ enum CollectedItem {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::array::BinaryArray;
     use std::sync::Arc;
 
+    use datafusion::arrow::array::{ArrayRef, RecordBatchOptions, UInt32Array};
     use datafusion::arrow::array::{AsArray, Int64Array, StringArray};
+    use datafusion::arrow::compute::SortOptions;
     use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::row::{RowConverter, SortField};
+    use datafusion::logical_expr::EmitTo;
 
     use super::*;
     use crate::star_tree::builder::StarTreeBuilder;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
     // ─── Test helpers ────────────────────────────────────────────────────
+
+    /// The merged answer of a selection, as `DataFusion`'s final aggregate
+    /// gives it over the selected states: group columns, then one column per
+    /// requested metric (a distinct count as its sketch), ordered by group.
+    trait Query {
+        #[allow(clippy::too_many_arguments)]
+        fn query(
+            &self,
+            predicates: &[DimensionPredicate],
+            range_predicates: &[DimensionRangePredicate],
+            in_predicates: &[DimensionInPredicate],
+            exclusion_predicates: &[DimensionExclusionPredicate],
+            group_by: &[String],
+            agg_funcs: &[(String, AggregationFunction)],
+        ) -> Result<RecordBatch>;
+    }
+
+    impl Query for StarTreeQuerier<'_> {
+        fn query(
+            &self,
+            predicates: &[DimensionPredicate],
+            range_predicates: &[DimensionRangePredicate],
+            in_predicates: &[DimensionInPredicate],
+            exclusion_predicates: &[DimensionExclusionPredicate],
+            group_by: &[String],
+            agg_funcs: &[(String, AggregationFunction)],
+        ) -> Result<RecordBatch> {
+            let metrics = agg_funcs
+                .iter()
+                .map(|(column, function)| {
+                    self.index
+                        .metric_specs
+                        .iter()
+                        .position(|(c, f)| c == column && f == function)
+                        .with_context(|| {
+                            format!(
+                                "metric ({column}, {function:?}) not found in index metric_specs"
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut selection = self.select(
+                predicates,
+                range_predicates,
+                in_predicates,
+                exclusion_predicates,
+                group_by,
+            )?;
+            let mut parts = Vec::new();
+            while let Some(rows) = selection.next_rows(self.index, &metrics, 8192)? {
+                parts.push(rows);
+            }
+
+            let group_types: Vec<DataType> = group_by
+                .iter()
+                .map(|name| {
+                    let i = self.find_dimension_index(name, self.index.dictionaries.len())?;
+                    Ok(self.index.dictionaries[i].data_type())
+                })
+                .collect::<Result<_>>()?;
+            let width = group_by.len();
+            let concat_column = |column: Vec<&ArrayRef>, data_type: &DataType| -> ArrayRef {
+                if column.is_empty() {
+                    return datafusion::arrow::array::new_empty_array(data_type);
+                }
+                let column: Vec<&dyn datafusion::arrow::array::Array> =
+                    column.iter().map(|a| a.as_ref()).collect();
+                concat(&column).expect("concat")
+            };
+            let groups: Vec<ArrayRef> = (0..width)
+                .map(|i| {
+                    concat_column(
+                        parts.iter().map(|p| &p.groups[i]).collect(),
+                        &group_types[i],
+                    )
+                })
+                .collect();
+            let total: usize = parts.iter().map(|p| p.rows).sum();
+
+            let mut ids = vec![0usize; total];
+            let mut firsts: Vec<u32> = Vec::new();
+            if width == 0 {
+                firsts.extend((total > 0).then_some(0));
+            } else {
+                let converter = RowConverter::new(
+                    group_types
+                        .iter()
+                        .map(|t| {
+                            SortField::new_with_options(
+                                t.clone(),
+                                SortOptions {
+                                    descending: false,
+                                    nulls_first: false,
+                                },
+                            )
+                        })
+                        .collect(),
+                )?;
+                let keys = converter.convert_columns(&groups)?;
+                let mut by_key = std::collections::BTreeMap::new();
+                for row in 0..total {
+                    by_key.entry(keys.row(row)).or_insert(row);
+                }
+                firsts.extend(by_key.values().map(|&row| row as u32));
+                let numbers: HashMap<_, _> =
+                    by_key.keys().enumerate().map(|(n, k)| (*k, n)).collect();
+                for row in 0..total {
+                    ids[row] = numbers[&keys.row(row)];
+                }
+            }
+
+            let mut fields = Vec::new();
+            let mut columns = Vec::new();
+            for (name, array) in group_by.iter().zip(&groups) {
+                let column = take(array, &UInt32Array::from(firsts.clone()), None)?;
+                fields.push(Field::new(name, column.data_type().clone(), true));
+                columns.push(column);
+            }
+            let mut state_column = 0;
+            for (column, function) in agg_funcs {
+                let state_type = self.index.state_schema.field(
+                    self.index
+                        .metric_specs
+                        .iter()
+                        .position(|(c, f)| c == column && f == function)
+                        .expect("resolved above"),
+                );
+                let states = concat_column(
+                    parts.iter().map(|p| &p.states[state_column]).collect(),
+                    state_type.data_type(),
+                );
+                state_column += 1;
+                // A count of counts is their sum.
+                let merge = if *function == AggregationFunction::Count {
+                    AggregationFunction::Sum
+                } else {
+                    *function
+                };
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "s",
+                    states.data_type().clone(),
+                    true,
+                )]));
+                let config = StarTreeConfig {
+                    dimensions_split_order: vec!["s".to_owned()],
+                    metric_aggregations: vec![MetricAggregation {
+                        column: "s".to_owned(),
+                        functions: vec![merge],
+                    }],
+                    max_leaf_records: 1,
+                };
+                let metric = crate::star_tree::state::metrics(&config, &schema)?.remove(0);
+                let mut accumulator = crate::star_tree::state::accumulator(&metric.expr)?;
+                let array = if total == 0 {
+                    datafusion::arrow::array::new_empty_array(states.data_type())
+                } else if merge == AggregationFunction::DistinctCountHll {
+                    accumulator.merge_batch(&[states], &ids, firsts.len())?;
+                    accumulator.state(EmitTo::All)?.remove(0)
+                } else {
+                    accumulator.update_batch(&[states], &ids, None, firsts.len())?;
+                    accumulator.evaluate(EmitTo::All)?
+                };
+                fields.push(Field::new(
+                    format!("{column}_{function:?}"),
+                    array.data_type().clone(),
+                    true,
+                ));
+                columns.push(array);
+            }
+            Ok(RecordBatch::try_new_with_options(
+                Arc::new(Schema::new(fields)),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(firsts.len())),
+            )?)
+        }
+    }
 
     fn test_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -3391,8 +3101,8 @@ mod tests {
     // ─── Typed (integer, date, boolean) dimensions ───────────────────────
 
     use datafusion::arrow::array::{
-        ArrayRef, BooleanArray, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array,
-        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        BooleanArray, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array, UInt8Array,
+        UInt16Array, UInt64Array,
     };
     use datafusion::arrow::util::display::array_value_to_string;
 

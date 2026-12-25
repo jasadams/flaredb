@@ -1,8 +1,10 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT event_type, COUNT(*) FROM events WHERE event_time >= '2026-05-26 00:00:00' GROUP BY event_type"
 expression: text
 ---
 ProjectionExec: expr=[event_type@0 as event_type, count(Int64(1))@1 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[event_type], aggregates=1
+  AggregateExec: mode=FinalPartitioned, gby=[event_type@0 as event_type], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([event_type@0], 4), input_partitions=1
+      StarTreeStatsExec
+        StarTreeStateExec: table=events, segments=1, indexed=1

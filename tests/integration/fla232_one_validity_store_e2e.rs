@@ -147,21 +147,16 @@ async fn managed(
     (rows, path)
 }
 
-async fn assert_winners(
-    ctx: &datafusion::prelude::SessionContext,
-    expected: &[&str],
-    total_segments: usize,
-) {
+async fn assert_winners(ctx: &datafusion::prelude::SessionContext, expected: &[&str]) {
     let (rows, _) = managed(ctx, "SELECT * FROM accounts ORDER BY id").await;
     assert_eq!(rows, expected, "SELECT * excludes replaced rows");
     let (count, path) = managed(ctx, "SELECT COUNT(*) FROM accounts").await;
     assert_eq!(count, [expected.len().to_string()]);
-    assert!(
-        matches!(path.path, QueryPath::SegmentQuery | QueryPath::MetadataOnly),
-        "upsert COUNT(*) takes the SegmentQuery path (metadata-only COUNT is a \
-         validity-aware segment query now that the admitted wrapper is gone): {path:?}"
+    assert_eq!(
+        path.path,
+        QueryPath::MetadataOnly,
+        "COUNT(*) is left to DataFusion, which answers it from validity-aware row counts: {path:?}"
     );
-    assert_eq!(path.total_segments, total_segments, "{path:?}");
     let (filtered, _) = managed(ctx, "SELECT * FROM accounts WHERE id >= 4 ORDER BY id").await;
     let from_four: Vec<&str> = expected
         .iter()
@@ -333,7 +328,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     assert_eq!(loaded, 3, "one of key 5's two rows is stored");
     let winners = ["1,l1", "2,b2", "3,b3", "4,l4", "5,d5"];
     // No manual refresh: the load publishes through the provider.
-    assert_winners(&live, &winners, 3).await;
+    assert_winners(&live, &winners).await;
     assert_only_expected_files(&data_dir);
 
     // The mutable tier: key 2 arrives again (superseding the sealed row of the
@@ -357,7 +352,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     // invalidation as one snapshot.
     live_provider.publish_current("accounts").unwrap();
     let with_mutable = ["1,l1", "2,m2", "3,b3", "4,l4", "5,d5", "6,m6"];
-    assert_winners(&live, &with_mutable, 4).await;
+    assert_winners(&live, &with_mutable).await;
 
     // A later streamed key still finds the loaded row in the key index.
     assert_eq!(
@@ -390,7 +385,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
     drop(server);
     drop(sealed);
     let restarted = start(&data_dir).await;
-    assert_winners(&restarted.ctx, &with_mutable, 4).await;
+    assert_winners(&restarted.ctx, &with_mutable).await;
     assert_only_expected_files(&data_dir);
 }
 

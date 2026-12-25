@@ -1,8 +1,18 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT event_date, DISTINCTCOUNTHLL(user_id) AS d FROM events WHERE event_time >= '2026-06-01 09:00:00.500' GROUP BY event_date"
 expression: text
 ---
 ProjectionExec: expr=[event_date@0 as event_date, distinctcounthll(events.user_id)@1 as d]
-  CooperativeExec
-    SegmentQueryExec: segments=4, group_by=[event_date], aggregates=1
+  AggregateExec: mode=FinalPartitioned, gby=[event_date@0 as event_date], aggr=[distinctcounthll(events.user_id)]
+    RepartitionExec: partitioning=Hash([event_date@0], 4), input_partitions=7
+      StarTreeStatsExec
+        UnionExec
+          AggregateExec: mode=Partial, gby=[event_date@1 as event_date], aggr=[distinctcounthll(events.user_id)]
+            UnionExec
+              FilterExec: event_time@0 >= 1780304400500, projection=[user_id@1, event_date@2]
+                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[event_time, user_id, event_date], file_type=parquet
+              FilterExec: event_time@0 >= 1780304400500, projection=[user_id@1, event_date@2]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+          StarTreeStateExec: table=events, segments=4, indexed=2

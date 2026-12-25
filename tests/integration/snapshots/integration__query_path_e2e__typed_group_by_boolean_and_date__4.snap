@@ -1,7 +1,9 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT day, MAX(amount) FROM t GROUP BY day"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=2, group_by=[day], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[day@0 as day], aggr=[max(t.amount)]
+  RepartitionExec: partitioning=Hash([day@0], 4), input_partitions=2
+    StarTreeStatsExec
+      StarTreeStateExec: table=t, segments=2, indexed=2

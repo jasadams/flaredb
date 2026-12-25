@@ -1024,7 +1024,7 @@ fn collect_column_as_strings(
 ///     `segment_dir/data.parquet` is absent (bloom is embedded in the Parquet)
 ///     → `bloom_proves_absent` never prunes.
 ///
-/// With both disabled, `build_filter` falls through to loading the (multi-MB)
+/// With both disabled, `count_filter` falls through to loading the (multi-MB)
 /// inverted index for EVERY segment to discover which ones match — so a single
 /// high-cardinality point lookup loads all N inverted indexes at plan time.
 /// On the live arcstream stack this is ~5.9s for 122 segments.
@@ -1138,7 +1138,7 @@ async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
          the matching segment). {loaded} == {NUM_SEGMENTS} means stats/bloom pruning is \
          disabled on S3 segments (both read a local data.parquet that does not exist), so \
          planning fell through to loading every segment's inverted index. See \
-         segment_indexes.rs::load_column_stats / ::bloom and parquet_segment.rs::build_filter."
+         segment_indexes.rs::load_column_stats / ::bloom and parquet_segment.rs::count_filter."
     );
 }
 

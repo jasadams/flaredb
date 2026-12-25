@@ -1,7 +1,17 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: SELECT SUM(amount) FROM t WHERE region > 8 AND region < 11
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=3, group_by=[], aggregates=1
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    StarTreeStatsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+          UnionExec
+            FilterExec: region@0 > 8 AND region@0 < 11, projection=[amount@1]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[region, amount], file_type=parquet
+            FilterExec: region@0 > 8 AND region@0 < 11, projection=[amount@1]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+        StarTreeStateExec: table=t, segments=3, indexed=1

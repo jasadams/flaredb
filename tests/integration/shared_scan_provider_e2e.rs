@@ -22,12 +22,11 @@ use rust_olap::catalog::Catalog;
 use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
-use rust_olap::query_exec::{SegmentQueryPlanner, execute_scan_query_public};
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
-use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, reaggregate};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 use rust_olap::table_provider::FlareTable;
 
 fn catalog_schema(catalog: &Arc<RwLock<Catalog>>) -> SchemaRef {
@@ -178,38 +177,15 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
     let ctx = SessionContext::new();
     ctx.register_table("events", Arc::clone(&provider) as Arc<dyn TableProvider>)
         .unwrap();
-    let request = AggregationRequest {
-        group_by: vec![],
-        aggregates: vec![
-            AggregateExpr {
-                column: "v".to_owned(),
-                function: AggFunction::Sum,
-            },
-            AggregateExpr {
-                column: "id".to_owned(),
-                function: AggFunction::DistinctCountHll,
-            },
-        ],
-        predicates: vec![],
-        range_predicates: vec![],
-        exclusion_predicates: vec![],
-        in_predicates: vec![],
-    };
-    let raw = execute_scan_query_public(&ctx, "events", &request)
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf().as_ref().clone());
+    let result = ctx
+        .sql("SELECT SUM(v), distinctcounthll(id) FROM events")
         .await
-        .unwrap();
-    let merged = reaggregate(
-        &[raw],
-        &request,
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    let result = rust_olap::segment_query::finalize_hll_columns(
-        &merged,
-        &request,
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(
         integer_result(&result, 0),
         30,
@@ -311,7 +287,9 @@ fn sealed_segment(
     let metadata = sealed_metadata(catalog, id);
     let location = metadata.parquet_location.clone();
     let size = std::fs::metadata(&location).unwrap().len();
-    let star_tree_hash = star_tree.as_ref().map(StarTreeConfig::config_hash);
+    let star_tree_hash = star_tree
+        .as_ref()
+        .map(|config| crate::common::config_hash(config, &schema));
     ParquetSegment::with_index_cache_and_location(
         root.join("tables/events").join(id),
         schema,
@@ -376,7 +354,7 @@ async fn mixed_index_fixture() -> (
     let registry = new_bitmap_registry();
     register_bitmap(&registry, "events", &indexed, (0u32..2).collect()).unwrap();
     let planner_sink = common::planner_sink(&root);
-    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
+    let planner = StarTreePlanner::new(Arc::clone(&catalog));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
@@ -569,7 +547,7 @@ async fn remote_old_object_never_uses_replacement_sidecar_row_positions() {
 }
 
 async fn uncached_index_change_uses_admitted_generation(replace: bool) {
-    let (tmp, ctx, registry, directory, cache, catalog) = mixed_index_fixture().await;
+    let (_tmp, ctx, registry, directory, cache, catalog) = mixed_index_fixture().await;
     let indexed_id = directory.file_name().unwrap().to_str().unwrap().to_owned();
     let plan = ctx
         .sql("SELECT SUM(v) FROM events")
@@ -580,39 +558,6 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
         .unwrap();
     assert_eq!(extract_query_path(&plan).indexed_segments, 1);
     assert_eq!(cache.stats().decoded_rows, 0);
-    let request = AggregationRequest {
-        group_by: vec![],
-        aggregates: vec![AggregateExpr {
-            column: "v".to_owned(),
-            function: AggFunction::Sum,
-        }],
-        predicates: vec![],
-        range_predicates: vec![],
-        exclusion_predicates: vec![],
-        in_predicates: vec![],
-    };
-    let guard = sealed_segment(
-        &catalog,
-        tmp.path(),
-        directory.file_name().unwrap().to_str().unwrap(),
-        Arc::new(
-            ctx.table("events")
-                .await
-                .unwrap()
-                .schema()
-                .as_arrow()
-                .clone(),
-        ),
-        Some(indexed_config()),
-        get_bitmap(&registry, "events", &indexed_id),
-        Arc::new(StarTreeIndexCache::new(0)),
-    );
-    assert!(rust_olap::segment_query::Segment::can_use_index(
-        &guard, &request
-    ));
-    assert!(rust_olap::segment_query::Segment::index_storage_available(
-        &guard, &request
-    ));
     if replace {
         let retired = directory.with_extension("retired");
         std::fs::rename(&directory, &retired).unwrap();
@@ -631,13 +576,6 @@ async fn uncached_index_change_uses_admitted_generation(replace: bool) {
             .expect("star-tree state");
         std::fs::remove_file(directory.join(&recorded.files[0])).unwrap();
     }
-    assert!(!rust_olap::segment_query::Segment::index_storage_available(
-        &guard, &request
-    ));
-    assert!(
-        rust_olap::segment_query::Segment::query_prepared_index(&guard, &request).is_err(),
-        "mutation between index classification and acquisition must not reopen live raw data"
-    );
     assert_eq!(
         get_bitmap(&registry, "events", &indexed_id).unwrap().len(),
         2,
@@ -755,8 +693,8 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
         4 * 1024 * 1024,
     ));
     let planner_sink = common::planner_sink(&root);
-    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog))
-        .with_object_store_config(Arc::clone(&config));
+    let planner =
+        StarTreePlanner::new(Arc::clone(&catalog)).with_object_store_config(Arc::clone(&config));
     let mut parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
@@ -768,7 +706,7 @@ async fn remote_indexed_fixture() -> RemoteIndexedFixture {
     parts.object_store = Some(config.clone());
     let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     let schema = catalog_schema(&catalog);
-    let star_tree_hash = index.config_hash();
+    let star_tree_hash = crate::common::config_hash(&index, &schema);
     let segment = Arc::new(
         ParquetSegment::with_index_cache_and_location(
             directory,
@@ -1013,7 +951,7 @@ async fn mutable_sealed_upsert_fixture() -> (
         Arc::clone(&list),
     )])));
     let planner_sink = common::planner_sink(&temporary.path());
-    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
+    let planner = StarTreePlanner::new(Arc::clone(&catalog));
     let parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(&catalog)),
         StarTreeQueryPlanner {
@@ -1077,8 +1015,8 @@ async fn admitted_mutable_and_sealed_snapshot_survives_completed_primary_key_rep
         .create_physical_plan()
         .await
         .unwrap();
-    assert_eq!(extract_query_path(&old).path, QueryPath::SegmentQuery);
-    assert_eq!(extract_query_path(&old).total_segments, 2);
+    // No index takes part, so this is DataFusion's own scan.
+    assert_eq!(extract_query_path(&old).path, QueryPath::DataFusionScan);
     let schema = ctx.table_provider("events").await.unwrap().schema();
     // Finish both storage operations before resuming the prepared query. These
     // are the native append and immutable invalidation operations used by ingestion.

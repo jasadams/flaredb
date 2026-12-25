@@ -1,7 +1,16 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT region, SUM(amount) FROM t WHERE region IN (10, 7, 9) GROUP BY region"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=3, group_by=[region], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([region@0], 4), input_partitions=5
+    StarTreeStatsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[region@0 as region], aggr=[sum(t.amount)]
+          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+            UnionExec
+              DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[region, amount], file_type=parquet, predicate=(region@0 = 10 OR region@0 = 7 OR region@0 = 9) AND (region@0 = 10 OR region@0 = 7 OR region@0 = 9), pruning_predicate=(region_null_count@2 != row_count@3 AND region_min@0 <= 10 AND 10 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 7 AND 7 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1) AND (region_null_count@2 != row_count@3 AND region_min@0 <= 10 AND 10 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 7 AND 7 <= region_max@1 OR region_null_count@2 != row_count@3 AND region_min@0 <= 9 AND 9 <= region_max@1), required_guarantees=[region in (10, 7, 9)]
+              FilterExec: region@0 = 10 OR region@0 = 7 OR region@0 = 9
+                DataSourceExec: partitions=1, partition_sizes=[1]
+        StarTreeStateExec: table=t, segments=3, indexed=1

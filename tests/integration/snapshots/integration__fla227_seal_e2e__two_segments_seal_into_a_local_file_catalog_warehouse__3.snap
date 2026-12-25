@@ -1,8 +1,7 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: SELECT COUNT(*) FROM events
 expression: text
 ---
-ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[], aggregates=1
+ProjectionExec: expr=[6 as count(*)]
+  PlaceholderRowExec

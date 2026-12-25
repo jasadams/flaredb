@@ -16,9 +16,9 @@ use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::catalog::Catalog;
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 use crate::common;
@@ -147,7 +147,7 @@ fn build_session(
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
     let planner_sink = common::planner_sink(&data_dir);
     let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(catalog)).with_object_store_config(Arc::clone(config));
+        StarTreePlanner::new(Arc::clone(catalog)).with_object_store_config(Arc::clone(config));
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],

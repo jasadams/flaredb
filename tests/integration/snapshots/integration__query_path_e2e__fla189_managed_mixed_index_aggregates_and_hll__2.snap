@@ -1,8 +1,18 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT SUM(duration_ms),MIN(duration_ms),MAX(duration_ms),COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'"
 expression: text
 ---
 ProjectionExec: expr=[sum(events.duration_ms)@0 as sum(events.duration_ms), min(events.duration_ms)@1 as min(events.duration_ms), max(events.duration_ms)@2 as max(events.duration_ms), count(Int64(1))@3 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=3, group_by=[], aggregates=4
+  AggregateExec: mode=Final, gby=[], aggr=[sum(events.duration_ms), min(events.duration_ms), max(events.duration_ms), count(Int64(1))]
+    CoalescePartitionsExec
+      StarTreeStatsExec
+        UnionExec
+          AggregateExec: mode=Partial, gby=[], aggr=[sum(events.duration_ms), min(events.duration_ms), max(events.duration_ms), count(Int64(1))]
+            UnionExec
+              FilterExec: event_hour@0 >= 2026-10-29 13, projection=[duration_ms@1]
+                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[event_hour, duration_ms], file_type=parquet
+              FilterExec: event_hour@0 >= 2026-10-29 13, projection=[duration_ms@1]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+          StarTreeStateExec: table=events, segments=3, indexed=1

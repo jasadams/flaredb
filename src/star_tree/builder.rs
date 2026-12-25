@@ -1,17 +1,21 @@
 use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
+use datafusion::arrow::array::{ArrayRef, RecordBatchOptions};
+use datafusion::arrow::compute::interleave;
+use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::record_batch::RecordBatch;
 
-use super::aggregate::SortedSegment;
 use super::config::{AggregationFunction, StarTreeConfig};
-use super::dictionary::DimensionDictionary;
-use super::dictionary::STAR_VALUE;
+use super::dictionary::{DimensionDictionary, STAR_VALUE, encode_dimension_ids};
 use super::format::{IndexParts, unpack_bits, write_index};
 use super::memory::{BuildMemory, Held};
-use super::records::{BUFFER_BYTES, Extent, RecordFile, RecordLayout, RowMerger};
+use super::records::{BUFFER_BYTES, Extent, RecordFile, RecordLayout};
+use super::state::{self, Accumulators, Metric};
 use crate::index_staging::IndexStaging;
 
 // ─── Constants ──────────────────────────────────────────────────────────
@@ -23,11 +27,9 @@ pub const DOCS_PER_CHUNK: usize = 1000;
 /// Maximum bytes for the per-index chunk cache (1 MB).
 const CHUNK_CACHE_MAX_BYTES: usize = 1024 * 1024;
 
-// ─── Metric column type tags ────────────────────────────────────────────
-
-pub const METRIC_TAG_INT64: u8 = 0;
-pub const METRIC_TAG_FLOAT64: u8 = 1;
-pub const METRIC_TAG_BINARY: u8 = 2;
+/// Rows handed to the accumulators at a time, and groups they hold before
+/// their states are written.
+const BLOCK_ROWS: usize = 8192;
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -109,6 +111,9 @@ impl BitPackedColumn {
 
 /// File-backed lazy metric reader. Reads and decompresses individual
 /// chunks on demand, caching recently used chunks in a bounded LRU cache.
+///
+/// A chunk holds one metric's state columns for [`DOCS_PER_CHUNK`] documents,
+/// as an LZ4-compressed Arrow IPC stream.
 #[derive(Debug)]
 pub struct FileMetricReader {
     file: std::fs::File,
@@ -126,262 +131,68 @@ impl FileMetricReader {
         }
     }
 
-    /// Read an i64 value at the given column and doc ID, `None` if NULL.
-    pub fn read_i64(&self, col: usize, doc_id: usize) -> Result<Option<i64>> {
-        let chunk_data = self.ensure_chunk(col, doc_id)?;
-        let meta = &self.columns[col];
-        if meta.tag != METRIC_TAG_INT64 {
-            bail!(
-                "type mismatch: expected Int64 (tag {METRIC_TAG_INT64}), got tag {}",
-                meta.tag
-            );
-        }
-        Self::read_i64_from_chunk(&chunk_data, doc_id % DOCS_PER_CHUNK)
-    }
-
-    /// Read an f64 value at the given column and doc ID, `None` if NULL.
-    pub fn read_f64(&self, col: usize, doc_id: usize) -> Result<Option<f64>> {
-        let chunk_data = self.ensure_chunk(col, doc_id)?;
-        let meta = &self.columns[col];
-        if meta.tag != METRIC_TAG_FLOAT64 {
-            bail!(
-                "type mismatch: expected Float64 (tag {METRIC_TAG_FLOAT64}), got tag {}",
-                meta.tag
-            );
-        }
-        Self::read_f64_from_chunk(&chunk_data, doc_id % DOCS_PER_CHUNK)
-    }
-
-    /// Read a binary value at the given column and doc ID.
+    /// The state columns of metric `metric` for the documents of chunk
+    /// `chunk_idx`, from the cache or the file.
     ///
-    /// Uses the per-doc offset table for O(1) access (no linear scan).
-    pub fn read_bytes(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
-        let chunk_data = self.ensure_chunk(col, doc_id)?;
-        let meta = &self.columns[col];
-        if meta.tag != METRIC_TAG_BINARY {
-            bail!(
-                "type mismatch: expected Binary (tag {METRIC_TAG_BINARY}), got tag {}",
-                meta.tag
-            );
-        }
-        let doc_in_chunk = doc_id % DOCS_PER_CHUNK;
-        Self::read_bytes_from_chunk(&chunk_data, doc_in_chunk).map(<[u8]>::to_vec)
-    }
-
-    /// Ensure the chunk containing `doc_id` for column `col` is in the
-    /// cache, reading and decompressing from disk if necessary. Returns
-    /// an `Arc<[u8]>` — cheap to clone (refcount bump only).
-    #[allow(clippy::significant_drop_tightening)]
-    fn ensure_chunk(&self, col: usize, doc_id: usize) -> Result<Arc<[u8]>> {
-        let chunk_idx = doc_id / DOCS_PER_CHUNK;
-        self.ensure_chunk_by_idx(col, chunk_idx)
-    }
-
-    /// Ensure the chunk at `(col, chunk_idx)` is in the cache, reading and
-    /// decompressing from disk if necessary. Returns an `Arc<[u8]>`.
-    #[allow(clippy::significant_drop_tightening)]
-    fn ensure_chunk_by_idx(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
-        let key = (col, chunk_idx);
-
-        // Check cache first.
-        {
-            let cache = self
-                .chunk_cache
-                .lock()
-                .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))?;
-            if let Some(data) = cache.get(&key) {
-                return Ok(Arc::clone(data));
-            }
+    /// # Errors
+    ///
+    /// There is no such chunk, or it cannot be read or decoded.
+    pub fn chunk(&self, metric: usize, chunk_idx: usize) -> Result<RecordBatch> {
+        let key = (metric, chunk_idx);
+        if let Some(batch) = self.cache()?.get(&key) {
+            return Ok(batch.clone());
         }
 
-        // Cache miss: read from file.
-        let meta = &self.columns[col];
-        if chunk_idx >= meta.chunks.len() {
-            bail!(
-                "chunk index {chunk_idx} out of bounds for col {col} \
-                 (num chunks = {})",
+        let meta = self
+            .columns
+            .get(metric)
+            .with_context(|| format!("no metric column {metric}"))?;
+        let entry = meta.chunks.get(chunk_idx).with_context(|| {
+            format!(
+                "chunk index {chunk_idx} out of bounds for metric {metric} (num chunks = {})",
                 meta.chunks.len()
-            );
-        }
-        let entry = &meta.chunks[chunk_idx];
+            )
+        })?;
         let file_offset = meta.base_offset + u64::from(entry.compressed_offset);
         let compressed_len = entry.compressed_len as usize;
 
         let mut compressed = vec![0u8; compressed_len];
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.file
-                .read_at(&mut compressed, file_offset)
-                .with_context(|| {
-                    format!(
-                        "failed to read chunk data at offset {file_offset}, len {compressed_len}"
-                    )
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            bail!("FileMetricReader requires Unix (read_at support)");
-        }
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut compressed, file_offset)
+            .with_context(|| {
+                format!("failed to read chunk data at offset {file_offset}, len {compressed_len}")
+            })?;
+        let bytes = lz4_flex::decompress(&compressed, entry.uncompressed_len as usize)
+            .context("failed to LZ4-decompress metric chunk")?;
+        let batch = StreamReader::try_new(Cursor::new(bytes), None)
+            .context("failed to read a metric chunk")?
+            .next()
+            .context("a metric chunk holds no batch")?
+            .context("failed to decode a metric chunk")?;
 
-        let decompressed: Arc<[u8]> =
-            lz4_flex::decompress(&compressed, entry.uncompressed_len as usize)
-                .context("failed to LZ4-decompress metric chunk")?
-                .into();
+        self.cache()?.insert(key, batch.clone());
+        Ok(batch)
+    }
 
-        // Insert into cache.
-        let mut cache = self
-            .chunk_cache
+    fn cache(&self) -> Result<std::sync::MutexGuard<'_, ChunkCache>> {
+        self.chunk_cache
             .lock()
-            .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))?;
-        cache.insert(key, Arc::clone(&decompressed));
-
-        Ok(decompressed)
+            .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))
     }
 
     pub fn estimated_byte_size(&self) -> usize {
-        // Chunk directory metadata + cache budget + Arc overhead per entry.
+        // Chunk directory metadata + cache budget.
         let dir_bytes: usize = self
             .columns
             .iter()
             .map(|c| c.chunks.len() * std::mem::size_of::<ChunkEntry>())
             .sum();
-        // Arc<[u8]> has 2×usize overhead (strong + weak count) per allocation.
         dir_bytes + CHUNK_CACHE_MAX_BYTES
-    }
-
-    // ── Chunk-level batch-read methods ─────────────────────────────────
-
-    /// The metric type tag of a column.
-    ///
-    /// # Errors
-    ///
-    /// `col` is not a column of this index.
-    pub fn metric_tag(&self, col: usize) -> Result<u8> {
-        self.columns
-            .get(col)
-            .map(|column| column.tag)
-            .with_context(|| format!("no metric column {col}"))
-    }
-
-    /// Fetch a decompressed chunk by column and chunk index. Returns an
-    /// `Arc<[u8]>` — cheap to clone (refcount bump only).
-    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
-        self.ensure_chunk_by_idx(col, chunk_idx)
-    }
-
-    /// Read an i64 value directly from a decompressed chunk buffer, `None`
-    /// if NULL. `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
-    pub fn read_i64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<Option<i64>> {
-        Ok(Self::read_number_from_chunk(chunk, doc_in_chunk)?.map(i64::from_le_bytes))
-    }
-
-    /// Read an f64 value directly from a decompressed chunk buffer, `None`
-    /// if NULL. `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
-    pub fn read_f64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<Option<f64>> {
-        Ok(Self::read_number_from_chunk(chunk, doc_in_chunk)?.map(f64::from_le_bytes))
-    }
-
-    /// The eight bytes of a value in a numeric chunk, or `None` if the chunk's
-    /// validity bitmap says it is NULL.
-    ///
-    /// Numeric chunk layout:
-    /// ```text
-    /// [u32 num_docs_in_chunk]
-    /// [8 bytes] x num_docs_in_chunk
-    /// [validity bitmap, only if a value is NULL]
-    /// ```
-    fn read_number_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<Option<[u8; 8]>> {
-        let (header, body) = chunk
-            .split_first_chunk::<4>()
-            .context("numeric chunk too short for header")?;
-        let num_docs = u32::from_le_bytes(*header) as usize;
-        if doc_in_chunk >= num_docs {
-            bail!("doc_in_chunk {doc_in_chunk} >= num_docs_in_chunk {num_docs}");
-        }
-        let (values, validity) = body
-            .split_at_checked(num_docs * 8)
-            .context("numeric chunk truncated")?;
-        if !validity.is_empty() {
-            let byte = validity
-                .get(doc_in_chunk / 8)
-                .context("numeric chunk validity bitmap truncated")?;
-            if byte & (1 << (doc_in_chunk % 8)) == 0 {
-                return Ok(None);
-            }
-        }
-        values[doc_in_chunk * 8..]
-            .first_chunk::<8>()
-            .copied()
-            .map(Some)
-            .context("numeric chunk truncated")
-    }
-
-    /// Read a binary value directly from a decompressed chunk buffer using
-    /// the per-doc offset table (v4 indexed Binary chunk format).
-    /// `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
-    ///
-    /// Binary chunk layout:
-    /// ```text
-    /// [u32 num_docs_in_chunk]
-    /// [u32 offset_0] [u32 offset_1] ... [u32 offset_{n-1}]
-    /// [values area: len-prefixed binary values]
-    /// ```
-    pub fn read_bytes_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<&[u8]> {
-        if chunk.len() < 4 {
-            bail!("Binary chunk too short for header");
-        }
-        let num_docs = u32::from_le_bytes(
-            chunk[0..4]
-                .try_into()
-                .context("num_docs should be 4 bytes")?,
-        ) as usize;
-
-        if doc_in_chunk >= num_docs {
-            bail!("doc_in_chunk {doc_in_chunk} >= num_docs_in_chunk {num_docs}");
-        }
-
-        let offsets_start = 4;
-        let offsets_end = offsets_start + num_docs * 4;
-        if offsets_end > chunk.len() {
-            bail!("Binary chunk too short for offset table");
-        }
-
-        let values_area_start = offsets_end;
-
-        // Read the offset for this doc.
-        let off_pos = offsets_start + doc_in_chunk * 4;
-        let value_offset = u32::from_le_bytes(
-            chunk[off_pos..off_pos + 4]
-                .try_into()
-                .context("offset should be 4 bytes")?,
-        ) as usize;
-
-        let abs_offset = values_area_start + value_offset;
-        if abs_offset + 4 > chunk.len() {
-            bail!("Binary chunk truncated at doc {doc_in_chunk} length prefix");
-        }
-
-        let vlen = u32::from_le_bytes(
-            chunk[abs_offset..abs_offset + 4]
-                .try_into()
-                .context("binary value length should be 4 bytes")?,
-        ) as usize;
-
-        let data_start = abs_offset + 4;
-        if data_start + vlen > chunk.len() {
-            bail!("Binary chunk truncated at doc {doc_in_chunk} value data");
-        }
-
-        Ok(&chunk[data_start..data_start + vlen])
     }
 }
 
-/// Metadata for a single metric column in the chunked format.
+/// Metadata for a single metric in the chunked format.
 #[derive(Debug)]
 pub struct MetricColumnMeta {
-    /// Type tag (`METRIC_TAG_INT64`, etc.).
-    pub tag: u8,
     /// File offset where chunk data starts (absolute).
     pub base_offset: u64,
     /// Chunk directory entries.
@@ -400,13 +211,11 @@ pub struct ChunkEntry {
     pub uncompressed_len: u32,
 }
 
-/// Bounded LRU cache for decompressed metric chunks.
-///
-/// Stores `Arc<[u8]>` so callers get a cheap refcount bump instead of
-/// cloning the entire decompressed buffer on every access.
+/// Bounded LRU cache for decoded metric chunks. A batch's columns are shared,
+/// so handing one out copies nothing.
 #[derive(Debug)]
 struct ChunkCache {
-    entries: HashMap<(usize, usize), Arc<[u8]>>,
+    entries: HashMap<(usize, usize), RecordBatch>,
     order: VecDeque<(usize, usize)>,
     current_bytes: usize,
     max_bytes: usize,
@@ -422,19 +231,22 @@ impl ChunkCache {
         }
     }
 
-    fn get(&self, key: &(usize, usize)) -> Option<&Arc<[u8]>> {
+    fn get(&self, key: &(usize, usize)) -> Option<&RecordBatch> {
         self.entries.get(key)
     }
 
-    fn insert(&mut self, key: (usize, usize), data: Arc<[u8]>) {
-        let data_len = data.len();
+    fn insert(&mut self, key: (usize, usize), data: RecordBatch) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let data_len = data.get_array_memory_size();
 
         // Evict LRU entries until there is room.
         while self.current_bytes + data_len > self.max_bytes
             && let Some(evict_key) = self.order.pop_front()
         {
             if let Some(evicted) = self.entries.remove(&evict_key) {
-                self.current_bytes -= evicted.len();
+                self.current_bytes -= evicted.get_array_memory_size();
             }
         }
 
@@ -470,6 +282,9 @@ pub struct StarTreeIndex {
     /// Number of documents in the index.
     pub num_docs: usize,
 
+    /// The state columns of every metric, side by side.
+    pub state_schema: SchemaRef,
+
     /// Metric data, read from the index file as needed.
     pub metric_store: FileMetricReader,
 }
@@ -482,6 +297,7 @@ impl std::fmt::Debug for StarTreeIndex {
             .field("metric_specs", &self.metric_specs)
             .field("dim_columns", &self.dim_columns.len())
             .field("num_docs", &self.num_docs)
+            .field("state_schema", &self.state_schema)
             .field("metric_store", &self.metric_store)
             .finish()
     }
@@ -512,13 +328,227 @@ impl StarTreeIndex {
     }
 }
 
+// ─── Sorted input ───────────────────────────────────────────────────────
+
+/// Phase 1 of a star-tree build: the segment's rows in dimension order, ready
+/// to be merged. Only dictionary IDs and a sort order are built; the metric
+/// values stay where they are in the input batches.
+struct SortedSegment<'a> {
+    batches: &'a [RecordBatch],
+    /// One dictionary per dimension column, in split order.
+    dictionaries: Vec<DimensionDictionary>,
+    /// The columns the metrics read, each once, and their positions in the
+    /// batches.
+    inputs: SchemaRef,
+    input_columns: Vec<usize>,
+    metrics: Vec<Metric>,
+    /// `ids[row * dimensions + dimension]`.
+    ids: Vec<i32>,
+    /// Row numbers in dimension order.
+    order: Vec<u32>,
+    /// The first row number of each batch.
+    batch_starts: Vec<usize>,
+}
+
+impl<'a> SortedSegment<'a> {
+    /// Encode the dimensions of `batches` and sort their rows by them.
+    ///
+    /// `charge` is told what the dictionaries will hold, and what the IDs and
+    /// the sort order take, before those are allocated.
+    fn new(
+        batches: &'a [RecordBatch],
+        config: &StarTreeConfig,
+        charge: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Self> {
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let order_bytes = rows * std::mem::size_of::<u32>();
+        let (dictionaries, ids) = encode_dimension_ids(
+            batches,
+            &config.dimensions_split_order,
+            |dictionaries, id_bytes| {
+                let dictionary_bytes: usize = dictionaries
+                    .iter()
+                    .map(DimensionDictionary::estimated_byte_size)
+                    .sum();
+                charge(dictionary_bytes + id_bytes + order_bytes)
+            },
+        )?;
+        if rows == 0 {
+            bail!("no rows to aggregate");
+        }
+
+        let schema = batches[0].schema();
+        let mut input_columns: Vec<usize> = Vec::new();
+        for metric in &config.metric_aggregations {
+            if metric.column == "*" {
+                continue;
+            }
+            let index = schema.index_of(&metric.column).with_context(|| {
+                format!(
+                    "metric column '{}' not found in batch schema",
+                    metric.column
+                )
+            })?;
+            if !input_columns.contains(&index) {
+                input_columns.push(index);
+            }
+        }
+        for &column in &input_columns {
+            let field = schema.field(column);
+            for batch in batches {
+                let same = batch.num_columns() > column
+                    && batch.schema().field(column).name() == field.name()
+                    && batch.column(column).data_type() == field.data_type();
+                if !same {
+                    bail!("metric column '{}' differs between batches", field.name());
+                }
+            }
+        }
+        let inputs: SchemaRef = Arc::new(Schema::new(
+            input_columns
+                .iter()
+                .map(|&column| {
+                    let field = schema.field(column);
+                    Field::new(field.name(), field.data_type().clone(), true)
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let metrics = state::metrics(config, &inputs)?;
+
+        let mut batch_starts = Vec::with_capacity(batches.len());
+        let mut start = 0;
+        for batch in batches {
+            batch_starts.push(start);
+            start += batch.num_rows();
+        }
+
+        let width = dictionaries.len();
+        let rows = u32::try_from(rows).context("too many rows for a star-tree build")?;
+        let mut order: Vec<u32> = (0..rows).collect();
+        // IDs are assigned in value order and the NULL ID is one past the last
+        // value, so this is ascending with NULLs last.
+        order.sort_unstable_by(|&a, &b| {
+            let key = |row: u32| &ids[row as usize * width..][..width];
+            key(a).cmp(key(b)).then(a.cmp(&b))
+        });
+
+        Ok(Self {
+            batches,
+            dictionaries,
+            inputs,
+            input_columns,
+            metrics,
+            ids,
+            order,
+            batch_starts,
+        })
+    }
+
+    /// The dimension IDs of row `row`.
+    fn key(&self, row: u32) -> &[i32] {
+        let width = self.dictionaries.len();
+        &self.ids[row as usize * width..][..width]
+    }
+
+    /// Each metric's argument arrays for `rows`.
+    fn arguments(&self, rows: &[u32]) -> Result<Vec<Vec<ArrayRef>>> {
+        let positions: Vec<(usize, usize)> = rows
+            .iter()
+            .map(|&row| {
+                let row = row as usize;
+                let batch = self.batch_starts.partition_point(|&start| start <= row) - 1;
+                (batch, row - self.batch_starts[batch])
+            })
+            .collect();
+        let columns = self
+            .input_columns
+            .iter()
+            .map(|&column| {
+                let sources: Vec<&dyn datafusion::arrow::array::Array> = self
+                    .batches
+                    .iter()
+                    .map(|batch| batch.column(column).as_ref())
+                    .collect();
+                Ok(interleave(&sources, &positions)?)
+            })
+            .collect::<Result<Vec<ArrayRef>>>()?;
+        let block = RecordBatch::try_new_with_options(
+            Arc::clone(&self.inputs),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+        )?;
+        self.metrics
+            .iter()
+            .map(|metric| {
+                metric
+                    .expr
+                    .expressions()
+                    .iter()
+                    .map(|argument| Ok(argument.evaluate(&block)?.into_array(block.num_rows())?))
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// Aggregate `order`, whose rows of one group are adjacent, a block at a time.
+///
+/// `feed` adds a block of rows to the accumulators, each with its group's
+/// number; `emit` is given the states of the groups gathered so far and the
+/// first row of each.
+fn aggregate_sorted(
+    order: &[u32],
+    same_group: impl Fn(u32, u32) -> bool,
+    accumulators: &mut Accumulators,
+    held: &Held,
+    mut feed: impl FnMut(&mut Accumulators, &[u32], &[usize], usize) -> Result<()>,
+    mut emit: impl FnMut(Vec<ArrayRef>, &[u32]) -> Result<()>,
+) -> Result<()> {
+    let mut rows = Vec::with_capacity(BLOCK_ROWS.min(order.len()));
+    let mut groups = Vec::with_capacity(rows.capacity());
+    let mut firsts = Vec::new();
+    for group in order.chunk_by(|&a, &b| same_group(a, b)) {
+        let index = firsts.len();
+        firsts.push(group[0]);
+        for &row in group {
+            rows.push(row);
+            groups.push(index);
+            if rows.len() == BLOCK_ROWS {
+                feed(accumulators, &rows, &groups, firsts.len())?;
+                held.set(accumulators.size())?;
+                rows.clear();
+                groups.clear();
+            }
+        }
+        if firsts.len() == BLOCK_ROWS {
+            if !rows.is_empty() {
+                feed(accumulators, &rows, &groups, firsts.len())?;
+                rows.clear();
+                groups.clear();
+            }
+            held.set(accumulators.size())?;
+            emit(accumulators.emit()?, &firsts)?;
+            firsts.clear();
+        }
+    }
+    if !rows.is_empty() {
+        feed(accumulators, &rows, &groups, firsts.len())?;
+    }
+    if !firsts.is_empty() {
+        held.set(accumulators.size())?;
+        emit(accumulators.emit()?, &firsts)?;
+    }
+    held.set(0)
+}
+
 // ─── Builder ─────────────────────────────────────────────────────────────
 
 /// Builds a star-tree index from raw `RecordBatch`es and a [`StarTreeConfig`],
 /// holding only the part of the tree it is working on.
 ///
 /// Follows Apache Pinot's `OffHeapSingleTreeBuilder`: the tree's rows are
-/// appended to a temporary file and never changed.
+/// appended to a temporary file and never changed. Each row holds `DataFusion`'s
+/// partial state of every configured aggregate, filled by its accumulators.
 ///
 /// 1. **Sort and aggregate** — one row per unique dimension combination, in
 ///    dimension order.
@@ -534,7 +564,7 @@ impl StarTreeIndex {
 pub struct StarTreeBuilder<'a> {
     records: RecordFile,
     layout: RecordLayout,
-    merger: RowMerger,
+    accumulators: Accumulators,
     max_leaf_records: usize,
     nodes: Vec<StarTreeNode>,
     /// Where each node's rows `[start_doc_id..end_doc_id)` are.
@@ -543,6 +573,7 @@ pub struct StarTreeBuilder<'a> {
     agg_rows: Vec<Extent>,
     num_docs: i32,
     nodes_held: Held,
+    accumulators_held: Held,
     memory: &'a BuildMemory,
 }
 
@@ -642,19 +673,11 @@ impl<'a> StarTreeBuilder<'a> {
         // Phase 1: sort and aggregate the raw records into the file.
         let segment_held = memory.buffer();
         let segment = SortedSegment::new(batches, config, |bytes| segment_held.set(bytes))?;
-        let layout = RecordLayout {
-            dimensions: segment.dictionaries.len(),
-            metrics: segment.metric_kinds(),
-        };
-        let metric_specs: Vec<(String, AggregationFunction)> = config
-            .metric_aggregations
+        let state_schema = state::state_schema(&segment.metrics);
+        let metric_specs: Vec<(String, AggregationFunction, usize)> = segment
+            .metrics
             .iter()
-            .flat_map(|metric| {
-                metric
-                    .functions
-                    .iter()
-                    .map(|&function| (metric.column.clone(), function))
-            })
+            .map(|metric| (metric.column.clone(), metric.function, metric.fields.len()))
             .collect();
 
         let records_held = memory.buffer();
@@ -662,27 +685,20 @@ impl<'a> StarTreeBuilder<'a> {
         records_held.set(3 * BUFFER_BYTES)?;
         let mut builder = StarTreeBuilder {
             records: RecordFile::create(&staging.path().join("records"))?,
-            merger: RowMerger::new(
-                layout.clone(),
-                metric_specs.iter().map(|&(_, function)| function).collect(),
-            ),
-            layout,
+            layout: RecordLayout::new(segment.dictionaries.len(), &state_schema)?,
+            accumulators: Accumulators::new(&segment.metrics)?,
             max_leaf_records: config.max_leaf_records,
             nodes: Vec::new(),
             node_rows: Vec::new(),
             agg_rows: Vec::new(),
             num_docs: 0,
             nodes_held: memory.buffer(),
+            accumulators_held: memory.buffer(),
             memory,
         };
 
-        let mut root_rows = Extent::default();
-        segment.for_each_record(&builder.layout, |record| {
-            let (_, extent) = append(&mut builder.records, &mut builder.num_docs, record)?;
-            root_rows.end = extent.end;
-            Ok(())
-        })?;
-        let dictionaries = segment.dictionaries_only();
+        let root_rows = builder.aggregate_input(&segment)?;
+        let dictionaries = segment.dictionaries;
         // Only the dictionaries are needed from here.
         segment_held.set(
             dictionaries
@@ -705,6 +721,7 @@ impl<'a> StarTreeBuilder<'a> {
             &IndexParts {
                 dictionaries: &dictionaries,
                 metric_specs: &metric_specs,
+                state_schema: &state_schema,
                 nodes: &builder.nodes,
                 num_docs: builder.num_docs,
                 layout: &builder.layout,
@@ -712,6 +729,46 @@ impl<'a> StarTreeBuilder<'a> {
             &mut builder.records,
             memory,
         )
+    }
+
+    /// Append one row per unique dimension combination of the input, in order.
+    /// Returns where they are.
+    fn aggregate_input(&mut self, segment: &SortedSegment<'_>) -> Result<Extent> {
+        let mut extent = Extent::default();
+        let block = self.memory.buffer();
+        let layout = &self.layout;
+        let records = &mut self.records;
+        let num_docs = &mut self.num_docs;
+        let mut record = Vec::new();
+        aggregate_sorted(
+            &segment.order,
+            |a, b| segment.key(a) == segment.key(b),
+            &mut self.accumulators,
+            &self.accumulators_held,
+            |accumulators, rows, groups, total| {
+                let arguments = segment.arguments(rows)?;
+                block.set(
+                    arguments
+                        .iter()
+                        .flatten()
+                        .map(|array| array.get_array_memory_size())
+                        .sum(),
+                )?;
+                accumulators.update(&arguments, groups, total)
+            },
+            |states, firsts| {
+                layout.encode(
+                    &states,
+                    |group| segment.key(firsts[group]),
+                    &mut record,
+                    |row| {
+                        extent.end = append(records, num_docs, row)?.1.end;
+                        Ok(())
+                    },
+                )
+            },
+        )?;
+        Ok(extent)
     }
 
     fn push_node(
@@ -823,10 +880,18 @@ impl<'a> StarTreeBuilder<'a> {
         if groups < 2 {
             return Ok(());
         }
+        self.push_star_child(level, count, &row)
+    }
 
-        // The star child: this node's rows with the split dimension starred,
-        // sorted by the dimensions after it (the ones before are equal
-        // throughout the node) and merged.
+    /// The star child of a node at `level`: its `count` rows with the split
+    /// dimension starred, sorted by the dimensions after it (the ones before are
+    /// equal throughout the node) and merged.
+    fn push_star_child<'row>(
+        &mut self,
+        level: usize,
+        count: usize,
+        row: &impl Fn(usize) -> &'row [u8],
+    ) -> Result<()> {
         let dimensions = self.layout.dimensions;
         let compare = |a: u32, b: u32| {
             let (a, b) = (row(a as usize), row(b as usize));
@@ -843,21 +908,52 @@ impl<'a> StarTreeBuilder<'a> {
             start: self.records.end(),
             end: self.records.end(),
         };
+        let layout = &self.layout;
+        let records = &mut self.records;
+        let num_docs = &mut self.num_docs;
+        let decoded = self.memory.buffer();
         let mut record = Vec::new();
-        let mut ids = vec![0; dimensions];
-        for group in order.chunk_by(|&a, &b| compare(a, b).is_eq()) {
-            self.merger.reset();
-            for &index in group {
-                self.merger.add(row(index as usize))?;
-            }
-            for (d, id) in ids.iter_mut().enumerate() {
-                *id = RecordLayout::dimension(row(group[0] as usize), d);
-            }
-            ids[level] = STAR_VALUE;
-            self.merger.encode(&mut record, &ids)?;
-            let (_, extent) = append(&mut self.records, &mut self.num_docs, &record)?;
-            star_rows.end = extent.end;
-        }
+        aggregate_sorted(
+            &order,
+            |a, b| compare(a, b).is_eq(),
+            &mut self.accumulators,
+            &self.accumulators_held,
+            |accumulators, rows, groups, total| {
+                let states = layout.decode(
+                    rows.iter()
+                        .map(|&index| layout.state_bytes(row(index as usize))),
+                )?;
+                decoded.set(
+                    states
+                        .iter()
+                        .map(|array| array.get_array_memory_size())
+                        .sum(),
+                )?;
+                accumulators.merge(&states, groups, total)
+            },
+            |states, firsts| {
+                let mut ids = Vec::with_capacity(firsts.len() * dimensions);
+                for &first in firsts {
+                    let first = row(first as usize);
+                    ids.extend((0..dimensions).map(|d| {
+                        if d == level {
+                            STAR_VALUE
+                        } else {
+                            RecordLayout::dimension(first, d)
+                        }
+                    }));
+                }
+                layout.encode(
+                    &states,
+                    |group| &ids[group * dimensions..][..dimensions],
+                    &mut record,
+                    |bytes| {
+                        star_rows.end = append(records, num_docs, bytes)?.1.end;
+                        Ok(())
+                    },
+                )
+            },
+        )?;
         self.push_node(
             node_id(level)?,
             STAR_VALUE,
@@ -870,7 +966,9 @@ impl<'a> StarTreeBuilder<'a> {
     fn create_aggregated_docs(&mut self, node: usize) -> Result<()> {
         let first_child = self.nodes[node].first_child_id;
         let mut ids = vec![0; self.layout.dimensions];
-        self.merger.reset();
+        // The encoded states of the rows being merged, and where each ends.
+        let mut states = Vec::new();
+        let mut ends = Vec::new();
 
         if first_child == -1 {
             // Leaf: aggregate its rows, keeping the first row's dimensions.
@@ -878,14 +976,22 @@ impl<'a> StarTreeBuilder<'a> {
             if rows.len()? == 0 {
                 bail!("cannot aggregate an empty star-tree node");
             }
-            let merger = &mut self.merger;
+            let layout = &self.layout;
+            let accumulators = &mut self.accumulators;
             let mut first = true;
-            self.records.for_each_row(&self.layout, rows, |row| {
+            self.records.for_each_row(layout, rows, |row| {
                 if first {
                     read_dimensions(row, &mut ids);
                     first = false;
                 }
-                merger.add(row)
+                states.extend_from_slice(layout.state_bytes(row));
+                ends.push(states.len());
+                if ends.len() == BLOCK_ROWS {
+                    merge_one_group(layout, accumulators, &states, &ends)?;
+                    states.clear();
+                    ends.clear();
+                }
+                Ok(())
             })?;
         } else {
             let children =
@@ -902,23 +1008,54 @@ impl<'a> StarTreeBuilder<'a> {
                 self.agg_rows[node] = self.agg_rows[star];
                 return Ok(());
             }
-            self.merger.reset();
             for (index, child) in children.enumerate() {
                 let row = self.records.read(self.agg_rows[child])?;
                 if index == 0 {
                     read_dimensions(&row, &mut ids);
                 }
-                self.merger.add(&row)?;
+                states.extend_from_slice(self.layout.state_bytes(&row));
+                ends.push(states.len());
             }
         }
+        if !ends.is_empty() {
+            merge_one_group(&self.layout, &mut self.accumulators, &states, &ends)?;
+        }
 
+        let merged = self.accumulators.emit()?;
         let mut record = Vec::new();
-        self.merger.encode(&mut record, &ids)?;
-        let (doc, extent) = append(&mut self.records, &mut self.num_docs, &record)?;
+        let mut appended = None;
+        let records = &mut self.records;
+        let num_docs = &mut self.num_docs;
+        self.layout.encode(
+            &merged,
+            |_| &ids,
+            &mut record,
+            |row| {
+                appended = Some(append(records, num_docs, row)?);
+                Ok(())
+            },
+        )?;
+        let (doc, extent) = appended.context("a star-tree node merged into no row")?;
         self.nodes[node].aggregated_doc_id = doc;
         self.agg_rows[node] = extent;
         Ok(())
     }
+}
+
+/// Merge the states in `states`, ending at each of `ends`, into one group.
+fn merge_one_group(
+    layout: &RecordLayout,
+    accumulators: &mut Accumulators,
+    states: &[u8],
+    ends: &[usize],
+) -> Result<()> {
+    let mut start = 0;
+    let arrays = layout.decode(ends.iter().map(|&end| {
+        let state = &states[start..end];
+        start = end;
+        state
+    }))?;
+    accumulators.merge(&arrays, &vec![0; ends.len()], 1)
 }
 
 fn read_dimensions(row: &[u8], ids: &mut [i32]) {
@@ -938,6 +1075,46 @@ fn append(records: &mut RecordFile, num_docs: &mut i32, row: &[u8]) -> Result<(i
         .checked_add(1)
         .context("star-tree exceeds i32::MAX documents, which its node format cannot address")?;
     Ok((doc, records.append(row)?))
+}
+
+#[cfg(test)]
+impl FileMetricReader {
+    /// The first state column of metric `metric` at document `doc_id`.
+    pub(crate) fn state_value(
+        &self,
+        metric: usize,
+        doc_id: usize,
+    ) -> Result<datafusion::scalar::ScalarValue> {
+        let batch = self.chunk(metric, doc_id / DOCS_PER_CHUNK)?;
+        Ok(datafusion::scalar::ScalarValue::try_from_array(
+            batch.column(0),
+            doc_id % DOCS_PER_CHUNK,
+        )?)
+    }
+
+    /// A `Int64` state value, `None` if NULL.
+    pub(crate) fn read_i64(&self, metric: usize, doc_id: usize) -> Result<Option<i64>> {
+        match self.state_value(metric, doc_id)? {
+            datafusion::scalar::ScalarValue::Int64(value) => Ok(value),
+            other => bail!("metric {metric} is not Int64: {other:?}"),
+        }
+    }
+
+    /// A `Float64` state value, `None` if NULL.
+    pub(crate) fn read_f64(&self, metric: usize, doc_id: usize) -> Result<Option<f64>> {
+        match self.state_value(metric, doc_id)? {
+            datafusion::scalar::ScalarValue::Float64(value) => Ok(value),
+            other => bail!("metric {metric} is not Float64: {other:?}"),
+        }
+    }
+
+    /// A `Binary` state value.
+    pub(crate) fn read_bytes(&self, metric: usize, doc_id: usize) -> Result<Vec<u8>> {
+        match self.state_value(metric, doc_id)? {
+            datafusion::scalar::ScalarValue::Binary(Some(value)) => Ok(value),
+            other => bail!("metric {metric} is not Binary: {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]

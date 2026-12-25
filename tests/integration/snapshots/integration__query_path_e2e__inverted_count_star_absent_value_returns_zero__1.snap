@@ -1,8 +1,10 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT COUNT(*) FROM inv WHERE tenant_id = 'beta'"
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=0, group_by=[], aggregates=1
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    StarTreeStatsExec
+      CooperativeExec
+        StarTreeStateExec: table=inv, segments=0, indexed=0

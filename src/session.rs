@@ -20,9 +20,9 @@ use crate::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use crate::index_cache::StarTreeIndexCache;
 use crate::object_storage::ObjectStorageConfig;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
-use crate::query_exec::SegmentQueryPlanner;
 use crate::schema_provider::OlapSchema;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use crate::star_tree::planner::StarTreePlanner;
 
 /// The engine's parts that make up one query session.
 pub struct SessionParts {
@@ -160,7 +160,7 @@ pub fn build_server_session(parts: ServerSessionParts) -> anyhow::Result<Session
     ));
     let optimizer =
         StarTreeOptimizer::new(Arc::clone(&catalog)).with_iceberg_registry(iceberg_registry);
-    let mut planner = SegmentQueryPlanner::new(catalog).with_iceberg_segment_source(iceberg_source);
+    let mut planner = StarTreePlanner::new(catalog).with_iceberg_segment_source(iceberg_source);
     if let Some(store) = &object_store {
         planner = planner.with_object_store_config(Arc::clone(store));
     }

@@ -986,9 +986,9 @@ mod tests {
     #[tokio::test]
     async fn http_query_information_schema_tables() {
         use datafusion::arrow::datatypes::{Field, Schema};
-        use rust_olap::query_exec::SegmentQueryPlanner;
         use rust_olap::schema_provider::OlapSchema;
         use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+        use rust_olap::star_tree::planner::StarTreePlanner;
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -1026,7 +1026,7 @@ mod tests {
             .await
             .expect("open sink"),
         );
-        let planner = SegmentQueryPlanner::new(Arc::clone(&catalog_arc));
+        let planner = StarTreePlanner::new(Arc::clone(&catalog_arc));
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
@@ -1444,7 +1444,7 @@ mod tests {
             json["result_table"].is_object(),
             "response should contain result_table"
         );
-        // Non-segment queries (like SELECT 1) bypass SegmentQueryExec but
+        // Non-segment queries (like SELECT 1) bypass the index operators but
         // should still return stats with path="DATAFUSION" when the header
         // is present.
         let qs = json
@@ -1499,7 +1499,7 @@ mod tests {
 
     #[tokio::test]
     async fn stats_for_pure_datafusion_query_shows_datafusion_path() {
-        // SELECT 1+1 goes through pure DataFusion — never SegmentQueryExec.
+        // SELECT 1+1 goes through pure DataFusion — never an index operator.
         // With X-Include-Stats the response must include fallback stats.
         let ctx = SessionContext::new();
         let router = create_router(test_state_with_ctx(ctx));

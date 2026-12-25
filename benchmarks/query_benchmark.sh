@@ -278,7 +278,7 @@ run_query_flare() {
   fi
 
   local path="?" segs="-"
-  if echo "$plan" | grep -q "SegmentQueryExec"; then
+  if echo "$plan" | grep -q "StarTreeStateExec"; then
     path="seg-query"
     segs=$(echo "$plan" | grep -o 'segments=[0-9]*' | head -1 | cut -d= -f2)
   elif echo "$plan" | grep -q "PlaceholderRowExec"; then
@@ -356,7 +356,7 @@ run_query() {
 
   local path="?"
   local segs="-"
-  if echo "$plan" | grep -q "SegmentQueryExec"; then
+  if echo "$plan" | grep -q "StarTreeStateExec"; then
     path="seg-query"
     segs=$(echo "$plan" | grep -o 'segments=[0-9]*' | head -1 | cut -d= -f2)
   elif echo "$plan" | grep -q "PlaceholderRowExec"; then

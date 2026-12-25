@@ -8,7 +8,7 @@
 //!
 //! This is the "point at any Iceberg catalog, define a star-tree, get
 //! Pinot-class acceleration with no data copy" differentiator. It reuses the
-//! existing `StarTreeOptimizer` rewrite and `SegmentQueryExec` node verbatim;
+//! existing `StarTreeOptimizer` rewrite and `StarTreeStateExec` operator verbatim;
 //! the only foreign-specific pieces are:
 //!
 //! - [`IcebergStarTreeRegistry`] — SEAM 1's config + per-snapshot status source,
@@ -16,7 +16,6 @@
 //!   consults it on an owned-catalog miss.
 //! - [`source::IcebergSegmentSource`] — SEAM 2's segment resolver, which turns a
 //!   foreign table + current snapshot into index-only
-//!   [`segment::IcebergStarTreeSegment`]s that serve aggregations purely from a
 //!   resident [`crate::star_tree::builder::StarTreeIndex`] (the foreign Parquet
 //!   is never read on the star-tree path).
 //! - [`build::IcebergStarTreeBuildJob`] — streams the snapshot's data files,
@@ -35,7 +34,6 @@ pub mod ddl;
 pub mod metadata_hooks;
 pub mod registry;
 pub mod scan_segment;
-pub mod segment;
 pub mod source;
 
 pub use registry::{IcebergStarTreeRegistry, IcebergStarTreeStatus};

@@ -2,26 +2,31 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
 use super::builder::{
-    BitPackedColumn, ChunkEntry, DOCS_PER_CHUNK, FileMetricReader, METRIC_TAG_BINARY,
-    METRIC_TAG_FLOAT64, METRIC_TAG_INT64, MetricColumnMeta, StarTreeIndex, StarTreeNode,
+    BitPackedColumn, ChunkEntry, DOCS_PER_CHUNK, FileMetricReader, MetricColumnMeta, StarTreeIndex,
+    StarTreeNode,
 };
 use super::config::AggregationFunction;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::ipc::reader::StreamReader;
+use datafusion::arrow::ipc::writer::StreamWriter;
+use datafusion::arrow::record_batch::RecordBatch;
 
 use super::dictionary::DimensionDictionary;
 use super::memory::BuildMemory;
-use super::records::{Extent, MetricKind, MetricValue, RecordFile, RecordLayout};
+use super::records::{Extent, RecordFile, RecordLayout};
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
 /// Magic number: ASCII `STARTREE` = `0x5354_4152_5452_4545`.
 const MAGIC: u64 = 0x5354_4152_5452_4545;
 
-/// Format version 7.
+/// Format version 8.
 ///
 /// - Header: magic, version, dimension/node/doc/metric counts, tree and
 ///   column offsets (44 bytes).
@@ -30,20 +35,20 @@ const MAGIC: u64 = 0x5354_4152_5452_4545;
 ///   flag (NULL has its own dictionary ID, one past the last value), the value
 ///   count, then the values: length-prefixed strings, or 8-byte little-endian
 ///   order-preserving `i64` keys for integer-like types.
-/// - Metric specs. COUNT(column) states exclude NULLs.
+/// - Metric specs.
+/// - State layout: the schema of every metric's partial-aggregate state
+///   columns, side by side, as a length-prefixed Arrow IPC stream without
+///   batches. The columns have the names, types and nullability `DataFusion`'s
+///   partial aggregate gives them.
 /// - Tree section: 28-byte fixed-size node array (structure only, no data).
 /// - Dimension columns: bit-packed dictionary IDs at minimum width.
-/// - Metric columns: per-column chunked LZ4-compressed forward indexes. A
-///   chunk starts with its document count (u32). A numeric chunk then holds
-///   eight bytes per document and, only if one of them is NULL, a validity
-///   bitmap (one bit per document, least significant first, 0 = NULL). A
-///   number is NULL when no row it was taken of had a value; its bytes are
-///   zero. Distinct-count values are `HyperLogLog` sketches in their compact
-///   serialized form (see [`crate::hll`]).
+/// - Metric columns: per metric, chunks of [`DOCS_PER_CHUNK`] documents, each
+///   an LZ4-compressed Arrow IPC stream of one batch of the metric's state
+///   columns.
 ///
 /// A file of another version is rejected with an error naming both, and is
 /// rebuilt from the segment's data.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// Header: 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8 = 44 bytes.
 const HEADER_SIZE: usize = 44;
@@ -57,6 +62,7 @@ const fn aggregation_function_to_u8(func: AggregationFunction) -> u8 {
         AggregationFunction::Min => 2,
         AggregationFunction::Max => 3,
         AggregationFunction::DistinctCountHll => 4,
+        AggregationFunction::Avg => 5,
     }
 }
 
@@ -67,6 +73,7 @@ fn aggregation_function_from_u8(byte: u8) -> Result<AggregationFunction> {
         2 => Ok(AggregationFunction::Min),
         3 => Ok(AggregationFunction::Max),
         4 => Ok(AggregationFunction::DistinctCountHll),
+        5 => Ok(AggregationFunction::Avg),
         other => bail!("invalid aggregation function byte: {other}"),
     }
 }
@@ -243,7 +250,9 @@ const DIM_BLOCK_DOCS: usize = 8 * DOCS_PER_CHUNK;
 /// Everything of an index except its rows, which are in the record file.
 pub(super) struct IndexParts<'a> {
     pub dictionaries: &'a [DimensionDictionary],
-    pub metric_specs: &'a [(String, AggregationFunction)],
+    /// Column, function and number of state fields of each metric.
+    pub metric_specs: &'a [(String, AggregationFunction, usize)],
+    pub state_schema: &'a SchemaRef,
     pub nodes: &'a [StarTreeNode],
     pub num_docs: i32,
     pub layout: &'a RecordLayout,
@@ -275,82 +284,27 @@ impl DimensionWriter {
     }
 }
 
-/// One metric column, written chunk by chunk to its own temporary file while
-/// only its chunk directory is held.
+/// One metric's chunks, written one by one to its own temporary file while
+/// only the chunk directory is held.
 struct MetricWriter {
-    kind: MetricKind,
+    /// Its state columns, in the state schema.
+    fields: std::ops::Range<usize>,
+    schema: SchemaRef,
     part: BufWriter<File>,
     part_path: PathBuf,
     directory: Vec<ChunkEntry>,
     part_len: u32,
-    /// Sketch chunks only: where each value of the chunk starts.
-    offsets: Vec<u32>,
-    /// Numeric chunks only: which values of the chunk are not NULL.
-    validity: Vec<u8>,
-    documents: usize,
-    nulls: usize,
-    values: Vec<u8>,
 }
 
 impl MetricWriter {
-    fn push(&mut self, value: MetricValue<'_>) -> Result<()> {
-        match value {
-            MetricValue::Int(value) => {
-                self.push_validity(value.is_some());
-                self.values
-                    .extend_from_slice(&value.unwrap_or(0).to_le_bytes());
-            }
-            MetricValue::Float(value) => {
-                self.push_validity(value.is_some());
-                self.values
-                    .extend_from_slice(&value.unwrap_or(0.0).to_le_bytes());
-            }
-            MetricValue::Sketch(_) => {
-                self.offsets.push(u32::try_from(self.values.len())?);
-                RecordLayout::encode_metric(&mut self.values, value)?;
-            }
-        }
-        self.documents += 1;
-        Ok(())
-    }
-
-    fn push_validity(&mut self, valid: bool) {
-        if self.documents.is_multiple_of(8) {
-            self.validity.push(0);
-        }
-        if let Some(byte) = self.validity.last_mut() {
-            *byte |= u8::from(valid) << (self.documents % 8);
-        }
-        self.nulls += usize::from(!valid);
-    }
-
-    /// Compress and write the values gathered since the last chunk.
-    ///
-    /// A numeric chunk is:
-    /// ```text
-    /// [u32 num_docs_in_chunk]
-    /// [8 bytes] x num_docs_in_chunk
-    /// [validity bitmap, only if a value is NULL]
-    /// ```
-    /// A binary chunk has a per-document offset table for O(1) access:
-    /// ```text
-    /// [u32 num_docs_in_chunk]
-    /// [u32 offset_0] [u32 offset_1] ... [u32 offset_{n-1}]
-    /// [values area: len-prefixed binary values]
-    /// ```
-    fn finish_chunk(&mut self) -> Result<()> {
-        let documents = u32::try_from(self.documents)?;
-        let mut raw = Vec::with_capacity(
-            4 + self.offsets.len() * 4 + self.values.len() + self.validity.len(),
-        );
-        raw.extend_from_slice(&documents.to_le_bytes());
-        for offset in &self.offsets {
-            raw.extend_from_slice(&offset.to_le_bytes());
-        }
-        raw.extend_from_slice(&self.values);
-        if self.nulls > 0 {
-            raw.extend_from_slice(&self.validity);
-        }
+    /// Compress and write one chunk of the metric's state columns.
+    fn write_chunk(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&self.schema),
+            states[self.fields.clone()].to_vec(),
+        )
+        .context("assemble a metric chunk")?;
+        let raw = ipc_stream(&self.schema, Some(&batch))?;
         let compressed = lz4_flex::compress(&raw);
         let entry = ChunkEntry {
             compressed_offset: self.part_len,
@@ -365,22 +319,21 @@ impl MetricWriter {
             .write_all(&compressed)
             .context("failed to write compressed metric chunk")?;
         self.directory.push(entry);
-        self.offsets.clear();
-        self.validity.clear();
-        self.values.clear();
-        self.documents = 0;
-        self.nulls = 0;
         Ok(())
     }
 
     fn held_bytes(&self) -> usize {
-        self.part.capacity()
-            + self.directory.capacity() * std::mem::size_of::<ChunkEntry>()
-            + self.offsets.capacity() * std::mem::size_of::<u32>()
-            + self.validity.capacity()
-            // The buffer, the chunk assembled from it and its compressed form.
-            + 3 * self.values.capacity()
+        self.part.capacity() + self.directory.capacity() * std::mem::size_of::<ChunkEntry>()
     }
+}
+
+fn ipc_stream(schema: &SchemaRef, batch: Option<&RecordBatch>) -> Result<Vec<u8>> {
+    let mut writer = StreamWriter::try_new(Vec::new(), schema).context("start an IPC stream")?;
+    if let Some(batch) = batch {
+        writer.write(batch).context("write an IPC batch")?;
+    }
+    writer.finish().context("finish an IPC stream")?;
+    writer.into_inner().context("take the IPC stream")
 }
 
 /// Write an index file to `output`, reading the rows once from `records`.
@@ -422,8 +375,9 @@ pub(super) fn write_index(
         next += column_head.len() as u64 + packed_len as u64;
     }
 
-    let mut metrics = Vec::with_capacity(parts.layout.metrics.len());
-    for (index, &kind) in parts.layout.metrics.iter().enumerate() {
+    let mut metrics = Vec::with_capacity(parts.metric_specs.len());
+    let mut first_field = 0;
+    for (index, &(_, _, width)) in parts.metric_specs.iter().enumerate() {
         let part_path = scratch.join(format!("metric-{index}"));
         let part = File::options()
             .read(true)
@@ -431,17 +385,17 @@ pub(super) fn write_index(
             .create_new(true)
             .open(&part_path)
             .with_context(|| format!("create {}", part_path.display()))?;
+        let fields = first_field..first_field + width;
+        first_field = fields.end;
         metrics.push(MetricWriter {
-            kind,
+            schema: Arc::new(Schema::new(
+                parts.state_schema.fields()[fields.clone()].to_vec(),
+            )),
+            fields,
             part: BufWriter::new(part),
             part_path,
             directory: Vec::new(),
             part_len: 0,
-            offsets: Vec::new(),
-            validity: Vec::new(),
-            documents: 0,
-            nulls: 0,
-            values: Vec::new(),
         });
     }
 
@@ -449,7 +403,10 @@ pub(super) fn write_index(
         start: 0,
         end: records.end(),
     };
-    let mut in_chunk = 0;
+    // The encoded states of the rows of the chunk under way, and where each ends.
+    let mut states = Vec::new();
+    let mut ends = Vec::with_capacity(DOCS_PER_CHUNK);
+    let states_held = memory.buffer();
     records.for_each_row(parts.layout, every_row, |row| {
         for (d, dimension) in dimensions.iter_mut().enumerate() {
             let id = RecordLayout::dimension(row, d);
@@ -460,26 +417,28 @@ pub(super) fn write_index(
                 dimension.flush(&file)?;
             }
         }
-        parts
-            .layout
-            .for_each_metric(row, |index, value| metrics[index].push(value))?;
-        in_chunk += 1;
-        if in_chunk == DOCS_PER_CHUNK {
-            for metric in &mut metrics {
-                metric.finish_chunk()?;
-            }
+        states.extend_from_slice(parts.layout.state_bytes(row));
+        ends.push(states.len());
+        if ends.len() == DOCS_PER_CHUNK {
+            // The encoded rows, their decoded arrays and the compressed chunks.
+            states_held.set(3 * states.capacity())?;
+            write_chunks(parts.layout, &mut metrics, &states, &ends)?;
+            states.clear();
+            ends.clear();
             held.set(
                 dimension_bytes + metrics.iter().map(MetricWriter::held_bytes).sum::<usize>(),
             )?;
-            in_chunk = 0;
         }
         Ok(())
     })?;
     for dimension in &mut dimensions {
         dimension.flush(&file)?;
     }
+    if !ends.is_empty() {
+        write_chunks(parts.layout, &mut metrics, &states, &ends)?;
+    }
 
-    append_metric_columns(&file, next, metrics, in_chunk > 0)?;
+    append_metric_columns(&file, next, metrics)?;
 
     // ── Header ──────────────────────────────────────────────────────
     let mut header = Vec::new();
@@ -495,29 +454,30 @@ pub(super) fn write_index(
         .context("failed to write the header")
 }
 
-/// Append each metric column, from its temporary file, at `offset`.
-/// `unfinished` says their last chunk is still to be written.
-fn append_metric_columns(
-    mut file: &File,
-    offset: u64,
-    metrics: Vec<MetricWriter>,
-    unfinished: bool,
+fn write_chunks(
+    layout: &RecordLayout,
+    metrics: &mut [MetricWriter],
+    states: &[u8],
+    ends: &[usize],
 ) -> Result<()> {
+    let mut start = 0;
+    let arrays = layout.decode(ends.iter().map(|&end| {
+        let state = &states[start..end];
+        start = end;
+        state
+    }))?;
+    for metric in metrics {
+        metric.write_chunk(&arrays)?;
+    }
+    Ok(())
+}
+
+/// Append each metric column, from its temporary file, at `offset`.
+fn append_metric_columns(mut file: &File, offset: u64, metrics: Vec<MetricWriter>) -> Result<()> {
     file.seek(SeekFrom::Start(offset))
         .context("failed to seek to the metric columns")?;
     let mut out = BufWriter::new(file);
-    for mut metric in metrics {
-        if unfinished {
-            metric.finish_chunk()?;
-        }
-        write_u8(
-            &mut out,
-            match metric.kind {
-                MetricKind::Int => METRIC_TAG_INT64,
-                MetricKind::Float => METRIC_TAG_FLOAT64,
-                MetricKind::Sketch => METRIC_TAG_BINARY,
-            },
-        )?;
+    for metric in metrics {
         write_u32(&mut out, u32::try_from(metric.directory.len())?)?;
         for entry in &metric.directory {
             write_u32(&mut out, entry.compressed_offset)?;
@@ -564,10 +524,14 @@ fn write_head(file: &File, parts: &IndexParts<'_>) -> Result<(u64, u64)> {
 
     // ── Metric specs ────────────────────────────────────────────
     write_u32(&mut w, u32::try_from(parts.metric_specs.len())?)?;
-    for (column_name, func) in parts.metric_specs {
+    for (column_name, func, _) in parts.metric_specs {
         write_string(&mut w, column_name)?;
         write_u8(&mut w, aggregation_function_to_u8(*func))?;
     }
+    let layout = ipc_stream(parts.state_schema, None)?;
+    write_u32(&mut w, u32::try_from(layout.len())?)?;
+    w.write_all(&layout)
+        .context("failed to write the state layout")?;
 
     // ── Tree nodes (structure only) ─────────────────────────────
     w.flush().context("failed to flush before tree section")?;
@@ -663,6 +627,17 @@ impl StarTreeIndex {
             metric_specs.push((column_name, func));
         }
 
+        let layout_len = read_u32(&mut r)?;
+        if layout_len > MAX_STRING_LEN {
+            bail!("state layout length {layout_len} exceeds maximum ({MAX_STRING_LEN})");
+        }
+        let mut layout = vec![0; layout_len as usize];
+        r.read_exact(&mut layout)
+            .context("failed to read the state layout")?;
+        let state_schema = StreamReader::try_new(layout.as_slice(), None)
+            .context("failed to decode the state layout")?
+            .schema();
+
         // ── Tree nodes ──────────────────────────────────────────────
         r.seek(SeekFrom::Start(tree_offset))
             .context("failed to seek to tree section")?;
@@ -704,7 +679,6 @@ impl StarTreeIndex {
         let mut metric_column_metas = Vec::with_capacity(num_metrics);
 
         for _ in 0..num_metrics {
-            let tag = read_u8(&mut r)?;
             let num_chunks = read_u32(&mut r)? as usize;
 
             // Read chunk directory.
@@ -736,7 +710,6 @@ impl StarTreeIndex {
             .context("failed to skip metric column chunk data")?;
 
             metric_column_metas.push(MetricColumnMeta {
-                tag,
                 base_offset,
                 chunks,
             });
@@ -755,27 +728,10 @@ impl StarTreeIndex {
             metric_specs,
             dim_columns,
             num_docs,
+            state_schema,
             metric_store,
         })
     }
-}
-
-/// Construct the metric output column name: `{column}_{FUNCTION}`.
-fn metric_column_name(column: &str, func: AggregationFunction) -> String {
-    let func_name = match func {
-        AggregationFunction::Sum => "SUM",
-        AggregationFunction::Count => "COUNT",
-        AggregationFunction::Min => "MIN",
-        AggregationFunction::Max => "MAX",
-        AggregationFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
-    };
-    format!("{column}_{func_name}")
-}
-
-/// Return the metric column name for a given spec. Used by the querier
-/// to build output schemas.
-pub fn metric_column_name_for_spec(column: &str, func: AggregationFunction) -> String {
-    metric_column_name(column, func)
 }
 
 #[cfg(test)]

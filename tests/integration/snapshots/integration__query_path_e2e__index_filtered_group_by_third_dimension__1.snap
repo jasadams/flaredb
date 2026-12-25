@@ -1,8 +1,10 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT browser, COUNT(*) FROM t WHERE device = 'mobile' GROUP BY browser"
 expression: text
 ---
 ProjectionExec: expr=[browser@0 as browser, count(Int64(1))@1 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[browser], aggregates=1
+  AggregateExec: mode=FinalPartitioned, gby=[browser@0 as browser], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([browser@0], 4), input_partitions=1
+      StarTreeStatsExec
+        StarTreeStateExec: table=t, segments=1, indexed=1

@@ -62,13 +62,9 @@ fn unbuilt_index_message(path: &Path, failure: &IndexFailure) -> String {
         SidecarKind::Inverted => "inverted",
         SidecarKind::Range => "range",
     };
-    let next = if failure.unindexable {
-        "it cannot be built from this data"
-    } else {
-        "it will be built in the background"
-    };
     format!(
-        "{}: the rows are loaded, but the {kind} index was not built ({next}): {}",
+        "{}: the rows are loaded, but the {kind} index was not built \
+         (it will be built in the background): {}",
         path.display(),
         failure.cause
     )
@@ -131,6 +127,7 @@ mod tests {
         let table = catalog.get_table("events").expect("table");
         let info = TableIndexInfo {
             name: "events".to_owned(),
+            schema: Arc::clone(table.schema()),
             star_tree_config: table.star_tree_config().cloned(),
             inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
             range_columns: table.range_index_columns().map(<[String]>::to_vec),
@@ -160,7 +157,6 @@ mod tests {
         let failure = IndexFailure {
             kind: SidecarKind::StarTree,
             cause: "disk full".to_owned(),
-            unindexable: false,
             config_hash: String::new(),
         };
         assert_eq!(

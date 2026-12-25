@@ -1,8 +1,10 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT SUM(duration_ms), COUNT(*), MIN(duration_ms), MAX(duration_ms) FROM t"
 expression: text
 ---
 ProjectionExec: expr=[sum(t.duration_ms)@0 as sum(t.duration_ms), count(Int64(1))@1 as count(*), min(t.duration_ms)@2 as min(t.duration_ms), max(t.duration_ms)@3 as max(t.duration_ms)]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[], aggregates=4
+  AggregateExec: mode=Final, gby=[], aggr=[sum(t.duration_ms), count(Int64(1)), min(t.duration_ms), max(t.duration_ms)]
+    StarTreeStatsExec
+      CooperativeExec
+        StarTreeStateExec: table=t, segments=1, indexed=1

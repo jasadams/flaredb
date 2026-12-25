@@ -3,5 +3,15 @@ source: tests/integration/common/mod.rs
 description: "SELECT DISTINCTCOUNTHLL(c_i32) FROM t WHERE name = 'b' AND d = 0"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=3, group_by=[], aggregates=1
+AggregateExec: mode=Final, gby=[], aggr=[distinctcounthll(t.c_i32)]
+  CoalescePartitionsExec
+    StarTreeStatsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[], aggr=[distinctcounthll(t.c_i32)]
+          UnionExec
+            FilterExec: name@0 = b AND d@1 = 0, projection=[c_i32@2]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[name, d, c_i32], file_type=parquet
+            FilterExec: name@0 = b AND d@1 = 0, projection=[c_i32@2]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+        StarTreeStateExec: table=t, segments=3, indexed=1

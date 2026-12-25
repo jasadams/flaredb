@@ -4,5 +4,12 @@ description: SELECT COUNT(*) FROM t WHERE flag = true
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[], aggregates=1
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      StarTreeStatsExec
+        UnionExec
+          AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+            FilterExec: flag@0, projection=[]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[flag], file_type=parquet
+          StarTreeStateExec: table=t, segments=1, indexed=0

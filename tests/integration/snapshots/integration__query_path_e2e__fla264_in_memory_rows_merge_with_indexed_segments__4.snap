@@ -3,5 +3,10 @@ source: tests/integration/common/mod.rs
 description: "SELECT name, DISTINCTCOUNTHLL(c_i32) FROM t GROUP BY name"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=3, group_by=[name], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[name@0 as name], aggr=[distinctcounthll(t.c_i32)]
+  RepartitionExec: partitioning=Hash([name@0], 4), input_partitions=3
+    StarTreeStatsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[name@0 as name], aggr=[distinctcounthll(t.c_i32)]
+          DataSourceExec: partitions=1, partition_sizes=[1]
+        StarTreeStateExec: table=t, segments=3, indexed=2

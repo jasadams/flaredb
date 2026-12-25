@@ -1,7 +1,14 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT region, SUM(amount) FROM t GROUP BY region"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=3, group_by=[region], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[region@0 as region], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([region@0], 4), input_partitions=3
+    StarTreeStatsExec
+      UnionExec
+        AggregateExec: mode=Partial, gby=[region@0 as region], aggr=[sum(t.amount)]
+          UnionExec
+            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[region, amount], file_type=parquet
+            DataSourceExec: partitions=1, partition_sizes=[1]
+        StarTreeStateExec: table=t, segments=3, indexed=1

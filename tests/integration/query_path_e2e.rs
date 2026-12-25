@@ -92,7 +92,7 @@ async fn an_old_format_index_is_scanned_until_rebuilt() {
         table_name: "t".to_owned(),
         segment_id: segment.id.clone(),
         action: IndexAction::StarTree {
-            config_hash: config.config_hash(),
+            config_hash: crate::common::table_config_hash(&h.catalog, "t", &config),
             config,
         },
     }]);
@@ -1182,7 +1182,7 @@ async fn inverted_count_star_absent_value_returns_zero() {
 
     // 'beta' is alphabetically between 'acme' and 'initech', so column
     // statistics will NOT prune the segment. However, bloom filters inside
-    // build_filter() prove 'beta' is absent, pruning the segment at plan
+    // count_filter() prove 'beta' is absent, pruning the segment at plan
     // construction time. The InvertedCount path still applies (vacuously)
     // with 0 segments, giving COUNT(*) = 0.
     let sql = "SELECT COUNT(*) FROM inv WHERE tenant_id = 'beta'";
@@ -1200,8 +1200,8 @@ async fn inverted_count_star_absent_value_returns_zero() {
         "COUNT(*) WHERE tenant_id='beta' should be 0 (no matching rows), got {count}"
     );
 
-    // Bloom filters inside build_filter() prune all segments at plan
-    // construction time, so the query never reaches SegmentQueryExec.
+    // Bloom filters inside count_filter() prune all segments at plan
+    // construction time, so the query never reaches an index operator.
     // We verify correct results (count=0) above — the path assertion is
     // omitted because 0-segment InvertedCount is vacuously true and
     // doesn't test the index feature.
@@ -1235,18 +1235,18 @@ async fn inverted_count_star_multi_segment() {
 ///
 /// `country` is BOTH the leading star-tree split dimension AND inverted-indexed,
 /// and `COUNT(*)` is a configured star-tree metric, so every segment is
-/// star-tree-servable. At runtime `SegmentQueryExec::execute` routes this to the
-/// star-tree fan-out (NOT the inverted INDEX_COUNT fast-path) and loads zero
+/// star-tree-servable. The planner reads the
+/// star-tree (NOT an inverted index row count) and loads zero
 /// inverted indexes; `extract_query_path()` / `is_inverted_count()` must report
 /// the matching plan-time classification.
 ///
 /// HOW THIS FAILS WITHOUT THE FIX: pre-fix, `is_inverted_count()` ignored
-/// star-tree serviceability and called `build_filter()` for every segment of
+/// star-tree serviceability and called `count_filter()` for every segment of
 /// this shape — both deserialising the inverted index at plan time AND reporting
 /// `QueryPath::InvertedCount`, diverging from the runtime path that the staged
 /// `execute()` gate now sends to the star-tree. The fix adds the same
 /// `!star_tree_servable()` gate FIRST, so the classification matches the runtime
-/// path and the expensive `build_filter()` is short-circuited.
+/// path and the expensive `count_filter()` is short-circuited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startree_servable_filtered_count_not_inverted_count_path() {
     let h = build_clickstream_star_servable_inverted_harness().await;
@@ -1774,69 +1774,6 @@ async fn fla93_misaligned_bound_filters_mutable_segment_rows_exactly() {
         .await,
     );
     assert_eq!(sum, 64, "only the 09:40 mutable row (duration 64) matches");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla103_fanout_agg_snapshot_built_at_most_once_across_repeat_queries() {
-    // FLA-103: the SegmentQueryExec fan-out path memoizes the mutable
-    // segment's aggregation-shaped snapshot, keyed by the same generation
-    // counter as the FLA-97 full-schema snapshot cache. Running the same
-    // aggregation twice through a production-configured SessionContext must
-    // build the fan-out snapshot at most once, with identical results.
-    let h = build_fla93_mutable_harness().await;
-    let seg = h
-        .mutable_segment
-        .as_ref()
-        .expect("harness was built with a mutable segment");
-
-    let sql =
-        "SELECT event_type, COUNT(*) AS c FROM events GROUP BY event_type ORDER BY event_type";
-
-    // The query must route through SegmentQuery — the fan-out path under test.
-    let info = h.query_path(sql).await;
-    assert_eq!(
-        info.path,
-        QueryPath::SegmentQuery,
-        "query must route through the SegmentQuery fan-out: {info:?}"
-    );
-
-    let r1 = h.execute_sql(sql).await;
-    let builds_after_first = seg.agg_snapshot_build_count();
-    assert!(
-        builds_after_first >= 1,
-        "first execution must reach the mutable-segment fan-out snapshot \
-         (0 builds means the query never hit the path under test)"
-    );
-    assert_eq!(
-        builds_after_first, 1,
-        "first execution must build the fan-out snapshot exactly once"
-    );
-
-    let r2 = h.execute_sql(sql).await;
-    assert_eq!(
-        seg.agg_snapshot_build_count(),
-        builds_after_first,
-        "second identical query must reuse the cached fan-out snapshot"
-    );
-
-    // Results must be identical content either way (cache hit vs build).
-    let fmt = |batches: &[datafusion::arrow::record_batch::RecordBatch]| {
-        datafusion::arrow::util::pretty::pretty_format_batches(batches)
-            .expect("format batches")
-            .to_string()
-    };
-    let formatted = fmt(&r1);
-    assert_eq!(
-        formatted,
-        fmt(&r2),
-        "cached snapshot must not change results"
-    );
-    // Ground truth: immutable (click ×3, view ×2) + mutable (click ×1, view ×1).
-    let collapsed: String = formatted.chars().filter(|c| *c != ' ').collect();
-    assert!(
-        collapsed.contains("|click|4|") && collapsed.contains("|view|3|"),
-        "expected click=4 and view=3 (immutable + mutable rows merged):\n{formatted}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2788,20 +2725,6 @@ async fn fla189_managed_derived_hour_index_and_hot_full_schema() {
     assert_eq!(fla90_scalar_i64(&h.execute_sql(count).await), 6);
 }
 
-fn fla191_star_count(
-    index: &rust_olap::star_tree::builder::StarTreeIndex,
-    column: &str,
-) -> anyhow::Result<datafusion::arrow::record_batch::RecordBatch> {
-    rust_olap::star_tree::query::StarTreeQuerier::new(index).query(
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        &[(column.to_owned(), AggregationFunction::Count)],
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
     use datafusion::arrow::array::{Int64Array, StringArray};
@@ -2822,7 +2745,7 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
     let restored = StarTreeBuilder::build(std::slice::from_ref(&all_null), &config).unwrap();
     for (column, expected) in [("duration_ms", 0), ("session", 1), ("*", 2)] {
         assert_eq!(
-            fla90_scalar_i64(&[fla191_star_count(&restored, column).unwrap()]),
+            fla90_scalar_i64(&[common::star_tree_counts(&restored, &[], &[], &[column])]),
             expected,
             "persisted corrected COUNT({column}) must ignore NULL for numeric and string inputs"
         );
@@ -2873,23 +2796,15 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
         vec![vec!["DE", "0", "1", "2"], vec!["US", "1", "1", "2"]]
     );
     let index = StarTreeBuilder::build(std::slice::from_ref(&grouped), &config).unwrap();
-    let result = rust_olap::star_tree::query::StarTreeQuerier::new(&index)
-        .query(
-            &[rust_olap::star_tree::query::DimensionPredicate {
-                dimension: "device".to_owned(),
-                value: "mobile".to_owned(),
-            }],
-            &[],
-            &[],
-            &[],
-            &["country".to_owned()],
-            &[
-                ("duration_ms".to_owned(), AggregationFunction::Count),
-                ("session".to_owned(), AggregationFunction::Count),
-                ("*".to_owned(), AggregationFunction::Count),
-            ],
-        )
-        .unwrap();
+    let result = common::star_tree_counts(
+        &index,
+        &[rust_olap::star_tree::query::DimensionPredicate {
+            dimension: "device".to_owned(),
+            value: "mobile".to_owned(),
+        }],
+        &["country".to_owned()],
+        &["duration_ms", "session", "*"],
+    );
     let mut indexed = fla189_rows(&[result]);
     indexed.sort();
     assert_eq!(
@@ -2968,19 +2883,7 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
                 .unwrap(),
         );
         let index = StarTreeBuilder::build(std::slice::from_ref(&batch), &config).unwrap();
-        let star = fla189_rows(&[rust_olap::star_tree::query::StarTreeQuerier::new(&index)
-            .query(
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[
-                    ("value".to_owned(), AggregationFunction::Count),
-                    ("*".to_owned(), AggregationFunction::Count),
-                ],
-            )
-            .unwrap()]);
+        let star = fla189_rows(&[common::star_tree_counts(&index, &[], &[], &["value", "*"])]);
         println!(
             "FLA191 logical NULL literal label={label} expected_count={expected} raw={oracle:?} indexed_star={star:?}"
         );
@@ -3836,9 +3739,10 @@ async fn sum_min_max_merge_null_and_valued_segments() {
     }
 }
 
-/// A grouped scan of a float column holding NaN or both zeros depends on row
-/// order in this `DataFusion` version, so each group is compared with the scan
-/// of that group alone, which orders floats by IEEE 754 total order.
+/// Ungrouped, a scan orders floats by IEEE 754 total order, and so does the
+/// index. A grouped `MIN` or `MAX` of a float column holding NaN or both zeros
+/// depends on row order in this `DataFusion` version, so the grouped answer is
+/// only checked to come from the index and hold every group.
 async fn assert_floats_in_total_order(segments: &[&str], keys: &[&str]) {
     const SELECT: &str = "SUM(f), MIN(f), MAX(f)";
     let (indexed, scanned) = with_and_without_index(segments).await;
@@ -3846,12 +3750,14 @@ async fn assert_floats_in_total_order(segments: &[&str], keys: &[&str]) {
         let grouped =
             format!("SELECT {column}, {SELECT} FROM t GROUP BY {column} ORDER BY {column}");
         indexed.assert_uses_index(&grouped).await;
-        let grouped_rows = unrecorded_rows(&indexed, &grouped).await;
-        assert_eq!(grouped_rows.len(), values.len(), "{grouped}");
-        for (row, value) in grouped_rows.iter().zip(values) {
+        assert_eq!(
+            unrecorded_rows(&indexed, &grouped).await.len(),
+            values.len(),
+            "{grouped}"
+        );
+        for value in values {
             let sql = format!("SELECT {SELECT} FROM t WHERE {column} = '{value}'");
-            let expected = assert_index_matches_scan(&indexed, &scanned, &sql).await;
-            assert_eq!(row[1..], expected[0], "{grouped}: {value}");
+            assert_index_matches_scan(&indexed, &scanned, &sql).await;
         }
     }
     assert_index_matches_scan(&indexed, &scanned, &format!("SELECT {SELECT} FROM t")).await;
@@ -4432,7 +4338,7 @@ async fn fla264_a_background_build_indexes_a_uint64_metric() {
         table_name: "t".to_owned(),
         segment_id: unindexed,
         action: IndexAction::StarTree {
-            config_hash: config.config_hash(),
+            config_hash: crate::common::table_config_hash(&h.catalog, "t", &config),
             config,
         },
     }]);

@@ -11,9 +11,9 @@
 //! (see `tests/integration/prune_probe_startree_gate.rs`). This file covers the remaining
 //! hole: a *bare* filtered `COUNT(*)` (no GROUP BY).
 //!
-//! In `SegmentQueryExec::execute`, the `is_filtered_count_star` INDEX_COUNT
-//! fast-path runs `seg.build_filter()` + `.count()` for every segment BEFORE the
-//! star-tree fan-out. `build_filter` loads the multi-MB inverted index for any
+//! In the old aggregate operator, the `is_filtered_count_star` INDEX_COUNT
+//! fast-path runs `seg.count_filter()` + `.count()` for every segment BEFORE the
+//! star-tree fan-out. `count_filter` loads the multi-MB inverted index for any
 //! equality predicate whose column is inverted-indexed. When that column is also
 //! a star-tree split dimension (and `COUNT(*)` is a configured star-tree metric),
 //! the star-tree fan-out answers the filtered count from the in-memory index
@@ -53,10 +53,11 @@ use rust_olap::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use rust_olap::ingestion::flush::SealIndexConfig;
-use rust_olap::query_exec::{QUERY_STATS, QueryStats, SegmentQueryPlanner};
+use rust_olap::query_exec::{QUERY_STATS, QueryStats};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 
 /// Budget large enough that nothing is evicted within a single query.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
@@ -202,7 +203,7 @@ impl Harness {
     }
 
     /// EXECUTE `sql` through the live SegmentQuery path (not just planning) so
-    /// the `SegmentQueryExec::execute` INDEX_COUNT gate under test actually
+    /// the index-count choice under test actually
     /// runs, and capture the executed-path label from the task-local
     /// `QUERY_STATS` slot plus the single-row COUNT value.
     async fn execute(&self, sql: &str) -> ExecOutcome {
@@ -240,7 +241,7 @@ impl Harness {
 }
 
 /// Build a `SessionContext` wired with the same budgeted shared caches on BOTH
-/// `OlapSchema` and the `SegmentQueryPlanner` — exactly how `main.rs` wires the
+/// `OlapSchema` and the `StarTreePlanner` — exactly how `main.rs` wires the
 /// live server. Caches are passed by `Arc::clone`, so the instances the tests
 /// read are the instances the query path consults.
 fn build_session(
@@ -258,7 +259,7 @@ fn build_session(
     .with_star_tree_cache(Arc::clone(&caches.star_tree));
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(catalog));
+    let segment_query_planner = StarTreePlanner::new(Arc::clone(catalog));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -283,9 +284,9 @@ fn build_session(
 /// so every segment is star-tree-servable. `US` is present in every segment, so
 /// stats pruning never fires.
 ///
-/// HOW THIS FAILS WITHOUT THE FIX: pre-fix, `SegmentQueryExec::execute` takes
+/// HOW THIS FAILS WITHOUT THE FIX: pre-fix, the aggregate operator took
 /// the `is_filtered_count_star` INDEX_COUNT fast-path first, calling
-/// `build_filter()` on every segment, which deserializes each segment's inverted
+/// `count_filter()` on every segment, which deserializes each segment's inverted
 /// index from disk. So `path == "INDEX_COUNT"` and `inverted.miss_count() == 2`.
 /// The fix gates that fast-path on star-tree serviceability, so the query falls
 /// through to the star-tree fan-out. With both segments star-tree-servable the

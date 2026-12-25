@@ -54,6 +54,7 @@ mod managed_point_filter_pushdown;
 mod mutable_provider_index_cache;
 mod mutable_provider_upsert_validity_fla127;
 mod native_snapshot_join_e2e;
+mod partial_state_equivalence_e2e;
 mod plan_baseline;
 mod prune_probe_cache;
 mod prune_probe_startree_gate;

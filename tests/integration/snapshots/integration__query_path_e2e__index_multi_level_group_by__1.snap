@@ -1,7 +1,9 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT country, device, SUM(duration_ms) FROM t GROUP BY country, device"
 expression: text
 ---
-CooperativeExec
-  SegmentQueryExec: segments=1, group_by=[country, device], aggregates=1
+AggregateExec: mode=FinalPartitioned, gby=[country@0 as country, device@1 as device], aggr=[sum(t.duration_ms)]
+  RepartitionExec: partitioning=Hash([country@0, device@1], 4), input_partitions=1
+    StarTreeStatsExec
+      StarTreeStateExec: table=t, segments=1, indexed=1

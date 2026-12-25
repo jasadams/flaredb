@@ -1,8 +1,15 @@
 ---
-source: tests/common/mod.rs
+source: tests/integration/common/mod.rs
 description: "SELECT COUNT(*) FROM t WHERE label = 'a' AND region IN (10, 9)"
 expression: text
 ---
 ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=3, group_by=[], aggregates=1
+  AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+    CoalescePartitionsExec
+      StarTreeStatsExec
+        UnionExec
+          AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+              FilterExec: label@1 = a AND (region@0 = 10 OR region@0 = 9), projection=[]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+          StarTreeStateExec: table=t, segments=3, indexed=2

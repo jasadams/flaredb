@@ -15,6 +15,7 @@
 //! construction.
 
 use crate::common;
+use crate::common::table_config_hash;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -66,6 +67,15 @@ fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, content).expect("failed to write CSV file");
     path
+}
+
+/// The schema the `cities` CSV files load as.
+fn cities_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("city", DataType::Utf8, true),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("population", DataType::Int64, true),
+    ]))
 }
 
 fn cities_config() -> StarTreeConfig {
@@ -185,10 +195,10 @@ async fn indexed_population_sum_plan(
 ) {
     use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache};
     use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
-    use rust_olap::query_exec::SegmentQueryPlanner;
     use rust_olap::query_path::{QueryPath, extract_query_path};
     use rust_olap::schema_provider::OlapSchema;
     use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+    use rust_olap::star_tree::planner::StarTreePlanner;
     let inverted = Arc::new(InvertedIndexCache::new(1024 * 1024));
     let bloom = Arc::new(BloomFilterCache::new(1024 * 1024));
     let schema = OlapSchema::new(
@@ -199,7 +209,7 @@ async fn indexed_population_sum_plan(
         Arc::new(ParquetMetadataCache::new(0)),
     );
     let planner_sink = common::planner_sink(&data_dir);
-    let planner = SegmentQueryPlanner::new(Arc::clone(catalog));
+    let planner = StarTreePlanner::new(Arc::clone(catalog));
     let parts = rust_olap::session::SessionParts::new(
         StarTreeOptimizer::new(Arc::clone(catalog)),
         StarTreeQueryPlanner {
@@ -263,7 +273,7 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
     let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
 
     let config = cities_config();
-    let config_hash = config.config_hash();
+    let config_hash = table_config_hash(&catalog, "cities", &config);
     {
         let mut cat = catalog.write().unwrap();
         cat.apply_config("cities", |s| s.star_tree = Some(config.clone()))
@@ -436,7 +446,7 @@ async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
     let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
     let csv = write_csv(&csv_dir, "cities.csv", BATCH_1);
     let config = cities_config();
-    let hash = config.config_hash();
+    let hash = common::config_hash(&config, &cities_schema());
     let (segment, size) =
         load_indexed_csv_segment(&catalog, &data_dir, &csv, "cities", &config).await;
     let directory = data_dir.join("tables/cities").join(&segment);
@@ -520,7 +530,7 @@ async fn background_indexer_rebuilds_with_new_config() {
 
     let csv1 = write_csv(&csv_dir, "b1.csv", BATCH_1);
     let config_a = cities_config();
-    let hash_a = config_a.config_hash();
+    let hash_a = common::config_hash(&config_a, &cities_schema());
 
     // Seal with config A.
     let (seg1_id, idx_size) =
@@ -552,7 +562,7 @@ async fn background_indexer_rebuilds_with_new_config() {
 
     // Now submit a Rebuild job with config B.
     let config_b = alt_config();
-    let hash_b = config_b.config_hash();
+    let hash_b = table_config_hash(&catalog, "cities", &config_b);
 
     {
         let mut cat = catalog.write().unwrap();
@@ -617,9 +627,9 @@ fn config_hash_is_deterministic_and_distinguishes_configs() {
     let config_a = cities_config();
     let config_b = alt_config();
 
-    let hash_a1 = config_a.config_hash();
-    let hash_a2 = config_a.config_hash();
-    let hash_b = config_b.config_hash();
+    let hash_a1 = common::config_hash(&config_a, &cities_schema());
+    let hash_a2 = common::config_hash(&config_a, &cities_schema());
+    let hash_b = common::config_hash(&config_b, &cities_schema());
 
     assert_eq!(hash_a1, hash_a2, "same config should produce same hash");
     assert_ne!(
@@ -648,7 +658,7 @@ async fn catalog_segment_index_metadata_persists_across_restart() {
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
 
     let config = cities_config();
-    let hash = config.config_hash();
+    let hash = table_config_hash(&catalog, "cities", &config);
     let built_at = Utc::now();
 
     {
@@ -698,7 +708,7 @@ async fn catalog_clear_segment_index_resets_fields() {
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
 
     let config = cities_config();
-    let hash = config.config_hash();
+    let hash = table_config_hash(&catalog, "cities", &config);
 
     {
         let mut cat = catalog.write().unwrap();
@@ -805,7 +815,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
     .unwrap();
 
     let config = cities_config();
-    let config_hash = config.config_hash();
+    let config_hash = common::config_hash(&config, &schema);
 
     let sink = common::local_warehouse_sink(data_dir).await;
     let metadata = common::seal_with(
@@ -926,6 +936,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
     let config_a = cities_config();
     let config_b = alt_config();
 
+    let hash_of_a = table_config_hash(&catalog, "cities", &config_a);
     // Index was built with config A.
     {
         let mut cat = catalog.write().unwrap();
@@ -937,7 +948,7 @@ async fn stale_index_is_detected_by_hash_mismatch() {
             &seg1_id,
             SidecarKind::StarTree,
             Some(IndexState::built_now(
-                (config_a.config_hash()).to_owned(),
+                hash_of_a,
                 Some(5000),
                 generation,
                 vec![SidecarKind::StarTree.file_name(None, generation)],
@@ -947,10 +958,10 @@ async fn stale_index_is_detected_by_hash_mismatch() {
     }
 
     // Current config is B — the segment's hash is from A, so it's stale.
+    let current_hash = table_config_hash(&catalog, "cities", &config_b);
     let cat = catalog.read().unwrap();
     let table = cat.get_table("cities").unwrap();
     let seg = table.segments().iter().find(|s| s.id == seg1_id).unwrap();
-    let current_hash = config_b.config_hash();
 
     assert_ne!(
         seg.indexes.config_hash(SidecarKind::StarTree),

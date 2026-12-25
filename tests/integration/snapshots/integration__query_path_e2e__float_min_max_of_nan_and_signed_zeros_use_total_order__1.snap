@@ -3,6 +3,9 @@ source: tests/integration/common/mod.rs
 description: "SELECT k, SUM(f), MIN(f), MAX(f) FROM t GROUP BY k ORDER BY k"
 expression: text
 ---
-SortExec: expr=[k@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[k], aggregates=3
+SortPreservingMergeExec: [k@0 ASC NULLS LAST]
+  SortExec: expr=[k@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(t.f), min(t.f), max(t.f)]
+      RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+        StarTreeStatsExec
+          StarTreeStateExec: table=t, segments=1, indexed=1

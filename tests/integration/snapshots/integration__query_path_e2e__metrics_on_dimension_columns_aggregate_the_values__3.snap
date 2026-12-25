@@ -3,6 +3,9 @@ source: tests/integration/common/mod.rs
 description: "SELECT level, COUNT(tag), DISTINCTCOUNTHLL(tag) FROM t GROUP BY level ORDER BY level"
 expression: text
 ---
-SortExec: expr=[level@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[level], aggregates=2
+SortPreservingMergeExec: [level@0 ASC NULLS LAST]
+  SortExec: expr=[level@0 ASC NULLS LAST], preserve_partitioning=[true]
+    AggregateExec: mode=FinalPartitioned, gby=[level@0 as level], aggr=[count(t.tag), distinctcounthll(t.tag)]
+      RepartitionExec: partitioning=Hash([level@0], 4), input_partitions=1
+        StarTreeStatsExec
+          StarTreeStateExec: table=t, segments=1, indexed=1

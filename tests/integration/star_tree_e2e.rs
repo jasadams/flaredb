@@ -24,10 +24,10 @@ use tempfile::TempDir;
 use crate::common;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -78,7 +78,7 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     ));
     let olap_schema = olap_schema.with_star_tree_cache(index_cache);
     let planner_sink = common::planner_sink(&data_dir);
-    let segment_query_planner = SegmentQueryPlanner::new(Arc::clone(catalog));
+    let segment_query_planner = StarTreePlanner::new(Arc::clone(catalog));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };

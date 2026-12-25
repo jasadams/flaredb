@@ -12,8 +12,8 @@ use std::sync::{Arc, RwLock};
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::*;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::star_tree::planner::StarTreePlanner;
 use tempfile::TempDir;
 
 use crate::common;
@@ -43,7 +43,7 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
     let planner_sink = common::planner_sink(&data_dir);
-    let planner = SegmentQueryPlanner::new(Arc::clone(&catalog));
+    let planner = StarTreePlanner::new(Arc::clone(&catalog));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],
     };
