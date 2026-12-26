@@ -64,7 +64,7 @@ fn prepare_initial_validity(
 
 /// Keys looked up per hold of the key index lock, so admissions go on while a
 /// seal or a load collects what it replaces.
-const LOOKUP_CHUNK: usize = 1_000;
+pub(crate) const LOOKUP_CHUNK: usize = 1_000;
 
 /// Add to `positions` (by segment) the committed row that `selector` takes from
 /// each key's index entry.

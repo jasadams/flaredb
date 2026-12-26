@@ -1852,11 +1852,15 @@ impl IngestionTask {
             ctx.config.topic.clone(),
             vec![(ctx.partition, latest_offset)],
         );
-        if let Err(error) = ctx
-            .iceberg_sink
-            .commit_position(&ctx.config.table_name, &ctx.native_uuid, position)
-            .await
-        {
+        let committed = Self::save_with_retry(ctx, || {
+            ctx.iceberg_sink.commit_position(
+                &ctx.config.table_name,
+                &ctx.native_uuid,
+                position.clone(),
+            )
+        })
+        .await;
+        if let Err(error) = committed {
             ctx.stats.flush_failed.store(true, Ordering::Relaxed);
             return Err(error);
         }
@@ -1969,13 +1973,11 @@ impl IngestionTask {
         abort.load(Ordering::Acquire)
     }
 
-    /// Seal the frozen batches with exponential backoff.
-    ///
-    /// Retries up to [`MAX_FLUSH_RETRIES`] times. On transient failures the
-    /// frozen data is retained (it is passed by reference), so each retry
-    /// operates on the same batches; a retry after a successful commit finds the
-    /// segment already committed and commits nothing again. Returns the last
-    /// error wrapped with context if all attempts fail.
+    /// Seal the frozen batches with exponential backoff (see
+    /// [`Self::save_with_retry`]). The frozen data is retained (it is passed by
+    /// reference), so each retry operates on the same batches; a retry after a
+    /// successful commit finds the segment already committed and commits
+    /// nothing again.
     async fn seal_with_retry(
         ctx: &LoopContext,
         request: SealRequest<'_>,
@@ -1989,13 +1991,8 @@ impl IngestionTask {
             deletes,
         } = request;
         let table_name = ctx.config.table_name.as_str();
-        let mut last_error = None;
-
-        for attempt in 0..MAX_FLUSH_RETRIES {
-            if ctx.abort.load(Ordering::Acquire) {
-                return Err(Self::aborted_seal_error(last_error.as_ref()));
-            }
-            match super::flush::seal_segment(
+        Self::save_with_retry(ctx, || {
+            super::flush::seal_segment(
                 &ctx.iceberg_sink,
                 super::flush::SealInput {
                     batches: frozen.to_vec(),
@@ -2016,8 +2013,25 @@ impl IngestionTask {
                     key_columns: None,
                 },
             )
-            .await
-            {
+        })
+        .await
+    }
+
+    /// Run a save with exponential backoff: up to [`MAX_FLUSH_RETRIES`]
+    /// attempts, none after an abort. Returns the last error wrapped with
+    /// context if all attempts fail.
+    async fn save_with_retry<T, F>(ctx: &LoopContext, mut save: impl FnMut() -> F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let table_name = ctx.config.table_name.as_str();
+        let mut last_error = None;
+
+        for attempt in 0..MAX_FLUSH_RETRIES {
+            if ctx.abort.load(Ordering::Acquire) {
+                return Err(Self::aborted_seal_error(last_error.as_ref()));
+            }
+            match save().await {
                 Ok(meta) => return Ok(meta),
                 Err(e) => {
                     last_error = Some(e);

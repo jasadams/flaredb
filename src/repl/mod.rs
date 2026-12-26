@@ -259,11 +259,9 @@ impl ReplState {
             providers: Arc::clone(&self.table_provider_registry),
             memory_pool: Arc::clone(&self.memory_pool),
             index_queue: self.indexer.queue(),
-            streams: self
-                .active_ingestions
-                .get(table_name)
-                .map(|active| active.source.tasks())
-                .unwrap_or_default(),
+            streams: self.active_ingestions.get(table_name).map(|active| {
+                Arc::clone(&active.source) as Arc<dyn rust_olap::file_load::TableStreams>
+            }),
         }
     }
 

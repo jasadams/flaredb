@@ -31,7 +31,7 @@ use crate::ingestion::flush::{
     IndexFailure, SealIndexConfig, SealInput, SealedSegment, row_key_hashes, seal_segment,
 };
 use crate::ingestion::live_table::LiveTable;
-use crate::ingestion::publish::{ReplacedRows, collect_committed_rows};
+use crate::ingestion::publish::{LOOKUP_CHUNK, ReplacedRows, collect_committed_rows};
 use crate::ingestion::task::IngestionTask;
 use crate::ingestion::transform::TransformConfig;
 use crate::load_reader::{LoadReader, Piece};
@@ -57,9 +57,16 @@ pub struct LoadRegistries {
     pub memory_pool: Arc<dyn MemoryPool>,
     /// Where an index a load could not build is queued.
     pub index_queue: IndexQueue,
-    /// The running ingestion tasks of the table loaded into, one a partition:
-    /// after a load replaces unsaved rows, they save the stream.
-    pub streams: Vec<Arc<IngestionTask>>,
+    /// The running ingestion of the table loaded into, if it has one: after a
+    /// load replaces unsaved rows, its tasks save the stream.
+    pub streams: Option<Arc<dyn TableStreams>>,
+}
+
+/// A table's running ingestion.
+pub trait TableStreams: std::fmt::Debug + Send + Sync {
+    /// Its tasks, one a partition. A partition can be added at any time, so
+    /// these are the ones that exist now.
+    fn tasks(&self) -> Vec<Arc<IngestionTask>>;
 }
 
 impl LoadRegistries {
@@ -75,14 +82,10 @@ impl LoadRegistries {
             providers: crate::ingestion::live_table::new_live_table_registry(),
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
             index_queue: IndexQueue::default(),
-            streams: Vec::new(),
+            streams: None,
         })
     }
 }
-
-/// How many keys of a loaded segment are read from or written to the key index
-/// at a time.
-const KEY_CHUNK: usize = 1_000;
 
 /// Where a load publishes: the table, its registries and its live provider.
 struct LoadTarget<'a> {
@@ -280,7 +283,7 @@ async fn load_one(
     if !outcome.replaced_unsaved_rows {
         return loaded.map(|()| outcome);
     }
-    let Err(save) = save_stream(&registries.streams).await else {
+    let Err(save) = save_stream(registries.streams.as_deref()).await else {
         return loaded.map(|()| outcome);
     };
     let file = source_path.display();
@@ -296,8 +299,8 @@ async fn load_one(
 }
 
 /// Save every partition's unsaved rows and position.
-async fn save_stream(streams: &[Arc<IngestionTask>]) -> Result<()> {
-    for task in streams {
+async fn save_stream(streams: Option<&dyn TableStreams>) -> Result<()> {
+    for task in streams.map(TableStreams::tasks).unwrap_or_default() {
         task.flush().await?;
     }
     Ok(())
@@ -370,12 +373,13 @@ impl FileLoad<'_> {
                 through: saved + rows,
                 whole: saved == 0 && piece.is_last(),
             };
-            let added = self.save_piece(read_as, piece, span).await?;
+            let added = self
+                .save_piece(read_as, piece, span, &mut outcome.replaced_unsaved_rows)
+                .await?;
             saved = span.through;
             outcome.rows += added.rows;
             outcome.repeated_keys_left_out += added.repeated_keys_left_out;
             outcome.index_failures.extend(added.index_failures);
-            outcome.replaced_unsaved_rows |= added.replaced_unsaved_rows;
             if !span.whole {
                 saved_through(saved);
             }
@@ -413,6 +417,7 @@ impl FileLoad<'_> {
         read_as: ReadAs<'_>,
         piece: Piece,
         span: PieceSpan,
+        replaced_unsaved_rows: &mut bool,
     ) -> Result<FileOutcome> {
         let Self {
             catalog,
@@ -505,6 +510,7 @@ impl FileLoad<'_> {
             sealed,
             repeated_keys_left_out,
             span,
+            replaced_unsaved_rows,
         )
     }
 }
@@ -518,6 +524,7 @@ fn publish_and_queue(
     sealed: SealedSegment,
     repeated_keys_left_out: usize,
     span: PieceSpan,
+    replaced_unsaved_rows: &mut bool,
 ) -> Result<FileOutcome> {
     let table_name = target.table_name;
     let SealedSegment {
@@ -528,7 +535,7 @@ fn publish_and_queue(
     let row_count = segment.row_count;
     let segment_id = segment.id.clone();
 
-    let replaced_unsaved_rows = publish_loaded(target, segment, key_hashes)
+    publish_loaded(target, segment, key_hashes, replaced_unsaved_rows)
         .with_context(|| rows_are_saved(source_path, table_name, span))?;
     // Queued only now: a job exists only for a segment the catalog holds.
     target
@@ -547,7 +554,7 @@ fn publish_and_queue(
         rows: row_count,
         repeated_keys_left_out,
         index_failures,
-        replaced_unsaved_rows,
+        ..FileOutcome::default()
     })
 }
 
@@ -884,7 +891,8 @@ fn publish_loaded(
     target: &LoadTarget<'_>,
     segment: SegmentMetadata,
     key_hashes: Option<Vec<u64>>,
-) -> Result<bool> {
+    replaced_unsaved_rows: &mut bool,
+) -> Result<()> {
     let table_name = target.table_name;
     if let Some(manager) = target.manager {
         let key_hashes = key_hashes.context("the seal of an upsert table returned no keys")?;
@@ -894,7 +902,9 @@ fn publish_loaded(
             key_hashes.len(),
             segment.row_count
         );
-        crate::blocking::in_place(|| publish_loaded_upsert(target, manager, segment, &key_hashes))
+        crate::blocking::in_place(|| {
+            publish_loaded_upsert(target, manager, segment, &key_hashes, replaced_unsaved_rows)
+        })
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
@@ -912,7 +922,7 @@ fn publish_loaded(
         } else {
             add()?;
         }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -922,7 +932,7 @@ fn publish_loaded(
 /// Holds the table's manager throughout, as the streaming seal does, so a
 /// concurrent upsert cannot interleave.
 ///
-/// The index is read and written [`KEY_CHUNK`] keys at a time, so what is held
+/// The index is read and written [`LOOKUP_CHUNK`] keys at a time, so what is held
 /// for a segment's keys is the bitmaps of the rows it replaces. As in the
 /// streaming seal, a write that fails after the publication is an error and a
 /// restart rebuilds the index.
@@ -931,7 +941,8 @@ fn publish_loaded_upsert(
     manager: &Mutex<PartitionUpsertManager>,
     segment: SegmentMetadata,
     key_hashes: &[u64],
-) -> Result<bool> {
+    replaced_unsaved_rows: &mut bool,
+) -> Result<()> {
     let LoadTarget {
         catalog,
         registries,
@@ -941,7 +952,7 @@ fn publish_loaded_upsert(
         manager: _,
     } = *target;
     // The flush's order: the table's writer lock, then the key index manager.
-    let change = || -> Result<bool> {
+    let change = || -> Result<()> {
         let mut manager = manager
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
@@ -959,8 +970,8 @@ fn publish_loaded_upsert(
         let mut invalidations: HashMap<String, RoaringBitmap> = HashMap::new();
         let mut hot: Vec<crate::upsert::manager::HotRows> = Vec::new();
         // For each chunk of keys, how many the index does not have yet.
-        let mut added = Vec::with_capacity(key_hashes.len().div_ceil(KEY_CHUNK));
-        for chunk in key_hashes.chunks(KEY_CHUNK) {
+        let mut added = Vec::with_capacity(key_hashes.len().div_ceil(LOOKUP_CHUNK));
+        for chunk in key_hashes.chunks(LOOKUP_CHUNK) {
             let mut new = 0_u64;
             for &hash in chunk {
                 match manager.lookup_stored(hash)? {
@@ -986,7 +997,7 @@ fn publish_loaded_upsert(
         }
         // The hot rows the loaded keys supersede are invalidated, then the
         // segment is published; a failed publication puts them back.
-        let replaced_unsaved_rows = !hot.is_empty();
+        let found_unsaved = !hot.is_empty();
         let applied = crate::upsert::manager::invalidate_hot_rows(hot)?;
         if let Err(error) = crate::bitmap_registry::publish_segment(
             catalog,
@@ -1000,8 +1011,10 @@ fn publish_loaded_upsert(
             crate::upsert::manager::restore_hot_rows(&applied)?;
             return Err(error);
         }
+        // Recorded at once: the rows are replaced even if what follows fails.
+        *replaced_unsaved_rows |= found_unsaved;
         let mut doc_id = 0_u32;
-        for (chunk, new) in key_hashes.chunks(KEY_CHUNK).zip(added) {
+        for (chunk, new) in key_hashes.chunks(LOOKUP_CHUNK).zip(added) {
             let writes = (doc_id..).zip(chunk).map(|(doc_id, &hash)| {
                 let location = StoredLocation::Immutable {
                     segment_id: segment_id.clone(),
@@ -1013,7 +1026,7 @@ fn publish_loaded_upsert(
             doc_id += u32::try_from(chunk.len())?;
         }
         drop(manager);
-        Ok(replaced_unsaved_rows)
+        Ok(())
     };
     // The new segment and the rows it replaced become visible in one snapshot.
     if let Some(provider) = provider {

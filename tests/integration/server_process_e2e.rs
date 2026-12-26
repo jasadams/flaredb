@@ -2346,6 +2346,28 @@ async fn server_with_unsealed_updates_of(
     (tmp, dir, server)
 }
 
+/// FLA-273: a load replaces streamed rows that are not saved, and the server is
+/// killed. The stream is read again from the last saved position, which the load
+/// moved past the replaced rows, so the loaded rows stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loaded_row_survives_a_restart_that_reads_the_stream_again() {
+    let broker = redpanda::Broker::start().await;
+    let (_tmp, dir, mut server) = server_with_unsealed_updates(&broker).await;
+    let csv = dir.join("more.csv");
+    std::fs::write(&csv, "id,v\n1,100\n2,200\n4,400\n").unwrap();
+    let output = server.repl(&format!(".load {} events", csv.display()));
+    assert!(output.contains("Loaded 3 rows"), "{output}");
+    server.kill();
+
+    let server = Server::start_repl(&dir, &[]).await;
+    // A later record: once it shows, the partition has read past the others.
+    produce_valued(&broker.producer(), (5, 5)).await;
+    wait_for_rows(&server, &["1=100", "2=200", "3=3", "4=400", "5=5"]).await;
+    server.stop();
+    // The broker outlives the server that reads it.
+    drop(broker);
+}
+
 const COMMITTED_ROWS: &[&str] = &["1=1", "2=2", "3=3"];
 const UPDATED_ROWS: &[&str] = &["1=10", "2=20", "3=3", "4=4"];
 

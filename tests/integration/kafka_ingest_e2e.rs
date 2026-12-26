@@ -25,7 +25,7 @@ use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use rust_olap::bitmap_registry::{BitmapRegistry, new_bitmap_registry};
 use rust_olap::catalog::Catalog;
-use rust_olap::file_load::{LoadRegistries, load_file};
+use rust_olap::file_load::{LoadRegistries, TableStreams, load_file};
 use rust_olap::health::HealthRegistry;
 use rust_olap::iceberg_sink::IcebergSink;
 use rust_olap::index_state::SidecarKind;
@@ -2143,12 +2143,28 @@ async fn a_resumed_partition_shows_its_committed_offsets_before_any_new_record()
 // `.load` over streamed rows that are not saved yet (FLA-273)
 // ---------------------------------------------------------------------------
 
+/// A table's running ingestion as `.load` sees it: tasks can join at any time.
+#[derive(Default)]
+struct Streams(Mutex<Vec<Arc<IngestionTask>>>);
+
+impl std::fmt::Debug for Streams {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Streams").finish_non_exhaustive()
+    }
+}
+
+impl TableStreams for Streams {
+    fn tasks(&self) -> Vec<Arc<IngestionTask>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 impl Source {
     /// What `.load` into this table updates, as the REPL gives it.
     fn load_registries(&self, table: &str) -> LoadRegistries {
         let registries = LoadRegistries {
             bitmaps: Arc::clone(&self.bitmaps),
-            streams: self.tasks.clone(),
+            streams: Some(Arc::new(Streams(Mutex::new(self.tasks.clone())))),
             ..LoadRegistries::temporary().unwrap()
         };
         registries
@@ -2301,7 +2317,7 @@ async fn a_record_between_a_load_and_its_save_wins_and_is_saved() {
 
     // The load without its save, so the record surely arrives in between.
     let mut registries = source.load_registries("between");
-    let streams = std::mem::take(&mut registries.streams);
+    let streams = registries.streams.take().unwrap();
     load_cities(&warehouse, &registries, "between", &[("a", 9)])
         .await
         .unwrap();
@@ -2310,7 +2326,7 @@ async fn a_record_between_a_load_and_its_save_wins_and_is_saved() {
         source.stats(0).rows_ingested() == 2
     })
     .await;
-    streams[0].flush().await.unwrap();
+    streams.tasks()[0].flush().await.unwrap();
 
     assert_eq!(warehouse.committed("between", 0).await, Some(1));
     assert_eq!(populations_by_city(&source).await, ["a=10"]);
@@ -2364,13 +2380,168 @@ async fn a_load_saves_the_stream_only_when_it_replaced_unsaved_rows() {
 
     // Stopping saves what is left, and the REPL then has no task for the table.
     source.tasks[0].shutdown().await.unwrap();
-    registries.streams.clear();
+    registries.streams = None;
     load_cities(&warehouse, &registries, "only", &[("a", 9)])
         .await
         .unwrap();
     assert_eq!(warehouse.committed("only", 0).await, Some(0));
     assert_eq!(populations_by_city(&source).await, ["a=9", "z=9"]);
     runtime.shutdown().await.unwrap();
+    // The broker outlives the tasks that read it.
+    drop(broker);
+}
+
+/// A partition that starts after the load has begun, as when a topic appears
+/// late, is saved too: the tasks are read when the stream is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_saves_a_partition_that_started_after_the_load_began() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let source = unsaved_cities(&broker, &runtime, &warehouse, "late", &[(0, "a")], &[0]).await;
+    let mut registries = source.load_registries("late");
+    let streams = Arc::new(Streams::default());
+    registries.streams = Some(Arc::clone(&streams) as Arc<dyn TableStreams>);
+
+    // The load waits for this lock, so the partition registers while it runs.
+    let seal = source.provider.seal_lock().lock_owned().await;
+    let load = load_cities(&warehouse, &registries, "late", &[("a", 9)]);
+    let register = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        streams.0.lock().unwrap().push(Arc::clone(&source.tasks[0]));
+        drop(seal);
+    };
+    tokio::join!(load, register).0.unwrap();
+
+    assert_eq!(warehouse.committed("late", 0).await, Some(0));
+    stop(&source, &runtime).await;
+    // The broker outlives the tasks that read it.
+    drop(broker);
+}
+
+/// Make every later write to the key store fail, as a disk that stops taking
+/// flushes does: reads keep working.
+async fn fail_key_writes(source: &Source) {
+    let store = Arc::clone(source.manager.as_ref().unwrap().lock().unwrap().store());
+    let victim = store.open_table().unwrap();
+    let write = || {
+        let mut batch = store.batch();
+        batch.insert(victim.keyspace(), 0_u64.to_be_bytes(), [0_u8]);
+        store.commit(batch)
+    };
+    write().unwrap();
+    // A file where the table's disk tables go makes the flush fail.
+    let tables = victim.keyspace().path().join("tables");
+    std::fs::remove_dir_all(&tables).unwrap();
+    std::fs::write(&tables, b"").unwrap();
+    victim.keyspace().rotate_memtable().unwrap();
+    wait_until("key writes to fail", || write().is_err()).await;
+}
+
+/// The load's rows are published and the stream's row replaced before the key
+/// index is written, so a failed write still saves the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_whose_key_write_fails_still_saves_the_stream() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let source = unsaved_cities(
+        &broker,
+        &runtime,
+        &warehouse,
+        "unwritten",
+        &[(0, "a")],
+        &[0],
+    )
+    .await;
+    let registries = source.load_registries("unwritten");
+    fail_key_writes(&source).await;
+
+    let error = load_cities(&warehouse, &registries, "unwritten", &[("a", 9)])
+        .await
+        .unwrap_err();
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("write the upsert key index") && message.contains("are saved"),
+        "{message}"
+    );
+    assert_eq!(warehouse.committed("unwritten", 0).await, Some(0));
+    stop(&source, &runtime).await;
+    // The broker outlives the tasks that read it.
+    drop(broker);
+}
+
+/// A later piece that fails before its own commit leaves the earlier pieces,
+/// and the stream rows they replaced are saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_that_fails_in_a_later_piece_still_saves_the_stream() {
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let source = unsaved_cities(&broker, &runtime, &warehouse, "partial", &[(0, "a")], &[0]).await;
+    let mut registries = source.load_registries("partial");
+    // A share of about 1 MiB, so the file is several pieces.
+    registries.memory_pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let mut text = String::from("city,country,population\na,US,9\n");
+    for n in 0..60_000 {
+        writeln!(text, "c{n},US,1").unwrap();
+    }
+    text.push_str("b,US,not a number\n");
+    let file = warehouse.dir.join("load.csv");
+    std::fs::write(&file, text).unwrap();
+
+    let error = load_file(
+        &warehouse.catalog,
+        &warehouse.dir,
+        &file,
+        "partial",
+        &warehouse.sink,
+        &registries,
+    )
+    .await
+    .unwrap_err();
+
+    let message = format!("{error:#}");
+    assert!(message.contains("are saved"), "{message}");
+    assert_eq!(warehouse.committed("partial", 0).await, Some(0));
+    stop(&source, &runtime).await;
+    // The broker outlives the tasks that read it.
+    drop(broker);
+}
+
+/// The position alone is saved with the retries of any save.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_position_commit_that_fails_once_is_retried() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let broker = redpanda::Broker::start().await;
+    let runtime = runtime(16 * 1024 * 1024);
+    let warehouse = Warehouse::new().await;
+    let source = unsaved_cities(&broker, &runtime, &warehouse, "retried", &[(0, "a")], &[0]).await;
+    let mut registries = source.load_registries("retried");
+    // The load without its save, so the save below commits the position alone.
+    registries.streams = None;
+    load_cities(&warehouse, &registries, "retried", &[("a", 9)])
+        .await
+        .unwrap();
+    let metadata = warehouse.dir.join("warehouse/flaredb/retried/metadata");
+    let writable = std::fs::metadata(&metadata).unwrap().permissions();
+    std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let started = std::time::Instant::now();
+    let task = Arc::clone(&source.tasks[0]);
+    let save = tokio::spawn(async move { task.flush().await });
+    // The first attempt fails at once; the retry comes a second later.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::set_permissions(&metadata, writable).unwrap();
+    save.await.unwrap().unwrap();
+
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the first attempt did not fail"
+    );
+    assert_eq!(warehouse.committed("retried", 0).await, Some(0));
+    stop(&source, &runtime).await;
     // The broker outlives the tasks that read it.
     drop(broker);
 }

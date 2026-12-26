@@ -1288,7 +1288,7 @@ impl UpsertWriter {
                 providers,
                 memory_pool: pool,
                 index_queue: rust_olap::indexer::IndexQueue::default(),
-                streams: Vec::new(),
+                streams: None,
             },
             |progress| match progress {
                 LoadProgress::Piece { .. } => pieces += 1,
