@@ -20,7 +20,7 @@ use parquet::file::properties::WriterProperties;
 use rust_olap::catalog::Catalog;
 use rust_olap::file_load::{LoadProgress, LoadRegistries, load_files};
 use rust_olap::iceberg_sink::IcebergSink;
-use rust_olap::load_reader::LoadReader;
+use rust_olap::load_reader::{LoadReader, Piece};
 use rust_olap::table_settings::TableSettings;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
@@ -290,6 +290,19 @@ impl Bounded {
 
 const ROWS: i64 = 200_000;
 
+/// What a load is charged for a piece's rows: twice their buffers, each once.
+fn rows_charge(piece: &Piece) -> usize {
+    let mut buffers = std::collections::HashMap::new();
+    for batch in piece.batches() {
+        for column in batch.columns() {
+            for buffer in column.to_data().buffers() {
+                buffers.insert(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+            }
+        }
+    }
+    2 * buffers.values().sum::<usize>()
+}
+
 /// A name that compresses poorly, so a row group stays large in the file.
 fn name_at(row: usize) -> String {
     let mixed = (row as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -474,16 +487,7 @@ async fn a_piece_of_a_parquet_file_is_charged_with_its_row_group() {
         .unwrap();
     let mut pieces = 0;
     while let Some(piece) = reader.next_piece().await.unwrap() {
-        let mut buffers = std::collections::HashMap::new();
-        for batch in piece.batches() {
-            for column in batch.columns() {
-                let data = column.to_data();
-                for buffer in data.buffers() {
-                    buffers.insert(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
-                }
-            }
-        }
-        let rows_charge = 2 * buffers.values().sum::<usize>();
+        let rows_charge = rows_charge(&piece);
         let charged = small.pool.reserved();
         assert!(charged <= share, "{charged} of {share}");
         if !piece.is_last() {
@@ -559,4 +563,53 @@ async fn a_cancelled_parquet_load_releases_its_row_groups() {
     drop(reader);
     drop(piece);
     assert_eq!(small.pool.reserved(), 0);
+}
+
+/// Row groups held by reading ahead do not split a file that fits. Without giving
+/// the read-ahead up this case splits in about 4 loads of 10, so ten are run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parquet_file_that_just_fits_is_one_piece() {
+    let ids: Vec<i64> = (0..300_000).collect();
+    let probe = Bounded::new(1 << 30).await;
+    let (path, row_group) = probe.parquet(&ids, 50_000);
+    let mut reader = LoadReader::open(&path, None, None, &probe.pool, 0)
+        .await
+        .unwrap();
+    let whole = reader.next_piece().await.unwrap().unwrap();
+    assert!(whole.is_last());
+    let needed = rows_charge(&whole) + row_group;
+
+    // A share 1% above the rows and one row group.
+    let small = Bounded::new((needed + needed / 100) / 30 * 100 + 100).await;
+    let (path, _) = small.parquet(&ids, 50_000);
+    for round in 0..10 {
+        let mut reader = LoadReader::open(&path, None, None, &small.pool, 0)
+            .await
+            .unwrap();
+        let piece = reader.next_piece().await.unwrap().unwrap();
+        assert!(piece.is_last(), "round {round}: {} rows", piece.num_rows());
+        assert_eq!(piece.num_rows(), ids.len());
+    }
+    assert_eq!(small.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_parquet_file_is_read_ahead_again_after_its_first_piece() {
+    let small = Bounded::new(20 << 20).await;
+    let ids: Vec<i64> = (0..ROWS).collect();
+    let (path, row_group) = small.parquet(&ids, 20_000);
+    let mut reader = LoadReader::open(&path, None, None, &small.pool, 0)
+        .await
+        .unwrap();
+    // What is charged beyond a piece's own rows, in row groups.
+    let mut beyond = Vec::new();
+    while let Some(piece) = reader.next_piece().await.unwrap() {
+        if !piece.is_last() {
+            beyond.push((small.pool.reserved() - rows_charge(&piece)) / row_group);
+        }
+    }
+    // The first piece ends up read alone; later ones hold up to three ranges
+    // read ahead, which is what half the share allows here.
+    assert_eq!(beyond[0], 1, "{beyond:?}");
+    assert!(beyond[1..].iter().any(|&groups| groups >= 3), "{beyond:?}");
 }

@@ -302,8 +302,11 @@ pub struct LoadReader {
     /// The ranges being read, the front one first.
     reading: VecDeque<Range>,
     front: usize,
-    /// No range is read behind the front until the front has made progress.
+    /// No range is read behind the front: until the front has made progress, or
+    /// for the rest of the first piece once it gave up what was read ahead.
     front_only: bool,
+    /// A piece has been handed out that the file does not end with.
+    split: bool,
     blocked: Option<oneshot::Sender<()>>,
 }
 
@@ -396,6 +399,7 @@ impl LoadReader {
             reading: VecDeque::new(),
             front: 0,
             front_only: false,
+            split: false,
             blocked: None,
         })
     }
@@ -427,11 +431,11 @@ impl LoadReader {
                 if rows.is_empty() {
                     return Err(self.no_room());
                 }
-                return Ok(Some(Piece { rows, last: false }));
+                return Ok(Some(self.cut(rows)));
             };
             match range.messages.recv().await {
                 Some(Message::Rows(charged)) => {
-                    self.front_only = false;
+                    self.front_only &= !self.split;
                     rows.push(charged);
                 }
                 Some(Message::Done) => {
@@ -441,9 +445,12 @@ impl LoadReader {
                     self.budget.state.send_modify(|state| state.0 = front);
                 }
                 Some(Message::Blocked(retry)) => {
-                    if !rows.is_empty() {
+                    // What is read ahead must not split a file that fits, so
+                    // the first piece gives it up before it is closed.
+                    let give_up = !self.split && self.reading.len() > 1;
+                    if !rows.is_empty() && !give_up {
                         self.blocked = Some(retry);
-                        return Ok(Some(Piece { rows, last: false }));
+                        return Ok(Some(self.cut(rows)));
                     }
                     if self.reading.len() == 1 {
                         return Err(self.no_room());
@@ -461,11 +468,18 @@ impl LoadReader {
         Ok((!rows.is_empty()).then_some(Piece { rows, last: true }))
     }
 
+    /// Close a piece that the file does not end with.
+    const fn cut(&mut self, rows: Vec<Charged>) -> Piece {
+        self.split = true;
+        self.front_only = false;
+        Piece { rows, last: false }
+    }
+
     fn no_room(&self) -> anyhow::Error {
         anyhow::anyhow!(
             "one batch of {} does not fit in the memory a load may use (at most \
              {LOAD_SHARE_PERCENT}% of --memory-limit, less when the pool is busy); raise \
-             --memory-limit, or write a Parquet file with smaller row groups",
+             --memory-limit (for a Parquet file, smaller row groups also help)",
             self.path.display()
         )
     }

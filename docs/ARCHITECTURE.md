@@ -375,7 +375,8 @@ files are removed. The segment is then published without the star-tree and retri
   later file would, and a failure leaves the saved pieces and names the rows they hold. FlareDB
   does not merge segments, so nothing is split that memory does not require. A Parquet range holds
   a row group while it reads, so each range started is also charged the file's largest compressed
-  row group. A row group whose compressed size is over the share is refused before anything is
+  row group. Until the file has been split, what is read ahead is given up before a piece is
+  closed, so reading ahead splits no file that fits. A row group whose compressed size is over the share is refused before anything is
   saved, as is a batch that does not fit (beside its row group) when it is the first one. Not
   charged: a batch waiting for room, the page and dictionaries being decoded, the footer, what
   the encoder holds beyond one copy, and index builds.
