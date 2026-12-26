@@ -1119,8 +1119,7 @@ mod key_store {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use rust_olap::ingestion::flush::streaming_segment_id;
     use rust_olap::upsert::key_store::{
-        CommittedRow, DEFAULT_MEMTABLE_HEADROOM_BYTES, StoredLocation, TableKeys, UpsertKeyStore,
-        available_cpus, cache_need_bytes, encode_key,
+        CommittedRow, MIN_BUDGET_BYTES, StoredLocation, TableKeys, UpsertKeyStore, encode_key,
     };
 
     /// A small limit: its memtables hold a few tens of thousands of keys, so
@@ -1657,14 +1656,11 @@ mod key_store {
         let dir = tmp.path().join("data");
         let rig = Rig::create(&dir, Kind::Upsert).await;
         drop(rig);
-        // The `--upsert-key-memory` to measure at; unset, the default's floor
-        // (the cache need plus the memtable headroom).
+        // The `--upsert-key-memory` to measure at; unset, the default's floor.
         let limit: usize = std::env::var("FLA251_KEY_MEMORY_BYTES")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| {
-                cache_need_bytes(available_cpus()) + DEFAULT_MEMTABLE_HEADROOM_BYTES
-            });
+            .unwrap_or(MIN_BUDGET_BYTES);
         let store = UpsertKeyStore::open_temporary(limit).expect("temporary key store");
         let rig = Rig::open_in(&dir, Kind::Upsert, &[0], &store).await;
         let report = |phase: &str, rows: i64, elapsed: std::time::Duration| {

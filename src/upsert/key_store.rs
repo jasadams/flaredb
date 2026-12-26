@@ -41,6 +41,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
+use fjall::config::PartitioningPolicy;
 use fjall::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use lsm_tree::Memtable;
 
@@ -50,25 +51,6 @@ pub const MIN_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Fraction of `--memory-limit` that is the default limit, as a divisor (10%).
 const DEFAULT_BUDGET_DIVISOR: usize = 10;
-
-/// fjall's target table size (`lsm-tree` leveled compaction): 64 MiB.
-const TABLE_TARGET_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Smallest table bytes per key FLA-250 measured (17.31 B/key, bulk-ingested
-/// 1M keys), in thousandths. The densest table holds the most keys and so has
-/// the largest filter block.
-const TABLE_MILLIBYTES_PER_KEY: u64 = 17_310;
-
-/// Bloom filter bits per key (`lsm-tree` default).
-const FILTER_BITS_PER_KEY: u64 = 10;
-
-/// A block is admitted to the cache only up to 4/5 of one shard (`lsm-tree`
-/// `.hot_allocation(0.8)`), so a shard must be 5/4 of the block.
-const SHARD_FOR_BLOCK_NUMERATOR: u64 = 5;
-const SHARD_FOR_BLOCK_DENOMINATOR: u64 = 4;
-
-/// Cache shards per CPU (`quick_cache`: `CPUs x 4`, rounded up to a power of two).
-const SHARDS_PER_CPU: usize = 4;
 
 /// A memtable's heap per byte of its accounted size: 136 B against the 112 B
 /// per entry that `Memtable::size` counts (FLA-250).
@@ -85,35 +67,13 @@ const STALL_POLL: Duration = Duration::from_millis(5);
 /// The least time between two log lines about stalled writers.
 const STALL_LOG_EVERY: Duration = Duration::from_secs(10);
 
-/// Room for memtables the default limit leaves above the cache need.
-pub const DEFAULT_MEMTABLE_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
-
-/// CPUs this process sees (fjall's cache shard count follows it).
-#[must_use]
-pub fn available_cpus() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-}
-
-/// What fjall's block cache needs to keep the largest filter block for `cpus`
-/// CPUs: 80% of one of `next_power_of_two(CPUs x 4)` shards must hold it.
-#[must_use]
-pub fn cache_need_bytes(cpus: usize) -> usize {
-    let shards = (cpus.max(1) * SHARDS_PER_CPU).next_power_of_two();
-    let keys_in_table = TABLE_TARGET_BYTES * 1000 / TABLE_MILLIBYTES_PER_KEY;
-    let filter_bytes = keys_in_table * FILTER_BITS_PER_KEY / 8;
-    let shard_bytes = filter_bytes * SHARD_FOR_BLOCK_NUMERATOR / SHARD_FOR_BLOCK_DENOMINATOR;
-    usize::try_from(shard_bytes * shards as u64).unwrap_or(usize::MAX)
-}
-
 /// The default `--upsert-key-memory`.
 ///
-/// 10% of the memory limit, but at least the cache need plus 32 MiB of
-/// memtables (and 64 MiB), and never more than 60% of the memory limit
-/// (`StarRocks` `update_memory_limit_percent`).
+/// 10% of the memory limit, but at least 64 MiB, and never more than 60% of the
+/// memory limit (`StarRocks` `update_memory_limit_percent`).
 #[must_use]
-pub fn default_budget_bytes(memory_limit: usize, cpus: usize) -> usize {
+pub fn default_budget_bytes(memory_limit: usize) -> usize {
     (memory_limit / DEFAULT_BUDGET_DIVISOR)
-        .max(cache_need_bytes(cpus).saturating_add(DEFAULT_MEMTABLE_HEADROOM_BYTES))
         .max(MIN_BUDGET_BYTES)
         .min((memory_limit / 5).saturating_mul(3))
 }
@@ -126,42 +86,21 @@ pub struct UpsertKeyBudget {
     pub total: usize,
     /// fjall's block cache capacity.
     pub cache: usize,
-    /// What the cache needs to keep the largest filter block, for this CPU count.
-    pub cache_need: usize,
-    /// Cache shards (`next_power_of_two(CPUs x 4)`).
-    pub shards: usize,
     /// The memtable share (`total - cache`).
     pub write_buffer: usize,
 }
 
 impl UpsertKeyBudget {
-    /// Split `total` bytes for a machine with `cpus` CPUs.
-    ///
-    /// The cache and the memtables get half each (Flink's shared `RocksDB`
-    /// `write-buffer-ratio` is 0.5). When the limit is at least the cache need
-    /// plus 32 MiB the cache gets no less than its need.
+    /// Split `total` bytes: the cache and the memtables get half each (Flink's
+    /// shared `RocksDB` `write-buffer-ratio` is 0.5).
     #[must_use]
-    pub fn new(total: usize, cpus: usize) -> Self {
-        let shards = (cpus.max(1) * SHARDS_PER_CPU).next_power_of_two();
-        let cache_need = cache_need_bytes(cpus);
-        let cache = if total >= cache_need.saturating_add(DEFAULT_MEMTABLE_HEADROOM_BYTES) {
-            cache_need.max(total / 2)
-        } else {
-            total / 2
-        };
+    pub const fn new(total: usize) -> Self {
+        let cache = total / 2;
         Self {
             total,
             cache,
-            cache_need,
-            shards,
             write_buffer: total - cache,
         }
-    }
-
-    /// Whether the cache is below what keeps the largest filter block.
-    #[must_use]
-    pub const fn below_cache_need(&self) -> bool {
-        self.cache < self.cache_need
     }
 }
 
@@ -372,7 +311,7 @@ impl UpsertKeyStore {
         if total_bytes == 0 {
             bail!("--upsert-key-memory must be greater than zero");
         }
-        let budget = UpsertKeyBudget::new(total_bytes, available_cpus());
+        let budget = UpsertKeyBudget::new(total_bytes);
         // One process owns the store directory: the lock is taken before the old
         // store is deleted, so a second process cannot delete a live one.
         let lock_path = dir.with_extension("lock");
@@ -401,18 +340,6 @@ impl UpsertKeyStore {
                 });
             }
         }
-        if budget.below_cache_need() {
-            tracing::warn!(
-                budget_bytes = budget.total,
-                cache_bytes = budget.cache,
-                cache_need_bytes = budget.cache_need,
-                cache_shards = budget.shards,
-                "--upsert-key-memory is below what the block cache needs to keep fjall's largest \
-                 filter block (80% of one of {} shards); lookups of keys on disk re-read it and are \
-                 much slower, results stay correct",
-                budget.shards
-            );
-        }
         let db = Database::builder(dir)
             .cache_size(budget.cache as u64)
             .open()
@@ -421,8 +348,7 @@ impl UpsertKeyStore {
             limit_bytes = budget.total,
             cache_capacity_bytes = budget.cache,
             write_buffer_bytes = budget.write_buffer,
-            "upsert key store opened ({} cache shards)",
-            budget.shards
+            "upsert key store opened"
         );
         Ok(Arc::new(Self {
             db,
@@ -601,7 +527,11 @@ impl UpsertKeyStore {
         let name = format!("t{}", self.next_keyspace.fetch_add(1, Ordering::Relaxed));
         let keyspace = self
             .db
-            .keyspace(&name, KeyspaceCreateOptions::default)
+            .keyspace(&name, || {
+                // Split every level's filter: whole filters evict each other from a small cache.
+                KeyspaceCreateOptions::default()
+                    .filter_block_partitioning_policy(PartitioningPolicy::all(true))
+            })
             .with_context(|| format!("create the upsert keyspace '{name}'"))?;
         self.accounting()?.tables.push(Tracked {
             keyspace: keyspace.clone(),
@@ -841,33 +771,15 @@ mod tests {
 
     #[test]
     fn the_limit_is_split_between_the_cache_and_the_write_share() {
-        // 10 CPUs: 64 shards; the 3.88M-key table's 4.85 MB filter needs 80% of a shard.
-        let need = cache_need_bytes(10);
-        assert!((386_000_000..390_000_000).contains(&need), "{need}");
-
-        // The 4 GiB default: the cache need, and the rest for memtables.
-        let default = UpsertKeyBudget::new(default_budget_bytes(4 << 30, 10), 10);
-        assert_eq!((default.shards, default.cache), (64, need));
-        assert_eq!(default.cache + default.write_buffer, default.total);
-
-        // A large limit is not mostly memtables.
-        let large = UpsertKeyBudget::new(default_budget_bytes(24 << 30, 10), 10);
-        assert_eq!(large.cache, large.total / 2);
-        assert!(!large.below_cache_need());
-
-        // Below the need: half each.
-        let small = UpsertKeyBudget::new(default_budget_bytes(256 << 20, 10), 10);
-        assert_eq!(small.cache, small.total / 2);
-        assert!(small.below_cache_need());
+        let budget = UpsertKeyBudget::new(64 << 20);
+        assert_eq!((budget.cache, budget.write_buffer), (32 << 20, 32 << 20));
     }
 
     #[test]
-    fn the_default_is_ten_percent_or_the_cache_need_within_sixty_percent() {
-        let floor = cache_need_bytes(10) + DEFAULT_MEMTABLE_HEADROOM_BYTES;
-        assert_eq!(default_budget_bytes(1 << 30, 10), floor);
-        assert_eq!(default_budget_bytes(10 << 30, 10), 1 << 30);
-        assert_eq!(default_budget_bytes(1 << 30, 1), 107_374_182);
-        assert_eq!(default_budget_bytes(200 << 20, 10), 120 << 20);
+    fn the_default_is_ten_percent_or_64_mib_within_sixty_percent() {
+        assert_eq!(default_budget_bytes(192 << 20), MIN_BUDGET_BYTES);
+        assert_eq!(default_budget_bytes(10 << 30), 1 << 30);
+        assert_eq!(default_budget_bytes(100 << 20), 60 << 20);
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -1209,6 +1121,16 @@ mod tests {
         let after = store.charge().unwrap().charged();
         assert!(after < before / 10, "{before} -> {after}");
         assert_eq!(pool.reserved() as u64, after);
+    }
+
+    #[test]
+    fn every_level_of_a_table_is_written_with_a_split_filter() {
+        let (_dir, _pool, store) = limited(64 * MIB);
+        let table = store.open_table().unwrap();
+        assert_eq!(
+            table.keyspace().config.filter_block_partitioning_policy,
+            PartitioningPolicy::all(true)
+        );
     }
 
     /// The charged pinned bytes follow the disk tables through a flush, a

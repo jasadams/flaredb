@@ -376,10 +376,10 @@ files are removed. The segment is then published without the star-tree and retri
   does not merge segments, so nothing is split that memory does not require. A Parquet range holds
   a row group while it reads, so each range started is also charged the file's largest compressed
   row group. Until the file has been split, what is read ahead is given up before a piece is
-  closed, so reading ahead splits no file that fits. A row group whose compressed size is over the share is refused before anything is
-  saved, as is a batch that does not fit (beside its row group) when it is the first one. Not
-  charged: a batch waiting for room, the page and dictionaries being decoded, the footer, what
-  the encoder holds beyond one copy, and index builds.
+  closed, so reading ahead splits no file that fits. A row group whose compressed size is over the
+  share is refused before anything is saved, as is a batch that does not fit (beside its row group)
+  when it is the first one. Not charged: a batch waiting for room, the page and dictionaries being
+  decoded, the footer, what the encoder holds beyond one copy, and index builds.
 
 ## 8. Sealed storage: the in-memory catalog and Iceberg
 
@@ -483,10 +483,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
   older one. The index lives in one [fjall](https://docs.rs/fjall) store per process
   (`src/upsert/key_store.rs`, `<data>/upsert-keys/`), one keyspace per upsert table: hot keys stay
   in fjall's memtable and block cache within `--upsert-key-memory`, the rest on local disk behind
-  fjall's bloom filters. The store is a disposable cache: fjall's default write-ahead log (no
-  fsync), no recovery logic, the directory deleted at every start and each table's keyspace
-  rebuilt from Iceberg (rows sorted by key, last row wins, fjall bulk ingest, then a compaction).
-  A table's DROP deletes its keyspace. Only the live mutable segments' `Arc`s stay in memory.
+  fjall's bloom filters, split into partitions at every level. The store is a disposable cache:
+  fjall's default write-ahead log (no fsync), no recovery logic, the directory deleted at every
+  start and each table's keyspace rebuilt from Iceberg (rows sorted by key, last row wins, fjall
+  bulk ingest, then a compaction). A table's DROP deletes its keyspace. Only the live mutable
+  segments' `Arc`s stay in memory.
 - Validity is a `RoaringBitmap` per immutable segment, held in `BitmapRegistry`
   (`src/bitmap_registry.rs`). That in-memory registry is the **one validity store**: nothing
   is written to disk or to the index store. Validity is copy-on-write: a segment's bitmap is
@@ -587,15 +588,12 @@ primary-key columns, optional comparison column). It is merge-on-write:
   reservation. A star-tree build counts its own memory in the pool as it runs (section 6).
 - **Upsert key store** (`--upsert-key-memory`): one limit shared by all upsert tables, charged to
   the pool as it is used. Nothing is reserved at startup or per table. The default is 10% of
-  `--memory-limit`, or the cache need plus 32 MiB if larger (about 402 MiB on 10 CPUs, 78 MiB on 2),
-  at least 64 MiB and never more than 60% of `--memory-limit`; an explicit value above
-  `--memory-limit` is refused. The store's one pool consumer grows and shrinks with what it holds
-  and is never refused: it first reclaims idle decoded columns, so under query load the pool can be
-  over-committed by at most this limit and queries spill or fail until it fits.
-  - **Split.** fjall's one block cache, shared by all tables, has half the limit, or its need if
-    larger (80% of one of `next_power_of_two(CPUs x 4)` shards must hold a 64 MiB table's filter)
-    when the limit is at least the need plus 32 MiB. The rest is the memtables' share. A limit below
-    the need logs one warning: results are correct but lookups of keys on disk are much slower.
+  `--memory-limit`, at least 64 MiB and never more than 60% of `--memory-limit`; an explicit value
+  above `--memory-limit` is refused. The store's one pool consumer grows and shrinks with what it
+  holds and is never refused: it first reclaims idle decoded columns, so under query load the pool
+  can be over-committed by at most this limit and queries spill or fail until it fits.
+  - **Split.** fjall's one block cache, shared by all tables, has half the limit. The rest is the
+    memtables' share.
   - **What is charged.** Every live memtable at 136/112 of fjall's accounted bytes (a flushed
     memtable is counted while fjall keeps it alive), the filled part of
     the cache, and the filter and index blocks fjall keeps pinned (re-read only for a table whose

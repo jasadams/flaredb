@@ -2151,10 +2151,7 @@ fn starting_with_no_arguments_sizes_memory_and_answers_a_query() {
     assert_eq!(field("column_cache_bytes"), limit / 5);
     assert_eq!(
         field("upsert_key_bytes"),
-        rust_olap::upsert::key_store::default_budget_bytes(
-            limit,
-            rust_olap::upsert::key_store::available_cpus()
-        )
+        rust_olap::upsert::key_store::default_budget_bytes(limit)
     );
 
     terminal.send_line("SELECT 41 + 1 AS answer;").unwrap();

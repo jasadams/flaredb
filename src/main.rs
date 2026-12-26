@@ -134,11 +134,8 @@ async fn main() -> Result<()> {
     let memory_pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
         memory_limit_bytes,
     ));
-    let upsert_key_bytes = resolve_upsert_key_memory(
-        cli.upsert_key_memory.as_deref(),
-        memory_limit_bytes,
-        rust_olap::upsert::key_store::available_cpus(),
-    )?;
+    let upsert_key_bytes =
+        resolve_upsert_key_memory(cli.upsert_key_memory.as_deref(), memory_limit_bytes)?;
     // The store directory is deleted and rebuilt from Iceberg at every start.
     let upsert_key_store = rust_olap::upsert::key_store::UpsertKeyStore::open(
         &data_dir.join("upsert-keys"),
