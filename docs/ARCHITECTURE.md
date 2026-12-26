@@ -360,11 +360,22 @@ files are removed. The segment is then published without the star-tree and retri
   the seal took of exactly the rows it committed, in file order; it does not read the file back
   (a streaming seal does, because a replayed segment id returns a file committed earlier). `.load <path> <table>` takes a file, a directory
   (every `.parquet` and `.csv` file directly in it, hidden files skipped, a leading `~` expanded) or a glob; `load_files` loads the files one
-  at a time in byte-wise name order (`hits_10` before `hits_2`), each its own segment and Iceberg commit, so memory is one file's. A
+  at a time in byte-wise name order (`hits_10` before `hits_2`). A
   file that fails stops the load with its name and the count already loaded. On an upsert table
   each file publishes through the same seal lock and key/validity path as a single `.load`, so a
   later file wins for a repeated key. The REPL splits a multi-line paste into one command per
   `.` line and one statement per `;` (`split_pasted_input`, `src/repl/mod.rs`).
+- **A file and memory** (`src/load_reader.rs`). A load holds at most 30% of `--memory-limit`,
+  less when the pool is busy. The file is scanned in byte ranges, up to one a CPU at a time, and
+  their rows are taken in file order; each batch is charged (twice its Arrow buffers, shared ones
+  once, plus 32 B a row for an upsert table) before it is kept. A file that fits is one segment
+  and one commit, and saves nothing if it fails. A file that does not is saved in **pieces**, in
+  file order, each a segment with its own commit and publication: queries see finished pieces
+  while the load runs, a later piece replaces an earlier one's rows for the same upsert key as a
+  later file would, and a failure leaves the saved pieces and names the rows they hold. FlareDB
+  does not merge segments, so nothing is split that memory does not require. A Parquet row group
+  whose compressed size is over the share is refused before anything is saved, as is a batch that
+  does not fit when it is the first one.
 
 ## 8. Sealed storage: the in-memory catalog and Iceberg
 
@@ -499,11 +510,17 @@ primary-key columns, optional comparison column). It is merge-on-write:
   the committed row of every loaded key (a sealed entry, or the one an unsaved entry remembers)
   and commits those position deletes with its data file. A loaded row wins over a streamed row
   admitted before the load publishes, and loses to one admitted after.
+- **A load over unsaved streamed rows.** A load's commit records no stream position, so when a
+  load replaces rows no seal has saved, it then saves the table's stream (every partition) before
+  it reports success. A partition whose unsaved rows were all replaced has nothing to seal, and
+  its position alone is committed, as the table property `flaredb.kafka.offsets`, which is merged
+  with the positions the seal commits record. If the save fails, the load reports an error that
+  says the rows are saved and the replaced values can come back after a restart.
 - Limits: rows replaced before delete files were written are not backfilled. After a failure, a
   re-read can leave duplicates (at-least-once). If publishing fails after a load's commit, the
   rows are saved and appear after a restart; the error says not to load the file again. A
-  streamed row that a load replaced comes back if the server restarts before a later save records
-  the stream's position past it, because the stream is read again from the last saved position.
+  server that dies during a load, before that save, can bring a replaced streamed row back after
+  the restart; the load had not reported success.
 
 ## 10. Caches and memory
 
@@ -603,8 +620,10 @@ primary-key columns, optional comparison column). It is merge-on-write:
     waits, no table ingests.
   - The charge is measured at each write, table creation, drop and bulk load. Pinned blocks
     from a flush that finishes after the last write are charged at the next one.
-  - The startup rebuild reserves 16 B per committed row from the pool while it runs, and startup
-    refuses, naming the numbers, if the pool cannot cover it.
+  - The startup rebuild reserves 16 B per committed row from the pool while it runs. When the
+    pool cannot cover that, the reservation is halved until it can and the key columns are read
+    once for each range of key hashes that fits, in ascending order, so a restart is slower but a
+    key's winner is the same. Startup refuses only if the pool cannot cover 1 MiB.
   Validity bitmaps are counted in the pool by one consumer that grows as bitmaps are registered
   and is never refused.
 

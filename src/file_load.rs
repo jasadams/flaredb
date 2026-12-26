@@ -4,9 +4,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Load a CSV or Parquet file, or a folder or glob of them, into a table, one
-//! sealed segment per file.
+//! sealed segment per file, or per piece of a file too large for the load's share
+//! of memory.
 //!
-//! The file is read into memory (transforms applied) and sealed by
+//! The rows are read by [`LoadReader`] (transforms applied) and sealed by
 //! [`seal_segment`], the one seal every segment goes through: one Iceberg commit,
 //! with the star-tree, inverted and range indexes built at load and the bloom
 //! filters written into the data file. Only an index that could not be built is
