@@ -153,7 +153,7 @@ pub(crate) fn resolve_sorting_columns(
 
 /// Read a source file (CSV or Parquet) into a `DataFrame`. A CSV file is read
 /// with the column types of `table`, when it is given.
-async fn read_source_file(
+pub(crate) async fn read_source_file(
     ctx: &SessionContext,
     source_path: &Path,
     table: Option<&Schema>,

@@ -94,7 +94,7 @@ use tempfile::TempDir;
 use iceberg::{Catalog, CatalogBuilder};
 use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_storage_opendal::OpenDalStorageFactory;
-use rust_olap::file_load::{LoadRegistries, load_file, load_files};
+use rust_olap::file_load::{LoadProgress, LoadRegistries, load_file, load_files};
 use rust_olap::iceberg_attach::{attach_iceberg_catalog, parse_attach_iceberg_catalog};
 use rust_olap::iceberg_schema::{
     cast_batch_to_schema, normalize_arrow_schema_for_iceberg, normalize_scalar_types_for_iceberg,
@@ -1278,7 +1278,11 @@ impl UpsertWriter {
                 memory_pool: Arc::clone(common::unbounded_pool()),
                 index_queue: rust_olap::indexer::IndexQueue::default(),
             },
-            |file| left_out += file.repeated_keys_left_out,
+            |progress| {
+                if let LoadProgress::File(file) = progress {
+                    left_out += file.repeated_keys_left_out;
+                }
+            },
         )
         .await
         .expect("load");
