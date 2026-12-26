@@ -238,6 +238,7 @@ impl RowGroupPruner {
                 .map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema: self.arrow_schema.as_ref(),
+            nan_free: crate::float_bounds::nan_free_columns([pp.orig_expr()]),
         };
 
         match pp.prune(&stats) {

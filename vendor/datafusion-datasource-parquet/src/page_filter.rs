@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::metrics::ParquetFileMetrics;
+use crate::float_bounds::{nan_free_columns, usable_bounds};
 use crate::metadata::has_untrusted_min_max_order;
 use crate::pruning::build_inverted_predicate;
 use crate::{ParquetAccessPlan, RowGroupAccess};
@@ -105,6 +106,9 @@ pub struct PagePruningAccessPlanFilter {
     /// Whether every original conjunct can be evaluated from one column's page
     /// statistics. Otherwise no range can be classified as fully matched.
     all_predicates_supported: bool,
+    /// FlareDB patch: see `float_bounds::nan_free_columns`. Read from the whole
+    /// filter, which `predicates` splits up.
+    nan_free: HashSet<String>,
 }
 
 /// Result of applying page-index pruning to a [`ParquetAccessPlan`].
@@ -147,6 +151,8 @@ impl PagePruningAccessPlanFilter {
     ) -> Self {
         let mut predicates = vec![];
         let mut all_predicates_supported = true;
+        // Each term as its predicate was built, a dynamic filter snapshotted.
+        let mut terms = vec![];
 
         // Ordinary pruning can use any supported conjunct. Fully matched
         // ranges require every original conjunct to be supported.
@@ -163,6 +169,8 @@ impl PagePruningAccessPlanFilter {
                     continue;
                 }
             };
+
+            terms.push(Arc::clone(pp.orig_expr()));
 
             if pp.always_true() {
                 debug!("Ignoring always true page pruning predicate: {predicate}");
@@ -182,6 +190,7 @@ impl PagePruningAccessPlanFilter {
         Self {
             predicates,
             all_predicates_supported,
+            nan_free: nan_free_columns(&terms),
         }
     }
 
@@ -318,6 +327,7 @@ impl PagePruningAccessPlanFilter {
                     arrow_schema,
                     parquet_schema,
                     parquet_metadata,
+                    &self.nan_free,
                     file_metrics,
                 );
 
@@ -390,6 +400,8 @@ impl PagePruningAccessPlanFilter {
                         arrow_schema,
                         parquet_schema,
                         parquet_metadata,
+                        // No float column has an inverted predicate.
+                        &HashSet::new(),
                         file_metrics,
                     ) else {
                         complete = false;
@@ -600,6 +612,7 @@ fn prune_pages_for_predicate(
     arrow_schema: &Schema,
     parquet_schema: &SchemaDescriptor,
     parquet_metadata: &ParquetMetaData,
+    nan_free: &HashSet<String>,
     metrics: &ParquetFileMetrics,
 ) -> Option<(RowSelection, Vec<bool>)> {
     #[cfg(test)]
@@ -623,6 +636,7 @@ fn prune_pages_for_predicate(
         predicate,
         converter,
         parquet_metadata,
+        nan_free.contains(column.name()),
         metrics,
     )
 }
@@ -640,10 +654,12 @@ fn prune_pages_in_one_row_group(
     pruning_predicate: &PruningPredicate,
     converter: StatisticsConverter<'_>,
     parquet_metadata: &ParquetMetaData,
+    nan_free: bool,
     metrics: &ParquetFileMetrics,
 ) -> Option<(RowSelection, Vec<bool>)> {
-    let pruning_stats =
+    let mut pruning_stats =
         PagesPruningStatistics::try_new(row_group_index, converter, parquet_metadata)?;
+    pruning_stats.nan_free = nan_free;
 
     // Each element in values is a boolean indicating whether the page may have
     // values that match the predicate (true) or could not possibly have values
@@ -706,6 +722,8 @@ struct PagesPruningStatistics<'a> {
     page_index: &'a dyn PageIndexProvider,
     page_offsets: &'a Vec<PageLocation>,
     trusted_min_max: bool,
+    /// FlareDB patch: the filter lets no NaN of this column through.
+    nan_free: bool,
 }
 
 impl<'a> PagesPruningStatistics<'a> {
@@ -757,7 +775,16 @@ impl<'a> PagesPruningStatistics<'a> {
             page_index,
             page_offsets,
             trusted_min_max,
+            nan_free: false,
         })
+    }
+
+    /// FlareDB patch: the NaN count of each data page, NULL if not recorded.
+    fn nan_counts(&self) -> Option<arrow::array::UInt64Array> {
+        self.converter
+            .data_page_nan_counts(self.page_index, [&self.row_group_index])
+            .inspect_err(|e| debug!("Error evaluating data page NaN counts {e}"))
+            .ok()
     }
 
     /// return the row counts in each data page, if possible.
@@ -790,7 +817,8 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
             .converter
             .data_page_mins(self.page_index, [&self.row_group_index])
         {
-            Ok(min_values) => Some(min_values),
+            // FlareDB patch: see float_bounds.rs.
+            Ok(values) => usable_bounds(values, self.nan_free, || self.nan_counts()),
             Err(e) => {
                 debug!("Error evaluating data page min values {e}");
                 None
@@ -806,7 +834,8 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
             .converter
             .data_page_maxes(self.page_index, [&self.row_group_index])
         {
-            Ok(min_values) => Some(min_values),
+            // FlareDB patch: see float_bounds.rs.
+            Ok(values) => usable_bounds(values, self.nan_free, || self.nan_counts()),
             Err(e) => {
                 debug!("Error evaluating data page max values {e}");
                 None
