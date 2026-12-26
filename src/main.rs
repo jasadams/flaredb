@@ -1323,7 +1323,7 @@ mod tests {
         // A committed segment nothing queued a job for.
         let registries = rust_olap::file_load::LoadRegistries {
             index_queue: rust_olap::indexer::IndexQueue::default(),
-            ..state.load_registries()
+            ..state.load_registries("t")
         };
         rust_olap::file_load::load_file_reporting(
             &catalog,
@@ -1364,7 +1364,7 @@ mod tests {
         // A committed segment with no job, as when the DROP discarded it.
         let registries = rust_olap::file_load::LoadRegistries {
             index_queue: rust_olap::indexer::IndexQueue::default(),
-            ..state.load_registries()
+            ..state.load_registries("t")
         };
         rust_olap::file_load::load_file_reporting(
             &catalog,
@@ -1433,7 +1433,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("cities"),
         )
         .await
         .expect("first load should succeed");
@@ -1454,7 +1454,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("cities"),
         )
         .await;
         assert!(
@@ -1572,7 +1572,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("cities"),
         )
         .await
         .expect("first load should succeed");
@@ -1647,7 +1647,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("cities"),
         )
         .await
         .expect("second load should succeed");
@@ -1764,7 +1764,7 @@ mod tests {
             csv.to_str().unwrap(),
             "t",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("t"),
         )
         .await
         .expect("load should succeed");
@@ -1854,7 +1854,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("cities"),
         )
         .await
         .expect("load seg1");
@@ -1882,7 +1882,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("cities"),
         )
         .await
         .expect("load seg2");
@@ -1997,7 +1997,7 @@ mod tests {
             ready_csv.to_str().unwrap(),
             "ready_table",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("ready_table"),
         )
         .await
         .expect("load ready_table");
@@ -2009,7 +2009,7 @@ mod tests {
             recovering_csv.to_str().unwrap(),
             "recovering_table",
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries("recovering_table"),
         )
         .await
         .expect("load recovering_table");
