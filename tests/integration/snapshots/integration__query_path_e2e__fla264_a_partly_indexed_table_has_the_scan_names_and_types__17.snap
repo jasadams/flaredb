@@ -7,7 +7,7 @@ AggregateExec: mode=FinalPartitioned, gby=[name@0 as name], aggr=[distinctcounth
   RepartitionExec: partitioning=Hash([name@0], 4), input_partitions=6
     StarTreeStatsExec
       UnionExec
-        AggregateExec: mode=Partial, gby=[name@0 as name], aggr=[distinctcounthll(t.c_i32)], ordering_mode=Sorted
+        AggregateExec: mode=Partial, gby=[name@0 as name], aggr=[distinctcounthll(t.c_i32)]
           UnionExec
             FilterExec: name@0 = b AND d@1 = 0, projection=[name@0, c_i32@2]
               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1

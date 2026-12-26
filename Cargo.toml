@@ -32,17 +32,17 @@ strip = true
 
 [dependencies]
 anyhow = "1"
-arrow-flight = { version = "59.2", features = ["flight-sql-experimental"] }
+arrow-flight = { version = "60.1", features = ["flight-sql"] }
 async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 # Exact versions: [patch.crates-io] below only replaces datafusion-physical-plan
-# 55.1.0, and Cargo merely warns about a patch it no longer uses (FLA-258).
-datafusion = "=55.1.0"
-datafusion-physical-plan = "=55.1.0"
-datafusion-datasource = { version = "=55.1.0", default-features = false }
-parquet = { version = "59.2", features = ["crc"] }
+# 56.0.0, and Cargo merely warns about a patch it no longer uses (FLA-258).
+datafusion = "=56.0.0"
+datafusion-physical-plan = "=56.0.0"
+datafusion-datasource = { version = "=56.0.0", default-features = false }
+parquet = { version = "60.1", features = ["crc"] }
 futures = "0.3"
 glob = "0.3"
 # FLA-249: persistent (structurally shared) hash map so publishing upsert
@@ -74,31 +74,25 @@ uuid = { version = "1", features = ["v4", "v7"] }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 lz4_flex = "0.13"
 bytes = "1"
-object_store = { version = "0.13", features = ["aws"] }
+object_store = { version = "0.14", features = ["aws"] }
 url = "2"
 tempfile = "3"
-# Keep all Iceberg crates on the same revision as the DataFusion 55 / Arrow 59.2
-# upgrade (apache/iceberg-rust#2958). Published iceberg-datafusion 0.10.1 still
-# depends on DataFusion 53.1. This revision retains the integration before its
-# move to apache/datafusion-iceberg; replace the pin with a compatible release.
-iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879", default-features = false }
-iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879" }
-iceberg-datafusion = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879" }
+# Keep all Iceberg crates on one iceberg-rust revision: the one
+# iceberg-datafusion (now in apache/datafusion-iceberg, not yet on crates.io) is
+# built against for DataFusion 56. Replace both pins with releases when they ship.
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", default-features = false }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52" }
+iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "f6753eae5a3afdb7934eb9971afe659bcbc67410" }
 # RestCatalog at this rev REQUIRES an explicit StorageFactory (no built-in S3
 # default) — this OpenDAL-backed S3 factory supplies the FileIO. Pure-Rust:
 # opendal's S3 service + reqsign use reqwest (rustls) with zero new FFI. Not in
 # the original 3-crate plan; added because the rev's RestCatalog mandates it.
-iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879", default-features = false, features = ["opendal-s3"] }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", default-features = false, features = ["opendal-s3"] }
 # FLA-251: the upsert primary-key map lives in fjall (pure Rust LSM store, version
 # measured by FLA-250).
 fjall = "=3.1.13"
 # fjall's own tree crate, named to hold weak references to its memtables.
 lsm-tree = "=3.1.10"
-# Pinned as a direct dependency (not just transitive) to force the unified TLS
-# backend to rustls — iceberg + iceberg-catalog-rest pull reqwest, and the
-# pure-Rust policy forbids the native-tls/OpenSSL path. Feature unification across
-# the dependency tree resolves all reqwest users onto rustls-tls.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # FLA-262: jemalloc, the second approved FFI dependency, on Linux only. The
 # unprefixed feature makes the binary's `malloc` family jemalloc's, so C code
@@ -107,6 +101,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 crc32fast = "1"
 tower = { version = "0.5", features = ["util"] }
 testcontainers = "0.25"
@@ -128,10 +123,9 @@ must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
-# FLA-134: preserve the pinned Iceberg reader while exposing shared cache seams.
+# The pinned Iceberg with FlareDB's patches; see vendor/iceberg-rust/PATCHES.md.
 [patch."https://github.com/apache/iceberg-rust"]
 iceberg = { path = "vendor/iceberg-rust/crates/iceberg" }
-iceberg-datafusion = { path = "vendor/iceberg-rust/crates/integrations/datafusion" }
 iceberg-property-macro = { path = "vendor/iceberg-rust/crates/property-macro" }
 
 # FLA-258: joins spend tokio's cooperative budget, so queries stay cancellable.

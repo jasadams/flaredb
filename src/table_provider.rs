@@ -89,7 +89,7 @@ fn resolve_plan_stores(
 /// Query options shared by each homogeneous storage group.
 struct GroupScanOptions<'a> {
     predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
-    projection: Option<&'a Vec<usize>>,
+    projection: Option<&'a [usize]>,
     limit: Option<usize>,
     statistics: Option<(Option<usize>, bool)>,
     /// Session-scoped bloom strategy for this scan (FLA-198).
@@ -258,7 +258,7 @@ impl TableProvider for FlareTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -285,7 +285,7 @@ impl FlareTable {
         sealed: &[Arc<ParquetSegment>],
         snapshot: Option<&Arc<TableSnapshot>>,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -320,12 +320,12 @@ impl FlareTable {
     async fn scan_memory(
         &self,
         snapshot: &Arc<TableSnapshot>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Option<Arc<dyn ExecutionPlan>>> {
         let captured = Arc::clone(snapshot);
-        let columns = projection.cloned();
+        let columns = projection.map(<[usize]>::to_vec);
         let request = crate::star_tree::optimizer::pruning_request(filters);
         let batches = tokio::task::spawn_blocking(move || {
             captured.materialize_matching(columns.as_deref(), &request)
@@ -350,7 +350,7 @@ impl FlareTable {
         &self,
         segments: &[Arc<ParquetSegment>],
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -607,12 +607,13 @@ impl FlareTable {
     ) -> datafusion::common::Result<datafusion::datasource::physical_plan::FileScanConfig> {
         // Build a ParquetSource with the table schema and optional predicate.
         //
-        // Audited against locked DataFusion 55.1.0: new() uses default table
+        // Audited against locked DataFusion 56.0.0: new() uses default table
         // options; try_pushdown_filters() reconciles pushdown with the session
         // via table || session. create_morselizer() reads reorder, page-index,
         // and bloom directly from the source. Copy the session's reorder and
         // page-index flags, retaining the explicit bloom policy below. Passing
         // table options wholesale would also change unrelated reader settings.
+        // The session sets none of the other options the source reads.
         //
         // FLA-132: honor the session-level `bloom_filter_on_read = false`
         // (default_session_config, src/lib.rs). A bare `ParquetSource::new()` resets
@@ -720,7 +721,7 @@ impl FlareTable {
 
         // Apply projection pushdown.
         if let Some(indices) = options.projection {
-            builder = builder.with_projection_indices(Some(indices.clone()))?;
+            builder = builder.with_projection_indices(Some(indices.to_vec()))?;
         }
 
         // Provide row-count statistics so DataFusion's AggregateStatistics

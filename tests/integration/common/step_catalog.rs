@@ -107,10 +107,16 @@ impl iceberg::Catalog for StepCatalog {
     ) -> iceberg::Result<iceberg::table::Table> {
         self.inner.register_table(table, metadata_location).await
     }
+    async fn unregister_table(
+        &self,
+        table: &iceberg::TableIdent,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.inner.unregister_table(table).await
+    }
     async fn update_table(
         &self,
         commit: iceberg::TableCommit,
-    ) -> iceberg::Result<iceberg::table::Table> {
+    ) -> iceberg::Result<iceberg::UpdateTableResult> {
         let step = self.step.lock().expect("commit step lock").take();
         if let Some(step) = step {
             step();

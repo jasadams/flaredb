@@ -20,16 +20,16 @@
 //!
 //! ## Merge-on-read (2b): build from POST-DELETE rows, fail closed otherwise
 //!
-//! A snapshot may carry delete files. iceberg-rust's reader applies *some* kinds
-//! during [`iceberg::scan::TableScan::to_arrow`] (position deletes in Parquet,
-//! equality deletes on scalar columns) and silently does NOT apply others
-//! (Puffin deletion vectors; equality deletes on list/map columns raise an
-//! error). [`classify_delete`] is the **fail-closed** gate: a snapshot is
-//! buildable only when every delete is a kind we can prove was applied. When it
-//! is, the build reads POST-DELETE rows via `to_arrow()` so the star-tree never
-//! aggregates a deleted row; when it is not, the build is REFUSED (no artifact
-//! is ever written for a snapshot whose deletes we could not apply). This is the
-//! build-time layer of the three-layer gate (DDL-time, build-time, query-time).
+//! A snapshot may carry delete files. [`classify_delete`] is the **fail-closed**
+//! gate: a star-tree is supported over position deletes in Parquet and equality
+//! deletes on scalar columns. It is not supported over a table with Puffin
+//! deletion vectors (queries on the table itself still apply them) or with
+//! equality deletes on list/map columns (iceberg-rust raises an error). For a
+//! supported snapshot the build reads POST-DELETE rows via
+//! [`iceberg::scan::TableScan::to_arrow`] so the star-tree never aggregates a
+//! deleted row; otherwise the build is REFUSED (no artifact is written). This is
+//! the build-time layer of the three-layer gate (DDL-time, build-time,
+//! query-time).
 //! Append-only snapshots take the unchanged raw-streaming path.
 
 use crate::index_staging::{INDEX_BUILD_DIR, IndexStaging};
@@ -41,6 +41,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::StreamExt as _;
+use iceberg::arrow::ArrowReaderOptions;
 use iceberg::scan::FileScanTaskDeleteFile;
 use iceberg::spec::DataContentType;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
@@ -63,13 +64,12 @@ pub struct SnapshotPlan {
     pub is_merge_on_read: bool,
 }
 
-/// How iceberg-rust's reader (rev `b4c73df`) handles one delete file — the
-/// Phase-2b star-tree safety classification.
+/// One delete file as the star-tree gate sees it — the Phase-2b safety
+/// classification.
 ///
-/// The star-tree is built from the rows `to_arrow()` returns. A delete kind that
-/// reader does NOT apply would leave deleted rows in the index → a silently-wrong
-/// aggregate. We therefore **fail closed**: only kinds proven to be applied may
-/// be indexed; everything else refuses the build.
+/// A deleted row left in the index would give a silently wrong aggregate. The
+/// gate therefore **fails closed**: a star-tree is built only over the delete
+/// kinds it supports; every other kind refuses the build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeleteKind {
     /// Position delete stored in a Parquet file — applied as a `RowSelection`.
@@ -77,9 +77,8 @@ pub(crate) enum DeleteKind {
     /// Equality delete keyed entirely on scalar (primitive) columns — applied as
     /// a row-filter predicate.
     EqualityScalar,
-    /// A Puffin deletion vector (Iceberg V3). NOT loaded at `b4c73df`
-    /// (`arrow/caching_delete_file_loader.rs`: "TODO: Delete Vector loader from
-    /// Puffin files") → would silently leave deleted rows. Refused.
+    /// A Puffin deletion vector (Iceberg V3). A star-tree over a table with one
+    /// is not supported, though queries on the table itself apply it. Refused.
     DeletionVector,
     /// Equality delete keyed on a list/map column (or with no verifiable
     /// equality ids) — iceberg-rust raises `FeatureUnsupported`. Refused so the
@@ -91,18 +90,18 @@ pub(crate) enum DeleteKind {
 }
 
 impl DeleteKind {
-    /// Whether iceberg-rust provably applies this delete during `to_arrow()`.
+    /// Whether a star-tree can be built over a snapshot with this delete.
     pub(crate) const fn is_applied(self) -> bool {
         matches!(self, Self::PositionParquet | Self::EqualityScalar)
     }
 
     /// A short reason a refused kind is unsupported (for the gate's error).
-    /// `None` for kinds that ARE applied.
+    /// `None` for supported kinds.
     pub(crate) const fn refusal_reason(self) -> Option<&'static str> {
         match self {
             Self::PositionParquet | Self::EqualityScalar => None,
             Self::DeletionVector => {
-                Some("Puffin deletion vectors are not yet applied by the reader")
+                Some("a star-tree over a table with Puffin deletion vectors is not supported")
             }
             Self::EqualityUnsupported => {
                 Some("equality deletes on non-scalar/unverifiable columns are unsupported")
@@ -115,24 +114,23 @@ impl DeleteKind {
 /// Classify a single delete file. `is_scalar_column(field_id)` reports whether
 /// an equality-id column is a primitive (non-list/map) type in the table schema.
 ///
-/// Pure and fail-closed: any shape that is not provably applied maps to a
-/// refused kind.
+/// Pure and fail-closed: any shape not known to be supported maps to a refused
+/// kind.
 pub(crate) fn classify_delete(
     delete: &FileScanTaskDeleteFile,
     is_scalar_column: impl Fn(i32) -> bool,
 ) -> DeleteKind {
-    match delete.file_type {
+    match delete.file_type() {
         // A Puffin deletion vector surfaces as a position-delete entry whose path
-        // is a `.puffin` blob; the reader silently does not apply it. Only a
-        // Parquet position-delete file is applied.
+        // is a `.puffin` blob. Only a Parquet position-delete file is supported.
         DataContentType::PositionDeletes => {
-            if delete.file_path.ends_with(".parquet") {
+            if delete.file_path().ends_with(".parquet") {
                 DeleteKind::PositionParquet
             } else {
                 DeleteKind::DeletionVector
             }
         }
-        DataContentType::EqualityDeletes => match delete.equality_ids.as_deref() {
+        DataContentType::EqualityDeletes => match delete.equality_ids() {
             Some(ids) if !ids.is_empty() && ids.iter().all(|id| is_scalar_column(*id)) => {
                 DeleteKind::EqualityScalar
             }
@@ -147,9 +145,9 @@ pub(crate) fn classify_delete(
 ///
 /// Enumerates the snapshot's data files and **gates its delete files** through
 /// [`classify_delete`] — the Phase-2b fail-closed gate. Refuses any snapshot
-/// carrying a delete kind iceberg-rust does not apply (deletion vectors,
-/// list/map equality deletes); accepts append-only and applied-delete (`MoR`)
-/// snapshots.
+/// carrying a delete kind a star-tree does not support (deletion vectors,
+/// list/map equality deletes); accepts append-only and supported merge-on-read
+/// (`MoR`) snapshots.
 ///
 /// Used at DDL time (validate + gate before registering) and re-used at build
 /// time (re-check before writing an artifact).
@@ -203,7 +201,7 @@ pub async fn resolve_supported_snapshot(
             if kind.is_applied() {
                 has_applied_delete = true;
             } else if let Some(reason) = kind.refusal_reason() {
-                refusals.push(format!("{} ({reason})", delete.file_path));
+                refusals.push(format!("{} ({reason})", delete.file_path()));
             }
         }
         data_files.push(task.data_file_path().to_owned());
@@ -251,9 +249,12 @@ async fn read_postdelete_batches(
         .snapshot_id(snapshot_id)
         .build()
         .with_context(|| format!("failed to build post-delete scan for '{namespace}.{table}'"))?;
-    let mut stream = scan.to_arrow().await.with_context(|| {
-        format!("failed to open post-delete Arrow stream for '{namespace}.{table}'")
-    })?;
+    let mut stream = scan
+        .to_arrow(ArrowReaderOptions::default())
+        .await
+        .with_context(|| {
+            format!("failed to open post-delete Arrow stream for '{namespace}.{table}'")
+        })?;
     let mut batches = Vec::new();
     while let Some(batch) = stream.next().await {
         batches.push(batch.with_context(|| {
@@ -393,7 +394,7 @@ impl IcebergStarTreeBuildJob {
         })?;
 
         // 1. Resolve + delete-gate (build-time re-check). Refuses any snapshot
-        //    whose deletes iceberg-rust would not apply (fail closed).
+        //    with a delete kind a star-tree does not support (fail closed).
         let snapshot = resolve_supported_snapshot(&catalog, &self.namespace, &self.table).await?;
         if snapshot.data_files.is_empty() {
             bail!(
@@ -496,7 +497,14 @@ mod tests {
             })
             .with_partition_spec_id(0)
             .with_equality_ids(equality_ids)
+            // Iceberg refuses a deletion vector that does not say which rows of
+            // which data file it holds.
+            .with_referenced_data_file(path.ends_with(".puffin").then(|| "s3://w/d/data.parquet".to_owned()))
+            .with_content_offset(path.ends_with(".puffin").then_some(4))
+            .with_content_size_in_bytes(path.ends_with(".puffin").then_some(1))
+            .with_record_count(path.ends_with(".puffin").then_some(1))
             .build()
+            .expect("delete file task")
     }
 
     #[test]
@@ -515,7 +523,7 @@ mod tests {
     #[test]
     fn position_puffin_delete_is_refused_as_deletion_vector() {
         // A Puffin deletion vector surfaces as a position delete with a non-Parquet
-        // path; the reader silently does not apply it → must be refused.
+        // path; a star-tree does not support it, so it must be refused.
         let d = delete_file("s3://w/d/dv.puffin", DataContentType::PositionDeletes, None);
         let kind = classify_delete(&d, |_| true);
         assert_eq!(kind, DeleteKind::DeletionVector);

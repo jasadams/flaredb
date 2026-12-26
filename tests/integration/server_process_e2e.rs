@@ -553,18 +553,22 @@ async fn startup_removes_temporary_query_files_a_killed_server_left() {
         found
     };
 
+    // DataFusion creates its `datafusion-*` working folder at the first spill,
+    // so the folders are written here as a spilling server would name them.
     let mut server = Server::start(&dir, &[]).await;
-    let killed = folders();
-    assert_eq!(killed.len(), 1, "DataFusion's working folder: {killed:?}");
-    std::fs::write(killed[0].join("spill"), b"left behind").unwrap();
+    assert!(folders().is_empty(), "nothing has spilled");
+    let killed = query_tmp.join("datafusion-killed");
+    std::fs::create_dir(&killed).unwrap();
+    std::fs::write(killed.join("spill"), b"left behind").unwrap();
     std::fs::write(query_tmp.join("notes.txt"), b"the user's").unwrap();
     server.kill();
-    assert!(killed[0].join("spill").is_file());
+    assert!(killed.join("spill").is_file());
 
     let server = Server::start(&dir, &[]).await;
+    assert!(!killed.exists(), "the killed server's folder is removed");
+    let spilling = query_tmp.join("datafusion-running");
+    std::fs::create_dir(&spilling).unwrap();
     let running = folders();
-    assert!(!killed[0].exists(), "the killed server's folder is removed");
-    assert_eq!(running.len(), 1);
     assert!(query_tmp.join("notes.txt").is_file());
 
     let link = tmp.path().join("linked-data");

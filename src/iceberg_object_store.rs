@@ -192,6 +192,7 @@ impl Storage for ObjectStoreStorage {
             location: path.to_owned(),
             buffer: BytesMut::new(),
             state: UploadState::Buffering,
+            written: 0,
         }))
     }
 
@@ -335,6 +336,8 @@ struct ObjectStoreFileWrite {
     location: String,
     buffer: BytesMut,
     state: UploadState,
+    /// Bytes accepted so far: the stored size `close` returns.
+    written: u64,
 }
 
 impl ObjectStoreFileWrite {
@@ -431,6 +434,7 @@ pub(crate) async fn upload_file(
         key,
         buffer: BytesMut::new(),
         state: UploadState::Buffering,
+        written: 0,
     };
     loop {
         let mut chunk = Vec::new();
@@ -466,6 +470,7 @@ impl FileWrite for ObjectStoreFileWrite {
                 format!("write to closed file '{}'", self.location),
             ));
         }
+        self.written += bs.len() as u64;
         self.buffer.extend_from_slice(&bs);
         match self.queue_parts().await {
             Ok(()) => Ok(()),
@@ -475,7 +480,7 @@ impl FileWrite for ObjectStoreFileWrite {
 
     /// Completes the upload: when this returns the object is complete and visible.
     /// On failure nothing is visible and no upload is left open.
-    async fn close(&mut self) -> Result<()> {
+    async fn close(&mut self) -> Result<FileMetadata> {
         if matches!(self.state, UploadState::Closed) {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
@@ -485,7 +490,7 @@ impl FileWrite for ObjectStoreFileWrite {
         match self.finish().await {
             Ok(()) => {
                 self.state = UploadState::Closed;
-                Ok(())
+                Ok(FileMetadata { size: self.written })
             }
             Err(e) => Err(self.fail("finish upload of", e).await),
         }
@@ -1085,7 +1090,9 @@ mod tests {
         faulty
             .fail_put
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let error = writer.close().await.unwrap_err();
+        let Err(error) = writer.close().await else {
+            panic!("close must fail");
+        };
         assert!(error.to_string().contains(&path), "{error}");
         assert_nothing_left(&storage, &faulty, &path).await;
         assert!(
@@ -1109,7 +1116,9 @@ mod tests {
         faulty
             .fail_part
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let error = writer.close().await.unwrap_err();
+        let Err(error) = writer.close().await else {
+            panic!("close must fail");
+        };
         assert!(error.to_string().contains(&path), "{error}");
         assert_nothing_left(&storage, &faulty, &path).await;
     }
@@ -1126,7 +1135,7 @@ mod tests {
         faulty
             .fail_complete
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        writer.close().await.unwrap_err();
+        assert!(writer.close().await.is_err());
         assert_nothing_left(&storage, &faulty, &path).await;
     }
 
@@ -1169,7 +1178,9 @@ mod tests {
         for flag in [&faulty.fail_complete, &faulty.fail_abort] {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let error = writer.close().await.unwrap_err();
+        let Err(error) = writer.close().await else {
+            panic!("close must fail");
+        };
         let text = format!("{error:#}");
         assert!(
             text.contains("aborting the multipart upload also failed") && text.contains("abort"),

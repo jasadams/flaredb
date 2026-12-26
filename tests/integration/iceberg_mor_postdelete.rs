@@ -32,9 +32,10 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::Schema as ArrowSchema;
+use datafusion::prelude::SessionContext;
 use futures::TryStreamExt as _;
 use iceberg::Runtime;
-use iceberg::arrow::{ArrowReaderBuilder, arrow_schema_to_schema};
+use iceberg::arrow::{ArrowReaderBuilder, ArrowReaderOptions, arrow_schema_to_schema};
 use iceberg::io::FileIO;
 use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream};
 use iceberg::spec::DataFile;
@@ -52,7 +53,9 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use parquet::file::properties::WriterProperties;
+use rust_olap::iceberg_startree::scan_segment::IcebergScanProvider;
 
+use rust_olap::iceberg_attach::attach_iceberg_catalog_from_handle;
 use rust_olap::index_catalog::SnapshotId;
 use rust_olap::star_tree::builder::StarTreeBuilder;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -238,7 +241,8 @@ async fn star_tree_over_post_delete_rows_excludes_deleted() {
         .with_file_format(delete_file.file_format())
         .with_partition_spec_id(0)
         .with_equality_ids(delete_file.equality_ids())
-        .build();
+        .build()
+        .expect("equality delete task");
     let task = FileScanTask::builder()
         .with_file_size_in_bytes(data_file.file_size_in_bytes())
         .with_start(0)
@@ -575,7 +579,6 @@ async fn catalog_backed_foreign_provider(
     table: &iceberg::table::Table,
     directory: &std::path::Path,
 ) -> Arc<dyn datafusion::catalog::TableProvider> {
-    use datafusion::catalog::CatalogProvider;
     use iceberg::io::LocalFsStorageFactory;
     use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
     use iceberg::{Catalog, CatalogBuilder};
@@ -609,10 +612,13 @@ async fn catalog_backed_foreign_provider(
         )
         .await
         .expect("register actual fixture snapshot");
-    let catalog = iceberg_datafusion::IcebergCatalogProvider::try_new(Arc::new(catalog))
+    let ctx = SessionContext::new();
+    attach_iceberg_catalog_from_handle(&ctx, "foreign", Arc::new(catalog))
         .await
-        .expect("foreign catalog provider");
-    let provider = catalog
+        .expect("attach foreign catalog");
+    let provider = ctx
+        .catalog("foreign")
+        .expect("attached catalog")
         .schema("bench")
         .expect("foreign namespace")
         .table("events")
@@ -620,10 +626,8 @@ async fn catalog_backed_foreign_provider(
         .expect("foreign provider")
         .expect("registered events table");
     assert!(
-        provider
-            .downcast_ref::<iceberg_datafusion::IcebergTableProvider>()
-            .is_some(),
-        "exercise production catalog-backed foreign provider"
+        provider.downcast_ref::<IcebergScanProvider>().is_some(),
+        "exercise the provider an attached table resolves to"
     );
     provider
 }
@@ -690,11 +694,13 @@ async fn verify_foreign_cache_reuse(
         .collect()
         .await
         .expect("filtered foreign rows");
-    assert_eq!(duration_values(&filtered, 0), vec![30, 50]);
-    assert_eq!(
-        decoded.stats().hits,
-        before_filtered.hits,
-        "Iceberg predicate uses configured reader rather than an unfiltered decoded stream"
+    // The data files are read concurrently, so their batches arrive in any order.
+    let mut filtered = duration_values(&filtered, 0);
+    filtered.sort_unstable();
+    assert_eq!(filtered, vec![30, 50]);
+    assert!(
+        decoded.stats().hits > before_filtered.hits,
+        "an attached table is filtered above the scan, which reads the cached columns"
     );
     assert_eq!(decoded.stats().decoded_rows, before_filtered.decoded_rows);
     assert_eq!(
@@ -813,7 +819,7 @@ async fn owned_foreign_and_direct_iceberg_scans_share_actual_worker_decoded_and_
             .expect("direct planned files");
         let batches: Vec<RecordBatch> =
             ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
-                .with_batch_size(2)
+                .with_options(ArrowReaderOptions::builder().with_batch_size(2).build())
                 .with_parquet_read_hooks(hooks.clone())
                 .build()
                 .read(tasks)
@@ -896,7 +902,7 @@ async fn worker_footer_cache_preserves_both_delete_kinds_and_decoded_bypass() {
             .expect("direct delete tasks");
         let batches: Vec<RecordBatch> =
             ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
-                .with_batch_size(2)
+                .with_options(ArrowReaderOptions::builder().with_batch_size(2).build())
                 .with_parquet_read_hooks(hooks.clone())
                 .build()
                 .read(tasks)
@@ -997,7 +1003,7 @@ async fn decoded_two_file_budget(table: &iceberg::table::Table, runtime: &Runtim
         .expect("probe tasks");
     let probe_batches: Vec<RecordBatch> =
         ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
-            .with_batch_size(2)
+            .with_options(ArrowReaderOptions::builder().with_batch_size(2).build())
             .with_parquet_read_hooks(probe_hooks)
             .build()
             .read(probe_tasks)
@@ -1083,7 +1089,7 @@ async fn eligible_iceberg_stream_resumes_after_actual_decoded_column_eviction() 
         .expect("eligible snapshot");
     let tasks = scan.plan_files().await.expect("eligible task stream");
     let result = ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
-        .with_batch_size(2)
+        .with_options(ArrowReaderOptions::builder().with_batch_size(2).build())
         .with_parquet_read_hooks(hooks)
         .build()
         .read(tasks)

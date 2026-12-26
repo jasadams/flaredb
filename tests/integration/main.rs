@@ -45,6 +45,7 @@ mod information_schema_e2e;
 mod ingest_crash_restart_e2e;
 mod ingestion_env_e2e;
 mod initial_bitmap_publication;
+mod inlist_null_e2e;
 #[cfg(target_os = "linux")]
 mod jemalloc_e2e;
 mod join_cancel_e2e;

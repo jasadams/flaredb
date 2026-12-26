@@ -426,9 +426,11 @@ set. Iceberg-based compaction, retention and snapshot expiry are Phase 5.
 
 Foreign tables: `ATTACH ICEBERG CATALOG` (`src/iceberg_attach.rs`, [`ICEBERG.md`](ICEBERG.md))
 registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.ns.table`
-(`src/iceberg_startree/ddl.rs`) builds a star-tree for an append-only foreign table and stores
-it in a separate index store, bound to the Iceberg snapshot id; the optimizer rewrites only
-when a `Ready` artifact exists for the current snapshot. Merge-on-read tables are refused.
+(`src/iceberg_startree/ddl.rs`) builds a star-tree for a foreign table and stores it in a
+separate index store, bound to the Iceberg snapshot id; the optimizer rewrites only when a
+`Ready` artifact exists for the current snapshot. The build applies position deletes in Parquet
+and equality deletes on scalar columns; a table with deletion vectors or list/map equality
+deletes is refused.
 `CREATE STARTREE INDEX` on `flaredb-owned.*` is refused: `FlareDB`'s own tables take
 `.index <table> set`.
 

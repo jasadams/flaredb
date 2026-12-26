@@ -1197,7 +1197,7 @@ async fn populations(warehouse: &Warehouse, table: &str) -> Vec<i64> {
         .scan()
         .build()
         .unwrap()
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .unwrap()
         .try_collect()

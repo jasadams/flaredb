@@ -381,7 +381,7 @@ impl Rig {
             .scan()
             .build()
             .expect("build the scan")
-            .to_arrow()
+            .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
             .await
             .expect("plan the scan")
             .try_collect()

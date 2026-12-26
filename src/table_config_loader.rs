@@ -776,7 +776,7 @@ mod tests {
                 rust_olap::table_settings::PROP_INVERTED_COLUMNS.to_owned(),
                 "not json".to_owned(),
             )
-            .apply(tx.clone())
+            .apply(tx)
             .unwrap()
             .commit(memory.as_ref())
             .await
@@ -904,7 +904,7 @@ mod tests {
                 rust_olap::table_settings::PROP_UPSERT_CONFIG.to_owned(),
                 r#"{"mode":"FULL","primary_key_columns":["id"],"max_entries":100}"#.to_owned(),
             )
-            .apply(tx.clone())
+            .apply(tx)
             .unwrap()
             .commit(memory.as_ref())
             .await

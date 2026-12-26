@@ -257,7 +257,7 @@ mod tests {
             path: "file:///immutable/snapshot/data.parquet".to_owned(),
             file_size: 100,
             encrypted: false,
-            metadata_size_hint: Some(512),
+            metadata_size_hint: 512,
             preload_column_index: true,
             preload_offset_index: true,
             preload_page_index: false,

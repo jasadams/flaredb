@@ -104,13 +104,14 @@ impl TableProvider for IcebergScanProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let projection = projection
-            .cloned()
-            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let projection = projection.map_or_else(
+            || (0..self.schema.fields().len()).collect(),
+            <[usize]>::to_vec,
+        );
         let schema = Arc::new(self.schema.project(&projection)?);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -129,11 +130,12 @@ impl TableProvider for IcebergScanProvider {
             .table
             .scan()
             .snapshot_id(snapshot_id.0)
-            .with_batch_size(Some(state.config().batch_size()))
             .select(columns)
             .build()
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(Arc::new(IcebergScanExec {
+            table: self.table.clone(),
+            batch_size: state.config().batch_size(),
             scan: Arc::new(scan),
             snapshot_id,
             source_schema: Arc::clone(&schema),
@@ -145,6 +147,9 @@ impl TableProvider for IcebergScanProvider {
 /// Worker-local stream leaf; no query-wide batch collection or `MemTable`.
 #[derive(Debug)]
 pub struct IcebergScanExec {
+    /// The pinned table, which builds the reader for `scan`'s files.
+    table: Arc<iceberg::table::Table>,
+    batch_size: usize,
     scan: Arc<iceberg::scan::TableScan>,
     snapshot_id: SnapshotId,
     source_schema: SchemaRef,
@@ -197,15 +202,27 @@ impl ExecutionPlan for IcebergScanExec {
         }
         let hooks = storage_hooks(&context);
         let scan = Arc::clone(&self.scan);
+        let reader = self
+            .table
+            .reader_builder()
+            .with_options(
+                iceberg::arrow::ArrowReaderOptions::builder()
+                    .with_batch_size(self.batch_size)
+                    .build(),
+            )
+            .with_parquet_read_hooks(hooks)
+            .build();
         let source_schema = Arc::clone(&self.source_schema);
         // Iceberg's reader loads equality-delete keys independently of the
         // output projection, then applies deletes before returning batches.
         let stream = futures::stream::once(async move {
-            let stream = scan.to_arrow_with_hooks(hooks).await.map_err(|error| {
+            let refusal = |error: iceberg::Error| {
                 crate::cache_memory_pool::surface_decoder_refusal(DataFusionError::External(
                     Box::new(error),
                 ))
-            })?;
+            };
+            let tasks = scan.plan_files().await.map_err(refusal)?;
+            let stream = reader.read(tasks).map_err(refusal)?.stream();
             Ok::<_, DataFusionError>(stream.map(move |batch| {
                 let batch = batch.map_err(|error| {
                     crate::cache_memory_pool::surface_decoder_refusal(DataFusionError::External(
@@ -230,15 +247,9 @@ impl ExecutionPlan for IcebergScanExec {
 fn storage_hooks(context: &TaskContext) -> Arc<dyn iceberg::arrow::ParquetReadHooks> {
     if let Some(factory) = context
         .session_config()
-        .get_extension::<iceberg_datafusion::IcebergParquetReadHooksFactory>()
+        .get_extension::<super::cache_hooks::IcebergParquetReadHooksFactory>()
     {
         return (factory.0)(context);
-    }
-    if let Some(hooks) = context
-        .session_config()
-        .get_extension::<iceberg_datafusion::IcebergParquetReadHooks>()
-    {
-        return Arc::clone(&hooks.0);
     }
     Arc::new(super::cache_hooks::WorkerIcebergReadHooks::new(
         crate::query_exec::ScanExecutionContext {

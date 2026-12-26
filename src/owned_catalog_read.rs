@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use iceberg::table::Table;
 use iceberg::{
     Catalog, Error, ErrorKind, Namespace, NamespaceIdent, Result, TableCommit, TableCreation,
-    TableIdent,
+    TableIdent, UpdateTableResult,
 };
 
 #[derive(Debug)]
@@ -91,7 +91,10 @@ impl Catalog for ReadOnlyOwnedCatalog {
     ) -> Result<Table> {
         Err(mutation_rejected("register_table"))
     }
-    async fn update_table(&self, _commit: TableCommit) -> Result<Table> {
+    async fn unregister_table(&self, _table: &TableIdent) -> Result<Table> {
+        Err(mutation_rejected("unregister_table"))
+    }
+    async fn update_table(&self, _commit: TableCommit) -> Result<UpdateTableResult> {
         Err(mutation_rejected("update_table"))
     }
 }
@@ -161,6 +164,7 @@ mod tests {
             read.drop_namespace(&namespace).await.unwrap_err(),
             read.create_table(&namespace, creation()).await.unwrap_err(),
             read.drop_table(identifier).await.unwrap_err(),
+            read.unregister_table(identifier).await.unwrap_err(),
             read.purge_table(identifier).await.unwrap_err(),
             read.rename_table(
                 identifier,
@@ -181,7 +185,7 @@ mod tests {
         let applied = transaction
             .update_table_properties()
             .set("unsafe-property".into(), "value".into())
-            .apply(transaction.clone())
+            .apply(transaction)
             .unwrap();
         let error = applied.commit(&read).await.unwrap_err();
         assert!(error.to_string().contains("update_table rejected"));
