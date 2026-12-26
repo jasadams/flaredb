@@ -28,8 +28,8 @@
 //! and fjall keeps that flushed copy while the next active one fills the same
 //! way: one table being written can hold the limit plus two batches. Writers
 //! waiting for a slow flush add their own batches.
-//! Pinned filter and index blocks are charged on top of the limit: flushing
-//! cannot free them.
+//! Pinned index blocks are charged on top of the limit: flushing cannot free
+//! them. Filter partitions are read through the block cache.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -125,7 +125,7 @@ pub struct MemoryUse {
     pub memtables: u64,
     /// Bytes in the block cache.
     pub cache: u64,
-    /// Filter and index blocks fjall keeps pinned outside the cache.
+    /// Index blocks fjall keeps pinned outside the cache.
     pub pinned: u64,
 }
 
@@ -152,7 +152,7 @@ struct Tracked {
 }
 
 impl Tracked {
-    /// Pinned filter and index bytes, re-read only when the disk tables changed
+    /// Pinned block bytes, re-read only when the disk tables changed
     /// (reading them walks every disk table).
     fn pinned_bytes(&mut self) -> u64 {
         // The id is read first: a change in between is read again next time.

@@ -596,10 +596,11 @@ primary-key columns, optional comparison column). It is merge-on-write:
   - **Split.** fjall's one block cache, shared by all tables, has half the limit. The rest is the
     memtables' share.
   - **What is charged.** Every live memtable at 136/112 of fjall's accounted bytes (a flushed
-    memtable is counted while fjall keeps it alive), the filled part of
-    the cache, and the filter and index blocks fjall keeps pinned (re-read only for a table whose
-    disk version changed). Pinned blocks are **on top of** the limit, because flushing cannot free
-    them: up to about 2.5 bytes per key in freshly flushed (L0) tables, much less once compacted.
+    memtable is counted while fjall keeps it alive), the filled part of the cache, and the index
+    blocks fjall keeps pinned (re-read only for a table whose disk version changed). Pinned blocks
+    are **on top of** the limit, because flushing cannot free them, and grow with the number of keys.
+    Filters are split into partitions that are read through the cache; the small top-level index of
+    each table's filter stays in memory and is not counted.
     fjall's flush and compaction working memory and what the allocator keeps after freeing are not
     counted.
   - **Early flush.** A table's memtable flushes at fjall's default 64 MiB. Before each write batch,

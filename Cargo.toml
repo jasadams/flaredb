@@ -98,7 +98,7 @@ lsm-tree = "=3.1.10"
 
 # FLA-262: jemalloc, the second approved FFI dependency, on Linux only. The
 # unprefixed feature makes the binary's `malloc` family jemalloc's, so C code
-# (librdkafka, libc) uses it too. Default options.
+# (librdkafka, libc) uses it too. Built with narenas:2 (.cargo/config.toml).
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
 
