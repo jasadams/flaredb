@@ -20,3 +20,6 @@ C_INCLUDE_PATH = { value = ".cargo/stub-includes", relative = true }
 # a 16 KiB or 64 KiB one. 2^16 = 64 KiB runs on all three, as ClickHouse and
 # StarRocks build it. The variable applies to the arm64 Linux target only.
 AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
+# jemalloc keeps freed memory per arena and makes 4 arenas per CPU by default,
+# so two arenas keep far less of it. MALLOC_CONF at run time overrides this.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:2"

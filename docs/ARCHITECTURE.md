@@ -43,7 +43,8 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
 - Dependencies that matter: `datafusion` 56.0, `parquet`/`arrow`, `rdkafka`, `roaring`,
   `object_store`, `iceberg` and `iceberg-catalog-rest`. The approved FFI dependencies are
   `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`main.rs`) allocates
-  through jemalloc with its default options, C code included. macOS uses the system allocator.
+  through jemalloc, C code included, with two arenas (`narenas:2`, built in by
+  `.cargo/config.toml`) and otherwise its default options. macOS uses the system allocator.
 
 ## 3. The query session
 

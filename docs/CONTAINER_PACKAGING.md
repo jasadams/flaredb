@@ -11,9 +11,11 @@ is not a cross-linker.
 ## Allocator and page size
 
 On Linux the executable allocates through jemalloc (`tikv-jemallocator`, linked
-statically, default options), for Rust and C code alike; the image adds no library
-for it and sets no allocator variable. `MALLOC_CONF` in the environment reaches
-jemalloc.
+statically), for Rust and C code alike; the image adds no library for it and sets
+no allocator variable. The build compiles in `narenas:2` (`.cargo/config.toml`):
+jemalloc keeps freed memory per arena and makes 4 arenas per CPU by default. Its
+other options are the defaults. `MALLOC_CONF` in the environment reaches jemalloc
+and overrides the built-in setting.
 
 jemalloc fixes its page size when it is built and runs on kernels whose page size
 is that or smaller. On a larger one it prints `<jemalloc>: Unsupported system page
