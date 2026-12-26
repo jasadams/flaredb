@@ -2,10 +2,25 @@
 //! Iceberg commit with its indexes built at load, so the first query already
 //! uses the star-tree and no indexer job is needed.
 
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
 use crate::common;
 
 use common::{CLICKSTREAM_CSV, OptimizationTestHarness, clickstream_star_tree_config};
+use datafusion::arrow::array::{AsArray as _, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use rust_olap::catalog::Catalog;
+use rust_olap::file_load::{LoadProgress, LoadRegistries, load_files};
 use rust_olap::iceberg_sink::IcebergSink;
+use rust_olap::load_reader::LoadReader;
+use rust_olap::table_settings::TableSettings;
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 #[tokio::test]
 async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree() {
@@ -68,4 +83,307 @@ async fn a_loaded_file_is_one_commit_and_a_covered_group_by_uses_the_star_tree()
     harness
         .assert_uses_index("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
         .await;
+}
+
+/// A load into a fresh data directory, with a pool of `limit` bytes of which the
+/// load may hold 30%.
+struct Bounded {
+    dir: tempfile::TempDir,
+    data_dir: PathBuf,
+    sink: IcebergSink,
+    catalog: Arc<RwLock<Catalog>>,
+    registries: LoadRegistries,
+    pool: Arc<dyn MemoryPool>,
+}
+
+/// What a load reported: the rows saved after each piece of a split file.
+struct Loaded {
+    result: anyhow::Result<usize>,
+    pieces: Vec<usize>,
+}
+
+impl Bounded {
+    async fn new(limit: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let sink = IcebergSink::open_writer_warehouse(&data_dir, None, "flaredb", None)
+            .await
+            .expect("open local warehouse sink");
+        let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let registries = LoadRegistries {
+            memory_pool: Arc::clone(&pool),
+            ..LoadRegistries::temporary().expect("temporary key store")
+        };
+        Self {
+            dir,
+            data_dir,
+            sink,
+            catalog,
+            registries,
+            pool,
+        }
+    }
+
+    /// Create table `t` with a `NOT NULL` id and a name, keyed by id when
+    /// `upsert`.
+    async fn table(&self, upsert: bool) {
+        let upsert = upsert.then(|| UpsertConfig {
+            mode: UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+        });
+        if let Some(config) = &upsert {
+            self.registries
+                .pk_index
+                .create_table_index("t", config)
+                .unwrap();
+        }
+        self.sink
+            .create_table(
+                &self.catalog,
+                "t",
+                &Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("name", DataType::Utf8View, false),
+                ]),
+                TableSettings {
+                    upsert,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    fn csv(&self, name: &str, rows: impl Iterator<Item = (String, String)>) -> PathBuf {
+        let path = self.dir.path().join(name);
+        let mut text = String::from("id,name\n");
+        for (id, value) in rows {
+            writeln!(text, "{id},{value}").unwrap();
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    async fn load(&self, path: &Path) -> Loaded {
+        let mut pieces = Vec::new();
+        let result = load_files(
+            &self.catalog,
+            &self.data_dir,
+            path.to_str().unwrap(),
+            "t",
+            &self.sink,
+            &self.registries,
+            |progress| {
+                if let LoadProgress::Piece { saved_through, .. } = progress {
+                    pieces.push(*saved_through);
+                }
+            },
+        )
+        .await;
+        Loaded { result, pieces }
+    }
+
+    /// The `(id, name)` rows of each segment's data file, in segment order.
+    fn segments(&self) -> Vec<(String, Vec<(i64, String)>)> {
+        let segments = self
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("t")
+            .map(|table| table.segments().to_vec())
+            .unwrap_or_default();
+        segments
+            .iter()
+            .map(|segment| {
+                let file = std::fs::File::open(&segment.parquet_location).unwrap();
+                let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let mut rows = Vec::new();
+                for batch in reader {
+                    let batch = batch.unwrap();
+                    let ids = batch.column(0).as_primitive::<Int64Type>();
+                    for row in 0..batch.num_rows() {
+                        let name = array_value_to_string(batch.column(1), row).unwrap();
+                        rows.push((ids.value(row), name));
+                    }
+                }
+                (segment.id.clone(), rows)
+            })
+            .collect()
+    }
+
+    fn file_order_rows(&self) -> Vec<i64> {
+        self.segments()
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(id, _)| *id))
+            .collect()
+    }
+}
+
+const ROWS: i64 = 200_000;
+
+fn numbered(rows: i64) -> impl Iterator<Item = (String, String)> {
+    (0..rows).map(|id| (id.to_string(), format!("name-{id:032}")))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_over_the_share_is_saved_in_pieces_in_file_order() {
+    let small = Bounded::new(20 << 20).await;
+    small.table(false).await;
+    let path = small.csv("rows.csv", numbered(ROWS));
+    let loaded = small.load(&path).await;
+    assert_eq!(loaded.result.unwrap(), 200_000);
+    let segments = small.segments();
+    assert!(segments.len() > 1, "{} segments", segments.len());
+    assert_eq!(loaded.pieces.len(), segments.len(), "one report a piece");
+    assert_eq!(loaded.pieces.last(), Some(&200_000));
+    assert_eq!(small.file_order_rows(), (0..ROWS).collect::<Vec<_>>());
+    assert_eq!(small.pool.reserved(), 0);
+    let table = small.sink.load_owned_table("t").await.unwrap();
+    assert_eq!(table.metadata().snapshots().count(), segments.len());
+
+    // The same file in a share it fits: one segment, one commit, no piece line.
+    let large = Bounded::new(1 << 30).await;
+    large.table(false).await;
+    let loaded = large.load(&path).await;
+    assert_eq!(loaded.result.unwrap(), 200_000);
+    assert_eq!(large.segments().len(), 1);
+    assert!(loaded.pieces.is_empty());
+    assert_eq!(large.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_null_late_in_a_split_file_keeps_the_earlier_pieces_and_says_which_rows() {
+    let rows = || {
+        numbered(ROWS).map(|(id, name)| {
+            if id == "190000" {
+                (String::new(), name)
+            } else {
+                (id, name)
+            }
+        })
+    };
+    let small = Bounded::new(20 << 20).await;
+    small.table(false).await;
+    let path = small.csv("rows.csv", rows());
+    let error = format!("{:#}", small.load(&path).await.result.unwrap_err());
+    let saved = small.file_order_rows();
+    assert!(!saved.is_empty() && saved.len() < 190_000, "{}", saved.len());
+    assert!(
+        error.contains(&format!("rows 1 to {} of", saved.len())),
+        "{error}"
+    );
+    assert_eq!(saved, (0..saved.len() as i64).collect::<Vec<_>>());
+    assert_eq!(small.pool.reserved(), 0, "released by a failed load");
+
+    // A file that fits saves nothing.
+    let large = Bounded::new(1 << 30).await;
+    large.table(false).await;
+    large.load(&path).await.result.unwrap_err();
+    assert!(large.segments().is_empty());
+    assert_eq!(large.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_group_over_the_share_is_refused_before_anything_is_saved() {
+    let small = Bounded::new(4 << 20).await;
+    small.table(false).await;
+    let path = small.dir.path().join("rows.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), Arc::clone(&schema), None)
+            .unwrap();
+    // A small row group, then one of about 4 MB against a share of 1.2 MB.
+    for (first, rows) in [(0_i64, 1_000_i64), (1_000, 100_000)] {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(first..first + rows)),
+                Arc::new(StringArray::from_iter_values(
+                    (first..first + rows).map(|id| format!("name-{id:032}")),
+                )),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let error = format!("{:#}", small.load(&path).await.result.unwrap_err());
+    assert!(error.contains("row group") && error.contains("--memory-limit"), "{error}");
+    assert!(small.segments().is_empty());
+    assert_eq!(small.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_over_the_share_is_refused_before_anything_is_saved() {
+    let small = Bounded::new(1 << 20).await;
+    small.table(false).await;
+    let path = small.csv("rows.csv", numbered(ROWS));
+    let error = format!("{:#}", small.load(&path).await.result.unwrap_err());
+    assert!(
+        error.contains("does not fit") && error.contains("--memory-limit"),
+        "{error}"
+    );
+    assert!(small.segments().is_empty());
+    assert_eq!(small.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_repeated_in_two_pieces_keeps_only_the_later_row() {
+    let small = Bounded::new(20 << 20).await;
+    small.table(true).await;
+    let path = small.csv(
+        "rows.csv",
+        numbered(ROWS).chain([("0".to_owned(), "newest".to_owned())]),
+    );
+    small.load(&path).await.result.unwrap();
+    let segments = small.segments();
+    assert!(segments.len() > 1);
+    let valid: Vec<(i64, String)> = segments
+        .iter()
+        .flat_map(|(segment, rows)| {
+            let bitmap = rust_olap::bitmap_registry::get_bitmap(
+                &small.registries.bitmaps,
+                "t",
+                segment,
+            )
+            .unwrap();
+            rows.iter()
+                .enumerate()
+                .filter(move |(doc, _)| bitmap.contains(u32::try_from(*doc).unwrap()))
+                .map(|(_, row)| row.clone())
+        })
+        .collect();
+    assert_eq!(valid.len(), 200_000);
+    let zero: Vec<&str> = valid
+        .iter()
+        .filter(|(id, _)| *id == 0)
+        .map(|(_, name)| name.as_str())
+        .collect();
+    assert_eq!(zero, ["newest"]);
+    assert_eq!(small.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_load_releases_its_memory() {
+    let small = Bounded::new(20 << 20).await;
+    let path = small.csv("rows.csv", numbered(ROWS));
+    let mut reader = LoadReader::open(&path, None, None, &small.pool, 0)
+        .await
+        .unwrap();
+    let piece = reader.next_piece().await.unwrap().unwrap();
+    assert!(small.pool.reserved() > 0);
+    // Dropped part way, with a piece held and ranges read ahead.
+    drop(reader);
+    drop(piece);
+    assert_eq!(small.pool.reserved(), 0);
 }
