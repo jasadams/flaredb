@@ -17,6 +17,7 @@
 
 //! Catalog API for Apache Iceberg
 
+mod labels;
 pub mod memory;
 mod metadata_location;
 mod session;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 
 use _serde::{deserialize_snapshot, serialize_snapshot};
 use async_trait::async_trait;
+pub use labels::*;
 pub use memory::MemoryCatalog;
 pub use metadata_location::*;
 #[cfg(test)]
@@ -42,12 +44,13 @@ use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use crate::encryption::kms::KmsClientFactory;
+use crate::error::invalid_data;
 use crate::io::StorageFactory;
 use crate::runtime::Runtime;
 use crate::spec::{
     EncryptedKey, FormatVersion, PartitionStatisticsFile, Schema, SchemaId, Snapshot,
     SnapshotReference, SortOrder, StatisticsFile, TableMetadata, TableMetadataBuilder,
-    UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
+    TableMetadataRef, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentations, ViewVersion,
 };
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
@@ -98,9 +101,17 @@ pub trait Catalog: Debug + Sync + Send {
     ) -> Result<Table>;
 
     /// Load table from the catalog.
+    ///
+    /// Returns an error of kind [`ErrorKind::TableNotFound`] if the namespace
+    /// exists but the table doesn't. A catalog may report a missing namespace
+    /// as either `TableNotFound` or [`ErrorKind::NamespaceNotFound`].
     async fn load_table(&self, table: &TableIdent) -> Result<Table>;
 
-    /// Drop a table from the catalog, or returns error if it doesn't exist.
+    /// Drop a table from the catalog.
+    ///
+    /// Returns an error of kind [`ErrorKind::TableNotFound`] if the namespace
+    /// exists but the table doesn't. A catalog may report a missing namespace
+    /// as either `TableNotFound` or [`ErrorKind::NamespaceNotFound`].
     async fn drop_table(&self, table: &TableIdent) -> Result<()>;
 
     /// Drop a table from the catalog and delete the underlying table data.
@@ -120,8 +131,14 @@ pub trait Catalog: Debug + Sync + Send {
     /// Register an existing table to the catalog.
     async fn register_table(&self, table: &TableIdent, metadata_location: String) -> Result<Table>;
 
-    /// Update a table to the catalog.
-    async fn update_table(&self, commit: TableCommit) -> Result<Table>;
+    /// Unregister a table without deleting its data or metadata files.
+    ///
+    /// The returned table contains the last committed metadata and its location,
+    /// which can be passed to [`Catalog::register_table`] to register it again.
+    async fn unregister_table(&self, table: &TableIdent) -> Result<Table>;
+
+    /// Update a table to the catalog, returning its metadata after the commit.
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 
 /// Common interface for all catalog builders.
@@ -206,13 +223,18 @@ impl NamespaceIdent {
         Self(vec![name])
     }
 
+    /// Create the namespace identifier with no levels.
+    ///
+    /// A view version has it as default namespace when the view was created without a
+    /// current namespace. [`Self::from_vec`] refuses an empty vector.
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
     /// Create a multi-level namespace identifier from vector.
     pub fn from_vec(names: Vec<String>) -> Result<Self> {
         if names.is_empty() {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                "Namespace identifier can't be empty!",
-            ));
+            return Err(invalid_data!("Namespace identifier can't be empty!"));
         }
         Ok(Self(names))
     }
@@ -322,9 +344,9 @@ impl TableIdent {
     /// Try to create table identifier from an iterator of string.
     pub fn from_strs(iter: impl IntoIterator<Item = impl ToString>) -> Result<Self> {
         let mut vec: Vec<String> = iter.into_iter().map(|s| s.to_string()).collect();
-        let table_name = vec.pop().ok_or_else(|| {
-            Error::new(ErrorKind::DataInvalid, "Table identifier can't be empty!")
-        })?;
+        let table_name = vec
+            .pop()
+            .ok_or_else(|| invalid_data!("Table identifier can't be empty!"))?;
         let namespace_ident = NamespaceIdent::from_vec(vec)?;
 
         Ok(Self {
@@ -431,9 +453,47 @@ impl TableCommit {
             .try_with_new_metadata(&new_metadata)?
             .to_string();
 
-        Ok(table
-            .with_metadata(Arc::new(new_metadata))
-            .with_metadata_location(new_metadata_location))
+        table
+            .into_builder()
+            .metadata(new_metadata)
+            .metadata_location(new_metadata_location)
+            .build()
+    }
+}
+
+/// The result of [`Catalog::update_table`]: the table's metadata after the
+/// commit.
+#[derive(Debug, TypedBuilder)]
+pub struct UpdateTableResult {
+    #[builder(setter(into))]
+    metadata_location: String,
+    #[builder(setter(into))]
+    metadata: TableMetadataRef,
+}
+
+impl UpdateTableResult {
+    /// The metadata of `table`, which must have a metadata location.
+    #[cfg(test)]
+    pub(crate) fn from_table(table: &Table) -> Result<Self> {
+        Ok(Self {
+            metadata_location: table.metadata_location_result()?.to_string(),
+            metadata: table.metadata_ref(),
+        })
+    }
+
+    /// Returns the location of the new metadata file.
+    pub fn metadata_location(&self) -> &str {
+        &self.metadata_location
+    }
+
+    /// Returns the new metadata.
+    pub fn metadata(&self) -> &TableMetadata {
+        &self.metadata
+    }
+
+    /// Returns a shared reference to the new metadata.
+    pub fn metadata_ref(&self) -> TableMetadataRef {
+        self.metadata.clone()
     }
 }
 
@@ -526,7 +586,7 @@ pub enum TableUpdate {
     #[serde(rename_all = "kebab-case")]
     SetCurrentSchema {
         /// Schema ID to set as current, or -1 to set last added schema
-        schema_id: i32,
+        schema_id: SchemaId,
     },
     /// Add a new partition spec to the table
     AddSpec {
@@ -631,7 +691,7 @@ pub enum TableUpdate {
     #[serde(rename_all = "kebab-case")]
     RemoveSchemas {
         /// Schema IDs to remove.
-        schema_ids: Vec<i32>,
+        schema_ids: Vec<SchemaId>,
     },
     /// Add an encryption key
     #[serde(rename_all = "kebab-case")]
@@ -1105,14 +1165,26 @@ mod tests {
         PartitionStatisticsFile, PrimitiveType, Schema, Snapshot, SnapshotReference,
         SnapshotRetention, SortDirection, SortField, SortOrder, SqlViewRepresentation,
         StatisticsFile, Summary, TableMetadata, TableMetadataBuilder, Transform, Type,
-        UnboundPartitionSpec, ViewFormatVersion, ViewRepresentation, ViewRepresentations,
-        ViewVersion,
+        UnboundPartitionField, UnboundPartitionSpec, ViewFormatVersion, ViewRepresentation,
+        ViewRepresentations, ViewVersion,
     };
     use crate::table::Table;
     use crate::test_utils::test_runtime;
     use crate::{
-        NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement, TableUpdate,
+        ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement,
+        TableUpdate,
     };
+
+    #[test]
+    fn test_empty_namespace_ident() {
+        let empty = NamespaceIdent::empty();
+        assert_eq!(empty, serde_json::from_str::<NamespaceIdent>("[]").unwrap());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(
+            NamespaceIdent::from_vec(vec![]).unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+    }
 
     #[test]
     fn test_parent_namespace() {
@@ -1661,11 +1733,32 @@ mod tests {
         "#,
             TableUpdate::AddSpec {
                 spec: UnboundPartitionSpec::builder()
-                    .add_partition_field(4, "ts_day".to_string(), Transform::Day)
+                    .add_partition_field(
+                        UnboundPartitionField::builder()
+                            .source_ids(vec![4])
+                            .name("ts_day")
+                            .transform(Transform::Day)
+                            .build()
+                            .unwrap(),
+                    )
                     .unwrap()
-                    .add_partition_field(1, "id_bucket".to_string(), Transform::Bucket(16))
+                    .add_partition_field(
+                        UnboundPartitionField::builder()
+                            .source_ids(vec![1])
+                            .name("id_bucket")
+                            .transform(Transform::Bucket(16))
+                            .build()
+                            .unwrap(),
+                    )
                     .unwrap()
-                    .add_partition_field(2, "id_truncate".to_string(), Transform::Truncate(4))
+                    .add_partition_field(
+                        UnboundPartitionField::builder()
+                            .source_ids(vec![2])
+                            .name("id_truncate")
+                            .transform(Transform::Truncate(4))
+                            .build()
+                            .unwrap(),
+                    )
                     .unwrap()
                     .build(),
             },
