@@ -1756,8 +1756,6 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8529b066d6db51c6d9c86c7ffca5b5c7a259c4d3a01faf2b2706451396d8c4b9"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -5180,6 +5178,7 @@ dependencies = [
  "crc32fast",
  "datafusion",
  "datafusion-datasource",
+ "datafusion-datasource-parquet",
  "datafusion-physical-plan",
  "expectrl",
  "fjall",

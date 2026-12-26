@@ -38,10 +38,12 @@ axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 # Exact versions: [patch.crates-io] below only replaces datafusion-physical-plan
-# 56.0.0, and Cargo merely warns about a patch it no longer uses (FLA-258).
+# and datafusion-datasource-parquet 56.0.0, and Cargo merely warns about a patch
+# it no longer uses (FLA-258, FLA-274).
 datafusion = "=56.0.0"
 datafusion-physical-plan = "=56.0.0"
 datafusion-datasource = { version = "=56.0.0", default-features = false }
+datafusion-datasource-parquet = { version = "=56.0.0", default-features = false }
 parquet = { version = "60.1", features = ["crc"] }
 futures = "0.3"
 glob = "0.3"
@@ -130,5 +132,8 @@ iceberg-property-macro = { path = "vendor/iceberg-rust/crates/property-macro" }
 
 # FLA-258: joins spend tokio's cooperative budget, so queries stay cancellable.
 # See vendor/datafusion-physical-plan/PATCHES.md.
+# FLA-274: float filters are not skipped from min/max statistics, which leave
+# NaN out. See vendor/datafusion-datasource-parquet/PATCHES.md.
 [patch.crates-io]
+datafusion-datasource-parquet = { path = "vendor/datafusion-datasource-parquet" }
 datafusion-physical-plan = { path = "vendor/datafusion-physical-plan" }
