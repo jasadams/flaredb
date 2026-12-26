@@ -235,7 +235,7 @@ impl ParquetFileReaderFactory for PreloadedMetadataReaderFactory {
         &self,
         partition_index: usize,
         partitioned_file: PartitionedFile,
-        metadata_size_hint: Option<usize>,
+        _metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> datafusion::common::Result<Box<dyn AsyncFileReader + Send>> {
         let file_metrics = ParquetFileMetrics::new(
@@ -243,14 +243,10 @@ impl ParquetFileReaderFactory for PreloadedMetadataReaderFactory {
             partitioned_file.object_meta.location.as_ref(),
             metrics,
         );
-        let mut inner = ObjectStoreParquetReader::new(
+        let inner = ObjectStoreParquetReader::new(
             Arc::clone(&self.store),
-            partitioned_file.object_meta.location.clone(),
-        )
-        .with_file_size(partitioned_file.object_meta.size);
-        if let Some(hint) = metadata_size_hint {
-            inner = inner.with_footer_size_hint(hint);
-        }
+            partitioned_file.object_meta.location,
+        );
         Ok(Box::new(PreloadedMetadataReader {
             file_metrics,
             inner,

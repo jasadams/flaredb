@@ -664,8 +664,8 @@ impl FlareTable {
         // Build a FileScanConfig with one file per segment. Each segment file
         // becomes its own partition, enabling parallel reads.
         // Retain the source adapter even with a disabled decoded budget: late
-        // physical predicate pushdown still needs generation-qualified footer
-        // and index coverage. A zero budget always uses the original reader.
+        // physical predicate pushdown still needs the shared cache's footer and
+        // page-index coverage. A zero budget always uses the original reader.
         let cache =
             cache.unwrap_or_else(|| Arc::new(crate::column_cache::DecodedColumnCache::new(0)));
         let source: Arc<dyn FileSource> = Arc::new(

@@ -39,7 +39,9 @@ pub const fn file_meta(location: Path, size: u64) -> ObjectMeta {
 /// what pruning a plan needs. A scan that filters adds them.
 ///
 /// # Errors
-/// The footer cannot be read, which includes a file that is not `size` bytes.
+/// The footer cannot be read. A `size` that is not the file's is normally such
+/// an error; one that is 1 to 7 bytes too large makes the Parquet reader panic
+/// on the short trailer instead, which fails the query task.
 pub async fn load_footer(
     cache: Arc<FileMetadataCache>,
     store: &dyn ObjectStore,

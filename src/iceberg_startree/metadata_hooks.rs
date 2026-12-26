@@ -23,7 +23,7 @@ use object_store::ObjectMeta;
 use object_store::path::Path;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::ParquetMetaData;
 use sha2::{Digest, Sha256};
 
 /// Opaque authority/configuration digest for Iceberg range and cache access.
@@ -124,8 +124,6 @@ pub fn wrap_reader(
         reader,
         cache,
         meta: crate::parquet_footer::file_meta(key, context.file_size),
-        column_index: context.preload_column_index,
-        offset_index: context.preload_offset_index,
     }))
 }
 
@@ -133,8 +131,6 @@ struct CachedIcebergReader {
     reader: Box<dyn AsyncFileReader>,
     cache: Arc<FileMetadataCache>,
     meta: ObjectMeta,
-    column_index: bool,
-    offset_index: bool,
 }
 
 impl AsyncFileReader for CachedIcebergReader {
@@ -168,24 +164,10 @@ impl AsyncFileReader for CachedIcebergReader {
                         .downcast_ref::<CachedParquetMetaData>()
                         .map(|cached| Arc::clone(cached.parquet_metadata()))
                 });
-            let metadata = match cached {
-                Some(cached)
-                    if !lacks_wanted_index(&cached, self.column_index, self.offset_index) =>
-                {
-                    return Ok(cached);
-                }
-                // An entry without the indexes this reader wants: only they are
-                // read, and the entry is replaced by one that has them.
-                Some(cached) => {
-                    let mut indexes =
-                        ParquetMetaDataReader::new_with_metadata(cached.as_ref().clone())
-                            .with_column_index_policy(PageIndexPolicy::from(self.column_index))
-                            .with_offset_index_policy(PageIndexPolicy::from(self.offset_index));
-                    indexes.load_page_index(&mut self.reader).await?;
-                    Arc::new(indexes.finish()?)
-                }
-                None => self.reader.get_metadata(options).await?,
-            };
+            if let Some(cached) = cached {
+                return Ok(cached);
+            }
+            let metadata = self.reader.get_metadata(options).await?;
             self.cache.put(
                 &self.meta.location,
                 CachedFileMetadataEntry::new(
@@ -196,23 +178,6 @@ impl AsyncFileReader for CachedIcebergReader {
             Ok(metadata)
         })
     }
-}
-
-/// Whether the file has a page index of a wanted kind that `metadata` does not
-/// hold. A file written without one (`PyIceberg`'s default) has nothing to add.
-fn lacks_wanted_index(metadata: &ParquetMetaData, column_index: bool, offset_index: bool) -> bool {
-    let columns = || {
-        metadata
-            .row_groups()
-            .iter()
-            .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
-    };
-    (column_index
-        && metadata.column_index().is_none()
-        && columns().any(|column| column.column_index_offset().is_some()))
-        || (offset_index
-            && metadata.offset_index().is_none()
-            && columns().any(|column| column.offset_index_offset().is_some()))
 }
 
 #[cfg(test)]
@@ -355,10 +320,7 @@ mod tests {
         let cache = footers();
         let loads = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(Mutex::new(Vec::new()));
-        let mut ctx = context();
-        // The fixture's footer has no page indexes to ask for.
-        ctx.preload_column_index = false;
-        ctx.preload_offset_index = false;
+        let ctx = context();
         let mut first = wrap_reader(cache.clone(), &ctx, reader(&loads, &observed))
             .expect("wrap configured reader");
         assert_eq!(

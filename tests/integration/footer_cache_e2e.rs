@@ -3,7 +3,7 @@
 //! Every test counts what the object store is asked for: a warm query makes no
 //! HEAD, footer or page-index request, a footer-only entry is completed by
 //! reading its page indexes alone, a cache too small for the files only costs
-//! re-reads, and a file size the manifest has wrong fails the query.
+//! re-reads, and a file size 100 bytes off the manifest's fails the query.
 
 use std::sync::{Arc, RwLock};
 
@@ -267,11 +267,12 @@ async fn footers_that_do_not_fit_are_read_again_and_answers_stay_right() {
     assert_eq!(fixture.cached_footers(), 0);
 }
 
-/// The manifest is the only source of a file's size, so a wrong one must fail
-/// the query rather than answer it, whether the footer is read while planning
-/// (the inverted and filtered queries) or by the running scan.
+/// The manifest is the only source of a file's size. One 100 bytes too large or
+/// too small must fail the query rather than answer it, whether the footer is
+/// read while planning (the inverted and filtered queries) or by the running
+/// scan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_file_size_the_manifest_has_wrong_fails_the_query() {
+async fn a_file_size_100_bytes_wrong_fails_the_query() {
     for (bucket, size_error) in [("fla269-larger", 100), ("fla269-smaller", -100)] {
         let fixture = Fixture::new(bucket, size_error).await;
         for sql in [UNFILTERED, FILTERED, INVERTED] {
