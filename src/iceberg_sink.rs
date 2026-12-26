@@ -1014,9 +1014,11 @@ impl IcebergSink {
         merge_ancestry_watermark(&mut recorded, position)?;
         let recorded = recorded.context("a stream position names no partition")?;
         let tx = Transaction::new(&tbl);
-        tx.update_table_properties()
-            .set(PROP_KAFKA_OFFSETS.to_owned(), recorded.encode())
-            .apply(tx.clone())
+        let action = tx
+            .update_table_properties()
+            .set(PROP_KAFKA_OFFSETS.to_owned(), recorded.encode());
+        action
+            .apply(tx)
             .context("build update-properties action")?
             .commit(self.catalog.as_ref())
             .await
