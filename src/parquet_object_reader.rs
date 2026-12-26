@@ -16,7 +16,7 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 
 /// Storage-owned Parquet byte-range access used by data, metadata, and blooms.
-/// Callers loading metadata must supply the live file size; readers constructed
+/// Callers loading metadata must supply the file's size; readers constructed
 /// with cached metadata need no HEAD or footer reads.
 /// Metadata policy remains owned by the caller; reads never consult the catalog
 /// for object sizes or hide storage errors.

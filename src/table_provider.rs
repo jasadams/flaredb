@@ -701,9 +701,7 @@ impl FlareTable {
             // with zero matches. The bitmap holds global row positions within
             // the segment's Parquet file, which align with the file's row groups
             // identically for local and S3 segments — so both attach the access
-            // plan. They differ only in how footer metadata is sourced: local
-            // segments validate by path size/mtime; S3 segments load via the
-            // per-URL immutable cache (footer offset from a live-size HEAD).
+            // plan, from the footer in the shared cache.
             if let Some(bm) = bitmap {
                 let metadata = load_footer(
                     Arc::clone(&footers),
