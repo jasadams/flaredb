@@ -273,7 +273,11 @@ async fn a_null_late_in_a_split_file_keeps_the_earlier_pieces_and_says_which_row
     let path = small.csv("rows.csv", rows());
     let error = format!("{:#}", small.load(&path).await.result.unwrap_err());
     let saved = small.file_order_rows();
-    assert!(!saved.is_empty() && saved.len() < 190_000, "{}", saved.len());
+    assert!(
+        !saved.is_empty() && saved.len() < 190_000,
+        "{}",
+        saved.len()
+    );
     assert!(
         error.contains(&format!("rows 1 to {} of", saved.len())),
         "{error}"
@@ -298,9 +302,12 @@ async fn a_row_group_over_the_share_is_refused_before_anything_is_saved() {
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8, false),
     ]));
-    let mut writer =
-        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), Arc::clone(&schema), None)
-            .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        Arc::clone(&schema),
+        None,
+    )
+    .unwrap();
     // A small row group, then one of about 4 MB against a share of 1.2 MB.
     for (first, rows) in [(0_i64, 1_000_i64), (1_000, 100_000)] {
         let batch = RecordBatch::try_new(
@@ -318,7 +325,10 @@ async fn a_row_group_over_the_share_is_refused_before_anything_is_saved() {
     }
     writer.close().unwrap();
     let error = format!("{:#}", small.load(&path).await.result.unwrap_err());
-    assert!(error.contains("row group") && error.contains("--memory-limit"), "{error}");
+    assert!(
+        error.contains("row group") && error.contains("--memory-limit"),
+        "{error}"
+    );
     assert!(small.segments().is_empty());
     assert_eq!(small.pool.reserved(), 0);
 }
@@ -351,12 +361,9 @@ async fn a_key_repeated_in_two_pieces_keeps_only_the_later_row() {
     let valid: Vec<(i64, String)> = segments
         .iter()
         .flat_map(|(segment, rows)| {
-            let bitmap = rust_olap::bitmap_registry::get_bitmap(
-                &small.registries.bitmaps,
-                "t",
-                segment,
-            )
-            .unwrap();
+            let bitmap =
+                rust_olap::bitmap_registry::get_bitmap(&small.registries.bitmaps, "t", segment)
+                    .unwrap();
             rows.iter()
                 .enumerate()
                 .filter(move |(doc, _)| bitmap.contains(u32::try_from(*doc).unwrap()))

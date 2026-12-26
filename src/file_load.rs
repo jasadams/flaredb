@@ -74,6 +74,10 @@ impl LoadRegistries {
     }
 }
 
+/// How many keys of a loaded segment are read from or written to the key index
+/// at a time.
+const KEY_CHUNK: usize = 1_000;
+
 /// Where a load publishes: the table, its registries and its live provider.
 struct LoadTarget<'a> {
     catalog: &'a Arc<RwLock<Catalog>>,
@@ -850,6 +854,11 @@ fn publish_loaded(
 /// catalog+registry critical section, then the primary-key index entries move.
 /// Holds the table's manager throughout, as the streaming seal does, so a
 /// concurrent upsert cannot interleave.
+///
+/// The index is read and written [`KEY_CHUNK`] keys at a time, so what is held
+/// for a segment's keys is the bitmaps of the rows it replaces. As in the
+/// streaming seal, a write that fails after the publication is an error and a
+/// restart rebuilds the index.
 fn publish_loaded_upsert(
     target: &LoadTarget<'_>,
     manager: &Mutex<PartitionUpsertManager>,
@@ -881,57 +890,36 @@ fn publish_loaded_upsert(
         // new row without the invalidations that hide the old one; the registry
         // validates every touched segment there before membership changes.
         let mut invalidations: HashMap<String, RoaringBitmap> = HashMap::new();
-        let mut priors: HashMap<u64, Option<StoredLocation>> =
-            HashMap::with_capacity(key_hashes.len());
-        for hash in key_hashes {
-            let prior = manager.lookup_stored(*hash)?;
-            if let Some(StoredLocation::Immutable { segment_id, doc_id }) = &prior {
-                invalidations
-                    .entry(segment_id.clone())
-                    .or_default()
-                    .insert(*doc_id);
-            }
-            priors.insert(*hash, prior);
-        }
-        // Everything that can fail happens before the publication: the hot rows
-        // the loaded keys supersede are resolved and invalidated, then the key
-        // index moves; the publication is last, and a failed one puts both back.
-        let mut writes = Vec::with_capacity(key_hashes.len());
-        let mut undo = Vec::with_capacity(key_hashes.len());
         let mut hot: Vec<crate::upsert::manager::HotRows> = Vec::new();
-        let mut added = 0_u64;
-        for (doc_id, &hash) in (0..rows).zip(key_hashes) {
-            let prior = priors.remove(&hash).flatten();
-            match &prior {
-                None => added += 1,
-                Some(previous @ StoredLocation::Mutable { .. }) => {
-                    // A retired segment's row is gone: nothing to invalidate.
-                    if let Some(location) = manager.resolve(previous.clone())
-                        && let SegmentRef::Mutable(mutable) = &location.segment_ref
-                    {
-                        crate::upsert::manager::push_hot_invalidation(
-                            &mut hot,
-                            mutable,
-                            location.doc_id,
-                        );
+        // For each chunk of keys, how many the index does not have yet.
+        let mut added = Vec::with_capacity(key_hashes.len().div_ceil(KEY_CHUNK));
+        for chunk in key_hashes.chunks(KEY_CHUNK) {
+            let mut new = 0_u64;
+            for &hash in chunk {
+                match manager.lookup_stored(hash)? {
+                    None => new += 1,
+                    Some(StoredLocation::Immutable { segment_id, doc_id }) => {
+                        invalidations.entry(segment_id).or_default().insert(doc_id);
+                    }
+                    Some(previous @ StoredLocation::Mutable { .. }) => {
+                        // A retired segment's row is gone: nothing to invalidate.
+                        if let Some(location) = manager.resolve(previous)
+                            && let SegmentRef::Mutable(mutable) = &location.segment_ref
+                        {
+                            crate::upsert::manager::push_hot_invalidation(
+                                &mut hot,
+                                mutable,
+                                location.doc_id,
+                            );
+                        }
                     }
                 }
-                Some(StoredLocation::Immutable { .. }) => {}
             }
-            undo.push((hash, prior));
-            writes.push((
-                hash,
-                StoredLocation::Immutable {
-                    segment_id: segment_id.clone(),
-                    doc_id,
-                },
-            ));
+            added.push(new);
         }
+        // The hot rows the loaded keys supersede are invalidated, then the
+        // segment is published; a failed publication puts them back.
         let applied = crate::upsert::manager::invalidate_hot_rows(hot)?;
-        if let Err(error) = manager.write_stored(writes, added) {
-            crate::upsert::manager::restore_hot_rows(&applied)?;
-            return Err(error);
-        }
         if let Err(error) = crate::bitmap_registry::publish_segment(
             catalog,
             &registries.bitmaps,
@@ -941,10 +929,20 @@ fn publish_loaded_upsert(
             Some(initial),
             invalidations,
         ) {
-            let restored = manager.restore_stored(undo, added);
             crate::upsert::manager::restore_hot_rows(&applied)?;
-            restored.context("restore the key index after an unpublished load")?;
             return Err(error);
+        }
+        let mut doc_id = 0_u32;
+        for (chunk, new) in key_hashes.chunks(KEY_CHUNK).zip(added) {
+            let writes = (doc_id..).zip(chunk).map(|(doc_id, &hash)| {
+                let location = StoredLocation::Immutable {
+                    segment_id: segment_id.clone(),
+                    doc_id,
+                };
+                (hash, location)
+            });
+            manager.write_stored(writes, new)?;
+            doc_id += u32::try_from(chunk.len())?;
         }
         drop(manager);
         Ok(())
