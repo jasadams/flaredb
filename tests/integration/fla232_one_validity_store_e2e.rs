@@ -317,6 +317,7 @@ async fn load_into_an_upsert_table_invalidates_overwritten_rows_live_and_after_r
             providers,
             memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
             index_queue: rust_olap::indexer::IndexQueue::default(),
+            streams: Vec::new(),
         },
     )
     .await
@@ -417,6 +418,7 @@ async fn queries_racing_a_load_on_an_idle_upsert_table_see_one_version_of_each_k
         providers: Arc::clone(&server.providers),
         memory_pool: std::sync::Arc::clone(crate::common::unbounded_pool()),
         index_queue: rust_olap::indexer::IndexQueue::default(),
+        streams: Vec::new(),
     };
     let source = tmp.path().join("accounts.csv");
     let write_version = |version: usize| {

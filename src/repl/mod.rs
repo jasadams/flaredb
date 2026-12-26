@@ -252,13 +252,18 @@ pub struct ReplState {
 
 impl ReplState {
     /// The in-memory state `.load` updates for upsert tables.
-    pub fn load_registries(&self) -> rust_olap::file_load::LoadRegistries {
+    pub fn load_registries(&self, table_name: &str) -> rust_olap::file_load::LoadRegistries {
         rust_olap::file_load::LoadRegistries {
             pk_index: Arc::clone(&self.pk_index_registry),
             bitmaps: Arc::clone(&self.bitmap_registry),
             providers: Arc::clone(&self.table_provider_registry),
             memory_pool: Arc::clone(&self.memory_pool),
             index_queue: self.indexer.queue(),
+            streams: self
+                .active_ingestions
+                .get(table_name)
+                .map(|active| active.source.tasks())
+                .unwrap_or_default(),
         }
     }
 
@@ -1169,7 +1174,7 @@ async fn run_input(
             path,
             table_name,
             &repl_state.iceberg_sink,
-            &repl_state.load_registries(),
+            &repl_state.load_registries(table_name),
         )
         .await?;
         return Ok(false);

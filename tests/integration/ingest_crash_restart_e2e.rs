@@ -2145,30 +2145,3 @@ async fn a_retried_seal_with_deletes_finds_its_commit() {
     assert_eq!(rig.iceberg_rows().await, expected);
     assert_eq!(rig.rows().await, after_both(Kind::Upsert));
 }
-
-/// FLA-273: a `.load` replaces a streamed row that no save has covered yet; a
-/// restart reads the stream again from the last saved offset.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_loaded_row_survives_a_restart_that_reads_the_stream_again() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path().join("data");
-    let rig = Rig::create(&dir, Kind::Upsert).await;
-    rig.append(&[1], &[1], 0);
-    rig.load("load.csv", &[(1, 9)]).await.expect("load");
-    assert_eq!(rig.rows().await, expected(&[(1, 9)]));
-
-    // A clean stop seals what is left. The only unsaved row is replaced, so
-    // there is nothing to commit and the offset is not recorded.
-    let (frozen, offset) = rig.segment().freeze_capture().expect("capture");
-    assert_eq!((frozen.len(), offset), (0, 0));
-    drop(rig);
-
-    let restarted = Rig::open(&dir, Kind::Upsert).await;
-    assert_eq!(
-        restarted.resume_offset().await,
-        0,
-        "the record is read again"
-    );
-    restarted.append(&[1], &[1], 0);
-    assert_eq!(restarted.rows().await, expected(&[(1, 9)]));
-}

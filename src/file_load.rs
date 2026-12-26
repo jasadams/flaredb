@@ -31,6 +31,7 @@ use crate::ingestion::flush::{
 };
 use crate::ingestion::live_table::LiveTable;
 use crate::ingestion::publish::{ReplacedRows, collect_committed_rows};
+use crate::ingestion::task::IngestionTask;
 use crate::ingestion::transform::TransformConfig;
 use crate::load_reader::{LoadReader, Piece};
 use crate::load_source::align_to_table;
@@ -55,6 +56,9 @@ pub struct LoadRegistries {
     pub memory_pool: Arc<dyn MemoryPool>,
     /// Where an index a load could not build is queued.
     pub index_queue: IndexQueue,
+    /// The running ingestion tasks of the table loaded into, one a partition:
+    /// after a load replaces unsaved rows, they save the stream.
+    pub streams: Vec<Arc<IngestionTask>>,
 }
 
 impl LoadRegistries {
@@ -70,6 +74,7 @@ impl LoadRegistries {
             providers: crate::ingestion::live_table::new_live_table_registry(),
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
             index_queue: IndexQueue::default(),
+            streams: Vec::new(),
         })
     }
 }
@@ -200,6 +205,8 @@ struct FileOutcome {
     rows: usize,
     repeated_keys_left_out: usize,
     index_failures: Vec<IndexFailure>,
+    /// Whether it replaced rows of the stream that were not saved yet.
+    replaced_unsaved_rows: bool,
 }
 
 /// Where a piece lies in its file.
@@ -246,8 +253,9 @@ fn after_saved_rows(
     ))
 }
 
-/// Read the file piece by piece and save each. `saved_through` is called after
-/// each piece of a file that is not one piece, with the rows saved so far.
+/// Read the file piece by piece and save each, then save the stream if the file
+/// replaced rows of it that were not saved. `saved_through` is called after each
+/// piece of a file that is not one piece, with the rows saved so far.
 async fn load_one(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -255,24 +263,8 @@ async fn load_one(
     table_name: &str,
     sink: &IcebergSink,
     registries: &LoadRegistries,
-    mut saved_through: impl FnMut(usize),
+    saved_through: impl FnMut(usize),
 ) -> Result<FileOutcome> {
-    if !source_path.exists() {
-        bail!("File not found: {}", source_path.display());
-    }
-
-    let config = read_index_config(catalog, table_name)?;
-    // An upsert load holds each row's key hash and the set it deduplicates with.
-    let per_row = if config.upsert { 32 } else { 0 };
-    let mut reader = LoadReader::open(
-        source_path,
-        config.schema.as_deref(),
-        config.transforms.as_deref(),
-        &registries.memory_pool,
-        per_row,
-    )
-    .await?;
-    let file_schema = Arc::clone(reader.schema());
     let load = FileLoad {
         catalog,
         data_dir,
@@ -280,42 +272,34 @@ async fn load_one(
         table_name,
         sink,
         registries,
-        config: &config,
-        file_schema: &file_schema,
     };
-
     let mut outcome = FileOutcome::default();
-    let mut saved = 0_usize;
-    loop {
-        let piece = reader
-            .next_piece()
-            .await
-            .map_err(|error| after_saved_rows(error, source_path, table_name, saved))?;
-        let Some(piece) = piece else { break };
-        let rows = piece.num_rows();
-        if rows == 0 {
-            continue;
-        }
-        let span = PieceSpan {
-            before: saved,
-            through: saved + rows,
-            whole: saved == 0 && piece.is_last(),
-        };
-        let added = load.save_piece(piece, span).await?;
-        saved = span.through;
-        outcome.rows += added.rows;
-        outcome.repeated_keys_left_out += added.repeated_keys_left_out;
-        outcome.index_failures.extend(added.index_failures);
-        if !span.whole {
-            saved_through(saved);
-        }
+    let loaded = load.pieces(saved_through, &mut outcome).await;
+    // Also after a failure: the pieces saved before it stay.
+    if !outcome.replaced_unsaved_rows {
+        return loaded.map(|()| outcome);
     }
-    if saved == 0 {
-        // A file without rows still reports a schema that does not match.
-        load.aligned(Vec::new())?;
-        bail!("{} has no rows to load", source_path.display());
+    let Err(save) = save_stream(&registries.streams).await else {
+        return loaded.map(|()| outcome);
+    };
+    let file = source_path.display();
+    let unsaved = format!(
+        "rows loaded from {file} are in '{table_name}', but the stream could not be saved \
+         ({save:#}): streamed values they replaced can come back after a restart; load the \
+         file again once ingestion runs"
+    );
+    Err(match loaded {
+        Ok(()) => anyhow::anyhow!(unsaved),
+        Err(error) => error.context(unsaved),
+    })
+}
+
+/// Save every partition's unsaved rows and position.
+async fn save_stream(streams: &[Arc<IngestionTask>]) -> Result<()> {
+    for task in streams {
+        task.flush().await?;
     }
-    Ok(outcome)
+    Ok(())
 }
 
 /// One file being loaded.
@@ -326,16 +310,91 @@ struct FileLoad<'a> {
     table_name: &'a str,
     sink: &'a IcebergSink,
     registries: &'a LoadRegistries,
+}
+
+/// How a file is read into its table.
+#[derive(Clone, Copy)]
+struct ReadAs<'a> {
     config: &'a TableIndexConfig,
     /// The schema of the batches as read.
     file_schema: &'a SchemaRef,
 }
 
 impl FileLoad<'_> {
+    /// Read the file piece by piece and save each, adding to `outcome`.
+    async fn pieces(
+        &self,
+        mut saved_through: impl FnMut(usize),
+        outcome: &mut FileOutcome,
+    ) -> Result<()> {
+        let Self {
+            source_path,
+            table_name,
+            ..
+        } = *self;
+        if !source_path.exists() {
+            bail!("File not found: {}", source_path.display());
+        }
+
+        let config = read_index_config(self.catalog, table_name)?;
+        // An upsert load holds each row's key hash and the set it deduplicates with.
+        let per_row = if config.upsert { 32 } else { 0 };
+        let mut reader = LoadReader::open(
+            source_path,
+            config.schema.as_deref(),
+            config.transforms.as_deref(),
+            &self.registries.memory_pool,
+            per_row,
+        )
+        .await?;
+        let file_schema = Arc::clone(reader.schema());
+        let read_as = ReadAs {
+            config: &config,
+            file_schema: &file_schema,
+        };
+
+        let mut saved = 0_usize;
+        loop {
+            let piece = reader
+                .next_piece()
+                .await
+                .map_err(|error| after_saved_rows(error, source_path, table_name, saved))?;
+            let Some(piece) = piece else { break };
+            let rows = piece.num_rows();
+            if rows == 0 {
+                continue;
+            }
+            let span = PieceSpan {
+                before: saved,
+                through: saved + rows,
+                whole: saved == 0 && piece.is_last(),
+            };
+            let added = self.save_piece(read_as, piece, span).await?;
+            saved = span.through;
+            outcome.rows += added.rows;
+            outcome.repeated_keys_left_out += added.repeated_keys_left_out;
+            outcome.index_failures.extend(added.index_failures);
+            outcome.replaced_unsaved_rows |= added.replaced_unsaved_rows;
+            if !span.whole {
+                saved_through(saved);
+            }
+        }
+        if saved == 0 {
+            // A file without rows still reports a schema that does not match.
+            self.aligned(read_as, Vec::new())?;
+            bail!("{} has no rows to load", source_path.display());
+        }
+        Ok(())
+    }
+
     /// `batches` in the table's shape, checked against the table's schema.
-    fn aligned(&self, mut batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let mut schema = Arc::clone(self.file_schema);
-        if let Some(table_schema) = self.config.schema.as_deref() {
+    fn aligned(
+        &self,
+        read_as: ReadAs<'_>,
+        mut batches: Vec<RecordBatch>,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        let mut schema = Arc::clone(read_as.file_schema);
+        if let Some(table_schema) = read_as.config.schema.as_deref() {
             (schema, batches) = align_to_table(table_schema, &schema, batches, self.source_path)?;
         }
         // Checked before the seal: the Iceberg commit cannot be taken back.
@@ -348,7 +407,12 @@ impl FileLoad<'_> {
 
     /// Save one piece as a segment: one commit and one publication. The piece's
     /// memory is released when it returns.
-    async fn save_piece(&self, piece: Piece, span: PieceSpan) -> Result<FileOutcome> {
+    async fn save_piece(
+        &self,
+        read_as: ReadAs<'_>,
+        piece: Piece,
+        span: PieceSpan,
+    ) -> Result<FileOutcome> {
         let Self {
             catalog,
             data_dir,
@@ -356,12 +420,11 @@ impl FileLoad<'_> {
             table_name,
             sink,
             registries,
-            config,
-            file_schema: _,
         } = *self;
+        let config = read_as.config;
         let failed =
             |error: anyhow::Error| after_saved_rows(error, source_path, table_name, span.before);
-        let (schema, mut batches) = self.aligned(piece.batches()).map_err(failed)?;
+        let (schema, mut batches) = self.aligned(read_as, piece.batches()).map_err(failed)?;
 
         // A table being streamed into has one seal at a time: this piece's Iceberg
         // commit and publication are ordered against every flush of the table.
@@ -464,7 +527,7 @@ fn publish_and_queue(
     let row_count = segment.row_count;
     let segment_id = segment.id.clone();
 
-    publish_loaded(target, segment, key_hashes)
+    let replaced_unsaved_rows = publish_loaded(target, segment, key_hashes)
         .with_context(|| rows_are_saved(source_path, table_name, span))?;
     // Queued only now: a job exists only for a segment the catalog holds.
     target
@@ -483,6 +546,7 @@ fn publish_and_queue(
         rows: row_count,
         repeated_keys_left_out,
         index_failures,
+        replaced_unsaved_rows,
     })
 }
 
@@ -787,6 +851,7 @@ pub async fn load_files(
             rows,
             repeated_keys_left_out,
             index_failures,
+            replaced_unsaved_rows: _,
         } = if named_file {
             loaded?
         } else {
@@ -813,11 +878,12 @@ pub async fn load_files(
 /// Publish the sealed segment: through the upsert registries for an upsert table,
 /// else as plain catalog membership. `key_hashes` are the upsert keys of the
 /// committed rows, from the seal: nothing is read back after the commit.
+/// Returns whether it replaced unsaved rows.
 fn publish_loaded(
     target: &LoadTarget<'_>,
     segment: SegmentMetadata,
     key_hashes: Option<Vec<u64>>,
-) -> Result<()> {
+) -> Result<bool> {
     let table_name = target.table_name;
     if let Some(manager) = target.manager {
         let key_hashes = key_hashes.context("the seal of an upsert table returned no keys")?;
@@ -827,7 +893,7 @@ fn publish_loaded(
             key_hashes.len(),
             segment.row_count
         );
-        crate::blocking::in_place(|| publish_loaded_upsert(target, manager, segment, &key_hashes))?;
+        crate::blocking::in_place(|| publish_loaded_upsert(target, manager, segment, &key_hashes))
     } else {
         // A table being streamed into publishes through its provider, so the
         // new segment is visible at once instead of at the next flush.
@@ -845,8 +911,8 @@ fn publish_loaded(
         } else {
             add()?;
         }
+        Ok(false)
     }
-    Ok(())
 }
 
 /// Publish a loaded segment of an upsert table: membership, its initial validity
@@ -864,7 +930,7 @@ fn publish_loaded_upsert(
     manager: &Mutex<PartitionUpsertManager>,
     segment: SegmentMetadata,
     key_hashes: &[u64],
-) -> Result<()> {
+) -> Result<bool> {
     let LoadTarget {
         catalog,
         registries,
@@ -874,7 +940,7 @@ fn publish_loaded_upsert(
         manager: _,
     } = *target;
     // The flush's order: the table's writer lock, then the key index manager.
-    let change = || -> Result<()> {
+    let change = || -> Result<bool> {
         let mut manager = manager
             .lock()
             .map_err(|e| anyhow::anyhow!("upsert manager poisoned during load: {e}"))?;
@@ -919,6 +985,7 @@ fn publish_loaded_upsert(
         }
         // The hot rows the loaded keys supersede are invalidated, then the
         // segment is published; a failed publication puts them back.
+        let replaced_unsaved_rows = !hot.is_empty();
         let applied = crate::upsert::manager::invalidate_hot_rows(hot)?;
         if let Err(error) = crate::bitmap_registry::publish_segment(
             catalog,
@@ -945,7 +1012,7 @@ fn publish_loaded_upsert(
             doc_id += u32::try_from(chunk.len())?;
         }
         drop(manager);
-        Ok(())
+        Ok(replaced_unsaved_rows)
     };
     // The new segment and the rows it replaced become visible in one snapshot.
     if let Some(provider) = provider {

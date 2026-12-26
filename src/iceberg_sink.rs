@@ -898,6 +898,44 @@ impl IcebergSink {
             })
     }
 
+    /// Record that the stream is consumed up to `position` when there are no
+    /// rows to commit with it: every row read was replaced by rows that are
+    /// already saved. The position is a table property, merged with the ones the
+    /// seal commits record.
+    ///
+    /// # Errors
+    /// The table is not the generation `table_uuid` names, or the commit fails.
+    pub async fn commit_position(
+        &self,
+        table: &str,
+        table_uuid: &str,
+        position: OffsetWatermark,
+    ) -> Result<()> {
+        let _maintenance = self.maintenance.lock().await;
+        let tbl = self.load_required_table(table).await?;
+        anyhow::ensure!(
+            tbl.metadata().uuid().to_string() == table_uuid,
+            "table '{table}' was dropped and created again"
+        );
+        let mut recorded = tbl
+            .metadata()
+            .properties()
+            .get(PROP_KAFKA_OFFSETS)
+            .map(|encoded| OffsetWatermark::decode(encoded))
+            .transpose()?;
+        merge_ancestry_watermark(&mut recorded, position)?;
+        let recorded = recorded.context("a stream position names no partition")?;
+        let tx = Transaction::new(&tbl);
+        tx.update_table_properties()
+            .set(PROP_KAFKA_OFFSETS.to_owned(), recorded.encode())
+            .apply(tx.clone())
+            .context("build update-properties action")?
+            .commit(self.catalog.as_ref())
+            .await
+            .with_context(|| format!("commit the stream position of '{table}'"))?;
+        Ok(())
+    }
+
     async fn load_committed_table(&self, table: &str) -> Result<Option<Table>> {
         if !self.catalog.namespace_exists(&self.namespace).await? {
             return Ok(None);
@@ -1316,6 +1354,9 @@ fn committed_ancestry(table: &Table) -> Result<(Vec<String>, Option<OffsetWaterm
             .context("owned snapshot is missing its Kafka watermark")?;
         merge_ancestry_watermark(&mut watermark, OffsetWatermark::decode(encoded)?)?;
         next = snapshot.parent_snapshot_id();
+    }
+    if let Some(encoded) = table.metadata().properties().get(PROP_KAFKA_OFFSETS) {
+        merge_ancestry_watermark(&mut watermark, OffsetWatermark::decode(encoded)?)?;
     }
     ids.reverse();
     Ok((ids, watermark))

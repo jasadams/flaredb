@@ -1277,6 +1277,7 @@ impl UpsertWriter {
                 providers,
                 memory_pool: Arc::clone(common::unbounded_pool()),
                 index_queue: rust_olap::indexer::IndexQueue::default(),
+                streams: Vec::new(),
             },
             |progress| {
                 if let LoadProgress::File(file) = progress {
