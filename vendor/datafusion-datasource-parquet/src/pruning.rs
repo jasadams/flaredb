@@ -6,12 +6,29 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Schema};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{BinaryExpr, IsNullExpr, NotExpr};
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprSimplifier};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
+
+/// Whether a column of this type has float values, itself or nested inside it.
+pub(crate) fn holds_float(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(fields) => fields.iter().any(|f| holds_float(f.data_type())),
+        DataType::Union(fields, _) => fields.iter().any(|(_, f)| holds_float(f.data_type())),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => holds_float(field.data_type()),
+        DataType::Dictionary(_, values) => holds_float(values),
+        other => other.is_floating(),
+    }
+}
 
 /// Build a null-safe inverse used to prove every row matches `predicate`.
 ///
@@ -25,6 +42,14 @@ pub(crate) fn build_inverted_predicate(
     // Some pruning rewrites preserve only whether rows can be TRUE, while
     // full-match inference must distinguish FALSE from UNKNOWN.
     if !predicate.can_be_inverted_for_full_match() {
+        return None;
+    }
+    // FlareDB patch: Parquet min/max statistics leave NaN out, so they cannot
+    // prove that every row of a float column matches (apache/datafusion#15812).
+    if collect_columns(predicate.orig_expr())
+        .iter()
+        .any(|column| holds_float(arrow_schema.field(column.index()).data_type()))
+    {
         return None;
     }
     let mut inverted_expr: Arc<dyn PhysicalExpr> =

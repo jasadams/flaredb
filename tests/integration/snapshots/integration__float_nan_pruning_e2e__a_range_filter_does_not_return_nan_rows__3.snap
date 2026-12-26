@@ -1,0 +1,6 @@
+---
+source: tests/integration/common/mod.rs
+description: SELECT id FROM t WHERE x BETWEEN 0 AND 3
+expression: text
+---
+DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[id], file_type=parquet, predicate=x@1 >= 0 AND x@1 <= 3 AND x@1 >= 0 AND x@1 <= 3, pruning_predicate=x_null_count@1 != row_count@2 AND x_max@0 >= 0 AND x_null_count@1 != row_count@2 AND x_min@3 <= 3 AND x_null_count@1 != row_count@2 AND x_max@0 >= 0 AND x_null_count@1 != row_count@2 AND x_min@3 <= 3, required_guarantees=[]

@@ -11,6 +11,7 @@ mod encryption;
 use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
 use self::encryption::EncryptionContext;
+use crate::pruning::holds_float;
 use crate::access_plan::PreparedAccessPlan;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
@@ -2012,6 +2013,9 @@ fn constant_value_from_stats(
     if let (Precision::Exact(min), Precision::Exact(max)) =
         (&column_stats.min_value, &column_stats.max_value)
         && min == max
+        // FlareDB patch: Parquet min/max statistics leave NaN out, so equal
+        // bounds do not make a float column constant (apache/datafusion#15812).
+        && !holds_float(data_type)
         && !min.is_null()
         && matches!(column_stats.null_count, Precision::Exact(0))
     {
