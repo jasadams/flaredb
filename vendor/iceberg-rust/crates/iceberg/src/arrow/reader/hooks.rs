@@ -39,7 +39,7 @@ pub struct ParquetReadContext {
     /// Whether encryption key metadata is present.
     pub encrypted: bool,
     /// Configured footer prefetch hint.
-    pub metadata_size_hint: Option<usize>,
+    pub metadata_size_hint: usize,
     /// Whether column indexes are loaded.
     pub preload_column_index: bool,
     /// Whether offset indexes are loaded.

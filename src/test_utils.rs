@@ -530,10 +530,16 @@ impl iceberg::Catalog for CommitFaultCatalog {
     ) -> iceberg::Result<iceberg::table::Table> {
         self.inner.register_table(table, metadata_location).await
     }
+    async fn unregister_table(
+        &self,
+        table: &iceberg::TableIdent,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.inner.unregister_table(table).await
+    }
     async fn update_table(
         &self,
         commit: iceberg::TableCommit,
-    ) -> iceberg::Result<iceberg::table::Table> {
+    ) -> iceberg::Result<iceberg::UpdateTableResult> {
         if let Some(kind) = self.fail_update.lock().expect("commit fault lock").take() {
             return Err(iceberg::Error::new(
                 kind,

@@ -145,7 +145,7 @@ async fn seal_commits_iceberg_snapshot_with_offset_watermark() {
     // ── Assert the rows are readable back through the Iceberg scan. ───────────
     let scan = table.scan().build().expect("scan");
     let batches: Vec<RecordBatch> = scan
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("to_arrow")
         .try_collect()

@@ -38,7 +38,7 @@ use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{
     REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
 };
-use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
+use iceberg_datafusion::IcebergCatalogProvider;
 
 use crate::iceberg_startree::scan_segment::IcebergScanProvider;
 use crate::index_catalog::SnapshotId;
@@ -270,7 +270,8 @@ fn parse_options_list(inner: &str) -> Result<HashMap<String, String>> {
 /// Order of precedence (later wins): `FileIO` props derived from `FlareDB`'s S3
 /// config (single source of config), then the user's explicit `OPTIONS (...)`.
 /// This lets a user override a derived `s3.*` for a foreign catalog while still
-/// defaulting to `FlareDB`'s own S3 creds.
+/// defaulting to `FlareDB`'s own S3 creds. Table configuration returned by the
+/// REST server is applied over these when a table is loaded.
 fn build_catalog_props(
     request: &AttachIcebergRequest,
     object_store_config: Option<&ObjectStorageConfig>,
@@ -376,7 +377,9 @@ pub async fn attach_iceberg_catalog_from_handle(
     name: &str,
     catalog: Arc<dyn iceberg::Catalog>,
 ) -> Result<()> {
-    let provider = IcebergCatalogProvider::try_new(Arc::clone(&catalog)).await?;
+    let provider = IcebergCatalogProvider::catalog_builder(Arc::clone(&catalog))
+        .build()
+        .await?;
     let pinned = Arc::new(PinnedIcebergCatalogProvider {
         inner: Arc::new(provider),
         catalog,
@@ -448,22 +451,26 @@ impl SchemaProvider for PinnedIcebergSchemaProvider {
         &self,
         name: &str,
     ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
-        let Some(provider) = self.inner.table(name).await? else {
-            return Ok(None);
-        };
         // Iceberg's metadata revision tables resolve to a different provider;
         // they are read-only views and are delegated unchanged.
-        if name.contains('$') || provider.downcast_ref::<IcebergTableProvider>().is_none() {
-            return Ok(Some(provider));
+        if name.contains('$') {
+            return self.inner.table(name).await;
         }
         let ident = TableIdent::new(self.namespace.clone(), name.to_owned());
         // One load per statement resolution: the provider serves exactly this
         // table view for every scan, including a table that is empty now.
-        let loaded = self
-            .catalog
-            .load_table(&ident)
-            .await
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let loaded = match self.catalog.load_table(&ident).await {
+            Ok(loaded) => loaded,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(DataFusionError::External(Box::new(error))),
+        };
         let pinned = match loaded.metadata().current_snapshot_id() {
             Some(snapshot) => IcebergScanProvider::new(loaded, SnapshotId(snapshot)),
             None => IcebergScanProvider::new_empty(loaded),
@@ -666,5 +673,78 @@ mod tests {
             props.get("uri").map(String::as_str),
             Some("http://rest:8181")
         );
+    }
+
+    /// Tables are looked up in the catalog when a statement names them, so a
+    /// statement sees what another client created or dropped after `ATTACH`.
+    #[tokio::test]
+    async fn an_attached_table_is_looked_up_when_it_is_named() {
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+        use iceberg::{Catalog, TableCreation};
+
+        let warehouse = tempfile::tempdir().expect("warehouse");
+        let location = warehouse.path().to_str().expect("path").to_owned();
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "lake",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), location)]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let namespace = NamespaceIdent::new("ns".to_owned());
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .expect("namespace");
+        let ctx = SessionContext::new();
+        attach_iceberg_catalog_from_handle(&ctx, "lake", Arc::clone(&catalog))
+            .await
+            .expect("attach");
+        let count = async |table: &str| {
+            let sql = format!("SELECT COUNT(*) FROM lake.ns.{table}");
+            match ctx.sql(&sql).await {
+                Ok(frame) => frame.collect().await.map(|_| ()),
+                Err(error) => Err(error),
+            }
+        };
+        let not_found = |result: datafusion::common::Result<()>, table: &str| {
+            let message = result.expect_err("no such table").to_string();
+            assert!(
+                message.contains(&format!("table 'lake.ns.{table}' not found")),
+                "{message}"
+            );
+        };
+
+        not_found(count("events").await, "events");
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .expect("schema");
+        catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("events".to_owned())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .expect("table");
+        count("events").await.expect("created after ATTACH");
+        count("\"events$snapshots\"").await.expect("metadata table");
+
+        let ident = TableIdent::new(namespace.clone(), "events".to_owned());
+        catalog.drop_table(&ident).await.expect("drop table");
+        not_found(count("events").await, "events");
+        catalog
+            .drop_namespace(&namespace)
+            .await
+            .expect("drop namespace");
+        not_found(count("events").await, "events");
     }
 }

@@ -23,10 +23,10 @@
 //!   and writes the artifact to `FlareDB`'s **separate** index store (never the
 //!   user's data bucket).
 //!
-//! **Scope guard (2a):** append-only only. Merge-on-read tables (position /
-//! equality deletes, deletion vectors) are detected and **refused** — never
-//! served — so we can never emit a silently-wrong aggregate over deleted rows.
-//! `MoR` is Phase 2b.
+//! **Delete files:** position deletes in Parquet and equality deletes on scalar
+//! columns are applied by the build. A star-tree over a table with deletion
+//! vectors or list/map equality deletes is not supported: it is **refused**, and
+//! queries on the table itself still apply the deletes.
 
 pub mod build;
 pub mod cache_hooks;

@@ -883,7 +883,7 @@ impl IcebergSink {
         if let Some(action) = update {
             let tx = Transaction::new(&tbl);
             action
-                .apply(tx.clone())
+                .apply(tx)
                 .context("build update-properties action")?
                 .commit(self.catalog.as_ref())
                 .await
@@ -1412,7 +1412,8 @@ async fn live_data_files(table: &Table) -> Result<Vec<LiveDataFile>> {
     // query that maps files to seals and then scans them reads each metadata
     // file once.
     let manifests = table
-        .load_manifest_list_cached(snapshot)
+        .manifest_list_reader(snapshot)
+        .load()
         .await
         .context("load the current snapshot's manifest list")?;
     // Delete manifests hold no data files.
@@ -1445,7 +1446,8 @@ async fn live_data_files_in_manifest(
     segment_of_snapshot: &HashMap<i64, Option<&str>>,
 ) -> Result<Vec<LiveDataFile>> {
     let manifest = table
-        .load_manifest_cached(manifest_file)
+        .manifest_reader()
+        .read(manifest_file)
         .await
         .with_context(|| format!("load manifest '{}'", manifest_file.manifest_path))?;
     let mut files = Vec::new();
@@ -1984,6 +1986,73 @@ mod tests {
         .expect("commit physical PK rows");
     }
 
+    /// The row delta refuses a position delete whose data file is not live, and
+    /// a data file the table already holds.
+    #[tokio::test]
+    async fn a_row_delta_checks_its_files_against_the_table() {
+        use iceberg::spec::{DataFileBuilder, DataFileFormat};
+
+        let (_directory, sink, schema) = recovery_sink().await;
+        create_upsert_events(&sink, &schema, &recovery_upsert_config()).await;
+        commit_recovery_rows(&sink, &schema, 0, 1, vec![1]).await;
+        let table = sink
+            .catalog
+            .load_table(&sink.table_ident("events"))
+            .await
+            .expect("table");
+        let live = table
+            .scan()
+            .build()
+            .expect("scan")
+            .plan_files()
+            .await
+            .expect("plan")
+            .next()
+            .await
+            .expect("a data file")
+            .expect("data file task")
+            .data_file_path()
+            .to_owned();
+        let file = |content, path: &str| {
+            let mut builder = DataFileBuilder::default();
+            builder
+                .content(content)
+                .file_path(path.to_owned())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(1)
+                .record_count(1)
+                .partition(Struct::empty())
+                .partition_spec_id(table.metadata().default_partition_spec_id());
+            builder
+        };
+        let refusal = async |action: iceberg::transaction::RowDeltaAction| {
+            let tx = Transaction::new(&table);
+            let tx = action.apply(tx).expect("apply");
+            format!(
+                "{}",
+                tx.commit(sink.catalog.as_ref()).await.expect_err("refused")
+            )
+        };
+
+        let delete = file(DataContentType::PositionDeletes, "file:///deletes.parquet")
+            .referenced_data_file(Some("file:///gone.parquet".to_owned()))
+            .build()
+            .expect("delete file");
+        let message = refusal(
+            Transaction::new(&table)
+                .row_delta()
+                .add_delete_files([delete]),
+        )
+        .await;
+        assert!(message.contains("is not live"), "{message}");
+
+        let again = file(DataContentType::Data, &live)
+            .build()
+            .expect("data file");
+        let message = refusal(Transaction::new(&table).row_delta().add_data_files([again])).await;
+        assert!(message.contains("already referenced"), "{message}");
+    }
+
     #[tokio::test]
     async fn creation_cannot_recreate_a_dropped_native_generation() {
         let (_directory, sink, schema) = recovery_sink().await;
@@ -2080,7 +2149,7 @@ mod tests {
             .fast_append()
             .add_data_files(files)
             .set_snapshot_properties(properties)
-            .apply(tx.clone())
+            .apply(tx)
             .expect("build the raw fast-append action");
         applied
             .commit(sink.catalog.as_ref())
@@ -2211,7 +2280,7 @@ mod tests {
         let applied = tx
             .expire_snapshots()
             .expire_snapshot_ids([expired])
-            .apply(tx.clone())
+            .apply(tx)
             .expect("build the expire action");
         applied
             .commit(sink.catalog.as_ref())

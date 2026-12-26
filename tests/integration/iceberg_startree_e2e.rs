@@ -192,13 +192,13 @@ async fn startree_serves_foreign_iceberg_aggregation() {
 ///
 /// BLOCKED LIVE on the same limitation as [`IcebergTestEnv::apply_delete_on_events`]:
 /// authoring a *committed* deletion vector is not possible through iceberg-rust's
-/// public API at this rev (`665c64e`). FLA-254 carries a prototype `RowDeltaAction`
+/// public API at the pinned rev. FLA-254 carries a prototype `RowDeltaAction`
 /// that commits v2 position-delete files, but it deliberately refuses v3 tables and
 /// there is no DV writer. The fail-closed classifier itself is proven by the
 /// `classify_delete` unit tests in `src/iceberg_startree/build.rs`. Un-`#[ignore]`
 /// and wire the DV fixture when upstream PR #2203/#2678 lands (Phase 2b design §7-A).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "BLOCKED: iceberg-rust 665c64e cannot commit a deletion vector (no DV writer; the \
+#[ignore = "BLOCKED: the pinned iceberg-rust cannot commit a deletion vector (no DV writer; the \
             carried FLA-254 RowDeltaAction commits v2 position deletes only). Covered by \
             classify_delete unit tests until the dep unblocks."]
 async fn startree_refuses_deletion_vector_table() {
@@ -432,7 +432,7 @@ impl IcebergTestEnv {
         let append = tx
             .fast_append()
             .add_data_files(data_files)
-            .apply(tx.clone())
+            .apply(tx)
             .expect("seed: append action");
         append.commit(&catalog).await.expect("seed: commit append");
     }

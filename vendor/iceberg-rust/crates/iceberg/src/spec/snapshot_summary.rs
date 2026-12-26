@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use itertools::Itertools;
 
 use super::{DataContentType, DataFile, PartitionSpecRef};
+use crate::error::invalid_data;
 use crate::spec::{ManifestContentType, ManifestFile, Operation, SchemaRef, Summary};
 use crate::{Error, ErrorKind, Result};
 
@@ -47,6 +48,7 @@ const TOTAL_RECORDS: &str = "total-records";
 const TOTAL_FILE_SIZE: &str = "total-files-size";
 const CHANGED_PARTITION_COUNT_PROP: &str = "changed-partition-count";
 const CHANGED_PARTITION_PREFIX: &str = "partitions.";
+const ICEBERG_VERSION_PROP: &str = "iceberg-version";
 
 /// `SnapshotSummaryCollector` collects and aggregates snapshot update metrics.
 /// It gathers metrics about added or removed data files and manifests, and tracks
@@ -80,9 +82,7 @@ impl SnapshotSummaryCollector {
         partition_spec: PartitionSpecRef,
     ) {
         self.metrics.add_file(data_file);
-        if !data_file.partition.fields().is_empty() {
-            self.update_partition_metrics(schema, partition_spec, data_file, true);
-        }
+        self.update_partition_metrics(schema, partition_spec, data_file, true);
     }
 
     /// Removes a data file from the summary collector
@@ -93,9 +93,7 @@ impl SnapshotSummaryCollector {
         partition_spec: PartitionSpecRef,
     ) {
         self.metrics.remove_file(data_file);
-        if !data_file.partition.fields().is_empty() {
-            self.update_partition_metrics(schema, partition_spec, data_file, false);
-        }
+        self.update_partition_metrics(schema, partition_spec, data_file, false);
     }
 
     /// Adds a manifest to the summary collector
@@ -153,6 +151,11 @@ impl SnapshotSummaryCollector {
 
         if changed_partitions_count <= self.max_changed_partitions_for_summaries {
             for (partition_path, update_metrics_partition) in &self.partition_metrics {
+                // An unpartitioned file has an empty partition path. It counts as a changed
+                // partition but gets no summary of its own, as in Java.
+                if partition_path.is_empty() {
+                    continue;
+                }
                 let property_key = format!("{CHANGED_PARTITION_PREFIX}{partition_path}");
                 let partition_summary = update_metrics_partition
                     .to_map()
@@ -329,6 +332,14 @@ where T: PartialOrd + Default + ToString {
     }
 }
 
+pub(crate) fn set_iceberg_version(properties: &mut HashMap<String, String>) {
+    let version = env!("CARGO_PKG_VERSION");
+    properties.insert(
+        ICEBERG_VERSION_PROP.to_string(),
+        format!("Apache Iceberg Rust {version}"),
+    );
+}
+
 pub(crate) fn update_snapshot_summaries(
     summary: Summary,
     previous_summary: Option<&Summary>,
@@ -339,10 +350,7 @@ pub(crate) fn update_snapshot_summaries(
         && summary.operation != Operation::Overwrite
         && summary.operation != Operation::Delete
     {
-        return Err(Error::new(
-            ErrorKind::DataInvalid,
-            "Operation is not supported.",
-        ));
+        return Err(invalid_data!("Operation is not supported."));
     }
 
     let mut summary = match previous_summary {
@@ -532,7 +540,10 @@ fn update_totals(
         return;
     };
 
-    let new_total = previous_total + added - removed;
+    // Like Java, a total that would go negative is omitted rather than written as a false basis.
+    let Some(new_total) = previous_total.saturating_add(added).checked_sub(removed) else {
+        return;
+    };
     summary
         .additional_properties
         .insert(total_property.to_string(), new_total.to_string());
@@ -830,10 +841,11 @@ mod tests {
             PartitionSpec::builder(schema.clone())
                 .add_unbound_fields(vec![
                     UnboundPartitionField::builder()
-                        .source_id(2)
+                        .source_ids(vec![2])
                         .name("year".to_string())
                         .transform(Transform::Identity)
-                        .build(),
+                        .build()
+                        .unwrap(),
                 ])
                 .unwrap()
                 .with_spec_id(1)
@@ -848,7 +860,7 @@ mod tests {
             content: DataContentType::Data,
             file_path: "s3://testbucket/path/to/file1.parquet".to_string(),
             file_format: DataFileFormat::Parquet,
-            partition: Struct::from_iter(vec![]),
+            partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
             record_count: 10,
             file_size_in_bytes: 100,
             column_sizes: HashMap::from([(1, 46), (2, 48), (3, 48)]),
@@ -918,6 +930,8 @@ mod tests {
         assert_eq!(props.get(ADDED_FILE_SIZE).unwrap(), "300");
         assert_eq!(props.get(REMOVED_FILE_SIZE).unwrap(), "100");
 
+        assert_eq!(props.get(CHANGED_PARTITION_COUNT_PROP).unwrap(), "2");
+
         let partition_key = format!("{}{}", CHANGED_PARTITION_PREFIX, "year=2025");
 
         assert!(props.contains_key(&partition_key));
@@ -926,6 +940,73 @@ mod tests {
         assert!(partition_summary.contains(&format!("{ADDED_FILE_SIZE}=200")));
         assert!(partition_summary.contains(&format!("{ADDED_DATA_FILES}=1")));
         assert!(partition_summary.contains(&format!("{ADDED_RECORDS}=20")));
+    }
+
+    #[test]
+    fn test_snapshot_summary_collector_counts_unpartitioned_files() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = Arc::new(PartitionSpec::unpartition_spec());
+
+        let file = |path: &str, record_count: u64| DataFile {
+            content: DataContentType::Data,
+            file_path: path.to_string(),
+            file_format: DataFileFormat::Parquet,
+            partition: Struct::empty(),
+            record_count,
+            file_size_in_bytes: 100,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids: None,
+            sort_order_id: None,
+            partition_spec_id: 0,
+            first_row_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        };
+
+        // Java's `SnapshotSummary.Builder` files an unpartitioned file under the empty
+        // partition path, so a snapshot of an unpartitioned table changes one partition.
+        // The empty path gets no `partitions.` entry, even within the summary limit.
+        let mut collector = SnapshotSummaryCollector::default();
+        collector.set_partition_summary_limit(10);
+        collector.add_file(
+            &file("file1.parquet", 10),
+            schema.clone(),
+            partition_spec.clone(),
+        );
+        collector.add_file(
+            &file("file2.parquet", 20),
+            schema.clone(),
+            partition_spec.clone(),
+        );
+        let props = collector.build();
+        assert_eq!(props.get(ADDED_DATA_FILES).unwrap(), "2");
+        assert_eq!(props.get(CHANGED_PARTITION_COUNT_PROP).unwrap(), "1");
+        assert!(
+            props
+                .keys()
+                .all(|key| !key.starts_with(CHANGED_PARTITION_PREFIX))
+        );
+
+        let mut collector = SnapshotSummaryCollector::default();
+        collector.remove_file(&file("file1.parquet", 10), schema, partition_spec);
+        let props = collector.build();
+        assert_eq!(props.get(DELETED_DATA_FILES).unwrap(), "1");
+        assert_eq!(props.get(CHANGED_PARTITION_COUNT_PROP).unwrap(), "1");
     }
 
     #[test]
@@ -980,10 +1061,11 @@ mod tests {
             PartitionSpec::builder(schema.clone())
                 .add_unbound_fields(vec![
                     UnboundPartitionField::builder()
-                        .source_id(2)
+                        .source_ids(vec![2])
                         .name("year".to_string())
                         .transform(Transform::Identity)
-                        .build(),
+                        .build()
+                        .unwrap(),
                 ])
                 .unwrap()
                 .with_spec_id(1)
@@ -999,7 +1081,7 @@ mod tests {
                 content: DataContentType::Data,
                 file_path: "test.parquet".into(),
                 file_format: DataFileFormat::Parquet,
-                partition: Struct::from_iter(vec![]),
+                partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
                 record_count: 10,
                 file_size_in_bytes: 100,
                 column_sizes: HashMap::new(),
@@ -1027,7 +1109,7 @@ mod tests {
                 content: DataContentType::Data,
                 file_path: "test.parquet".into(),
                 file_format: DataFileFormat::Parquet,
-                partition: Struct::from_iter(vec![]),
+                partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
                 record_count: 20,
                 file_size_in_bytes: 200,
                 column_sizes: HashMap::new(),
@@ -1082,7 +1164,7 @@ mod tests {
                 content: DataContentType::Data,
                 file_path: "test.parquet".into(),
                 file_format: DataFileFormat::Parquet,
-                partition: Struct::from_iter(vec![]),
+                partition: Struct::from_iter(vec![Some(Literal::string("2024"))]),
                 record_count: 1,
                 file_size_in_bytes: 10,
                 column_sizes: HashMap::new(),
@@ -1273,5 +1355,24 @@ mod tests {
         assert_eq!(props.get(TOTAL_FILE_SIZE).unwrap(), "800");
         assert_eq!(props.get(TOTAL_POSITION_DELETES).unwrap(), "2");
         assert_eq!(props.get(TOTAL_EQUALITY_DELETES).unwrap(), "1");
+    }
+
+    #[test]
+    fn test_update_totals_omits_total_when_removed_exceeds_previous_total() {
+        let previous_summary = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([(TOTAL_DATA_FILES.to_string(), "2".to_string())]),
+        };
+        let summary = Summary {
+            operation: Operation::Delete,
+            additional_properties: HashMap::from([(
+                DELETED_DATA_FILES.to_string(),
+                "3".to_string(),
+            )]),
+        };
+
+        let updated = update_snapshot_summaries(summary, Some(&previous_summary), false).unwrap();
+
+        assert!(!updated.additional_properties.contains_key(TOTAL_DATA_FILES));
     }
 }

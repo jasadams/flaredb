@@ -1388,10 +1388,6 @@ impl OptimizerRule for StarTreeOptimizer {
         "star_tree_optimizer"
     }
 
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::BottomUp)
     }

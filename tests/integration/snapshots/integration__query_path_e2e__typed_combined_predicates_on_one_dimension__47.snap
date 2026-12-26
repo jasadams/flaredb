@@ -3,7 +3,5 @@ source: tests/integration/common/mod.rs
 description: "SELECT SUM(amount) FROM t WHERE region IN (10, 9) AND region > 10 AND region < 9"
 expression: text
 ---
-AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
-  CoalescePartitionsExec
-    StarTreeStatsExec
-      StarTreeStateExec: table=t, segments=2, indexed=2
+AggregateExec: mode=Single, gby=[], aggr=[sum(t.amount)]
+  EmptyExec

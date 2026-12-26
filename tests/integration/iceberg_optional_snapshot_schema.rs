@@ -94,9 +94,11 @@ async fn explicit_unknown_schema_id_remains_a_fallible_error() {
     for cached in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let (table, _) = fixture(directory.path(), Some(999), cached).await;
-        let error = match table.scan().build() {
-            Ok(_) => panic!("unknown explicit schema ID must fail"),
-            Err(error) => error,
+        // A scan of a named snapshot reads with the schema that snapshot names, as
+        // every FlareDB scan does; a scan of the current state uses the table's.
+        let snapshot_id = table.metadata().current_snapshot_id().unwrap();
+        let Err(error) = table.scan().snapshot_id(snapshot_id).build() else {
+            panic!("unknown explicit schema ID must fail");
         };
         assert!(error.to_string().contains("Schema with id 999 not found"));
     }

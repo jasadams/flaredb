@@ -3,7 +3,5 @@ source: tests/integration/common/mod.rs
 description: "SELECT SUM(amount) FROM t WHERE label = 'b' AND label < 'b'"
 expression: text
 ---
-AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
-  CoalescePartitionsExec
-    StarTreeStatsExec
-      StarTreeStateExec: table=t, segments=2, indexed=2
+AggregateExec: mode=Single, gby=[], aggr=[sum(t.amount)]
+  EmptyExec

@@ -2197,16 +2197,15 @@ async fn assert_bloom_scan_contract(
         "the sentinel must match one row in every segment"
     );
 
-    // (a) The opener reached its bloom branch: with on-read bloom disabled it
-    //     takes the `else` arm and marks every remaining row group as matched
-    //     WITHOUT evaluating a bloom filter (matched > 0, pruned == 0).
+    // (a) With on-read bloom disabled the opener evaluates no bloom filter.
+    //     DataFusion records this metric only when it evaluates one, so both
+    //     counts stay zero.
     let (matched, pruned) =
         find_pruning_metric(plan_for_metrics.as_ref(), "row_groups_pruned_bloom_filter")
             .expect("DataSourceExec must expose a row_groups_pruned_bloom_filter metric");
-    assert!(
-        matched > 0,
-        "FLA-132: expected row groups to reach the opener's bloom branch (matched > 0), got \
-         matched={matched}"
+    assert_eq!(
+        matched, 0,
+        "FLA-132: no row group goes through bloom evaluation when it is disabled"
     );
     assert_eq!(
         pruned, 0,

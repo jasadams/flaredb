@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -1058,12 +1059,25 @@ impl SegmentBuffer {
 /// One table-schema column of a snapshot: its array in each batch.
 type ColumnArrays = Arc<Vec<ArrayRef>>;
 
-/// The columns built so far for one generation. Every column is split into
-/// the same batches, so any set of them can be put together.
+/// The columns built so far for one view of one generation. Every column is
+/// split into the same batches, so any set of them can be put together.
+///
+/// The generation does not identify the view: a writer changes the rows or the
+/// validity bitmap before it moves the generation on.
 struct ColumnMemo {
+    rows: usize,
+    /// Weak, so that holding it never makes a writer copy the bitmap, while
+    /// its address cannot be reused by a later one.
+    validity: Option<Weak<RoaringBitmap>>,
     batch_rows: Vec<usize>,
     /// By table-schema position.
     columns: Vec<Option<ColumnArrays>>,
+}
+
+impl ColumnMemo {
+    fn is_of(&self, rows: usize, validity: Option<&Arc<RoaringBitmap>>) -> bool {
+        self.rows == rows && self.validity.as_ref().map(Weak::as_ptr) == validity.map(Arc::as_ptr)
+    }
 }
 
 /// The columns one read of the buffer assembles.
@@ -1554,10 +1568,9 @@ impl MutableSegment {
     /// Projected snapshot: only cast the requested columns from dict→Utf8.
     /// When `projection` is `None`, casts all columns (same as `snapshot()`).
     ///
-    /// Snapshot results are memoized by generation counter: as long as no
-    /// mutation (append, invalidate, mark-valid, freeze) has occurred since
-    /// the last build, repeat callers get an `Arc`-clone of the cached
-    /// full-schema batches and pay only for the zero-copy column projection.
+    /// Built columns are memoized for one generation and one view (row bound and
+    /// validity bitmap): repeat callers of that view get an `Arc`-clone of the
+    /// cached columns and pay only for the zero-copy column projection.
     /// `DataFusion` calls `TableProvider::scan()` 8–10× per query during
     /// planning; this eliminates ~40 ms of redundant work per query.
     pub(crate) fn snapshot_projected(
@@ -1615,6 +1628,7 @@ impl MutableSegment {
             if let Some(ref cached) = *cache
                 && cached.generation == gen_before
                 && let Some(ref memo) = cached.columns
+                && memo.is_of(rows, validity)
             {
                 for &column in &requested {
                     columns[column].clone_from(&memo.columns[column]);
@@ -1654,7 +1668,16 @@ impl MutableSegment {
                 // mutation during build makes this entry immediately stale, and
                 // the next caller will correctly miss and rebuild.
                 self.with_cache_entry(gen_before, |entry| {
+                    if entry
+                        .columns
+                        .as_ref()
+                        .is_some_and(|memo| !memo.is_of(rows, validity))
+                    {
+                        entry.columns = None;
+                    }
                     let memo = entry.columns.get_or_insert_with(|| ColumnMemo {
+                        rows,
+                        validity: validity.map(Arc::downgrade),
                         batch_rows: built_rows.clone(),
                         columns: vec![None; width],
                     });
@@ -1777,8 +1800,8 @@ impl MutableSegment {
     /// Run `store` against the cache entry for `gen_before`, creating or
     /// replacing the entry as needed.
     ///
-    /// - Same generation: merge into the existing entry (the variants
-    ///   coexist under one generation key).
+    /// - Same generation: hand `store` the existing entry, which is for one
+    ///   view of that generation; `store` replaces columns of another view.
     /// - Existing entry older than `gen_before`: replace it wholesale.
     /// - Existing entry newer than `gen_before`: leave it — our build raced
     ///   a mutation and is already stale; storing it would discard fresher
@@ -2167,6 +2190,62 @@ mod tests {
         seg.append(make_batch(&schema, &[8, 9]), 60)
             .expect("append should succeed");
         assert_eq!(seg.num_rows(), 2);
+    }
+
+    /// A writer changes the rows before it moves the generation on. These put a
+    /// reader in that window by moving the generation back after a write.
+    fn reopen_write_window(seg: &MutableSegment) {
+        seg.snapshot_generation.fetch_sub(1, Ordering::Release);
+    }
+
+    fn ids(batches: &[RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_during_an_append_does_not_reuse_another_views_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, false),
+            Field::new("other", DataType::Int64, false),
+        ]));
+        let row = |value: i64| {
+            let column = || Arc::new(Int64Array::from(vec![value])) as ArrayRef;
+            RecordBatch::try_new(Arc::clone(&schema), vec![column(), column()]).expect("row")
+        };
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(row(1), 0).expect("append");
+        seg.snapshot_projected(Some(&[0])).expect("first view");
+        seg.append(row(2), 1).expect("append");
+        reopen_write_window(&seg);
+
+        let all = seg.snapshot().expect("columns of one view line up");
+
+        assert_eq!(ids(&all), [1, 2]);
+    }
+
+    #[test]
+    fn snapshot_during_an_invalidation_does_not_reuse_another_views_columns() {
+        let schema = test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        seg.append(make_batch(&schema, &[1, 2]), 0).expect("append");
+        seg.snapshot().expect("first view");
+        seg.invalidate_row(0).expect("invalidate");
+        reopen_write_window(&seg);
+
+        let live = seg.snapshot().expect("second view");
+
+        assert_eq!(ids(&live), [2]);
     }
 
     #[test]

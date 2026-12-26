@@ -701,6 +701,10 @@ impl FileSource for CachedParquetSource {
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.inner.filter()
     }
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        // A scan with a filter is read by the inner source, never from the cache.
+        self.inner.exact_filter()
+    }
     fn projection(&self) -> Option<&ProjectionExprs> {
         self.inner.projection()
     }

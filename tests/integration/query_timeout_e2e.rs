@@ -688,8 +688,9 @@ async fn a_flight_runtime_error_mentioning_the_timeout_keeps_its_status() {
     assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
     assert_eq!(
         status.message(),
-        "flight encoding error: External error: Arrow error: Cast error: \
-         Cannot cast string 'query timed out 1' to value of Int32 type"
+        "flight encoding error: External error: Failed to cast field 'concat' from Utf8View \
+         to Int32\ncaused by\nArrow error: Cast error: Cannot cast string 'query timed out 1' \
+         to value of Int32 type"
     );
     assert_ne!(
         status.code(),

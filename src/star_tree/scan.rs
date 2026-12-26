@@ -80,7 +80,7 @@ impl SegmentScan {
         let scan = provider
             .scan(
                 session,
-                pending.projection.as_ref(),
+                pending.projection.as_deref(),
                 &pending.filters,
                 pending.limit,
             )
@@ -757,7 +757,7 @@ impl datafusion::catalog::TableProvider for PendingScan {
     async fn scan(
         &self,
         _state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -767,7 +767,7 @@ impl datafusion::catalog::TableProvider for PendingScan {
         };
         Ok(Arc::new(PendingScanExec::new(
             schema,
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
             filters.to_vec(),
             limit,
         )))

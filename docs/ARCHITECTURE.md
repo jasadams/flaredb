@@ -32,10 +32,13 @@ DataFusion operators run locally in a worker, coordination owns planning and sch
   are not recorded per segment and are left out.
 - `vendor/iceberg-rust/`: a patched copy of `iceberg-rust`, wired in through `[patch]` in
   `Cargo.toml` (`vendor/iceberg-rust/PATCHES.md`).
-- `vendor/datafusion-physical-plan/`: DataFusion 55.1.0's operators, patched so joins yield and the
-  `MIN`/`MAX` scan filter prunes only what no aggregate needs
-  (`vendor/datafusion-physical-plan/PATCHES.md`), so `datafusion` is pinned to 55.1.0.
-- Dependencies that matter: `datafusion` 55.1, `parquet`/`arrow`, `rdkafka`, `roaring`,
+- `vendor/datafusion-physical-plan/`: DataFusion 56.0.0's operators, patched so joins yield
+  (`vendor/datafusion-physical-plan/PATCHES.md`).
+- `vendor/datafusion-datasource-parquet/`: DataFusion 56.0.0's Parquet scan, patched so that float
+  minimum and maximum statistics, which leave `NaN` out, are never taken to describe every row
+  (`vendor/datafusion-datasource-parquet/PATCHES.md`). Both patches are why `datafusion` is pinned
+  to 56.0.0.
+- Dependencies that matter: `datafusion` 56.0, `parquet`/`arrow`, `rdkafka`, `roaring`,
   `object_store`, `iceberg` and `iceberg-catalog-rest`. The approved FFI dependencies are
   `rdkafka` and, on Linux only, `tikv-jemallocator`: the server binary (`main.rs`) allocates
   through jemalloc with its default options, C code included. macOS uses the system allocator.
@@ -198,14 +201,8 @@ file and index kind"; today it is rebuilt per plan from the catalog and is the s
 Iceberg-bound target in [`plans/2026-06-20-pinot-on-iceberg-target-architecture.md`](plans/2026-06-20-pinot-on-iceberg-target-architecture.md).
 The states are what a DataFusion accumulator holds, so NULLs, overflow and result types behave
 as in a scan. Float `MIN` and `MAX` states come from the row accumulator, which orders `NaN` and
-the two zeros totally, so ungrouped answers match a scan whatever the order of the rows. One
-difference is DataFusion's own: in 55.1, grouped float `MIN`/`MAX` depends on row order when a
-group holds NaN or both zeros
-([apache/datafusion#24432](https://github.com/apache/datafusion/issues/24432)), so for such a
-column grouped answers from an indexed, partly indexed and unindexed table can differ until the
-upgrade to DataFusion 56, which fixes it
-([apache/datafusion#24433](https://github.com/apache/datafusion/pull/24433)). Float sums depend
-on the order of addition, as between any two scans.
+the two zeros totally, and so does grouped `MIN`/`MAX`, so answers match a scan whatever the
+order of the rows. Float sums depend on the order of addition, as between any two scans.
 
 Star-tree HLL metrics are `HyperLogLog` sketches (`src/hll.rs`). A sketch has one serialized
 form, used by the index and by `DISTINCTCOUNTHLL`'s partial state: the non-zero registers
@@ -426,9 +423,11 @@ set. Iceberg-based compaction, retention and snapshot expiry are Phase 5.
 
 Foreign tables: `ATTACH ICEBERG CATALOG` (`src/iceberg_attach.rs`, [`ICEBERG.md`](ICEBERG.md))
 registers an Iceberg REST catalog read-only. `CREATE STARTREE INDEX ON catalog.ns.table`
-(`src/iceberg_startree/ddl.rs`) builds a star-tree for an append-only foreign table and stores
-it in a separate index store, bound to the Iceberg snapshot id; the optimizer rewrites only
-when a `Ready` artifact exists for the current snapshot. Merge-on-read tables are refused.
+(`src/iceberg_startree/ddl.rs`) builds a star-tree for a foreign table and stores it in a
+separate index store, bound to the Iceberg snapshot id; the optimizer rewrites only when a
+`Ready` artifact exists for the current snapshot. The build applies position deletes in Parquet
+and equality deletes on scalar columns; a table with deletion vectors or list/map equality
+deletes is refused.
 `CREATE STARTREE INDEX` on `flaredb-owned.*` is refused: `FlareDB`'s own tables take
 `.index <table> set`.
 

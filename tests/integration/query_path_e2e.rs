@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::common;
 use datafusion::arrow::datatypes::{DataType as ArrowType, Field as ArrowField};
+use datafusion::physical_plan::displayable;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -4773,5 +4774,24 @@ mod own_table_filtered_count {
     async fn counts_match_with_rows_in_memory() {
         let f = fixture(Some(&["visitor", "flag"]), Some("visitor"), Some("n"), true).await;
         assert_counts_match_the_scan(&f).await;
+    }
+}
+
+/// The scan says that an equality filter makes its column constant, so ordering
+/// by that column needs no sort and a limit reaches the scan (FLA-274).
+#[tokio::test]
+async fn ordering_by_a_filtered_column_needs_no_sort() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", "g,id\n0,1\n1,2\n1,3\n2,4\n")
+        .build()
+        .await;
+    for sql in [
+        "SELECT g, id FROM t WHERE g = 1 ORDER BY g",
+        "SELECT id FROM t WHERE g = 1 ORDER BY g LIMIT 1",
+    ] {
+        let plan = displayable(h.plan_unrecorded(sql).await.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(!plan.contains("SortExec"), "{sql}\n{plan}");
     }
 }

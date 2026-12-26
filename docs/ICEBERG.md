@@ -24,7 +24,9 @@ ATTACH ICEBERG CATALOG lake
 - `warehouse` — optional — the warehouse location the catalog manages.
 - Any other `key='value'` pair is passed through to the catalog as a property
   (e.g. `s3.endpoint`, `s3.region`, `token`, `prefix`). Passthrough options
-  **override** the FlareDB-derived S3 defaults for that catalog.
+  **override** the FlareDB-derived S3 defaults for that catalog. Table
+  configuration that the REST server returns for a table overrides both, as the
+  Iceberg specification requires.
 
 Values must be single-quoted; embed a literal quote by doubling it (`'a''b'`).
 Connection and authentication failures are surfaced immediately — there is no
@@ -39,6 +41,10 @@ Once attached, tables resolve by their three-part name
 SELECT COUNT(*) FROM lake.demo.events;
 SELECT name FROM lake.demo.events WHERE id = 2;
 ```
+
+A table's metadata tables are queried by name, such as
+`lake.demo."events$snapshots"`. `SHOW TABLES` and `information_schema` do not
+list them.
 
 Native segment tables (`public.<table>`) and Iceberg tables coexist in the same
 session, so a single query session can reference both.
@@ -61,7 +67,10 @@ FileIO needs credentials to read them. FlareDB derives those FileIO properties
 `s3.path-style-access` is forced on because MinIO (and most S3-compatible
 stores) do not serve virtual-host-style (`bucket.endpoint`) URLs. Override any of
 these per-catalog via `OPTIONS (...)` if a foreign catalog lives on different
-storage than FlareDB's own.
+storage than FlareDB's own. A setting the REST server returns for a table (an
+endpoint or vended credentials, for example) wins over `OPTIONS` and over these
+flags, for attached catalogs and for FlareDB's own Iceberg sink. To change such a
+setting, change the server's configuration.
 
 ## Running the hermetic integration test
 
@@ -105,33 +114,25 @@ a few days (`AbortIncompleteMultipartUpload`).
 
 ## Dependency note
 
-The query stack uses DataFusion **55.1**, Arrow/Parquet **59.3**, and
-`object_store` **0.13.2**, as resolved in `Cargo.lock`. Rust **1.95 or newer** is
-required by the Iceberg revision.
+The query stack uses DataFusion **56.0**, Arrow/Parquet **60.3**, and
+`object_store` **0.14**, as resolved in `Cargo.lock`. Rust **1.95 or newer** is
+required.
 
-All four Iceberg dependencies use the upstream revision
-`665c64e48e8d33797ecb1a421f327edd9b024879`, the merge of
-[iceberg-rust's DataFusion 55 / Arrow 59.2 upgrade](https://github.com/apache/iceberg-rust/pull/2958).
-The core Iceberg and DataFusion integration crates are patched to the vendored
-copy in `vendor/iceberg-rust`. That revision retains `iceberg-datafusion` before its move to
-`apache/datafusion-iceberg`. The published `iceberg-datafusion` 0.10.1 still
-requires DataFusion 53.1, so it cannot supply a provider to our DataFusion 55
-session. Keep the Iceberg crates on one revision and the DataFusion/Arrow
-versions unified; matching crate names across different major versions does
-not make their Rust types compatible.
-
-The original June 2026 pin, `b4c73df`, matched DataFusion 53 / Arrow 58. Its
-version constraint was the reason an independent DataFusion upgrade was blocked.
-See `vendor/iceberg-rust/PATCHES.md` for the local storage-reader and delete-cache
-extensions. Replace the vendored integration when a compatible maintained
-integration with these hooks is adopted.
+The Iceberg core and REST catalog crates use the upstream revision
+`0c6e6b64a8963ca21d4646352a242771aa2dfa52`, with the core crate patched to the
+vendored copy in `vendor/iceberg-rust`. See `vendor/iceberg-rust/PATCHES.md` for
+the local changes. The DataFusion integration crate, `iceberg-datafusion`, comes
+unpatched from [apache/datafusion-iceberg](https://github.com/apache/datafusion-iceberg),
+pinned by revision in `Cargo.toml`. Keep the Iceberg crates on one revision and
+the DataFusion/Arrow versions unified; matching crate names across different major
+versions do not make their Rust types compatible.
 The upgrade adds no new `-sys` crates to the existing dependency graph; TLS
 remains configured for rustls.
 
 The custom planner uses DataFusion's session and physical planning context
 interfaces. Storage readers implement Parquet's `AsyncFileReader` directly,
 and the decoded-column scan adapter uses DataFusion's morsel API, forwarding
-filter, projection, expression traversal, and sort negotiation to the underlying
+filter, exact filter, projection, expression traversal, and sort negotiation to the underlying
 Parquet source. Sort negotiation uses the underlying source directly to keep
 reordered rows out of the cache of columns in physical row order. These remain
 worker-local storage and execution integrations; they do not introduce remote

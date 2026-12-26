@@ -87,11 +87,14 @@ impl TableProvider for InvalidateAfterScan {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        self.projections.lock().unwrap().push(projection.cloned());
+        self.projections
+            .lock()
+            .unwrap()
+            .push(projection.map(<[usize]>::to_vec));
         // Production captures a frozen publication snapshot before scanning.
         let admitted = FlareTable::new(
             Arc::clone(&self.schema),

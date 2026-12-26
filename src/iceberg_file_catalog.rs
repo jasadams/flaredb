@@ -58,7 +58,7 @@ use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, Error, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, Result, Runtime,
-    TableCommit, TableCreation, TableIdent,
+    TableCommit, TableCreation, TableIdent, UpdateTableResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -653,11 +653,18 @@ impl Catalog for FileCatalog {
         Err(unsupported("register_table"))
     }
 
-    async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+    async fn unregister_table(&self, _table: &TableIdent) -> Result<Table> {
+        Err(unsupported("unregister_table"))
+    }
+
+    async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
         let _guard = self.write_lock.lock().await;
         let staged = self.stage_commit(commit).await?;
         self.swap_pointer(&staged).await?;
-        Ok(staged)
+        Ok(UpdateTableResult::builder()
+            .metadata_location(staged.metadata_location_result()?)
+            .metadata(staged.metadata_ref())
+            .build())
     }
 }
 
@@ -806,9 +813,16 @@ mod tests {
             self.inner.register_table(table, metadata_location).await
         }
 
-        async fn update_table(&self, commit: TableCommit) -> Result<Table> {
+        async fn unregister_table(&self, table: &TableIdent) -> Result<Table> {
+            self.inner.unregister_table(table).await
+        }
+
+        async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult> {
             *self.captured.lock().expect("captured commit") = Some(commit);
-            Ok(self.base.clone())
+            Ok(UpdateTableResult::builder()
+                .metadata_location(self.base.metadata_location_result()?)
+                .metadata(self.base.metadata_ref())
+                .build())
         }
     }
 
@@ -951,7 +965,7 @@ mod tests {
         let table = tx
             .fast_append()
             .set_snapshot_properties(HashMap::from([("seg".to_owned(), "1".to_owned())]))
-            .apply(tx.clone())
+            .apply(tx)
             .unwrap()
             .commit(&catalog)
             .await
@@ -965,7 +979,7 @@ mod tests {
             .update_table_properties()
             .set("other".to_owned(), "o".to_owned())
             .remove("k".to_owned())
-            .apply(tx.clone())
+            .apply(tx)
             .unwrap()
             .commit(&catalog)
             .await
@@ -990,7 +1004,7 @@ mod tests {
         let tx = Transaction::new(table);
         tx.fast_append()
             .set_snapshot_properties(HashMap::from([("seg".to_owned(), "1".to_owned())]))
-            .apply(tx.clone())
+            .apply(tx)
             .unwrap()
             .commit(catalog)
             .await

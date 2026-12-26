@@ -15,6 +15,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::physical_plan::{ParquetFileMetrics, ParquetFileReaderFactory};
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::{ObjectStoreRegistry as _, ObjectStoreUrl};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::future::BoxFuture;
@@ -35,6 +36,20 @@ use crate::cached_parquet_source::{DecodePool, PartitionDecode};
 use crate::column_cache::DecodedColumnCache;
 use crate::parquet_object_reader::ObjectStoreParquetReader;
 use crate::query_exec::ScanExecutionContext;
+
+/// A function that builds the storage hooks from one task's resources.
+pub type BuildParquetReadHooks =
+    Box<dyn Fn(&TaskContext) -> Arc<dyn ParquetReadHooks> + Send + Sync>;
+
+/// Builds the storage hooks for one task, from that task's resources. Installed
+/// as a `SessionConfig` extension and read by the Iceberg scan.
+pub struct IcebergParquetReadHooksFactory(pub BuildParquetReadHooks);
+
+impl fmt::Debug for IcebergParquetReadHooksFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IcebergParquetReadHooksFactory")
+    }
+}
 
 #[derive(Debug)]
 pub struct WorkerIcebergReadHooks {
@@ -62,20 +77,16 @@ impl WorkerIcebergReadHooks {
 
     /// Bind caches to each invoking query's current configuration and runtime.
     #[must_use]
-    pub fn extension(
-        decoded: Arc<DecodedColumnCache>,
-    ) -> Arc<iceberg_datafusion::IcebergParquetReadHooksFactory> {
-        Arc::new(iceberg_datafusion::IcebergParquetReadHooksFactory(
-            Arc::new(move |context| {
-                Arc::new(Self::new(
-                    ScanExecutionContext {
-                        config: context.session_config().clone(),
-                        runtime: context.runtime_env(),
-                    },
-                    Arc::clone(&decoded),
-                ))
-            }),
-        ))
+    pub fn extension(decoded: Arc<DecodedColumnCache>) -> Arc<IcebergParquetReadHooksFactory> {
+        Arc::new(IcebergParquetReadHooksFactory(Box::new(move |context| {
+            Arc::new(Self::new(
+                ScanExecutionContext {
+                    config: context.session_config().clone(),
+                    runtime: context.runtime_env(),
+                },
+                Arc::clone(&decoded),
+            ))
+        })))
     }
 
     fn raw_stream(
@@ -373,6 +384,7 @@ impl ObjectStore for IcebergFileStore {
             meta: self.meta.clone(),
             range,
             attributes: object_store::Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
     fn delete_stream(

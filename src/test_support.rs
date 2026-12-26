@@ -121,10 +121,16 @@ impl iceberg::Catalog for FaultCatalog {
     ) -> iceberg::Result<iceberg::table::Table> {
         self.inner.register_table(table, metadata_location).await
     }
+    async fn unregister_table(
+        &self,
+        table: &iceberg::TableIdent,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.inner.unregister_table(table).await
+    }
     async fn update_table(
         &self,
         commit: iceberg::TableCommit,
-    ) -> iceberg::Result<iceberg::table::Table> {
+    ) -> iceberg::Result<iceberg::UpdateTableResult> {
         if self.pause_update.swap(false, Ordering::SeqCst) {
             self.entered_update.notify_one();
             self.resume_update.notified().await;

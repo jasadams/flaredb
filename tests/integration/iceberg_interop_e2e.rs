@@ -688,19 +688,14 @@ fn expected_nested_rows() -> Vec<Vec<String>> {
     ]
 }
 
-/// The Arrow schema PyIceberg reports for the `.load` table, given the Arrow
-/// type it sees for the binary column. Iceberg field ids differ per catalog, so
+/// The Arrow schema `PyIceberg` reports for the `.load` table and for the one it
+/// wrote itself. Iceberg field ids differ per catalog, so
 /// the Arrow types are the stable comparison.
-///
-/// `binary` is not stable across writers: FlareDB stores it as Iceberg binary
-/// and its data file carries Arrow `large_binary`, so PyIceberg reports
-/// `large_binary` for FlareDB's file, while PyIceberg's own writer makes a
-/// `binary` column. The values (canonical hex) are identical either way.
-fn expected_nested_arrow_schema(binary: &'static str) -> Vec<(&'static str, &'static str)> {
+fn expected_nested_arrow_schema() -> Vec<(&'static str, &'static str)> {
     vec![
         ("id", "int64"),
         ("dec", "decimal128(10, 2)"),
-        ("bin", binary),
+        ("bin", "binary"),
         ("tm", "time64[us]"),
         ("st", "struct<a: int64, b: string>"),
         ("ints", "list<element: int64>"),
@@ -1114,7 +1109,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
         "the stored schema of the `.load` table must keep the same values"
     );
     let read = pyiceberg_read(&python, &stack, &load_ident).await;
-    assert_pyiceberg_arrow_schema(&read, &expected_nested_arrow_schema("large_binary"));
+    assert_pyiceberg_arrow_schema(&read, &expected_nested_arrow_schema());
     assert_eq!(
         read.rows,
         expected_nested_rows(),
@@ -1142,7 +1137,7 @@ async fn flaredb_and_pyiceberg_read_the_same_append_only_tables() {
         "PyIceberg must create the requested nested table"
     );
     let read = pyiceberg_read(&python, &stack, &pyiceberg_nested_ident).await;
-    assert_pyiceberg_arrow_schema(&read, &expected_nested_arrow_schema("binary"));
+    assert_pyiceberg_arrow_schema(&read, &expected_nested_arrow_schema());
     assert_eq!(
         read.rows,
         expected_nested_rows(),
