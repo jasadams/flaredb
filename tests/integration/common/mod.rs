@@ -1200,6 +1200,62 @@ pub fn create_test_session_with_bitmaps_and_runtime(
     (ctx, inverted_cache, table_providers)
 }
 
+/// A session serving a table `t` whose rows are all in memory: one streaming
+/// partition per element of `partitions`, one append per batch.
+pub async fn live_session(
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    partitions: &[Vec<RecordBatch>],
+) -> (TempDir, SessionContext) {
+    use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
+    use rust_olap::table_provider::FlareTable;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let sink = local_warehouse_sink(&data_dir).await;
+    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
+    sink.create_table(&catalog, "t", schema, Default::default())
+        .await
+        .expect("create table");
+    let segments = partitions
+        .iter()
+        .map(|batches| {
+            let segment = Arc::new(MutableSegment::new(Arc::clone(schema), 0, 0));
+            let mut offset = 0;
+            for batch in batches {
+                segment.append(batch.clone(), offset).expect("append");
+                offset += i64::try_from(batch.num_rows()).expect("rows");
+            }
+            segment
+        })
+        .collect();
+    let list = Arc::new(RwLock::new(segments));
+    let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(std::collections::HashMap::from(
+        [("t".to_owned(), Arc::clone(&list))],
+    )));
+    let (ctx, inverted, providers) = create_test_session_with_bitmaps(
+        &catalog,
+        &data_dir,
+        None,
+        Some(registry),
+        None,
+        sink,
+        rust_olap::bitmap_registry::new_bitmap_registry(),
+    );
+    let provider = Arc::new(
+        LiveTable::new(Arc::clone(schema), Vec::new(), list)
+            .expect("live table")
+            .with_live_index_caches(&inverted),
+    );
+    ctx.register_table(
+        "public.t",
+        Arc::new(FlareTable::live(Arc::clone(&provider)))
+            as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .expect("register");
+    register_live_table(&providers, "t", provider).expect("register for the planner");
+    (tmp, ctx)
+}
+
 /// Attach index caches to a live provider, as `recovery.rs` does.
 pub trait WithLiveIndexCaches {
     fn with_live_index_caches(

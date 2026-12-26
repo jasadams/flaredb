@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
+use crate::float_bounds::{nan_free_columns, usable_bounds};
 use crate::metadata::{has_untrusted_byte_array_stats, has_untrusted_min_max_order};
 use crate::pruning::build_inverted_predicate;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
@@ -355,6 +356,7 @@ impl RowGroupAccessPlanFilter {
             column_orders,
             row_group_metadatas,
             arrow_schema,
+            nan_free: nan_free_columns([predicate.orig_expr()]),
         };
 
         // try to prune the row groups in a single call
@@ -423,6 +425,8 @@ impl RowGroupAccessPlanFilter {
                 .map(|&i| &groups[i])
                 .collect::<Vec<_>>(),
             arrow_schema,
+            // No float column reaches here: see `build_inverted_predicate`.
+            nan_free: HashSet::new(),
         };
 
         let Ok(inverted_values) = inverted_predicate.prune(&inverted_pruning_stats)
@@ -511,6 +515,8 @@ pub(crate) struct RowGroupPruningStatistics<'a> {
     pub(crate) column_orders: Option<&'a [ColumnOrder]>,
     pub(crate) row_group_metadatas: Vec<&'a RowGroupMetaData>,
     pub(crate) arrow_schema: &'a Schema,
+    /// FlareDB patch: see `float_bounds::nan_free_columns`.
+    pub(crate) nan_free: HashSet<String>,
 }
 
 impl<'a> RowGroupPruningStatistics<'a> {
@@ -569,12 +575,20 @@ impl PruningStatistics for RowGroupPruningStatistics<'_> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(column)?;
         let values = converter.row_group_mins(self.metadata_iter()).ok()?;
+        // FlareDB patch: see float_bounds.rs.
+        let values = usable_bounds(values, self.nan_free.contains(&column.name), || {
+            converter.row_group_nan_counts(self.metadata_iter()).ok()
+        })?;
         self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
     }
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(column)?;
         let values = converter.row_group_maxes(self.metadata_iter()).ok()?;
+        // FlareDB patch: see float_bounds.rs.
+        let values = usable_bounds(values, self.nan_free.contains(&column.name), || {
+            converter.row_group_nan_counts(self.metadata_iter()).ok()
+        })?;
         self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
     }
 

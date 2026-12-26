@@ -131,6 +131,14 @@ pub struct ColumnStats {
     /// statistics ignore them, so eliding a predicate over a column with
     /// NULLs (or unknown null counts) would silently include those rows.
     pub null_count: Option<u64>,
+    /// A float column of a saved file whose NaN count is not zero in every row
+    /// group. Parquet bounds leave NaN out, and a NaN of either sign sorts
+    /// outside them, so `min`/`max` then rule out a range only when the other
+    /// conditions on the column let no NaN through. They still rule out `=` and
+    /// `IN` of numbers, which a NaN never matches.
+    ///
+    /// Always `false` for rows in memory, whose bounds take NaN in.
+    pub may_hold_nan: bool,
 }
 
 /// Whether a column's `[min, max]` proves that no value of it matches.
@@ -139,7 +147,14 @@ pub struct ColumnStats {
 /// both sides are epoch milliseconds: the predicate extractor and the
 /// statistics loaders both normalize to millis. A value that does not parse as
 /// the statistics' type is logged and prunes nothing.
-pub(crate) fn stats_rule_out(stats: &ColumnStats, predicate: &Predicate<'_>) -> bool {
+///
+/// `nan_excluded`: no NaN passes all the conditions on the column that
+/// `predicate` is one of.
+pub(crate) fn stats_rule_out(
+    stats: &ColumnStats,
+    predicate: &Predicate<'_>,
+    nan_excluded: bool,
+) -> bool {
     match predicate {
         // Equality: value outside [min, max].
         Predicate::Equals(pred) => {
@@ -159,6 +174,9 @@ pub(crate) fn stats_rule_out(stats: &ColumnStats, predicate: &Predicate<'_>) -> 
         Predicate::In(pred) => pred.values.within(stats).is_empty(),
         // Range: no overlap with [min, max].
         Predicate::Range(rp) => {
+            if stats.may_hold_nan && !nan_excluded {
+                return false;
+            }
             range_bound_rules_out(stats, rp, rp.lower.as_deref(), Bound::Lower)
                 || range_bound_rules_out(stats, rp, rp.upper.as_deref(), Bound::Upper)
         }
@@ -236,7 +254,7 @@ pub fn stats_prove_all_match<S: std::hash::BuildHasher>(
         return false;
     };
 
-    if col_stats.null_count != Some(0) {
+    if col_stats.null_count != Some(0) || col_stats.may_hold_nan {
         return false;
     }
 
@@ -300,6 +318,8 @@ struct StatsAccumulator {
     /// A row group's statistics cannot be compared with a predicate bound, so
     /// the other row groups' bounds do not cover the column.
     unusable: bool,
+    /// See [`ColumnStats::may_hold_nan`].
+    may_hold_nan: bool,
 }
 
 impl StatsAccumulator {
@@ -310,6 +330,7 @@ impl StatsAccumulator {
             null_count: Some(0),
             row_groups_with_stats: 0,
             unusable: false,
+            may_hold_nan: false,
         }
     }
 }
@@ -751,6 +772,7 @@ impl SegmentIndexes {
                         min: acc.min?,
                         max: acc.max?,
                         null_count,
+                        may_hold_nan: acc.may_hold_nan,
                     },
                 ))
             })
@@ -780,6 +802,13 @@ fn accumulate_column_stats(
     arrow_types: &HashMap<String, datafusion::arrow::datatypes::DataType>,
 ) {
     let col_name = col_meta.column_descr().name().to_owned();
+
+    if may_hold_nan(col_meta) {
+        stats_map
+            .entry(col_name.clone())
+            .or_insert_with(StatsAccumulator::new)
+            .may_hold_nan = true;
+    }
 
     let Some(statistics) = col_meta.statistics() else {
         return;
@@ -851,6 +880,22 @@ fn accumulate_column_stats(
             _ => new_max,
         });
     }
+}
+
+/// Whether a float column chunk may hold NaN: it records no NaN count of zero
+/// and is not all NULL (a writer records no count for a chunk without values).
+fn may_hold_nan(col_meta: &datafusion::parquet::file::metadata::ColumnChunkMetaData) -> bool {
+    use datafusion::parquet::basic::Type;
+    if !matches!(
+        col_meta.column_descr().physical_type(),
+        Type::FLOAT | Type::DOUBLE
+    ) {
+        return false;
+    }
+    let all_null = |nulls| u64::try_from(col_meta.num_values()) == Ok(nulls);
+    col_meta.statistics().is_none_or(|statistics| {
+        statistics.nan_count_opt() != Some(0) && !statistics.null_count_opt().is_some_and(all_null)
+    })
 }
 
 /// A decimal statistic (big-endian two's-complement bytes) as a `u64`, when it is
@@ -1675,6 +1720,7 @@ mod tests {
                 min: ColumnStatValue::Int64(min),
                 max: ColumnStatValue::Int64(max),
                 null_count: Some(0),
+                may_hold_nan: false,
             },
         )])
     }
@@ -1801,6 +1847,48 @@ mod tests {
         );
     }
 
+    /// A file may hold NaN as soon as one of its row groups may.
+    #[test]
+    fn one_row_group_without_a_nan_count_makes_the_file_unknown() {
+        use datafusion::parquet::basic::Type as PhysicalType;
+        use datafusion::parquet::file::metadata::ColumnChunkMetaData;
+        use datafusion::parquet::file::statistics::{Statistics, ValueStatistics};
+        use datafusion::parquet::schema::types::{ColumnDescriptor, ColumnPath, Type};
+
+        let column = Arc::new(ColumnDescriptor::new(
+            Arc::new(
+                Type::primitive_type_builder("x", PhysicalType::DOUBLE)
+                    .build()
+                    .expect("type"),
+            ),
+            0,
+            0,
+            ColumnPath::from("x"),
+        ));
+        let row_group = |nan_count| {
+            ColumnChunkMetaData::builder(Arc::clone(&column))
+                .set_num_values(2)
+                .set_statistics(Statistics::Double(
+                    ValueStatistics::new(Some(1.0), Some(2.0), None, Some(0), false)
+                        .with_nan_count(nan_count),
+                ))
+                .build()
+                .expect("column chunk")
+        };
+        for (counts, expected) in [
+            ([Some(0), Some(0)], false),
+            ([Some(0), None], true),
+            ([None, Some(0)], true),
+            ([Some(1), Some(0)], true),
+        ] {
+            let mut stats = HashMap::new();
+            for count in counts {
+                accumulate_column_stats(&mut stats, &row_group(count), &HashMap::new());
+            }
+            assert_eq!(stats["x"].may_hold_nan, expected, "{counts:?}");
+        }
+    }
+
     #[test]
     fn vacuity_refused_with_nonzero_or_unknown_null_count() {
         for null_count in [Some(1), None] {
@@ -1810,6 +1898,7 @@ mod tests {
                     min: ColumnStatValue::Int64(100),
                     max: ColumnStatValue::Int64(200),
                     null_count,
+                    may_hold_nan: false,
                 },
             )]);
             assert!(
@@ -1842,6 +1931,7 @@ mod tests {
                 min: ColumnStatValue::Double(1.5),
                 max: ColumnStatValue::Double(9.5),
                 null_count: Some(0),
+                may_hold_nan: false,
             },
         )]);
         assert!(stats_prove_all_match(
@@ -1859,6 +1949,7 @@ mod tests {
                 min: ColumnStatValue::Bytes(b"bbb".to_vec()),
                 max: ColumnStatValue::Bytes(b"yyy".to_vec()),
                 null_count: Some(0),
+                may_hold_nan: false,
             },
         )]);
         assert!(stats_prove_all_match(

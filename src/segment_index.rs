@@ -78,19 +78,59 @@ impl Pruned {
 
 pub trait SegmentIndex {
     fn prune(&self, predicate: &Predicate<'_>) -> Pruned;
+
+    /// [`Self::prune`] for a predicate that is one of those of `request`, all
+    /// of which a matching row passes.
+    fn prune_within(&self, predicate: &Predicate<'_>, _request: &AggregationRequest) -> Pruned {
+        self.prune(predicate)
+    }
 }
 
 /// Min/max statistics, looked up by column name. In memory, so asked first.
 pub struct StatisticsIndex<F>(pub F);
 
-impl<'a, F: Fn(&str) -> Option<&'a ColumnStats>> SegmentIndex for StatisticsIndex<F> {
-    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
-        if (self.0)(predicate.column()).is_some_and(|stats| stats_rule_out(stats, predicate)) {
+impl<'a, F: Fn(&str) -> Option<&'a ColumnStats>> StatisticsIndex<F> {
+    fn rule_out(&self, predicate: &Predicate<'_>, nan_excluded: bool) -> Pruned {
+        if (self.0)(predicate.column())
+            .is_some_and(|stats| stats_rule_out(stats, predicate, nan_excluded))
+        {
             Pruned::Skip
         } else {
             Pruned::NoOpinion
         }
     }
+}
+
+impl<'a, F: Fn(&str) -> Option<&'a ColumnStats>> SegmentIndex for StatisticsIndex<F> {
+    fn prune(&self, predicate: &Predicate<'_>) -> Pruned {
+        self.rule_out(predicate, false)
+    }
+
+    fn prune_within(&self, predicate: &Predicate<'_>, request: &AggregationRequest) -> Pruned {
+        self.rule_out(predicate, excludes_nan(request, predicate.column()))
+    }
+}
+
+/// Whether no NaN of either sign passes all of `request`'s predicates on
+/// `column`: they name its values, or bound it above and below. NaN sorts above
+/// every number and -NaN below, so one bound rejects only one of them.
+fn excludes_nan(request: &AggregationRequest, column: &str) -> bool {
+    let number = |value: &String| !value.parse::<f64>().is_ok_and(f64::is_nan);
+    let named = request
+        .predicates
+        .iter()
+        .any(|p| p.column == column && number(&p.value))
+        || request
+            .in_predicates
+            .iter()
+            .any(|p| p.column == column && p.values.iter().all(number));
+    let bounded = |side: fn(&RangePredicate) -> Option<&String>| {
+        request
+            .range_predicates
+            .iter()
+            .any(|p| p.column == column && side(p).is_some_and(number))
+    };
+    named || (bounded(|p| p.lower.as_ref()) && bounded(|p| p.upper.as_ref()))
 }
 
 /// What the indexes together know about a segment.
@@ -117,7 +157,7 @@ pub fn prune(
     for index in indexes {
         let mut unanswered = Vec::with_capacity(pending.len());
         for predicate in pending {
-            match index.prune(&predicate) {
+            match index.prune_within(&predicate, request) {
                 Pruned::Skip => return None,
                 Pruned::Rows(matching) => {
                     let narrowed = match rows.take() {

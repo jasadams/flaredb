@@ -7,12 +7,9 @@ use datafusion::arrow::array::{Float32Array, Float64Array, Int64Array, RecordBat
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
 use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::live_table::{LiveTable, register_live_table};
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::table_provider::FlareTable;
 use tempfile::TempDir;
 
-use crate::common::{self, SealSpec, WithLiveIndexCaches as _, seal_with};
+use crate::common::{self, SealSpec, seal_with};
 
 // Neither value of either segment is exact in f64, so reading a literal's text
 // as f64 puts it just outside the segment's range.
@@ -135,44 +132,8 @@ async fn a_float32_at_the_edge_of_a_saved_segment_is_found() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_float32_at_the_edge_of_rows_in_memory_is_found() {
-    let tmp = TempDir::new().expect("temp dir");
-    let data_dir = tmp.path().join("data");
-    let sink = common::local_warehouse_sink(&data_dir).await;
-    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
-    sink.create_table(&catalog, "t", &schema(), Default::default())
-        .await
-        .expect("create table");
-    let segments = SEGMENTS.map(|rows| {
-        let segment = Arc::new(MutableSegment::new(schema(), 0, 0));
-        segment.append(batch(&rows), 0).expect("append");
-        segment
-    });
-    let list = Arc::new(RwLock::new(segments.to_vec()));
-    let registry = Arc::new(RwLock::new(std::collections::HashMap::from([(
-        "t".to_owned(),
-        Arc::clone(&list),
-    )])));
-    let (ctx, inverted, providers) = common::create_test_session_with_bitmaps(
-        &catalog,
-        &data_dir,
-        None,
-        Some(registry),
-        None,
-        sink,
-        rust_olap::bitmap_registry::new_bitmap_registry(),
-    );
-    let provider = Arc::new(
-        LiveTable::new(schema(), Vec::new(), list)
-            .expect("live table")
-            .with_live_index_caches(&inverted),
-    );
-    ctx.register_table(
-        "public.t",
-        Arc::new(FlareTable::live(Arc::clone(&provider)))
-            as Arc<dyn datafusion::catalog::TableProvider>,
-    )
-    .expect("register");
-    register_live_table(&providers, "t", provider).expect("register for the planner");
+    let partitions = SEGMENTS.map(|rows| vec![batch(&rows)]);
+    let (_tmp, ctx) = common::live_session(&schema(), &partitions).await;
 
     assert_every_edge_is_found(&ctx).await;
 }
@@ -184,55 +145,23 @@ async fn doubles(values: &[&[f64]]) -> (TempDir, SessionContext) {
         Field::new("id", DataType::Int64, false),
         Field::new("f", DataType::Float64, false),
     ]));
-    let tmp = TempDir::new().expect("temp dir");
-    let data_dir = tmp.path().join("data");
-    let sink = common::local_warehouse_sink(&data_dir).await;
-    let catalog = Arc::new(RwLock::new(Catalog::new(&data_dir)));
-    sink.create_table(&catalog, "t", &schema, Default::default())
-        .await
-        .expect("create table");
-    let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
     let mut id = 0_i64;
-    for group in values {
-        let ids = id..id + i64::try_from(group.len()).expect("rows");
-        id = ids.end;
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from_iter_values(ids)),
-                Arc::new(Float64Array::from(group.to_vec())),
-            ],
-        )
-        .expect("batch");
-        segment.append(batch, id).expect("append");
-    }
-    let list = Arc::new(RwLock::new(vec![segment]));
-    let registry = Arc::new(RwLock::new(std::collections::HashMap::from([(
-        "t".to_owned(),
-        Arc::clone(&list),
-    )])));
-    let (ctx, inverted, providers) = common::create_test_session_with_bitmaps(
-        &catalog,
-        &data_dir,
-        None,
-        Some(registry),
-        None,
-        sink,
-        rust_olap::bitmap_registry::new_bitmap_registry(),
-    );
-    let provider = Arc::new(
-        LiveTable::new(schema, Vec::new(), list)
-            .expect("live table")
-            .with_live_index_caches(&inverted),
-    );
-    ctx.register_table(
-        "public.t",
-        Arc::new(FlareTable::live(Arc::clone(&provider)))
-            as Arc<dyn datafusion::catalog::TableProvider>,
-    )
-    .expect("register");
-    register_live_table(&providers, "t", provider).expect("register for the planner");
-    (tmp, ctx)
+    let batches = values
+        .iter()
+        .map(|group| {
+            let ids = id..id + i64::try_from(group.len()).expect("rows");
+            id = ids.end;
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(ids)),
+                    Arc::new(Float64Array::from(group.to_vec())),
+                ],
+            )
+            .expect("batch")
+        })
+        .collect();
+    common::live_session(&schema, &[batches]).await
 }
 
 /// `NaN` sorts above every number in the query's filter.

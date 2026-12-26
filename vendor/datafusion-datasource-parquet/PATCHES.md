@@ -22,5 +22,32 @@ Two places drew a conclusion about every row from those bounds:
 Files that statistics rule out are pruned as before.
 
 Remove this directory and the `[patch.crates-io]` entry when upstream no longer
-treats float statistics as covering NaN.
+treats float statistics as covering NaN, in these two places and in the one below.
 `tests/integration/float_nan_pruning_e2e.rs` shows whether a release does.
+
+## Float min/max skip rows that hold NaN (FLA-276)
+
+Same upstream issue. `src/row_group_filter.rs` and `src/page_filter.rs` pruned row
+groups and pages, including under a top-N's dynamic filter, by bounds that leave
+NaN out. `x > 100`, `x = 'NaN'` and `x <> 1` lost NaN rows, and a NaN with the
+sign bit set, which sorts below every number, was lost from `x < 0`.
+
+`src/float_bounds.rs` gives a float container no bounds unless its NaN count is
+zero, as the Parquet specification asks of a reader. It follows upstream draft
+apache/datafusion#27290 (the alternative, #24804, was not followed). Drop this
+part when a release with that change, or another that reads `nan_count`, is in.
+
+**Except when the filter lets no NaN of the column through.** Its AND terms
+exclude a NaN (`c < v`, `c <= v`), a -NaN (`c > v`, `c >= v`) or both (`c = v`,
+`c IN (..)`, and the OR of equalities a short `IN` list is rewritten to), for
+non-NaN, non-NULL literals `v`. When both signs are excluded the column's bounds
+are used whatever the NaN counts, so `BETWEEN`, `=` and `IN` still skip. A
+dynamic filter is judged on the snapshot its pruning predicate was built from,
+and page pruning on all the terms before it splits them. Upstream's draft has no
+such exception; carry it over if the upstream change that replaces this patch
+does not.
+
+So a one-sided, `<>`, `NOT` or NaN filter reads every row group and page that
+holds NaN or records no count (files from `parquet` before 60 or from
+`pyarrow`). FlareDB's own whole-file check (`src/segment_index.rs`) applies the
+same rule to a column's conditions.

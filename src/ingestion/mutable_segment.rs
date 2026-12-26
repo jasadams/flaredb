@@ -471,6 +471,8 @@ fn merge_column_stats(
                 // -predicate elision (FLA-106) never applies here because
                 // a mutable segment has no star-tree.
                 null_count: None,
+                // A NaN is kept in the bounds themselves (see above).
+                may_hold_nan: false,
             },
         );
     }
