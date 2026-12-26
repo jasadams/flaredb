@@ -224,14 +224,23 @@ struct PieceSpan {
     whole: bool,
 }
 
-/// Said of an error that happens once the rows of a piece are committed.
-fn rows_are_saved(source_path: &Path, table_name: &str, span: PieceSpan) -> String {
+/// Said of an error that happens once the rows of a piece are committed. A file
+/// that replaced unsaved rows of the stream gets no advice against loading it
+/// again: if the stream cannot be saved either, that is what has to be done.
+fn rows_are_saved(
+    source_path: &Path,
+    table_name: &str,
+    span: PieceSpan,
+    replaced_unsaved_rows: bool,
+) -> String {
     let file = source_path.display();
     if span.whole {
-        format!(
-            "the rows of {file} are saved in '{table_name}' and appear after a restart; \
-             do not load the file again"
-        )
+        let advice = if replaced_unsaved_rows {
+            ""
+        } else {
+            "; do not load the file again"
+        };
+        format!("the rows of {file} are saved in '{table_name}' and appear after a restart{advice}")
     } else {
         format!(
             "rows 1 to {} of {file} are saved in '{table_name}' and appear after a restart; \
@@ -535,8 +544,9 @@ fn publish_and_queue(
     let row_count = segment.row_count;
     let segment_id = segment.id.clone();
 
-    publish_loaded(target, segment, key_hashes, replaced_unsaved_rows)
-        .with_context(|| rows_are_saved(source_path, table_name, span))?;
+    let published = publish_loaded(target, segment, key_hashes, replaced_unsaved_rows);
+    let replaced = *replaced_unsaved_rows;
+    published.with_context(|| rows_are_saved(source_path, table_name, span, replaced))?;
     // Queued only now: a job exists only for a segment the catalog holds.
     target
         .registries
@@ -548,7 +558,7 @@ fn publish_and_queue(
             &segment_id,
             &index_failures,
         )
-        .with_context(|| rows_are_saved(source_path, table_name, span))?;
+        .with_context(|| rows_are_saved(source_path, table_name, span, replaced))?;
 
     Ok(FileOutcome {
         rows: row_count,

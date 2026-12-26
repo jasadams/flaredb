@@ -2466,6 +2466,8 @@ async fn a_load_whose_key_write_fails_still_saves_the_stream() {
         message.contains("write the upsert key index") && message.contains("are saved"),
         "{message}"
     );
+    // It replaced an unsaved row, so it may have to be loaded again.
+    assert!(!message.contains("do not load"), "{message}");
     assert_eq!(warehouse.committed("unwritten", 0).await, Some(0));
     stop(&source, &runtime).await;
     // The broker outlives the tasks that read it.
@@ -2528,18 +2530,13 @@ async fn a_position_commit_that_fails_once_is_retried() {
     let writable = std::fs::metadata(&metadata).unwrap().permissions();
     std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-    let started = std::time::Instant::now();
     let task = Arc::clone(&source.tasks[0]);
     let save = tokio::spawn(async move { task.flush().await });
-    // The first attempt fails at once; the retry comes a second later.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Attempts come at 0 s, 1 s and 3 s: the first two find the folder read-only.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     std::fs::set_permissions(&metadata, writable).unwrap();
     save.await.unwrap().unwrap();
 
-    assert!(
-        started.elapsed() >= Duration::from_secs(1),
-        "the first attempt did not fail"
-    );
     assert_eq!(warehouse.committed("retried", 0).await, Some(0));
     stop(&source, &runtime).await;
     // The broker outlives the tasks that read it.

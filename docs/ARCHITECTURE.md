@@ -518,7 +518,8 @@ primary-key columns, optional comparison column). It is merge-on-write:
   says the rows are saved and the replaced values can come back after a restart.
 - Limits: rows replaced before delete files were written are not backfilled. After a failure, a
   re-read can leave duplicates (at-least-once). If publishing fails after a load's commit, the
-  rows are saved and appear after a restart; the error says not to load the file again. A
+  rows are saved and appear after a restart; the error says not to load the file again,
+  unless the load replaced unsaved streamed rows. A
   server that dies during a load, before that save, can bring a replaced streamed row back after
   the restart; the load had not reported success.
 
