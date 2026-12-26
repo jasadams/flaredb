@@ -2286,6 +2286,8 @@ async fn a_load_over_unsaved_rows_saves_the_stream_position_of_every_partition()
     assert_eq!(warehouse.committed("positions", 1).await, Some(1));
     assert_eq!(populations_by_city(&source).await, ["a=9", "b=9", "c=1"]);
     stop(&source, &runtime).await;
+    // The broker outlives the tasks that read it.
+    drop(broker);
 }
 
 /// A record of a loaded key that arrives after the load and before the save is
@@ -2313,6 +2315,8 @@ async fn a_record_between_a_load_and_its_save_wins_and_is_saved() {
     assert_eq!(warehouse.committed("between", 0).await, Some(1));
     assert_eq!(populations_by_city(&source).await, ["a=10"]);
     stop(&source, &runtime).await;
+    // The broker outlives the tasks that read it.
+    drop(broker);
 }
 
 /// The load is saved, the stream is not: the user is told which, and what it
@@ -2339,6 +2343,8 @@ async fn a_load_whose_stream_cannot_be_saved_says_so() {
     assert_eq!(populations_by_city(&source).await, ["a=9"]);
     assert_eq!(warehouse.committed("unsaved", 0).await, None);
     runtime.shutdown().await.unwrap();
+    // The broker outlives the tasks that read it.
+    drop(broker);
 }
 
 /// A load that replaces no unsaved row saves nothing early, and one into a table
@@ -2365,4 +2371,6 @@ async fn a_load_saves_the_stream_only_when_it_replaced_unsaved_rows() {
     assert_eq!(warehouse.committed("only", 0).await, Some(0));
     assert_eq!(populations_by_city(&source).await, ["a=9", "z=9"]);
     runtime.shutdown().await.unwrap();
+    // The broker outlives the tasks that read it.
+    drop(broker);
 }
