@@ -2497,9 +2497,9 @@ async fn a_table_pending_its_rebuild_refuses_load_and_can_be_dropped() {
 }
 
 /// The rebuild's working memory does not fit beside the stopping table's
-/// ingestion reservation; once that is released, `.stop` rebuilds the table.
+/// ingestion reservation, so `.stop` reads the committed files in passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rebuild_the_pool_refuses_at_stop_names_the_numbers_and_is_retried_by_stop() {
+async fn a_rebuild_that_does_not_fit_at_stop_reads_the_files_in_passes() {
     const KEYS: i64 = 1_500_000;
     let broker = redpanda::Broker::start().await;
     broker.create_topic("large", 1).await;
@@ -2527,19 +2527,23 @@ async fn a_rebuild_the_pool_refuses_at_stop_names_the_numbers_and_is_retried_by_
 
     chmod(&["-R", "a-w"], &dir.join("warehouse"));
     let output = server.repl(".stop events");
-    let needed = (KEYS * 16).to_string();
-    assert!(
-        output.contains("rebuilding 'events' from Iceberg failed")
-            && output.contains(&needed)
-            && output.contains("--memory-limit"),
-        "{output}"
-    );
-    let (status, body) = server.sql("SELECT COUNT(*) FROM events").await;
-    assert_ne!(status, 200, "{body}");
-    assert!(body.to_string().contains("unavailable"), "{body}");
-
-    let output = server.repl(".stop events");
-    assert!(output.contains("available again"), "{output}");
+    // The log's colour codes sit between a field's name and its value.
+    let plain: String = output
+        .split('\u{1b}')
+        .enumerate()
+        .map(|(i, part)| match i {
+            0 => part,
+            _ => part
+                .split_once(char::is_alphabetic)
+                .map_or("", |split| split.1),
+        })
+        .collect();
+    let passes: u32 = plain
+        .split_once("passes=")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|passes| passes.parse().ok())
+        .unwrap_or_else(|| panic!("no rebuild was logged: {plain}"));
+    assert!(passes > 1, "{plain}");
     assert_eq!(count(&server).await, [KEYS.to_string()]);
     assert_eq!(
         server
