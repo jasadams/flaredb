@@ -29,7 +29,11 @@ use tokio::task::JoinHandle;
 use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
 use crate::segment::read_source_file;
 
-/// A load holds at most this percentage of `--memory-limit`.
+/// A load holds at most this percentage of `--memory-limit`. Charged to it: the
+/// decoded batches, the copy a seal encodes of them, and a Parquet row group for
+/// each range being read. Not charged: a batch waiting for room, the page and
+/// dictionaries being decoded, the footer, what the encoder holds beyond one
+/// copy, and index builds.
 const LOAD_SHARE_PERCENT: usize = 30;
 
 /// The size of the byte ranges a file larger than the share is scanned in.
@@ -86,12 +90,15 @@ struct Budget {
     share: Option<usize>,
     /// Bytes charged for each row beyond its Arrow buffers.
     per_row: usize,
+    /// The compressed size of the largest row group of a Parquet file, which a
+    /// range holds while it reads; 0 for CSV.
+    row_group: usize,
     ledger: Mutex<Ledger>,
     /// The index of the front range, and a count of releases.
     state: watch::Sender<(usize, u64)>,
 }
 
-/// One batch's charge, released when dropped.
+/// The charge of one batch, or of one range's row group, released when dropped.
 struct Hold {
     budget: Arc<Budget>,
     buffers: Vec<(usize, usize)>,
@@ -117,6 +124,29 @@ fn buffers_of(data: &ArrayData, out: &mut Vec<(usize, usize)>) {
 impl Budget {
     fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Charge the row group a range holds while it reads, or `None` when there
+    /// is no room. Every range is charged the largest of the file.
+    fn charge_range(self: &Arc<Self>, front: bool) -> Option<Hold> {
+        let (bytes, limit) = match self.share {
+            Some(share) if front => (self.row_group, share),
+            Some(share) => (self.row_group, share - share / 4),
+            None => (0, 0),
+        };
+        if bytes > 0 {
+            let ledger = self.ledger();
+            if ledger.reservation.size() + bytes > limit
+                || ledger.reservation.try_grow(bytes).is_err()
+            {
+                return None;
+            }
+        }
+        Some(Hold {
+            budget: Arc::clone(self),
+            buffers: Vec::new(),
+            row_bytes: bytes,
+        })
     }
 
     /// Charge `batch`, or give it back when there is no room. A range behind
@@ -199,13 +229,21 @@ struct Range {
     messages: mpsc::UnboundedReceiver<Message>,
     cancelled: Arc<AtomicBool>,
     task: JoinHandle<()>,
+    /// The row group's charge, taken back by the task when it has read the range.
+    row_group: Arc<Mutex<Option<Hold>>>,
 }
 
 impl Drop for Range {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.task.abort();
+        // The task only goes when it next yields, and the room is wanted now.
+        release(&self.row_group);
     }
+}
+
+fn release(charge: &Mutex<Option<Hold>>) {
+    charge.lock().unwrap_or_else(PoisonError::into_inner).take();
 }
 
 /// The rows of one piece, in file order. Their memory stays charged until the
@@ -310,13 +348,18 @@ impl LoadReader {
             config = config.with_target_partitions(ranges.max(concurrency));
         }
         let context = SessionContext::new_with_config(config);
-        let concurrency = match share {
+        let row_group = match share {
             Some(share) if path.extension().is_some_and(|ext| ext == "parquet") => {
                 let largest = largest_row_group(path)?;
                 check_row_group(path, largest, share)?;
-                // A range holds a whole row group's bytes while it decodes it.
-                concurrency.min((share / 2 / largest.max(1)).max(1))
+                largest
             }
+            _ => 0,
+        };
+        // Row groups read ahead take at most half the share, leaving the other
+        // half for the rows of the piece.
+        let concurrency = match share {
+            Some(share) if row_group > 0 => concurrency.min((share / 2 / row_group).max(1)),
             _ => concurrency,
         };
         let frame = read_source_file(&context, path, table).await?;
@@ -334,6 +377,7 @@ impl LoadReader {
         let budget = Arc::new(Budget {
             share,
             per_row,
+            row_group,
             ledger: Mutex::new(Ledger {
                 reservation: MemoryConsumer::new("load").register(pool),
                 buffers: HashMap::new(),
@@ -376,7 +420,14 @@ impl LoadReader {
         loop {
             self.start_ranges()?;
             let Some(range) = self.reading.front_mut() else {
-                break;
+                if self.front == self.plan.output_partitioning().partition_count() {
+                    break;
+                }
+                // The next range's row group does not fit beside these rows.
+                if rows.is_empty() {
+                    return Err(self.no_room());
+                }
+                return Ok(Some(Piece { rows, last: false }));
             };
             match range.messages.recv().await {
                 Some(Message::Rows(charged)) => {
@@ -395,12 +446,7 @@ impl LoadReader {
                         return Ok(Some(Piece { rows, last: false }));
                     }
                     if self.reading.len() == 1 {
-                        bail!(
-                            "one batch of {} does not fit in the memory a load may use \
-                             (at most {LOAD_SHARE_PERCENT}% of --memory-limit, less when the \
-                             pool is busy); raise --memory-limit",
-                            self.path.display()
-                        );
+                        return Err(self.no_room());
                     }
                     // What was read ahead is in the front's way. It is read
                     // again later.
@@ -413,6 +459,15 @@ impl LoadReader {
             }
         }
         Ok((!rows.is_empty()).then_some(Piece { rows, last: true }))
+    }
+
+    fn no_room(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "one batch of {} does not fit in the memory a load may use (at most \
+             {LOAD_SHARE_PERCENT}% of --memory-limit, less when the pool is busy); raise \
+             --memory-limit, or write a Parquet file with smaller row groups",
+            self.path.display()
+        )
     }
 
     async fn explain(&self, error: anyhow::Error) -> anyhow::Error {
@@ -437,6 +492,11 @@ impl LoadReader {
                     break;
                 }
             }
+            let Some(charge) = self.budget.charge_range(!behind_front) else {
+                break;
+            };
+            let row_group = Arc::new(Mutex::new(Some(charge)));
+            let held = Arc::clone(&row_group);
             let index = self.front + self.reading.len();
             let mut stream = self.plan.execute(index, self.context.task_ctx())?;
             let (sender, messages) = mpsc::unbounded_channel();
@@ -484,12 +544,15 @@ impl LoadReader {
                         }
                     }
                 }
+                drop(stream);
+                release(&held);
                 let _ = sender.send(Message::Done);
             });
             self.reading.push_back(Range {
                 messages,
                 cancelled,
                 task,
+                row_group,
             });
         }
         Ok(())

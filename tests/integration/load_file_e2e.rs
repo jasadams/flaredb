@@ -15,6 +15,8 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 use rust_olap::catalog::Catalog;
 use rust_olap::file_load::{LoadProgress, LoadRegistries, load_files};
 use rust_olap::iceberg_sink::IcebergSink;
@@ -217,6 +219,67 @@ impl Bounded {
             .collect()
     }
 
+    /// The rows of an upsert table that are not replaced.
+    fn valid_rows(&self) -> Vec<(i64, String)> {
+        self.segments()
+            .iter()
+            .flat_map(|(segment, rows)| {
+                let bitmap =
+                    rust_olap::bitmap_registry::get_bitmap(&self.registries.bitmaps, "t", segment)
+                        .unwrap();
+                rows.iter()
+                    .enumerate()
+                    .filter(move |(doc, _)| bitmap.contains(u32::try_from(*doc).unwrap()))
+                    .map(|(_, row)| row.clone())
+            })
+            .collect()
+    }
+
+    /// A Parquet file of `(id, name)` rows in row groups of `group` rows.
+    /// Returns it with the compressed size of its largest row group.
+    fn parquet(&self, rows: &[i64], group: usize) -> (PathBuf, usize) {
+        let path = self.dir.path().join("groups.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            Arc::clone(&schema),
+            Some(properties),
+        )
+        .unwrap();
+        for (number, ids) in rows.chunks(group).enumerate() {
+            let names = ids
+                .iter()
+                .enumerate()
+                .map(|(row, _)| name_at(number * group + row));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.to_vec())),
+                    Arc::new(StringArray::from_iter_values(names)),
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        let largest = writer
+            .close()
+            .unwrap()
+            .row_groups()
+            .iter()
+            .map(|group| usize::try_from(group.compressed_size()).unwrap())
+            .max()
+            .unwrap();
+        (path, largest)
+    }
+
     fn file_order_rows(&self) -> Vec<i64> {
         self.segments()
             .iter()
@@ -226,6 +289,15 @@ impl Bounded {
 }
 
 const ROWS: i64 = 200_000;
+
+/// A name that compresses poorly, so a row group stays large in the file.
+fn name_at(row: usize) -> String {
+    let mixed = (row as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!(
+        "{mixed:016x}{:016x}",
+        mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    )
+}
 
 fn numbered(rows: i64) -> impl Iterator<Item = (String, String)> {
     (0..rows).map(|id| (id.to_string(), format!("name-{id:032}")))
@@ -358,18 +430,7 @@ async fn a_key_repeated_in_two_pieces_keeps_only_the_later_row() {
     small.load(&path).await.result.unwrap();
     let segments = small.segments();
     assert!(segments.len() > 1);
-    let valid: Vec<(i64, String)> = segments
-        .iter()
-        .flat_map(|(segment, rows)| {
-            let bitmap =
-                rust_olap::bitmap_registry::get_bitmap(&small.registries.bitmaps, "t", segment)
-                    .unwrap();
-            rows.iter()
-                .enumerate()
-                .filter(move |(doc, _)| bitmap.contains(u32::try_from(*doc).unwrap()))
-                .map(|(_, row)| row.clone())
-        })
-        .collect();
+    let valid = small.valid_rows();
     assert_eq!(valid.len(), 200_000);
     let zero: Vec<&str> = valid
         .iter()
@@ -390,6 +451,111 @@ async fn a_cancelled_load_releases_its_memory() {
     let piece = reader.next_piece().await.unwrap().unwrap();
     assert!(small.pool.reserved() > 0);
     // Dropped part way, with a piece held and ranges read ahead.
+    drop(reader);
+    drop(piece);
+    assert_eq!(small.pool.reserved(), 0);
+}
+
+/// A range holds its row group while it reads, so the load charges it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piece_of_a_parquet_file_is_charged_with_its_row_group() {
+    let limit = 20 << 20;
+    let small = Bounded::new(limit).await;
+    let ids: Vec<i64> = (0..ROWS).collect();
+    let (path, row_group) = small.parquet(&ids, 50_000);
+    let share = limit / 100 * 30;
+    assert!(
+        row_group > share / 4 && row_group < share / 2,
+        "{row_group}"
+    );
+
+    let mut reader = LoadReader::open(&path, None, None, &small.pool, 0)
+        .await
+        .unwrap();
+    let mut pieces = 0;
+    while let Some(piece) = reader.next_piece().await.unwrap() {
+        let mut buffers = std::collections::HashMap::new();
+        for batch in piece.batches() {
+            for column in batch.columns() {
+                let data = column.to_data();
+                for buffer in data.buffers() {
+                    buffers.insert(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+                }
+            }
+        }
+        let rows_charge = 2 * buffers.values().sum::<usize>();
+        let charged = small.pool.reserved();
+        assert!(charged <= share, "{charged} of {share}");
+        if !piece.is_last() {
+            assert!(
+                charged >= rows_charge + row_group,
+                "{charged} does not hold {row_group} beside {rows_charge}"
+            );
+        }
+        pieces += 1;
+    }
+    assert!(pieces > 1, "{pieces} pieces");
+    drop(reader);
+    assert_eq!(small.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_parquet_file_keeps_file_order_and_the_last_row_of_a_key() {
+    let mut ids: Vec<i64> = (0..ROWS).collect();
+    ids.push(0);
+
+    let append = Bounded::new(20 << 20).await;
+    append.table(false).await;
+    let (path, _) = append.parquet(&ids, 50_000);
+    assert_eq!(append.load(&path).await.result.unwrap(), ids.len());
+    assert!(append.segments().len() > 1);
+    assert_eq!(append.file_order_rows(), ids);
+    assert_eq!(append.pool.reserved(), 0);
+
+    let upsert = Bounded::new(20 << 20).await;
+    upsert.table(true).await;
+    let (path, _) = upsert.parquet(&ids, 50_000);
+    upsert.load(&path).await.result.unwrap();
+    assert!(upsert.segments().len() > 1);
+    let zero: Vec<String> = upsert
+        .valid_rows()
+        .into_iter()
+        .filter_map(|(id, name)| (id == 0).then_some(name))
+        .collect();
+    assert_eq!(zero, [name_at(200_000)]);
+    assert_eq!(upsert.valid_rows().len(), 200_000);
+    assert_eq!(upsert.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_group_that_leaves_no_room_for_a_batch_is_refused_before_anything_is_saved() {
+    let ids: Vec<i64> = (0..20_000).collect();
+    let probe = Bounded::new(1 << 30).await;
+    let (_, row_group) = probe.parquet(&ids, 20_000);
+
+    // The row group fits the share, with 100 KB to spare for 8192 rows.
+    let small = Bounded::new((row_group + 100_000) / 30 * 100).await;
+    small.table(false).await;
+    let (path, _) = small.parquet(&ids, 20_000);
+    let error = format!("{:#}", small.load(&path).await.result.unwrap_err());
+    assert!(
+        error.contains("does not fit") && error.contains("smaller row groups"),
+        "{error}"
+    );
+    assert!(small.segments().is_empty());
+    assert_eq!(small.pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_parquet_load_releases_its_row_groups() {
+    let small = Bounded::new(20 << 20).await;
+    let ids: Vec<i64> = (0..ROWS).collect();
+    let (path, _) = small.parquet(&ids, 20_000);
+    let mut reader = LoadReader::open(&path, None, None, &small.pool, 0)
+        .await
+        .unwrap();
+    let piece = reader.next_piece().await.unwrap().unwrap();
+    assert!(small.pool.reserved() > 0);
     drop(reader);
     drop(piece);
     assert_eq!(small.pool.reserved(), 0);

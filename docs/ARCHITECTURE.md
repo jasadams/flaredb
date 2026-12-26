@@ -373,9 +373,12 @@ files are removed. The segment is then published without the star-tree and retri
   file order, each a segment with its own commit and publication: queries see finished pieces
   while the load runs, a later piece replaces an earlier one's rows for the same upsert key as a
   later file would, and a failure leaves the saved pieces and names the rows they hold. FlareDB
-  does not merge segments, so nothing is split that memory does not require. A Parquet row group
-  whose compressed size is over the share is refused before anything is saved, as is a batch that
-  does not fit when it is the first one.
+  does not merge segments, so nothing is split that memory does not require. A Parquet range holds
+  a row group while it reads, so each range started is also charged the file's largest compressed
+  row group. A row group whose compressed size is over the share is refused before anything is
+  saved, as is a batch that does not fit (beside its row group) when it is the first one. Not
+  charged: a batch waiting for room, the page and dictionaries being decoded, the footer, what
+  the encoder holds beyond one copy, and index builds.
 
 ## 8. Sealed storage: the in-memory catalog and Iceberg
 
